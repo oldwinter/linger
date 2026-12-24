@@ -5187,12 +5187,16 @@ type AgentRuntimeWaitingContexts struct {
 
 // AgentRuntimeWorkState defines model for AgentRuntimeWorkState.
 type AgentRuntimeWorkState struct {
-	HasPendingWork bool `json:"has_pending_work"`
-	HasQueuedRuns  bool `json:"has_queued_runs"`
+	HasPendingWork   bool               `json:"has_pending_work"`
+	HasQueuedRuns    bool               `json:"has_queued_runs"`
+	MaxInputSequence *AgentRuntimeInt64 `json:"max_input_sequence,omitempty"`
 
 	// MessageSteers Present on the work-state read. Steers a Message transaction queued for this Context that the Agent Service has not settled, in input order: a targeted Message for the running Run that reads its Inbox, or a native question's answer assigned to the Run that asked it.
 	MessageSteers *[]StoredAgentRuntimeInput    `json:"message_steers,omitempty"`
 	NextQueuedRun *AgentRuntimeQueuedRunPreview `json:"next_queued_run,omitempty"`
+
+	// WaitingInputIds Authoritative list of input_ids currently visible across claimable queued Runs and unsettled steering inputs in the same consistent work-state snapshot.
+	WaitingInputIds *[]string `json:"waiting_input_ids,omitempty"`
 }
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
@@ -5715,6 +5719,45 @@ type ErrorResponse struct {
 
 // ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
 type ExecutableOverrideSource string
+
+// FailUnavailableWaitingAgentContextWorkRequest defines model for FailUnavailableWaitingAgentContextWorkRequest.
+type FailUnavailableWaitingAgentContextWorkRequest struct {
+	// AllowedInputIds Optional exact allowlist of visible input_ids frozen from a single consistent work-state snapshot before activation. When present, a queued Run is failed only when all of its associated input_ids are in this set, and a steering group is settled only when all of its input_ids are in this set, preventing out-of-order delayed PostgreSQL sequence commits from being failed.
+	AllowedInputIds *[]string              `json:"allowed_input_ids,omitempty"`
+	ContextKey      AgentRuntimeContextKey `json:"context_key"`
+
+	// Epoch The epoch a starting Agent Service process opened. Every Runtime write names it; a write naming an earlier epoch is rejected with CONTEXT_FENCED.
+	Epoch AgentServiceEpoch `json:"epoch"`
+
+	// Error Internal error summary stored on failed Local Run terminals alongside the structured public failure payload.
+	Error string `json:"error"`
+
+	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. waiting_background_timeout means the Run remained in waiting_background with no substantive progress beyond its configured idle timeout and was terminated to unblock subsequent queued work. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
+	Failure          AgentRuntimeExecutionFailure `json:"failure"`
+	MaxInputSequence *AgentRuntimeInt64           `json:"max_input_sequence,omitempty"`
+
+	// MinWaitMs Minimum age in milliseconds on PostgreSQL's own clock (clock_timestamp) that every input of a queued Run or an unsettled steering group must have waited before being failed.
+	MinWaitMs int64 `json:"min_wait_ms"`
+
+	// SuspendIfEmpty When true, atomically sets target_residency=suspended in the same transaction only if zero waiting Runs and zero unsettled steers remain.
+	SuspendIfEmpty bool `json:"suspend_if_empty"`
+}
+
+// FailUnavailableWaitingAgentContextWorkResult defines model for FailUnavailableWaitingAgentContextWorkResult.
+type FailUnavailableWaitingAgentContextWorkResult struct {
+	Context      *AgentExecutionContext `json:"context,omitempty"`
+	FailedRunIds []string               `json:"failed_run_ids"`
+
+	// NextEligibleAt Earliest server timestamp when a still-waiting queued Run or unsettled steering group will satisfy min_wait_ms, when remaining work exists and no Run is running.
+	NextEligibleAt        *time.Time `json:"next_eligible_at,omitempty"`
+	RemainingWaitingCount int        `json:"remaining_waiting_count"`
+
+	// RetryAfterMs Server-computed relative delay in milliseconds until the earliest remaining waiting Run or steering group satisfies min_wait_ms, avoiding cross-host clock skew.
+	RetryAfterMs      *int64 `json:"retry_after_ms,omitempty"`
+	SettledSteerCount int    `json:"settled_steer_count"`
+	SkippedRunning    bool   `json:"skipped_running"`
+	Suspended         bool   `json:"suspended"`
+}
 
 // FinishAgentLocalRunRequest defines model for FinishAgentLocalRunRequest.
 type FinishAgentLocalRunRequest struct {
@@ -7654,9 +7697,12 @@ type SetAgentExecutionContextCompactionStateRequest struct {
 
 // SetAgentExecutionContextResidencyRequest defines model for SetAgentExecutionContextResidencyRequest.
 type SetAgentExecutionContextResidencyRequest struct {
-	ContextKey       AgentRuntimeContextKey                                  `json:"context_key"`
-	ExpectedRevision AgentRuntimePositiveInt64                               `json:"expected_revision"`
-	TargetResidency  SetAgentExecutionContextResidencyRequestTargetResidency `json:"target_residency"`
+	ContextKey       AgentRuntimeContextKey    `json:"context_key"`
+	ExpectedRevision AgentRuntimePositiveInt64 `json:"expected_revision"`
+
+	// OnlyIfNoWaitingWork When true with target_residency=suspended, atomically checks under a FOR UPDATE Context lock that no queued/running Local Run or unsettled steering input exists before suspending; returns 409 CONTEXT_HAS_WAITING_WORK otherwise.
+	OnlyIfNoWaitingWork *bool                                                   `json:"only_if_no_waiting_work,omitempty"`
+	TargetResidency     SetAgentExecutionContextResidencyRequestTargetResidency `json:"target_residency"`
 }
 
 // SetAgentExecutionContextResidencyRequestTargetResidency defines model for SetAgentExecutionContextResidencyRequest.TargetResidency.
@@ -8793,6 +8839,9 @@ type SetAgentExecutionContextCompactionStateJSONRequestBody = SetAgentExecutionC
 
 // DeleteAgentExecutionContextJSONRequestBody defines body for DeleteAgentExecutionContext for application/json ContentType.
 type DeleteAgentExecutionContextJSONRequestBody = DeleteAgentExecutionContextRequest
+
+// FailUnavailableWaitingAgentContextWorkJSONRequestBody defines body for FailUnavailableWaitingAgentContextWork for application/json ContentType.
+type FailUnavailableWaitingAgentContextWorkJSONRequestBody = FailUnavailableWaitingAgentContextWorkRequest
 
 // ReconcileAgentExecutionContextsJSONRequestBody defines body for ReconcileAgentExecutionContexts for application/json ContentType.
 type ReconcileAgentExecutionContextsJSONRequestBody = ReconcileAgentExecutionContextsRequest

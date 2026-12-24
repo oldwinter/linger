@@ -248,7 +248,7 @@ describe("PanelTabStrip", () => {
     }
   });
 
-  it("keeps two icon-only documents distinguishable by accessible names and tooltips", () => {
+  it("keeps collapsed documents visually distinct without changing their accessible names or tooltips", () => {
     render(
       <PanelTabStrip
         activeTabId={tabs[0]!.id}
@@ -269,13 +269,122 @@ describe("PanelTabStrip", () => {
         ]}
       />,
     );
+    const marks = new Set<string>();
     for (const name of ["notes.md", "release-notes.md"]) {
       const doc = screen.getByRole("tab", { name });
+      expect(doc.textContent).toBeTruthy();
+      marks.add(doc.textContent);
       expect(doc).toHaveAttribute("title", name);
       fireEvent.focus(doc);
       expect(screen.getByRole("tooltip")).toHaveTextContent(name);
       fireEvent.blur(doc);
     }
+    expect(marks.size).toBe(2);
+  });
+
+  it("uses the measured space for file names, then their differing text, then compact marks", ({
+    onTestFinished,
+  }) => {
+    const observers = new Map<Element, () => void>();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private callback: () => void) {}
+        observe(element: Element) {
+          observers.set(element, this.callback);
+        }
+        disconnect() {}
+      },
+    );
+    const docs = [
+      "quarterly-release-alpha.md",
+      "quarterly-release-beta.md",
+    ].map((title, index) => ({
+      ...tabs[1]!,
+      title,
+      id: `file:${index}`,
+      documentId: String(index),
+    }));
+    const onActivate = vi.fn();
+    const strip = (activeTabId: string) => (
+      <PanelTabStrip
+        activeTabId={activeTabId}
+        launcherOpen={false}
+        onActivate={onActivate}
+        onClose={vi.fn()}
+        onCollapse={vi.fn()}
+        onCreate={vi.fn()}
+        onToggleMaximize={vi.fn()}
+        tabs={[
+          {
+            id: "file:library",
+            kind: "file",
+            title: "Files",
+            lastActivatedAt: 0,
+          },
+          { id: "agent", kind: "agentInfo", title: "Nova", lastActivatedAt: 1 },
+          ...docs,
+        ]}
+      />
+    );
+    const { rerender } = render(strip("agent"));
+    const list = screen.getByRole("tablist");
+    const measure = (node: Element, width: number) =>
+      vi
+        .spyOn(node, "getBoundingClientRect")
+        .mockReturnValue(new DOMRect(0, 0, width, 32));
+    const resize = (width: number) => {
+      measure(list, width);
+      act(() => observers.get(list)!());
+    };
+    const [library, agent, first, second] = within(list).getAllByRole("tab");
+    agent!.focus();
+    const rows = [...observers.keys()].filter((node) => node !== list);
+    rows.forEach((row, index) => measure(row, [600, 500, 350, 240][index]!));
+    resize(500);
+    expect(library!.textContent).toBe("");
+    expect(agent).toHaveTextContent("Nova");
+    expect(first).toHaveTextContent(docs[0]!.title);
+    expect(second).toHaveTextContent(docs[1]!.title);
+    resize(350);
+    expect(first).toHaveTextContent("…alpha.md");
+    expect(second).toHaveTextContent("…beta.md");
+    for (const width of [349, 178]) {
+      resize(width);
+      expect(first!.textContent).toBeTruthy();
+      expect(second!.textContent).toBeTruthy();
+      expect(first!.textContent).not.toBe(second!.textContent);
+      expect(first).toHaveAccessibleName(docs[0]!.title);
+      expect(second).toHaveAccessibleName(docs[1]!.title);
+      expect(agent).toHaveFocus();
+      expect(
+        screen.getByRole("button", { name: "Close Agent · Nova" }),
+      ).toBeVisible();
+    }
+    resize(600);
+    expect(library).toHaveTextContent("Files");
+    expect(first).toHaveTextContent(docs[0]!.title);
+    resize(350);
+    expect(first).toHaveTextContent("alpha");
+    expect(agent).toHaveFocus();
+
+    fireEvent.keyDown(agent!, { key: "ArrowRight" });
+    expect(first).toHaveFocus();
+    expect(onActivate).toHaveBeenCalledWith(docs[0]!.id);
+    resize(0);
+    rerender(strip(docs[0]!.id));
+    expect(list).toHaveAttribute("data-layout", "active");
+    expect(first).toHaveFocus();
+    expect(second!.textContent).toBe("");
+    resize(178);
+    fireEvent.keyDown(first!, { key: "ArrowRight" });
+    expect(second).toHaveFocus();
+    expect(onActivate).toHaveBeenLastCalledWith(docs[1]!.id);
+    fireEvent.keyDown(second!, { key: "ArrowLeft" });
+    expect(first).toHaveFocus();
   });
 
   it("uses distinct SVG paths for every panel kind and the document variant across entry points", () => {

@@ -31,6 +31,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { fileToBase64, HerdrCoreApiError, type HerdrCoreClient } from "./api";
+import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { TerminalConversation } from "./terminal-conversation";
 import {
@@ -123,6 +124,11 @@ export function TerminalLightView({
   onToggleWrite,
 }: TerminalLightViewProps) {
   const t = useT();
+  const { active: portalActive, portalContainer } = useHerdrFullscreenPortal();
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!portalActive) setActionsMenuOpen(false);
+  }, [portalActive]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const isPinnedToBottomRef = useRef(true);
@@ -629,6 +635,7 @@ export function TerminalLightView({
             <Select
               aria-label={t(m.transcriptTitle)}
               className="min-h-0 h-7 shrink-0 rounded-lg border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+              disabled={!portalActive}
               onValueChange={(next) => setLines(Number(next))}
               value={String(lines)}
               variant="field"
@@ -708,6 +715,9 @@ export function TerminalLightView({
               {conversation && !confirmingKill ? (
                 <ActionMenu
                   label={t(m.conversationActions)}
+                  onOpenChange={setActionsMenuOpen}
+                  open={portalActive && actionsMenuOpen}
+                  portalContainer={portalContainer}
                   sections={[
                     {
                       items: [

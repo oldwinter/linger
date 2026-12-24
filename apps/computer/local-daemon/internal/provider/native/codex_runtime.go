@@ -39,9 +39,14 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 			return run, nil
 		}
 	}
+	prepare, err := beginCodexResumePrepare(r.profile, spec, time.Now())
+	if err != nil {
+		return nil, err
+	}
 	overall, cancel := budgetContext(ctx, spec.Budget)
 	first, err := r.startAttempt(overall, prompt, spec, 1)
 	if err != nil {
+		prepare.finish(false, time.Now())
 		cancel()
 		return nil, err
 	}
@@ -82,6 +87,7 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 		mu.Lock()
 		finished = true
 		mu.Unlock()
+		prepare.finish(current.op.resumeProviderMissing && overall.Err() == nil, time.Now())
 		out.retrySafe = false
 		close(events)
 		outcomes <- out
@@ -333,6 +339,9 @@ func (op *codexOperation) finish(ctx context.Context, failure codexFailure) Outc
 		out.Error = withStderr(out.Error, "codex", proc.stderr.Tail())
 		if diagnostics := proc.exitDiagnostics(); !diagnostics.empty() {
 			out.Diagnostics.ExitCode, out.Diagnostics.Signal = diagnostics.ExitCode, diagnostics.Signal
+			if proc.readOnlySweep && failure.initExit && confirmed && ctx.Err() == nil {
+				out.PublicDetail = "Codex exited while initializing the read-only sweep. Check Local Computer diagnostics and whether this Codex version supports read-only sweeps."
+			}
 		}
 	}
 	if failure.setup && setupMethod != "" {

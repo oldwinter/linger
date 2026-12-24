@@ -72,6 +72,54 @@ export function isEventWaitRoutine(routine: TeamHubRoutine): boolean {
   return isScheduled(routine) && routine.cadence.kind === "once_wait";
 }
 
+export function quotaWaitTask(routine: TeamHubRoutine) {
+  if (
+    routine.cadence?.kind !== "once_wait" ||
+    routine.cadence.wait_event_source !== "quota_reset" ||
+    routine.watch_pr
+  )
+    return null;
+
+  const key = safeTrim(routine.cadence.wait_event_key);
+  const name = safeTrim(routine.name);
+  // Decode only formatQuotaResumeName's wrapper on a system-owned wait.
+  // Older records may carry a plain title, or just the task ID.
+  const title = name.replace(/^Resume after quota reset:(?: |$)/u, "").trim();
+  return {
+    key,
+    originalName: name,
+    shortId: /^(?:workitem|task)_([a-f0-9]+)$/iu.exec(key)?.[1]?.slice(-6),
+    title:
+      title === key || /^(?:workitem|task)_[a-f0-9]{32}$/iu.test(title)
+        ? ""
+        : title,
+  };
+}
+
+// Assign collisions before filtering so switching tabs cannot rename a task.
+export function quotaWaitTasks(routines: readonly TeamHubRoutine[]) {
+  const tasks = new Map<
+    string,
+    NonNullable<ReturnType<typeof quotaWaitTask>>
+  >();
+  const references = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const routine of routines) {
+    const task = quotaWaitTask(routine);
+    if (!task) continue;
+    if (task.shortId && !references.has(task.key)) {
+      const count = (counts.get(task.shortId) ?? 0) + 1;
+      counts.set(task.shortId, count);
+      references.set(
+        task.key,
+        count === 1 ? task.shortId : `${task.shortId}-${count}`,
+      );
+    }
+    tasks.set(routine.id, { ...task, shortId: references.get(task.key) });
+  }
+  return tasks;
+}
+
 export function isEventListenerRoutine(routine: TeamHubRoutine): boolean {
   return isScheduled(routine) && routine.cadence.kind === "event_listener";
 }
@@ -223,8 +271,13 @@ export function matchesSearchQuery(
   routine: TeamHubRoutine,
   context: RoutineRoomContext,
   normalizedQuery: string,
+  quotaShortId?: string,
 ): boolean {
   if (!normalizedQuery) return true;
+  if (quotaShortId) {
+    const id = quotaShortId.toLowerCase();
+    if (normalizedQuery === `#${id}` || normalizedQuery === id) return true;
+  }
   const fields: Array<string | null | undefined> = [
     routine.name,
     routine.instruction,
@@ -265,6 +318,7 @@ export function matchesSearchQuery(
 export function filterRoutines({
   agentsByActorId,
   nowMs,
+  quotaTasks,
   roomFilter,
   roomsById,
   routines,
@@ -273,6 +327,7 @@ export function filterRoutines({
 }: {
   agentsByActorId: ReadonlyMap<string, TeamHubTenantAgent>;
   nowMs: number;
+  quotaTasks?: ReturnType<typeof quotaWaitTasks>;
   roomFilter: string;
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
   routines: readonly TeamHubRoutine[];
@@ -292,7 +347,12 @@ export function filterRoutines({
       roomsById,
       agentsByActorId,
     );
-    return matchesSearchQuery(routine, context, normalizedQuery);
+    return matchesSearchQuery(
+      routine,
+      context,
+      normalizedQuery,
+      quotaTasks?.get(routine.id)?.shortId,
+    );
   });
 }
 

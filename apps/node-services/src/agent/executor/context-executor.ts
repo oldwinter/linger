@@ -11,7 +11,11 @@ import {
 } from "../observability/agent-log.js";
 import type { ComposedContextFeatures } from "../agent-features/compose.js";
 import type { BuiltinAgentFeatures } from "../agent-features/builtin.js";
-import type { RunWakeKind } from "../agent-features/inbox-source/types.js";
+import {
+  nextWaitingSnapshotTick,
+  type RunWakeKind,
+  type RunWakeSource,
+} from "../agent-features/inbox-source/types.js";
 import { TOOL_APPROVAL_FEATURE_ID } from "../agent-features/tool-approval/index.js";
 import { inboxInputFact } from "../agent-features/inbox-source/accepted-fact.js";
 import type {
@@ -52,6 +56,7 @@ import {
 import type {
   ContextRuntimeStatePort,
   MessageSteer,
+  WaitingInputSnapshotCapture,
 } from "./context-runtime-state.js";
 import type {
   DetachedMaintenanceTimer,
@@ -264,6 +269,8 @@ export class ContextExecutor<TRuntimeSettings> {
   #providerReady = false;
   #activationFinishedAtMs: number | undefined;
   #idleSince: number | null = null;
+  #lastSuspendRefusedReason: "has_waiting_work" | "unsupported" | null = null;
+  #activationAttempts = 0;
   #reportedActivity: ContextActivity | null = null;
   #stopped = false;
   readonly #lifecycleController = new AbortController();
@@ -314,6 +321,52 @@ export class ContextExecutor<TRuntimeSettings> {
 
   get targetResidency(): ContextTargetResidency {
     return this.#targetResidency;
+  }
+
+  get lastSuspendRefusedReason(): "has_waiting_work" | "unsupported" | null {
+    return this.#lastSuspendRefusedReason;
+  }
+
+  get hasAttemptedActivation(): boolean {
+    return this.#activationAttempts > 0;
+  }
+
+  observedWaitingInputSequence(): string | undefined {
+    return this.#state?.observedWaitingInputSequence?.();
+  }
+
+  observedWaitingInputIds(): readonly string[] | undefined {
+    return this.#state?.observedWaitingInputIds?.();
+  }
+
+  invalidateWaitingInputSnapshot(): void {
+    this.#state?.invalidateWaitingInputSnapshot?.();
+  }
+
+  invalidateWaitingInputSnapshotBefore(tick: number): void {
+    if (this.#state?.invalidateWaitingInputSnapshotBefore) {
+      this.#state.invalidateWaitingInputSnapshotBefore(tick);
+      return;
+    }
+    this.#state?.invalidateWaitingInputSnapshot?.();
+  }
+
+  async refreshWaitingInputSnapshot(): Promise<
+    | {
+        readonly maxInputSequence?: string;
+        readonly waitingInputIds?: readonly string[];
+      }
+    | undefined
+  > {
+    if (this.#state?.refreshWaitingInputSnapshot) {
+      return await this.#state.refreshWaitingInputSnapshot();
+    }
+    const maxInputSequence = await this.#state?.refreshWaitingInputSequence?.();
+    return maxInputSequence !== undefined ? { maxInputSequence } : undefined;
+  }
+
+  async refreshWaitingInputSequence(): Promise<string | undefined> {
+    return await this.#state?.refreshWaitingInputSequence?.();
   }
 
   get preparation(): {
@@ -704,7 +757,11 @@ export class ContextExecutor<TRuntimeSettings> {
    * at once; otherwise activation goes through the registry's lifecycle
    * queue, and the activated Runtime reads its work.
    */
-  async takeUpQueuedInput(kind: RunWakeKind): Promise<void> {
+  async takeUpQueuedInput(
+    kind: RunWakeKind,
+    source: RunWakeSource = "event",
+    wakeTick = nextWaitingSnapshotTick(),
+  ): Promise<void> {
     // An unused preparation takes the slow path, which re-reads the Agent's
     // configuration once: a profile edit does not notify Agent Service, and
     // TeamHub accepts the first Session only at the revision its Run was
@@ -718,7 +775,7 @@ export class ContextExecutor<TRuntimeSettings> {
       return;
     }
     await this.#ready;
-    await this.#host.takeUpQueuedInputSlow(this, kind);
+    await this.#host.takeUpQueuedInputSlow(this, kind, source, wakeTick);
   }
 
   #isReadyForQueuedInput(): boolean {
@@ -872,13 +929,26 @@ export class ContextExecutor<TRuntimeSettings> {
     return promise;
   }
 
-  requestSuspend(persistTarget = true): Promise<void> {
+  requestSuspend(
+    persistTarget = true,
+    options?: { readonly onlyIfNoWaitingWork?: boolean },
+  ): Promise<void> {
     this.#preparation = null;
+    this.#lastSuspendRefusedReason = null;
     this.clearIdleTimer();
     this.#targetResidency = "suspended";
     return this.#appendTransition(async () => {
       if (persistTarget) {
-        await this.#host.persistTargetResidency(this.ref, "suspended");
+        const result = await this.#host.persistTargetResidency(
+          this.ref,
+          "suspended",
+          options,
+        );
+        if (result === "has_waiting_work" || result === "unsupported") {
+          this.#lastSuspendRefusedReason = result;
+          this.#targetResidency = "active";
+          return;
+        }
       }
       if (this.#status === "suspended") {
         this.#automaticActivationFailure = null;
@@ -1890,8 +1960,21 @@ export class ContextExecutor<TRuntimeSettings> {
     const wakeLocalModel =
       this.#preparation === null &&
       (explicitWakeLocalModel || state.hasPendingWork());
-    const previousSession =
-      mode === "resume" ? await requirePersistedSession(state) : undefined;
+    this.#activationAttempts += 1;
+    // Capture the authoritative visible waiting input_ids from one consistent
+    // TeamHub snapshot before preflight/activation so authentication_required
+    // settlement never fails out-of-order delayed PostgreSQL commits or
+    // post-reauth arrivals. On fresh Contexts and trusted turns this reads
+    // cached state with zero round trips; on resume it runs in parallel with
+    // requirePersistedSession.
+    const [previousSession, authFailureSnapshot] = await Promise.all([
+      mode === "resume"
+        ? requirePersistedSession(state)
+        : Promise.resolve(undefined),
+      state.failUnavailableWaiting
+        ? captureAuthBoundary(state)
+        : Promise.resolve(undefined),
+    ]);
     const startedAt = Date.now();
     const activationId = randomUUID();
     this.#log("info", "runtime.activation.started", {
@@ -2278,8 +2361,14 @@ export class ContextExecutor<TRuntimeSettings> {
       const preOpenedRunId = preOpenedSession
         ? preOpenedStatus.opening?.runId
         : undefined;
+      state.invalidateWaitingInputSnapshot?.();
       if (failure) {
-        await this.#failQueuedRuns(failure, activationId, preOpenedRunId);
+        await this.#failQueuedRuns(
+          failure,
+          activationId,
+          preOpenedRunId,
+          authFailureSnapshot,
+        );
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
           preOpenedSession.publish([
@@ -2304,6 +2393,7 @@ export class ContextExecutor<TRuntimeSettings> {
     failure: RuntimeExecutionFailure,
     activationId: string,
     preOpenedStatusRunId?: string,
+    authFailureSnapshot?: WaitingInputSnapshotCapture,
   ): Promise<void> {
     const state = this.#requireState();
     const epoch = state.executionEpoch?.();
@@ -2313,6 +2403,96 @@ export class ContextExecutor<TRuntimeSettings> {
       failure,
     } as const;
     try {
+      // Settle authentication_required atomically in TeamHub using the exact
+      // visible input_id allowlist frozen before activation so out-of-order
+      // delayed PostgreSQL sequence commits, lock-wait coalescing, and HTTP
+      // replays never fail inputs invisible at activation start. Never fall
+      // back to an unbounded claim/fail loop when the boundary is unavailable
+      // or the endpoint is unsupported.
+      if (
+        failure.code === "authentication_required" &&
+        state.failUnavailableWaiting
+      ) {
+        if (authFailureSnapshot?.kind === "read_failed") {
+          this.#log(
+            "warn",
+            "runtime.activation.auth_failure_boundary_read_failed",
+            {
+              activationId,
+              failureCode: failure.code,
+              error: authFailureSnapshot.error,
+            },
+          );
+          await this.#host.retryAuthSettlementLater?.(
+            this,
+            "read_failed",
+            authFailureSnapshot.error,
+          );
+          return;
+        }
+        if (
+          !authFailureSnapshot ||
+          authFailureSnapshot.kind === "legacy_unsupported"
+        ) {
+          this.#log(
+            "warn",
+            "runtime.activation.auth_failure_settle_skipped_without_boundary",
+            { activationId, failureCode: failure.code },
+          );
+          const maxInputSequence =
+            authFailureSnapshot?.kind === "legacy_unsupported"
+              ? authFailureSnapshot.maxInputSequence
+              : undefined;
+          await this.#host.pauseUnsettledWaitingWork?.(this, {
+            ...(maxInputSequence !== undefined ? { maxInputSequence } : {}),
+          });
+          return;
+        }
+        if (authFailureSnapshot.waitingInputIds.length === 0) {
+          this.#log(
+            "warn",
+            "runtime.activation.auth_failure_settle_skipped_without_boundary",
+            { activationId, failureCode: failure.code },
+          );
+          if (state.hasPendingWork()) {
+            await this.#host.retryAuthSettlementLater?.(
+              this,
+              "stale_empty_snapshot",
+            );
+          }
+          return;
+        }
+        const settled = await state.failUnavailableWaiting({
+          minWaitMs: 0,
+          allowedInputIds: authFailureSnapshot.waitingInputIds,
+          error: terminal.error,
+          failure,
+          suspendIfEmpty: false,
+        });
+        if (settled === "unsupported") {
+          this.#log(
+            "warn",
+            "runtime.activation.auth_failure_settle_unsupported",
+            { activationId, failureCode: failure.code },
+          );
+          await this.#host.pauseUnsettledWaitingWork?.(this, {
+            waitingInputIds: authFailureSnapshot.waitingInputIds,
+            ...(authFailureSnapshot.maxInputSequence !== undefined
+              ? { maxInputSequence: authFailureSnapshot.maxInputSequence }
+              : {}),
+          });
+          return;
+        }
+        for (const runId of settled.failedRunIds) {
+          this.#log("info", "runtime.activation.queued_run_failed", {
+            activationId,
+            runId,
+            failureCode: failure.code,
+          });
+          this.#emitTurnTerminal(runId, terminal);
+        }
+        return;
+      }
       for (;;) {
         const claimed = await state.claimLocalRun();
         if (!claimed) return;
@@ -2784,6 +2964,29 @@ const requirePersistedSession = async (state: ContextRuntimeStatePort) => {
     );
   }
   return session;
+};
+
+const captureAuthBoundary = async (
+  state: ContextRuntimeStatePort,
+): Promise<WaitingInputSnapshotCapture | undefined> => {
+  if (state.captureWaitingInputSnapshot) {
+    try {
+      return await state.captureWaitingInputSnapshot();
+    } catch (error) {
+      return { kind: "read_failed", error };
+    }
+  }
+  if (state.captureWaitingInputIds) {
+    try {
+      const ids = await state.captureWaitingInputIds();
+      return ids === undefined
+        ? { kind: "legacy_unsupported" }
+        : { kind: "loaded", waitingInputIds: ids };
+    } catch (error) {
+      return { kind: "read_failed", error };
+    }
+  }
+  return undefined;
 };
 
 const configuredRuntimeName = (runtime: unknown): string => {

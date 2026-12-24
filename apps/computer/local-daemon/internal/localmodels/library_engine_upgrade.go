@@ -195,7 +195,12 @@ func (l *Library) applyEngineUpgradeOverlaysLocked(snapshot *wire.LocalModelsSna
 		if active == nil && !pending && notice == nil {
 			if model.EngineUpdate != nil {
 				cleaned := cloneEngineUpdate(model.EngineUpdate)
-				cleaned.UpgradeState = ""
+				// Terminal rolled_back/failed states are kit-reported facts
+				// (and crash auto-restart vetoes rely on them); only
+				// transient overlay states are cleared here.
+				if cleaned.UpgradeState != engineUpgradeStateRolledBack && cleaned.UpgradeState != engineUpgradeStateFailed {
+					cleaned.UpgradeState = ""
+				}
 				cleaned.Progress = nil
 				cleaned.Error = nil
 				cleaned.Deferred = nil

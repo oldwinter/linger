@@ -46,8 +46,8 @@ func (r *Runtime) dispatchWorkspaceAction(
 	}
 }
 
-func (r *Runtime) requireCompanionWorkspaceClient() (*api.Client, string, error) {
-	cl := r.store.Client()
+func (r *Runtime) requireCompanionWorkspaceClient(ctx context.Context) (*api.Client, string, error) {
+	cl := r.store.SessionFor(ctx).Client
 	if cl == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a desktop host")
 	}
@@ -66,7 +66,7 @@ func (r *Runtime) handleWorkspaceList(ctx context.Context) (any, string, error) 
 		}, "", nil
 	}
 
-	cl, code, err := r.requireCompanionWorkspaceClient()
+	cl, code, err := r.requireCompanionWorkspaceClient(ctx)
 	if err != nil {
 		return nil, code, err
 	}
@@ -110,7 +110,7 @@ func (r *Runtime) handleWorkspaceTree(ctx context.Context, payload json.RawMessa
 		return res, "", nil
 	}
 
-	cl, code, err := r.requireCompanionWorkspaceClient()
+	cl, code, err := r.requireCompanionWorkspaceClient(ctx)
 	if err != nil {
 		return nil, code, err
 	}
@@ -159,7 +159,7 @@ func (r *Runtime) handleWorkspaceFile(ctx context.Context, payload json.RawMessa
 		return res, "", nil
 	}
 
-	cl, code, err := r.requireCompanionWorkspaceClient()
+	cl, code, err := r.requireCompanionWorkspaceClient(ctx)
 	if err != nil {
 		return nil, code, err
 	}
@@ -201,7 +201,7 @@ func (r *Runtime) handleWorkspaceGit(ctx context.Context, payload json.RawMessag
 		return res, "", nil
 	}
 
-	cl, code, err := r.requireCompanionWorkspaceClient()
+	cl, code, err := r.requireCompanionWorkspaceClient(ctx)
 	if err != nil {
 		return nil, code, err
 	}

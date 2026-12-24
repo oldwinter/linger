@@ -561,6 +561,7 @@ export function TaskSidebar({
                     <MountedPanelTab
                       accountId={accountId}
                       sidebarOpen={open || tab.kind === "terminals"}
+                      terminalVisible={open && !hidden && !launcherOpen}
                       activeTabId={
                         tab.kind === "terminals" ? tabId : activeTabId
                       }
@@ -676,6 +677,7 @@ function usePanelKeyboardShortcuts({
 
 interface MountedPanelTabProps {
   sidebarOpen: boolean;
+  terminalVisible: boolean;
   activityRoomId?: string;
   accountId: string;
   activeTabId: string | null;
@@ -707,6 +709,7 @@ interface MountedPanelTabProps {
 
 function MountedPanelTab({
   sidebarOpen,
+  terminalVisible,
   activityRoomId,
   accountId,
   activeTabId,
@@ -875,6 +878,7 @@ function MountedPanelTab({
         <Suspense fallback={<PanelLoading label={t(m.loadingTerminals)} />}>
           <HerdrCoreRoomPanel
             accountId={accountId}
+            dialogOpen={terminalVisible}
             hidden={hidden || !sidebarOpen}
             roomId={roomId}
             tenantId={tenantId}

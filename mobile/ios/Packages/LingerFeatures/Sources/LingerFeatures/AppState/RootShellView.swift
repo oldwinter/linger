@@ -24,13 +24,6 @@ public struct RootShellView: View {
         TownColors.resolved(isDark: resolvedDark)
     }
 
-    private var visibleTabs: [RootTab] {
-        RootTab.visibleBottomTabs(
-            simpleMode: store.isSimpleMode,
-            active: store.activeTab
-        )
-    }
-
     private var showLockCover: Bool {
         store.lockController.isLocked || store.lockController.isPrivacyShieldVisible
     }
@@ -108,7 +101,7 @@ public struct RootShellView: View {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty || !store.workNavigationPath.isEmpty || !store.libraryNavigationPath.isEmpty || !store.moreNavigationPath.isEmpty ? 20 : 72)
+                .padding(.bottom, toastBottomInset)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -795,102 +788,92 @@ public struct RootShellView: View {
     }
     #endif
 
-    private var compactBottomBarShell: some View {
-        let hideBottomBar = (store.activeTab == .rooms && !store.chatNavigationPath.isEmpty)
+    private var primaryTab: HomeTab {
+        store.activeTab == .rooms ? store.homeTab : .more
+    }
+
+    private var hideBottomBar: Bool { (store.activeTab == .rooms && !store.chatNavigationPath.isEmpty)
             || (store.activeTab == .live && !store.liveNavigationPath.isEmpty)
             || (store.activeTab == .work && !store.workNavigationPath.isEmpty)
             || (store.activeTab == .library && !store.libraryNavigationPath.isEmpty)
             || (store.activeTab == .more && !store.moreNavigationPath.isEmpty)
-        return VStack(spacing: 0) {
+    }
+
+    private var toastBottomInset: CGFloat {
+        guard store.route != .connect, !hideBottomBar else { return 20 }
+        let bottomBar: CGFloat = horizontalSizeClass == .regular ? 0 : 54
+        let controls: CGFloat = store.activeTab == .rooms ? 64 : 0
+        return bottomBar + controls + 18
+    }
+
+    private var compactBottomBarShell: some View {
+        VStack(spacing: 0) {
             tabContent(for: store.activeTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-
             if !hideBottomBar {
-                TownHairline(color: colors.borderHairline)
-
+                Divider()
                 HStack(spacing: 0) {
-                    ForEach(visibleTabs) { tab in
-                        bottomBarButton(tab)
+                    let hub = store.hub
+                    ForEach(HomeTab.allCases) { tab in
+                        let count = badgeCount(tab, hub)
+                        let selected = tab == primaryTab
+                        Button { store.selectHome(tab) } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: tab.symbol)
+                                    .symbolVariant(selected && tab != .more ? .fill : .none)
+                                    .font(.system(size: 21, weight: .medium)).frame(height: 24)
+                                    .overlay(alignment: .topTrailing) {
+                                        if count > 0 {
+                                            HubCount(count: count).fixedSize().offset(x: 12, y: -5).accessibilityHidden(true)
+                                        }
+                                    }
+                                Text(TownL10n.string(tab.titleKey, language: store.languagePreference))
+                                    .font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75)
+                            }
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .frame(maxWidth: .infinity, minHeight: 49)
+                            .contentShape(Rectangle())
+                        }
+                        .foregroundStyle(selected ? colors.ink : colors.hubHint)
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityLabel(TownL10n.string(tab.titleKey, language: store.languagePreference))
+                        .accessibilityValue(count > 0 ? count.formatted() : "")
+                        .accessibilityIdentifier("home." + tab.rawValue)
                     }
-                }
-                .padding(.top, 6)
-                .padding(.bottom, 4)
-                .background(colors.dockGlass)
+                }.padding(.top, 5)
             }
-        }
-        .background(colors.canvasFlush.ignoresSafeArea())
+        }.background(colors.hubCanvas.ignoresSafeArea())
     }
 
     private var regularSplitShell: some View {
         NavigationSplitView {
-            List(visibleTabs, selection: Binding<RootTab?>(
-                get: { store.activeTab },
-                set: { if let next = $0 { store.selectTab(next) } }
+            List(HomeTab.allCases, selection: Binding<HomeTab?>(
+                get: { store.activeTab == .rooms || (store.activeTab == .more && store.moreSubPage == .home &&
+                    store.moreNavigationPath.isEmpty) ? primaryTab : nil },
+                set: { if let next = $0 { store.selectHome(next) } }
             )) { tab in
-                HStack(spacing: 10) {
-                    TownIcon(tab.icon, size: 18, tint: store.activeTab == tab ? colors.ink : colors.inkMuted)
-                    Text(tab.title(language: store.languagePreference, simpleMode: store.isSimpleMode))
-                        .font(TownTypography.rowTitle)
-                        .foregroundStyle(colors.ink)
-                    Spacer()
-                    if let badge = badgeCount(for: tab), badge > 0 {
-                        Text("\(badge)")
-                            .font(TownTypography.badge)
-                            .monospacedDigit()
-                            .foregroundStyle(colors.onFill)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(colors.unread))
-                    }
-                }
-                .tag(tab)
-            }
-            .navigationTitle("LingerX")
+                Label(TownL10n.string(tab.titleKey, language: store.languagePreference), systemImage: tab.symbol)
+                    .badge(badgeCount(tab, store.hub)).tag(tab)
+            }.navigationTitle("LingerX")
         } detail: {
             tabContent(for: store.activeTab)
         }
     }
 
-    private func bottomBarButton(_ tab: RootTab) -> some View {
-        let selected = store.activeTab == tab
-        let badge = badgeCount(for: tab)
-        let label = tab.title(language: store.languagePreference, simpleMode: store.isSimpleMode)
-
-        return Button {
-            store.selectTab(tab)
-        } label: {
-            VStack(spacing: 3) {
-                ZStack(alignment: .topTrailing) {
-                    TownIcon(tab.icon, size: 22, tint: selected ? colors.ink : colors.inkMuted)
-                    if let badge, badge > 0 {
-                        Text(badge > 99 ? "99+" : "\(badge)")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(colors.onFill)
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(colors.unread))
-                            .offset(x: 10, y: -4)
-                    }
-                }
-                Text(label)
-                    .font(TownTypography.navLabel)
-                    .foregroundStyle(selected ? colors.ink : colors.inkMuted)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 48)
-            .contentShape(Rectangle())
+    private func badgeCount(_ tab: HomeTab, _ hub: BotHub) -> Int {
+        switch tab {
+        case .bots: hub.waitingBots.count
+        case .activity: hub.unread
+        default: 0
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
     }
 
     @ViewBuilder
     private func tabContent(for tab: RootTab) -> some View {
         switch tab {
         case .rooms:
-            RoomsShellView(store: store)
+            RoomsShellView(store: store).id(store.hubGeneration)
         case .live:
             LiveShellView(store: store)
         case .work:
@@ -906,22 +889,6 @@ public struct RootShellView: View {
             }
         case .more:
             MoreShellView(store: store)
-        }
-    }
-
-    private func badgeCount(for tab: RootTab) -> Int? {
-        switch tab {
-        case .rooms:
-            let total = Int(store.core.unreadRoomTotal)
-            return total > 0 ? total : nil
-        case .live:
-            let pending = store.totalPendingCount
-            return pending > 0 ? pending : nil
-        case .work:
-            let active = store.workActiveBadgeCount
-            return active > 0 ? active : nil
-        default:
-            return nil
         }
     }
 }

@@ -225,6 +225,7 @@ interface MessageTimelineProps {
   focusedMessageHighlight?: string | null;
   focusedMessageNonce?: number | null;
   linkedSourceHighlight?: string | null;
+  linkedSourceNonce?: number | null;
   /** Index of the first unread Message; the divider renders above it. */
   unreadDividerIndex?: number;
   unreadDividerRef?: RefObject<HTMLDivElement | null>;
@@ -300,6 +301,7 @@ export function MessageTimeline({
   focusedMessageHighlight,
   focusedMessageNonce,
   linkedSourceHighlight,
+  linkedSourceNonce,
   unreadDividerIndex,
   unreadDividerRef,
   workItems = EMPTY_WORK_ITEMS,
@@ -820,7 +822,11 @@ export function MessageTimeline({
           documentTitles={referenceTitles}
           documentMetadata={documentMetadata}
           focusHighlight={linkedSourceHighlight}
-          focusNonce={focusedMessageNonce}
+          focusNonce={
+            linkedSourceNonce !== undefined
+              ? linkedSourceNonce
+              : focusedMessageNonce
+          }
           loadingDocumentIds={loadingDocumentIds}
           linkedSource={linkedSource}
           messageFilePreview={messageFilePreview}
@@ -1088,26 +1094,31 @@ export function MessageTimeline({
                       </time>
                     </div>
                   ) : null}
-                  <PendingMessageRow
-                    actorId={currentActorId}
-                    actorName={
-                      actorDisplayNames[currentActorId ?? ""] ??
-                      t(commonMessages.you)
-                    }
-                    directAgentPeer={directAgentPeer}
-                    hasReply={hasReplyAction}
-                    startsGroup={
-                      hasLeadingNotices ||
-                      startsConversation ||
-                      !!before ||
-                      (index === 0 && startsOwnGroup)
-                    }
-                    message={message}
-                    onCancel={onCancel}
-                    onOpenProfile={onOpenProfile}
-                    onRestoreToDraft={onRestoreToDraft}
-                    onRetry={onRetry}
-                  />
+                  <div
+                    className="contents"
+                    data-pending-client-id={message.clientId}
+                  >
+                    <PendingMessageRow
+                      actorId={currentActorId}
+                      actorName={
+                        actorDisplayNames[currentActorId ?? ""] ??
+                        t(commonMessages.you)
+                      }
+                      directAgentPeer={directAgentPeer}
+                      hasReply={hasReplyAction}
+                      startsGroup={
+                        hasLeadingNotices ||
+                        startsConversation ||
+                        !!before ||
+                        (index === 0 && startsOwnGroup)
+                      }
+                      message={message}
+                      onCancel={onCancel}
+                      onOpenProfile={onOpenProfile}
+                      onRestoreToDraft={onRestoreToDraft}
+                      onRetry={onRetry}
+                    />
+                  </div>
                 </Fragment>
               );
             })}

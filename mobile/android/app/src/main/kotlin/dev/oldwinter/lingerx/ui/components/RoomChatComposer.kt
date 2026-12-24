@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -88,8 +89,9 @@ fun rememberRoomContextTelemetry(
                 put("room_id", detail.roomId)
             }
         }
+        val visit = CoreBridge.capture("rooms.contextTelemetry") ?: return@LaunchedEffect
         val fetched = withContext(Dispatchers.IO) {
-            val resp = CoreBridge.dispatch("rooms.contextTelemetry", payload)
+            val resp = CoreBridge.dispatch(visit, "rooms.contextTelemetry", payload)
             if (resp.ok && resp.data != null) {
                 runCatching {
                     CoreBridgeJson.decodeFromJsonElement<RoomContextTelemetryResponseDto>(resp.data)
@@ -98,7 +100,7 @@ fun rememberRoomContextTelemetry(
                 null
             }
         }
-        if (fetched != null) {
+        if (fetched != null && CoreBridge.current(visit, "rooms.contextTelemetry")) {
             items = if (fetched.supported) fetched.items else emptyList()
         }
     }
@@ -151,10 +153,12 @@ fun DesktopMinimalComposer(
     contextGauge: ContextGaugePresentation? = null,
     onOpenContextSheet: (() -> Unit)? = null,
     focusRequester: FocusRequester? = null,
+    onStop: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier = modifier.fillMaxWidth().background(colors.muted, RoundedCornerShape(26.dp))
+        .padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
         ComposerCircleButton(
             iconRes = R.drawable.ic_town_plus,
             contentDescription = stringResource(R.string.chat_attach_a11y),
@@ -165,10 +169,7 @@ fun DesktopMinimalComposer(
         Box(
             modifier = Modifier.weight(1f)
                 .heightIn(min = TownTheme.spacing.touchTarget)
-                .clip(TownTheme.shapes.composer)
-                .background(colors.muted)
-                .border(0.5.dp, colors.borderHairline, TownTheme.shapes.composer)
-                .padding(horizontal = 13.dp),
+                .padding(horizontal = 6.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             if (draft.isEmpty()) {
@@ -213,9 +214,13 @@ fun DesktopMinimalComposer(
             )
         }
 
+        if (onStop != null) {
+            ComposerCircleButton(R.drawable.ic_town_stop, stringResource(R.string.bot_stop),
+                colors.ink, colors.canvasChat, onStop)
+        }
         Box(
             modifier = Modifier
-                .size(TownTheme.spacing.touchTarget)
+                .size(48.dp)
                 .clip(CircleShape)
                 .clickable(role = Role.Button) {
                     haptics?.tick()
@@ -227,7 +232,7 @@ fun DesktopMinimalComposer(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
-                    .background(if (canSend) colors.ink else colors.voiceAction),
+                    .background(if (canSend) Color(0xFF176EE7) else colors.muted),
                 contentAlignment = Alignment.Center,
             ) {
                 AnimatedContent(
@@ -239,12 +244,12 @@ fun DesktopMinimalComposer(
                     label = "composer_primary_action",
                 ) { sending ->
                     TownIcon(
-                        resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_waveform,
+                        resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_mic,
                         contentDescription = stringResource(
                             if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
                         ),
                         size = 17.dp,
-                        tint = if (sending) colors.onPrimary else Color(0xFF221513),
+                        tint = if (sending) Color.White else colors.ink,
                     )
                 }
             }
@@ -263,7 +268,7 @@ private fun ComposerCircleButton(
     val haptics = TownTheme.haptics
     Box(
         modifier = Modifier
-            .size(TownTheme.spacing.touchTarget)
+            .size(48.dp)
             .clip(CircleShape)
             .clickable(role = Role.Button) {
                 haptics?.tick()

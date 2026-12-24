@@ -30,11 +30,13 @@ import {
 import {
   formatReleaseDuration,
   resolveAtlasReleaseVideo,
+  resolveAtlasReleaseVideoAvailability,
+  type AtlasReleaseVideoAvailability,
   type AtlasReleaseVideoEntry,
 } from "./evolution-release-videos";
 import {
   evolutionReleaseVideoMessages as vm,
-  getReleaseVideoMessages,
+  getReleaseVideoCopy,
 } from "./evolution-release-videos.messages";
 
 export interface MilestoneTick {
@@ -73,7 +75,7 @@ export function buildSpineTicks(
   }
 
   const startX = 122;
-  const endX = 782;
+  const endX = 838;
   const step = items.length > 1 ? (endX - startX) / (items.length - 1) : 0;
   return items.map((item, index) => ({
     ...item,
@@ -82,7 +84,7 @@ export function buildSpineTicks(
 }
 
 const UPSTREAM_SYNC_TICK_X = [
-  168, 214, 260, 306, 352, 398, 444, 490, 536, 582, 628, 674, 720, 766,
+  168, 214, 260, 306, 352, 398, 444, 490, 536, 582, 628, 674, 720, 766, 812,
 ];
 
 function handleSvgButtonKeyDown(
@@ -136,7 +138,7 @@ export function EvolutionGenesisStrip({
 }: EvolutionGenesisStripProps) {
   const t = useT();
   const spineTicks = buildSpineTicks(currentVersionTag);
-  const lastSpineX = spineTicks[spineTicks.length - 1]?.x ?? 782;
+  const lastSpineX = spineTicks[spineTicks.length - 1]?.x ?? 838;
   const progressPercent =
     totalLandedCount > 0
       ? Math.round((awakenedCount / totalLandedCount) * 100)
@@ -237,7 +239,7 @@ export function EvolutionGenesisStrip({
               aria-label={t(m.genesisOriginLabel)}
               className="h-[100px] w-full min-w-[780px] select-none"
               preserveAspectRatio="xMidYMid meet"
-              viewBox="0 0 900 100"
+              viewBox="0 0 960 100"
             >
               {/* Upstream baseline reference rail */}
               <line
@@ -313,7 +315,7 @@ export function EvolutionGenesisStrip({
                     height="48"
                     rx="6"
                     width="56"
-                    x="836"
+                    x="894"
                     y="46"
                   />
                   <line
@@ -322,18 +324,18 @@ export function EvolutionGenesisStrip({
                     strokeOpacity="0.7"
                     strokeWidth="1.5"
                     x1={lastSpineX + 6}
-                    x2="860"
+                    x2="918"
                     y1="64"
                     y2="64"
                   />
                   <circle
                     className="fill-transparent transition-opacity group-hover:fill-(--app-ink)/10 group-focus-visible:fill-(--app-ink)/15"
-                    cx="866"
+                    cx="924"
                     cy="64"
                     r="14"
                   />
                   <circle
-                    cx="866"
+                    cx="924"
                     cy="64"
                     fill="var(--app-surface)"
                     r={activeEpochId === "horizon" ? "5.5" : "4.5"}
@@ -356,7 +358,7 @@ export function EvolutionGenesisStrip({
                     fontSize="10.5"
                     fontWeight={activeEpochId === "horizon" ? "600" : "400"}
                     textAnchor="end"
-                    x="888"
+                    x="948"
                     y="86"
                   >
                     {t(m.genesisHorizonLabel)}
@@ -380,10 +382,19 @@ export function EvolutionGenesisStrip({
                 const videoEntry = resolveAtlasReleaseVideo(
                   tick.versionMatch ?? tick.label,
                 );
-                const isVideoReady = videoEntry?.status === "ready";
-                const isVideoUpcoming = videoEntry?.status === "upcoming";
+                const videoAvailability = videoEntry
+                  ? resolveAtlasReleaseVideoAvailability(
+                      videoEntry,
+                      releaseCacheByVersion,
+                    )
+                  : null;
+                const isVideoReady = videoAvailability === "ready";
+                const isVideoUpcoming = videoAvailability === "upcoming";
+                const isVideoUpdateRequired =
+                  videoAvailability === "daemon_update_required";
                 const isVideoCached = Boolean(
                   videoEntry &&
+                  isVideoReady &&
                   releaseCacheByVersion?.[videoEntry.version]?.videoCached,
                 );
                 const videoHovered =
@@ -477,23 +488,39 @@ export function EvolutionGenesisStrip({
                       </g>
                     ) : null}
 
-                    {/* Ultra-quiet muted indicator for upcoming release slots */}
-                    {videoEntry && isVideoUpcoming ? (
+                    {/* Ultra-quiet muted indicator for upcoming or daemon-update-required release slots */}
+                    {videoEntry &&
+                    (isVideoUpcoming || isVideoUpdateRequired) ? (
                       <g
-                        aria-label={t(vm.tickUpcomingAria, {
-                          version: videoEntry.version,
-                        })}
+                        aria-label={t(
+                          isVideoUpdateRequired
+                            ? vm.tickUpdateRequiredAria
+                            : vm.tickUpcomingAria,
+                          {
+                            version: videoEntry.version,
+                          },
+                        )}
                         className="cursor-default outline-none"
-                        data-testid={`evolution-spine-video-upcoming-${videoEntry.version}`}
+                        data-availability={videoAvailability ?? undefined}
+                        data-testid={
+                          isVideoUpdateRequired
+                            ? `evolution-spine-video-update-required-${videoEntry.version}`
+                            : `evolution-spine-video-upcoming-${videoEntry.version}`
+                        }
                         onMouseEnter={() =>
                           openHoverPreview(tick.x, videoEntry)
                         }
                         onMouseLeave={scheduleHoverClose}
                       >
                         <title>
-                          {t(vm.tickUpcomingAria, {
-                            version: videoEntry.version,
-                          })}
+                          {t(
+                            isVideoUpdateRequired
+                              ? vm.tickUpdateRequiredAria
+                              : vm.tickUpcomingAria,
+                            {
+                              version: videoEntry.version,
+                            },
+                          )}
                         </title>
                         <rect
                           fill="transparent"
@@ -508,9 +535,15 @@ export function EvolutionGenesisStrip({
                           cy="38"
                           fill="transparent"
                           r="5.5"
-                          stroke="var(--app-muted)"
+                          stroke={
+                            isVideoUpdateRequired
+                              ? "#F59E0B"
+                              : "var(--app-muted)"
+                          }
                           strokeDasharray="2 2"
-                          strokeOpacity="0.65"
+                          strokeOpacity={
+                            isVideoUpdateRequired ? "0.85" : "0.65"
+                          }
                           strokeWidth="1"
                         />
                       </g>
@@ -627,27 +660,38 @@ export function EvolutionGenesisStrip({
           </div>
 
           {/* Compact hover preview popover for release films */}
-          {hoveredPreview ? (
-            <SpineVideoPreviewPopover
-              cached={Boolean(
-                releaseCacheByVersion?.[hoveredPreview.entry.version]
-                  ?.videoCached,
-              )}
-              entry={hoveredPreview.entry}
-              onMouseEnter={cancelPendingHoverClose}
-              onMouseLeave={scheduleHoverClose}
-              onWatch={
-                hoveredPreview.entry.status === "ready" && onOpenReleaseVideo
-                  ? () => {
-                      const targetVersion = hoveredPreview.entry.version;
-                      setHoveredPreview(null);
-                      onOpenReleaseVideo(targetVersion);
+          {hoveredPreview
+            ? (() => {
+                const hoveredAvailability =
+                  resolveAtlasReleaseVideoAvailability(
+                    hoveredPreview.entry,
+                    releaseCacheByVersion,
+                  );
+                return (
+                  <SpineVideoPreviewPopover
+                    availability={hoveredAvailability}
+                    cached={Boolean(
+                      hoveredAvailability === "ready" &&
+                      releaseCacheByVersion?.[hoveredPreview.entry.version]
+                        ?.videoCached,
+                    )}
+                    entry={hoveredPreview.entry}
+                    onMouseEnter={cancelPendingHoverClose}
+                    onMouseLeave={scheduleHoverClose}
+                    onWatch={
+                      hoveredAvailability === "ready" && onOpenReleaseVideo
+                        ? () => {
+                            const targetVersion = hoveredPreview.entry.version;
+                            setHoveredPreview(null);
+                            onOpenReleaseVideo(targetVersion);
+                          }
+                        : undefined
                     }
-                  : undefined
-              }
-              tickX={hoveredPreview.tickX}
-            />
-          ) : null}
+                    tickX={hoveredPreview.tickX}
+                  />
+                );
+              })()
+            : null}
 
           {/* Interactive epoch quick-jump strip */}
           <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
@@ -758,6 +802,7 @@ function TelemetryMetric({
 function SpineVideoPreviewPopover({
   tickX,
   entry,
+  availability,
   cached,
   onWatch,
   onMouseEnter,
@@ -765,23 +810,31 @@ function SpineVideoPreviewPopover({
 }: {
   readonly tickX: number;
   readonly entry: AtlasReleaseVideoEntry;
+  readonly availability: AtlasReleaseVideoAvailability;
   readonly cached: boolean;
   readonly onWatch?: () => void;
   readonly onMouseEnter: () => void;
   readonly onMouseLeave: () => void;
 }) {
   const t = useT();
-  const msgs = getReleaseVideoMessages(entry.version);
+  const copy = getReleaseVideoCopy(entry.version, t);
   const baselineLabel =
     entry.baselineVersion === "edc9f5de"
       ? t(vm.baselineUpstreamFork)
       : entry.baselineVersion;
-  const clampedPercent = Math.min(Math.max((tickX / 900) * 100, 18), 82);
-  const isReady = entry.status === "ready";
+  const clampedPercent = Math.min(Math.max((tickX / 960) * 100, 18), 82);
+  const isReady = availability === "ready";
+  const isUpdateRequired = availability === "daemon_update_required";
+  const detail = isReady
+    ? copy.subtitle
+    : isUpdateRequired
+      ? t(vm.hoverUpdateRequiredNote)
+      : t(vm.hoverUpcomingNote);
 
   return (
     <div
-      className="absolute top-[98px] z-40 w-72 max-w-[calc(100%-16px)] -translate-x-1/2 overflow-hidden rounded-xl border border-app-border-strong bg-popover text-foreground shadow-lg"
+      className="absolute top-[98px] z-50 w-72 max-w-[calc(100%-16px)] -translate-x-1/2 overflow-hidden rounded-xl border border-app-border-strong bg-popover text-foreground shadow-lg"
+      data-availability={availability}
       data-testid="evolution-spine-video-preview"
       data-version={entry.version}
       onMouseEnter={onMouseEnter}
@@ -820,11 +873,13 @@ function SpineVideoPreviewPopover({
 
         <div className="space-y-0.5">
           <p className="text-xs font-semibold text-foreground">
-            {t(msgs.motif)}
+            {copy.heading}
           </p>
-          <p className="line-clamp-1 text-[11px] text-muted-foreground">
-            {isReady ? t(msgs.title) : t(vm.hoverUpcomingNote)}
-          </p>
+          {detail ? (
+            <p className="line-clamp-2 text-[11px] text-muted-foreground">
+              {detail}
+            </p>
+          ) : null}
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -833,19 +888,23 @@ function SpineVideoPreviewPopover({
               aria-hidden="true"
               className="size-1.5 shrink-0 rounded-full"
               style={{
-                backgroundColor: !isReady
-                  ? "var(--app-muted)"
-                  : cached
-                    ? "#34D399"
-                    : entry.accentHex,
+                backgroundColor: isUpdateRequired
+                  ? "#F59E0B"
+                  : !isReady
+                    ? "var(--app-muted)"
+                    : cached
+                      ? "#34D399"
+                      : entry.accentHex,
               }}
             />
             <span className="truncate">
-              {!isReady
-                ? t(vm.hoverUpcomingBadge)
-                : cached
-                  ? t(vm.hoverCachedBadge)
-                  : t(vm.hoverOnDemandBadge)}
+              {isUpdateRequired
+                ? t(vm.hoverUpdateRequiredBadge)
+                : !isReady
+                  ? t(vm.hoverUpcomingBadge)
+                  : cached
+                    ? t(vm.hoverCachedBadge)
+                    : t(vm.hoverOnDemandBadge)}
             </span>
           </span>
 

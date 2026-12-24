@@ -112,9 +112,10 @@ internal fun ConnectionAuthBody(
             return@LaunchedEffect
         }
         if (!pending) return@LaunchedEffect
+        val visit = CoreBridge.capture("settings.integrations.get") ?: return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
-                val resp = CoreBridge.dispatch("settings.integrations.get", null)
+                val resp = CoreBridge.dispatch(visit, "settings.integrations.get", null)
                 if (resp.ok && resp.data != null) {
                     CoreBridgeJson.decodeFromJsonElement<SettingsIntegrationsResponseDto>(resp.data).connections
                 } else {

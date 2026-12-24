@@ -23,7 +23,7 @@ export function AnotherMeArrivedBanner({
   return (
     <aside
       aria-label={t(m.anotherMeArrived)}
-      className="fixed right-6 bottom-6 z-20 flex w-[min(20rem,calc(100vw-2rem))] items-start gap-3 rounded-2xl border border-border bg-card p-3.5 shadow-lg max-md:top-14 max-md:right-3 max-md:bottom-auto max-md:left-3 max-md:w-auto"
+      className="flex min-w-0 shrink-0 items-center gap-3 border-t border-app-border bg-app-surface px-3 py-2"
     >
       <ActorAvatar
         actorId={arrival.actorId}
@@ -35,13 +35,13 @@ export function AnotherMeArrivedBanner({
         <p className="truncate text-sm font-medium text-foreground">
           {arrival.name}
         </p>
-        <p className="mt-1 line-clamp-3 text-sm text-muted-foreground">
+        <p className="line-clamp-3 text-sm wrap-anywhere text-muted-foreground">
           {arrival.text}
         </p>
-        <Button className="mt-2" onClick={onOpen} size="compact" type="button">
-          {t(commonMessages.open)}
-        </Button>
       </div>
+      <Button onClick={onOpen} size="compact" type="button">
+        {t(commonMessages.open)}
+      </Button>
       <button
         aria-label={t(m.dismiss)}
         className="flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"

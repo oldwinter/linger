@@ -6,12 +6,17 @@ export const evolutionReleaseVideoMessages = defineMessages(
     // Spine tick micro-badge & hover preview
     tickWatchAria: "Watch {version} release film ({duration})",
     tickUpcomingAria: "{version} release film in production",
+    tickUpdateRequiredAria:
+      "{version} release film requires updating local service",
     hoverWatchCta: "Watch release film",
     hoverCachedBadge: "Cached locally · Offline ready",
     hoverOnDemandBadge: "Streams on demand · Cached after play",
     hoverUpcomingBadge: "Release film in production",
     hoverUpcomingNote:
       "Will appear here once the final cut passes review and publishes.",
+    hoverUpdateRequiredBadge: "Local service update required",
+    hoverUpdateRequiredNote:
+      "Update and restart your local service to watch this release film.",
     hoverBaselineSpan: "{baseline} → {version}",
     baselineUpstreamFork: "Upstream fork",
 
@@ -21,6 +26,9 @@ export const evolutionReleaseVideoMessages = defineMessages(
     inspectorCachedHint: "Cached locally",
     inspectorUpcomingTitle: "{version} release film in production",
     inspectorUpcomingHint: "Ready slot · Switches live once published",
+    inspectorUpdateRequiredBadge: "Update required",
+    inspectorUpdateRequiredHint:
+      "Update and restart local service to stream and cache {version}.",
 
     // Release Theater Modal chrome
     theaterDialogAria: "{version} release film theater",
@@ -28,6 +36,8 @@ export const evolutionReleaseVideoMessages = defineMessages(
     theaterSpanLabel: "{baseline} → {version}",
     theaterStatusCached: "Cached locally · Offline playable",
     theaterStatusAirGappedBlocked: "Air-Gapped Mode · Not cached",
+    theaterStatusDaemonUpdateRequired: "Local service update required",
+    theaterStatusUnavailable: "Unavailable on local gateway",
     theaterStatusOnDemandDaemon:
       "Fetches on demand from R2 · Logged in Network Activity",
     theaterStatusOnDemandWeb: "Streams on demand from public R2",
@@ -43,10 +53,16 @@ export const evolutionReleaseVideoMessages = defineMessages(
     theaterClearCacheDone: "Cleared {size} of cached release films",
     theaterClearCacheConfirm: "Clear {size}?",
 
-    // Graceful fallback surfaces (Air-Gapped uncached / unconfigured / error)
+    // Graceful fallback surfaces (Air-Gapped uncached / daemon update / unavailable / unconfigured / error)
     fallbackAirGappedTitle: "Offline in Air-Gapped Mode",
     fallbackAirGappedDescription:
       "Air-Gapped Mode blocks outbound fetches with 0 B sent. This release film is not cached locally yet—versions already played remain playable offline.",
+    fallbackDaemonUpdateTitle: "Update local service to watch {version}",
+    fallbackDaemonUpdateDescription:
+      "This release film is live, but your running local service still carries an older catalog. Update and restart LingerX local service to stream and cache it through the local gateway.",
+    fallbackUnavailableTitle: "{version} release film is currently unavailable",
+    fallbackUnavailableDescription:
+      "The local media gateway reported this release film as unavailable (HTTP 404). Update your local service if you recently upgraded Web, or check again later.",
     fallbackUnconfiguredTitle: "Release film metadata preview",
     fallbackUnconfiguredDescription:
       "The public Cloudflare R2 media host is not configured for this environment yet. Set LINGERX_ATLAS_VIDEO_BASE_URL or publish the R2 bucket to stream on demand.",
@@ -56,8 +72,10 @@ export const evolutionReleaseVideoMessages = defineMessages(
     fallbackIntegrityError:
       "SHA-256 verification failed for the downloaded file. Nothing was cached.",
     fallbackKeyHighlightsLabel: "Release highlights",
+    fallbackSummaryExpand: "Show full summary",
+    fallbackSummaryCollapse: "Show less",
 
-    // 12 Version Metadata Sets (Title / Visual Motif / Summary)
+    // 13 Version Metadata Sets (Title / Visual Motif / Summary)
     release_v0_1_0_title: "Birth of the Fork · Local Roots",
     release_v0_1_0_motif: "Embossed Dossier & Cross-Screen Seal",
     release_v0_1_0_summary:
@@ -104,9 +122,8 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "56 PRs launching Open Kitchen live browser takeover, Teach-a-Task (/teach), Fill-Not-Reveal Credential Vault with SHA-256 hash locks, Telegram Wave 1A, WebGL split terminals, and Plan A slim releases.",
 
     release_v0_10_0_title: "Resource Manager, Native Wrapped & Discord",
-    release_v0_10_0_motif: "Production Cut Pending",
     release_v0_10_0_summary:
-      "Ships Phase 2 Resource Manager, native 5-act Wrapped, async Crew diagnosis, and Discord personal IM channel. Release showcase film is currently in production.",
+      "Ships Phase 2 Resource Manager, native 5-act Wrapped, async Crew diagnosis, and Discord personal IM channel.",
 
     release_v0_11_0_title:
       "Native Swift iOS Parity, Feishu & Slack Channels & Atlas Theater",
@@ -119,31 +136,36 @@ export const evolutionReleaseVideoMessages = defineMessages(
     release_v0_12_0_motif: "The Continuous Signal Tape & Archival Folio",
     release_v0_12_0_summary:
       "Connects local voice and images into traceable desktop outputs: Local Models Hub with Kokoro v1.1, Qwen3-TTS, FunASR Nano, Qwen3-ASR, ONNX embeddings/reranker, PP-OCRv6, and dual-lane background queues; in-place Live Center popovers with voice dictation and pin/box annotation; per-reply inference telemetry and one-click code downloads; all 9 IM channels in the Another Me side-chat tree; visible ~/LingerX/Assistants/ folders and unified Storage & Files; and low-memory Gateway Mode with native DeepSeek Harness.",
+
+    release_v0_13_0_title:
+      "Multimodal Models Tuning, DeepSeek Extensions, 3s Human Yield & Inline Markdown",
+    release_v0_13_0_motif: "The Yielding Halo: Shared-Desk Choreography",
+    release_v0_13_0_summary:
+      "Pairs local multimodal power with calm human control: custom models, Silero VAD, hardware-fit filters, inline quantization, redacted engine logs, and gateway timings; isolated DeepSeek Extensions with streaming bridge and read-only Look Around; 3-second human yield in Computer Use; WYSIWYG Markdown editing; local-first read aloud; and one-click continue.",
   },
 );
 
-export interface ReleaseVideoMessageBundle {
-  readonly title: Message;
-  readonly motif: Message;
-  readonly summary: Message;
-}
-
-export function getReleaseVideoMessages(
+export function getReleaseVideoCopy(
   version: string,
-): ReleaseVideoMessageBundle {
+  t: (message: Message<string>) => string,
+) {
   const keyPrefix = `release_${version.replaceAll(".", "_")}`;
   const table = evolutionReleaseVideoMessages as Readonly<
-    Record<string, Message>
+    Record<string, Message<string> | undefined>
   >;
+  function text(field: "title" | "motif" | "summary") {
+    const message = table[`${keyPrefix}_${field}`];
+    return message ? t(message).trim() : "";
+  }
+
+  // A film can ship without a named visual motif. Only availability determines status.
+  const motif = text("motif");
+  const title = text("title");
   return {
-    title:
-      table[`${keyPrefix}_title`] ??
-      evolutionReleaseVideoMessages.inspectorCardEyebrow,
-    motif:
-      table[`${keyPrefix}_motif`] ??
-      evolutionReleaseVideoMessages.inspectorCardEyebrow,
-    summary:
-      table[`${keyPrefix}_summary`] ??
-      evolutionReleaseVideoMessages.inspectorCardEyebrow,
+    heading:
+      motif || title || t(evolutionReleaseVideoMessages.inspectorCardEyebrow),
+    subtitle: motif ? title : "",
+    title,
+    summary: text("summary"),
   };
 }

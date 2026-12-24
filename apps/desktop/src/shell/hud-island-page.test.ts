@@ -883,6 +883,58 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     expect(pills[1]?.dataset.selected).toBe("true");
   });
 
+  it("keeps the World Radio clock intact when the city or station overflows (#2094)", async () => {
+    const hud = mountHudIsland();
+    await Promise.resolve();
+    const primary = document.getElementById("pill-primary")!;
+    const update = (city: string, localTime: string) =>
+      hud.pushState(
+        defaultSnapshot({
+          worldRadio: {
+            enabled: true,
+            playing: false,
+            buffering: true,
+            muted: false,
+            sourceMode: "world-radio",
+            airGapped: false,
+            stationId: "sample",
+            stationName: "Sample FM",
+            countryCode: "AU",
+            city,
+            localTime,
+          },
+        }),
+      );
+
+    for (const time of ["10:32", "≈10:32"]) {
+      update("New South Wales", time);
+      const clock = primary.querySelector(
+        ".radio-pill-location > .radio-pill-clock",
+      );
+      expect(clock?.textContent?.trim()).toBe(time);
+      expect(
+        primary.querySelector(".radio-pill-line")?.getAttribute("title"),
+      ).toBe(`New South Wales ${time} · Sample FM`);
+    }
+    expect(rawPage).toMatch(/\.radio-pill-location\s*\{[^}]*display:\s*flex/u);
+    expect(rawPage).toMatch(/\.radio-pill-clock\s*\{[^}]*flex:\s*none/u);
+    expect(rawPage).toMatch(
+      /\.radio-pill-city[^{]*\{[^}]*text-overflow:\s*ellipsis/u,
+    );
+
+    update("Australia", "");
+    expect(primary.querySelector(".radio-pill-clock")).toBeNull();
+    expect(primary.textContent).toBe("Australia · Sample FM");
+    update("", "10:32");
+    expect(primary.textContent).toBe("10:32 · Sample FM");
+    update("", "");
+    expect(primary.textContent).toBe("Sample FM");
+
+    hud.pushState(defaultSnapshot());
+    expect(primary.textContent).toBe("Online · Idle");
+    expect(primary.querySelector(".radio-pill-line")).toBeNull();
+  });
+
   it("renders Raycast Braun World Radio pill, hover-expanded mini-card, flat paused wave, recall pulse, and preserves priority over radio", async () => {
     vi.useFakeTimers();
     // Aesthetic tokens: hairline borders & zero purple gradients.

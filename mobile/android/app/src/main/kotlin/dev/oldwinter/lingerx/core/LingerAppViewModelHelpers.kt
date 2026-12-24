@@ -18,10 +18,10 @@ fun LingerAppViewModel.openHelpers() {
     helpers.loadHelpers(refresh = false)
 }
 
-fun LingerAppViewModel.openHelperDetail(helperId: String, fromArchived: Boolean = false) {
+fun LingerAppViewModel.openHelperDetail(helperId: String, fromArchived: Boolean = false, returnRoute: AppRoute? = null) {
     val clean = helperId.trim()
     if (clean.isEmpty()) return
-    setRoute(AppRoute.HelperDetail(helperId = clean, fromArchived = fromArchived))
+    setRoute(AppRoute.HelperDetail(helperId = clean, fromArchived = fromArchived, returnRoute = returnRoute))
     helpers.loadDetail(clean, refresh = false)
 }
 
@@ -49,7 +49,7 @@ internal fun LingerAppViewModel.routeDeepLinkUri(uri: String) {
 
 internal fun LingerAppViewModel.navigateBackFromHelpersRoute(route: AppRoute): Boolean = when (route) {
     is AppRoute.HelperDetail -> {
-        setRoute(if (route.fromArchived) AppRoute.ArchivedHelpers else AppRoute.Helpers)
+        setRoute(route.returnRoute ?: if (route.fromArchived) AppRoute.ArchivedHelpers else AppRoute.Helpers)
         true
     }
     is AppRoute.ArchivedHelpers -> {
@@ -57,7 +57,7 @@ internal fun LingerAppViewModel.navigateBackFromHelpersRoute(route: AppRoute): B
         true
     }
     is AppRoute.Helpers -> {
-        setRoute(AppRoute.Main(RootTab.ROOMS))
+        selectTab(RootTab.MORE)
         true
     }
     else -> false
@@ -74,6 +74,7 @@ fun LingerAppViewModel.enablePushAlertsAfterPermission(enabledToast: String = ""
         return
     }
     val hostId = snapshot.core.activeHost?.id.orEmpty()
+    val visit = CoreBridge.capture("push.configure") ?: return
     viewModelScope.launch(Dispatchers.IO) {
         val payload = buildJsonObject {
             if (hostId.isNotBlank()) put("host_id", hostId)
@@ -82,7 +83,7 @@ fun LingerAppViewModel.enablePushAlertsAfterPermission(enabledToast: String = ""
             put("decisions", true)
             put("when_active", false)
         }
-        val resp = CoreBridge.dispatch("push.configure", payload)
+        val resp = CoreBridge.dispatch(visit, "push.configure", payload)
         withContext(Dispatchers.Main) {
             refreshSettingsScope()
             if (resp.ok && enabledToast.isNotBlank()) {

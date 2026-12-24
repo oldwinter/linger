@@ -11,6 +11,8 @@ public final class HelpersController {
     // Scope & identity isolation
     public private(set) var scopeKey: WorkIdentityScopeKey?
     private var scopeGeneration: UInt64 = 0
+    private var listRequest: UInt64 = 0
+    private var detailRequest: UInt64 = 0
     private var completionPreviewSeq: UInt64 = 0
 
     // Main Helpers list & detail state
@@ -33,6 +35,8 @@ public final class HelpersController {
 
     // Dependencies
     private let bridge: any CoreBridgeClient
+    private let canLoadList: (Bool) -> Bool
+    private let canUseWorkspaceNetwork: () -> Bool
     private let isDemoMode: () -> Bool
     private let isOffline: () -> Bool
     private let languageProvider: () -> AppLanguagePreference
@@ -40,12 +44,15 @@ public final class HelpersController {
     private let onRefreshScopes: ([String]) async -> Void
     private let onRecordIsolation: ([String]) -> Void
 
+    var usePrimaryDemoFixtures = true
     private var demoSeedLanguage: AppLanguagePreference?
     private var demoMutated: Bool = false
     private var localSeq: Int = 100
 
     public init(
         bridge: any CoreBridgeClient,
+        canLoadList: @escaping (Bool) -> Bool = { _ in true },
+        canUseWorkspaceNetwork: @escaping () -> Bool = { true },
         isDemoMode: @escaping () -> Bool,
         isOffline: @escaping () -> Bool,
         languageProvider: @escaping () -> AppLanguagePreference,
@@ -54,6 +61,8 @@ public final class HelpersController {
         onRecordIsolation: @escaping ([String]) -> Void
     ) {
         self.bridge = bridge
+        self.canLoadList = canLoadList
+        self.canUseWorkspaceNetwork = canUseWorkspaceNetwork
         self.isDemoMode = isDemoMode
         self.isOffline = isOffline
         self.languageProvider = languageProvider
@@ -97,6 +106,7 @@ public final class HelpersController {
     }
 
     public func resetAllState() {
+        scopeKey = nil
         scopeGeneration &+= 1
         completionPreviewSeq &+= 1
         helpers = []
@@ -125,10 +135,10 @@ public final class HelpersController {
 
     private func seedDemo(language: AppLanguagePreference) {
         demoSeedLanguage = language
-        let seeded = Wave6DemoFixtures.demoHelpers(language: language)
+        let seeded = usePrimaryDemoFixtures ? Wave6DemoFixtures.demoHelpers(language: language) : []
         helpers = seeded
         recoveredDrafts = seeded.flatMap(\.recoveredDrafts)
-        actorAvatars = Wave6DemoFixtures.demoActorAvatars()
+        actorAvatars = usePrimaryDemoFixtures ? Wave6DemoFixtures.demoActorAvatars() : [:]
         offline = isOffline()
         loaded = true
         loading = false
@@ -146,29 +156,51 @@ public final class HelpersController {
 
     // MARK: - List & Detail
 
+    func invalidateReads() {
+        listRequest &+= 1
+        detailRequest &+= 1
+        loading = false
+        detailLoading = false
+    }
+
     public func loadHelpers(refresh: Bool = false) async {
+        guard canLoadList(refresh) else { return }
         let gen = scopeGeneration
         if isDemoMode() {
             seedDemoIfNeeded(language: languageProvider())
             offline = isOffline()
             return
         }
+        listRequest &+= 1
+        let request = listRequest
         loading = true
         error = nil
         let resp = await bridge.dispatch(
             type: "helpers.list",
             payload: .object(["refresh": .bool(refresh)])
         )
-        guard gen == scopeGeneration else { return }
+        guard gen == scopeGeneration, request == listRequest else { return }
         loading = false
-        loaded = true
+        guard canLoadList(refresh) else { return }
         if resp.ok, let data = resp.data,
            let decoded = try? data.decode(HelpersScopeDTO.self)
         {
+            if let scopeKey {
+                guard scopeKey.hostId == decoded.hostId, scopeKey.tenantId == decoded.tenantId else { return }
+            }
+            loaded = true
             helpers = decoded.helpers
             recoveredDrafts = decoded.recoveredDrafts
             actorAvatars = decoded.actorAvatars
             offline = decoded.offline || isOffline()
+            if let id = activeDetail?.helper.id {
+                if let current = helpers.first(where: { $0.id == id }) {
+                    syncActiveDetailIfMatching(current)
+                    activeDetail?.offline = offline
+                } else {
+                    activeDetail = nil
+                }
+            }
             error = nil
             onRecordIsolation(decoded.helpers.map(\.id))
         } else {
@@ -180,7 +212,7 @@ public final class HelpersController {
     public func loadDetail(helperId: String, refresh: Bool = false, preserveError: Bool = false) async {
         let gen = scopeGeneration
         let cleanId = helperId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else { return }
+        guard !cleanId.isEmpty, canLoadList(refresh) else { return }
 
         if isDemoMode() {
             seedDemoIfNeeded(language: languageProvider())
@@ -212,6 +244,14 @@ public final class HelpersController {
             return
         }
 
+        // Even refresh=false may fetch overview, messages and documents in Go.
+        // Offline, only the list is a local read. Both detail screens can use it.
+        guard canLoadList(true) else {
+            await loadHelpers()
+            return
+        }
+        detailRequest &+= 1
+        let request = detailRequest
         detailLoading = true
         if !preserveError { error = nil }
         let resp = await bridge.dispatch(
@@ -221,11 +261,14 @@ public final class HelpersController {
                 "refresh": .bool(refresh),
             ])
         )
-        guard gen == scopeGeneration else { return }
+        guard gen == scopeGeneration, request == detailRequest else { return }
         detailLoading = false
+        guard canLoadList(true) else { return }
         if resp.ok, let data = resp.data,
            let decoded = try? data.decode(HelperDetailDTO.self)
         {
+            guard decoded.helper.id == cleanId,
+                  decoded.helper.tenantId.isEmpty || decoded.helper.tenantId == scopeKey?.tenantId else { return }
             activeDetail = decoded
             for (k, v) in decoded.actorAvatars {
                 actorAvatars[k] = v
@@ -293,8 +336,11 @@ public final class HelpersController {
         sourceNoteContent: String = "",
         sourceHelperId: String = "",
         reusedLessons: [String] = [],
-        idempotencyKey: String? = nil
+        idempotencyKey: String? = nil,
+        workspace: WorkspaceLease? = nil,
+        onWorkspaceChanged: (@MainActor () -> Void)? = nil
     ) async -> HelperDTO? {
+        if let workspace, !workspace.isCurrent { return nil }
         let gen = scopeGeneration
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { return nil }
@@ -377,6 +423,9 @@ public final class HelpersController {
             return created
         }
 
+        if let workspace {
+            guard workspace.isCurrent, workspace.scope == nil || canUseWorkspaceNetwork() else { return nil }
+        }
         busyAction = "create"
         error = nil
         var obj: [String: JSONValue] = [
@@ -421,8 +470,27 @@ public final class HelpersController {
             obj["reused_lessons"] = .array(reusedLessons.map { .string($0) })
         }
 
-        let resp = await bridge.dispatch(type: "helpers.create", payload: .object(obj))
-        guard gen == scopeGeneration else { return nil }
+        let resp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return nil
+            }
+            resp = await bridge.dispatch(type: "helpers.create", payload: .object(obj), workspace: workspace)
+            if resp.code == "WORKSPACE_CHANGED" {
+                if gen == scopeGeneration { busyAction = nil }
+                onWorkspaceChanged?()
+                workspace.invalidate()
+                return nil
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return nil
+            }
+        } else {
+            resp = await bridge.dispatch(type: "helpers.create", payload: .object(obj))
+            guard gen == scopeGeneration else { return nil }
+        }
         busyAction = nil
 
         if resp.ok, let data = resp.data,
@@ -430,6 +498,7 @@ public final class HelpersController {
            let created = try? helperObj.decode(HelperDTO.self)
         {
             await onRefreshScopes(["helpers", "rooms", "work", "library"])
+            guard gen == scopeGeneration, workspace?.isCurrent ?? true else { return nil }
             await loadHelpers(refresh: false)
             return created
         } else {
@@ -448,8 +517,11 @@ public final class HelpersController {
     public func updateHelper(
         helperId: String,
         patch: HelperUpdatePatch,
-        confirmKindChange: Bool = false
+        confirmKindChange: Bool = false,
+        workspace: WorkspaceLease? = nil,
+        onWorkspaceChanged: (@MainActor () -> Void)? = nil
     ) async -> Bool {
+        if let workspace, !workspace.isCurrent { return false }
         let gen = scopeGeneration
         if patch.isEmpty { return true }
 
@@ -474,6 +546,9 @@ public final class HelpersController {
             return true
         }
 
+        if let workspace {
+            guard workspace.isCurrent, workspace.scope == nil || canUseWorkspaceNetwork() else { return false }
+        }
         busyAction = "update"
         error = nil
         var obj: [String: JSONValue] = ["helper_id": .string(helperId)]
@@ -483,12 +558,33 @@ public final class HelpersController {
         if let kind = patch.kind { obj["kind"] = .string(kind.wireValue) }
         if confirmKindChange { obj["confirm_kind_change"] = .bool(true) }
 
-        let resp = await bridge.dispatch(type: "helpers.update", payload: .object(obj))
-        guard gen == scopeGeneration else { return false }
+        let resp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+            resp = await bridge.dispatch(type: "helpers.update", payload: .object(obj), workspace: workspace)
+            if resp.code == "WORKSPACE_CHANGED" {
+                if gen == scopeGeneration { busyAction = nil }
+                onWorkspaceChanged?()
+                workspace.invalidate()
+                return false
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+        } else {
+            resp = await bridge.dispatch(type: "helpers.update", payload: .object(obj))
+            guard gen == scopeGeneration else { return false }
+        }
         busyAction = nil
         if resp.ok {
             await onRefreshScopes(["helpers", "library", "rooms"])
+            guard gen == scopeGeneration, workspace?.isCurrent ?? true else { return false }
             await loadDetail(helperId: helperId, refresh: false)
+            guard gen == scopeGeneration, workspace?.isCurrent ?? true else { return false }
             await loadHelpers(refresh: false)
             return true
         } else {
@@ -958,8 +1054,11 @@ public final class HelpersController {
         content: String,
         citation: String,
         originRoomId: String,
-        originMessageId: String
+        originMessageId: String,
+        workspace: WorkspaceLease? = nil,
+        onWorkspaceChanged: (@MainActor () -> Void)? = nil
     ) async -> Bool {
+        if let workspace, !workspace.isCurrent { return false }
         let gen = scopeGeneration
         let lang = languageProvider()
         if isDemoMode() {
@@ -972,6 +1071,7 @@ public final class HelpersController {
                     originRoomId: originRoomId,
                     originMessageId: originMessageId
                 )
+                guard workspace?.isCurrent ?? true else { return false }
                 if ok {
                     onToast(TownL10n.string("helpers_save_snippet_done_toast", language: lang), false)
                 }
@@ -982,8 +1082,11 @@ public final class HelpersController {
                     kind: newHelperKind,
                     description: title,
                     sourceNoteTitle: title,
-                    sourceNoteContent: content
+                    sourceNoteContent: content,
+                    workspace: workspace,
+                    onWorkspaceChanged: onWorkspaceChanged
                 )
+                guard workspace?.isCurrent ?? true else { return false }
                 if created != nil {
                     onToast(TownL10n.string("helpers_save_snippet_done_toast", language: lang), false)
                     return true
@@ -993,6 +1096,9 @@ public final class HelpersController {
             return false
         }
 
+        if let workspace {
+            guard workspace.isCurrent, workspace.scope == nil || canUseWorkspaceNetwork() else { return false }
+        }
         busyAction = "from_conversation"
         let isReuse = mode == "existing"
         var obj: [String: JSONValue] = [
@@ -1013,22 +1119,71 @@ public final class HelpersController {
             obj["description"] = .string(title.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
-        // Preflight plan step (helpers.fromConversation.plan) for full Go corebridge parity
-        _ = await bridge.dispatch(
-            type: "helpers.fromConversation.plan",
-            payload: .object([
-                "room_id": .string(originRoomId),
-                "message_id": .string(originMessageId),
-                "content": .string(content.trimmingCharacters(in: .whitespacesAndNewlines)),
-            ])
-        )
+        let planPayload: JSONValue = .object([
+            "room_id": .string(originRoomId),
+            "message_id": .string(originMessageId),
+            "content": .string(content.trimmingCharacters(in: .whitespacesAndNewlines)),
+        ])
+        let planResp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                busyAction = nil
+                return false
+            }
+            planResp = await bridge.dispatch(
+                type: "helpers.fromConversation.plan",
+                payload: planPayload,
+                workspace: workspace
+            )
+            if planResp.code == "WORKSPACE_CHANGED" {
+                if gen == scopeGeneration { busyAction = nil }
+                onWorkspaceChanged?()
+                workspace.invalidate()
+                return false
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+        } else {
+            planResp = await bridge.dispatch(
+                type: "helpers.fromConversation.plan",
+                payload: planPayload
+            )
+            guard gen == scopeGeneration else { return false }
+        }
+        _ = planResp
 
-        let resp = await bridge.dispatch(type: "helpers.fromConversation.commit", payload: .object(obj))
-        guard gen == scopeGeneration else { return false }
+        let resp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+            resp = await bridge.dispatch(
+                type: "helpers.fromConversation.commit",
+                payload: .object(obj),
+                workspace: workspace
+            )
+            if resp.code == "WORKSPACE_CHANGED" {
+                if gen == scopeGeneration { busyAction = nil }
+                onWorkspaceChanged?()
+                workspace.invalidate()
+                return false
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+        } else {
+            resp = await bridge.dispatch(type: "helpers.fromConversation.commit", payload: .object(obj))
+            guard gen == scopeGeneration else { return false }
+        }
         busyAction = nil
         if resp.ok {
             onToast(TownL10n.string("helpers_save_snippet_done_toast", language: lang), false)
             await onRefreshScopes(["helpers", "library", "rooms"])
+            guard gen == scopeGeneration, workspace?.isCurrent ?? true else { return false }
             await loadHelpers(refresh: false)
             return true
         } else {

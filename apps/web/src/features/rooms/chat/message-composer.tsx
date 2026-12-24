@@ -86,8 +86,9 @@ import {
 import { useVoicePackAvailability } from "./voice-mode/use-voice-pack-availability";
 
 import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
-import { ComposerSlashMenu } from "./composer-slash-menu";
 import {
+  LazyComposerResizeHandle as ComposerResizeHandle,
+  LazyComposerSlashMenu as ComposerSlashMenu,
   LazyImageAttachmentDialog,
   LazyVoiceModeControls as VoiceModeControls,
 } from "./message-composer-lazy";
@@ -105,6 +106,7 @@ import {
 import { buildMentionTokenMap } from "./message-mentions";
 import {
   composerSkillHighlights,
+  findMessageSkillQuery,
   type ComposerSlashCommand,
   type MessageDocumentOption,
   type MessageSkillOption,
@@ -139,8 +141,10 @@ import {
   useComposerVoiceState,
   useComposerVoiceTurn,
 } from "./use-composer-voice";
+import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize";
 
 export interface MessageComposition {
+  clientId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   contextMessages?: TeamHubMessage[];
@@ -155,7 +159,7 @@ export interface MessageComposition {
   mentionTokens?: Record<string, string>;
   skillReferences?: TeamHubMessageSkillReference[];
   /** Runs once the server message is appended to the Room message query. */
-  onCommitted?: (messageId: string) => void;
+  onCommitted?: (messageId: string, createdAt?: string) => void;
 }
 
 /**
@@ -326,7 +330,23 @@ export const MessageComposer = forwardRef<
   MessageComposerProps
 >(function MessageComposer(props, ref) {
   const session = useOptionalVoiceModeSession();
-  const content = <MessageComposerContent {...props} ref={ref} />;
+  // Scope the native textarea undo stack and any open picker to this draft.
+  const scope = props.historyScope;
+  const content = (
+    <MessageComposerContent
+      {...props}
+      key={
+        scope &&
+        JSON.stringify([
+          scope.accountId,
+          scope.tenantId,
+          scope.roomId,
+          scope.threadId,
+        ])
+      }
+      ref={ref}
+    />
+  );
   // The app shell owns Voice Mode across Rooms; a composer rendered on its
   // own keeps a session scoped to itself, as before.
   return props.voiceModeTarget && !session ? (
@@ -528,6 +548,8 @@ function useMessageComposer(
       ? "queue"
       : manualDeliveryMode
     : undefined;
+  const chatComposer = ariaLabel === undefined;
+  const restoreFocusAfterSendRef = useRef(false);
   const sending = useComposerSend({
     attachments,
     deliveryMode: activeDeliveryMode,
@@ -538,6 +560,7 @@ function useMessageComposer(
       if (sentMode === "queue") {
         setManualDeliveryMode("steer");
       }
+      restoreFocusAfterSendRef.current = true;
     },
     onSend,
     onStageAttachment,
@@ -546,6 +569,115 @@ function useMessageComposer(
     voice,
     voiceModeTarget,
   });
+  useEffect(() => {
+    if (draft.submitting || !restoreFocusAfterSendRef.current) return;
+    restoreFocusAfterSendRef.current = false;
+    if (chatComposer && !disabled && !voice.voiceMode.entered && !submitLabel) {
+      void import("./chat-ux-lingerx/composer-focus-guard").then((mod) => {
+        mod.restoreComposerFocusIfSafe(draft.textareaRef.current, {
+          reason: "post_send",
+        });
+      });
+    }
+  }, [
+    chatComposer,
+    disabled,
+    draft.submitting,
+    draft.textareaRef,
+    submitLabel,
+    voice.voiceMode.entered,
+  ]);
+  const focusScopeKey = historyScope
+    ? `${historyScope.accountId}:${historyScope.tenantId}:${historyScope.roomId}:${historyScope.threadId ?? ""}`
+    : "";
+  const slashQuery = picker.skillQuery ?? picker.slashCommandQuery;
+  const [templateQuery, setTemplateQuery] = useState<typeof slashQuery>(null);
+  const templateTarget =
+    chatComposer &&
+    !submitLabel &&
+    !disabled &&
+    !draft.submitting &&
+    !voice.voiceMode.entered &&
+    slashQuery &&
+    !picker.skillQuery?.explicitAgent
+      ? {
+          query: slashQuery,
+          open: templateQuery === slashQuery,
+          setOpen: (open: boolean) =>
+            setTemplateQuery(open ? slashQuery : null),
+          remaining:
+            TEAMHUB_MESSAGE_MAX_LENGTH -
+            draft.body.length +
+            slashQuery.end -
+            slashQuery.start,
+          body: draft.body,
+          textareaRef: draft.textareaRef,
+          isComposing: draft.isComposing,
+          editBody: draft.editBody,
+          close: picker.closePicker,
+        }
+      : null;
+  const slashPickerOpen = picker.slashPickerOpen || Boolean(templateTarget);
+
+  // The regular picker skips Skill queries entirely without a catalog. Keep
+  // a bare slash available mid-draft too, without adding a selectable command.
+  function updateMentionQuery(value: string, cursor: number) {
+    picker.updateMentionQuery(value, cursor);
+    if (
+      chatComposer &&
+      !submitLabel &&
+      !skillOptions.length &&
+      value[cursor - 1] === "/" &&
+      (!slashCommands?.length || value.slice(0, cursor - 1).trim())
+    ) {
+      const query = findMessageSkillQuery(
+        value,
+        cursor,
+        draft.selectedMentionsRef.current,
+        {
+          allowUnscoped: true,
+          mentionTokens: draft.selectedMentionTokensRef.current,
+        },
+      );
+      if (query && !query.explicitAgent) picker.setSkillQuery(query);
+    }
+  }
+  const prevReplyFocusStateRef = useRef({
+    scopeKey: focusScopeKey,
+    working: agentWorking,
+  });
+  useEffect(() => {
+    const prev = prevReplyFocusStateRef.current;
+    prevReplyFocusStateRef.current = {
+      scopeKey: focusScopeKey,
+      working: agentWorking,
+    };
+    if (
+      prev.scopeKey === focusScopeKey &&
+      prev.working &&
+      !agentWorking &&
+      chatComposer &&
+      !disabled &&
+      !draft.submitting &&
+      !voice.voiceMode.entered &&
+      !submitLabel
+    ) {
+      void import("./chat-ux-lingerx/composer-focus-guard").then((mod) => {
+        mod.restoreComposerFocusIfSafe(draft.textareaRef.current, {
+          reason: "reply_finished",
+        });
+      });
+    }
+  }, [
+    agentWorking,
+    chatComposer,
+    disabled,
+    draft.submitting,
+    draft.textareaRef,
+    focusScopeKey,
+    submitLabel,
+    voice.voiceMode.entered,
+  ]);
   const quoteReply = useComposerQuoteReply({ draft });
   const clearReplyContext =
     selectedContextMessages.length > 0 && onRemoveContextMessage
@@ -566,7 +698,7 @@ function useMessageComposer(
     if (disabled || draft.submitting || voice.voiceMode.entered) return;
     draft.pendingCaretRef.current = prefix.length;
     draft.updateBody(prefix);
-    picker.updateMentionQuery(prefix, prefix.length);
+    updateMentionQuery(prefix, prefix.length);
     draft.textareaRef.current?.focus();
   }
   const { handleKeyDown } = useComposerKeyDown({
@@ -576,12 +708,24 @@ function useMessageComposer(
     history,
     insertion,
     onSelectSlashCommand: selectSlashCommand,
-    picker,
+    picker: { ...picker, slashPickerOpen },
     quoteReply,
     sending,
   });
+  const resizeEnabled =
+    chatComposer && !submitLabel && !disabled && !voice.voiceMode.entered;
+  const syncHighlightScroll = useCallback(
+    () =>
+      syncComposerHighlightScroll(
+        draft.textareaRef.current,
+        draft.highlightContentRef.current,
+      ),
+    [draft.highlightContentRef, draft.textareaRef],
+  );
+  const resize = useComposerResizeViewport(resizeEnabled);
   useComposerTextarea({
     attachments,
+    customHeight: resize.customHeight,
     draft,
     insertion,
     picker,
@@ -605,13 +749,16 @@ function useMessageComposer(
   return {
     ...voiceTurn,
     activeMentionIndex: picker.activeMentionIndex,
-    activePickerLength: picker.activePickerLength,
+    activePickerLength: templateTarget?.open ? 0 : picker.activePickerLength,
     availableMentionTabs: picker.availableMentionTabs,
     availableSkillSources: picker.availableSkillSources,
     ariaLabel: ariaLabel ?? t(composerMessages.messageRoom),
     // Voice Mode finds the chat composer by this marker, not by its label,
     // which follows the language.
-    chatComposer: ariaLabel === undefined,
+    chatComposer,
+    resize,
+    resizeEnabled,
+    syncHighlightScroll,
     attachmentEnabled,
     attachmentError: attachments.attachmentError,
     directAgent,
@@ -684,13 +831,14 @@ function useMessageComposer(
     slashCommandQuery: picker.slashCommandQuery,
     slashCommands,
     slashPickerItems: picker.slashPickerItems,
-    slashPickerOpen: picker.slashPickerOpen,
+    slashPickerOpen,
+    templateTarget,
     stagedQuoteReply: quoteReply.stagedQuoteReply,
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
     triggerCommandPrefix,
     editBody: draft.editBody,
-    updateMentionQuery: picker.updateMentionQuery,
+    updateMentionQuery,
     voiceMode: voice.voiceMode,
     visibleBody: draft.visibleBody,
     voiceModeTarget,
@@ -784,12 +932,21 @@ function MessageComposerView({
       {!voiceMode.entered ? composerHeaderAddon : null}
 
       <div
-        className="message-composer-box"
+        className="message-composer-box relative"
         data-voice-mode={voiceMode.entered || undefined}
         data-voice-prefix={(voiceMode.entered && visibleBody) || undefined}
         data-attachment-enabled={attachmentEnabled || undefined}
         data-compact={compact || undefined}
       >
+        {controller.resize.canResize ? (
+          <Suspense fallback={null}>
+            <ComposerResizeHandle
+              onSyncHighlightScroll={controller.syncHighlightScroll}
+              textareaRef={controller.textareaRef}
+              viewport={controller.resize}
+            />
+          </Suspense>
+        ) : null}
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
         ) : null}
@@ -930,6 +1087,7 @@ function ComposerPickerMenus({
     skillTokenMap,
     slashPickerItems,
     slashPickerOpen,
+    templateTarget,
   },
   slashSectionLabel,
 }: {
@@ -960,28 +1118,31 @@ function ComposerPickerMenus({
         />
       ) : null}
       {slashPickerOpen ? (
-        <ComposerSlashMenu
-          activeIndex={activeMentionIndex}
-          availableSources={availableSkillSources}
-          items={slashPickerItems}
-          listId={mentionListId}
-          onManageSkills={
-            onManageSkills
-              ? (scopedAgent) => {
-                  closePicker();
-                  onManageSkills(scopedAgent);
-                }
-              : undefined
-          }
-          onSelectCommand={selectSlashCommand}
-          onSelectSkill={insertSkill}
-          onSelectionChange={setMentionSelection}
-          onSourceFilterChange={setSkillSourceFilter}
-          sectionLabel={slashSectionLabel}
-          skillQuery={skillQuery}
-          sourceFilter={effectiveSkillSourceFilter}
-          tokenMap={skillTokenMap}
-        />
+        <Suspense fallback={null}>
+          <ComposerSlashMenu
+            activeIndex={activeMentionIndex}
+            availableSources={availableSkillSources}
+            items={slashPickerItems}
+            listId={mentionListId}
+            onManageSkills={
+              onManageSkills
+                ? (scopedAgent) => {
+                    closePicker();
+                    onManageSkills(scopedAgent);
+                  }
+                : undefined
+            }
+            onSelectCommand={selectSlashCommand}
+            onSelectSkill={insertSkill}
+            onSelectionChange={setMentionSelection}
+            onSourceFilterChange={setSkillSourceFilter}
+            sectionLabel={slashSectionLabel}
+            skillQuery={skillQuery}
+            sourceFilter={effectiveSkillSourceFilter}
+            templateTarget={templateTarget}
+            tokenMap={skillTokenMap}
+          />
+        </Suspense>
       ) : null}
     </>
   );
@@ -1909,16 +2070,16 @@ function ComposerToolbar({
   const hasLeftTools = showAttach || showTools;
   const leftToolbarFlexClass =
     showTools && modelSwitch && toolbarAddon
-      ? "min-w-0 flex-1 sm:min-w-[min(100%,14rem)]"
+      ? "min-w-0 flex-1 basis-[min(100%,14rem)] sm:basis-auto sm:min-w-[min(100%,14rem)]"
       : showTools && modelSwitch
-        ? "min-w-0 flex-1 sm:min-w-[min(100%,9.5rem)]"
+        ? "min-w-0 flex-1 basis-[min(100%,9.5rem)] sm:basis-auto sm:min-w-[min(100%,9.5rem)]"
         : "min-w-0 max-w-full";
   return (
-    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-2">
       {hasLeftTools ? (
         <div
           className={cn(
-            "message-composer-toolbar-left flex items-center gap-1.5 sm:gap-2",
+            "message-composer-toolbar-left flex flex-wrap items-center gap-x-1.5 gap-y-2 sm:gap-x-2",
             leftToolbarFlexClass,
           )}
         >

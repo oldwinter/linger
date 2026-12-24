@@ -500,3 +500,120 @@ func TestRunModelInvokeCreditsTotalsWhenLastUsageUnavailable(t *testing.T) {
 		t.Fatalf("expected 1 request with nil ContextUsedPct when LastUsageUnavailable=true, got %+v", summary.Requests)
 	}
 }
+
+func TestHandleSystemTelemetryCommandNegotiatesPinnedRetrievalSource(t *testing.T) {
+	pinned := uint64(750_000_000)
+	provider := &fakeSystemTelemetry{
+		snapshot: wire.SystemTelemetrySnapshot{
+			ObservedAt: "2026-12-22T12:00:00Z",
+			Hardware: wire.SystemTelemetryHardware{
+				Architecture: "uma",
+				Platform:     "darwin",
+				Arch:         "arm64",
+				Hostname:     "mac-studio",
+				ChipName:     "Apple M4",
+				OsLabel:      "macOS 26",
+				Memory: wire.SystemTelemetryMemory{
+					TotalBytes:            24 << 30,
+					SystemRamTotalBytes:   24 << 30,
+					PinnedRetrievalBytes:  &pinned,
+					PinnedRetrievalSource: "measured",
+				},
+				Bandwidth: wire.SystemTelemetryBandwidth{Source: "unavailable"},
+				Cpu:       wire.SystemTelemetryCpu{TotalCores: 12, Clusters: []wire.SystemTelemetryCpuCluster{}},
+			},
+			Inference: wire.SystemTelemetryInference{
+				LoadedModels: []wire.SystemTelemetryLoadedModel{},
+				Slots:        []wire.SystemTelemetrySlot{},
+				Requests:     []wire.SystemTelemetryRequest{},
+				Bottleneck:   wire.SystemTelemetryBottleneck{Kind: "idle", Severity: "info", ReasonCode: "no_active_inference"},
+			},
+		},
+	}
+
+	makeCmd := func(id string) protocol.Command {
+		expires := time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339Nano)
+		payload, err := json.Marshal(wire.CapabilitySystemTelemetry{
+			ProtocolVersion: protocol.Version,
+			CommandID:       id,
+			RunnerID:        "comp-1",
+			TenantID:        "tenant-1",
+			OwnerActorID:    "actor-1",
+			ConnectionEpoch: 1,
+			ExpiresAt:       expires,
+			Type:            wire.TypeExecute,
+			Kind:            wire.KindSystemTelemetry,
+			Action:          "snapshot",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return protocol.Command{
+			Type:            protocol.CommandCapabilitySystemTelemetry,
+			ProtocolVersion: protocol.Version,
+			CommandID:       id,
+			RunnerID:        "comp-1",
+			ConnectionEpoch: 1,
+			Payload:         payload,
+		}
+	}
+
+	extractRawMemory := func(t *testing.T, ev protocol.Event) map[string]any {
+		t.Helper()
+		var raw map[string]any
+		if err := json.Unmarshal(ev.Payload, &raw); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		telemetryMap := raw["telemetry"].(map[string]any)
+		hardwareMap := telemetryMap["hardware"].(map[string]any)
+		return hardwareMap["memory"].(map[string]any)
+	}
+
+	d := &Daemon{
+		computerID:      "comp-1",
+		owners:          []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "actor-1"}},
+		systemTelemetry: provider,
+	}
+
+	// 1. Legacy Runner Gateway (feature not negotiated): pinned_retrieval_source
+	// MUST be omitted from the wire JSON so older gateways never close WS 1002.
+	legacyStream := &telemetryTestStream{}
+	if err := d.handleSystemTelemetryCommand(context.Background(), legacyStream, makeCmd("cmd-legacy")); err != nil {
+		t.Fatalf("legacy handleSystemTelemetryCommand: %v", err)
+	}
+	legacyMem := extractRawMemory(t, legacyStream.events[0])
+	if _, exists := legacyMem["pinned_retrieval_source"]; exists {
+		t.Fatalf("expected pinned_retrieval_source omitted for legacy peer, got %+v", legacyMem)
+	}
+	if legacyMem["pinned_retrieval_bytes"] != float64(pinned) {
+		t.Fatalf("expected pinned_retrieval_bytes preserved for legacy peer, got %v", legacyMem["pinned_retrieval_bytes"])
+	}
+
+	// 2. Modern Runner Gateway (system_telemetry_pinned_source negotiated):
+	// pinned_retrieval_source is preserved intact.
+	d.systemTelemetryPinnedSource.Store(true)
+	modernStream := &telemetryTestStream{}
+	if err := d.handleSystemTelemetryCommand(context.Background(), modernStream, makeCmd("cmd-modern")); err != nil {
+		t.Fatalf("modern handleSystemTelemetryCommand: %v", err)
+	}
+	modernMem := extractRawMemory(t, modernStream.events[0])
+	if modernMem["pinned_retrieval_source"] != "measured" {
+		t.Fatalf("expected pinned_retrieval_source=measured for modern peer, got %v", modernMem["pinned_retrieval_source"])
+	}
+
+	// 3. Clearing the connection resets negotiation so a subsequent legacy peer
+	// never receives pinned_retrieval_source.
+	d.diagnosticsStream = modernStream
+	d.clearDiagnosticsStream(modernStream)
+	if d.systemTelemetryPinnedSource.Load() {
+		t.Fatalf("expected systemTelemetryPinnedSource reset on clearDiagnosticsStream")
+	}
+	afterResetStream := &telemetryTestStream{}
+	if err := d.handleSystemTelemetryCommand(context.Background(), afterResetStream, makeCmd("cmd-after-reset")); err != nil {
+		t.Fatalf("afterReset handleSystemTelemetryCommand: %v", err)
+	}
+	afterResetMem := extractRawMemory(t, afterResetStream.events[0])
+	if _, exists := afterResetMem["pinned_retrieval_source"]; exists {
+		t.Fatalf("expected pinned_retrieval_source stripped after disconnect reset, got %+v", afterResetMem)
+	}
+}

@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -278,5 +280,158 @@ func TestManagerSyncAndClearLiveActivityGrantAndPushTapRouting(t *testing.T) {
 	}
 	if openedURI != "" {
 		t.Fatalf("expected openedURI empty before tap, got %q", openedURI)
+	}
+}
+
+type fakeLiveActivityProvider struct {
+	mu      sync.Mutex
+	onMsg   func([]byte)
+	onOpen  func([]byte)
+	onToken func(string)
+}
+
+func (f *fakeLiveActivityProvider) Configure(context.Context, pushbridge.FirebaseConfig) error {
+	return nil
+}
+func (f *fakeLiveActivityProvider) Register(context.Context) (string, error) {
+	return "ExpoPushToken[live_activity_test_tok_1234]", nil
+}
+func (f *fakeLiveActivityProvider) OnToken(fn func(string)) func() {
+	f.mu.Lock()
+	f.onToken = fn
+	f.mu.Unlock()
+	return func() {}
+}
+func (f *fakeLiveActivityProvider) OnMessage(fn func([]byte)) func() {
+	f.mu.Lock()
+	f.onMsg = fn
+	f.mu.Unlock()
+	return func() {}
+}
+func (f *fakeLiveActivityProvider) OnOpened(fn func([]byte)) func() {
+	f.mu.Lock()
+	f.onOpen = fn
+	f.mu.Unlock()
+	return func() {}
+}
+func (f *fakeLiveActivityProvider) emitMessage(raw []byte) {
+	f.mu.Lock()
+	cb := f.onMsg
+	f.mu.Unlock()
+	if cb != nil {
+		cb(raw)
+	}
+}
+
+func TestManagerOnMessageGatesLiveActivityAndFencesOldGeneration(t *testing.T) {
+	t.Parallel()
+
+	notifier := &fakeAndroidProgressNotifier{}
+	prov := &fakeLiveActivityProvider{}
+	mgr := pushbridge.NewManager(pushbridge.Options{
+		Provider:                prov,
+		AndroidProgressNotifier: notifier,
+	})
+
+	var (
+		allowedHost atomic.Value
+		currentGen  atomic.Uint64
+		locked      atomic.Bool
+		msgCount    atomic.Int32
+	)
+	allowedHost.Store("host_a")
+	currentGen.Store(1)
+	locked.Store(true)
+
+	mgr.SetLiveActivityAuthorizer(func(p pushbridge.LiveActivityPushPayload) (uint64, bool) {
+		if locked.Load() {
+			return 0, false
+		}
+		if p.HostID != allowedHost.Load().(string) {
+			return 0, false
+		}
+		return currentGen.Load(), true
+	})
+	mgr.Start(nil, func(_ pushbridge.PushHandle) {
+		msgCount.Add(1)
+	}, nil)
+	defer mgr.Close()
+
+	makePayload := func(hostID string, ts int64, label string) []byte {
+		raw, _ := json.Marshal(map[string]any{
+			"kind":                pushbridge.KindLiveActivity,
+			"event":               pushbridge.LiveActivityEventStart,
+			"timestamp":           ts,
+			"host_id":             hostID,
+			"room_id":             "room_1",
+			"active_count":        1,
+			"primary_agent_label": label,
+			"state":               "working",
+			"risk_tier":           "low",
+		})
+		return raw
+	}
+
+	// 1. Locked state must discard incoming OnMessage liveactivity payloads before tracker/notifier.
+	prov.emitMessage(makePayload("host_a", 1000, "Locked Secret"))
+	notifier.mu.Lock()
+	shownLocked := len(notifier.shown)
+	notifier.mu.Unlock()
+	if shownLocked != 0 || mgr.HandoffTracker().Active() != nil || msgCount.Load() != 0 {
+		t.Fatalf("locked OnMessage leaked liveactivity: shown=%d active=%+v msgs=%d", shownLocked, mgr.HandoffTracker().Active(), msgCount.Load())
+	}
+
+	// 2. Unlocked, wrong host must be discarded before tracker/notifier.
+	locked.Store(false)
+	prov.emitMessage(makePayload("host_other", 1001, "Wrong Workspace"))
+	notifier.mu.Lock()
+	shownWrong := len(notifier.shown)
+	notifier.mu.Unlock()
+	if shownWrong != 0 || mgr.HandoffTracker().Active() != nil || msgCount.Load() != 0 {
+		t.Fatalf("cross-workspace OnMessage leaked liveactivity: shown=%d active=%+v msgs=%d", shownWrong, mgr.HandoffTracker().Active(), msgCount.Load())
+	}
+
+	// 3. Unlocked, matching host and generation succeeds.
+	prov.emitMessage(makePayload("host_a", 1002, "Host A Active"))
+	notifier.mu.Lock()
+	shownOK := len(notifier.shown)
+	notifier.mu.Unlock()
+	if shownOK != 1 || mgr.HandoffTracker().Active() == nil || msgCount.Load() != 1 {
+		t.Fatalf("authorized OnMessage did not deliver: shown=%d active=%+v msgs=%d", shownOK, mgr.HandoffTracker().Active(), msgCount.Load())
+	}
+
+	// 4. Fencing to generation 2 discards any payload carrying old generation 1.
+	mgr.FenceWorkspace(2)
+	if st, ok := mgr.ApplyLiveActivity(pushbridge.LiveActivityPushPayload{
+		Kind:              pushbridge.KindLiveActivity,
+		Event:             pushbridge.LiveActivityEventUpdate,
+		Timestamp:         1003,
+		HostID:            "host_a",
+		RoomID:            "room_1",
+		ActiveCount:       1,
+		PrimaryAgentLabel: "Old Gen 1",
+		State:             "working",
+		RiskTier:          "low",
+	}); ok || st != nil {
+		t.Fatalf("stale generation payload was not fenced: ok=%v st=%+v", ok, st)
+	}
+
+	// 5. ResetWorkspaceState clears tracker and cancels AndroidProgressNotifier asynchronously.
+	mgr.ResetWorkspaceState()
+	if mgr.HandoffTracker().Active() != nil {
+		t.Fatalf("expected tracker cleared on ResetWorkspaceState, got %+v", mgr.HandoffTracker().Active())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		notifier.mu.Lock()
+		cancels := len(notifier.cancels)
+		notifier.mu.Unlock()
+		if cancels >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for AndroidProgressNotifier.Cancel after ResetWorkspaceState")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

@@ -42,7 +42,12 @@ func (s *AppStore) scheduleRefresh(ctx context.Context, gen uint64, targets rout
 	go func() {
 		for {
 			if ctx.Err() == nil {
-				_ = s.refreshActiveHost(ctx, targets)
+				// Join the reachability check so a concurrent identity-only
+				// response cannot supersede this full refresh.
+				s.ReplaySession(ctx)
+				if err := s.refreshActiveHost(ctx, targets); err == nil && targets == nil {
+					s.drainOutboxes(ctx)
+				}
 			}
 			s.mu.Lock()
 			if s.connGen != gen {
@@ -84,7 +89,8 @@ func (s *AppStore) routineSessionFor(client *api.Client) (*routineSession, *cach
 // RefreshRoutines is used for an explicit pull-to-refresh in Work.
 func (s *AppStore) RefreshRoutines(ctx context.Context) error {
 	s.mu.RLock()
-	client, tenant, rooms := s.client, s.tenantID, slices.Clone(s.rooms)
+	v := sessionFor(ctx, s.outboxSessionLocked())
+	client, tenant, rooms := v.Client, v.TenantID, slices.Clone(s.rooms)
 	s.mu.RUnlock()
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
@@ -103,6 +109,22 @@ func (s *AppStore) RefreshRoutines(ctx context.Context) error {
 // RoomRoutines uses the source Room, which can differ from a shared routine's
 // canonical RoomID. A filtered read must obey the same revocations as a full one.
 func (s *AppStore) RoomRoutines(ctx context.Context, client *api.Client, room string, online bool) ([]api.Routine, bool, error) {
+	v := s.SessionFor(ctx)
+	if !online && v.Scope != "" && client == nil {
+		s.mu.RLock()
+		session := s.routineSession
+		current := s.workspaceGen == v.Generation
+		s.mu.RUnlock()
+		if !current || session == nil {
+			return nil, false, context.Canceled
+		}
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return slices.Clone(session.pages[room]), true, nil
+	}
+	if v.Client != client {
+		return nil, false, context.Canceled
+	}
 	session, cs := s.routineSessionFor(client)
 	if session == nil {
 		return nil, false, context.Canceled
@@ -125,6 +147,9 @@ func (s *AppStore) RoomRoutines(ctx context.Context, client *api.Client, room st
 }
 
 func (s *AppStore) refreshRoutines(ctx context.Context, client *api.Client, tenant string, rooms []api.RoomListItem, targets routineRooms, complete bool) error {
+	if s.SessionFor(ctx).Client != client {
+		return context.Canceled
+	}
 	session, cs := s.routineSessionFor(client)
 	if session == nil {
 		return context.Canceled
@@ -202,7 +227,7 @@ func (s *AppStore) publishRoutines(ctx context.Context, client *api.Client, sess
 	session.pages = cache.SanitizeRoutinePagesForCache(session.pages)
 	visible := session.pages.Visible()
 	s.mu.Lock()
-	if s.client != client || s.routineSession != session || s.cacheStore != cs {
+	if sessionFor(context.WithoutCancel(ctx), s.outboxSessionLocked()).Client != client || s.routineSession != session || s.cacheStore != cs {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -238,6 +263,9 @@ func (s *AppStore) FetchRoutineForEdit(ctx context.Context, client *api.Client, 
 // ApplyRoutineChange reconciles a successful write even on legacy hosts
 // without invalidation events. Delete every alias of a locally deleted ID.
 func (s *AppStore) ApplyRoutineChange(ctx context.Context, client *api.Client, id string, updated *api.Routine) {
+	if s.SessionFor(context.WithoutCancel(ctx)).Client != client {
+		return
+	}
 	session, cs := s.routineSessionFor(client)
 	if session == nil {
 		return

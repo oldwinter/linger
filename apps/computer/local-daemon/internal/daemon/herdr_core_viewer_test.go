@@ -54,9 +54,14 @@ func (p *fakeFramedPeer) snapshotFrames() []herdrcore.Frame {
 
 func TestHerdrCoreViewerNegotiation(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		gateway, core bool
-	}{{"legacy gateway", false, true}, {"legacy core", true, false}, {"negotiated", true, true}} {
+		name             string
+		gateway, core    bool
+		epoch, nextEpoch float64
+	}{
+		{"legacy gateway", false, true, 0, 0},
+		{"legacy core", true, false, 1, 2},
+		{"negotiated", true, true, 1, 2},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newFakeHerdrCoreServer(t)
 			if tc.core {
@@ -84,7 +89,8 @@ func TestHerdrCoreViewerNegotiation(t *testing.T) {
 			}
 			ws := <-arrivals
 			defer ws.Close()
-			_ = ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+			deadline := time.Now().Add(5 * time.Second)
+			_ = ws.SetReadDeadline(deadline)
 			read := func() map[string]any {
 				t.Helper()
 				var v map[string]any
@@ -102,7 +108,7 @@ func TestHerdrCoreViewerNegotiation(t *testing.T) {
 			attached := read()
 			peer := srv.latestAttach()
 			sized := tc.gateway && tc.core
-			if peer.Params.SizeControl != sized || attached["size_control"] != sized || (attached["credit_epoch"] == float64(1)) != tc.gateway {
+			if attached["type"] != "attached" || peer.Params.SizeControl != sized || attached["size_control"] != sized || attached["credit_epoch"] != tc.epoch {
 				t.Fatalf("negotiation: %v, %v", peer.Params, attached)
 			}
 			if sized {
@@ -123,9 +129,17 @@ func TestHerdrCoreViewerNegotiation(t *testing.T) {
 				send(`{"type":"credit","epoch":1,"bytes":4}`)
 				send(`{"type":"credit","epoch":2,"bytes":3}`)
 				send(`{"type":"facts","fg":"bad"}`)
-				send(`{"type":"ping"}`)
-				if read()["type"] != "pong" || len(peer.Conn.snapshotFrames()) != 0 {
-					t.Fatal("unexpected pre-parse credit or invalid facts")
+			}
+			// Reading the binary message can race the legacy credit return.
+			// writeBinary holds the WebSocket writer through SendCredit, so
+			// the pong cannot pass it even though focus uses a separate pump.
+			send(`{"type":"ping"}`)
+			if pong := read(); pong["type"] != "pong" {
+				t.Fatal(pong)
+			}
+			if tc.gateway {
+				if frames := peer.Conn.snapshotFrames(); len(frames) != 0 {
+					t.Fatalf("unexpected pre-parse credit or invalid facts: %v", frames)
 				}
 				send(`{"type":"credit","epoch":1,"bytes":3}`)
 				send(`{"type":"credit","epoch":1,"bytes":3}`)
@@ -134,27 +148,38 @@ func TestHerdrCoreViewerNegotiation(t *testing.T) {
 				send(`{"type":"facts","fg":"#aabbcc","bg":"#123456","cursor":"#000000","cell":[12,22],"size":{"cols":90,"rows":25}}`)
 			}
 			send(`{"type":"focus","focused":true}`)
-			waitCondition(t, func() bool {
-				frames := peer.Conn.snapshotFrames()
-				return len(frames) > 0 && frames[len(frames)-1].Kind == herdrcore.FrameFocus
-			})
+			// Mode follows focus on the same pump. Wait for the old peer to
+			// record CLOSE so the snapshot includes any extra frames, too.
+			send(`{"type":"mode","observe":true}`)
+			if a := read(); a["type"] != "attached" || a["observe"] != true || a["credit_epoch"] != tc.nextEpoch || a["size_control"] != sized {
+				t.Fatal(a)
+			}
+			select {
+			case <-peer.Conn.closed:
+			case <-time.After(time.Until(deadline)):
+				t.Fatalf("old peer did not close: %v", peer.Conn.snapshotFrames())
+			}
 			frames := peer.Conn.snapshotFrames()
+			want := 3 // CREDIT, FOCUS, CLOSE
+			if sized {
+				want++ // FACTS before FOCUS
+			}
+			if len(frames) != want || frames[want-1].Kind != herdrcore.FrameClose || len(frames[want-1].Payload) != 0 {
+				t.Fatalf("want %d frames ending in CLOSE, got %v", want, frames)
+			}
 			if frames[0].Kind != herdrcore.FrameCredit || !bytes.Equal(frames[0].Payload, herdrcore.EncodeCredit(3)) {
 				t.Fatal(frames)
 			}
 			if sized {
 				var facts herdrcore.ViewerFacts
-				if len(frames) != 3 || frames[1].Kind != herdrcore.FrameFacts || json.Unmarshal(frames[1].Payload, &facts) != nil || facts.Size == nil || facts.Size.Cols != 90 || facts.Cell == nil || *facts.Cell != [2]uint32{12, 22} {
+				if frames[1].Kind != herdrcore.FrameFacts || json.Unmarshal(frames[1].Payload, &facts) != nil ||
+					facts.Size == nil || facts.Size.Cols != 90 || facts.Size.Rows != 25 || facts.Cell == nil || *facts.Cell != [2]uint32{12, 22} ||
+					facts.FG == nil || *facts.FG != "#aabbcc" || facts.BG == nil || *facts.BG != "#123456" || facts.Cursor == nil || *facts.Cursor != "#000000" {
 					t.Fatal(frames)
 				}
-			} else if len(frames) != 2 {
-				t.Fatal(frames)
 			}
-			if tc.gateway {
-				send(`{"type":"mode","observe":true}`)
-				if a := read(); a["credit_epoch"] != float64(2) || a["size_control"] != sized {
-					t.Fatal(a)
-				}
+			if focus := frames[want-2]; focus.Kind != herdrcore.FrameFocus || !bytes.Equal(focus.Payload, []byte{1}) {
+				t.Fatal(frames)
 			}
 		})
 	}

@@ -1,7 +1,10 @@
 import type { ComposedContextFeatures } from "../agent-features/compose.js";
 import type { BuiltinAgentFeatures } from "../agent-features/builtin.js";
 import type { BuiltinFeatureHost } from "../agent-features/host-ports.js";
-import type { RunWakeKind } from "../agent-features/inbox-source/types.js";
+import type {
+  RunWakeKind,
+  RunWakeSource,
+} from "../agent-features/inbox-source/types.js";
 import type {
   BoundFeatureContext,
   ContextInstructionFacts,
@@ -43,7 +46,11 @@ export interface ContextFeatureBinding {
     message: Message,
     options?: FeatureSubmitOptions,
   ): Promise<FeatureSubmitResult>;
-  takeUpQueuedInput(kind: RunWakeKind): Promise<void>;
+  takeUpQueuedInput(
+    kind: RunWakeKind,
+    source?: RunWakeSource,
+    wakeTick?: number,
+  ): Promise<void>;
   /** A feature timer fired on the bound executor. */
   onTimer(name: string): void;
   trackBackground(
@@ -129,13 +136,13 @@ export function composeExecutorFeatures(input: {
     binding.isBound();
   const host: BuiltinFeatureHost = {
     inbox: {
-      takeUpQueuedInput: (context, kind) => {
+      takeUpQueuedInput: (context, kind, source, wakeTick) => {
         if (!bound(context)) return;
         binding.trackBackground(
-          binding.takeUpQueuedInput(kind),
+          binding.takeUpQueuedInput(kind, source, wakeTick),
           record.ref,
           "activation.after_queued_input_failed",
-          { kind },
+          { kind, ...(source ? { source } : {}) },
         );
       },
     },

@@ -21,6 +21,10 @@ export type EnsureAgentExecutionContextResult =
   components["schemas"]["EnsureAgentExecutionContextResult"];
 export type SetAgentExecutionContextResidencyRequest =
   components["schemas"]["SetAgentExecutionContextResidencyRequest"];
+export type FailUnavailableWaitingAgentContextWorkRequest =
+  components["schemas"]["FailUnavailableWaitingAgentContextWorkRequest"];
+export type FailUnavailableWaitingAgentContextWorkResult =
+  components["schemas"]["FailUnavailableWaitingAgentContextWorkResult"];
 export type SetAgentExecutionContextCompactionStateRequest =
   components["schemas"]["SetAgentExecutionContextCompactionStateRequest"];
 export type DeleteAgentExecutionContextRequest =
@@ -360,6 +364,10 @@ export function createTeamHubAgentRuntimeStateClient(options: {
       body: SetAgentExecutionContextResidencyRequest,
       signal?: AbortSignal,
     ) => post("contexts/residency", body, signal),
+    failUnavailableWaiting: (
+      body: FailUnavailableWaitingAgentContextWorkRequest,
+      signal?: AbortSignal,
+    ) => post("contexts/fail-unavailable-waiting", body, signal),
     setContextCompactionState: (
       body: SetAgentExecutionContextCompactionStateRequest,
       signal?: AbortSignal,

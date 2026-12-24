@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -868,4 +869,52 @@ func TestCatalogScanClassifiesAndSanitizesPermissionErrorsWithoutPathLeak(t *tes
 		t.Cleanup(func() { _ = os.Chmod(childDir, 0o700) })
 		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "cursor", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
 	})
+}
+
+func TestCatalogCodexScanApplies4096LimitPerRoot(t *testing.T) {
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	codexRoot := filepath.Join(home, ".codex", "skills")
+	writeSkillFile(t, filepath.Join(agentsRoot, "user-skill", "SKILL.md"),
+		"---\nname: user-skill\ndescription: User skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(codexRoot, "codex-skill", "SKILL.md"),
+		"---\nname: codex-skill\ndescription: Codex skill\n---\n", 0o600)
+	// 2500 hidden entries in each root (5000 total > 4096, each root <= 4096).
+	for _, root := range []string{agentsRoot, codexRoot} {
+		for i := range 2500 {
+			if err := os.WriteFile(filepath.Join(root, fmt.Sprintf(".hidden-%04d", i)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	scanned := handleOutcome[scannedOutcome](t, openTestCatalog(t, home, now), func() Command {
+		c := testCommand(now)
+		c.RuntimeType = "codex"
+		return c
+	}())
+	if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 2 {
+		t.Fatalf("per-root 4096 Codex scan failed: outcome=%q len=%d items=%+v", scanned.Outcome, len(scanned.Items), scanned.Items)
+	}
+}
+
+func TestCatalogRejectsStaticFIFOSkillRootWithoutBlocking(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mkfifo test")
+	}
+	home := t.TempDir()
+	agentsParent := filepath.Join(home, ".agents")
+	if err := os.MkdirAll(agentsParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mkfifo", filepath.Join(agentsParent, "skills")).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo failed: %v (%s)", err, out)
+	}
+	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	scan := testCommand(now)
+	scan.RuntimeType = "codex"
+	failed := handleOutcome[failedOutcome](t, openTestCatalog(t, home, now), scan)
+	if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != "LOCAL_SKILL_DIRECTORY_UNREADABLE" {
+		t.Fatalf("static FIFO root scan = %+v, want LOCAL_SKILL_DIRECTORY_UNREADABLE", failed)
+	}
 }

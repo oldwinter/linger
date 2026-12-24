@@ -1,5 +1,7 @@
 import {
   Add01Icon,
+  ArrowExpand01Icon,
+  ArrowShrink01Icon,
   Attachment01Icon,
   Cancel01Icon,
   Delete02Icon,
@@ -43,6 +45,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
 import type { HerdrCoreClient } from "./api";
+import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import type { LazyXtermPaneControls } from "./lazy-xterm-view";
 import { RunningTerminalsPreview } from "./running-terminals-preview";
@@ -108,6 +111,8 @@ interface Props {
   };
   desktopApi?: DesktopHerdrCoreApi | null;
   dialogOpen?: boolean;
+  fullscreen?: boolean;
+  onToggleFullscreen?: () => void;
   isDesktopLocalComputer?: boolean;
   onSendToRoomChat?: (text: string) => boolean;
   roomFiltered?: boolean;
@@ -144,6 +149,8 @@ export function TerminalWorkspace({
   initialTarget,
   desktopApi = null,
   dialogOpen = true,
+  fullscreen = false,
+  onToggleFullscreen,
   isDesktopLocalComputer = false,
   onSendToRoomChat,
   roomFiltered = false,
@@ -159,6 +166,7 @@ export function TerminalWorkspace({
   launchOpen,
 }: Props) {
   const t = useT();
+  const { portalContainer } = useHerdrFullscreenPortal();
   const interfaceMode = useHerdrInterfaceMode();
   const isSimpleMode = interfaceMode ? interfaceMode.simple : false;
   const key = storageKey && storageKey + ".layout";
@@ -179,6 +187,15 @@ export function TerminalWorkspace({
   const [failure, setFailure] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [prefix, setPrefix] = useState(false);
+  const [openPaneMenuId, setOpenPaneMenuId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!dialogOpen) {
+      setOpenPaneMenuId(null);
+      setConfirm(null);
+      setPrefix(false);
+      if (launchOpen) onLaunchOpen(false);
+    }
+  }, [dialogOpen, launchOpen, onLaunchOpen]);
   const [paneViews, setPaneViews] = useState<Record<string, PaneViewMode>>({});
   useEffect(() => {
     if (isSimpleMode)
@@ -590,7 +607,11 @@ export function TerminalWorkspace({
   return (
     <div
       ref={root}
-      className="flex h-full min-h-0 min-w-0 flex-col"
+      className={cn(
+        "flex h-full min-h-0 min-w-0 flex-col bg-card",
+        fullscreen && "px-2.5 pb-2",
+      )}
+      data-fullscreen={fullscreen ? "true" : undefined}
       data-testid="terminal-workspace"
       onKeyDownCapture={(event) => {
         if (
@@ -693,6 +714,7 @@ export function TerminalWorkspace({
             aria-label={t(isSimpleMode ? m.folderSelectorLabel : m.project)}
             variant="field"
             className="h-7 min-h-0 min-w-20 max-w-44 truncate px-2 text-xs sm:max-w-64"
+            disabled={!dialogOpen}
             value={String(layout.index)}
             onValueChange={(value) => {
               setList(false);
@@ -762,7 +784,10 @@ export function TerminalWorkspace({
             );
           })}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-0.5">
+        <div
+          className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-0.5"
+          data-testid="terminal-workspace-actions"
+        >
           {tool(Add01Icon, t(m.newShell), () => void newShell(), disabled)}
           {tool(
             Layout2ColumnIcon,
@@ -786,6 +811,25 @@ export function TerminalWorkspace({
             setHelp((v) => !v),
           )}
           {tool(RefreshIcon, t(m.refresh), refresh)}
+          {onToggleFullscreen ? (
+            <Button
+              aria-label={
+                fullscreen ? t(m.collapseWorkbench) : t(m.expandWorkbench)
+              }
+              aria-pressed={fullscreen}
+              data-testid="herdr-toggle-fullscreen"
+              data-voice-risk="confirm"
+              onClick={onToggleFullscreen}
+              size="compactIcon"
+              title={fullscreen ? t(m.collapseWorkbench) : t(m.expandWorkbench)}
+              tone="ghost"
+            >
+              <Icon
+                icon={fullscreen ? ArrowShrink01Icon : ArrowExpand01Icon}
+                size={15}
+              />
+            </Button>
+          ) : null}
         </div>
       </div>
       {prefix ? (
@@ -1210,6 +1254,13 @@ export function TerminalWorkspace({
                       buttonClassName="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       label={t(m.paneActionsMenu)}
                       menuClassName="app-popover-card fixed z-[100] w-60 p-1"
+                      onOpenChange={(nextOpen) =>
+                        setOpenPaneMenuId(nextOpen ? pane.id : null)
+                      }
+                      open={
+                        dialogOpen && isActiveTab && openPaneMenuId === pane.id
+                      }
+                      portalContainer={portalContainer}
                       sections={buildCompactPaneMenuSections(
                         writable,
                         controls,
@@ -1302,7 +1353,11 @@ export function TerminalWorkspace({
                                 setPaneWrite(pane.id, writable)
                               }
                               toolbar={toolbarLeading}
-                              toolbarTrailing={toolbarTrailing}
+                              toolbarTrailing={
+                                isActiveTab && paneMode === "terminal"
+                                  ? toolbarTrailing
+                                  : undefined
+                              }
                               focused={
                                 dialogOpen &&
                                 isActiveTab &&
@@ -1510,7 +1565,7 @@ export function TerminalWorkspace({
             })}
         </div>
       </div>
-      {launchOpen
+      {dialogOpen && launchOpen
         ? renderLaunch(project?.cwd ?? "", attach, () => onLaunchOpen(false))
         : null}
     </div>

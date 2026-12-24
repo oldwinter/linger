@@ -3,7 +3,10 @@ import type {
   ContextTargetResidency,
   ExecutionContextRef,
 } from "./context-ref.js";
-import type { RunWakeKind } from "../agent-features/inbox-source/types.js";
+import type {
+  RunWakeKind,
+  RunWakeSource,
+} from "../agent-features/inbox-source/types.js";
 import type { AgentId } from "./types.js";
 
 /** A one-shot maintenance timer handed off to the registry on idle release. */
@@ -20,6 +23,13 @@ export interface DetachedMaintenanceTimer {
  * imports the executor and never the reverse. `TExecutor` is the executor
  * class, kept generic so this port imports nothing from it.
  */
+export interface UnsettledWaitingBaseline {
+  readonly waitingInputIds?: readonly string[];
+  readonly maxInputSequence?: string;
+}
+
+export type AuthSettlementRetryReason = "read_failed" | "stale_empty_snapshot";
+
 export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   /** The executor is the published instance of its Context key. */
   owns(executor: TExecutor): boolean;
@@ -51,7 +61,8 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   persistTargetResidency(
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
-  ): Promise<void>;
+    options?: { readonly onlyIfNoWaitingWork?: boolean },
+  ): Promise<"updated" | "has_waiting_work" | "unsupported" | void>;
   releaseIdleContext(
     executor: TExecutor,
     detachedTimers?: readonly DetachedMaintenanceTimer[],
@@ -78,6 +89,25 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   ): boolean;
   /** Schedules a restore retry for an input whose activation failed recoverably. */
   retryActivationLater(executor: TExecutor, error: unknown): Promise<void>;
+  /**
+   * Pauses periodic fallback scans when waiting work could not be settled on
+   * authentication failure (e.g. legacy TeamHub omitting waiting_input_ids or
+   * returning 405), using only the immutable pre-activation baseline.
+   */
+  pauseUnsettledWaitingWork?(
+    executor: TExecutor,
+    baseline: UnsettledWaitingBaseline,
+  ): Promise<void> | void;
+  /**
+   * Schedules a bounded follow-up attempt when authentication_required hit a
+   * transient work-state read error (e.g. 503) or when new work arrived after
+   * an empty pre-activation snapshot.
+   */
+  retryAuthSettlementLater?(
+    executor: TExecutor,
+    reason: AuthSettlementRetryReason,
+    error?: unknown,
+  ): Promise<void> | void;
   /** Whether a suspended Context may be activated now for maintenance. */
   canRunMaintenance(runtime: Readonly<TRuntimeSettings>): boolean;
   /** The Agent's Runtime or placement changed after this executor was created. */
@@ -86,5 +116,10 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
    * Queued input that the executor cannot take up directly: activation and
    * any Runtime replacement go through the Context's lifecycle queue.
    */
-  takeUpQueuedInputSlow(executor: TExecutor, kind: RunWakeKind): Promise<void>;
+  takeUpQueuedInputSlow(
+    executor: TExecutor,
+    kind: RunWakeKind,
+    source?: RunWakeSource,
+    wakeTick?: number,
+  ): Promise<void>;
 }

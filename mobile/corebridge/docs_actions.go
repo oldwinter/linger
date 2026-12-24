@@ -191,7 +191,7 @@ func (r *Runtime) handleDocsTree(ctx context.Context, payload json.RawMessage) (
 	}
 
 	snap := r.store.Snapshot()
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		if view == "my" && len(snap.Documents) > 0 {
 			return DocsTreeDTO{
@@ -268,7 +268,7 @@ func (r *Runtime) handleDocsTree(ctx context.Context, payload json.RawMessage) (
 			return nil, "", err
 		}
 		docs := nonNilSlice(page.Items)
-		if cs := r.store.Cache(); cs != nil && len(docs) > 0 {
+		if cs := r.store.CacheFor(ctx); cs != nil && len(docs) > 0 {
 			_ = cs.UpsertDocuments(ctx, docs)
 		}
 		return DocsTreeDTO{
@@ -293,19 +293,19 @@ func (r *Runtime) handleDocsGet(ctx context.Context, payload json.RawMessage) (a
 	}
 
 	if d := r.demoRef(); d != nil {
-		dto, found := d.docsGet(docID, r.cacheDocBytes)
+		dto, found := d.docsGet(docID, r.docWriter(ctx))
 		if !found {
 			return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo document %q not found", docID)
 		}
 		return dto, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
 	snap := r.store.Snapshot()
-	dto := fetchDocDetailConcurrently(ctx, client, snap, r.cacheDocBytes, docID)
+	dto := fetchDocDetailConcurrently(ctx, client, snap, r.docWriter(ctx), docID)
 	return dto, "", nil
 }
 
@@ -487,7 +487,7 @@ func (r *Runtime) handleDocsVersionContent(ctx context.Context, payload json.Raw
 	}
 
 	if d := r.demoRef(); d != nil {
-		content, found := d.docsVersionContent(strings.TrimSpace(p.DocID), versionID, r.cacheDocBytes)
+		content, found := d.docsVersionContent(strings.TrimSpace(p.DocID), versionID, r.docWriter(ctx))
 		if !found {
 			return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo document version %q not found", versionID)
 		}
@@ -498,7 +498,7 @@ func (r *Runtime) handleDocsVersionContent(ctx context.Context, payload json.Raw
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -514,7 +514,7 @@ func (r *Runtime) handleDocsVersionContent(ctx context.Context, payload json.Raw
 		Title:  strings.TrimSpace(p.Filename),
 		Format: strings.TrimSpace(p.Format),
 	}
-	content := buildDocContent(docMeta, ct, data, versionID, docMeta.Title, "ver:"+versionID, r.cacheDocBytes)
+	content := buildDocContent(docMeta, ct, data, versionID, docMeta.Title, "ver:"+versionID, r.docWriter(ctx))
 	return map[string]any{
 		"version_id": versionID,
 		"content":    content,
@@ -548,7 +548,7 @@ func (r *Runtime) handleDocsRestoreHistory(ctx context.Context, payload json.Raw
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -588,7 +588,7 @@ func (r *Runtime) handleDocsCommentCreate(ctx context.Context, payload json.RawM
 		return map[string]any{"thread": th, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -624,7 +624,7 @@ func (r *Runtime) handleDocsCommentReply(ctx context.Context, payload json.RawMe
 		return map[string]any{"thread_id": threadID, "comment": cm, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -656,7 +656,7 @@ func (r *Runtime) handleDocsCommentSetResolved(ctx context.Context, payload json
 		return map[string]any{"thread": th, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -715,7 +715,7 @@ func (r *Runtime) handleDocsCreate(ctx context.Context, payload json.RawMessage)
 		return map[string]any{"document": doc, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || snap.TenantID == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
@@ -772,7 +772,7 @@ func (r *Runtime) handleDocsCreate(ctx context.Context, payload json.RawMessage)
 		if err != nil {
 			return nil, "", err
 		}
-		if cs := r.store.Cache(); cs != nil {
+		if cs := r.store.CacheFor(ctx); cs != nil {
 			_ = cs.UpsertDocuments(ctx, []api.Document{doc})
 		}
 		r.coalescer.MarkDirty("library")
@@ -788,7 +788,7 @@ func (r *Runtime) handleDocsCreate(ctx context.Context, payload json.RawMessage)
 			doc = renamed
 		}
 	}
-	if cs := r.store.Cache(); cs != nil {
+	if cs := r.store.CacheFor(ctx); cs != nil {
 		_ = cs.UpsertDocuments(ctx, []api.Document{doc})
 	}
 	r.coalescer.MarkDirty("library")
@@ -821,7 +821,7 @@ func (r *Runtime) handleDocsUpdate(ctx context.Context, payload json.RawMessage)
 		return map[string]any{"document": updated, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -829,7 +829,7 @@ func (r *Runtime) handleDocsUpdate(ctx context.Context, payload json.RawMessage)
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
+	if cs := r.store.CacheFor(ctx); cs != nil {
 		_ = cs.UpsertDocuments(ctx, []api.Document{updated})
 	}
 	r.coalescer.MarkDirty("library")
@@ -862,7 +862,7 @@ func (r *Runtime) handleDocsSaveContent(ctx context.Context, payload json.RawMes
 	expectedVerID := strings.TrimSpace(p.ExpectedCurrentVersionID)
 
 	if d := r.demoRef(); d != nil {
-		updatedDoc, newVer, contentDTO, code, err := d.docsSaveContent(docID, p.Content, expectedVerID, r.cacheDocBytes)
+		updatedDoc, newVer, contentDTO, code, err := d.docsSaveContent(docID, p.Content, expectedVerID, r.docWriter(ctx))
 		if err != nil {
 			return nil, code, err
 		}
@@ -875,7 +875,7 @@ func (r *Runtime) handleDocsSaveContent(ctx context.Context, payload json.RawMes
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -1001,7 +1001,7 @@ func (r *Runtime) handleDocsSaveContent(ctx context.Context, payload json.RawMes
 			UpdatedAt:            ver.CreatedAt,
 		}
 	}
-	if cs := r.store.Cache(); cs != nil && updatedDoc.ID != "" {
+	if cs := r.store.CacheFor(ctx); cs != nil && updatedDoc.ID != "" {
 		_ = cs.UpsertDocuments(ctx, []api.Document{updatedDoc})
 	}
 
@@ -1013,7 +1013,7 @@ func (r *Runtime) handleDocsSaveContent(ctx context.Context, payload json.RawMes
 	if resolvedMediaType == "" {
 		resolvedMediaType = mediaType
 	}
-	contentDTO := buildDocContent(updatedDoc, resolvedMediaType, rawBytes, ver.ID, resolvedFilename, "doc:"+docID+":"+ver.ID, r.cacheDocBytes)
+	contentDTO := buildDocContent(updatedDoc, resolvedMediaType, rawBytes, ver.ID, resolvedFilename, "doc:"+docID+":"+ver.ID, r.docWriter(ctx))
 	r.coalescer.MarkDirty("library")
 	return map[string]any{
 		"document": updatedDoc,
@@ -1042,7 +1042,7 @@ func (r *Runtime) handleDocsDelete(ctx context.Context, payload json.RawMessage)
 		return map[string]any{"deleted": true, "doc_id": docID, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -1065,7 +1065,7 @@ func (r *Runtime) handleDocsUpload(ctx context.Context, payload json.RawMessage)
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	resolvedPath, code, err := resolveConfinedFilePath(p.Path, r.allowedUploadRoots())
+	resolvedPath, code, err := r.resolveUpload(ctx, p.Path)
 	if err != nil {
 		return nil, code, err
 	}
@@ -1102,7 +1102,7 @@ func (r *Runtime) handleDocsUpload(ctx context.Context, payload json.RawMessage)
 		return map[string]any{"document": doc, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || snap.TenantID == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
@@ -1111,7 +1111,7 @@ func (r *Runtime) handleDocsUpload(ctx context.Context, payload json.RawMessage)
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
+	if cs := r.store.CacheFor(ctx); cs != nil {
 		_ = cs.UpsertDocuments(ctx, []api.Document{doc})
 	}
 	r.coalescer.MarkDirty("library")
@@ -1144,7 +1144,7 @@ func (r *Runtime) handleDocsPreviewSession(ctx context.Context, payload json.Raw
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: docs.previewSession requires version_id")
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -1349,11 +1349,16 @@ func truncateUTF8(s string, maxBytes int) (string, bool) {
 	return s[:cut], true
 }
 
-func (r *Runtime) cacheDocBytes(cacheKey, contentType, filename string, data []byte) (string, error) {
-	if r == nil || r.media == nil || len(data) == 0 {
+func (r *Runtime) docWriter(ctx context.Context) docCacheWriter {
+	return func(key, contentType, filename string, data []byte) (string, error) {
+		return r.mediaFor(ctx).cacheDocBytes(key, contentType, filename, data)
+	}
+}
+
+func (m *mediaCache) cacheDocBytes(cacheKey, contentType, filename string, data []byte) (string, error) {
+	if m == nil || len(data) == 0 {
 		return "", errors.New("corebridge: media cache unavailable")
 	}
-	m := r.media
 	contentSum := sha256.Sum256(data)
 	sum := sha256.Sum256([]byte(cacheKey + "|" + hex.EncodeToString(contentSum[:])))
 	key := "doc_" + hex.EncodeToString(sum[:16])
@@ -1422,7 +1427,7 @@ func docCacheExtension(contentType, filename string) string {
 }
 
 func (r *Runtime) upsertTreeDocsToCache(ctx context.Context, nodes []api.DocumentTreeNode) {
-	cs := r.store.Cache()
+	cs := r.store.CacheFor(ctx)
 	if cs == nil || len(nodes) == 0 {
 		return
 	}

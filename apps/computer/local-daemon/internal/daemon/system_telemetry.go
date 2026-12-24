@@ -89,6 +89,9 @@ func (d *Daemon) handleSystemTelemetryCommand(ctx context.Context, stream transp
 		slog.Warn("system_telemetry.sample_failed", "error", err)
 		return sendFailed("SYSTEM_TELEMETRY_FAILED", "Could not sample system telemetry on this Computer.", true)
 	}
+	if !d.systemTelemetryPinnedSource.Load() {
+		snapshot.Hardware.Memory.PinnedRetrievalSource = ""
+	}
 
 	frame := wire.CapabilitySystemTelemetrySucceeded{
 		ProtocolVersion: request.ProtocolVersion,

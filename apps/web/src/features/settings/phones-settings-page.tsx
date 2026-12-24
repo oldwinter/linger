@@ -24,6 +24,12 @@ import { cn } from "@/lib/cn";
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { DesktopMobileCompanionSection } from "./desktop-mobile-companion-section";
 import { SameWifiSection } from "./direct-connection-section";
+import {
+  pairedPhoneLabel,
+  PairedPhoneName,
+  pairedPhoneRows,
+} from "./paired-phone-label";
+import { pairedPhoneMessages as labels } from "./paired-phone-label.messages";
 import { PhonePairingDialog } from "./phone-pairing-dialog";
 import {
   approvePairedPhone,
@@ -108,7 +114,10 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
   });
   const workspace = useDesktopLocalWorkspaceState();
   const [pairing, setPairing] = useState(false);
-  const [removing, setRemoving] = useState<PairedPhone>();
+  const [removing, setRemoving] = useState<{
+    phone: PairedPhone;
+    code: string;
+  }>();
   const [pairedName, setPairedName] = useState<string>();
 
   useEffect(() => {
@@ -118,6 +127,7 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
   }, [pairedName]);
 
   const phoneItems = Array.isArray(phones.data?.items) ? phones.data.items : [];
+  const rows = pairedPhoneRows(phoneItems);
   const pairButton = (
     <Button
       disabled={!phones.data}
@@ -142,7 +152,7 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
             {t(commonMessages.retry)}
           </Button>
         </div>
-      ) : phoneItems.length === 0 ? (
+      ) : rows.length === 0 ? (
         <SettingsCard
           className="px-4 py-8 text-center text-sm text-muted-foreground"
           divided={false}
@@ -151,10 +161,11 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
         </SettingsCard>
       ) : (
         <ul aria-label={t(m.listLabel)} className={settingsCardClassName}>
-          {phoneItems.map((phone) => (
+          {rows.map(({ phone, code }) => (
             <PhoneRow
+              code={code}
               key={phone.id}
-              onRemove={() => setRemoving(phone)}
+              onRemove={() => setRemoving({ phone, code })}
               phone={phone}
             />
           ))}
@@ -189,8 +200,9 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
 
       {removing ? (
         <RemovePhoneDialog
+          code={removing.code}
           onClose={() => setRemoving(undefined)}
-          phone={removing}
+          phone={removing.phone}
         />
       ) : null}
 
@@ -238,28 +250,32 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
 }
 
 function PhoneRow({
+  code,
   onRemove,
   phone,
 }: {
+  code: string;
   onRemove: () => void;
   phone: PairedPhone;
 }) {
   const translation = useTranslation();
   const { t } = translation;
+  const { pairing, target } = pairedPhoneLabel(t, phone, code);
+  const removeLabel = t(labels.remove, { target });
   return (
-    <li className="flex min-h-14 items-center gap-3 px-4 py-3">
+    <li
+      aria-label={target}
+      className="flex min-h-14 flex-wrap items-center gap-3 px-4 py-3"
+    >
       <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
         <Icon icon={SmartPhone01Icon} size={16} />
       </span>
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-medium text-foreground">
-          {phone.name}
-        </p>
+      <div className="min-w-0 flex-[1_1_9rem]">
+        <PairedPhoneName name={phone.name} pairing={pairing} />
         {phone.status === "pending" ? (
-          <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+          <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <StatusDot tone="neutral" />
             {t(m.waitingApproval)}
-            <span aria-hidden>·</span>
             <span className="font-mono tabular-nums">
               {phone.confirmation_code}
             </span>
@@ -269,28 +285,40 @@ function PhoneRow({
             <StatusDot tone={phone.connected ? "success" : "neutral"} />
             {phone.connected
               ? t(m.connectedNow)
-              : t(m.lastSeen, {
-                  time: relativeTime(phone.last_seen_at, translation),
-                })}
+              : Number.isFinite(Date.parse(phone.last_seen_at))
+                ? t(m.lastSeen, {
+                    time: relativeTime(phone.last_seen_at, translation),
+                  })
+                : t(labels.unknownLastSeen)}
           </p>
         )}
       </div>
-      {phone.status === "pending" ? <ApprovePhoneButton phone={phone} /> : null}
-      <button
-        aria-label={t(m.phoneActions, { name: phone.name })}
-        className="workspace-file-action text-destructive"
-        data-voice-risk="never"
-        onClick={onRemove}
-        title={t(commonMessages.remove)}
-        type="button"
-      >
-        <Icon icon={Delete02Icon} size={14} />
-      </button>
+      <div className="ml-auto flex items-center gap-3">
+        {phone.status === "pending" ? (
+          <ApprovePhoneButton phone={phone} target={target} />
+        ) : null}
+        <button
+          aria-label={removeLabel}
+          className="workspace-file-action text-destructive"
+          data-voice-risk="never"
+          onClick={onRemove}
+          title={removeLabel}
+          type="button"
+        >
+          <Icon icon={Delete02Icon} size={14} />
+        </button>
+      </div>
     </li>
   );
 }
 
-function ApprovePhoneButton({ phone }: { phone: PairedPhone }) {
+function ApprovePhoneButton({
+  phone,
+  target,
+}: {
+  phone: PairedPhone;
+  target: string;
+}) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -306,6 +334,7 @@ function ApprovePhoneButton({ phone }: { phone: PairedPhone }) {
   });
   return (
     <Button
+      aria-label={t(labels.approve, { target })}
       data-voice-risk="confirm"
       disabled={approve.isPending}
       onClick={() => {
@@ -322,9 +351,11 @@ function ApprovePhoneButton({ phone }: { phone: PairedPhone }) {
 }
 
 function RemovePhoneDialog({
+  code,
   onClose,
   phone,
 }: {
+  code: string;
   onClose: () => void;
   phone: PairedPhone;
 }) {
@@ -332,6 +363,7 @@ function RemovePhoneDialog({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const removingRef = useRef(false);
+  const { target } = pairedPhoneLabel(t, phone, code);
   const remove = useMutation({
     mutationFn: () => removePairedPhone(client, phone.id),
     onSettled: () => {
@@ -347,10 +379,15 @@ function RemovePhoneDialog({
       description={t(m.removeDescription)}
       footer={
         <>
-          <Button disabled={remove.isPending} onClick={onClose}>
+          <Button
+            aria-label={t(labels.cancelRemove, { target })}
+            disabled={remove.isPending}
+            onClick={onClose}
+          >
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            aria-label={t(labels.remove, { target })}
             data-voice-risk="never"
             loading={remove.isPending}
             onClick={() => {
@@ -368,7 +405,11 @@ function RemovePhoneDialog({
         if (!remove.isPending && !removingRef.current) onClose();
       }}
       size="sm"
-      title={t(m.removeTitle, { name: phone.name })}
+      title={
+        <span className="block text-balance [overflow-wrap:anywhere]">
+          {t(m.removeTitle, { name: target })}
+        </span>
+      }
     >
       {remove.isError ? (
         <div className="px-5 py-4">

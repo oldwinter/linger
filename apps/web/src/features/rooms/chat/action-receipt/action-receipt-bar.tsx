@@ -17,7 +17,10 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { actionReceiptMessages as m } from "./action-receipt.messages";
+import {
+  actionReceiptMessages as m,
+  receiptNetworkMessages as network,
+} from "./action-receipt.messages";
 import {
   collapseReceiptSamples,
   formatActionReceiptVisibilityLabel,
@@ -149,8 +152,10 @@ function formatUntouchedItem(
 
 interface ActionReceiptDetailsCardProps {
   readonly detailsId: string;
+  readonly uncertain: boolean;
   readonly inRouter: boolean;
-  readonly isZeroOutbound: boolean;
+  readonly isLocal: boolean;
+  readonly receiveOnly: boolean;
   readonly networkPath: string | undefined;
   readonly readParts: readonly string[];
   readonly readSamples: readonly string[];
@@ -167,8 +172,10 @@ interface ActionReceiptDetailsCardProps {
 
 function ActionReceiptDetailsCard({
   detailsId,
+  uncertain,
   inRouter,
-  isZeroOutbound,
+  isLocal,
+  receiveOnly,
   networkPath,
   readParts,
   readSamples,
@@ -181,6 +188,9 @@ function ActionReceiptDetailsCard({
   wroteSamples,
 }: ActionReceiptDetailsCardProps) {
   const t = useT();
+  const hasHosts = receipt.outboundTargets.length > 0;
+  const useHostsLabel =
+    receipt.sentTargets.length < receipt.outboundTargets.length;
   return (
     <div
       className="mt-1.5 w-full max-w-xl rounded-lg border border-app-border/80 bg-app-surface px-3 py-2.5 text-xs"
@@ -203,7 +213,9 @@ function ActionReceiptDetailsCard({
         <dt className="font-medium text-app-muted">{t(m.labelWrote)}</dt>
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           <div>
-            {wroteParts.length > 0 ? wroteParts.join(sep) : t(m.wroteNone)}
+            {wroteParts.length > 0
+              ? wroteParts.join(sep)
+              : t(isLocal ? m.wroteNone : m.summaryWroteNone)}
           </div>
           {wroteSamples.length > 0 ? (
             <p className="mt-0.5 truncate text-[11px] text-app-muted">
@@ -219,34 +231,75 @@ function ActionReceiptDetailsCard({
             : t(m.untouchedNone)}
         </dd>
 
-        <dt className="font-medium text-app-muted">{t(m.labelOutbound)}</dt>
+        <dt className="font-medium text-app-muted">
+          {t(
+            uncertain || receiveOnly || useHostsLabel
+              ? network.label
+              : m.labelOutbound,
+          )}
+        </dt>
         <dd className="min-w-0 tabular-nums text-app-ink [overflow-wrap:anywhere]">
-          {receipt.outboundBytes === null ? (
-            <span className="text-app-muted">
-              {t(m.summaryOutboundUnavailable)}
-            </span>
-          ) : isZeroOutbound ? (
+          {receipt.outboundBytes === null && !receiveOnly ? (
+            uncertain ? null : (
+              <span className="text-app-muted">
+                {t(m.summaryOutboundUnavailable)}
+              </span>
+            )
+          ) : isLocal ? (
             <span className="font-medium text-app-success">
               {t(m.outboundZeroLocal)}
             </span>
           ) : (
-            <div>
-              <span className="font-medium text-app-warning">
-                {t(m.outboundSummary, {
-                  received: formatReceiptBytes(receipt.inboundBytes ?? 0),
-                  sent: formatReceiptBytes(receipt.outboundBytes),
-                })}
-                {receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""}
-              </span>
-              {receipt.outboundTargets.length > 0 ? (
-                <p className="mt-0.5 truncate text-[11px] text-app-muted">
-                  {t(m.outboundDestinations, {
-                    hosts: receipt.outboundTargets.join(sep),
+            <span
+              className={cn(
+                "font-medium",
+                Boolean(receipt.outboundBytes) && "text-app-warning",
+              )}
+            >
+              {receipt.outboundBytes === null
+                ? t(network.received, {
+                    traffic: formatReceiptBytes(receipt.inboundBytes ?? 0),
+                  })
+                : t(m.outboundSummary, {
+                    received: formatReceiptBytes(receipt.inboundBytes ?? 0),
+                    sent: formatReceiptBytes(receipt.outboundBytes),
                   })}
-                </p>
-              ) : null}
-            </div>
+              {receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""}
+            </span>
           )}
+          {hasHosts ? (
+            <p className="mt-0.5 truncate text-[11px] text-app-muted">
+              {t(useHostsLabel ? network.hosts : m.outboundDestinations, {
+                hosts: receipt.outboundTargets.join(sep),
+              })}
+            </p>
+          ) : null}
+          {receipt.unknownDestination ? (
+            <p className="text-app-muted">
+              {t(
+                receipt.outboundBytes ||
+                  receiveOnly ||
+                  hasHosts ||
+                  receipt.proxy
+                  ? network.otherUnknown
+                  : network.unknown,
+              )}
+            </p>
+          ) : null}
+          {receipt.proxy ? (
+            <p className="text-app-muted">
+              {receipt.proxy.sent === 0
+                ? t(network.proxyObserved)
+                : t(
+                    receipt.proxy.estimated
+                      ? network.proxyEstimate
+                      : network.proxyDetails,
+                    {
+                      sent: formatReceiptBytes(receipt.proxy.sent),
+                    },
+                  )}
+            </p>
+          ) : null}
         </dd>
       </dl>
 
@@ -362,16 +415,29 @@ export function ActionReceiptBarView({
         })
       : null;
 
-  const isZeroOutbound = receipt.outboundBytes === 0;
+  const uncertain = Boolean(receipt.proxy || receipt.unknownDestination);
   const hasOffDeviceEgress = hasActionReceiptOffDeviceEgress(receipt);
-  const outboundSummary =
-    receipt.outboundBytes !== null
-      ? t(m.summaryOutbound, {
-          traffic: `${formatReceiptBytes(receipt.outboundBytes)}${
+  const receiveOnly = !receipt.outboundBytes && (receipt.inboundBytes ?? 0) > 0;
+  const isLocal =
+    !receiveOnly &&
+    !hasOffDeviceEgress &&
+    receipt.untouched.includes("off_device");
+  const bytes = receiveOnly ? receipt.inboundBytes : receipt.outboundBytes;
+  const summaryMessage = receiveOnly
+    ? uncertain
+      ? network.receivedUnknown
+      : network.received
+    : uncertain
+      ? network.confirmed
+      : m.summaryOutbound;
+  const networkSummary =
+    bytes === null
+      ? t(uncertain ? network.proxySummary : m.summaryOutboundUnavailable)
+      : t(summaryMessage, {
+          traffic: `${formatReceiptBytes(bytes)}${
             receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""
           }`,
-        })
-      : t(m.summaryOutboundUnavailable);
+        });
 
   // Keep the 1-line collapsed bar concise (read + wrote + outbound) so desktop
   // and 375px mobile views stay scannable; full untouched scope sits inside the
@@ -430,12 +496,21 @@ export function ActionReceiptBarView({
     <section
       aria-label={t(m.receiptRegionAria)}
       className="mt-1.5 flex max-w-full flex-col items-start"
-      data-egress-tone={hasOffDeviceEgress ? "off-device" : "local"}
+      data-egress-tone={
+        hasOffDeviceEgress
+          ? "off-device"
+          : isLocal
+            ? "local"
+            : receiveOnly
+              ? "inbound"
+              : "unknown"
+      }
       data-testid="agent-action-receipt"
     >
       <div className="group/receipt inline-flex max-w-full items-center gap-1">
         <button
           aria-controls={detailsId}
+          aria-describedby={`${detailsId}-network`}
           aria-expanded={expanded}
           aria-label={t(expanded ? m.toggleCollapseAria : m.toggleExpandAria)}
           className={cn(
@@ -454,11 +529,7 @@ export function ActionReceiptBarView({
               "shrink-0",
               hasOffDeviceEgress ? "text-app-warning" : "text-app-muted/75",
             )}
-            icon={
-              isZeroOutbound && !hasOffDeviceEgress
-                ? Shield01Icon
-                : Activity01Icon
-            }
+            icon={isLocal ? Shield01Icon : Activity01Icon}
             size={12}
           />
           <span className="min-w-0 truncate">
@@ -474,8 +545,9 @@ export function ActionReceiptBarView({
                 ? "font-medium text-app-warning"
                 : "text-app-muted",
             )}
+            id={`${detailsId}-network`}
           >
-            {outboundSummary}
+            {networkSummary}
           </span>
           <Icon
             className={cn(
@@ -506,9 +578,11 @@ export function ActionReceiptBarView({
 
       {expanded ? (
         <ActionReceiptDetailsCard
+          uncertain={uncertain}
           detailsId={detailsId}
           inRouter={inRouter}
-          isZeroOutbound={isZeroOutbound}
+          isLocal={isLocal}
+          receiveOnly={receiveOnly}
           networkPath={networkPath}
           readParts={readParts}
           readSamples={readSamples}

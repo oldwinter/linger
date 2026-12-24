@@ -108,6 +108,7 @@ import {
   orderRoomMessages,
   useRoomConversation,
 } from "./use-room-conversation";
+import { createLocalMessageId } from "./use-room-message-delivery";
 import { useRoomTimelineScroll } from "./use-room-timeline-scroll";
 import { useDocumentCardMetadata } from "../files/use-document-card-metadata";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
@@ -507,9 +508,22 @@ function ThreadPanelContent({
 
   function sendReply(value: MessageComposition) {
     if (!threadRoomId || !participating) return;
-    timeline.pinToLatest();
+    const clientId =
+      value.clientId ?? value.messageIdempotencyKey ?? createLocalMessageId();
+    const anchorToken = timeline.scrollAfterSend({ clientId });
+    const upstreamOnCommitted = value.onCommitted;
     void conversation.delivery.sendMessage(
-      withDirectRoomWireBody(value, directPeer),
+      withDirectRoomWireBody(
+        {
+          ...value,
+          clientId,
+          onCommitted: (messageId) => {
+            timeline.bindSentPromptMessageId(anchorToken, messageId);
+            upstreamOnCommitted?.(messageId);
+          },
+        },
+        directPeer,
+      ),
     );
   }
 
@@ -770,24 +784,29 @@ function ThreadPanelContent({
                 const message = pendingRepliesById.get(clientId);
                 if (!message) return null;
                 return (
-                  <PendingMessageRow
-                    actorId={currentActorId}
-                    actorName={
-                      rowContext.actorDisplayNames[currentActorId ?? ""] ??
-                      t(commonMessages.you)
-                    }
-                    directAgentPeer={directPeer}
-                    message={message}
-                    onCancel={conversation.delivery.cancelMessage}
-                    onOpenProfile={onOpenProfile}
-                    onRestoreToDraft={handleRestorePendingReply}
-                    onRetry={conversation.delivery.retryMessage}
-                    startsGroup={
-                      hasLeadingNotice ||
-                      (index === 0 &&
-                        replies.at(-1)?.author.id !== currentActorId)
-                    }
-                  />
+                  <div
+                    className="contents"
+                    data-pending-client-id={message.clientId}
+                  >
+                    <PendingMessageRow
+                      actorId={currentActorId}
+                      actorName={
+                        rowContext.actorDisplayNames[currentActorId ?? ""] ??
+                        t(commonMessages.you)
+                      }
+                      directAgentPeer={directPeer}
+                      message={message}
+                      onCancel={conversation.delivery.cancelMessage}
+                      onOpenProfile={onOpenProfile}
+                      onRestoreToDraft={handleRestorePendingReply}
+                      onRetry={conversation.delivery.retryMessage}
+                      startsGroup={
+                        hasLeadingNotice ||
+                        (index === 0 &&
+                          replies.at(-1)?.author.id !== currentActorId)
+                      }
+                    />
+                  </div>
                 );
               }}
               replies={presentedReplies}

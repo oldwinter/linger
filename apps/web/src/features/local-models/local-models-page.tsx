@@ -1011,6 +1011,8 @@ function ComputerModels({
                 {status ? (
                   <ModelSourceTabs
                     active={status.mode}
+                    computerId={computerId}
+                    isLocalDesktop={isLocalDesktop}
                     activeSummary={
                       resolvedSubscription?.activeRuntimeReady
                         ? activeSourceLabel(status, t, {
@@ -3151,6 +3153,7 @@ function Library({
           assignableAgents={assignableAgents}
           disabled={!confirmable(dialogEntry, "remove")}
           entry={dialogEntry}
+          isLocalDesktop={isLocalDesktop}
           onClose={() => setDialog(null)}
           onConfirm={() =>
             act({ action: "remove", modelId: dialogEntry.model.id })

@@ -630,6 +630,21 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 		m.outbox = dst
 		return nil
 
+	case norm == "DELETE FROM outbox_queue WHERE id = ? AND kind = ? AND target_id = ?":
+		id := asInt64(args, 0)
+		kind := asString(args, 1)
+		targetID := asString(args, 2)
+		dst := m.outbox[:0]
+		for _, r := range m.outbox {
+			if r.id == id && r.kind == kind && r.targetID == targetID {
+				delete(m.outboxKeys, r.idempotencyKey)
+				continue
+			}
+			dst = append(dst, r)
+		}
+		m.outbox = dst
+		return nil
+
 	case norm == "UPDATE outbox_queue SET attempts = attempts + 1, last_error = ? WHERE id = ?":
 		lastErr := asString(args, 0)
 		id := asInt64(args, 1)

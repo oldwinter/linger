@@ -17,6 +17,7 @@ import {
   type RuntimeContext,
   type TeamHubRuntimeStateClient,
   isTeamHubNotFound,
+  isTeamHubWaitingWorkConflict,
 } from "./teamhub-runtime-state-client.js";
 
 const RECONCILE_PAGE_LIMIT = 1_000;
@@ -545,10 +546,32 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     }
   }
 
-  async setTargetResidency(
+  /** Refreshes the cached Context record after an atomic TeamHub mutation. */
+  observeContext(context: RuntimeContext): void {
+    if (this.#closed) return;
+    this.#remember(context, this.#held.has(context.context_key));
+  }
+
+  setTargetResidency(
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
   ): Promise<"updated" | "not_found"> {
+    return this.#setTargetResidency(ref, targetResidency, false) as Promise<
+      "updated" | "not_found"
+    >;
+  }
+
+  suspendIfNoWaitingWork(
+    ref: ExecutionContextRef,
+  ): Promise<"updated" | "not_found" | "has_waiting_work" | "unsupported"> {
+    return this.#setTargetResidency(ref, "suspended", true);
+  }
+
+  async #setTargetResidency(
+    ref: ExecutionContextRef,
+    targetResidency: ContextTargetResidency,
+    guardWaiting: boolean,
+  ): Promise<"updated" | "not_found" | "has_waiting_work" | "unsupported"> {
     this.#assertOpen();
     assertResidency(targetResidency);
     const contextKey = encodeExecutionContextRef(ref);
@@ -562,11 +585,32 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       let conflictError: unknown;
       const observation = this.#beginObservation();
       try {
-        const updated = await this.#client.setContextResidency({
-          context_key: contextKey,
-          expected_revision: revision,
-          target_residency: targetResidency,
-        });
+        let updated: RuntimeContext;
+        try {
+          updated = await this.#client.setContextResidency({
+            context_key: contextKey,
+            expected_revision: revision,
+            target_residency: targetResidency,
+            ...(guardWaiting ? { only_if_no_waiting_work: true } : {}),
+          });
+        } catch (error) {
+          if (guardWaiting && isTeamHubWaitingWorkConflict(error)) {
+            return "has_waiting_work";
+          }
+          // Rolling-upgrade safety: an older TeamHub with DisallowUnknownFields
+          // rejects only_if_no_waiting_work with 400 INVALID_REQUEST. Never fall
+          // back to an unguarded suspended write that can race with concurrent
+          // ordinary Inbox arrivals; keep active residency instead.
+          if (
+            guardWaiting &&
+            error instanceof TeamHubRuntimeStateError &&
+            error.status === 400 &&
+            error.code === "INVALID_REQUEST"
+          ) {
+            return "unsupported";
+          }
+          throw error;
+        }
         if (this.#closed) return "updated";
         this.#remember(
           updated,

@@ -157,7 +157,8 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 		seq := b.pending[id]
 		delete(b.pending, id)
 		applied, loaded := b.applied[id]
-		client := s.client
+		session := s.outboxSessionLocked()
+		client := session.Client
 		s.mu.Unlock()
 		if client == nil || (seq > 0 && seq <= applied) {
 			continue
@@ -169,7 +170,7 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 		runs, _ := client.ListRoomRunStatuses(ctx, id)
 
 		s.mu.Lock()
-		if s.connGen != gen || ctx.Err() != nil || !s.applyRoomBodyLocked(id, page, loaded) {
+		if s.connGen != gen || session.Generation != s.workspaceGen || ctx.Err() != nil || !s.applyRoomBodyLocked(id, page, loaded) {
 			s.mu.Unlock()
 			continue
 		}
@@ -177,7 +178,7 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 			s.mergeRoomRunsLocked(id, runs)
 		}
 		s.rebuildPendingDecisionsLocked()
-		cs := s.cacheStore
+		cs := session.Cache
 		s.mu.Unlock()
 		if cs != nil {
 			_ = cs.UpsertMessages(ctx, page.Items)

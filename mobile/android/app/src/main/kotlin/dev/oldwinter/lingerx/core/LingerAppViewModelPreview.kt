@@ -132,7 +132,7 @@ internal fun buildSeedPreviewState(
         TenantAgentDto(ActorDto("act_crane", "ten_demo", "agent", "Notes Clerk"), "specialist", "figure:note_14:393A44", description = "Research notes and wiki index"),
     )
     return LingerUiState(
-        route = AppRoute.Main(RootTab.ROOMS),
+        route = AppRoute.Main(RootTab.FEED),
         nativeCoreActive = false,
         core = CoreScopeDto(
             demoMode = true,

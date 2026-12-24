@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { reportTeamHubAuthenticationRequired } from "@/features/teamhub/teamhub-authentication";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -31,6 +31,14 @@ export function useRoomRunStatusCollection({
 }: RoomRunStatusSubscription) {
   const { client, runStatuses } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const target = enabled ? `${tenantId}:${roomId}` : "";
+  const [loaded, setLoaded] = useState<{
+    readonly k: string;
+    readonly s: typeof runStatuses;
+  } | null>(null);
+  const initialSnapshotLoaded = Boolean(
+    enabled && loaded && loaded.k === target && loaded.s === runStatuses,
+  );
   const runStatusQuery = useQuery({
     ...roomRunStatusesQueryOptions(client, tenantId, roomId),
     enabled: false,
@@ -38,6 +46,7 @@ export function useRoomRunStatusCollection({
 
   useEffect(() => {
     if (!enabled) return undefined;
+    let active = true;
     const runStatusQueryKey = roomRunStatusesQueryKey(tenantId, roomId);
     let previousActiveRunStatusIds = collectActiveRunStatusIds(
       queryClient.getQueryData<TeamHubRunStatusList>(runStatusQueryKey)
@@ -70,10 +79,15 @@ export function useRoomRunStatusCollection({
         }
         previousActiveRunStatusIds = activeRunStatusIds;
       },
+      onInitialSnapshotLoaded: () => {
+        if (active) setLoaded({ k: target, s: runStatuses });
+      },
       onSessionExpired: reportTeamHubAuthenticationRequired,
       roomId,
     });
     return () => {
+      active = false;
+      setLoaded(null);
       unsubscribe();
       if (published)
         queryClient.setQueryData<RoomRunStatusCollection>(
@@ -85,9 +99,10 @@ export function useRoomRunStatusCollection({
             },
         );
     };
-  }, [client, enabled, queryClient, roomId, runStatuses, tenantId]);
+  }, [client, enabled, queryClient, roomId, runStatuses, target, tenantId]);
 
   return {
+    initialSnapshotLoaded,
     items: runStatusQuery.data?.items ?? emptyRunStatuses,
     synchronized: enabled && (runStatusQuery.data?.livePublishers ?? 0) > 0,
   };

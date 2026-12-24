@@ -20,6 +20,7 @@ import { ConfigStore } from "../config.js";
 import { EventBus, LOCAL_INSTANCE, type ModuleContext } from "../modules.js";
 import {
   TailscaleMeshGateway,
+  type TailscaleMeshGatewayOptions,
   incomingScheme,
   rewriteDocumentPreviewUrl,
   rewriteEnrollmentGatewayUrl,
@@ -1178,6 +1179,29 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     expect(joinOrder).toEqual(["http://100.64.2.2:48220"]);
   });
 
+  const loopbackInviteHub = {
+    bindHost: "127.0.0.1",
+    allowLoopbackPeers: true,
+    gatewayFactory: (options: TailscaleMeshGatewayOptions) =>
+      new TailscaleMeshGateway({ ...options, port: 0 }),
+  };
+
+  async function enableInviteHub(hub: TailscaleMeshModule) {
+    const listening = await hub.runCommand({
+      op: "config.update",
+      patch: { enabled: true },
+    });
+    expect(listening.hubRunning, listening.hubError).toBe(true);
+
+    // Pin the OS-assigned port so invite.create keeps the same live gateway.
+    const enabled = await hub.runCommand({
+      op: "config.update",
+      patch: { port: listening.hubListenPort },
+    });
+    expect(enabled.hubListenPort).toBe(listening.hubListenPort);
+    return enabled;
+  }
+
   it("mints a dedicated Hub session via instance.origin (localhost) during real Hub-to-Spoke invite join", async () => {
     const tmpRoot = await mkdtemp(
       path.join(os.tmpdir(), "linger-mesh-redeem-"),
@@ -1348,9 +1372,8 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
       file: path.join(instanceRoot, "local-account.json"),
     }));
     const hub = new TailscaleMeshModule({
-      bindHost: "127.0.0.1",
+      ...loopbackInviteHub,
       defaultHostName: "Mac Mini Hub",
-      allowLoopbackPeers: true,
       localServer: {
         home: localHome,
         hasLocalInstance: async () => true,
@@ -1373,10 +1396,7 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     cleanups.push(() => hub.stop());
     await hub.start(hubCtx);
 
-    const enabled = await hub.runCommand({
-      op: "config.update",
-      patch: { enabled: true, port: 48233 },
-    });
+    const enabled = await enableInviteHub(hub);
     expect(enabled.hubRunning).toBe(true);
 
     const invited = await hub.runCommand({ op: "invite.create" });
@@ -1588,9 +1608,8 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
       displayName: "Legacy Hub",
     });
     const hub = new TailscaleMeshModule({
-      bindHost: "127.0.0.1",
+      ...loopbackInviteHub,
       defaultHostName: "Legacy Hub",
-      allowLoopbackPeers: true,
       localServer: {
         home: defaultHome,
         activeHome: async () => customHome,
@@ -1622,10 +1641,7 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
       get: () => undefined,
     } as unknown as ModuleContext);
 
-    const enabled = await hub.runCommand({
-      op: "config.update",
-      patch: { enabled: true, port: 48234 },
-    });
+    const enabled = await enableInviteHub(hub);
     const invited = await hub.runCommand({ op: "invite.create" });
     const parsedInvite = parseMeshInvite(invited.invite!.inviteToken)!;
 
@@ -1795,9 +1811,8 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
       file: path.join(instanceRoot, "local-account.json"),
     }));
     const hub = new TailscaleMeshModule({
-      bindHost: "127.0.0.1",
+      ...loopbackInviteHub,
       defaultHostName: "Forged Hub",
-      allowLoopbackPeers: true,
       localServer: {
         home: localHome,
         hasLocalInstance: async () => true,
@@ -1827,10 +1842,7 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
       get: () => undefined,
     } as unknown as ModuleContext);
 
-    const enabled = await hub.runCommand({
-      op: "config.update",
-      patch: { enabled: true, port: 48235 },
-    });
+    const enabled = await enableInviteHub(hub);
     const invited = await hub.runCommand({ op: "invite.create" });
     const parsedInvite = parseMeshInvite(invited.invite!.inviteToken)!;
 

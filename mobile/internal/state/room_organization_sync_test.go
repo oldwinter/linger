@@ -90,19 +90,26 @@ func TestRoomOrgCloudSyncHydratesServerStateAndPersistsLocally(t *testing.T) {
 		t.Fatal("expected cloud hydration to trigger OnNotify")
 	}
 
-	// Verify hydrated state was persisted to local config.Store for instant cold-start rendering.
+	// Verify cold-start hides host organization until a verified workspace lease is acquired,
+	// and restores persisted local organization once reconnected.
 	reloadedStore := state.NewAppStore(state.Options{
 		ConfigStore: config.NewStore(prefs, secrets),
 		DataDir:     t.TempDir(),
 	})
 	defer reloadedStore.Close()
+	if cold := reloadedStore.RoomOrganization(); !config.IsDefaultRoomSidebarOrganization(cold) {
+		t.Fatalf("cold-start before ConnectHost exposed host RoomOrganization: %+v", cold)
+	}
+	if err := reloadedStore.ConnectHost(context.Background(), "preview_host"); err != nil {
+		t.Fatalf("reloadedStore.ConnectHost: %v", err)
+	}
 	reloaded := reloadedStore.RoomOrganization()
 	if !config.RoomSidebarOrganizationsEqual(got, reloaded) {
 		t.Fatalf("reloaded local RoomOrganization = %+v, want %+v", reloaded, got)
 	}
 }
 
-func TestRoomOrgCloudSyncLosslessFirstUploadMigrationForLegacyLocalUser(t *testing.T) {
+func TestRoomOrgCloudSyncIgnoresLegacyHostOnlyOrganization(t *testing.T) {
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -149,32 +156,23 @@ func TestRoomOrgCloudSyncLosslessFirstUploadMigrationForLegacyLocalUser(t *testi
 		t.Fatalf("ConfigurePreviewHost: %v", err)
 	}
 
-	// Server had updated_at == "": client must automatically upload legacy local layout once.
-	waitForCondition(t, 2*time.Second, "lossless first-upload migration PUT", func() bool {
-		return srv.SidebarOrganization("ten_1").UpdatedAt != ""
-	})
-
-	cloud := srv.SidebarOrganization("ten_1")
-	if cloud.Organization.SortMode != "running-first" ||
-		fmt.Sprint(cloud.Organization.PinnedOrder) != "[room_general]" ||
-		fmt.Sprint(cloud.Organization.ManualOrder) != "[room_dm_scout room_ops]" ||
-		len(cloud.Organization.CustomSections) != 1 ||
-		cloud.Organization.CustomSections[0].ID != "sec_legacy" ||
-		cloud.Organization.CustomSections[0].Name != "Legacy Group" ||
-		!cloud.Organization.CollapsedSections["custom:sec_legacy"] {
-		t.Fatalf("migrated cloud organization mismatch: %+v", cloud)
+	// A host-only key belongs to an unknown owner and must not hydrate or upload
+	// into the verified account's workspace.
+	time.Sleep(200 * time.Millisecond)
+	if got := store.RoomOrganization(); !config.RoomSidebarOrganizationsEqual(got, config.DefaultRoomSidebarOrganization()) {
+		t.Fatalf("legacy host-only organization was read into the account workspace: %+v", got)
 	}
-	if gotPuts := putCount.Load(); gotPuts != 1 {
-		t.Fatalf("expected exactly 1 migration PUT, got %d", gotPuts)
+	if gotPuts := putCount.Load(); gotPuts != 0 {
+		t.Fatalf("expected no upload for an unowned legacy host-only key, got %d", gotPuts)
 	}
 
-	// Subsequent refresh sees updated_at != "" and identical layout -> zero extra PUTs.
+	// Subsequent refresh still cannot claim the unowned host-only key.
 	if err := store.RefreshActiveHost(context.Background()); err != nil {
 		t.Fatalf("second RefreshActiveHost: %v", err)
 	}
 	time.Sleep(120 * time.Millisecond)
-	if gotPuts := putCount.Load(); gotPuts != 1 {
-		t.Fatalf("expected no extra PUT after migration completed, got %d", gotPuts)
+	if gotPuts := putCount.Load(); gotPuts != 0 {
+		t.Fatalf("expected no upload after refresh for an unowned legacy host-only key, got %d", gotPuts)
 	}
 }
 
@@ -590,14 +588,20 @@ func TestRoomOrgCloudSyncGracefulSilentDegradationOn404And501AndForbiddenPath(t 
 				t.Fatalf("expected cloud sync to stop spamming after %d %s (hits grew from %d to %d)", tc.status, tc.code, hitsAfterInit, hits.Load())
 			}
 
-			// Local persistence survives reload cleanly.
+			// Local persistence remains gated on cold-start and restores once reconnected.
 			reloaded := state.NewAppStore(state.Options{
 				ConfigStore: config.NewStore(prefs, secrets),
 				DataDir:     t.TempDir(),
 			})
 			defer reloaded.Close()
+			if !config.IsDefaultRoomSidebarOrganization(reloaded.RoomOrganization()) {
+				t.Fatalf("cold-start before ConnectHost exposed local layout: %+v", reloaded.RoomOrganization())
+			}
+			if err := reloaded.ConnectHost(context.Background(), "preview_host"); err != nil {
+				t.Fatalf("reloaded.ConnectHost: %v", err)
+			}
 			if reloaded.RoomOrganization().SortMode != config.RoomSortModeRunningFirst {
-				t.Fatalf("expected local layout persisted across reload, got %+v", reloaded.RoomOrganization())
+				t.Fatalf("expected local layout persisted across reload+connect, got %+v", reloaded.RoomOrganization())
 			}
 		})
 	}

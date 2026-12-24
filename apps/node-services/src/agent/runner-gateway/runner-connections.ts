@@ -10,6 +10,7 @@ import {
   parseDaemonToAgentEnvelope,
 } from "@linger/wire-contracts/runner-gateway/validator";
 import { logAgentEvent } from "../observability/agent-log.js";
+import type { ModelInvokeAvailability } from "../../runtime-model-call.js";
 import { TeamHubRuntimeStateError } from "../executor/teamhub-runtime-state-client.js";
 import { isAgentRunnerOutcome } from "./agent-runner-reconciliation.js";
 import {
@@ -54,6 +55,7 @@ import {
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
   type LocalRuntimeModelDefinition,
+  type LocalRuntimeType,
 } from "./local-computer-management.js";
 import { computerTargetRelease } from "./computer-release.js";
 import { runtimeRegistrationId } from "./local-computer-registry.js";
@@ -129,7 +131,10 @@ export class RunnerConnections {
   readonly #computerMutationTails = new Map<string, Promise<void>>();
 
   readonly #localComputerReadyListeners = new Set<
-    (computerId: string) => void
+    (
+      computerId: string,
+      readyRuntimeTypes?: readonly LocalRuntimeType[],
+    ) => void
   >();
 
   #open: boolean;
@@ -190,7 +195,10 @@ export class RunnerConnections {
   }
 
   subscribeLocalComputerReady(
-    listener: (computerId: string) => void,
+    listener: (
+      computerId: string,
+      readyRuntimeTypes?: readonly LocalRuntimeType[],
+    ) => void,
   ): () => void {
     this.#localComputerReadyListeners.add(listener);
     return () => this.#localComputerReadyListeners.delete(listener);
@@ -198,6 +206,23 @@ export class RunnerConnections {
 
   isLocalComputerExecutionReady(computerId: string): boolean {
     return isServingConnection(this.#connections.get(computerId));
+  }
+
+  isLocalRuntimeExecutionReady(
+    computerId: string,
+    runtimeType: LocalRuntimeType,
+  ): boolean {
+    const connection = this.#connections.get(computerId);
+    if (
+      !isServingConnection(connection) ||
+      !connection.hello.runtimes.includes(runtimeType)
+    ) {
+      return false;
+    }
+    const diagnostic = connection.hello.runtime_diagnostics.find(
+      ({ type }) => type === runtimeType,
+    );
+    return isRuntimeDiagnosticExecutionReady(diagnostic);
   }
 
   /** Waits while a Computer that is expected to reconnect is not yet execution-ready. */
@@ -252,8 +277,23 @@ export class RunnerConnections {
     });
   }
 
-  notifyLocalComputerReady(computerId: string): void {
-    if (isServingConnection(this.#connections.get(computerId))) {
+  notifyLocalComputerReady(
+    computerId: string,
+    readyRuntimeTypes?: readonly LocalRuntimeType[],
+  ): void {
+    const connection = this.#connections.get(computerId);
+    let resolvedReadyRuntimes = readyRuntimeTypes;
+    if (isServingConnection(connection)) {
+      if (resolvedReadyRuntimes === undefined) {
+        resolvedReadyRuntimes = connection.hello.runtimes.filter(
+          (runtimeType) => {
+            const diagnostic = connection.hello.runtime_diagnostics.find(
+              ({ type }) => type === runtimeType,
+            );
+            return isRuntimeDiagnosticExecutionReady(diagnostic);
+          },
+        );
+      }
       this.#lastDisconnectedAtMs.delete(computerId);
       for (const wake of [
         ...(this.#localComputerReconnectWaiters.get(computerId) ?? []),
@@ -262,7 +302,7 @@ export class RunnerConnections {
     }
     for (const listener of this.#localComputerReadyListeners) {
       try {
-        listener(computerId);
+        listener(computerId, resolvedReadyRuntimes);
       } catch {
         // Runner readiness is committed; one recovery observer cannot roll it back.
       }
@@ -823,6 +863,7 @@ export class RunnerConnections {
       });
       connection.pendingDiagnosticsRefreshes =
         (connection.pendingDiagnosticsRefreshes ?? 0) + 1;
+      const newlyReadyRuntimeTypes: LocalRuntimeType[] = [];
       try {
         connection.runtimeDiagnosticsRevision = envelope.revision;
         if (typeof envelope.dsh_extensions_supported === "boolean") {
@@ -858,6 +899,20 @@ export class RunnerConnections {
               connection.runnerId,
               envelope.agent_runners,
             );
+        }
+        const previouslyExecutionReady = new Set<LocalRuntimeType>();
+        for (const diagnostic of connection.hello.runtime_diagnostics) {
+          if (isRuntimeDiagnosticExecutionReady(diagnostic)) {
+            previouslyExecutionReady.add(diagnostic.type);
+          }
+        }
+        for (const diagnostic of envelope.runtime_diagnostics) {
+          if (
+            isRuntimeDiagnosticExecutionReady(diagnostic) &&
+            !previouslyExecutionReady.has(diagnostic.type)
+          ) {
+            newlyReadyRuntimeTypes.push(diagnostic.type);
+          }
         }
         connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
         const addedActiveOperations: RunnerHello["active_operations"] = [];
@@ -900,13 +955,9 @@ export class RunnerConnections {
           }
           connection.hello.agent_runners = [...mergedByKey.values()];
         }
-        const previousRuntimes = connection.hello.runtimes;
         connection.hello.runtimes = compatibleRuntimeTypes(
           envelope.runtime_diagnostics,
         );
-        if (!sameRuntimeTypes(previousRuntimes, connection.hello.runtimes)) {
-          this.notifyLocalComputerReady(connection.runnerId);
-        }
         if (connection.postWelcomeDshSyncTimer) {
           // Cancel the barrier timeout synchronously once a valid post-welcome
           // diagnostics frame has been validated and merged, before the first
@@ -988,6 +1039,15 @@ export class RunnerConnections {
           connection.runnerId,
           connection.connectionEpoch,
         );
+        if (
+          newlyReadyRuntimeTypes.length > 0 &&
+          isServingConnection(connection)
+        ) {
+          this.notifyLocalComputerReady(
+            connection.runnerId,
+            newlyReadyRuntimeTypes,
+          );
+        }
       }
       return;
     }
@@ -1398,45 +1458,48 @@ export class RunnerConnections {
     );
   }
 
-  /** Whether the Computer can run a model invocation on this Runtime now. */
   supportsModelInvoke(
     runnerId: string,
-    runtimeType:
-      | "codex"
-      | "claude"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh",
+    runtimeType: LocalRuntimeType,
   ): boolean {
+    return (
+      this.modelInvokeAvailability(runnerId, runtimeType).status === "ready"
+    );
+  }
+
+  /** A connected Computer may still be reconciling or waiting for a Runtime.
+   * Only capability and version gates establish lack of invocation support. */
+  modelInvokeAvailability(
+    runnerId: string,
+    runtimeType: LocalRuntimeType,
+  ): ModelInvokeAvailability {
+    const connection = this.#connections.get(runnerId);
+    if (!connection?.connected) return { status: "offline" };
+    if (!isServingConnection(connection)) return { status: "reconciling" };
     if (
       runtimeType !== "codex" &&
       runtimeType !== "claude" &&
       runtimeType !== "pi" &&
       runtimeType !== "antigravity"
     ) {
-      return false;
+      return { status: "unsupported" };
     }
-    const connection = this.#connections.get(runnerId);
-    return (
-      isServingConnection(connection) &&
-      (runtimeType !== "pi" ||
-        isComputerVersionAtLeast(
-          connection.hello.daemon_version,
-          FIRST_PI_MODEL_INVOKE_COMPUTER_VERSION,
-        )) &&
-      (runtimeType !== "antigravity" ||
-        isComputerVersionAtLeast(
-          connection.hello.daemon_version,
-          FIRST_ANTIGRAVITY_MODEL_INVOKE_COMPUTER_VERSION,
-        )) &&
-      connection.hello.runtime_diagnostics.some(
-        ({ type, status }) => type === runtimeType && status === "ready",
-      )
+    const minimumVersion =
+      runtimeType === "antigravity"
+        ? FIRST_ANTIGRAVITY_MODEL_INVOKE_COMPUTER_VERSION
+        : runtimeType === "pi"
+          ? FIRST_PI_MODEL_INVOKE_COMPUTER_VERSION
+          : undefined;
+    if (
+      minimumVersion &&
+      !isComputerVersionAtLeast(connection.hello.daemon_version, minimumVersion)
+    ) {
+      return { status: "upgrade_required", minimumVersion };
+    }
+    const diagnostic = connection.hello.runtime_diagnostics.find(
+      ({ type }) => type === runtimeType,
     );
+    return { status: diagnostic?.status ?? "unknown" };
   }
 
   /** Whether the Computer negotiates post-load local-model concurrency probing. */
@@ -1533,17 +1596,7 @@ export class RunnerConnections {
       throw new LocalComputerPlacementError();
     }
     // A transient new-Run diagnostic must never mask a revoked owner/grant.
-    if (!connection.hello.runtimes.includes(requirement.runtimeType)) {
-      throw new LocalRuntimeAdmissionUnavailableError();
-    }
-    const runtimeDiagnostic = connection.hello.runtime_diagnostics.find(
-      ({ type }) => type === requirement.runtimeType,
-    );
-    if (runtimeDiagnostic?.status === "authentication_required") {
-      throw new LocalRuntimeAuthenticationRequiredError(
-        requirement.runtimeType,
-      );
-    }
+    assertRuntimeDiagnosticReady(connection, requirement.runtimeType);
     const runtimeModels = this.owners
       .preparation()
       .runtimeModelsForComputer(requirement.computerId);
@@ -1820,6 +1873,66 @@ export const isServingConnection = (
   connection: ConnectedRunner | undefined,
 ): connection is ConnectedRunner =>
   connection?.connected === true && connection.operationReconciled;
+
+export const assertRuntimeDiagnosticReady = (
+  connection: ConnectedRunner,
+  runtimeType: LocalRuntimeType,
+): void => {
+  const runtimeDiagnostic = connection.hello.runtime_diagnostics.find(
+    ({ type }) => type === runtimeType,
+  );
+  if (runtimeDiagnostic?.status === "authentication_required") {
+    throw new LocalRuntimeAuthenticationRequiredError(runtimeType);
+  }
+  if (runtimeDiagnostic?.status !== "ready") {
+    const status = runtimeDiagnostic?.status ?? "missing";
+    const diagnosticCode = runtimeDiagnostic?.error?.code;
+    const reason = diagnosticCode ? `, ${diagnosticCode}` : "";
+    throw new LocalRuntimeAdmissionUnavailableError(
+      `Local Computer runtime "${runtimeType}" is unavailable (status: ${status}${reason})`,
+      {
+        diagnosticStatus: status,
+        ...(diagnosticCode ? { diagnosticCode } : {}),
+      },
+    );
+  }
+  if (!connection.hello.runtimes.includes(runtimeType)) {
+    throw new LocalRuntimeAdmissionUnavailableError(
+      `Local Computer does not support runtime "${runtimeType}"`,
+      {
+        diagnosticStatus: "unsupported",
+        diagnosticCode: "RUNTIME_UNSUPPORTED",
+      },
+    );
+  }
+  if (!hasDiagnosticOfferedModels(runtimeDiagnostic)) {
+    const diagnosticCode =
+      runtimeDiagnostic.error?.code ?? "RUNTIME_MODEL_CATALOG_EMPTY";
+    throw new LocalRuntimeAdmissionUnavailableError(
+      `Local Computer runtime "${runtimeType}" is unavailable (status: ready, ${diagnosticCode})`,
+      {
+        diagnosticStatus: "ready",
+        diagnosticCode,
+      },
+    );
+  }
+};
+
+const hasDiagnosticOfferedModels = (
+  diagnostic: RunnerHello["runtime_diagnostics"][number],
+): boolean => {
+  if (diagnostic.model_catalog_error) return false;
+  // Real wire frames (`contracts/runner-gateway/envelope.schema.json`) always
+  // include `models`; `undefined` is preserved solely for legacy/internal
+  // unit-test fixtures relying on DEFAULT_LOCAL_RUNTIME_MODELS.
+  if (diagnostic.models === undefined) return true;
+  return diagnostic.models.length > 0;
+};
+
+export const isRuntimeDiagnosticExecutionReady = (
+  diagnostic: RunnerHello["runtime_diagnostics"][number] | undefined,
+): boolean =>
+  diagnostic?.status === "ready" && hasDiagnosticOfferedModels(diagnostic);
 
 // TeamHub treats a connection observation as fresh for 60s.
 const LAST_SEEN_WRITE_INTERVAL_MS = 20_000;

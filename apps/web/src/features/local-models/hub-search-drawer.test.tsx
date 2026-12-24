@@ -174,8 +174,12 @@ describe("HubSearchDrawer", () => {
     // Host 24 GB memory budget strip
     expect(baseElement.querySelector("[data-hub-memory-budget]")).toBeVisible();
     expect(screen.getByText("24 GB Guard")).toBeVisible();
-    expect(screen.getByText(/Safe Ceiling/u)).toBeVisible();
-    expect(screen.getByText(/Available for LLM/u)).toBeVisible();
+    expect(
+      screen.getByRole("group", { name: "Model fit guide" }),
+    ).toBeVisible();
+    expect(screen.getByText("Model limit · 15 GB")).toBeVisible();
+    expect(screen.getByText("Comfortable fit ≤ 12 GB")).toBeVisible();
+    expect(screen.queryByText(/Available for LLM/u)).toBeNull();
 
     // 24GB Fit Grading badges
     expect(

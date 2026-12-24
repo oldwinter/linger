@@ -39,6 +39,7 @@ import {
   teamHubIdentityQueryKey,
   teamHubIdentityQueryOptions,
   teamHubTenantQueryOptions,
+  tenantRoomsQueryKey,
 } from "./room-queries";
 import { browserRoomMessageOutbox } from "./chat/room-message-outbox";
 import { RoomShell } from "./room-shell";
@@ -828,6 +829,39 @@ function mockMobileViewport() {
 }
 
 describe("Room shell mention notifications", () => {
+  it("reserves a row outside the active page for Another Me until dismissed", async () => {
+    const { queryClient, runtime } = await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+    await screen.findByRole("link", { name: "all" });
+    const page = screen.getByText("Shell content").closest(".app-page-card");
+    const notice = { name: "Another Me arrived" };
+    expect(screen.queryByRole("complementary", notice)).toBeNull();
+    const items = runtime.seed.rooms.map((room) =>
+      room.id === "room-another-me"
+        ? {
+            ...room,
+            latest_message: {
+              ...room.latest_message!,
+              id: "new-arrival",
+              raw_message: "The notes are ready.",
+            },
+          }
+        : room,
+    );
+    act(() => {
+      queryClient.setQueryData(tenantRoomsQueryKey(runtime.seed.tenant.id), {
+        items,
+      });
+    });
+    const banner = await screen.findByRole("complementary", notice);
+    expect(banner.parentElement).toHaveClass("app-work-surface", "flex-col");
+    expect(banner.previousElementSibling).toBe(page);
+    fireEvent.click(within(banner).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("complementary", notice)).toBeNull();
+    expect(page).toBeVisible();
+  });
+
   it("opens the announced Message in the Room that is already showing", async () => {
     const { router } = await renderAccountShell({
       initialEntry: "/t/tenant-northstar/rooms/room-all/chat",

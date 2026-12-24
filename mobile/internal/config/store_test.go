@@ -63,7 +63,7 @@ func TestStoreHostAndSecretLifecycle(t *testing.T) {
 		t.Fatalf("expected active host %q after reload, got %+v (%v)", h1.ID, ah, ok)
 	}
 
-	// Add a second host and remove the first; active host should move to second.
+	// Add a second host and remove the first; the remaining host must require selection.
 	h2 := HostProfile{
 		ID:         "host_remote_02",
 		Name:       "TeamHub Cloud",
@@ -80,8 +80,16 @@ func TestStoreHostAndSecretLifecycle(t *testing.T) {
 	if _, err := reloaded.LoadSecret(h1.ID); !errors.Is(err, ErrSecretNotFound) {
 		t.Fatalf("expected ErrSecretNotFound after RemoveHost, got %v", err)
 	}
-	if ah, ok := reloaded.ActiveHost(); !ok || ah.ID != h2.ID {
-		t.Fatalf("expected fallback active host %q, got %+v (%v)", h2.ID, ah, ok)
+	for _, current := range []*Store{reloaded, NewStore(prefs, secrets)} {
+		if _, ok := current.ActiveHost(); ok || current.Preferences().ActiveHostID != "" {
+			t.Fatal("removal selected another host")
+		}
+	}
+	if err := reloaded.SetActiveHost(h2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ah, ok := NewStore(prefs, secrets).ActiveHost(); !ok || ah.ID != h2.ID {
+		t.Fatal("explicit selection was lost")
 	}
 }
 

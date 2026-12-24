@@ -22,6 +22,7 @@ import {
   LocalComputerOfflineError,
   LocalComputerPlacementError,
   LocalRuntimeAdmissionUnavailableError,
+  type LocalRuntimeType,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
 
 const ref = (room: string): ExecutionContextRef => ({
@@ -52,7 +53,12 @@ const harness = (
     },
   };
   const controller = new AbortController();
-  const listeners = new Set<(computerId: string) => void>();
+  const listeners = new Set<
+    (
+      computerId: string,
+      readyRuntimeTypes?: readonly LocalRuntimeType[],
+    ) => void
+  >();
   const deps: RestartRestoreDeps = {
     listRecentlyUsed: vi.fn(async () => overrides.keys ?? []),
     restore: vi.fn(async () => ({ status: "restored" as const })),
@@ -75,8 +81,13 @@ const harness = (
     deps,
     logs,
     controller,
-    fireReady: (computerId: string) => {
-      for (const listener of [...listeners]) listener(computerId);
+    fireReady: (
+      computerId: string,
+      readyRuntimeTypes?: readonly LocalRuntimeType[],
+    ) => {
+      for (const listener of [...listeners]) {
+        listener(computerId, readyRuntimeTypes);
+      }
     },
     subscribers: () => listeners.size,
   };
@@ -776,5 +787,306 @@ describe("restart Context restore orchestration", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("parks unready runtime per (computerId, runtimeType) beyond 94s without retry churn and restores once on exact runtime ready", async () => {
+    vi.useFakeTimers();
+    try {
+      const codexKey = keyOf("room-codex");
+      const agKey = keyOf("room-antigravity");
+      let agReady = false;
+      const restoredRooms: string[] = [];
+      const { deps, fireReady, subscribers, logs } = harness({
+        keys: [codexKey, agKey],
+        admit: vi.fn(async (target): Promise<RestartRestoreAdmission> => {
+          if (target.kind === "meta" && target.roomId === "room-codex") {
+            return {
+              status: "eligible",
+              computerId: "computer-1",
+              runtimeType: "codex",
+            };
+          }
+          return agReady
+            ? {
+                status: "eligible",
+                computerId: "computer-1",
+                runtimeType: "antigravity",
+              }
+            : {
+                status: "runtime_unavailable",
+                computerId: "computer-1",
+                runtimeType: "antigravity",
+              };
+        }),
+        restore: vi.fn(async (target) => {
+          restoredRooms.push(target.kind === "meta" ? target.roomId : "");
+          return { status: "restored" as const };
+        }),
+      });
+
+      await restoreRecentlyUsedContexts(deps);
+      expect(restoredRooms).toEqual(["room-codex"]);
+      expect(subscribers()).toBe(1);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+      // Advance well past the legacy 94s cliff: zero retries, zero failures.
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(deps.restore).toHaveBeenCalledTimes(1);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+      // Unrelated runtime ready on the same Computer does not wake parked antigravity.
+      fireReady("computer-1", ["codex"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deps.restore).toHaveBeenCalledTimes(1);
+
+      // Exact antigravity recovery at T=120s restores exactly once and unsubscribes.
+      agReady = true;
+      fireReady("computer-1", ["antigravity"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(restoredRooms).toEqual(["room-codex", "room-antigravity"]);
+      expect(subscribers()).toBe(0);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-parks instead of skipping when runtime degrades between admit and claim", async () => {
+    let agReady = false;
+    let firstAttempt = true;
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("room-degraded-mid-claim")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        if (firstAttempt || agReady) {
+          return {
+            status: "eligible",
+            computerId: "computer-1",
+            runtimeType: "antigravity",
+          };
+        }
+        return {
+          status: "runtime_unavailable",
+          computerId: "computer-1",
+          runtimeType: "antigravity",
+        };
+      }),
+      restore: vi.fn(async () => {
+        if (firstAttempt) {
+          firstAttempt = false;
+          return { status: "runtime_unavailable" as const };
+        }
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    expect(deps.restore).toHaveBeenCalledTimes(1);
+    expect(subscribers()).toBe(1);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+    agReady = true;
+    fireReady("computer-1", ["antigravity"]);
+    await vi.waitFor(() => expect(deps.restore).toHaveBeenCalledTimes(2));
+    expect(subscribers()).toBe(0);
+  });
+
+  it("retries immediately without parking when runtime degrades during claim and ready arrives before secondary admit", async () => {
+    let restoreCalls = 0;
+    let admitCalls = 0;
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("room-claim-degrade-recovered-fast")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        admitCalls += 1;
+        // Both initial admit and secondary admit see the runtime as eligible
+        // (ready fired during claim degradation before secondary admit ran).
+        return {
+          status: "eligible",
+          computerId: "computer-1",
+          runtimeType: "antigravity",
+        };
+      }),
+      restore: vi.fn(async () => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          // Runtime degrades during claim, then ready fires right before
+          // secondary admit runs.
+          fireReady("computer-1", ["antigravity"]);
+          return { status: "runtime_unavailable" as const };
+        }
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    // Must immediately retry and succeed on the first pass without waiting for a second ready event.
+    expect(restoreCalls).toBe(2);
+    expect(admitCalls).toBe(3);
+    expect(subscribers()).toBe(0);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    expect(
+      eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+    ).toMatchObject({ restoredCount: 1, runtimeUnavailableCount: 0 });
+  });
+
+  it("captures ready arriving during the first admit before returning runtime_unavailable without waiting for a second ready", async () => {
+    let admitCalls = 0;
+    let restoreCalls = 0;
+    let readyFired = false;
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("room-ready-during-first-admit")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        admitCalls += 1;
+        if (admitCalls === 1) {
+          // Only ready event arrives BEFORE the first admit resolves.
+          readyFired = true;
+          fireReady("computer-1", ["antigravity"]);
+          return {
+            status: "runtime_unavailable",
+            computerId: "computer-1",
+            runtimeType: "antigravity",
+          };
+        }
+        return {
+          status: "eligible",
+          computerId: "computer-1",
+          runtimeType: "antigravity",
+        };
+      }),
+      restore: vi.fn(async () => {
+        restoreCalls += 1;
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    expect(readyFired).toBe(true);
+    expect(admitCalls).toBe(2);
+    expect(restoreCalls).toBe(1);
+    expect(subscribers()).toBe(0);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    expect(
+      eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+    ).toMatchObject({ restoredCount: 1, runtimeUnavailableCount: 0 });
+  });
+
+  it("retries immediately when claim degrades and secondary admit moves to a new placement whose only ready arrived during recheck", async () => {
+    let admitCalls = 0;
+    let restoreCalls = 0;
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("room-claim-degrade-moved-placement")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        admitCalls += 1;
+        if (admitCalls === 1) {
+          return {
+            status: "eligible",
+            computerId: "c1",
+            runtimeType: "codex",
+          };
+        }
+        if (admitCalls === 2) {
+          // Placement switched to c2/antigravity and c2/antigravity's ONLY
+          // ready event fires while secondary admit is resolving.
+          fireReady("c2", ["antigravity"]);
+          return {
+            status: "runtime_unavailable",
+            computerId: "c2",
+            runtimeType: "antigravity",
+          };
+        }
+        return {
+          status: "eligible",
+          computerId: "c2",
+          runtimeType: "antigravity",
+        };
+      }),
+      restore: vi.fn(async () => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          return { status: "runtime_unavailable" as const };
+        }
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    expect(admitCalls).toBe(3);
+    expect(restoreCalls).toBe(2);
+    expect(subscribers()).toBe(0);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    expect(
+      eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+    ).toMatchObject({ restoredCount: 1, runtimeUnavailableCount: 0 });
+  });
+
+  it("does not drop a single ready fired four queueMicrotasks after first admit returns runtime_unavailable", async () => {
+    let admitCalls = 0;
+    let restoreCalls = 0;
+    let unsubscribes = 0;
+    const listeners = new Set<
+      (
+        computerId: string,
+        readyRuntimeTypes?: readonly LocalRuntimeType[],
+      ) => void
+    >();
+    let readyNow = false;
+    const { deps, logs } = harness({
+      keys: [keyOf("room-microtask-gap")],
+      subscribeLocalComputerReady: vi.fn((listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+          unsubscribes += 1;
+        };
+      }),
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        admitCalls += 1;
+        if (admitCalls === 1) {
+          // Schedule the ONLY ready event 4 microtask turns after admit returns,
+          // exercising the former gap between attempt's finally unsubscribe and outer park().
+          queueMicrotask(() =>
+            queueMicrotask(() =>
+              queueMicrotask(() =>
+                queueMicrotask(() => {
+                  readyNow = true;
+                  for (const listener of [...listeners]) {
+                    listener("computer-1", ["antigravity"]);
+                  }
+                }),
+              ),
+            ),
+          );
+          return {
+            status: "runtime_unavailable",
+            computerId: "computer-1",
+            runtimeType: "antigravity",
+          };
+        }
+        return readyNow
+          ? {
+              status: "eligible",
+              computerId: "computer-1",
+              runtimeType: "antigravity",
+            }
+          : {
+              status: "runtime_unavailable",
+              computerId: "computer-1",
+              runtimeType: "antigravity",
+            };
+      }),
+      restore: vi.fn(async () => {
+        restoreCalls += 1;
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    await vi.waitFor(() => {
+      expect(restoreCalls).toBe(1);
+      expect(listeners.size).toBe(0);
+    });
+    expect(admitCalls).toBe(2);
+    // Must never have dropped the subscription mid-handoff (only 1 final unsubscribe after restore).
+    expect(unsubscribes).toBe(1);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
   });
 });

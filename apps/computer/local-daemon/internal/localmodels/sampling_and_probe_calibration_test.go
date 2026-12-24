@@ -777,6 +777,39 @@ func TestProbeAuthCallbackKeyPathDriftAndEmptyBaseHostTelemetryMismatch(t *testi
 	}
 }
 
+func newParallelProbeCompletion(t *testing.T) (*testClock, http.HandlerFunc) {
+	t.Helper()
+	const completionTime = 15 * time.Millisecond
+	clock := newTestClock(time.Unix(0, 0))
+	var completions atomic.Int32
+	bothArrived := make(chan struct{})
+	t.Cleanup(func() {
+		if got := completions.Load(); got != 3 {
+			t.Errorf("got %d chat requests, want one baseline and two concurrent requests", got)
+		}
+	})
+	return clock, func(w http.ResponseWriter, r *http.Request) {
+		// Charge one interval for the baseline and one for the overlapping pair.
+		// Drain the body so the waiting handler observes client cancellation.
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch completions.Add(1) {
+		case 1:
+			clock.Advance(completionTime)
+		case 2:
+			select {
+			case <-bothArrived:
+			case <-r.Context().Done():
+				return
+			}
+		case 3:
+			clock.Advance(completionTime)
+			close(bothArrived)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}
+}
+
 func TestConcurrencyProbeReusesPiSpecAPIKeyFileAndReprobesAfterBindingChange(t *testing.T) {
 	t.Parallel()
 
@@ -789,6 +822,7 @@ func TestConcurrencyProbeReusesPiSpecAPIKeyFileAndReprobesAfterBindingChange(t *
 		t.Fatal(err)
 	}
 
+	clock, complete := newParallelProbeCompletion(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer pi-spec-secret" {
 			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
@@ -799,9 +833,7 @@ func TestConcurrencyProbeReusesPiSpecAPIKeyFileAndReprobesAfterBindingChange(t *
 			_, _ = io.WriteString(w, `{"data":[{"id":"Spark-PiSpec"}]}`)
 			return
 		}
-		time.Sleep(15 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		complete(w, r)
 	}))
 	defer srv.Close()
 
@@ -847,6 +879,7 @@ func TestConcurrencyProbeReusesPiSpecAPIKeyFileAndReprobesAfterBindingChange(t *
 		now:          time.Now,
 	}
 	prober := newConcurrencyProber(t.TempDir(), stateDir)
+	prober.now = clock.Now
 	prober.authLookup = lib.lookupProbeAuth
 	prober.authLookupWithBinding = lib.lookupProbeAuthWithBinding
 	prober.cfg.readinessPollInterval = 1 * time.Millisecond
@@ -1421,6 +1454,7 @@ func TestConcurrencyProbeEmptyCallbackDoesNotShadowIndexAndInPlaceKeyWriteInvali
 	if err := os.WriteFile(keyPathA, []byte("index-secret-ok\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	clockA, completeA := newParallelProbeCompletion(t)
 	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer index-secret-ok" {
 			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
@@ -1431,9 +1465,7 @@ func TestConcurrencyProbeEmptyCallbackDoesNotShadowIndexAndInPlaceKeyWriteInvali
 			_, _ = io.WriteString(w, `{"data":[{"id":"Spark-Shadow"}]}`)
 			return
 		}
-		time.Sleep(15 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		completeA(w, r)
 	}))
 	defer srvA.Close()
 
@@ -1461,6 +1493,7 @@ func TestConcurrencyProbeEmptyCallbackDoesNotShadowIndexAndInPlaceKeyWriteInvali
 		}},
 	}
 	proberA := newConcurrencyProber(t.TempDir(), stateDirA)
+	proberA.now = clockA.Now
 	proberA.authLookup = libA.lookupProbeAuth
 	proberA.authLookupWithBinding = libA.lookupProbeAuthWithBinding
 	proberA.cfg.readinessPollInterval = 1 * time.Millisecond

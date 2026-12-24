@@ -75,6 +75,19 @@ public struct HelperFacesStrip: View {
 
 // MARK: - Helpers List View (3 Purpose Sections + Live Search + Archived Entry)
 
+extension HelperDTO {
+    /// A cached helper summary has no owner. Require a matching, visible source card.
+    func visibleDecisions(in pending: [PendingDecisionDTO]) -> [PendingDecisionDTO] {
+        pending.filter { source in
+            !source.card.decisionId.isEmpty && pendingDecisions.contains { summary in
+                let room = summary.roomId.isEmpty ? roomId : summary.roomId
+                return source.roomId == room && source.card.decisionId == summary.decisionId &&
+                    (summary.messageId.isEmpty || source.messageId == summary.messageId)
+            }
+        }
+    }
+}
+
 public struct HelpersListView: View {
     @Environment(\.townColors) private var colors
     @Bindable public var store: LingerAppStore
@@ -125,7 +138,7 @@ public struct HelpersListView: View {
                     leadingIcon: .townPlus,
                     primary: true
                 ) {
-                    store.helpersShowCreateSheet = true
+                    store.stageHelpersCreateSheet(workspace: store.currentWorkspace)
                 }
             }
             .padding(.horizontal, 14)
@@ -157,6 +170,7 @@ public struct HelpersListView: View {
                     )
 
                     let grouped = ctrl.grouped
+                    let pending = store.hub.pending
                     if ctrl.loading && !ctrl.loaded {
                         ProgressView()
                             .frame(maxWidth: .infinity)
@@ -174,17 +188,17 @@ public struct HelpersListView: View {
                                 language: lang
                             ),
                             actionLabel: searching ? nil : TownL10n.string("helpers_new_button", language: lang),
-                            onAction: searching ? nil : { store.helpersShowCreateSheet = true }
+                            onAction: searching ? nil : { store.stageHelpersCreateSheet(workspace: store.currentWorkspace) }
                         )
                     } else {
                         if !grouped.goal.isEmpty {
-                            helperSection(kind: .goal, items: grouped.goal)
+                            helperSection(kind: .goal, items: grouped.goal, pending: pending)
                         }
                         if !grouped.ongoing.isEmpty {
-                            helperSection(kind: .ongoing, items: grouped.ongoing)
+                            helperSection(kind: .ongoing, items: grouped.ongoing, pending: pending)
                         }
                         if !grouped.reference.isEmpty {
-                            helperSection(kind: .reference, items: grouped.reference)
+                            helperSection(kind: .reference, items: grouped.reference, pending: pending)
                         }
 
                         // When searching, show read-only archived matches directly
@@ -196,6 +210,7 @@ public struct HelpersListView: View {
                                 ForEach(grouped.archived) { helper in
                                     HelperRowCard(
                                         helper: helper,
+                                        pendingCount: helper.visibleDecisions(in: pending).count,
                                         avatars: ctrl.actorAvatars,
                                         language: lang
                                     ) {
@@ -253,26 +268,41 @@ public struct HelpersListView: View {
         .onChange(of: store.languagePreference) { _, _ in
             ctrl.refreshDemoLocalizationIfNeeded()
         }
-        .sheet(isPresented: $store.helpersShowCreateSheet) {
-            HelperEditorSheet(
-                store: store,
-                editing: nil,
-                onSaved: { created in
-                    store.helpersShowCreateSheet = false
-                    if let created {
-                        store.openHelperDetail(created.id)
-                    }
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    store.helpersShowCreateSheet
+                        && store.helpersCreateSheetWorkspace != nil
+                        && store.helpersCreateSheetWorkspace === store.currentWorkspace
                 },
-                onDismiss: {
-                    store.helpersShowCreateSheet = false
-                }
+                set: { if !$0 { store.clearHelpersCreateSheet() } }
             )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
+        ) {
+            if let sheetWorkspace = store.helpersCreateSheetWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
+                HelperEditorSheet(
+                    store: store,
+                    editing: nil,
+                    workspace: sheetWorkspace,
+                    onSaved: { created in
+                        store.clearHelpersCreateSheet()
+                        guard sheetWorkspace === store.currentWorkspace else { return }
+                        if let created {
+                            store.openHelperDetail(created.id)
+                        }
+                    },
+                    onDismiss: {
+                        store.clearHelpersCreateSheet()
+                    }
+                )
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+            }
         }
     }
 
-    private func helperSection(kind: HelperKind, items: [HelperDTO]) -> some View {
+    private func helperSection(kind: HelperKind, items: [HelperDTO], pending: [PendingDecisionDTO]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(HelperUIFormatters.kindTitle(kind, language: lang))
@@ -287,6 +317,7 @@ public struct HelpersListView: View {
             ForEach(items) { helper in
                 HelperRowCard(
                     helper: helper,
+                    pendingCount: helper.visibleDecisions(in: pending).count,
                     avatars: ctrl.actorAvatars,
                     language: lang
                 ) {
@@ -302,6 +333,7 @@ public struct HelpersListView: View {
 private struct HelperRowCard: View {
     @Environment(\.townColors) private var colors
     let helper: HelperDTO
+    let pendingCount: Int
     let avatars: [String: ResolvedAvatarDTO]
     let language: AppLanguagePreference
     let onTap: () -> Void
@@ -313,7 +345,7 @@ private struct HelperRowCard: View {
                     TownAgentAvatarView(
                         spec: HelperUIFormatters.avatarSpec(for: helper, avatars: avatars),
                         size: 44,
-                        presence: helper.runningCount > 0 ? .working : (helper.pendingDecisionCount > 0 ? .warning : .none)
+                        presence: helper.runningCount > 0 ? .working : (pendingCount > 0 ? .warning : .none)
                     )
                     .opacity(helper.isArchived ? 0.68 : 1.0)
 
@@ -349,9 +381,9 @@ private struct HelperRowCard: View {
                                     background: colors.muted
                                 )
                             }
-                            if helper.pendingDecisionCount > 0 {
+                            if pendingCount > 0 {
                                 TownBadge(
-                                    text: TownL10n.formatted("helpers_status_decisions", language: language, helper.pendingDecisionCount),
+                                    text: TownL10n.formatted("helpers_status_decisions", language: language, pendingCount),
                                     tint: colors.warnText,
                                     background: colors.warnSoft
                                 )

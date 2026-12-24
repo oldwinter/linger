@@ -7,7 +7,7 @@ import {
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -90,6 +90,7 @@ export function HelperArchivedDialog({
   const t = useT();
   const navigate = useNavigate();
   const runtime = useOptionalTeamHubRuntime();
+  const listId = useId();
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
   function clearSearch() {
@@ -207,6 +208,8 @@ export function HelperArchivedDialog({
         ) : (
           <ul className="workspace-scrollbar max-h-[55vh] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-card">
             {filtered.map((item) => {
+              const key = item.actorId ?? item.roomId;
+              const rowId = `${listId}-${encodeURIComponent(key)}`;
               const purposeLabel = item.purpose
                 ? t(HELPER_PURPOSE_META[item.purpose].label)
                 : t(sm.archived);
@@ -217,7 +220,7 @@ export function HelperArchivedDialog({
               return (
                 <li
                   className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5 px-3.5 py-3 transition-colors hover:bg-app-hover/60"
-                  key={item.actorId ?? item.roomId}
+                  key={key}
                 >
                   <div className="flex min-w-[220px] flex-1 items-center gap-3">
                     <HelperPurposeIconTile
@@ -228,6 +231,7 @@ export function HelperArchivedDialog({
                     <div className="min-w-0 flex-1">
                       <p
                         className="truncate text-sm font-medium text-foreground"
+                        id={`${rowId}-name`}
                         title={item.name}
                       >
                         {item.name}
@@ -243,6 +247,7 @@ export function HelperArchivedDialog({
                   <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
                     {onRequestReuse ? (
                       <Button
+                        aria-labelledby={`${rowId}-reuse ${rowId}-name`}
                         onClick={() => {
                           onClose();
                           onRequestReuse(item);
@@ -252,22 +257,28 @@ export function HelperArchivedDialog({
                         type="button"
                       >
                         <Icon icon={SparklesIcon} size={13} />
-                        {t(m.reuseExperienceAction)}
+                        <span id={`${rowId}-reuse`}>
+                          {t(m.reuseExperienceAction)}
+                        </span>
                       </Button>
                     ) : null}
                     {item.canRestore && onRequestRestore ? (
                       <Button
+                        aria-labelledby={`${rowId}-restore ${rowId}-name`}
                         onClick={() => onRequestRestore(item)}
                         size="compact"
                         tone="secondary"
                         type="button"
                       >
                         <Icon icon={ArchiveRestoreIcon} size={13} />
-                        {t(cm.restoreHelperAction)}
+                        <span id={`${rowId}-restore`}>
+                          {t(cm.restoreHelperAction)}
+                        </span>
                       </Button>
                     ) : null}
                     {item.roomId ? (
                       <Button
+                        aria-labelledby={`${rowId}-view ${rowId}-name`}
                         onClick={() => {
                           onClose();
                           void navigate(roomChatPath(tenantId, item.roomId));
@@ -276,7 +287,9 @@ export function HelperArchivedDialog({
                         tone="ghost"
                         type="button"
                       >
-                        {t(m.archivedOpenAction)}
+                        <span id={`${rowId}-view`}>
+                          {t(m.archivedOpenAction)}
+                        </span>
                         <Icon icon={ArrowRight01Icon} size={13} />
                       </Button>
                     ) : null}

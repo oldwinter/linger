@@ -4,6 +4,7 @@ import {
   isBackgroundModelCall,
   type ModelLease,
 } from "../../model-tasks.js";
+import type { ModelInvokeAvailability } from "../../runtime-model-call.js";
 import { modelInvokeInputIncludesCached } from "../../usage-totals.js";
 import type {
   ModelInvoke,
@@ -104,11 +105,17 @@ export type RunnerModelInvokeOutcome = Omit<
 >;
 
 /**
- * The Computer is connected but cannot run this call: the Runtime is not
- * ready there. Signing the Runtime in fixes it.
+ * The Computer is connected but cannot run this call. Preserve a failed
+ * readiness check across the queue boundary without copying diagnostic text.
  */
 export class RunnerModelInvokeUnavailableError extends RunnerGatewayError {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly readiness?: {
+      readonly runtimeType: RunnerModelInvokeRequest["runtimeType"];
+      readonly availability: ModelInvokeAvailability;
+    },
+  ) {
     super(message);
     this.name = "RunnerModelInvokeUnavailableError";
   }
@@ -493,17 +500,27 @@ export class RunnerModelInvocation {
     computerId: string,
     runtimeType: RunnerModelInvokeRequest["runtimeType"],
   ): void {
-    const connections = this.owners.connections();
-    if (!connections.isLocalComputerExecutionReady(computerId)) {
-      throw new LocalComputerOfflineError();
+    const availability = this.owners
+      .connections()
+      .modelInvokeAvailability(computerId, runtimeType);
+    if (
+      availability.status === "offline" ||
+      availability.status === "reconciling"
+    ) {
+      throw new LocalComputerOfflineError(
+        availability.status === "reconciling"
+          ? "Local Computer is reconnecting"
+          : undefined,
+      );
     }
-    if (!connections.supportsModelInvoke(computerId, runtimeType)) {
+    if (availability.status !== "ready") {
       throw new RunnerModelInvokeUnavailableError(
         runtimeType === "pi"
           ? "Pi is not ready for background model calls. Update the Local Computer and check that Pi is ready."
           : runtimeType === "antigravity"
             ? "Antigravity is not ready for background model calls. Update the Local Computer and check that Antigravity is ready."
             : `Local Computer Runtime ${runtimeType} is not ready`,
+        { runtimeType, availability },
       );
     }
   }

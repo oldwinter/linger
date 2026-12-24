@@ -75,6 +75,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Remembers which away recap was dismissed; clearing it would replay a summary, not reset a preference.",
   "features/rooms/chat/action-receipt/action-receipt-preference.ts":
     "Message action receipt visibility preference (`linger.action-receipt.visibility.v1`), owned by Settings -> System -> Network activity, the composer Network activity popover, and inline receipt controls.",
+  "features/rooms/chat/model-recovery-lingerx/local-queue-storage.ts":
+    "Unsent per-Room/Side-Chat queued follow-up prompts (`linger.local-queued-prompts.v1:*`), restored paused across reloads, managed inline above the composer, and cleared automatically on logout or account/tenant switch.",
   "features/rooms/chat/use-another-me-onboarding.ts":
     "A one-time intro-seen marker; clearing it would replay onboarding.",
   "features/rooms/chat/voice-mode/voice-mode-mini-window.tsx":
@@ -83,6 +85,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Recent post-call voice recap cards (`linger.voice-call-recaps.v1`), dismissible inline and cleared on logout.",
   "features/rooms/members/agent-avatar.ts":
     "Avatar choices cached for display, not a setting this section offers.",
+  "features/rooms/members/model-pin-order.ts":
+    "Local chat model favorites per account, tenant, computer, grant and runtime, managed and cleared inline in the picker.",
   "features/rooms/pocket-notes/pocket-note-draft.ts":
     "Unsynced local Pocket Note drafts and cross-tab sync signals, owned and deliberately discarded inside the Pocket Notes panel.",
   "features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-storage.ts":

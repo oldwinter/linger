@@ -15,7 +15,10 @@ public struct WorkShellView: View {
 
     public var body: some View {
         let status = store.headerStatus(colors: colors)
-        NavigationStack(path: $store.workNavigationPath) {
+        NavigationStack(path: Binding(
+            get: { store.workNavigationPath },
+            set: { store.updateWorkNavigation($0) }
+        )) {
             VStack(spacing: 0) {
                 WorkspaceHeader(
                     title: TownL10n.string("mode_work", language: store.languagePreference),

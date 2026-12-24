@@ -210,7 +210,9 @@ extension LingerAppStore {
         )
         workPresentedIssueDetailId = nil
         workPresentedRoutineDetailId = nil
+        let generation = hubGeneration
         await refreshRoomDetail(roomId: cleanRoom)
+        guard generation == hubGeneration else { return }
         let dest = WorkNavDestination.sourceChat(roomId: cleanRoom)
         if workNavigationPath.last != dest {
             workNavigationPath.append(dest)
@@ -253,7 +255,9 @@ extension LingerAppStore {
         focusCoordinator.requestFocus(roomId: roomId, messageId: messageId)
         workRoundTripFocusCount &+= 1
 
+        let generation = hubGeneration
         await ensureSourceMessageLoaded(roomId: roomId, messageId: messageId)
+        guard generation == hubGeneration else { return false }
 
         let destination = WorkNavDestination.sourceChat(roomId: roomId)
         if workNavigationPath.last != destination {
@@ -265,10 +269,15 @@ extension LingerAppStore {
     /// Returns from a Source Chat pushed from Work, preserving segment, filters, search query,
     /// scroll anchor, and re-opening the Automation / Issue detail sheet the user came from.
     public func popWorkNavigation() {
-        if !workNavigationPath.isEmpty {
-            workNavigationPath.removeLast()
-        }
-        guard workNavigationPath.isEmpty, let ret = workReturnState else { return }
+        guard !workNavigationPath.isEmpty else { return }
+        updateWorkNavigation(Array(workNavigationPath.dropLast()))
+    }
+
+    /// Restore the source even when UIKit initiated the pop instead of the toolbar button.
+    public func updateWorkNavigation(_ path: [WorkNavDestination]) {
+        guard path != workNavigationPath else { return }
+        workNavigationPath = path
+        guard path.isEmpty, let ret = workReturnState else { return }
         workActiveSegment = ret.activeSegment
         workController.setIssueFilter(ret.issueFilter)
         workController.issueSearchQuery = ret.issueSearchQuery
@@ -324,6 +333,7 @@ extension LingerAppStore {
     }
 
     public func openRoomFromHelper(roomId: String, focusMessageId: String? = nil) async {
+        let generation = hubGeneration
         let cleanRoom = roomId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanRoom.isEmpty else { return }
         if let msgId = focusMessageId?.trimmingCharacters(in: .whitespacesAndNewlines), !msgId.isEmpty {
@@ -332,6 +342,7 @@ extension LingerAppStore {
         } else {
             await refreshRoomDetail(roomId: cleanRoom)
         }
+        guard generation == hubGeneration else { return }
         let dest = HelpersNavDestination.roomChat(roomId: cleanRoom, focusMessageId: focusMessageId)
         if moreNavigationPath.last != dest {
             moreNavigationPath.append(dest)
@@ -342,6 +353,80 @@ extension LingerAppStore {
         if !moreNavigationPath.isEmpty {
             moreNavigationPath.removeLast()
         }
+    }
+
+    // MARK: - Lease-Bound Helper Mutations
+
+    @discardableResult
+    func createHelper(
+        name: String,
+        kind: HelperKind,
+        description: String,
+        initialGoal: String = "",
+        followUpAnswer: String = "",
+        rule: String = "",
+        enableReminder: Bool = false,
+        reminderConfirmed: Bool = false,
+        reminderCadence: String = "daily",
+        reminderHour: Int? = 9,
+        reminderMinute: Int? = 0,
+        reminderWeekdays: [String]? = nil,
+        sourceNoteTitle: String = "",
+        sourceNoteContent: String = "",
+        sourceHelperId: String = "",
+        reusedLessons: [String] = [],
+        idempotencyKey: String? = nil,
+        workspace: WorkspaceLease
+    ) async -> HelperDTO? {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return nil }
+        let created = await helpersController.createHelper(
+            name: name,
+            kind: kind,
+            description: description,
+            initialGoal: initialGoal,
+            followUpAnswer: followUpAnswer,
+            rule: rule,
+            enableReminder: enableReminder,
+            reminderConfirmed: reminderConfirmed,
+            reminderCadence: reminderCadence,
+            reminderHour: reminderHour,
+            reminderMinute: reminderMinute,
+            reminderWeekdays: reminderWeekdays,
+            sourceNoteTitle: sourceNoteTitle,
+            sourceNoteContent: sourceNoteContent,
+            sourceHelperId: sourceHelperId,
+            reusedLessons: reusedLessons,
+            idempotencyKey: idempotencyKey,
+            workspace: workspace,
+            onWorkspaceChanged: { [weak self] in
+                self?.retireWorkspaceIfCurrent(workspace)
+            }
+        )
+        guard workspace === currentWorkspace else { return nil }
+        return created
+    }
+
+    @discardableResult
+    func updateHelper(
+        helperId: String,
+        patch: HelperUpdatePatch,
+        confirmKindChange: Bool = false,
+        workspace: WorkspaceLease
+    ) async -> Bool {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return false }
+        let ok = await helpersController.updateHelper(
+            helperId: helperId,
+            patch: patch,
+            confirmKindChange: confirmKindChange,
+            workspace: workspace,
+            onWorkspaceChanged: { [weak self] in
+                self?.retireWorkspaceIfCurrent(workspace)
+            }
+        )
+        guard workspace === currentWorkspace else { return false }
+        return ok
     }
 
     // MARK: - Isolation & Dirty Scope Sync

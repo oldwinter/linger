@@ -90,6 +90,36 @@ func TestResolveMediaURLSecurityPolicy(t *testing.T) {
 	}
 }
 
+func TestWorkspaceActionScopesSettings(t *testing.T) {
+	for _, action := range []string{
+		"settings.profile.get",
+		"settings.companion.status",
+		"settings.push.get",
+		"push.configure",
+		"push.syncGrant",
+		"push.syncLiveActivityGrant",
+		"push.clearLiveActivityGrant",
+		"push.register",
+		"host.rotateToken",
+	} {
+		if !workspaceAction(action) {
+			t.Fatalf("workspaceAction(%q) = false, want true", action)
+		}
+	}
+	for _, action := range []string{
+		"host.connect",
+		"lifecycle.lock",
+		"prefs.get",
+		"push.tokenRefreshed",
+		"push.messageReceived",
+		"push.notificationOpened",
+	} {
+		if workspaceAction(action) {
+			t.Fatalf("workspaceAction(%q) = true, want false", action)
+		}
+	}
+}
+
 func TestSameMediaOriginRejectsUserinfo(t *testing.T) {
 	base, err := url.Parse("https://hub.example.com/")
 	if err != nil {

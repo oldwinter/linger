@@ -79,7 +79,7 @@ func (r *Runtime) handleRoomsContextTelemetry(ctx context.Context, payload json.
 	if r.hasDemo() {
 		return demoRoomContextTelemetry(roomID, sideChatID), "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -129,7 +129,7 @@ func (r *Runtime) handleOpsTelemetryUsageSummary(ctx context.Context, payload js
 			Demo:      true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -173,7 +173,7 @@ func (r *Runtime) handleOpsTelemetrySystem(ctx context.Context, payload json.Raw
 			Demo:       true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -618,7 +618,7 @@ func (r *Runtime) attachEdgeUsageSummary(ctx context.Context, dto *SettingsEdgeD
 	if dto == nil {
 		return
 	}
-	if client, tenantID, err := r.requireOpsClient(); err == nil {
+	if client, tenantID, err := r.requireOpsClient(ctx); err == nil {
 		if summary, uErr := client.GetTenantUsageSummary(ctx, tenantID, "7d", "", ""); uErr == nil {
 			cp := summary
 			dto.UsageSummary = &cp

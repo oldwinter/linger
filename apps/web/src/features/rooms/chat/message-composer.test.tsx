@@ -1953,7 +1953,7 @@ describe("MessageComposer", () => {
     });
   });
 
-  it("opens an Agent-scoped Skill menu only once a slash query starts", () => {
+  it("opens an Agent-scoped Skill menu only once a slash query starts", async () => {
     const onSend = vi.fn();
     const reviewer = {
       display_name: "Reviewer",
@@ -2011,7 +2011,7 @@ describe("MessageComposer", () => {
       target: { selectionStart: 11, value: "@Reviewer /" },
     });
     expect(
-      screen.getByRole("listbox", { name: "Skills for Reviewer" }),
+      await screen.findByRole("listbox", { name: "Skills for Reviewer" }),
     ).toBeVisible();
     expect(
       screen.getByRole("option", { name: /review-changes/i }),
@@ -2126,7 +2126,7 @@ describe("MessageComposer", () => {
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 
-  it("opens slash Skills directly without a prior Agent mention and auto-inserts the target Agent", () => {
+  it("opens slash Skills directly without a prior Agent mention and auto-inserts the target Agent", async () => {
     const onSend = vi.fn();
     const reviewer = {
       display_name: "Reviewer",
@@ -2157,7 +2157,7 @@ describe("MessageComposer", () => {
     });
 
     expect(
-      screen.getByRole("listbox", { name: "Skills and commands" }),
+      await screen.findByRole("listbox", { name: "Skills and commands" }),
     ).toBeVisible();
     fireEvent.keyDown(editor, { key: "Enter" });
     expect(editor).toHaveValue("@Reviewer /review-changes ");
@@ -2178,7 +2178,7 @@ describe("MessageComposer", () => {
     });
   });
 
-  it("opens Skills directly on / in a Direct Room without requiring or inserting @Agent", () => {
+  it("opens Skills directly on / in a Direct Room without requiring or inserting @Agent", async () => {
     const onSend = vi.fn();
     const onManageSkills = vi.fn();
     const onSelectBtw = vi.fn();
@@ -2264,7 +2264,7 @@ describe("MessageComposer", () => {
     fireEvent.click(screen.getByTestId("composer-slash-hint"));
 
     expect(
-      screen.getByRole("listbox", { name: "Skills for Reviewer" }),
+      await screen.findByRole("listbox", { name: "Skills for Reviewer" }),
     ).toBeVisible();
     // Both Skills (Custom, Local, Built-in) and Room actions (/btw with shortcut, /jury, /skills) are visible.
     const reviewOption = screen.getByRole("option", {
@@ -2338,7 +2338,7 @@ describe("MessageComposer", () => {
     expect(onManageSkills).toHaveBeenCalledTimes(1);
   });
 
-  it("surfaces recent skills, navigates mixed skills and commands with keyboard, and shows empty category notice", () => {
+  it("surfaces recent skills, navigates mixed skills and commands with keyboard, and shows empty category notice", async () => {
     const onSelectBtw = vi.fn();
     const reviewer = {
       display_name: "Reviewer",
@@ -2385,7 +2385,7 @@ describe("MessageComposer", () => {
     const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
 
     fireEvent.change(editor, { target: { selectionStart: 1, value: "/" } });
-    const options = screen.getAllByRole("option");
+    const options = await screen.findAllByRole("option");
     // Recent skill comes first (deduplicated from All Skills), then remaining skill, then /btw.
     expect(options).toHaveLength(3);
     expect(options[0]).toHaveTextContent("/digest");
@@ -2421,7 +2421,7 @@ describe("MessageComposer", () => {
     ).toBeVisible();
   });
 
-  it("scopes later slash queries and removes a Skill when its Agent mention is deleted", () => {
+  it("scopes later slash queries and removes a Skill when its Agent mention is deleted", async () => {
     const onSend = vi.fn();
     const reviewer = {
       display_name: "Reviewer",
@@ -2457,7 +2457,7 @@ describe("MessageComposer", () => {
       },
     });
     expect(
-      screen.getByRole("listbox", { name: "Skills for Reviewer" }),
+      await screen.findByRole("listbox", { name: "Skills for Reviewer" }),
     ).toBeVisible();
     fireEvent.keyDown(editor, { key: "Enter" });
     expect(editor).toHaveValue("@Reviewer please /review-changes ");

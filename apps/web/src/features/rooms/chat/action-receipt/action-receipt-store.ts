@@ -1,6 +1,8 @@
+import { replaceEqualDeep } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 
 const MAX_ACTION_RECEIPTS = 128;
+export const MAX_OUTBOUND_TARGETS = 4;
 
 export type ActionReceiptReadKind =
   | "files"
@@ -58,11 +60,17 @@ export interface MessageActionReceipt {
   readonly writeItems: readonly ActionReceiptWriteItem[];
   readonly externalAppActions: readonly ActionReceiptExternalAppAction[];
   readonly untouched: readonly ActionReceiptUntouchedKind[];
-  /** Null when Network Activity monitoring is unavailable (e.g. remote mode). */
+  /** Null when monitoring is unavailable or the destination is uncertain. */
   readonly outboundBytes: number | null;
   readonly inboundBytes: number | null;
   readonly outboundEstimated: boolean;
   readonly outboundTargets: readonly string[];
+  /** Only the displayed hosts with a confirmed send in this turn. */
+  readonly sentTargets: readonly string[];
+  /** An observed route we could not classify, distinct from missing data. */
+  readonly unknownDestination?: boolean;
+  /** First-hop bytes only. Never add these to confirmed off-device totals. */
+  readonly proxy?: { readonly sent: number; readonly estimated: boolean };
 }
 
 const receiptsByMessageId = new Map<string, MessageActionReceipt>();
@@ -81,82 +89,83 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-function sameStringList(
-  left: readonly string[],
-  right: readonly string[],
-): boolean {
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    if (left[i] !== right[i]) return false;
-  }
-  return true;
-}
-
-function sameSampleCounts(
-  left: Readonly<Record<string, number>> | undefined,
-  right: Readonly<Record<string, number>> | undefined,
-): boolean {
-  if (left === right) return true;
-  if (!left || !right) return false;
-  const leftKeys = Object.keys(left);
-  const rightKeys = Object.keys(right);
-  if (leftKeys.length !== rightKeys.length) return false;
-  for (const key of leftKeys) {
-    if (left[key] !== right[key]) return false;
-  }
-  return true;
-}
-
-function sameItems<
-  T extends {
-    readonly count: number;
-    readonly samples: readonly string[];
-    readonly sampleCounts?: Readonly<Record<string, number>>;
-  },
->(
-  left: readonly T[],
-  right: readonly T[],
-  keyOf: (item: T) => string,
-): boolean {
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    const a = left[i]!;
-    const b = right[i]!;
-    if (
-      keyOf(a) !== keyOf(b) ||
-      a.count !== b.count ||
-      !sameStringList(a.samples, b.samples) ||
-      !sameSampleCounts(a.sampleCounts, b.sampleCounts)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isSameReceipt(
-  existing: MessageActionReceipt | undefined,
-  next: MessageActionReceipt,
-): boolean {
-  if (!existing) return false;
+function hasNetworkEvidence(receipt: MessageActionReceipt): boolean {
   return (
-    existing.messageId === next.messageId &&
-    existing.roomId === next.roomId &&
-    existing.runId === next.runId &&
-    existing.totalSteps === next.totalSteps &&
-    existing.outboundBytes === next.outboundBytes &&
-    existing.inboundBytes === next.inboundBytes &&
-    existing.outboundEstimated === next.outboundEstimated &&
-    sameStringList(existing.untouched, next.untouched) &&
-    sameStringList(existing.outboundTargets, next.outboundTargets) &&
-    sameItems(existing.readItems, next.readItems, (item) => item.kind) &&
-    sameItems(existing.writeItems, next.writeItems, (item) => item.kind) &&
-    sameItems(
-      existing.externalAppActions,
-      next.externalAppActions,
-      (item) => item.appKey,
-    )
+    receipt.outboundBytes !== null ||
+    receipt.inboundBytes !== null ||
+    Boolean(receipt.proxy || receipt.unknownDestination)
   );
+}
+
+/** Merge overlapping observations only within the same completed turn. */
+function mergeReceipt(
+  existing: MessageActionReceipt | undefined,
+  incoming: MessageActionReceipt,
+): MessageActionReceipt {
+  if (
+    !existing ||
+    existing.roomId !== incoming.roomId ||
+    existing.runId !== incoming.runId ||
+    !hasNetworkEvidence(existing)
+  ) {
+    return incoming;
+  }
+
+  // Completed-turn snapshots overlap. Keep the largest observed totals
+  // independently as older samples fall out, never add polls together.
+  const sent = Math.max(
+    existing.outboundBytes ?? 0,
+    incoming.outboundBytes ?? 0,
+  );
+  const previousProxy = existing.proxy;
+  const nextProxy = incoming.proxy;
+  // An empty window cannot erase a measured zero. An incomplete
+  // observation with actual traffic cannot establish or restore one.
+  const empty = !hasNetworkEvidence(incoming);
+  const confirmedZero =
+    existing.outboundBytes === 0 && (empty || incoming.outboundBytes === 0);
+  const outboundBytes = sent || (confirmedZero ? 0 : null);
+  const inboundBytes =
+    existing.inboundBytes === null
+      ? incoming.inboundBytes
+      : Math.max(existing.inboundBytes, incoming.inboundBytes ?? 0);
+  const untouched: ActionReceiptUntouchedKind[] = incoming.untouched.filter(
+    (item) => item !== "off_device",
+  );
+  if (
+    outboundBytes === 0 &&
+    inboundBytes === 0 &&
+    !incoming.externalAppActions.length &&
+    existing.untouched.includes("off_device") &&
+    (empty || incoming.untouched.includes("off_device"))
+  ) {
+    untouched.push("off_device");
+  }
+  const outboundTargets = [
+    ...new Set([...existing.outboundTargets, ...incoming.outboundTargets]),
+  ].slice(0, MAX_OUTBOUND_TARGETS);
+  const sentTargets = new Set([
+    ...existing.sentTargets,
+    ...incoming.sentTargets,
+  ]);
+  return {
+    ...incoming,
+    outboundBytes,
+    inboundBytes,
+    outboundTargets,
+    sentTargets: outboundTargets.filter((host) => sentTargets.has(host)),
+    outboundEstimated: existing.outboundEstimated || incoming.outboundEstimated,
+    unknownDestination:
+      existing.unknownDestination || incoming.unknownDestination,
+    proxy:
+      previousProxy && nextProxy
+        ? {
+            sent: Math.max(previousProxy.sent, nextProxy.sent),
+            estimated: previousProxy.estimated || nextProxy.estimated,
+          }
+        : (previousProxy ?? nextProxy),
+    untouched,
+  };
 }
 
 /**
@@ -171,29 +180,12 @@ export function upsertMessageActionReceipts(
   for (const incoming of nextReceipts) {
     if (!incoming.messageId) continue;
     const existing = receiptsByMessageId.get(incoming.messageId);
-    const merged: MessageActionReceipt =
-      existing &&
-      existing.runId === incoming.runId &&
-      existing.outboundBytes !== null &&
-      existing.outboundBytes > 0 &&
-      (incoming.outboundBytes === null || incoming.outboundBytes === 0)
-        ? {
-            ...incoming,
-            outboundBytes: existing.outboundBytes,
-            inboundBytes: existing.inboundBytes,
-            outboundEstimated: existing.outboundEstimated,
-            outboundTargets: existing.outboundTargets,
-            untouched: incoming.untouched.filter(
-              (item) => item !== "off_device",
-            ),
-          }
-        : incoming;
-
-    if (isSameReceipt(existing, merged)) continue;
+    const next = replaceEqualDeep(existing, mergeReceipt(existing, incoming));
+    if (existing === next) continue;
     if (existing) {
       receiptsByMessageId.delete(incoming.messageId);
     }
-    receiptsByMessageId.set(incoming.messageId, merged);
+    receiptsByMessageId.set(incoming.messageId, next);
     changed = true;
   }
 
@@ -205,6 +197,25 @@ export function upsertMessageActionReceipts(
   }
 
   if (changed) notify();
+}
+
+/** A manual clear discards all network evidence, including expired totals.
+ * Keep the independent action and connector history intact. */
+export function clearActionReceiptNetwork(): void {
+  for (const [key, receipt] of receiptsByMessageId) {
+    receiptsByMessageId.set(key, {
+      ...receipt,
+      outboundBytes: null,
+      inboundBytes: null,
+      outboundEstimated: false,
+      outboundTargets: [],
+      sentTargets: [],
+      proxy: undefined,
+      unknownDestination: undefined,
+      untouched: receipt.untouched.filter((item) => item !== "off_device"),
+    });
+  }
+  if (receiptsByMessageId.size) notify();
 }
 
 /** Clears stored receipts (used in tests or room resets). */

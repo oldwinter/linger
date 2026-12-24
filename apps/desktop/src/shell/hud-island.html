@@ -562,6 +562,37 @@
         color: var(--hud-ink);
       }
 
+      /* Keep the location and clock together. If even a short station
+         prefix won't fit, wrap the whole suffix out of the single line. */
+      .radio-pill-line {
+        display: flex;
+        flex-wrap: wrap;
+        max-height: 1lh;
+        overflow: clip;
+      }
+
+      .radio-pill-location {
+        display: flex;
+        min-width: 0;
+      }
+
+      .radio-pill-city,
+      .radio-pill-station {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .radio-pill-clock {
+        flex: none;
+        white-space: pre;
+      }
+
+      .radio-pill-station {
+        flex: 1 1 2.5em;
+        max-width: max-content;
+        white-space: pre;
+      }
+
       .pill-secondary {
         flex: none;
         color: var(--hud-muted);
@@ -2730,20 +2761,41 @@
         return sourceMode === "local-ambient" ? "LA" : "WR";
       };
 
-      const formatRadioPillLine = (radio) => {
-        const cityTime = [
-          (radio.city || "").trim(),
-          (radio.localTime || "").trim(),
-        ]
-          .filter(Boolean)
-          .join(" ");
+      const radioPillSpan = (className, text = "") => {
+        const span = document.createElement("span");
+        span.className = className;
+        span.textContent = text;
+        return span;
+      };
+
+      const renderRadioPillLine = (radio) => {
+        const city = (radio.city || "").trim();
+        const time = (radio.localTime || "").trim();
         const station =
           (radio.stationName || "").trim() ||
           (radio.sourceMode === "local-ambient"
             ? t("radioSourceLocalAmbient")
             : t("radioBuffering"));
-        if (cityTime && station) return `${cityTime} · ${station}`;
-        return station || cityTime;
+
+        const line = radioPillSpan("radio-pill-line");
+        if (city || time) {
+          const location = radioPillSpan("radio-pill-location");
+          if (city) location.append(radioPillSpan("radio-pill-city", city));
+          if (time) {
+            location.append(
+              radioPillSpan("radio-pill-clock", city ? ` ${time}` : time),
+            );
+          }
+          line.append(location);
+        }
+        line.append(
+          radioPillSpan(
+            "radio-pill-station",
+            city || time ? ` · ${station}` : station,
+          ),
+        );
+        line.title = line.textContent;
+        pillPrimary.replaceChildren(line);
       };
 
       const applyRadioWaveState = (waveEl, radio) => {
@@ -3573,7 +3625,7 @@
             radio.countryCode,
             radio.sourceMode,
           );
-          pillPrimary.textContent = formatRadioPillLine(radio);
+          renderRadioPillLine(radio);
           radioWave.hidden = false;
           applyRadioWaveState(radioWave, radio);
           radioNextBtn.hidden = false;

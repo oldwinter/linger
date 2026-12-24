@@ -179,12 +179,13 @@ data class OpsUiState(
  * CoreBridge dispatch, sheet lifecycles, and Make Room / Force Load dialogs.
  */
 class OpsController(
-    private val scope: CoroutineScope,
+    scope: CoroutineScope,
     private val gateway: OpsCoreGateway,
     private val onToast: (String) -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) {
+    private val scope = scope.captureWorkspaceOnLaunch()
     private val _state = MutableStateFlow(OpsUiState())
     internal val mutableState: MutableStateFlow<OpsUiState> get() = _state
     internal val coreGateway: OpsCoreGateway get() = gateway

@@ -130,6 +130,14 @@ describe("CI outputs", () => {
       "apps/teamhub/go.mod",
       ".github/workflows/ci.yml",
     ],
+    "p0-agent-runtime": [
+      "scripts/ci/p0-agent-runtime-gate.sh",
+      "scripts/ci/test-upgrade-resume-live.mjs",
+      "scripts/ci/test-upgrade-resume-live.test.ts",
+      "apps/node-services/tests/agent/runner-gateway/p0-daemon-build.ts",
+      "apps/node-services/tests/agent/runner-gateway/upgrade-resume-e2e.test.ts",
+      ".github/workflows/p0-agent-runtime-gate.yml",
+    ],
     tear: [
       "apps/chrome-extension/src/connection-broker.tear.ts",
       "apps/desktop/src/main/companion/pairing.tear.ts",
@@ -176,8 +184,17 @@ describe("CI outputs", () => {
         "teamhub",
         "computer-go",
         "teamhub-migrations",
+        "p0-agent-runtime",
       ].sort(),
     );
+  });
+
+  it("triggers p0-agent-runtime on a single-file edit to scripts/ci/p0-agent-runtime-gate.sh", () => {
+    const outputs = ci(["scripts/ci/p0-agent-runtime-gate.sh"]);
+    expect(outputs["p0-agent-runtime"]).toBe("true");
+    expect(outputs["computer-go"]).toBe("false");
+    expect(outputs["node-services"]).toBe("false");
+    expect(outputs["teamhub-cli"]).toBe("false");
   });
 
   for (const [key, paths] of Object.entries(previousRegexExamples)) {
@@ -247,6 +264,24 @@ describe("CI outputs", () => {
     const outputs = ci(["apps/teamhub/package.json"]);
     expect(outputs.teamhub).toBe("true");
     expect(outputs.web).toBe("false");
+  });
+
+  it("triggers p0-agent-runtime CI gate for P0 gate scripts including p0-agent-runtime-local-smoke.mjs", () => {
+    for (const file of [
+      "scripts/ci/p0-agent-runtime-gate.sh",
+      "scripts/ci/p0-agent-runtime-local-smoke.mjs",
+      "scripts/ci/test-upgrade-resume-live.mjs",
+      "scripts/ci/test-upgrade-resume-live.test.ts",
+    ]) {
+      const outputs = ci([file]);
+      expect(
+        outputs["p0-agent-runtime"],
+        `expected p0-agent-runtime for ${file}`,
+      ).toBe("true");
+      expect(outputs.web).toBe("false");
+      expect(outputs.teamhub).toBe("false");
+      expect(outputs["node-services"]).toBe("false");
+    }
   });
 });
 

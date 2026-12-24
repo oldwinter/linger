@@ -70,16 +70,27 @@ public struct StartConfigDTO: Codable, Sendable, Equatable {
 
 public struct ActionRequestDTO: Codable, Sendable, Equatable {
     public let v: Int
+    public let workspaceScope: String?
+    public let workspaceGeneration: UInt64?
     public let id: String?
     public let type: String
     public let payload: JSONValue?
+
+    enum CodingKeys: String, CodingKey {
+        case v, id, type, payload
+        case workspaceScope = "workspace_scope"
+        case workspaceGeneration = "workspace_generation"
+    }
 
     public init(
         v: Int = CoreBridgeConstants.schemaVersion,
         id: String? = nil,
         type: String,
-        payload: JSONValue? = nil
+        payload: JSONValue? = nil,
+        workspace: WorkspaceLease? = nil
     ) {
+        self.workspaceScope = workspace?.scope
+        self.workspaceGeneration = workspace?.generation
         self.v = v
         self.id = id
         self.type = type
@@ -117,6 +128,8 @@ public struct ActionResponseDTO: Codable, Sendable, Equatable {
 
 public struct SnapshotRequestDTO: Codable, Sendable, Equatable {
     public let v: Int
+    public let workspaceScope: String?
+    public let workspaceGeneration: UInt64?
     public let scopes: [String]
     public let roomId: String?
     public let runId: String?
@@ -124,6 +137,8 @@ public struct SnapshotRequestDTO: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case v
+        case workspaceScope = "workspace_scope"
+        case workspaceGeneration = "workspace_generation"
         case scopes
         case roomId = "room_id"
         case runId = "run_id"
@@ -135,8 +150,11 @@ public struct SnapshotRequestDTO: Codable, Sendable, Equatable {
         scopes: [String] = ["core"],
         roomId: String? = nil,
         runId: String? = nil,
-        sinceRev: UInt64 = 0
+        sinceRev: UInt64 = 0,
+        workspace: WorkspaceLease? = nil
     ) {
+        self.workspaceScope = workspace?.scope
+        self.workspaceGeneration = workspace?.generation
         self.v = v
         self.scopes = scopes
         self.roomId = roomId
@@ -1080,6 +1098,9 @@ public struct CurrentIdentityDTO: Codable, Sendable, Equatable {
 }
 
 public struct CoreScopeDTO: Codable, Sendable, Equatable {
+    public var workspaceVerified: Bool?
+    public var workspaceScope: String?
+    public var workspaceGeneration: UInt64?
     public var demoMode: Bool
     public var activeTab: Int
     public var activeHost: HostProfileDTO?
@@ -1116,6 +1137,9 @@ public struct CoreScopeDTO: Codable, Sendable, Equatable {
     public var composerReturnSends: Bool
 
     enum CodingKeys: String, CodingKey {
+        case workspaceVerified = "workspace_verified"
+        case workspaceScope = "workspace_scope"
+        case workspaceGeneration = "workspace_generation"
         case demoMode = "demo_mode"
         case activeTab = "active_tab"
         case activeHost = "active_host"
@@ -1225,6 +1249,15 @@ public struct CoreScopeDTO: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.workspaceVerified) {
+            // A malformed capability marker must never downgrade to the legacy bridge.
+            let verified = try? c.decode(Bool.self, forKey: .workspaceVerified)
+            workspaceVerified = verified ?? false
+            if verified != nil {
+                workspaceScope = try? c.decode(String.self, forKey: .workspaceScope)
+                workspaceGeneration = try? c.decode(UInt64.self, forKey: .workspaceGeneration)
+            }
+        }
         self.demoMode = (try? c.decode(Bool.self, forKey: .demoMode)) ?? false
         self.activeTab = (try? c.decode(Int.self, forKey: .activeTab)) ?? 0
         self.activeHost = try? c.decodeIfPresent(HostProfileDTO.self, forKey: .activeHost)
@@ -1233,7 +1266,7 @@ public struct CoreScopeDTO: Codable, Sendable, Equatable {
         self.systemDark = (try? c.decode(Bool.self, forKey: .systemDark)) ?? false
         self.phase = (try? c.decode(String.self, forKey: .phase)) ?? "disconnected"
         self.sseState = (try? c.decode(String.self, forKey: .sseState)) ?? "disconnected"
-        self.online = (try? c.decode(Bool.self, forKey: .online)) ?? true
+        self.online = (try? c.decode(Bool.self, forKey: .online)) ?? !c.contains(.workspaceVerified)
         self.suspended = (try? c.decode(Bool.self, forKey: .suspended)) ?? false
         self.biometricLocked = (try? c.decode(Bool.self, forKey: .biometricLocked)) ?? false
         self.rttMs = (try? c.decode(Int.self, forKey: .rttMs)) ?? 0

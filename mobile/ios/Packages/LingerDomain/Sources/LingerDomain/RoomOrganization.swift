@@ -155,7 +155,8 @@ public enum RoomOrganizationEngine {
         query: String,
         workingRoomIds: [String: Bool],
         runningTasksByRoom: [String: [TenantRunningTaskDTO]],
-        pendingRoomIds: Set<String>
+        pendingRoomIds: Set<String>,
+        sessionTitle: (RoomListItemDTO) -> String = { $0.name }
     ) -> [RoomListItemDTO] {
         if filter == .archived { return [] }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -174,6 +175,7 @@ public enum RoomOrganizationEngine {
             guard matchesFilter else { return false }
             guard !q.isEmpty else { return true }
             return rm.name.lowercased().contains(q)
+                || sessionTitle(rm).lowercased().contains(q)
                 || (rm.description?.lowercased().contains(q) ?? false)
                 || (rm.latestMessage?.rawMessage.lowercased().contains(q) ?? false)
                 || (rm.directPeer?.displayName.lowercased().contains(q) ?? false)

@@ -155,9 +155,9 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 	}
 
 	snap := r.store.Snapshot()
-	client := r.store.Client()
-	if roomFilter != "" && client != nil {
-		items, offline, err := r.store.RoomRoutines(ctx, client, roomFilter, snap.Online)
+	client := r.store.SessionFor(ctx).Client
+	if roomFilter != "" && (client != nil || snap.WorkspaceScope != "") {
+		items, offline, err := r.store.RoomRoutines(ctx, client, roomFilter, snap.Online && snap.WorkspaceVerified)
 		if err != nil {
 			code, mappedErr := classifyRoutineAPIError(client, err, false)
 			return nil, code, mappedErr
@@ -219,7 +219,7 @@ func (r *Runtime) handleWorkRoutineGet(ctx context.Context, payload json.RawMess
 	}
 
 	snap := r.store.Snapshot()
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil || !snap.Online {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: online connection required to edit automation rules")
 	}
@@ -258,7 +258,7 @@ func (r *Runtime) handleWorkRoutineWebhooks(ctx context.Context, _ json.RawMessa
 		}, "", nil
 	}
 	snap := r.store.Snapshot()
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil || !snap.Online {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -396,7 +396,7 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		return map[string]any{"routine": rt, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -583,7 +583,7 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -643,7 +643,7 @@ func (r *Runtime) handleWorkRoutineRunNow(ctx context.Context, payload json.RawM
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -692,7 +692,7 @@ func (r *Runtime) handleWorkRoutineDelete(ctx context.Context, payload json.RawM
 		return map[string]any{"deleted": true, "routine_id": routineID, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -737,7 +737,7 @@ func (r *Runtime) handleWorkRoutineRuns(ctx context.Context, payload json.RawMes
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -815,7 +815,7 @@ func (r *Runtime) handleWorkRoutineRunCancel(ctx context.Context, payload json.R
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine run %q not found", runID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}

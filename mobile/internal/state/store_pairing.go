@@ -25,6 +25,7 @@ import (
 // or a Companion Gateway pairing URI (`lingerx://pair?v=1&...`), saves profile &
 // keychain secrets, and connects.
 func (s *AppStore) PairWithURI(ctx context.Context, rawURI string, allowPlainHTTP bool) (config.HostProfile, error) {
+	ctx = s.beginSelection(ctx)
 	if discovery.IsRelayPairingURI(rawURI) {
 		return s.PairWithRelayURI(ctx, rawURI)
 	}
@@ -108,14 +109,7 @@ func (s *AppStore) PairWithURI(ctx context.Context, rawURI string, allowPlainHTT
 		SessionMode:    pairResp.SessionMode,
 		AddedAt:        time.Now().UTC(),
 	}
-	if profile.HasRelayConfig() {
-		if _, kErr := s.cfg.LoadNoisePrivateKey(profile.ID); kErr != nil {
-			if kp, genErr := relaytransport.GenerateKeyPair(); genErr == nil {
-				_ = s.cfg.SaveNoisePrivateKey(profile.ID, kp.Private)
-			}
-		}
-	}
-	if err := s.saveAndActivatePairedHost(ctx, profile, pairResp.Token); err != nil {
+	if err := s.saveAndActivateHost(ctx, profile, pairResp.Token, true); err != nil {
 		return config.HostProfile{}, err
 	}
 	return profile, nil
@@ -163,6 +157,7 @@ func IsValidPairingPIN(raw string) bool {
 
 // PairWithPIN completes PIN pairing after the user confirms the host fingerprint.
 func (s *AppStore) PairWithPIN(ctx context.Context, baseURL, pin, confirmedFP string, allowPlainHTTP bool) (config.HostProfile, error) {
+	ctx = s.beginSelection(ctx)
 	pin = NormalizePairingPIN(pin)
 	if !IsValidPairingPIN(pin) {
 		err := errors.New(i18n.T("state.err.pin_six_digits"))
@@ -212,7 +207,7 @@ func (s *AppStore) PairWithPIN(ctx context.Context, baseURL, pin, confirmedFP st
 		SessionMode:    pairResp.SessionMode,
 		AddedAt:        time.Now().UTC(),
 	}
-	if err := s.saveAndActivatePairedHost(ctx, profile, pairResp.Token); err != nil {
+	if err := s.saveAndActivateHost(ctx, profile, pairResp.Token, true); err != nil {
 		return config.HostProfile{}, err
 	}
 	return profile, nil
@@ -220,6 +215,7 @@ func (s *AppStore) PairWithPIN(ctx context.Context, baseURL, pin, confirmedFP st
 
 // LoginDirect signs in directly to a remote or self-hosted TeamHub URL with email + password.
 func (s *AppStore) LoginDirect(ctx context.Context, rawURL, email, password string, allowPlainHTTP bool) (config.HostProfile, error) {
+	ctx = s.beginSelection(ctx)
 	rawURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	isTLS := strings.HasPrefix(strings.ToLower(rawURL), "https://")
 	var capturedCookie string
@@ -269,7 +265,7 @@ func (s *AppStore) LoginDirect(ctx context.Context, rawURL, email, password stri
 		AccountEmail:   sess.Identity.Account.Email,
 		AddedAt:        time.Now().UTC(),
 	}
-	if err := s.saveAndActivateHost(ctx, profile, capturedCookie); err != nil {
+	if err := s.saveAndActivateHost(ctx, profile, capturedCookie, false); err != nil {
 		return config.HostProfile{}, err
 	}
 	return profile, nil
@@ -277,6 +273,7 @@ func (s *AppStore) LoginDirect(ctx context.Context, rawURL, email, password stri
 
 // ConfigurePreviewHost connects directly with CLI preview flags (--host-url, --token).
 func (s *AppStore) ConfigurePreviewHost(ctx context.Context, hostURL, token, tlsFP string, allowPlainHTTP bool) error {
+	ctx = s.beginSelection(ctx)
 	hostURL = strings.TrimRight(strings.TrimSpace(hostURL), "/")
 	isTLS := strings.HasPrefix(strings.ToLower(hostURL), "https://")
 	profile := config.HostProfile{
@@ -290,48 +287,61 @@ func (s *AppStore) ConfigurePreviewHost(ctx context.Context, hostURL, token, tls
 		SessionMode:    "dedicated",
 		AddedAt:        time.Now().UTC(),
 	}
-	return s.saveAndActivateHost(ctx, profile, token)
-}
-
-func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostProfile, secret string) error {
-	if err := s.cfg.UpsertHost(profile); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
-	}
-	if err := s.cfg.SaveSecret(profile.ID, secret); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
-	}
-	if err := s.cfg.SetActiveHost(profile.ID); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
-	}
-	s.ClearTransientError()
-	s.SetStatusMessage(i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name}))
-	return s.ConnectHost(ctx, profile.ID)
+	return s.saveAndActivateHost(ctx, profile, token, false)
 }
 
 const pairInitialRefreshWait = 500 * time.Millisecond
 
-// saveAndActivatePairedHost persists a freshly minted pairing session and starts
-// live SSE + background hydration without failing the pairing action when an
-// initial eager workspace refresh is slow or transiently unavailable.
-func (s *AppStore) saveAndActivatePairedHost(ctx context.Context, profile config.HostProfile, secret string) error {
-	if err := s.cfg.UpsertHost(profile); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
+type selectionKey struct{}
+
+// Reserve the choice before any network operation. A late pairing response
+// must not replace a newer selection, even when both use the same profile ID.
+func (s *AppStore) beginSelection(ctx context.Context) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() == nil {
+		s.selection++
 	}
-	if err := s.cfg.SaveSecret(profile.ID, secret); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
+	return context.WithValue(ctx, selectionKey{}, s.selection)
+}
+
+func (s *AppStore) selectionCurrentLocked(ctx context.Context) bool {
+	return ctx.Err() == nil && ctx.Value(selectionKey{}) == s.selection
+}
+
+// AutoConnectHost must yield to any explicit action taken during startup.
+func (s *AppStore) AutoConnectHost(ctx context.Context, id string) error {
+	return s.connectHost(context.WithValue(ctx, selectionKey{}, uint64(0)), id, false)
+}
+
+func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostProfile, secret string, paired bool) error {
+	s.mu.Lock()
+	if !s.selectionCurrentLocked(ctx) {
+		s.mu.Unlock()
+		return context.Canceled
 	}
-	if err := s.cfg.SetActiveHost(profile.ID); err != nil {
+	err := s.cfg.SavePairing(profile, func() error {
+		if profile.HasRelayConfig() {
+			if _, err := s.cfg.LoadNoisePrivateKey(profile.ID); err != nil {
+				kp, err := relaytransport.GenerateKeyPair()
+				if err != nil {
+					return err
+				}
+				if err := s.cfg.SaveNoisePrivateKey(profile.ID, kp.Private); err != nil {
+					return err
+				}
+			}
+		}
+		return s.cfg.SaveSecret(profile.ID, secret)
+	})
+	s.mu.Unlock()
+	if err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
 	s.ClearTransientError()
 	s.SetStatusMessage(i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name}))
-	return s.connectHost(ctx, profile.ID, true)
+	return s.connectHost(ctx, profile.ID, paired)
 }
 
 func (s *AppStore) bestEffortRemoteUnpairInactive(ctx context.Context, host config.HostProfile) {

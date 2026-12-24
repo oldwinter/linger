@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -25,6 +28,7 @@ type fakeAgentSideChatService struct {
 	memberRooms  map[string]bool
 	list         httpapi.SideChatList
 	created      httpapi.SideChatSummary
+	createErr    error
 	updated      httpapi.SideChatSummary
 	comparison   httpapi.ChatBranchComparison
 	listCalls    int
@@ -57,7 +61,7 @@ func (f *fakeAgentSideChatService) ListSideChats(context.Context, string, string
 }
 func (f *fakeAgentSideChatService) CreateSideChat(context.Context, string, string, httpapi.SideChatCreateRequest) (httpapi.SideChatSummary, error) {
 	f.createCalls++
-	return f.created, nil
+	return f.created, f.createErr
 }
 func (f *fakeAgentSideChatService) UpdateSideChat(context.Context, string, string, string, httpapi.SideChatUpdateRequest) (httpapi.SideChatSummary, error) {
 	f.updateCalls++
@@ -205,5 +209,69 @@ func TestAgentSideChatFacadeSecurityAndProjection(t *testing.T) {
 	externalList := invokeAgentJSON(externalApp.listAgentSideChats, http.MethodPost, "/api/agent/v1/side-chats/list", map[string]any{})
 	if externalList.Code != http.StatusForbidden {
 		t.Fatalf("ExternalTaint allowed Side Chat list: %d %s", externalList.Code, externalList.Body.String())
+	}
+}
+
+func TestAgentSideChatCreateDomainErrors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		err        error
+		body       map[string]any
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			"missing target", collaboration.ErrSideChatTargetAgentNotFound,
+			map[string]any{"kind": "btw", "target_agent_actor_id": "agent_missing"},
+			http.StatusNotFound, "not_found",
+		},
+		{
+			"missing source", collaboration.ErrSideChatForkMessageNotFound,
+			map[string]any{"forked_from_message_id": "msg_missing"},
+			http.StatusNotFound, "not_found",
+		},
+		{
+			"missing work item", collaboration.ErrSideChatWorkItemNotFound,
+			map[string]any{"work_item_id": "work_missing"},
+			http.StatusNotFound, "not_found",
+		},
+		{
+			"no active target", collaboration.ErrSideChatTargetAgentUnavailable,
+			map[string]any{"kind": "btw"},
+			http.StatusConflict, "version_conflict",
+		},
+		{
+			"work item already bound", collaboration.ErrSideChatWorkItemAlreadyBound,
+			map[string]any{"work_item_id": "work_bound"},
+			http.StatusConflict, "version_conflict",
+		},
+		{
+			"branch key reused", idempotency.ErrConflict,
+			map[string]any{"branch_request_id": "branch_1", "forked_from_message_id": "msg_1", "title": "New title"},
+			http.StatusConflict, "idempotency_conflict",
+		},
+		{
+			"unexpected failure", io.ErrUnexpectedEOF,
+			map[string]any{},
+			http.StatusInternalServerError, "internal_error",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &fakeAgentSideChatService{
+				rooms:     map[string]httpapi.Room{"room_ctx": sampleRoom("room_ctx", "tenant_1", "Group")},
+				createErr: fmt.Errorf("private context: %w", tc.err),
+			}
+			auth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+			app, _ := newSideChatTestApp(auth, svc)
+			response := invokeAgentJSON(app.createAgentSideChat, http.MethodPost, "/api/agent/v1/side-chats/create", tc.body)
+			code, requestID := decodeAgentAPIError(t, response)
+			if svc.createCalls != 1 || response.Code != tc.wantStatus || code != tc.wantCode || requestID == "" {
+				t.Fatalf("calls=%d status=%d body=%s", svc.createCalls, response.Code, response.Body.String())
+			}
+			if strings.Contains(response.Body.String(), "private context") || strings.Contains(response.Body.String(), tc.err.Error()) {
+				t.Fatal("Side Chat error exposed service details")
+			}
+		})
 	}
 }

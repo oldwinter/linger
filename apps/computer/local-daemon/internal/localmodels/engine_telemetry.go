@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -98,22 +100,27 @@ type EngineHostMemoryTelemetry struct {
 // EngineOMLXRuntimeStatus summarizes zero-Python detection and loopback
 // telemetry for a configured or running local oMLX engine instance.
 type EngineOMLXRuntimeStatus struct {
-	Configured        bool                  `json:"configured"`
-	BinaryFound       bool                  `json:"binary_found"`
-	Running           bool                  `json:"running"`
-	Healthy           bool                  `json:"healthy"`
-	Stalled           bool                  `json:"stalled,omitempty"`
-	BaseURL           string                `json:"base_url,omitempty"`
-	Reason            string                `json:"reason,omitempty"`
-	LoadedModelCount  int                   `json:"loaded_model_count"`
-	LoadedModelBytes  uint64                `json:"loaded_model_bytes,omitempty"`
-	MemoryGuardMode   string                `json:"memory_guard_mode,omitempty"`
-	MemoryGuardGB     int                   `json:"memory_guard_gb,omitempty"`
-	MaxConcurrency    int                   `json:"max_concurrency,omitempty"`
-	HotCacheMaxSize   string                `json:"hot_cache_max_size,omitempty"`
-	PagedSSDCacheSize string                `json:"paged_ssd_cache_max_size,omitempty"`
-	Stats             *OMLXStatsSnapshot    `json:"stats,omitempty"`
-	Activity          *OMLXActivitySnapshot `json:"activity,omitempty"`
+	Configured              bool                  `json:"configured"`
+	BinaryFound             bool                  `json:"binary_found"`
+	Running                 bool                  `json:"running"`
+	ProcessRunning          bool                  `json:"process_running,omitempty"`
+	Healthy                 bool                  `json:"healthy"`
+	Stalled                 bool                  `json:"stalled,omitempty"`
+	BaseURL                 string                `json:"base_url,omitempty"`
+	Reason                  string                `json:"reason,omitempty"`
+	LoadedModelCount        int                   `json:"loaded_model_count"`
+	LoadedModelBytes        uint64                `json:"loaded_model_bytes,omitempty"`
+	RetrievalTelemetryKnown bool                  `json:"retrieval_telemetry_known,omitempty"`
+	LoadedRetrievalBytes    uint64                `json:"loaded_retrieval_bytes,omitempty"`
+	LoadedRetrievalMeasured bool                  `json:"loaded_retrieval_measured,omitempty"`
+	LoadedRetrievalModels   []string              `json:"loaded_retrieval_models,omitempty"`
+	MemoryGuardMode         string                `json:"memory_guard_mode,omitempty"`
+	MemoryGuardGB           int                   `json:"memory_guard_gb,omitempty"`
+	MaxConcurrency          int                   `json:"max_concurrency,omitempty"`
+	HotCacheMaxSize         string                `json:"hot_cache_max_size,omitempty"`
+	PagedSSDCacheSize       string                `json:"paged_ssd_cache_max_size,omitempty"`
+	Stats                   *OMLXStatsSnapshot    `json:"stats,omitempty"`
+	Activity                *OMLXActivitySnapshot `json:"activity,omitempty"`
 }
 
 // EngineOMLXModelTelemetry holds sanitized oMLX runtime counters for one
@@ -422,6 +429,19 @@ func refreshEngineTargetAPIKey(target engineTelemetryTarget) (refreshedKey strin
 // Apple Silicon unified memory safety watermarks, and returns a partial
 // snapshot when an engine is stopped or does not expose those routes.
 func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySnapshot, error) {
+	return l.ScrapeEngineTelemetryWithSelectedOMLX(ctx, nil)
+}
+
+// ScrapeEngineTelemetryWithSelectedOMLX scrapes non-oMLX library endpoints
+// alongside the authoritative oMLX backend. When selected is non-nil, it is
+// scraped as the sole oMLX source (ignoring stale startup-registered oMLX
+// backends and runtime-index oMLX targets); when selected is nil, registered
+// library oMLX backends are scraped as fallback.
+func (l *Library) ScrapeEngineTelemetryWithSelectedOMLX(ctx context.Context, selected *OMLXBackend) (EngineTelemetrySnapshot, error) {
+	return l.scrapeEngineTelemetry(ctx, selected, nil)
+}
+
+func (l *Library) scrapeEngineTelemetry(ctx context.Context, selected *OMLXBackend, directOMLX []*OMLXBackend) (EngineTelemetrySnapshot, error) {
 	snapshot := EngineTelemetrySnapshot{
 		Schema:     EngineTelemetrySchema,
 		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
@@ -433,24 +453,47 @@ func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySna
 	if err := ctx.Err(); err != nil {
 		return snapshot, err
 	}
-	if l == nil {
-		return snapshot, nil
+	var stateDir string
+	var omlxBackends []*OMLXBackend
+	if l != nil {
+		stateDir = l.effectiveStateDir()
 	}
-	stateDir := l.effectiveStateDir()
-	omlxBackends := l.registeredOMLXBackends()
+	switch {
+	case selected != nil:
+		// Controller-selected current oMLX backend is the sole authoritative
+		// oMLX source; never mix in or let stale startup backends override it.
+		omlxBackends = []*OMLXBackend{selected}
+	case len(directOMLX) > 0:
+		omlxBackends = mergeUniqueOMLXBackends(directOMLX, nil)
+	case l != nil:
+		omlxBackends = mergeUniqueOMLXBackends(l.registeredOMLXBackends(), nil)
+	}
 	if stateDir == "" && len(omlxBackends) == 0 {
-		snapshot.HostMemory = l.collectHostMemoryTelemetry(nil, nil)
+		if l != nil {
+			snapshot.HostMemory = l.collectHostMemoryTelemetry(nil, nil)
+		}
 		return snapshot, nil
 	}
 
 	var targets []engineTelemetryTarget
 	if stateDir != "" {
-		targets = resolveEngineTelemetryTargets(stateDir)
+		rawTargets := resolveEngineTelemetryTargets(stateDir)
+		if selected != nil {
+			targets = make([]engineTelemetryTarget, 0, len(rawTargets))
+			for _, t := range rawTargets {
+				if t.engine == EngineOMLX {
+					continue
+				}
+				targets = append(targets, t)
+			}
+		} else {
+			targets = rawTargets
+		}
 	}
 	client := newEngineTelemetryClient()
 	defer client.CloseIdleConnections()
 	now := time.Now()
-	if l.now != nil {
+	if l != nil && l.now != nil {
 		now = l.now()
 	}
 
@@ -500,8 +543,9 @@ func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySna
 			case <-ctx.Done():
 				backendStatuses[i] = EngineOMLXRuntimeStatus{
 					Configured: true,
+					Running:    true,
 					BaseURL:    backend.BaseURL(),
-					Reason:     OMLXHealthReasonUnreachable,
+					Reason:     "timeout",
 				}
 				return
 			}
@@ -538,7 +582,9 @@ func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySna
 	snapshot.Models = merged
 
 	snapshot.OMLX = aggregateOMLXRuntimeStatus(backendStatuses, merged)
-	snapshot.HostMemory = l.collectHostMemoryTelemetry(omlxBackends, merged)
+	if l != nil {
+		snapshot.HostMemory = l.collectHostMemoryTelemetry(omlxBackends, merged)
+	}
 
 	for i := range merged {
 		if merged[i].SlotsAvailable || merged[i].MetricsAvailable {
@@ -551,6 +597,46 @@ func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySna
 		snapshot.Available = true
 	}
 	return snapshot, ctx.Err()
+}
+
+// ScrapeOMLXBackendsTelemetry probes one or more loopback OMLXBackend instances
+// directly when no Library instance is attached.
+func ScrapeOMLXBackendsTelemetry(ctx context.Context, backends ...*OMLXBackend) (EngineTelemetrySnapshot, error) {
+	var nilLib *Library
+	return nilLib.scrapeEngineTelemetry(ctx, nil, backends)
+}
+
+func mergeUniqueOMLXBackends(primary, extra []*OMLXBackend) []*OMLXBackend {
+	if len(primary) == 0 && len(extra) == 0 {
+		return nil
+	}
+	out := make([]*OMLXBackend, 0, len(primary)+len(extra))
+	seenPtr := make(map[*OMLXBackend]struct{}, len(primary)+len(extra))
+	seenURL := make(map[string]struct{}, len(primary)+len(extra))
+	add := func(b *OMLXBackend) {
+		if b == nil {
+			return
+		}
+		if _, ok := seenPtr[b]; ok {
+			return
+		}
+		normURL := normalizeEndpointURL(b.BaseURL())
+		if normURL != "" {
+			if _, ok := seenURL[normURL]; ok {
+				return
+			}
+			seenURL[normURL] = struct{}{}
+		}
+		seenPtr[b] = struct{}{}
+		out = append(out, b)
+	}
+	for _, b := range primary {
+		add(b)
+	}
+	for _, b := range extra {
+		add(b)
+	}
+	return out
 }
 
 // ProbeOMLXEngineTelemetry performs a bounded, zero-Python loopback probe of a
@@ -595,10 +681,12 @@ func probeOMLXBackendTelemetry(ctx context.Context, backend *OMLXBackend, shared
 	}
 	cfg := backend.Config()
 	guard := cfg.EffectiveMemoryGuard()
+	procRunning := backend.Running()
 	status := EngineOMLXRuntimeStatus{
 		Configured:        true,
 		BinaryFound:       detectOMLXBinary(cfg.BinaryPath),
-		Running:           backend.Running(),
+		Running:           procRunning,
+		ProcessRunning:    procRunning,
 		BaseURL:           backend.BaseURL(),
 		MemoryGuardMode:   guard.Mode,
 		MemoryGuardGB:     guard.LimitGB,
@@ -639,10 +727,16 @@ func probeOMLXEndpointTelemetry(
 	_, healthReason := scrapeLoopback(ctx, client, target.healthURL, target)
 	if healthReason != "" {
 		status.Healthy = false
-		if healthReason == "unreachable" {
-			status.Running = false
+		switch healthReason {
+		case "unreachable":
+			// Only an explicit connection failure with no running managed process
+			// confirms the engine is stopped; timeouts and HTTP errors leave
+			// running/residency unknown so callers report unavailable.
 			status.Reason = OMLXHealthReasonUnreachable
-		} else {
+		case "timeout":
+			status.Running = true
+			status.Reason = "timeout"
+		default:
 			status.Running = true
 			status.Reason = healthReason
 		}
@@ -653,20 +747,22 @@ func probeOMLXEndpointTelemetry(
 	status.Reason = OMLXHealthReasonOK
 
 	var (
-		modelsEntries []omlxCatalogEntry
-		hasLoadedFlag bool
-		slotsPiece    telemetryPiece
-		metricsPiece  telemetryPiece
-		statusSnap    *OMLXStatsSnapshot
-		wg            sync.WaitGroup
+		modelsEntries             []omlxTelemetryCatalogEntry
+		hasLoadedFlag             bool
+		hasIncompleteUnidentified bool
+		slotsPiece                telemetryPiece
+		metricsPiece              telemetryPiece
+		statusSnap                *OMLXStatsSnapshot
+		wg                        sync.WaitGroup
 	)
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		if body, reason := scrapeLoopback(ctx, client, baseRoot+"/v1/models/status", target); reason == "" {
-			if entries, _, ok := decodeOMLXModelsStatus(body); ok {
+			if entries, incompleteUnidentified, ok := decodeOMLXModelsStatusTelemetry(body); ok {
 				modelsEntries = entries
 				hasLoadedFlag = true
+				hasIncompleteUnidentified = incompleteUnidentified
 				return
 			}
 		}
@@ -675,7 +771,11 @@ func probeOMLXEndpointTelemetry(
 			return
 		}
 		if entries, ok := decodeOMLXLegacyModelsList(body); ok {
-			modelsEntries = entries
+			wrapped := make([]omlxTelemetryCatalogEntry, len(entries))
+			for idx, item := range entries {
+				wrapped[idx] = omlxTelemetryCatalogEntry{entry: item, loadStateKnown: false}
+			}
+			modelsEntries = wrapped
 		}
 	}()
 	go func() {
@@ -731,12 +831,44 @@ func probeOMLXEndpointTelemetry(
 
 	models := make([]EngineModelTelemetry, 0, len(modelsEntries))
 	seen := make(map[string]struct{}, len(modelsEntries))
+	seenRetrieval := make(map[string]struct{}, 4)
+	var retrievalModels []string
+	var retrievalBytes uint64
+	retrievalTelemetryComplete := hasLoadedFlag && !hasIncompleteUnidentified
+	allRetrievalMeasured := true
 	var totalBytes uint64
-	for _, entry := range modelsEntries {
-		if len(models) >= maxEngineTelemetryModels {
-			break
-		}
+	for _, row := range modelsEntries {
+		entry := row.entry
 		role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, entry.ID)
+		if role == "embedding" || role == "reranker" {
+			if !hasLoadedFlag || !row.loadStateKnown || entry.IsLoading {
+				retrievalTelemetryComplete = false
+				continue
+			}
+			if entry.Loaded {
+				served := strings.TrimSpace(entry.ID)
+				if served != "" {
+					if _, dup := seenRetrieval[served]; dup {
+						continue
+					}
+					seenRetrieval[served] = struct{}{}
+					retrievalModels = append(retrievalModels, served)
+				}
+				sizeSample := resolveOMLXRetrievalMemory(entry)
+				if !sizeSample.known {
+					retrievalTelemetryComplete = false
+					continue
+				}
+				retrievalBytes += sizeSample.bytes
+				if !sizeSample.measured {
+					allRetrievalMeasured = false
+				}
+			}
+			continue
+		}
+		if len(models) >= maxEngineTelemetryModels {
+			continue
+		}
 		if role != "llm" && role != "vlm" {
 			continue
 		}
@@ -779,6 +911,17 @@ func probeOMLXEndpointTelemetry(
 			Metrics:          metricsSnap,
 			OMLX:             omlxMeta,
 		})
+	}
+	sort.Strings(retrievalModels)
+	status.LoadedRetrievalModels = retrievalModels
+	if hasLoadedFlag && retrievalTelemetryComplete {
+		status.RetrievalTelemetryKnown = true
+		status.LoadedRetrievalBytes = retrievalBytes
+		status.LoadedRetrievalMeasured = allRetrievalMeasured
+	} else {
+		status.RetrievalTelemetryKnown = false
+		status.LoadedRetrievalBytes = 0
+		status.LoadedRetrievalMeasured = false
 	}
 	status.LoadedModelBytes = totalBytes
 	status.LoadedModelCount = len(models)
@@ -883,6 +1026,12 @@ func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models
 func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []EngineModelTelemetry) *EngineOMLXRuntimeStatus {
 	for i := range statuses {
 		if statuses[i].Healthy {
+			copied := statuses[i]
+			return &copied
+		}
+	}
+	for i := range statuses {
+		if statuses[i].Running {
 			copied := statuses[i]
 			return &copied
 		}
@@ -1419,6 +1568,154 @@ func cloneSlotsSnapshot(src *EngineSlotsSnapshot) *EngineSlotsSnapshot {
 	return &copied
 }
 
+type omlxTelemetryCatalogEntry struct {
+	entry          omlxCatalogEntry
+	loadStateKnown bool
+}
+
+type omlxRetrievalSizeSample struct {
+	bytes    uint64
+	measured bool
+	known    bool
+}
+
+func rawEntryHasExplicitLoadState(r rawOMLXCatalogEntry) bool {
+	if r.Loaded != nil || r.IsLoaded != nil {
+		return true
+	}
+	statusLower := strings.ToLower(strings.TrimSpace(r.Status))
+	if statusLower == "" {
+		statusLower = strings.ToLower(strings.TrimSpace(r.State))
+	}
+	switch statusLower {
+	case "loaded", "ready", "running", "idle", "unloaded", "loading", "stopped":
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveOMLXRetrievalMemory prefers directly measured memory fields
+// (actual_size, memory_bytes) over estimated fields (resident_estimated_size,
+// estimated_size, disk_size) and binds exact provenance to the selected field.
+func resolveOMLXRetrievalMemory(entry omlxCatalogEntry) omlxRetrievalSizeSample {
+	if entry.ActualSize > 0 {
+		return omlxRetrievalSizeSample{bytes: entry.ActualSize, measured: true, known: true}
+	}
+	if entry.MemoryBytes > 0 {
+		return omlxRetrievalSizeSample{bytes: entry.MemoryBytes, measured: true, known: true}
+	}
+	for _, candidate := range []uint64{entry.ResidentEstimatedSize, entry.EstimatedSize, entry.DiskSize} {
+		if candidate > 0 {
+			return omlxRetrievalSizeSample{bytes: candidate, measured: false, known: true}
+		}
+	}
+	return omlxRetrievalSizeSample{}
+}
+
+func decodeOMLXModelsStatusTelemetry(body []byte) ([]omlxTelemetryCatalogEntry, bool, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, false, false
+	}
+	var rawEntries []rawOMLXCatalogEntry
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &rawEntries); err != nil {
+			return nil, false, false
+		}
+	case '{':
+		var doc struct {
+			Models json.RawMessage `json:"models"`
+			Data   json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return nil, false, false
+		}
+		var listRaw []byte
+		if m := bytes.TrimSpace(doc.Models); len(m) > 0 && string(m) != "null" {
+			listRaw = m
+		} else if d := bytes.TrimSpace(doc.Data); len(d) > 0 && string(d) != "null" {
+			listRaw = d
+		} else {
+			return nil, false, false
+		}
+		if err := json.Unmarshal(listRaw, &rawEntries); err != nil {
+			return nil, false, false
+		}
+	default:
+		return nil, false, false
+	}
+	entries := make([]omlxTelemetryCatalogEntry, 0, len(rawEntries))
+	incompleteUnidentified := false
+	for _, raw := range rawEntries {
+		entry := raw.toCatalogEntry(false)
+		loadKnown := rawEntryHasExplicitLoadState(raw)
+		if entry.ID == "" {
+			// An unnamed row whose load state is active or unknown makes the
+			// snapshot incomplete so callers must report unavailable rather than
+			// silently dropping it into a false measured 0.
+			if !loadKnown || entry.Loaded || entry.IsLoading {
+				incompleteUnidentified = true
+			}
+			continue
+		}
+		entries = append(entries, omlxTelemetryCatalogEntry{
+			entry:          entry,
+			loadStateKnown: loadKnown,
+		})
+	}
+	return entries, incompleteUnidentified, true
+}
+
+func isDialConnectionRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op != "" && opErr.Op != "dial" {
+		return false
+	}
+	return isConnectionRefused(err)
+}
+
+func classifyLoopbackTransportErr(ctx context.Context, err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "timeout"
+	}
+	if isDialConnectionRefused(err) {
+		return "unreachable"
+	}
+	return "transport_error"
+}
+
+func classifyLoopbackReadErr(ctx context.Context, err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "timeout"
+	}
+	return "read_error"
+}
+
 func scrapeLoopback(ctx context.Context, client *http.Client, rawURL string, target engineTelemetryTarget) ([]byte, string) {
 	if _, ok := parseLoopbackHTTPURL(rawURL, true); !ok {
 		return nil, "non_loopback"
@@ -1427,7 +1724,7 @@ func scrapeLoopback(ctx context.Context, client *http.Client, rawURL string, tar
 	defer cancel()
 	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, "unreachable"
+		return nil, "invalid_request"
 	}
 	request.Header.Set("Accept", "application/json, text/plain")
 	request.Header.Set("User-Agent", "linger-computer-daemon")
@@ -1439,7 +1736,7 @@ func scrapeLoopback(ctx context.Context, client *http.Client, rawURL string, tar
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, "unreachable"
+		return nil, classifyLoopbackTransportErr(reqCtx, err)
 	}
 	defer response.Body.Close()
 	switch response.StatusCode {
@@ -1456,7 +1753,7 @@ func scrapeLoopback(ctx context.Context, client *http.Client, rawURL string, tar
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxEngineTelemetryBody+1))
 	if err != nil {
-		return nil, "unreachable"
+		return nil, classifyLoopbackReadErr(reqCtx, err)
 	}
 	if len(body) > maxEngineTelemetryBody {
 		return nil, "response_too_large"

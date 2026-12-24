@@ -1,0 +1,9 @@
+{
+  "liveCenterFailureScopeLingerx": {
+    "shown": "仅列出 {visible} 类错误码。",
+    "unlisted": {
+      "other": "仅列前 {visible} 类，另有 {count} 次失败未列出。"
+    },
+    "withNote": "{summary}。{note}"
+  }
+}

@@ -3,7 +3,7 @@ import type {
   CommandArguments,
   CommandDefinition,
 } from "./command-definition.js";
-import { assertPositionals, hasBareFlag, option } from "./command-input.js";
+import { assertPositionals, option } from "./command-input.js";
 import { pendingConfirmationOutputSchema } from "./confirmation-contract.js";
 import { displayText } from "./display-text.js";
 import { operationHeaders, teamHubData } from "./http-client.js";
@@ -95,7 +95,8 @@ const line = (value: unknown) =>
     .trim();
 function id(raw: string | undefined, field: string): string {
   const value = raw?.trim() ?? "";
-  if (!value || value.length > 128 || /\s/u.test(value)) {
+  // Go's TrimSpace also strips U+0085, which could turn a target into a default.
+  if (!value || value.length > 128 || /[\s\u0085]/u.test(value)) {
     throw invalidInput(`Provide a valid ${field}.`, [
       inputIssue(
         field,
@@ -117,7 +118,20 @@ function optionalRoom(args: CommandArguments): string | undefined {
       "use either the positional Room ID or --room-id, not both.",
     );
   }
-  return id(positional ?? flag, "room_id");
+  const roomId = positional ?? flag;
+  return roomId === undefined ? undefined : id(roomId, "room_id");
+}
+function sideChatTarget(args: CommandArguments) {
+  assertPositionals(args, 1);
+  const sideChatId = id(args.positionals[0], "side_chat_id");
+  const roomId = option(args, "--room-id");
+  return {
+    side_chat_id: sideChatId,
+    ...(roomId === undefined ? {} : { room_id: id(roomId, "room_id") }),
+  };
+}
+function booleanFlag(args: CommandArguments, flag: string): boolean {
+  return option(args, flag) === "true";
 }
 function enumFlag(
   args: CommandArguments,
@@ -229,7 +243,7 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
       return {
         input: {
           ...(roomId ? { room_id: roomId } : {}),
-          ...(hasBareFlag(args, "--include-archived")
+          ...(booleanFlag(args, "--include-archived")
             ? { include_archived: true }
             : {}),
           ...(ephemeral ? { ephemeral } : {}),
@@ -345,18 +359,20 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
         input: {
           ...(roomId ? { room_id: roomId } : {}),
           ...(kind ? { kind } : {}),
-          ...(target
+          ...(target !== undefined
             ? { target_agent_actor_id: id(target, "target_agent_actor_id") }
             : {}),
           ...(title ? { title } : {}),
-          ...(forked
+          ...(forked !== undefined
             ? { forked_from_message_id: id(forked, "forked_from_message_id") }
             : {}),
           ...(branch ? { branch_request_id: branch } : {}),
           ...(prompt ? { initial_prompt: prompt } : {}),
-          ...(hasBareFlag(args, "--ephemeral") ? { ephemeral: true } : {}),
+          ...(booleanFlag(args, "--ephemeral") ? { ephemeral: true } : {}),
           ...(effort ? { reasoning_effort_override: effort } : {}),
-          ...(workItem ? { work_item_id: id(workItem, "work_item_id") } : {}),
+          ...(workItem !== undefined
+            ? { work_item_id: id(workItem, "work_item_id") }
+            : {}),
         },
       };
     },
@@ -441,11 +457,7 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
     },
     outputSchema: sideChatSummarySchema,
     async normalize(args) {
-      assertPositionals(args, 1);
-      const sideChatId = id(args.positionals[0], "side_chat_id");
-      const roomId = option(args, "--room-id")
-        ? id(option(args, "--room-id"), "room_id")
-        : undefined;
+      const target = sideChatTarget(args);
       const title = optionalText(args, "--title", 120);
       const effort = enumFlag(args, "--reasoning-effort", [
         "minimal",
@@ -454,36 +466,28 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
         "high",
         "max",
       ]);
-      const archive = hasBareFlag(args, "--archive");
-      const restore = hasBareFlag(args, "--restore");
+      const archive = booleanFlag(args, "--archive");
+      const restore = booleanFlag(args, "--restore");
+      const promote = booleanFlag(args, "--promote");
+      const clearEffort = booleanFlag(args, "--clear-reasoning-effort");
       if (archive && restore)
         throw invalidFlag(
           "--restore",
           "conflict",
           "use either --archive or --restore.",
         );
-      if (
-        !title &&
-        !effort &&
-        !archive &&
-        !restore &&
-        !hasBareFlag(args, "--promote") &&
-        !hasBareFlag(args, "--clear-reasoning-effort")
-      )
+      if (!title && !effort && !archive && !restore && !promote && !clearEffort)
         throw invalidInput("Specify a Side Chat update.", [
           inputIssue("flags", "missing", "provide at least one update flag."),
         ]);
       return {
         input: {
-          side_chat_id: sideChatId,
-          ...(roomId ? { room_id: roomId } : {}),
+          ...target,
           ...(title ? { title } : {}),
           ...(archive || restore ? { archived: archive } : {}),
-          ...(hasBareFlag(args, "--promote") ? { promote: true } : {}),
+          ...(promote ? { promote: true } : {}),
           ...(effort ? { reasoning_effort_override: effort } : {}),
-          ...(hasBareFlag(args, "--clear-reasoning-effort")
-            ? { clear_reasoning_effort_override: true }
-            : {}),
+          ...(clearEffort ? { clear_reasoning_effort_override: true } : {}),
         },
       };
     },
@@ -564,19 +568,14 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
     },
     outputSchema: sideChatRecapOutputSchema,
     async normalize(args) {
-      assertPositionals(args, 1);
-      const sideChatId = id(args.positionals[0], "side_chat_id");
-      const roomId = option(args, "--room-id")
-        ? id(option(args, "--room-id"), "room_id")
-        : undefined;
+      const target = sideChatTarget(args);
       const summary = optionalText(args, "--summary", 10000);
       return {
         input: {
-          side_chat_id: sideChatId,
-          ...(roomId ? { room_id: roomId } : {}),
+          ...target,
           ...(summary ? { summary } : {}),
-          ...(hasBareFlag(args, "--archive") ? { archive: true } : {}),
-          ...(hasBareFlag(args, "--steer") ? { steer: true } : {}),
+          ...(booleanFlag(args, "--archive") ? { archive: true } : {}),
+          ...(booleanFlag(args, "--steer") ? { steer: true } : {}),
         },
       };
     },
@@ -643,16 +642,11 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
     },
     outputSchema: sideChatComparisonOutputSchema,
     async normalize(args) {
-      assertPositionals(args, 1);
-      const sideChatId = id(args.positionals[0], "side_chat_id");
-      const roomId = option(args, "--room-id")
-        ? id(option(args, "--room-id"), "room_id")
-        : undefined;
+      const target = sideChatTarget(args);
       return {
         input: {
-          side_chat_id: sideChatId,
-          ...(roomId ? { room_id: roomId } : {}),
-          ...(hasBareFlag(args, "--unredacted") ? { unredacted: true } : {}),
+          ...target,
+          ...(booleanFlag(args, "--unredacted") ? { unredacted: true } : {}),
         },
       };
     },
@@ -722,16 +716,11 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
     },
     outputSchema: pendingConfirmationOutputSchema,
     async normalize(args) {
-      assertPositionals(args, 1);
-      const sideChatId = id(args.positionals[0], "side_chat_id");
-      const roomId = option(args, "--room-id")
-        ? id(option(args, "--room-id"), "room_id")
-        : undefined;
+      const target = sideChatTarget(args);
       const rationale = optionalText(args, "--rationale", 240);
       return {
         input: {
-          side_chat_id: sideChatId,
-          ...(roomId ? { room_id: roomId } : {}),
+          ...target,
           ...(rationale ? { rationale } : {}),
         },
       };

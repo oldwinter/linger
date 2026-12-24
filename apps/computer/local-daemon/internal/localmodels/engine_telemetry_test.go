@@ -660,4 +660,186 @@ func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
 			t.Fatalf("expected oversized stats rejected, got %+v", models)
 		}
 	})
+
+	t.Run("retrieval_models_measured_partial_unloaded_and_legacy", func(t *testing.T) {
+		var statusBody string
+		var serveStatusEndpoint bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+			case "/v1/models/status":
+				if !serveStatusEndpoint {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(statusBody))
+			case "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-embedding-0.6b","model_type":"embedding"}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		// 1. All retrieval models unloaded on /v1/models/status -> known 0 bytes measured.
+		serveStatusEndpoint = true
+		statusBody = `{"models":[
+			{"id":"qwen3-embedding-0.6b","model_type":"embedding","loaded":false,"estimated_size":750000000},
+			{"id":"qwen3-reranker-0.6b","model_type":"reranker","loaded":false,"estimated_size":645864371}
+		]}`
+		st, _ := ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 || !st.LoadedRetrievalMeasured || len(st.LoadedRetrievalModels) != 0 {
+			t.Fatalf("expected known measured 0 retrieval bytes when unloaded, got %+v", st)
+		}
+
+		// 2. Partial measured resident (only embedding loaded with actual_size).
+		statusBody = `{"models":[
+			{"id":"qwen3-embedding-0.6b","model_type":"embedding","loaded":true,"actual_size":750000000},
+			{"id":"qwen3-reranker-0.6b","model_type":"reranker","loaded":false,"estimated_size":645864371}
+		]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 750_000_000 || !st.LoadedRetrievalMeasured || len(st.LoadedRetrievalModels) != 1 || st.LoadedRetrievalModels[0] != "qwen3-embedding-0.6b" {
+			t.Fatalf("expected partial measured 750MB embedding, got %+v", st)
+		}
+
+		// 3. Loaded with only estimated_size (no actual_size/memory_bytes) -> LoadedRetrievalMeasured=false.
+		statusBody = `{"models":[
+			{"id":"qwen3-embedding-0.6b","model_type":"embedding","loaded":true,"estimated_size":750000000}
+		]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 750_000_000 || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected estimated (not measured) 750MB embedding, got %+v", st)
+		}
+
+		// 4. Legacy /v1/models without /v1/models/status -> RetrievalTelemetryKnown=false.
+		serveStatusEndpoint = false
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 {
+			t.Fatalf("expected RetrievalTelemetryKnown=false on legacy /v1/models, got %+v", st)
+		}
+
+		// 5. Loaded retrieval model with no size fields -> unavailable (NOT measured 0 B),
+		// while retaining the known loaded model ID.
+		serveStatusEndpoint = true
+		statusBody = `{"models":[{"id":"e","model_type":"embedding","loaded":true}]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected unavailable retrieval telemetry when loaded model omits size, got %+v", st)
+		}
+		if len(st.LoadedRetrievalModels) != 1 || st.LoadedRetrievalModels[0] != "e" {
+			t.Fatalf("expected loaded model ID 'e' retained on missing size, got %+v", st.LoadedRetrievalModels)
+		}
+
+		// 6. Missing loaded field on /v1/models/status -> unavailable (NOT measured 0 B).
+		statusBody = `{"models":[{"id":"qwen3-embedding-0.6b","model_type":"embedding","memory_bytes":750000000}]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected unavailable when loaded state field is missing, got %+v", st)
+		}
+
+		// 7. resident_estimated_size + memory_bytes -> prefers measured memory_bytes (750MB measured).
+		statusBody = `{"models":[{"id":"qwen3-embedding-0.6b","model_type":"embedding","loaded":true,"resident_estimated_size":555000000,"memory_bytes":750000000}]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 750_000_000 || !st.LoadedRetrievalMeasured {
+			t.Fatalf("expected measured 750MB over resident_estimated_size, got %+v", st)
+		}
+
+		// 8. Only resident_estimated_size -> preserves estimated provenance (NEVER measured).
+		statusBody = `{"models":[{"id":"qwen3-embedding-0.6b","model_type":"embedding","loaded":true,"resident_estimated_size":555000000}]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 555_000_000 || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected estimated 555MB (not measured), got %+v", st)
+		}
+	})
+
+	t.Run("health_timeout_is_not_treated_as_confirmed_stopped", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(func() {
+			close(release)
+			srv.Close()
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		st, _ := ProbeOMLXEngineTelemetry(ctx, OMLXConfig{BaseURL: srv.URL})
+		if st.Healthy || st.RetrievalTelemetryKnown || st.Reason != "timeout" || !st.Running {
+			t.Fatalf("expected timeout status (not confirmed stopped), got %+v", st)
+		}
+	})
+
+	t.Run("truncated_health_eof_never_becomes_confirmed_stopped", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					buf := make([]byte, 1024)
+					_, _ = c.Read(buf)
+					_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n{"))
+				}(conn)
+			}
+		}()
+
+		st, _ := ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: "http://" + ln.Addr().String()})
+		if st.Healthy || st.RetrievalTelemetryKnown || st.Reason == OMLXHealthReasonUnreachable || !st.Running {
+			t.Fatalf("expected truncated /health EOF to stay unavailable (not confirmed stopped), got %+v", st)
+		}
+		if st.Reason != "read_error" {
+			t.Fatalf("expected reason=read_error for truncated /health body, got %q", st.Reason)
+		}
+	})
+
+	t.Run("unnamed_loaded_retrieval_row_forces_unavailable_and_retains_valid_ids", func(t *testing.T) {
+		var statusBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+			case "/v1/models/status":
+				_, _ = w.Write([]byte(statusBody))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		// Single unnamed loaded embedding row -> must NOT collapse to measured 0.
+		statusBody = `{"models":[{"model_type":"embedding","loaded":true,"memory_bytes":750000000}]}`
+		st, _ := ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected unnamed loaded embedding row to force unavailable (not measured 0), got %+v", st)
+		}
+
+		// Unnamed active row alongside valid loaded reranker -> unavailable, while retaining valid model ID.
+		statusBody = `{"models":[
+			{"model_type":"embedding","loaded":true,"memory_bytes":750000000},
+			{"id":"qwen3-reranker-0.6b","model_type":"reranker","loaded":true,"memory_bytes":645864371}
+		]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 {
+			t.Fatalf("expected mixed unnamed + valid rows to force unavailable, got %+v", st)
+		}
+		if len(st.LoadedRetrievalModels) != 1 || st.LoadedRetrievalModels[0] != "qwen3-reranker-0.6b" {
+			t.Fatalf("expected valid loaded retrieval model ID to be retained, got %+v", st.LoadedRetrievalModels)
+		}
+	})
 }

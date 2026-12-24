@@ -3,8 +3,13 @@ import {
   type RefObject,
   useImperativeHandle,
   useLayoutEffect,
+  useRef,
 } from "react";
 
+import {
+  clampComposerCustomHeight,
+  computeMaxComposerHeight,
+} from "./chat-ux-lingerx/chat-ux-preferences";
 import type { MessageComposerHandle } from "./message-composer";
 import type { ComposerAttachments } from "./use-composer-attachments";
 import type { ComposerDraft } from "./use-composer-draft";
@@ -17,6 +22,7 @@ const maximumComposerHeight = 400;
 
 export interface ComposerTextareaInput {
   attachments: ComposerAttachments;
+  customHeight?: number | null;
   draft: ComposerDraft;
   insertion: ComposerReferenceInsertion;
   picker: ComposerPicker;
@@ -35,6 +41,7 @@ export function useComposerTextarea({
     setAttachmentError,
     updateSelectedFiles,
   },
+  customHeight = null,
   draft: {
     body,
     bodyRef,
@@ -144,6 +151,7 @@ export function useComposerTextarea({
     pendingCaretRef,
     highlightContentRef,
     voiceModeEntered,
+    customHeight,
   );
 }
 
@@ -163,7 +171,13 @@ function useComposerTextareaLayout(
   pendingCaretRef: RefObject<number | null>,
   highlightContentRef: RefObject<HTMLDivElement | null>,
   voiceModeActive = false,
+  customHeight: number | null = null,
 ) {
+  const customHeightRef = useRef(customHeight);
+  useLayoutEffect(() => {
+    customHeightRef.current = customHeight;
+  }, [customHeight]);
+
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
     if (voiceModeActive || !textarea || typeof ResizeObserver === "undefined")
@@ -172,7 +186,7 @@ function useComposerTextareaLayout(
     const observer = new ResizeObserver(([entry]) => {
       if (!entry || entry.contentRect.width === observedWidth) return;
       observedWidth = entry.contentRect.width;
-      resizeComposer(textarea);
+      resizeComposer(textarea, customHeightRef.current);
       syncComposerHighlightScroll(textarea, highlightContentRef.current);
     });
     observer.observe(textarea);
@@ -180,7 +194,7 @@ function useComposerTextareaLayout(
   }, [highlightContentRef, textareaRef, voiceModeActive]);
 
   useLayoutEffect(() => {
-    if (!voiceModeActive) resizeComposer(textareaRef.current);
+    if (!voiceModeActive) resizeComposer(textareaRef.current, customHeight);
     syncComposerHighlightScroll(
       textareaRef.current,
       highlightContentRef.current,
@@ -195,6 +209,7 @@ function useComposerTextareaLayout(
     }
   }, [
     body,
+    customHeight,
     highlightContentRef,
     pendingCaretRef,
     textareaRef,
@@ -202,15 +217,47 @@ function useComposerTextareaLayout(
   ]);
 }
 
-function resizeComposer(textarea: HTMLTextAreaElement | null) {
+function resizeComposer(
+  textarea: HTMLTextAreaElement | null,
+  customHeight: number | null = null,
+) {
   if (!textarea) {
     return;
   }
 
   const box = textarea.closest<HTMLElement>(".message-composer-box");
+
+  if (customHeight !== null) {
+    const maxHeight = computeMaxComposerHeight();
+    const clampedHeight = clampComposerCustomHeight(customHeight);
+    const style = getComputedStyle(textarea);
+    const singleLineHeight = Math.max(
+      Number.parseFloat(style.minHeight) || 0,
+      (Number.parseFloat(style.lineHeight) || 20) +
+        (Number.parseFloat(style.paddingTop) || 0) +
+        (Number.parseFloat(style.paddingBottom) || 0),
+    );
+    if (box) {
+      if (clampedHeight > singleLineHeight + 1) {
+        if (box.dataset.multiline !== "true") {
+          box.dataset.multiline = "true";
+        }
+      } else if (box.hasAttribute("data-multiline")) {
+        box.removeAttribute("data-multiline");
+      }
+    }
+    textarea.style.maxHeight = `${maxHeight}px`;
+    textarea.style.height = `${clampedHeight}px`;
+    textarea.style.overflowY =
+      textarea.scrollHeight > clampedHeight ? "auto" : "hidden";
+    return;
+  }
+
   // Measure at the single-line width: the Document comment pill widens its
   // editor once multiline, which would otherwise alternate near the wrap edge.
   box?.removeAttribute("data-multiline");
+
+  textarea.style.maxHeight = "";
   textarea.style.overflowY = "hidden";
   // The empty editor keeps its CSS one-line height. Reading scrollHeight here
   // would synchronously lay out the newly mounted Room just to rediscover it.

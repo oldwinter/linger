@@ -1311,6 +1311,7 @@ type SystemTelemetryMemory struct {
 	KvCacheBytes               uint64   `json:"kv_cache_bytes"`
 	ComputeBufferBytes         uint64   `json:"compute_buffer_bytes"`
 	PinnedRetrievalBytes       *uint64  `json:"pinned_retrieval_bytes,omitempty"`
+	PinnedRetrievalSource      string   `json:"pinned_retrieval_source,omitempty"`
 	MultimodalBytes            *uint64  `json:"multimodal_bytes,omitempty"`
 	VoiceBytes                 *uint64  `json:"voice_bytes,omitempty"`
 	OsWiredBytes               *uint64  `json:"os_wired_bytes,omitempty"`

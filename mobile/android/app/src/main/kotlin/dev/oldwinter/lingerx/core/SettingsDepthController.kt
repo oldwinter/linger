@@ -132,13 +132,14 @@ data class SettingsDepthUiState(
  * Secrets (API keys, manual push tokens) are never retained in UI state.
  */
 class SettingsDepthController(
-    private val scope: CoroutineScope,
+    scope: CoroutineScope,
     private val gateway: SettingsDepthGateway,
     private val onRefreshSettingsScope: () -> Unit = {},
     private val onShowToast: (message: String, isError: Boolean) -> Unit = { _, _ -> },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) {
+    private val scope = scope.captureWorkspaceOnLaunch()
     private val _state = MutableStateFlow(SettingsDepthUiState())
     val state: StateFlow<SettingsDepthUiState> = _state.asStateFlow()
 

@@ -2,10 +2,10 @@ import { geoCircle, geoGraticule10, geoOrthographic, geoPath } from "d3-geo";
 
 import {
   computeSubsolarPoint,
-  estimateLocalTime,
   formatCoordinates,
   formatCountryName,
 } from "./geo-math";
+import { stationClock } from "./station-clock";
 import type { WorldRadioResolvedGlobeTheme, WorldRadioStation } from "./types";
 import {
   getFibonacciLandDots,
@@ -104,15 +104,16 @@ export interface WorldRadioPostcardCopy {
 export function formatWorldRadioPostcardCopy(
   locale: string | undefined,
   exploredCountriesCount: number,
-  dateStamp: string,
+  dateStamp: string | null,
 ): WorldRadioPostcardCopy {
   const isZh = (locale ?? "").trim().toLowerCase().startsWith("zh");
   const count = Math.max(1, Math.floor(exploredCountriesCount));
+  const stamp = dateStamp ? ` \u00b7 ${dateStamp}` : "";
   if (isZh) {
     return {
       isZh: true,
       sealTop: "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2",
-      sealBottom: `\u5df2\u62b5\u8fbe ${count} \u56fd \u00b7 ${dateStamp}`,
+      sealBottom: `\u5df2\u62b5\u8fbe ${count} \u56fd${stamp}`,
       dispatchLabel: "\u8fdc\u65b9\u7535\u6ce2\u90ae\u6233",
       footerAttribution: "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2\u56fe\u96c6",
     };
@@ -121,7 +122,7 @@ export function formatWorldRadioPostcardCopy(
   return {
     isZh: false,
     sealTop: "LINGERX WORLD RADIO",
-    sealBottom: `${count} ${unit} \u00b7 ${dateStamp}`,
+    sealBottom: `${count} ${unit}${stamp}`,
     dispatchLabel: "ARCHIVAL DISPATCH",
     footerAttribution: "LINGERX \u00b7 WORLD RADIO ATLAS",
   };
@@ -351,7 +352,9 @@ export async function renderWorldRadioPostcard(
   const atlas = await loadWorldRadioAtlas().catch(() => null);
   const now = options.now ?? new Date();
   const palette = WORLD_RADIO_THEME_PALETTES[options.theme];
-  const localClock = estimateLocalTime(options.station.lon, now);
+  const localClock = stationClock(options.station, now, options.locale);
+  if (localClock) canvas.setAttribute("aria-description", localClock.label);
+  else canvas.removeAttribute("aria-description");
   const coordsText = formatCoordinates(
     options.station.lat,
     options.station.lon,
@@ -360,11 +363,10 @@ export async function renderWorldRadioPostcard(
     options.station.countryCode,
     options.locale ?? "en",
   );
-  const dateStamp = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, "0")}.${String(now.getDate()).padStart(2, "0")}`;
   const copy = formatWorldRadioPostcardCopy(
     options.locale,
     options.exploredCountriesCount,
-    dateStamp,
+    localClock?.dateStamp ?? null,
   );
   const sansFont = copy.isZh
     ? '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Geist Variable", system-ui, sans-serif'
@@ -486,8 +488,9 @@ export async function renderWorldRadioPostcard(
 
     // Hairline rule
     ctx.beginPath();
-    ctx.moveTo(leftX, 330);
-    ctx.lineTo(leftX + colWidth, 330);
+    const ruleY = localClock ? 330 : options.icyTitle ? 312 : 272;
+    ctx.moveTo(leftX, ruleY);
+    ctx.lineTo(leftX + colWidth, ruleY);
     ctx.strokeStyle = palette.rimStroke;
     ctx.lineWidth = 1;
     ctx.stroke();
@@ -495,7 +498,7 @@ export async function renderWorldRadioPostcard(
     // Telemetry strip: local clock + weather + bitrate
     ctx.font = "500 32px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = palette.ink;
-    ctx.fillText(localClock.hhmm, leftX, 386);
+    if (localClock) ctx.fillText(localClock.text, leftX, 386);
 
     ctx.font = `400 13px ${metaFont}`;
     ctx.fillStyle = palette.inkMuted;
@@ -506,7 +509,7 @@ export async function renderWorldRadioPostcard(
     ]
       .filter(Boolean)
       .join("  \u00b7  ");
-    ctx.fillText(telemetry, leftX, 418);
+    ctx.fillText(telemetry, leftX, localClock ? 418 : ruleY + 38);
 
     // Circular Exploration Specimen Seal bottom-left
     drawSpecimenSeal(
@@ -594,7 +597,7 @@ export async function renderWorldRadioPostcard(
 
     ctx.font = "500 42px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = palette.ink;
-    ctx.fillText(localClock.hhmm, leftX, 1172);
+    if (localClock) ctx.fillText(localClock.text, leftX, 1172);
 
     ctx.font = `400 15px ${metaFont}`;
     ctx.fillStyle = palette.inkMuted;
@@ -605,7 +608,11 @@ export async function renderWorldRadioPostcard(
     ]
       .filter(Boolean)
       .join("  \u00b7  ");
-    ctx.fillText(telemetry, leftX, 1212);
+    ctx.fillText(
+      telemetry,
+      leftX,
+      localClock ? 1212 : options.icyTitle ? 1134 : 1094,
+    );
 
     drawSpecimenSeal(
       ctx,

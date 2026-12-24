@@ -107,7 +107,8 @@ internal fun CoreScopeDto.modeAccount(): String? {
 }
 
 internal fun CoreScopeDto.draftTarget(owner: String) =
-    localKey(owner, activeHost?.id.orEmpty(), tenantId?.ifBlank { null } ?: activeHost?.tenantId.orEmpty())
+    if (usesWorkspaceContract && !demoMode) localKey("workspace", workspaceScope.orEmpty(), owner)
+    else localKey(owner, activeHost?.id.orEmpty(), tenantId?.ifBlank { null } ?: activeHost?.tenantId.orEmpty())
 
 internal fun legacyOwners(hosts: List<HostProfileDto>): Set<String> =
     hosts.map { host ->
@@ -178,11 +179,7 @@ internal fun ActionResponseDto.confirmsTerminalAction(type: String): Boolean {
     }.getOrDefault(false)
 }
 
-internal fun visibleDestinations(simple: Boolean, active: RootTab): List<RootTab> =
-    RootTab.entries.filter { tab ->
-        tab == active || tab == RootTab.ROOMS || tab == RootTab.MORE ||
-            (!simple && (tab == RootTab.LIVE || tab == RootTab.LIBRARY))
-    }
+internal val rootDestinations = listOf(RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY, RootTab.MORE)
 
 internal fun LingerUiState.pendingCount(): Int =
     maxOf(
@@ -193,7 +190,7 @@ internal fun LingerUiState.pendingCount(): Int =
     )
 
 internal fun LingerUiState.canInvite(): Boolean =
-    route == AppRoute.Main(RootTab.ROOMS) && core.isConnected && core.online &&
+    route == AppRoute.Main(RootTab.FEED) && core.isConnected && core.online &&
         !core.demoMode && !core.biometricLocked && !core.suspended && !busy && !isRefreshing &&
         activeVoiceSession == null && minimizedVoice == null && toast == null && bannerError == null &&
         pendingCount() == 0 && liveScope.activeRuns.isEmpty() && liveScope.runningTasks.isEmpty() &&

@@ -87,6 +87,10 @@ import {
   hasHandoffBriefPreferences,
 } from "@/features/rooms/action-center/handoff-brief-storage";
 import {
+  clearChatUxPreferences,
+  hasChatUxPreferences,
+} from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-preferences";
+import {
   clearReplyTelemetryVisibility,
   hasReplyTelemetryVisibility,
 } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
@@ -269,5 +273,11 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasReadAloudRate,
     label: "Read aloud playback speed",
     module: "features/rooms/read-aloud-lingerx/read-aloud-preference.ts",
+  },
+  {
+    clear: clearChatUxPreferences,
+    hasAnything: hasChatUxPreferences,
+    label: "Chat streaming scroll and input height",
+    module: "features/rooms/chat/chat-ux-lingerx/chat-ux-preferences.ts",
   },
 ];

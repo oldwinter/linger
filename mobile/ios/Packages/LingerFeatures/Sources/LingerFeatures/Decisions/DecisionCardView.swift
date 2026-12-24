@@ -17,6 +17,7 @@ public struct DecisionCardView: View {
 
     public let roomId: String
     public let card: DecisionCardDTO
+    private let requesterBotName: String?
     public let currentActorId: String
     public let online: Bool
     public let defaultExpanded: Bool
@@ -28,7 +29,8 @@ public struct DecisionCardView: View {
     public let scopedDrafts: ScopedDraftsStore
     public let draftRevision: UInt64
     public let loadConnections: () async -> [ExternalConnectionDTO]
-    public let fetchScreenshot: (String, Bool) async -> URL?
+    public let screenshotWorkspace: WorkspaceLease?
+    public let fetchScreenshot: (String, Bool, WorkspaceLease) async -> Data?
     public let onVerifyDelivery: () -> Void
     public let onJumpToSource: ((String) -> Void)?
     public let onSubmit: (DecisionSubmission) async -> (ok: Bool, error: String?)
@@ -48,6 +50,7 @@ public struct DecisionCardView: View {
         roomId: String,
         card: DecisionCardDTO,
         currentActorId: String,
+        requesterBotName: String? = nil,
         online: Bool = true,
         defaultExpanded: Bool = false,
         hidePendingStatusBadge: Bool = false,
@@ -58,13 +61,15 @@ public struct DecisionCardView: View {
         scopedDrafts: ScopedDraftsStore,
         draftRevision: UInt64 = 0,
         loadConnections: @escaping () async -> [ExternalConnectionDTO],
-        fetchScreenshot: @escaping (String, Bool) async -> URL?,
+        screenshotWorkspace: WorkspaceLease?,
+        fetchScreenshot: @escaping (String, Bool, WorkspaceLease) async -> Data?,
         onVerifyDelivery: @escaping () -> Void = {},
         onJumpToSource: ((String) -> Void)? = nil,
         onSubmit: @escaping (DecisionSubmission) async -> (ok: Bool, error: String?)
     ) {
         self.roomId = roomId
         self.card = card
+        self.requesterBotName = requesterBotName
         self.currentActorId = currentActorId
         self.online = online
         self.defaultExpanded = defaultExpanded
@@ -76,6 +81,7 @@ public struct DecisionCardView: View {
         self.scopedDrafts = scopedDrafts
         self.draftRevision = draftRevision
         self.loadConnections = loadConnections
+        self.screenshotWorkspace = screenshotWorkspace
         self.fetchScreenshot = fetchScreenshot
         self.onVerifyDelivery = onVerifyDelivery
         self.onJumpToSource = onJumpToSource
@@ -143,7 +149,7 @@ public struct DecisionCardView: View {
                     .foregroundStyle(colors.ink)
                     .fixedSize(horizontal: false, vertical: true)
 
-                let actorName = dec.safeRequesterDisplayName()
+                let actorName = decisionRequesterName(decoded: dec, botName: requesterBotName)
                 if !actorName.isEmpty {
                     let reqPrefix = TownL10n.format("decisions_requested_by", language: language, actorName)
                     let intentPart: String = {
@@ -234,6 +240,7 @@ public struct DecisionCardView: View {
                 busyAction: busyAction,
                 defaultExpanded: defaultExpanded,
                 forceStackButtons: forceStackButtons,
+                screenshotWorkspace: screenshotWorkspace,
                 fetchScreenshot: fetchScreenshot,
                 onDispatch: dispatchSubmission
             )
@@ -468,13 +475,11 @@ private struct RuntimePermissionBody: View {
     let busyAction: String?
     let defaultExpanded: Bool
     let forceStackButtons: Bool
-    let fetchScreenshot: (String, Bool) async -> URL?
+    let screenshotWorkspace: WorkspaceLease?
+    let fetchScreenshot: (String, Bool, WorkspaceLease) async -> Data?
     let onDispatch: (String, DecisionSubmission) -> Void
 
     @State private var expanded: Bool
-    @State private var screenshotImage: UIImage?
-    @State private var screenshotFailed = false
-    @State private var showScreenshotLightbox = false
 
     init(
         card: DecisionCardDTO,
@@ -484,7 +489,8 @@ private struct RuntimePermissionBody: View {
         busyAction: String?,
         defaultExpanded: Bool,
         forceStackButtons: Bool,
-        fetchScreenshot: @escaping (String, Bool) async -> URL?,
+        screenshotWorkspace: WorkspaceLease?,
+        fetchScreenshot: @escaping (String, Bool, WorkspaceLease) async -> Data?,
         onDispatch: @escaping (String, DecisionSubmission) -> Void
     ) {
         self.card = card
@@ -494,6 +500,7 @@ private struct RuntimePermissionBody: View {
         self.busyAction = busyAction
         self.defaultExpanded = defaultExpanded
         self.forceStackButtons = forceStackButtons
+        self.screenshotWorkspace = screenshotWorkspace
         self.fetchScreenshot = fetchScreenshot
         self.onDispatch = onDispatch
         self._expanded = State(initialValue: defaultExpanded)
@@ -585,8 +592,10 @@ private struct RuntimePermissionBody: View {
                 }
             }
 
-            if payload.screenshot != nil {
-                screenshotPreview
+            if let shot = payload.screenshot, let workspace = screenshotWorkspace {
+                DecisionScreenshotPreview(card: card, workspace: workspace, fetch: fetchScreenshot)
+                    .id(DecisionScreenshotKey(workspace: workspace.id, decisionId: card.decisionId,
+                                              version: card.version, digest: card.payloadDigest, url: shot.url))
             }
 
             ApproveDenyActionBar(
@@ -639,27 +648,39 @@ private struct RuntimePermissionBody: View {
                 }
             }
         }
-        .fullScreenCover(isPresented: $showScreenshotLightbox) {
-            if let img = screenshotImage {
-                DecisionScreenshotLightbox(
-                    title: card.title.isEmpty ? TownL10n.string("decisions_inspect_screenshot", language: language) : card.title,
-                    image: img
-                ) {
-                    showScreenshotLightbox = false
-                }
-                .environment(\.townColors, colors)
-                .environment(\.townLanguage, language)
-            }
-        }
     }
+}
 
-    private var screenshotPreview: some View {
+private struct DecisionScreenshotKey: Hashable {
+    let workspace: UUID
+    let decisionId: String
+    let version: Int64
+    let digest: String?
+    let url: String
+}
+
+// Keep image and presentation state separate from the approval controls.
+private struct DecisionScreenshotPreview: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.townLanguage) private var language
+
+    let card: DecisionCardDTO
+    let workspace: WorkspaceLease
+    let fetch: (String, Bool, WorkspaceLease) async -> Data?
+
+    @State private var screenshotImage: UIImage?
+    @State private var screenshotFailed = false
+    @State private var showScreenshotLightbox = false
+    @State private var attempt = 0
+
+    var body: some View {
         Group {
-            if let img = screenshotImage {
+            if workspace.isCurrent, let image = screenshotImage {
                 Button {
+                    guard workspace.isCurrent else { return }
                     showScreenshotLightbox = true
                 } label: {
-                    Image(uiImage: img)
+                    Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: 180)
@@ -674,7 +695,7 @@ private struct RuntimePermissionBody: View {
             } else {
                 Button {
                     if screenshotFailed {
-                        Task { await loadShot(force: true) }
+                        attempt &+= 1
                     }
                 } label: {
                     HStack(spacing: 8) {
@@ -699,22 +720,35 @@ private struct RuntimePermissionBody: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .task(id: card.decisionId) {
-                    await loadShot(force: false)
-                }
             }
         }
-    }
-
-    private func loadShot(force: Bool) async {
-        screenshotFailed = false
-        if let url = await fetchScreenshot(card.decisionId, force),
-           let data = try? Data(contentsOf: url),
-           let img = UIImage(data: data)
-        {
-            screenshotImage = img
-        } else {
-            screenshotFailed = true
+        .task(id: attempt) {
+            guard workspace.isCurrent else { return }
+            screenshotFailed = false
+            let bytes = await fetch(card.decisionId, attempt > 0, workspace)
+            guard !Task.isCancelled, workspace.isCurrent else { return }
+            screenshotImage = bytes.flatMap { UIImage(data: $0) }
+            screenshotFailed = screenshotImage == nil
+        }
+        .fullScreenCover(isPresented: $showScreenshotLightbox) {
+            if workspace.isCurrent, let image = screenshotImage {
+                DecisionScreenshotLightbox(
+                    title: card.title.isEmpty
+                        ? TownL10n.string("decisions_inspect_screenshot", language: language)
+                        : card.title,
+                    image: image
+                ) {
+                    showScreenshotLightbox = false
+                }
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+            }
+        }
+        .onChange(of: workspace.isCurrent) { _, current in
+            if !current {
+                screenshotImage = nil
+                showScreenshotLightbox = false
+            }
         }
     }
 }
@@ -2083,6 +2117,7 @@ public struct ApproveDenyActionBar: View {
                             )
                         )
                     }
+                    .accessibilityIdentifier("decision.deny." + card.decisionId)
                 } primary: {
                     TownPrimaryButton(
                         label: busyAction == DecisionVerb.approve
@@ -2287,11 +2322,20 @@ private struct DecisionStatusBadge: View {
 
 // MARK: - Localized Tier C Action Titles, Labels & Diff Formatters
 
+/// Never substitute a helper alias for the actual requester of a protected action.
+func decisionRequesterName(decoded: DecodedDecisionCard, botName: String?) -> String {
+    let requester = sanitizeCliActionSingleLine(decoded.safeRequesterDisplayName(), maxScalars: 120)
+    guard decoded.kind != .cliActionConfirmation else { return requester }
+    let name = sanitizeCliActionSingleLine(botName ?? "", maxScalars: 120)
+    guard !name.isEmpty, name != requester else { return requester }
+    return requester.isEmpty ? name : "\(name) (\(requester))"
+}
+
 public func decisionCardDisplayTitle(decoded: DecodedDecisionCard, language: AppLanguagePreference) -> String {
     if case .cliActionConfirmation(let cli) = decoded.payload {
         return cliActionTitle(payload: cli, language: language)
     }
-    let trimmed = decoded.raw.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmed = sanitizeCliActionSingleLine(decoded.raw.title, maxScalars: 160)
     return trimmed.isEmpty ? TownL10n.string(decoded.kind.labelKey, language: language) : trimmed
 }
 

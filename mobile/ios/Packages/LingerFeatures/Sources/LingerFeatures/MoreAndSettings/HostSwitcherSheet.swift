@@ -182,6 +182,7 @@ public struct HostSwitcherSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("switch.host." + host.id)
         .disabled(store.isBusy)
     }
 }

@@ -28,8 +28,9 @@ var (
 
 // codexRPCError is a JSON-RPC error answered by the app-server.
 type codexRPCError struct {
-	Code    int
-	Message string
+	Code     int
+	Message  string
+	dataType string
 }
 
 func (e *codexRPCError) Error() string { return fmt.Sprintf("Codex RPC %d: %s", e.Code, e.Message) }
@@ -413,13 +414,20 @@ func (t *codexTransport) deliverReply(rawID json.RawMessage, message map[string]
 	switch {
 	case hasErr && !bytes.Equal(bytes.TrimSpace(rawErr), []byte("null")):
 		var decoded struct {
-			Code    *int   `json:"code"`
-			Message string `json:"message"`
+			Code    *int            `json:"code"`
+			Message string          `json:"message"`
+			Data    json.RawMessage `json:"data"`
 		}
 		if json.Unmarshal(rawErr, &decoded) != nil || decoded.Code == nil {
 			reply.err = errors.New("invalid Codex RPC error")
 		} else {
-			reply.err = &codexRPCError{Code: *decoded.Code, Message: decoded.Message}
+			// Error data is optional and can have any JSON shape. Keep only
+			// the discriminator, never the provider's configuration.
+			var data struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(decoded.Data, &data)
+			reply.err = &codexRPCError{Code: *decoded.Code, Message: decoded.Message, dataType: data.Type}
 		}
 	case hasResult:
 		reply.result = codexCopy(result)

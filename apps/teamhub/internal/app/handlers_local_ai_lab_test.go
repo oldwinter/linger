@@ -944,16 +944,21 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 					"active_model": "",
 				},
 				"arbiter": map[string]any{
-					"safe_budget_bytes":       16642998272,
-					"host_total_memory_bytes": 25769803776,
-					"pinned_bytes":            1395864371,
-					"loaded_llm_bytes":        0,
-					"active_multimodal_bytes": 11274289152,
-					"yielded_to_modality":     "image",
-					"yielded_models":          []string{"Qwen3.5-9B-MLX-4bit"},
-					"active_leases":           1,
-					"exclusive_active":        false,
-					"queued_waiters":          2,
+					"safe_budget_bytes":             16642998272,
+					"host_total_memory_bytes":       25769803776,
+					"pinned_bytes":                  1395864371,
+					"pinned_resident_bytes":         0,
+					"pinned_resident_basis":         "measured",
+					"pinned_active_models":          []string{},
+					"onnx_resident_bytes":           750000000,
+					"onnx_retrieval_resident_bytes": 750000000,
+					"loaded_llm_bytes":              0,
+					"active_multimodal_bytes":       11274289152,
+					"yielded_to_modality":           "image",
+					"yielded_models":                []string{"Qwen3.5-9B-MLX-4bit"},
+					"active_leases":                 1,
+					"exclusive_active":              false,
+					"queued_waiters":                2,
 				},
 			},
 		})
@@ -996,6 +1001,12 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 	arbiter, ok := body["arbiter"].(map[string]any)
 	if !ok || arbiter["yielded_to_modality"] != "image" || arbiter["queued_waiters"] != float64(2) {
 		t.Fatalf("unexpected arbiter payload: %+v", body["arbiter"])
+	}
+	if arbiter["pinned_resident_bytes"] != float64(0) || arbiter["pinned_resident_basis"] != "measured" {
+		t.Fatalf("expected projected pinned_resident_bytes=0 and pinned_resident_basis=measured, got %+v", arbiter)
+	}
+	if arbiter["onnx_retrieval_resident_bytes"] != float64(750000000) {
+		t.Fatalf("expected projected onnx_retrieval_resident_bytes=750000000, got %+v", arbiter)
 	}
 	image, ok := body["image"].(map[string]any)
 	if !ok || image["installed"] != true || image["active_model"] != "flux2-klein-4b" {
@@ -3137,5 +3148,82 @@ func TestProjectLocalMultimodalProjectsPlatformAndArtifactMetadata(t *testing.T)
 	}
 	if models[0].ArtifactsCount == nil || *models[0].ArtifactsCount != 2 {
 		t.Fatalf("expected artifacts_count=2 projected: %+v", models[0])
+	}
+}
+
+func TestProjectLocalMultimodalArbiterPinnedResidencyValidation(t *testing.T) {
+	t.Parallel()
+
+	unavailable := httpapi.LocalMultimodalArbiterPinnedResidentBasisUnavailable
+	measured := httpapi.LocalMultimodalArbiterPinnedResidentBasisMeasured
+
+	cases := []struct {
+		name      string
+		arbiter   map[string]any
+		wantBasis *httpapi.LocalMultimodalArbiterStatusPinnedResidentBasis
+		wantBytes *int64
+	}{
+		{
+			name:      "explicit_null_basis_emits_unavailable",
+			arbiter:   map[string]any{"pinned_resident_basis": nil},
+			wantBasis: &unavailable,
+			wantBytes: nil,
+		},
+		{
+			name:      "invalid_string_basis_emits_unavailable",
+			arbiter:   map[string]any{"pinned_resident_basis": "bogus", "pinned_resident_bytes": float64(750000000)},
+			wantBasis: &unavailable,
+			wantBytes: nil,
+		},
+		{
+			name:      "negative_bytes_with_measured_basis_emits_unavailable_and_omits_bytes",
+			arbiter:   map[string]any{"pinned_resident_basis": "measured", "pinned_resident_bytes": float64(-10)},
+			wantBasis: &unavailable,
+			wantBytes: nil,
+		},
+		{
+			name:      "negative_bytes_without_basis_emits_unavailable",
+			arbiter:   map[string]any{"pinned_resident_bytes": float64(-10)},
+			wantBasis: &unavailable,
+			wantBytes: nil,
+		},
+		{
+			name:      "explicit_zero_bytes_preserved_with_measured_basis",
+			arbiter:   map[string]any{"pinned_resident_basis": "measured", "pinned_resident_bytes": float64(0)},
+			wantBasis: &measured,
+			wantBytes: func() *int64 { v := int64(0); return &v }(),
+		},
+		{
+			name:      "absent_fields_omitted_for_legacy_fallback",
+			arbiter:   map[string]any{"pinned_bytes": float64(1395864371)},
+			wantBasis: nil,
+			wantBytes: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view := projectLocalMultimodalStatusView("comp_1", true, map[string]any{
+				"available": true,
+				"arbiter":   tc.arbiter,
+			})
+			if view.Arbiter == nil {
+				t.Fatal("expected projected arbiter")
+			}
+			if tc.wantBasis == nil {
+				if view.Arbiter.PinnedResidentBasis != nil {
+					t.Fatalf("expected nil pinned_resident_basis, got %q", *view.Arbiter.PinnedResidentBasis)
+				}
+			} else if view.Arbiter.PinnedResidentBasis == nil || *view.Arbiter.PinnedResidentBasis != *tc.wantBasis {
+				t.Fatalf("expected pinned_resident_basis=%q, got %v", *tc.wantBasis, view.Arbiter.PinnedResidentBasis)
+			}
+			if tc.wantBytes == nil {
+				if view.Arbiter.PinnedResidentBytes != nil {
+					t.Fatalf("expected nil pinned_resident_bytes, got %d", *view.Arbiter.PinnedResidentBytes)
+				}
+			} else if view.Arbiter.PinnedResidentBytes == nil || *view.Arbiter.PinnedResidentBytes != *tc.wantBytes {
+				t.Fatalf("expected pinned_resident_bytes=%d, got %v", *tc.wantBytes, view.Arbiter.PinnedResidentBytes)
+			}
+		})
 	}
 }

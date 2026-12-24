@@ -7,6 +7,17 @@ import LingerDomain
 public protocol OpsCoreGateway: Sendable {
     var isActive: Bool { get }
     func dispatch(type: String, payload: JSONValue?) async -> ActionResponseDTO
+    func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO
+}
+
+public extension OpsCoreGateway {
+    // Legacy gateways cannot enforce a workspace ownership stamp. Never silently strip one.
+    func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        guard workspace.isCurrent, workspace.scope == nil else {
+            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
+        }
+        return await dispatch(type: type, payload: payload)
+    }
 }
 
 public struct CoreBridgeOpsGateway: OpsCoreGateway {
@@ -20,6 +31,10 @@ public struct CoreBridgeOpsGateway: OpsCoreGateway {
 
     public func dispatch(type: String, payload: JSONValue?) async -> ActionResponseDTO {
         await bridge.dispatch(type: type, payload: payload)
+    }
+
+    public func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        await bridge.dispatch(type: type, payload: payload, workspace: workspace)
     }
 }
 
@@ -272,49 +287,125 @@ public final class OpsController {
     public var localHealthReloadSettleDelayMs: UInt64 = 1_500
 
     private let gateway: any OpsCoreGateway
+    private let workspaceProvider: (@MainActor () -> WorkspaceLease?)?
+    private let generationProvider: (@MainActor () -> UInt64)?
+    private let canUseWorkspaceNetwork: (@MainActor () -> Bool)?
+    private let onWorkspaceChanged: (@MainActor (WorkspaceLease) -> Void)?
     private let onToast: @MainActor (String, Bool) -> Void
+    private var sessionGeneration: UInt64 = 0
+    private var agentsRequest: UInt64 = 0
     private var computeRequest: Int64 = 0
     private var reloadSettleTask: Task<Void, Never>?
 
     public init(
         gateway: any OpsCoreGateway,
+        workspaceProvider: (@MainActor () -> WorkspaceLease?)? = nil,
+        generationProvider: (@MainActor () -> UInt64)? = nil,
+        canUseWorkspaceNetwork: (@MainActor () -> Bool)? = nil,
+        onWorkspaceChanged: (@MainActor (WorkspaceLease) -> Void)? = nil,
         onToast: @escaping @MainActor (String, Bool) -> Void = { _, _ in }
     ) {
         self.gateway = gateway
+        self.workspaceProvider = workspaceProvider
+        self.generationProvider = generationProvider
+        self.canUseWorkspaceNetwork = canUseWorkspaceNetwork
+        self.onWorkspaceChanged = onWorkspaceChanged
         self.onToast = onToast
     }
 
     public func resetAll() {
+        sessionGeneration &+= 1
+        agentsRequest &+= 1
         computeRequest &+= 1
         reloadSettleTask?.cancel()
         reloadSettleTask = nil
         state = OpsUiState()
     }
 
-    public func onDirty(dirty: [String], activeTab: LiveTabKey) async {
+    private func resolveWorkspaceLease(_ explicit: WorkspaceLease?) -> (allowed: Bool, lease: WorkspaceLease?) {
+        if let explicit {
+            guard explicit.isCurrent, workspaceProvider == nil || explicit === workspaceProvider?() else {
+                return (false, nil)
+            }
+            if explicit.scope != nil, !(canUseWorkspaceNetwork?() ?? true) {
+                return (false, nil)
+            }
+            return (true, explicit)
+        }
+        if let workspaceProvider {
+            guard let active = workspaceProvider(), active.isCurrent else {
+                return (false, nil)
+            }
+            if active.scope != nil, !(canUseWorkspaceNetwork?() ?? true) {
+                return (false, nil)
+            }
+            return (true, active)
+        }
+        return (true, nil)
+    }
+
+    private func isBoundWorkspaceCurrent(_ boundWorkspace: WorkspaceLease?, expectedGeneration: UInt64?) -> Bool {
+        if let expectedGeneration, generationProvider?() != expectedGeneration {
+            return false
+        }
+        guard let boundWorkspace else { return true }
+        return boundWorkspace.isCurrent && (workspaceProvider == nil || boundWorkspace === workspaceProvider?())
+    }
+
+    public func onDirty(dirty: [String], activeTab: LiveTabKey, workspace: WorkspaceLease? = nil) async {
         guard gateway.isActive else { return }
         if activeTab == .agents && dirty.contains("library") {
-            await refreshAgents(silent: true)
+            await refreshAgents(silent: true, workspace: workspace)
         }
         if activeTab == .compute && dirty.contains("live") {
             let cid = state.selectedComputerId.trimmingCharacters(in: .whitespacesAndNewlines)
-            await refreshCompute(computerId: cid.isEmpty ? nil : cid, silent: true)
+            await refreshCompute(computerId: cid.isEmpty ? nil : cid, silent: true, workspace: workspace)
         }
     }
 
     // MARK: - Agents & Skills
 
-    public func refreshAgents(silent: Bool = false) async {
+    public func refreshAgents(silent: Bool = false, workspace: WorkspaceLease? = nil) async {
         guard gateway.isActive else {
             state.agentsLoaded = true
             state.agentsLoading = false
             return
         }
+        let resolved = resolveWorkspaceLease(workspace)
+        guard resolved.allowed else { return }
+        let boundWorkspace = resolved.lease
+        let sessionGen = sessionGeneration
+        let storeGen = generationProvider?()
+
         if !silent {
             state.agentsLoading = true
             state.agentsError = nil
         }
-        let resp = await gateway.dispatch(type: "ops.agents.list", payload: nil)
+        agentsRequest &+= 1
+        let request = agentsRequest
+        let resp: ActionResponseDTO
+        if let boundWorkspace {
+            resp = await gateway.dispatch(type: "ops.agents.list", payload: nil, workspace: boundWorkspace)
+        } else {
+            resp = await gateway.dispatch(type: "ops.agents.list", payload: nil)
+        }
+        if let boundWorkspace, resp.code == "WORKSPACE_CHANGED" {
+            if sessionGen == sessionGeneration && request == agentsRequest {
+                state.agentsLoading = false
+            }
+            onWorkspaceChanged?(boundWorkspace)
+            boundWorkspace.invalidate()
+            return
+        }
+        guard sessionGen == sessionGeneration,
+              request == agentsRequest,
+              isBoundWorkspaceCurrent(boundWorkspace, expectedGeneration: storeGen)
+        else {
+            if sessionGen == sessionGeneration && request == agentsRequest {
+                state.agentsLoading = false
+            }
+            return
+        }
         guard resp.ok, let data = resp.data else {
             state.agentsLoading = false
             state.agentsLoaded = true
@@ -603,18 +694,25 @@ public final class OpsController {
 
     // MARK: - Compute & Local Computers (Strict Stale-Target Guard)
 
-    public func refreshCompute(computerId: String? = nil, silent: Bool = false) async {
+    public func refreshCompute(computerId: String? = nil, silent: Bool = false, workspace: WorkspaceLease? = nil) async {
         let requested = (computerId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let target = requested.isEmpty ? state.selectedComputerId : requested
-        computeRequest &+= 1
-        let reqToken = computeRequest
 
         guard gateway.isActive else {
+            computeRequest &+= 1
             state.clearModels(id: target)
             state.computeLoaded = true
             state.computeLoading = false
             return
         }
+        let resolved = resolveWorkspaceLease(workspace)
+        guard resolved.allowed else { return }
+        let boundWorkspace = resolved.lease
+        let sessionGen = sessionGeneration
+        let storeGen = generationProvider?()
+        computeRequest &+= 1
+        let reqToken = computeRequest
+
         if !silent || target != state.selectedComputerId {
             state.clearModels(id: target)
             state.computeLoading = true
@@ -622,9 +720,32 @@ public final class OpsController {
         }
 
         let payload: JSONValue? = target.isEmpty ? nil : .object(["computer_id": .string(target)])
-        let resp = await gateway.dispatch(type: "ops.compute.refresh", payload: payload)
+        let resp: ActionResponseDTO
+        if let boundWorkspace {
+            resp = await gateway.dispatch(type: "ops.compute.refresh", payload: payload, workspace: boundWorkspace)
+        } else {
+            resp = await gateway.dispatch(type: "ops.compute.refresh", payload: payload)
+        }
 
-        guard reqToken == computeRequest, target == state.selectedComputerId else { return }
+        if let boundWorkspace, resp.code == "WORKSPACE_CHANGED" {
+            if sessionGen == sessionGeneration && reqToken == computeRequest {
+                state.computeLoading = false
+            }
+            onWorkspaceChanged?(boundWorkspace)
+            boundWorkspace.invalidate()
+            return
+        }
+
+        guard sessionGen == sessionGeneration,
+              reqToken == computeRequest,
+              target == state.selectedComputerId,
+              isBoundWorkspaceCurrent(boundWorkspace, expectedGeneration: storeGen)
+        else {
+            if sessionGen == sessionGeneration && reqToken == computeRequest {
+                state.computeLoading = false
+            }
+            return
+        }
 
         let dto: OpsComputeSnapshotDTO? = (resp.ok && resp.data != nil)
             ? (try? resp.data?.decode(OpsComputeSnapshotDTO.self))

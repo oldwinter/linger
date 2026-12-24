@@ -256,6 +256,42 @@ setContextResidency:
       "500":
         $ref: "../components/common.yaml#/components/responses/InternalError"
 
+failUnavailableWaiting:
+  post:
+    tags: [Agent Runtime State]
+    operationId: failUnavailableWaitingAgentContextWork
+    summary: Atomically fail waiting queued Runs and orphaned steers whose inputs outlasted a runtime-unavailability window.
+    description: >-
+      Under one Context transaction, skips if any Run is currently running;
+      otherwise fails every claimable queued Run whose inputs are all at least
+      min_wait_ms old on PostgreSQL's clock (directly from queued to failed
+      without claiming or entering running), settles expired orphaned steers,
+      and optionally suspends the Context in the same transaction only when
+      zero waiting work remains. Idempotent on retry.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-runtime-state.yaml#/components/schemas/FailUnavailableWaitingAgentContextWorkRequest"
+    responses:
+      "200":
+        description: Atomic settlement outcome for the Context.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-runtime-state.yaml#/components/schemas/FailUnavailableWaitingAgentContextWorkResult"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "500":
+        $ref: "../components/common.yaml#/components/responses/InternalError"
+
 setContextCompactionState:
   post:
     tags: [Agent Runtime State]

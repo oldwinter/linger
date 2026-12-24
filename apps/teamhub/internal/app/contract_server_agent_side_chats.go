@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -398,11 +399,22 @@ func (a *App) writeAgentSideChatError(c *gin.Context, action string, err error) 
 		return false
 	}
 	switch {
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, pgx.ErrNoRows),
+		errors.Is(err, collaboration.ErrSideChatTargetAgentNotFound),
+		errors.Is(err, collaboration.ErrSideChatForkMessageNotFound),
+		errors.Is(err, collaboration.ErrSideChatWorkItemNotFound):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Side Chat or Room was not found")
 	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Invalid Side Chat request")
-	case errors.Is(err, collaboration.ErrDirectRoomImmutable), errors.Is(err, collaboration.ErrSideChatParentNotDirect), errors.Is(err, collaboration.ErrRoomArchived), errors.Is(err, collaboration.ErrDirectRoomPeerInactive), errors.Is(err, collaboration.ErrPendingCardDecision):
+	case errors.Is(err, idempotency.ErrConflict):
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "Idempotency key was already used with different input")
+	case errors.Is(err, collaboration.ErrDirectRoomImmutable),
+		errors.Is(err, collaboration.ErrSideChatParentNotDirect),
+		errors.Is(err, collaboration.ErrRoomArchived),
+		errors.Is(err, collaboration.ErrDirectRoomPeerInactive),
+		errors.Is(err, collaboration.ErrPendingCardDecision),
+		errors.Is(err, collaboration.ErrSideChatTargetAgentUnavailable),
+		errors.Is(err, collaboration.ErrSideChatWorkItemAlreadyBound):
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Side Chat operation is not allowed in the current Room state")
 	case errors.Is(err, collaboration.ErrRoomParticipationLeft):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "Room participation is no longer active")

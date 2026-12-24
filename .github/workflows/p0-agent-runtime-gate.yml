@@ -3,7 +3,11 @@ name: P0 Agent Runtime Gate
 # Reusable pre-flight gate invoked by PR CI (`ci.yml`) and release workflows
 # (`release.yml`, `desktop-release.yml`). Runs deterministic, zero-API-key P0
 # checks on both macOS (real Seatbelt OS sandbox matrix + cross-backend daemon
-# Room reply E2E) and Linux (policy checks + cross-backend daemon E2E).
+# Room reply E2E + real TeamHub + PostgreSQL cross-version upgrade-resume E2E)
+# and Linux (policy checks + cross-backend daemon E2E + real TeamHub +
+# PostgreSQL cross-version upgrade-resume E2E). Prebuilds `linger-computer-daemon`,
+# `teamhub`, `migrate`, `account`, and `teamhub-cli` in parallel before Vitest
+# so Go module downloads and compilation never run inside Vitest test hooks.
 on:
   workflow_call: {}
   workflow_dispatch: {}
@@ -26,25 +30,222 @@ jobs:
           go: true
           go-version-file: apps/computer/local-daemon/go.mod
           pnpm-filters: ". @linger/node-services... @linger/teamhub-cli..."
-      - uses: actions/cache/restore@v6
+      - id: gomod
+        uses: actions/cache/restore@v6
         with:
           path: ~/go/pkg/mod
-          key: gomod-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}
+          key: gomod-macOS-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-macOS-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
         with:
           path: ~/Library/Caches/go-build
-          key: go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-${{ github.sha }}
+          key: go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
-            go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-
+            go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
             go-p0-agent-runtime-macOS-${{ runner.arch }}-
-      - name: Run P0 Agent Runtime OS Sandbox & Cross-Backend E2E Gate (macOS)
+      - name: Ensure PostgreSQL binaries for real TeamHub E2E (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg_fallback_version="17.4.0"
+          pg_fallback_root="$RUNNER_TEMP/p0-pg-$pg_fallback_version"
+          is_usable_pg_bin() {
+            local dir="$1"
+            if [ ! -x "$dir/initdb" ] || [ ! -x "$dir/pg_ctl" ] || [ ! -x "$dir/postgres" ]; then
+              return 1
+            fi
+            local ver_line major
+            ver_line="$("$dir/postgres" --version 2>/dev/null || true)"
+            major="$(printf '%s\n' "$ver_line" | sed -nE 's/.* ([0-9]+)(\.[0-9]+)?.*/\1/p' | head -n 1)"
+            if [ -n "$major" ] && [ "$major" -ge 15 ] 2>/dev/null; then
+              return 0
+            fi
+            return 1
+          }
+          find_pg_bin() {
+            for candidate in \
+              "$pg_fallback_root/bin" \
+              /opt/homebrew/opt/postgresql@17/bin \
+              /usr/local/opt/postgresql@17/bin \
+              /opt/homebrew/opt/postgresql@16/bin \
+              /usr/local/opt/postgresql@16/bin \
+              /opt/homebrew/opt/postgresql@15/bin \
+              /usr/local/opt/postgresql@15/bin \
+              /opt/homebrew/opt/postgresql/bin \
+              /usr/local/opt/postgresql/bin \
+              /opt/homebrew/bin \
+              /usr/local/bin \
+              /Applications/Postgres.app/Contents/Versions/latest/bin \
+              /Library/PostgreSQL/17/bin \
+              /Library/PostgreSQL/16/bin \
+              /Library/PostgreSQL/15/bin; do
+              if is_usable_pg_bin "$candidate"; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+            done
+            if command -v initdb >/dev/null 2>&1; then
+              local path_dir
+              path_dir="$(dirname "$(command -v initdb)")"
+              if is_usable_pg_bin "$path_dir"; then
+                printf '%s\n' "$path_dir"
+                return 0
+              fi
+            fi
+            if command -v brew >/dev/null 2>&1; then
+              for formula in postgresql@17 postgresql@16 postgresql@15 postgresql; do
+                local brew_prefix
+                brew_prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+                if [ -n "$brew_prefix" ] && is_usable_pg_bin "$brew_prefix/bin"; then
+                  printf '%s\n' "$brew_prefix/bin"
+                  return 0
+                fi
+              done
+            fi
+            return 1
+          }
+          pg_bin="$(find_pg_bin || true)"
+          if [ -z "$pg_bin" ]; then
+            case "$(uname -m)" in
+              arm64)
+                pg_artifact="embedded-postgres-binaries-darwin-arm64v8"
+                pg_sha256="686fb3585077fcbb8b894305fda2b2278552a0a1c497ce53d9373b7c524b615e"
+                ;;
+              x86_64)
+                pg_artifact="embedded-postgres-binaries-darwin-amd64"
+                pg_sha256="de6af0c49aa8b72befd4b07488bf5c67037f09c5807d12e161cd605fe8edc851"
+                ;;
+              *)
+                echo "Unsupported macOS architecture for prebuilt PostgreSQL: $(uname -m)" >&2
+                exit 1
+                ;;
+            esac
+            pg_jar="$RUNNER_TEMP/$pg_artifact-$pg_fallback_version.jar"
+            pg_url="https://repo1.maven.org/maven2/io/zonky/test/postgres/$pg_artifact/$pg_fallback_version/$pg_artifact-$pg_fallback_version.jar"
+            echo "No preinstalled PostgreSQL >= 15 found; falling back to SHA-256 pinned PostgreSQL $pg_fallback_version ($pg_artifact)..."
+            curl -fsSL --retry 3 --retry-delay 2 "$pg_url" -o "$pg_jar"
+            actual_sha256="$(shasum -a 256 "$pg_jar" | awk '{print $1}')"
+            if [ "$actual_sha256" != "$pg_sha256" ]; then
+              echo "SHA-256 mismatch for $pg_jar: got $actual_sha256 want $pg_sha256" >&2
+              exit 1
+            fi
+            txz_entry="$(unzip -Z1 "$pg_jar" '*.txz' | head -n 1)"
+            if [ -z "$txz_entry" ]; then
+              echo "No .txz archive found inside $pg_jar" >&2
+              exit 1
+            fi
+            rm -rf "$pg_fallback_root"
+            mkdir -p "$pg_fallback_root"
+            unzip -p "$pg_jar" "$txz_entry" | tar -xJf - -C "$pg_fallback_root"
+            rm -f "$pg_jar"
+            pg_bin="$pg_fallback_root/bin"
+          fi
+          if ! is_usable_pg_bin "$pg_bin"; then
+            echo "Usable PostgreSQL >= 15 binaries not found in $pg_bin" >&2
+            exit 1
+          fi
+          echo "Using PostgreSQL binaries at $pg_bin ($("$pg_bin/postgres" --version))"
+          echo "LINGER_P0_PG_BIN=$pg_bin" >>"$GITHUB_ENV"
+      - name: Prebuild P0 full-stack E2E binaries (daemon + teamhub + migrate + account + teamhub-cli)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/p0-e2e-bins"
+          mkdir -p "$bin_dir"
+          (
+            cd apps/computer/local-daemon
+            go mod download
+          ) &
+          pid_mod_daemon=$!
+          (
+            cd apps/teamhub
+            go mod download
+          ) &
+          pid_mod_teamhub=$!
+          mod_failed=0
+          wait "$pid_mod_daemon" || mod_failed=1
+          wait "$pid_mod_teamhub" || mod_failed=1
+          if [ "$mod_failed" -ne 0 ]; then
+            echo "Failed to download Go modules for P0 E2E prebuild" >&2
+            exit 1
+          fi
+
+          (
+            cd apps/computer/local-daemon
+            CGO_ENABLED=0 go build -trimpath -tags=linger_daemon_fixture -o "$bin_dir/linger-computer-daemon" ./cmd/linger-computer-daemon
+          ) &
+          pid_daemon=$!
+          (
+            cd apps/teamhub
+            CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub" ./cmd/teamhub
+          ) &
+          pid_teamhub=$!
+          (
+            cd apps/teamhub
+            CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub-migrate" ./cmd/migrate
+          ) &
+          pid_migrate=$!
+          (
+            cd apps/teamhub
+            CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub-account" ./cmd/account
+          ) &
+          pid_account=$!
+          node apps/teamhub-cli/scripts/build-cli.mjs --outdir "$bin_dir/cli" &
+          pid_cli=$!
+
+          build_failed=0
+          wait "$pid_daemon" || build_failed=1
+          wait "$pid_teamhub" || build_failed=1
+          wait "$pid_migrate" || build_failed=1
+          wait "$pid_account" || build_failed=1
+          wait "$pid_cli" || build_failed=1
+          if [ "$build_failed" -ne 0 ]; then
+            echo "Failed to prebuild P0 E2E binaries on macOS" >&2
+            exit 1
+          fi
+
+          {
+            echo "LINGER_P0_DAEMON_BINARY=$bin_dir/linger-computer-daemon"
+            echo "LINGER_P0_TEAMHUB_BINARY=$bin_dir/teamhub"
+            echo "LINGER_P0_TEAMHUB_MIGRATE_BINARY=$bin_dir/teamhub-migrate"
+            echo "LINGER_P0_TEAMHUB_ACCOUNT_BINARY=$bin_dir/teamhub-account"
+            echo "LINGER_P0_TEAMHUB_CLI_DIR=$bin_dir/cli"
+          } >>"$GITHUB_ENV"
+      - name: Run P0 Agent Runtime OS Sandbox, Cross-Backend & Upgrade-Resume E2E Gate (macOS)
         run: pnpm test:p0:agent-runtime
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.gomod.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
 
   p0-agent-runtime-linux:
     name: P0 agent runtime & E2E (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    services:
+      # The image apps/teamhub/deployments/compose/docker-compose.test.yml pins; keep them equal.
+      postgres:
+        image: pgvector/pgvector:0.8.6-pg17-bookworm@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
+        env:
+          POSTGRES_DB: postgres
+          POSTGRES_USER: teamhub
+          POSTGRES_PASSWORD: teamhub
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data
+          --health-cmd "pg_isready -h 127.0.0.1 -U teamhub -d postgres"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      LINGER_P0_POSTGRES_ADMIN_URL: postgres://teamhub:teamhub@127.0.0.1:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -59,9 +260,74 @@ jobs:
       - uses: actions/cache/restore@v6
         with:
           path: ~/.cache/go-build
-          key: go-computer-go-Linux-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-${{ github.sha }}
+          key: go-teamhub-Linux-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
-            go-computer-go-Linux-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-
-            go-computer-go-Linux-
-      - name: Run P0 Agent Runtime Policy & Cross-Backend E2E Gate (Linux)
+            go-teamhub-Linux-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+            go-teamhub-Linux-
+      - name: Prebuild P0 full-stack E2E binaries (daemon + teamhub + migrate + account + teamhub-cli)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/p0-e2e-bins"
+          mkdir -p "$bin_dir"
+          (
+            cd apps/computer/local-daemon
+            go mod download
+          ) &
+          pid_mod_daemon=$!
+          (
+            cd apps/teamhub
+            go mod download
+          ) &
+          pid_mod_teamhub=$!
+          mod_failed=0
+          wait "$pid_mod_daemon" || mod_failed=1
+          wait "$pid_mod_teamhub" || mod_failed=1
+          if [ "$mod_failed" -ne 0 ]; then
+            echo "Failed to download Go modules for P0 E2E prebuild" >&2
+            exit 1
+          fi
+
+          (
+            cd apps/computer/local-daemon
+            CGO_ENABLED=0 go build -trimpath -tags=linger_daemon_fixture -o "$bin_dir/linger-computer-daemon" ./cmd/linger-computer-daemon
+          ) &
+          pid_daemon=$!
+          (
+            cd apps/teamhub
+            CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub" ./cmd/teamhub
+          ) &
+          pid_teamhub=$!
+          (
+            cd apps/teamhub
+            CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub-migrate" ./cmd/migrate
+          ) &
+          pid_migrate=$!
+          (
+            cd apps/teamhub
+            CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub-account" ./cmd/account
+          ) &
+          pid_account=$!
+          node apps/teamhub-cli/scripts/build-cli.mjs --outdir "$bin_dir/cli" &
+          pid_cli=$!
+
+          build_failed=0
+          wait "$pid_daemon" || build_failed=1
+          wait "$pid_teamhub" || build_failed=1
+          wait "$pid_migrate" || build_failed=1
+          wait "$pid_account" || build_failed=1
+          wait "$pid_cli" || build_failed=1
+          if [ "$build_failed" -ne 0 ]; then
+            echo "Failed to prebuild P0 E2E binaries on Linux" >&2
+            exit 1
+          fi
+
+          {
+            echo "LINGER_P0_DAEMON_BINARY=$bin_dir/linger-computer-daemon"
+            echo "LINGER_P0_TEAMHUB_BINARY=$bin_dir/teamhub"
+            echo "LINGER_P0_TEAMHUB_MIGRATE_BINARY=$bin_dir/teamhub-migrate"
+            echo "LINGER_P0_TEAMHUB_ACCOUNT_BINARY=$bin_dir/teamhub-account"
+            echo "LINGER_P0_TEAMHUB_CLI_DIR=$bin_dir/cli"
+          } >>"$GITHUB_ENV"
+      - name: Run P0 Agent Runtime Policy, Cross-Backend & Upgrade-Resume E2E Gate (Linux)
         run: pnpm test:p0:agent-runtime

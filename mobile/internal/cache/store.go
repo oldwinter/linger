@@ -54,10 +54,11 @@ type CacheStats struct {
 	Helpers       int64
 }
 
-// Store wraps one per-host cache database.
+// Store wraps one cache database.
 type Store struct {
-	db   DB
-	path string
+	workspaceTenant *string
+	db              DB
+	path            string
 
 	embedMu      sync.RWMutex
 	embedModelID string
@@ -585,13 +586,16 @@ func (s *Store) pocketStatements(tenantID string, notes []api.PocketNote) []Stat
 // QueuePocketDraft commits the cached note and replacement job together so
 // a failed edit leaves the previous draft and its retry metadata intact.
 func (s *Store) QueuePocketDraft(ctx context.Context, tenantID string, note api.PocketNote, previousID int64, key, kind string, payload any) error {
+	if s.workspaceTenant != nil && (*s.workspaceTenant != tenantID || tenantID == "") {
+		return context.Canceled
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 	stmts := s.pocketStatements(tenantID, []api.PocketNote{note})
 	if previousID != 0 {
-		stmts = append(stmts, Statement{SQL: "DELETE FROM outbox_queue WHERE id = ?", Args: []any{previousID}})
+		stmts = append(stmts, Statement{SQL: "DELETE FROM outbox_queue WHERE id = ? AND kind = ? AND target_id = ?", Args: []any{previousID, kind, tenantID}})
 	}
 	stmts = append(stmts, Statement{SQL: `INSERT INTO outbox_queue(idempotency_key, kind, target_id, payload_json, created_at)
         VALUES (?, ?, ?, ?, ?)`, Args: []any{key, kind, tenantID, string(raw), time.Now().UTC().Format(time.RFC3339Nano)}})
@@ -887,9 +891,17 @@ func (s *Store) DrainOutboxFiltered(
 	return s.drainItems(ctx, items, sendFn, false)
 }
 
+// ErrSkipOutboxItem excludes an item belonging to a different scope
+// without consuming a retry or blocking unrelated pending items.
+var ErrSkipOutboxItem = errors.New("cache: skip outbox item")
+
 // MaxOutboxAttempts caps retry attempts for a single outbox entry before it is
 // quarantined/removed so a poison-pill mutation cannot head-of-line block newer writes forever.
 const MaxOutboxAttempts = 5
+
+// ErrStopOutboxDrain signals that delivery was not attempted. Leave this row
+// and all later rows untouched, including their retry budgets.
+var ErrStopOutboxDrain = errors.New("cache: stop outbox drain")
 
 // ErrPermanentOutboxFailure marks an outbox delivery error as non-retryable (for example
 // a corrupt payload or a permanent 4xx rejection) so DrainOutbox skips and removes that item.
@@ -914,6 +926,12 @@ func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(
 			return sent, ctx.Err()
 		}
 		if sendErr := sendFn(ctx, item); sendErr != nil {
+			if errors.Is(sendErr, ErrSkipOutboxItem) {
+				continue
+			}
+			if errors.Is(sendErr, ErrStopOutboxDrain) {
+				return sent, lastErr
+			}
 			exhausted := item.Attempts+1 >= MaxOutboxAttempts
 			if errors.Is(sendErr, ErrPermanentOutboxFailure) || (exhausted && !retainOnExhaustion) {
 				if err := s.AckOutbox(ctx, item.ID); err != nil {
@@ -942,7 +960,33 @@ func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(
 // Stats returns row counts for each cached table.
 func (s *Store) Stats(ctx context.Context) (CacheStats, error) {
 	count := func(table string) (int64, error) {
-		rows, err := s.db.Query(ctx, "SELECT COUNT(*) FROM "+table)
+		query := "SELECT COUNT(*) FROM " + table
+		if table == "outbox_queue" && s.workspaceTenant != nil {
+			// Use the same payload rules as replay, including on the memory
+			// backend and SQLite builds without JSON functions.
+			items, err := s.ListOutbox(ctx)
+			if err != nil {
+				return 0, err
+			}
+			var n int64
+			for _, item := range items {
+				var pl struct {
+					Tenant string `json:"tenant_id"`
+				}
+				if json.Unmarshal([]byte(item.PayloadJSON), &pl) != nil {
+					continue
+				}
+				if item.Kind == "message.create" {
+					if pl.Tenant == "" || pl.Tenant == *s.workspaceTenant {
+						n++
+					}
+				} else if item.TargetID != "" && item.TargetID == *s.workspaceTenant && pl.Tenant == item.TargetID {
+					n++
+				}
+			}
+			return n, nil
+		}
+		rows, err := s.db.Query(ctx, query)
 		if err != nil || len(rows.Values) == 0 {
 			return 0, err
 		}

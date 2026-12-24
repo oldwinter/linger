@@ -9,8 +9,18 @@ import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubVoiceLiveRuntimeEvent } from "@/features/teamhub/teamhub-types";
 import { voiceSettingsQueryKey } from "@/features/voice-settings/voice-settings-query-keys";
 import type { VoiceModeEvent } from "./voice-mode-controller";
-import type { VoiceModeSession } from "./voice-mode-session";
-import { createVoiceModeSessionEngine } from "./voice-mode-session-engine";
+import type {
+  VoiceModeRoomBinding,
+  VoiceModeSession,
+} from "./voice-mode-session";
+import {
+  clearAllLocalQueuedPrompts,
+  enqueueLocalQueueItem,
+} from "../model-recovery-lingerx/local-queue-storage";
+import {
+  createVoiceModeSessionEngine,
+  voiceModeExitCeilingMs,
+} from "./voice-mode-session-engine";
 import {
   clearAllVoiceCallSummaries,
   getRoomVoiceCallSummaries,
@@ -1373,6 +1383,547 @@ describe("Voice Mode session engine live mode", () => {
       clearToasts();
       resetReadAloudStoreForTest();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("blocks off-screen voice send for a side-chat with a non-empty local queue before emitting any sending snapshot or POST (P2)", async () => {
+    window.localStorage.clear();
+    clearAllLocalQueuedPrompts();
+
+    // Seed a same-owner local queue on a side-chat whose sideChatId equals target.roomId.
+    expect(
+      enqueueLocalQueueItem(
+        {
+          accountId: target.accountId,
+          roomId: "parent-room",
+          sideChatId: target.roomId,
+          tenantId: target.tenantId,
+        },
+        { body: "Side-chat queued prompt" },
+      ).ok,
+    ).toBe(true);
+
+    const observedSendingSnapshots: boolean[] = [];
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient: undefined,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+        if (next) observedSendingSnapshots.push(next.state.sending);
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+      observedSendingSnapshots.length = 0;
+
+      dictation.opened!.receive({
+        endOffsetMs: 1,
+        kind: "partial",
+        text: "Still speaking while side-chat queued",
+      });
+      dictation.opened!.receive({
+        endOffsetMs: 2,
+        id: "sidechat-blocked-turn-1",
+        kind: "turn",
+        text: "Do not bypass side-chat queue",
+      });
+
+      await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+      expect(session?.state.error).toMatch(/queued/iu);
+      expect(sender.sendVoiceTurnToRoom).not.toHaveBeenCalled();
+      expect(observedSendingSnapshots.some(Boolean)).toBe(false);
+    } finally {
+      engine.dispose();
+      clearAllLocalQueuedPrompts();
+      window.localStorage.clear();
+    }
+  });
+
+  it("re-checks side-chat local queue live when turn 2 hands off after turn 1 finishes with 0 sending snapshots or POSTs for turn 2 (P2)", async () => {
+    window.localStorage.clear();
+    clearAllLocalQueuedPrompts();
+
+    let resolveTurn1!: () => void;
+    sender.sendVoiceTurnToRoom.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveTurn1 = resolve;
+        }),
+    );
+
+    const turn2Snapshots: Array<{
+      readonly error?: string;
+      readonly sending: boolean;
+    }> = [];
+    let recordingTurn2 = false;
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient: undefined,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+        if (next && recordingTurn2) {
+          turn2Snapshots.push({
+            error: next.state.error,
+            sending: next.state.sending,
+          });
+        }
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      // Turn 1 starts while queue is empty.
+      dictation.opened!.receive({
+        endOffsetMs: 1,
+        id: "voice-turn-1",
+        kind: "turn",
+        text: "First accepted turn",
+      });
+      await vi.waitFor(() =>
+        expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1),
+      );
+
+      // Turn 2 is accepted while queue is STILL empty and Turn 1 is in flight.
+      dictation.opened!.receive({
+        endOffsetMs: 2,
+        id: "voice-turn-2",
+        kind: "turn",
+        text: "Second queued voice turn",
+      });
+
+      // Now side-chat local queue becomes non-empty BEFORE Turn 1 settles!
+      expect(
+        enqueueLocalQueueItem(
+          {
+            accountId: target.accountId,
+            roomId: "parent-room",
+            sideChatId: target.roomId,
+            tenantId: target.tenantId,
+          },
+          { body: "Side-chat queued while Turn 1 in flight" },
+        ).ok,
+      ).toBe(true);
+
+      // Start recording every snapshot from Turn 1 completion through Turn 2 handoff.
+      recordingTurn2 = true;
+      resolveTurn1();
+
+      await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+      expect(session?.state.error).toMatch(/queued/iu);
+      expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1);
+      expect(turn2Snapshots.some((snap) => snap.sending)).toBe(false);
+    } finally {
+      engine.dispose();
+      clearAllLocalQueuedPrompts();
+      window.localStorage.clear();
+    }
+  });
+
+  it("never flashes sending: true on an off-screen prepared turn 2 when composer remounts and resumes before turn 1 settles (R6 P2)", async () => {
+    for (const queueTiming of [
+      "before_turn2_accepted",
+      "after_turn2_accepted",
+    ] as const) {
+      window.localStorage.clear();
+      clearAllLocalQueuedPrompts();
+      sender.sendVoiceTurnToRoom.mockClear();
+
+      let resolveTurn1!: () => void;
+      sender.sendVoiceTurnToRoom.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveTurn1 = resolve;
+          }),
+      );
+
+      const bindings = new Map<string, VoiceModeRoomBinding>();
+      const composerPrepareSend = vi.fn(() => vi.fn(async () => undefined));
+      const composerOnChangeSnapshots: Array<{
+        readonly error?: string;
+        readonly sending?: boolean;
+      }> = [];
+      const turn2SessionSnapshots: Array<{
+        readonly error?: string;
+        readonly sending: boolean;
+      }> = [];
+      let recordingTurn2 = false;
+      let session: VoiceModeSession | undefined;
+
+      const engine = createVoiceModeSessionEngine({
+        bindings,
+        deps: () => ({
+          hardware: null,
+          queryClient: undefined,
+          runtime: {
+            client: {},
+            composition: { kind: "plain" },
+          } as unknown as TeamHubRuntime,
+        }),
+        publish: (next) => {
+          session = next;
+          if (next && recordingTurn2) {
+            turn2SessionSnapshots.push({
+              error: next.state.error,
+              sending: next.state.sending,
+            });
+          }
+        },
+        publishLevel: vi.fn(),
+      });
+
+      try {
+        engine.start(target, prefix, { dictation: true, live: false });
+        await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+        // Turn 1 starts off-screen while queue is empty.
+        dictation.opened!.receive({
+          endOffsetMs: 1,
+          id: `r6-t1-${queueTiming}`,
+          kind: "turn",
+          text: "First offscreen turn",
+        });
+        await vi.waitFor(() =>
+          expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1),
+        );
+
+        const enqueueSideChatItem = () => {
+          expect(
+            enqueueLocalQueueItem(
+              {
+                accountId: target.accountId,
+                roomId: "parent-room",
+                sideChatId: target.roomId,
+                tenantId: target.tenantId,
+              },
+              { body: `Side-chat queued (${queueTiming})` },
+            ).ok,
+          ).toBe(true);
+        };
+
+        if (queueTiming === "before_turn2_accepted") {
+          enqueueSideChatItem();
+        }
+
+        // Turn 2 is accepted while STILL off-screen (bound to direct off-screen sender).
+        dictation.opened!.receive({
+          endOffsetMs: 2,
+          id: `r6-t2-${queueTiming}`,
+          kind: "turn",
+          text: "Second offscreen turn",
+        });
+
+        if (queueTiming === "after_turn2_accepted") {
+          enqueueSideChatItem();
+        }
+
+        // Composer remounts and calls engine.resume BEFORE Turn 1 settles!
+        const remountedBinding: VoiceModeRoomBinding = {
+          onChange: (presentation) => {
+            if (recordingTurn2) {
+              composerOnChangeSnapshots.push({
+                error: presentation.error,
+                sending: presentation.sending,
+              });
+            }
+          },
+          prepareSend: composerPrepareSend,
+        };
+        bindings.set(target.roomId, remountedBinding);
+        engine.resume(target.roomId, remountedBinding);
+
+        // Record every snapshot from Turn 1 completion through Turn 2 handoff & retry.
+        recordingTurn2 = true;
+        resolveTurn1();
+
+        await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+        expect(session?.state.error).toMatch(/queued/iu);
+        expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1);
+        expect(composerPrepareSend).not.toHaveBeenCalled();
+        expect(turn2SessionSnapshots.some((snap) => snap.sending)).toBe(false);
+        expect(composerOnChangeSnapshots.some((snap) => snap.sending)).toBe(
+          false,
+        );
+
+        // Retrying while queue is still non-empty and composer stays mounted also emits 0 sending: true!
+        engine.retry();
+        await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+        expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1);
+        expect(turn2SessionSnapshots.some((snap) => snap.sending)).toBe(false);
+        expect(composerOnChangeSnapshots.some((snap) => snap.sending)).toBe(
+          false,
+        );
+      } finally {
+        engine.dispose();
+        clearAllLocalQueuedPrompts();
+        window.localStorage.clear();
+      }
+    }
+  });
+
+  it("defers sending and fallback transcript recording for a composer-prepared turn blocked after unmount with 0 sending flashes and no duplicate recap (R7 P2)", async () => {
+    window.localStorage.clear();
+    clearAllLocalQueuedPrompts();
+    clearAllVoiceCallSummaries();
+
+    const { resolveQueuedSubmissionRoute } =
+      await import("@/features/rooms/room-drafts");
+    const { hasPendingLocalQueueForVoiceRoom } =
+      await import("../model-recovery-lingerx/local-queue-storage");
+
+    let resolveTurn1!: () => void;
+    const composerDelivered: string[] = [];
+    const bindings = new Map<string, VoiceModeRoomBinding>();
+    const composerBinding: VoiceModeRoomBinding = {
+      onChange: () => undefined,
+      prepareSend: (text, eventId) => {
+        const hasDocContext = eventId === "r7-turn-2";
+        return async (_voiceLiveTurn, onQueued) => {
+          const route = resolveQueuedSubmissionRoute(
+            {
+              documentContexts: hasDocContext ? [{ documentId: "doc-1" }] : [],
+              files: [],
+            },
+            hasPendingLocalQueueForVoiceRoom(target),
+          );
+          if (route === "block_mixed") {
+            throw new Error("Message could not be sent");
+          }
+          onQueued?.();
+          composerDelivered.push(text);
+          if (eventId === "r7-turn-1") {
+            await new Promise<void>((resolve) => {
+              resolveTurn1 = resolve;
+            });
+          }
+        };
+      },
+    };
+    bindings.set(target.roomId, composerBinding);
+
+    const turn2Snapshots: Array<{
+      readonly error?: string;
+      readonly sending: boolean;
+    }> = [];
+    let recordingTurn2 = false;
+    let session: VoiceModeSession | undefined;
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(
+      roomMessagesQueryKey(target.tenantId, target.roomId),
+      { pageParams: [undefined], pages: [{ items: [] }] },
+    );
+
+    const engine = createVoiceModeSessionEngine({
+      bindings,
+      deps: () => ({
+        hardware: null,
+        queryClient,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+        if (next && recordingTurn2) {
+          turn2Snapshots.push({
+            error: next.state.error,
+            sending: next.state.sending,
+          });
+        }
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      // Turn 1 starts via mounted composer while queue is empty.
+      dictation.opened!.receive({
+        endOffsetMs: 1,
+        id: "r7-turn-1",
+        kind: "turn",
+        text: "Turn one",
+      });
+      await vi.waitFor(() => expect(composerDelivered).toEqual(["Turn one"]));
+
+      // Turn 2 is prepared in the mounted composer WITH document context while Turn 1 is in flight.
+      dictation.opened!.receive({
+        endOffsetMs: 2,
+        id: "r7-turn-2",
+        kind: "turn",
+        text: "Turn two",
+      });
+
+      // Side-chat local queue becomes non-empty, AND composer unmounts before Turn 2 handoff!
+      expect(
+        enqueueLocalQueueItem(
+          {
+            accountId: target.accountId,
+            roomId: "parent-room",
+            sideChatId: target.roomId,
+            tenantId: target.tenantId,
+          },
+          { body: "Side-chat queued before Turn 2 handoff" },
+        ).ok,
+      ).toBe(true);
+      bindings.delete(target.roomId);
+
+      // Turn 1 settles -> Turn 2 hands off and is blocked by block_mixed with 0 sending: true flashes!
+      recordingTurn2 = true;
+      resolveTurn1();
+      await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+      expect(composerDelivered).toEqual(["Turn one"]);
+      expect(turn2Snapshots.some((snap) => snap.sending)).toBe(false);
+
+      // Manual retry while still blocked also emits 0 sending: true flashes and 0 sends!
+      engine.retry();
+      await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+      expect(composerDelivered).toEqual(["Turn one"]);
+      expect(turn2Snapshots.some((snap) => snap.sending)).toBe(false);
+
+      // Exiting with empty message history builds fallback recap with ONLY ["Turn one"] (no Turn two duplicates)!
+      await engine.exit();
+      const summaries = getRoomVoiceCallSummaries(
+        target.tenantId,
+        target.roomId,
+      );
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]!.transcript.map((entry) => entry.text)).toEqual([
+        "Turn one",
+      ]);
+    } finally {
+      engine.dispose();
+      clearAllVoiceCallSummaries();
+      clearAllLocalQueuedPrompts();
+      window.localStorage.clear();
+    }
+  });
+
+  it("never lets a delayed Room A dictation send pollute Room B fallback summary after switchingToMeeting or exit timeout (R8 P1-1)", async () => {
+    for (const exitKind of ["switching_to_meeting", "exit_timeout"] as const) {
+      window.localStorage.clear();
+      clearAllLocalQueuedPrompts();
+      clearAllVoiceCallSummaries();
+      sender.sendVoiceTurnToRoom.mockClear();
+
+      if (exitKind === "exit_timeout") {
+        vi.useFakeTimers();
+      }
+
+      let resolveRoomAPost!: () => void;
+      sender.sendVoiceTurnToRoom.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRoomAPost = resolve;
+          }),
+      );
+
+      const queryClient = new QueryClient();
+      const targetA = {
+        ...target,
+        roomId: `room-a-${exitKind}`,
+        roomName: "Room A",
+      };
+      const targetB = {
+        ...target,
+        roomId: `room-b-${exitKind}`,
+        roomName: "Room B",
+      };
+      queryClient.setQueryData(
+        roomMessagesQueryKey(targetA.tenantId, targetA.roomId),
+        { pageParams: [undefined], pages: [{ items: [] }] },
+      );
+      queryClient.setQueryData(
+        roomMessagesQueryKey(targetB.tenantId, targetB.roomId),
+        { pageParams: [undefined], pages: [{ items: [] }] },
+      );
+
+      let session: VoiceModeSession | undefined;
+      const engine = createVoiceModeSessionEngine({
+        bindings: new Map(),
+        deps: () => ({
+          hardware: null,
+          queryClient,
+          runtime: {
+            client: {},
+            composition: { kind: "plain" },
+          } as unknown as TeamHubRuntime,
+        }),
+        publish: (next) => {
+          session = next;
+        },
+        publishLevel: vi.fn(),
+      });
+
+      try {
+        engine.start(targetA, prefix, { dictation: true, live: false });
+        await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+        // Send a turn in Room A whose POST hangs.
+        dictation.opened!.receive({
+          endOffsetMs: 1,
+          id: `turn-only-a-${exitKind}`,
+          kind: "turn",
+          text: "Only A",
+        });
+        await vi.waitFor(() =>
+          expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1),
+        );
+
+        // Exit Room A via switchingToMeeting OR exit ceiling timeout while Room A POST is still pending!
+        if (exitKind === "switching_to_meeting") {
+          await engine.exit({ switchingToMeeting: true });
+        } else {
+          const exiting = engine.exit();
+          await vi.advanceTimersByTimeAsync(voiceModeExitCeilingMs + 100);
+          await exiting;
+        }
+        expect(session).toBeUndefined();
+
+        // Start a brand-new silent dictation session in Room B.
+        engine.start(targetB, prefix, { dictation: true, live: false });
+        await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+        // Now Room A's delayed POST finally settles while Room B is active!
+        resolveRoomAPost();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Exit Room B without speaking anything -> Room B fallback summary MUST stay empty (0 summaries)!
+        await engine.exit();
+        expect(
+          getRoomVoiceCallSummaries(targetB.tenantId, targetB.roomId),
+        ).toEqual([]);
+      } finally {
+        engine.dispose();
+        vi.useRealTimers();
+        clearAllVoiceCallSummaries();
+        clearAllLocalQueuedPrompts();
+        window.localStorage.clear();
+      }
     }
   });
 });

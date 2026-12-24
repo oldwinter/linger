@@ -709,7 +709,146 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Point & Chat tuning lived in generic shortcut settings without interactive preview or sensitive-app exclusions, and region-scoped web automations required manual setup.",
   node_point_chat_shield_region_auto_v012_after:
     "Preview and customize Point & Chat actions with 4-layer sensitive-app exclusions, configure selected-region web automations directly, and review local profile cards clearly.",
+
+  // v0.13.0 Shipped Milestones
+  node_multimodal_hub_hardware_fit_v013_title:
+    "Multimodal Models Hub, Hardware-Fit Filter & Gateway Timings",
+  node_multimodal_hub_hardware_fit_v013_summary:
+    "Opens custom local model onboarding with a multi-modality Hub, VAD card, memory pool breakdown, one-click hardware-fit filtering, inline quant switching, dedicated engine logs, BYOK custom aliases, and gateway latency timings.",
+  node_multimodal_hub_hardware_fit_v013_before:
+    "Picking quantization sizes for local hardware, onboarding custom multimodal weights, inspecting engine logs, and diagnosing gateway latencies required trial-and-error across multiple tools.",
+  node_multimodal_hub_hardware_fit_v013_after:
+    "Filter models tailored to your machine in one click, switch quantizations inline, monitor memory pools and engine logs directly, and trace unified gateway timings with custom BYOK aliases.",
+
+  node_dsh_extensions_bridge_streaming_v013_title:
+    "DeepSeek Harness Extensions & Streaming Bridge",
+  node_dsh_extensions_bridge_streaming_v013_summary:
+    "Adds visual DeepSeek Harness (dsh) plugin management inside Settings › Extensions plus a built-in bridge plugin delivering token-by-token streaming replies and strict read-only Look Around, alongside hardened Codex skill catalog projection.",
+  node_dsh_extensions_bridge_streaming_v013_before:
+    "DeepSeek Harness runs lacked streaming reply bridges, strict read-only sweep verification, and a visual Settings surface for installing and toggling plugins.",
+  node_dsh_extensions_bridge_streaming_v013_after:
+    "Install, toggle, and audit DeepSeek extensions visually in Settings › Extensions while the built-in bridge streams replies token by token with verified read-only boundaries.",
+
+  node_cua_human_takeover_guard_v013_title:
+    "Human-Takeover CUA Guard & Seamless Upgrade Continuity",
+  node_cua_human_takeover_guard_v013_summary:
+    "Automatically pauses Computer Use the instant mouse or keyboard input is detected and smoothly resumes 3 seconds after input stops, paired with lossless pre-v0.12.0 context adoption after upgrades.",
+  node_cua_human_takeover_guard_v013_before:
+    "Moving the pointer or typing while an Agent operated the desktop risked fighting for control, and upgrading across instances could surface context ownership conflicts.",
+  node_cua_human_takeover_guard_v013_after:
+    "Touch your mouse or keyboard anytime to reclaim instant control with calm 3-second auto-resume, while upgraded assistants continue conversations cleanly without losing strict instance isolation.",
+
+  node_markdown_inline_preview_editor_v013_title:
+    "Inline Markdown Preview Editing & Properties Table",
+  node_markdown_inline_preview_editor_v013_summary:
+    "Brings WYSIWYG inline editing and a structured properties table straight into local Markdown previews without switching back to raw source, alongside reliable manual HTML preview refreshes.",
+  node_markdown_inline_preview_editor_v013_before:
+    "Tweaking a paragraph or frontmatter property inside a local Markdown preview required toggling back to raw source mode, and refreshed HTML previews could retain stale expiry banners.",
+  node_markdown_inline_preview_editor_v013_after:
+    "Edit body text and document properties directly inside the rendered preview surface and refresh HTML previews cleanly without stale notices.",
+
+  node_single_reply_read_aloud_atlas_v013_title:
+    "Single-Reply Read Aloud, v0.12.0 Film & Chat Polish",
+  node_single_reply_read_aloud_atlas_v013_summary:
+    "Adds local-first one-click read aloud per assistant reply with a compact playback bar, publishes the v0.12.0 Evolution Atlas release film with semantic minor-series matching, and resolves Briefing return, slash-skill filtering, and localization rough edges.",
+  node_single_reply_read_aloud_atlas_v013_before:
+    "Listening to a single assistant reply required launching a full voice session, and double-digit minor versions could falsely highlight v0.1.0 on the Evolution Atlas spine.",
+  node_single_reply_read_aloud_atlas_v013_after:
+    "Tap once on any reply to listen with local-first speech and a compact bar, watch the published v0.12.0 Atlas film, and enjoy semantic spine ticks plus smoother Briefing, Skill, and Live Center polish.",
 });
+
+// New milestones live in the fork catalog, separate from the original atlas namespace.
+export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
+  node_model_storage_v014_title: "Move models and use Trash",
+  node_model_storage_v014_summary:
+    "Move the models folder to a different drive from the desktop app. LingerX checks the copies before switching locations.",
+  node_model_storage_v014_before:
+    "Moving a large model collection meant managing files by hand. Removing a model could delete its files permanently.",
+  node_model_storage_v014_after:
+    "Removing a model on this computer tries the system Trash by default. On Windows or if Trash is unavailable, it stops. Permanent deletion requires a separate choice.",
+  node_model_recovery_v014_title: "Reload after an unexpected exit",
+  node_model_recovery_v014_summary:
+    "LingerX can reload a previously running model after a temporary failure. An interrupted reply still needs a new request.",
+  node_model_recovery_v014_before:
+    "Even a brief interruption could leave you needing to reload the model yourself.",
+  node_model_recovery_v014_after:
+    "By default, LingerX tries up to three times in ten minutes. It skips retries if you unloaded the model, memory ran out or a model file is missing.",
+  node_chat_controls_v014_title: "Read replies at your own pace",
+  node_chat_controls_v014_summary:
+    "Follow the latest line of a reply or stay at your question and read from the top.",
+  node_chat_controls_v014_before:
+    "As a reply grew, the first lines could scroll out of view before you finished reading them.",
+  node_chat_controls_v014_after:
+    "Switch scrolling modes in chat and drag the message box to resize it. Supported direct chats also let you change thinking effort here.",
+  node_offline_math_v014_title: "Offline math in messages",
+  node_offline_math_v014_summary:
+    "Read equations alongside the explanation, even without internet access.",
+  node_offline_math_v014_before:
+    "Fractions and other expressions could appear as raw formatting instructions in the middle of a reply.",
+  node_offline_math_v014_after:
+    "Inline and display equations render locally. Examples in code blocks stay as written.",
+  node_codex_follow_up_v014_title: "Follow up after a Codex update",
+  node_codex_follow_up_v014_summary:
+    "LingerX checks for the new Codex installation even when another task is running.",
+  node_codex_follow_up_v014_before:
+    "If an update changed where Codex launched from, a follow-up could fail while LingerX waited for other work to finish.",
+  node_codex_follow_up_v014_after:
+    "The current turn keeps running. Once the new location is verified, your next message can use it.",
+  node_mobile_outbox_v014_title: "Keep unsent messages queued",
+  node_mobile_outbox_v014_summary:
+    "On Android, a connection change stops the old connection from sending the next queued message.",
+  node_mobile_outbox_v014_before:
+    "If the network dropped mid-queue, the old connection could still try to send the next message.",
+  node_mobile_outbox_v014_after:
+    "Messages that have yet to be sent keep their place and their remaining retries, even after a quick reconnect.",
+  node_prompt_history_v014_title: "Find an earlier question",
+  node_prompt_history_v014_summary:
+    "Jump back to a question in a long chat and return to where you were reading.",
+  node_prompt_history_v014_before:
+    "Scrolling up to check an answer made it easy to lose your place.",
+  node_prompt_history_v014_after:
+    "Once a chat has at least three prompts, open Prompt history, filter by a word you remember and select a question.",
+  node_draft_templates_v014_title: "Start with a template",
+  node_draft_templates_v014_summary:
+    "Type / in the message box and choose Templates to insert a draft.",
+  node_draft_templates_v014_before:
+    "Asking for an email, a checklist or a comparison meant writing out the instructions each time.",
+  node_draft_templates_v014_after:
+    "Type to fill the first blank, then edit the draft. Your assistant only gets it when you send it.",
+  node_favorite_models_v014_title: "Keep favorite models handy",
+  node_favorite_models_v014_summary:
+    "Search the model list in chat, pin favorites and put them in your preferred order.",
+  node_favorite_models_v014_before:
+    "Finding a model could mean scrolling through the same long list every time.",
+  node_favorite_models_v014_after:
+    "Drag favorites to reorder them without switching models. The order stays on this device for your account and workspace.",
+  node_paused_follow_ups_v014_title: "Review paused follow-ups",
+  node_paused_follow_ups_v014_summary:
+    "When a reply fails, queued follow-ups pause so you can check or edit them.",
+  node_paused_follow_ups_v014_before:
+    "Your next question could go out before you got an answer to the previous one.",
+  node_paused_follow_ups_v014_after:
+    "For supported failures, switch models in chat. If LingerX can identify the original question, you can resend it too. Older tabs respect withdrawals.",
+  node_mobile_requests_v014_title: "Review requests on your phone",
+  node_mobile_requests_v014_summary:
+    "See which requests need your attention and which bot sent them.",
+  node_mobile_requests_v014_before:
+    "Finding the context for a request could take a search through several conversations.",
+  node_mobile_requests_v014_after:
+    "Open the original conversation from a pending request and read what led up to it before deciding.",
+  node_mobile_workspace_v014_title: "Keep workspaces separate on mobile",
+  node_mobile_workspace_v014_summary:
+    "After you switch computers or accounts, the app checks the workspace before reading cached data or sending queued messages.",
+  node_mobile_workspace_v014_before:
+    "A computer address alone could mix up messages and files when two accounts used the same computer.",
+  node_mobile_workspace_v014_after:
+    "Attachments and screenshots stay with their workspace. Late results from the previous workspace cannot update the one you switched to.",
+});
+
+const nodeMessages: Record<string, Message<string>> = {
+  ...evolutionAtlasMessages,
+  ...atlasMilestoneMessages,
+};
 
 export type EvolutionAtlasMessageMap = typeof evolutionAtlasMessages;
 export type EvolutionAtlasMessageKey = keyof EvolutionAtlasMessageMap;
@@ -791,14 +930,10 @@ export interface NodeMessageGroup {
 
 export function getNodeMessages(nodeId: string): NodeMessageGroup {
   const prefix = nodeKeyPrefix(nodeId);
-  const map = evolutionAtlasMessages as unknown as Record<
-    string,
-    Message<string>
-  >;
   return {
-    title: map[`${prefix}_title`]!,
-    summary: map[`${prefix}_summary`]!,
-    before: map[`${prefix}_before`]!,
-    after: map[`${prefix}_after`]!,
+    title: nodeMessages[`${prefix}_title`]!,
+    summary: nodeMessages[`${prefix}_summary`]!,
+    before: nodeMessages[`${prefix}_before`]!,
+    after: nodeMessages[`${prefix}_after`]!,
   };
 }

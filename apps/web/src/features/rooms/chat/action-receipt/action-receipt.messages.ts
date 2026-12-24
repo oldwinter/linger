@@ -1,5 +1,21 @@
 import { defineMessages } from "@/i18n/messages";
 
+export const receiptNetworkMessages = defineMessages("receiptNetwork", {
+  label: "Network activity",
+  proxySummary: "Destination unknown",
+  unknown: "The destination is unknown.",
+  otherUnknown: "Another destination is unknown.",
+  received: "Received {traffic}",
+  receivedUnknown: "Received {traffic} · Route unknown",
+  hosts: "Hosts: {hosts}",
+  proxyObserved: "The local proxy's final destination is unknown.",
+  proxyDetails:
+    "{sent} reached the local proxy. The final destination is unknown.",
+  proxyEstimate:
+    "About {sent} reached the local proxy. The final destination is unknown.",
+  confirmed: "Confirmed outbound {traffic}",
+});
+
 /**
  * Beginner-friendly copy for the tail-of-message Semantic Action Receipt
  * linked to LingerX Network Activity monitoring.

@@ -176,7 +176,7 @@ func TestRoutineColdStart(t *testing.T) {
 	if !ok || profile.TenantID != srv.TenantID {
 		t.Fatal("missing persisted tenant")
 	}
-	if err := rt.cfgStore.SaveSecret(profile.ID, srv.ValidToken); err != nil {
+	if err := rt.cfgStore.SaveSecret(profile.ID, "fixture"); err != nil {
 		t.Fatal(err)
 	}
 	rt.store.SetOnline(false)
@@ -302,6 +302,7 @@ func TestRoutineRecoveredColdStart(t *testing.T) {
 		}
 		defer srv.Close()
 		defer rt.Stop()
+		srv.ValidToken = "fixture"
 		var me atomic.Int32
 		srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
 			switch r.URL.Path {

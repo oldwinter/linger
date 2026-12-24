@@ -240,7 +240,7 @@ describe("MessageComposer multiplayer @ mentions", () => {
     fireEvent.change(editor, {
       target: { value: "/remote", selectionStart: 7, selectionEnd: 7 },
     });
-    const remoteSkillOption = screen.getByRole("option", {
+    const remoteSkillOption = await screen.findByRole("option", {
       name: /\/remote-deploy/i,
     });
     fireEvent.click(remoteSkillOption);

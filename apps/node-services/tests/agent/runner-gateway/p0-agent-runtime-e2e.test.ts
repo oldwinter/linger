@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import {
   copyFile,
   cp,
@@ -12,9 +12,13 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 
 import { afterAll, afterEach, describe, expect, it } from "vitest";
+
+import {
+  cleanupP0DaemonBuild,
+  ensureP0DaemonBinaries,
+} from "./p0-daemon-build.js";
 
 import { composeContextFeatures } from "../../../src/agent/agent-features/compose.js";
 import type { FeatureContext } from "../../../src/agent/agent-features/contracts.js";
@@ -39,72 +43,17 @@ import {
   testRegistryOf,
 } from "../test-support/runner-gateway.js";
 
-const execFileAsync = promisify(execFile);
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
-let buildRoot: string | undefined;
-let builds:
-  | Promise<{ readonly daemon: string; readonly cli: string }>
-  | undefined;
-
 afterAll(async () => {
-  await builds?.catch(() => undefined);
-  if (buildRoot) {
-    const dir = buildRoot;
-    buildRoot = undefined;
-    await rm(dir, { recursive: true, force: true });
-  }
+  await cleanupP0DaemonBuild();
 });
 
-const buildOnce = (): Promise<{
-  readonly daemon: string;
-  readonly cli: string;
-}> =>
-  (builds ??= (async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "linger-p0-e2e-build-"));
-    buildRoot = root;
-    const daemon = path.join(root, "linger-computer-daemon");
-    const cli = path.join(root, "cli");
-    const goEnv: NodeJS.ProcessEnv = { ...process.env, CGO_ENABLED: "0" };
-    // Avoid host GOROOT/PATH toolchain mismatch when Go downloads or switches toolchains.
-    delete goEnv.GOROOT;
-    const results = await Promise.allSettled([
-      execFileAsync(
-        "go",
-        [
-          "build",
-          "-trimpath",
-          "-tags=linger_daemon_fixture",
-          "-o",
-          daemon,
-          "./cmd/linger-computer-daemon",
-        ],
-        {
-          cwd: path.resolve(process.cwd(), "../computer/local-daemon"),
-          env: goEnv,
-          timeout: 90_000,
-        },
-      ),
-      execFileAsync(
-        process.execPath,
-        [
-          path.resolve(process.cwd(), "../teamhub-cli/scripts/build-cli.mjs"),
-          "--outdir",
-          cli,
-        ],
-        { timeout: 30_000 },
-      ),
-    ]);
-    const failed = results.find(
-      (result): result is PromiseRejectedResult => result.status === "rejected",
-    );
-    if (failed) throw failed.reason;
-    return { daemon, cli };
-  })());
+const buildOnce = ensureP0DaemonBinaries;
 
 const processTest =
   process.env.LINGER_GO_LOCAL_DAEMON_TEST === "1" ? it : it.skip;

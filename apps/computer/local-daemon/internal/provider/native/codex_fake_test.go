@@ -188,6 +188,13 @@ func (s *codexFakeServer) handle(line []byte) (int, bool) {
 	case "thread/resume":
 		switch {
 		case s.keyringBlocks():
+		case s.modes["missing_resume_provider"]:
+			s.send(map[string]any{"id": request.ID, "error": map[string]any{
+				"code": -32600, "message": "Restore the provider",
+				"data": map[string]any{"type": "modelProviderNotConfigured", "modelProvider": "synthetic"},
+			}})
+		case s.modes["exit_on_resume"]:
+			return 17, true
 		case s.modes["reject_resume"]:
 			s.reject(request.ID, -32600, "no rollout found for thread id "+request.Params["threadId"].(string))
 		case s.modes["other_thread"]:

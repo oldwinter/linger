@@ -35,11 +35,13 @@ import {
   type VaultMirrorSettingsPatchRequest,
 } from "@/features/teamhub/teamhub-vault-mirror-client";
 import { parseValidRecoveryTriggerParam } from "@/features/wiki/clarity-lingerx/dream-curation-model";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { RecoveryTimelinePanel } from "./recovery-timeline-panel";
 import { VaultMirrorBrowser } from "./vault-mirror-browser";
+import { vaultMirrorHeaderMessages as header } from "./vault-mirror-header.messages";
 import { vaultRecoveryMessages as m } from "./vault-recovery.messages";
 import {
   useCreateRecoverySnapshotMutation,
@@ -176,6 +178,10 @@ export function VaultRecoveryPage({
   const restoreMutation = useRestoreRecoverySnapshotMutation(client, tenantId);
 
   const status = treeQuery.data?.status;
+  const localMirrorPath = treeQuery.isError
+    ? undefined
+    : status?.local_mirror_path;
+  const mirrorUnavailable = activeTab === "mirror" && treeQuery.isLoadingError;
   const entries = useMemo(
     () =>
       Array.isArray(treeQuery.data?.entries)
@@ -249,9 +255,9 @@ export function VaultRecoveryPage({
   }
 
   async function handleOpenFolder() {
-    if (!desktopBridge) return;
+    if (!desktopBridge || !localMirrorPath) return;
     setErrorText(null);
-    const res = await desktopBridge.openFolder(status?.local_mirror_path);
+    const res = await desktopBridge.openFolder(localMirrorPath);
     if (!res.ok) {
       setErrorText(
         t(m.desktopActionFailed, { detail: res.message ?? res.code }),
@@ -260,9 +266,9 @@ export function VaultRecoveryPage({
   }
 
   async function handleOpenInObsidian() {
-    if (!desktopBridge || !status?.local_mirror_path) return;
+    if (!desktopBridge || !localMirrorPath) return;
     setErrorText(null);
-    const res = await desktopBridge.openInObsidian(status.local_mirror_path);
+    const res = await desktopBridge.openInObsidian(localMirrorPath);
     if (!res.ok) {
       setErrorText(
         t(m.desktopActionFailed, { detail: res.message ?? res.code }),
@@ -271,10 +277,10 @@ export function VaultRecoveryPage({
   }
 
   async function handleRevealFile(relativePath: string) {
-    if (!desktopBridge || !status?.local_mirror_path) return;
+    if (!desktopBridge || !localMirrorPath) return;
     setErrorText(null);
     const res = await desktopBridge.revealPath(
-      joinLocalPath(status.local_mirror_path, relativePath),
+      joinLocalPath(localMirrorPath, relativePath),
     );
     if (!res.ok) {
       setErrorText(
@@ -284,9 +290,9 @@ export function VaultRecoveryPage({
   }
 
   async function handleCopyPath() {
-    if (!status?.local_mirror_path || typeof navigator === "undefined") return;
+    if (!localMirrorPath || typeof navigator === "undefined") return;
     try {
-      await navigator.clipboard.writeText(status.local_mirror_path);
+      await navigator.clipboard.writeText(localMirrorPath);
       setNotice(t(m.pathCopied));
     } catch (error) {
       setErrorText(errorMessage(error));
@@ -450,9 +456,7 @@ export function VaultRecoveryPage({
         ? t(m.openInExplorer)
         : t(m.openFolder);
 
-  const canOpenDesktopFolder = Boolean(
-    desktopBridge && status?.local_mirror_path,
-  );
+  const canOpenDesktopFolder = Boolean(desktopBridge && localMirrorPath);
 
   return (
     <main className="mx-auto w-full max-w-5xl space-y-5 pb-12">
@@ -484,9 +488,11 @@ export function VaultRecoveryPage({
             className="flex w-full min-w-0 max-w-full flex-wrap items-center gap-2"
             data-testid="vault-recovery-header-actions"
           >
-            {canOpenDesktopFolder ? (
+            {/* The bridge determines the layout. The path only enables actions. */}
+            {desktopBridge ? (
               <>
                 <Button
+                  disabled={!canOpenDesktopFolder}
                   onClick={() => void handleOpenFolder()}
                   size="compact"
                   tone="primary"
@@ -495,6 +501,7 @@ export function VaultRecoveryPage({
                   {openFolderLabel}
                 </Button>
                 <Button
+                  disabled={!canOpenDesktopFolder}
                   onClick={() => void handleOpenInObsidian()}
                   size="compact"
                   tone="secondary"
@@ -502,34 +509,30 @@ export function VaultRecoveryPage({
                   <Icon icon={ArrowUpRight01Icon} size={14} />
                   {t(m.openInObsidian)}
                 </Button>
-                <Button
-                  onClick={() => void handleCopyPath()}
-                  size="compact"
-                  tone="secondary"
-                >
-                  <Icon icon={Copy01Icon} size={14} />
-                  {t(m.copyPath)}
-                </Button>
               </>
-            ) : (
-              <Button
-                loading={downloadingZip}
-                onClick={() => void handleDownloadZip()}
-                size="compact"
-                tone="primary"
-              >
+            ) : null}
+            <Button
+              loading={downloadingZip}
+              onClick={() => void handleDownloadZip()}
+              size="compact"
+              tone={desktopBridge ? "secondary" : "primary"}
+            >
+              {!downloadingZip ? (
                 <Icon icon={Download01Icon} size={14} />
-                {t(m.downloadZip)}
-              </Button>
-            )}
+              ) : null}
+              {t(m.downloadZip)}
+            </Button>
             <Button
               loading={syncMutation.isPending}
               onClick={() => void handleSyncNow()}
               size="compact"
+              title={syncMutation.isPending ? t(m.syncing) : undefined}
               tone="secondary"
             >
-              <Icon icon={RefreshIcon} size={14} />
-              {syncMutation.isPending ? t(m.syncing) : t(m.syncNow)}
+              {!syncMutation.isPending ? (
+                <Icon icon={RefreshIcon} size={14} />
+              ) : null}
+              {t(m.syncNow)}
             </Button>
             <Button
               onClick={() => setCreateDialogOpen(true)}
@@ -543,12 +546,12 @@ export function VaultRecoveryPage({
         </div>
 
         {/* Local Path Strip or Web-Only Notice */}
-        {status?.local_mirror_path ? (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs">
-            <span className="truncate font-mono text-[11.5px] text-app-ink">
-              {status.local_mirror_path}
-            </span>
-            {!canOpenDesktopFolder ? (
+        <div className="mt-3 flex items-center gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-app-muted">
+          {localMirrorPath ? (
+            <>
+              <span className="flex-1 truncate font-mono text-[11.5px] text-app-ink">
+                {localMirrorPath}
+              </span>
               <Button
                 onClick={() => void handleCopyPath()}
                 size="compact"
@@ -557,13 +560,31 @@ export function VaultRecoveryPage({
                 <Icon icon={Copy01Icon} size={13} />
                 {t(m.copyPath)}
               </Button>
-            ) : null}
-          </div>
-        ) : status && !status.is_local_installation ? (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-app-muted">
-            <span>{t(m.webReadOnlyNotice)}</span>
-          </div>
-        ) : null}
+            </>
+          ) : treeQuery.isError ? (
+            <>
+              <Button
+                loading={treeQuery.isFetching}
+                onClick={() => void treeQuery.refetch()}
+                size="compact"
+              >
+                {t(commonMessages.retry)}
+              </Button>
+              <span role="alert">{t(header.loadFailed)}</span>
+            </>
+          ) : (
+            <span
+              className="flex min-h-7 items-center max-md:min-h-11 pointer-coarse:min-h-11"
+              role="status"
+            >
+              {treeQuery.isPending
+                ? t(header.loading)
+                : status && !status.is_local_installation
+                  ? t(m.webReadOnlyNotice)
+                  : t(header.pathUnavailable)}
+            </span>
+          )}
+        </div>
 
         {/* Live Status Strip */}
         {status ? (
@@ -591,19 +612,19 @@ export function VaultRecoveryPage({
             ) : (
               <StatusPill tone="success">{t(m.statNoPendingEdits)}</StatusPill>
             )}
-            {canOpenDesktopFolder ? (
-              <Button
-                loading={downloadingZip}
-                onClick={() => void handleDownloadZip()}
-                size="compact"
-                tone="ghost"
-              >
-                <Icon icon={Download01Icon} size={13} />
-                {t(m.downloadZip)}
-              </Button>
-            ) : null}
           </div>
-        ) : null}
+        ) : (
+          <div
+            className={cn(
+              "mt-3 flex flex-wrap gap-2",
+              !treeQuery.isPending && "invisible",
+            )}
+          >
+            <Skeleton className="h-[22px] w-40" />
+            <Skeleton className="h-[22px] w-36" />
+            <Skeleton className="h-[22px] w-28" />
+          </div>
+        )}
       </header>
 
       {/* Reversible 1-Click Undo Rollback Banner */}
@@ -685,7 +706,7 @@ export function VaultRecoveryPage({
         <div className="space-y-3">
           <Skeleton className="h-48 w-full rounded-xl" />
         </div>
-      ) : activeTab === "mirror" ? (
+      ) : mirrorUnavailable ? null : activeTab === "mirror" ? (
         <VaultMirrorBrowser
           applyPending={applyMutation.isPending}
           blockedSecrets={blockedSecrets}
@@ -694,7 +715,7 @@ export function VaultRecoveryPage({
           discardPending={discardMutation.isPending}
           entries={entries}
           isExpert={isExpert}
-          localMirrorPath={status?.local_mirror_path}
+          localMirrorPath={localMirrorPath}
           onApply={handleApplyEdit}
           onDiscard={handleDiscardEdit}
           onRevealFile={(rel) => void handleRevealFile(rel)}

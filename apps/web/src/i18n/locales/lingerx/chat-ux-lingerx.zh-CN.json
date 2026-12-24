@@ -1,0 +1,27 @@
+{
+  "chatUxLingerx": {
+    "thinkingQuickTriggerAria": "思考强度：{effort}。切换思考强度",
+    "thinkingQuickTriggerTooltip": "思考强度：{effort}",
+    "thinkingPopoverHeading": "思考强度",
+    "thinkingDefaultBadge": "默认",
+    "thinkingSaving": "正在切换思考强度…",
+    "thinkingSaveFailed": "无法更新思考强度。",
+    "thinkingUpdateFailedRestored": "无法更新思考强度，已恢复为{effort}。",
+    "thinkingBusyHint": "等待当前 Agent 完成后再切换思考强度。",
+    "thinkingWorkspaceGrantInvalidHint": "当前工作区授权已失效或变更，请先前往完整运行设置重新授权后再切换思考强度。",
+    "thinkingOpenFullSettings": "完整运行设置…",
+    "streamingScrollSettingLabel": "流式回复滚动",
+    "streamingScrollSettingDescription": "选择流式回复到达时自动跟随底部，或停留在你的提问开头方便从头阅读。",
+    "streamingScrollFollowBottom": "跟随底部",
+    "streamingScrollStayAtPrompt": "停在问题开头",
+    "streamingScrollFollowBottomShort": "跟随底部",
+    "streamingScrollStayAtPromptShort": "停在开头",
+    "streamingScrollToggleAria": "流式回复滚动：{current}。点击切换为{next}。",
+    "streamingScrollToggleTooltip": "流式回复滚动：{current}（点击切换为{next}）",
+    "streamingScrollSwitchedToast": "流式回复滚动已切换为{mode}。",
+    "resizeComposerAria": "调整输入框高度",
+    "resizeComposerHint": "拖拽调整输入框高度",
+    "resizeComposerResetHint": "拖拽调整输入框高度 · 双击恢复自动高度",
+    "browserPreferenceLabel": "对话流式滚动与输入框高度"
+  }
+}

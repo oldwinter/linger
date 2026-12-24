@@ -385,12 +385,23 @@ func TestRoutineTenantAuthority(t *testing.T) {
 		t.Error("an unavailable tenant lookup cleared the last verified tenant")
 	}
 	for _, tc := range []struct {
-		step   int32
-		tenant string
-		rows   int
-	}{{2, "", 0}, {0, "ten_1", 1}, {3, "", 0}} {
+		step    int32
+		tenant  string
+		rows    int
+		wantErr bool
+	}{{2, "", 0, false}, {0, "ten_1", 1, false}, {3, "", 0, true}} {
 		step.Store(tc.step)
-		if err := f.store.RefreshActiveHost(t.Context()); err != nil {
+		err := f.store.RefreshActiveHost(t.Context())
+		if tc.wantErr && err == nil {
+			t.Fatalf("step %d: expected tenant access error", tc.step)
+		}
+		if tc.step == 3 {
+			var apiErr *api.APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+				t.Fatalf("step %d: got %T %v, want HTTP 403 APIError", tc.step, err, err)
+			}
+		}
+		if !tc.wantErr && err != nil {
 			t.Fatal(err)
 		}
 		host, _ = f.store.cfg.ActiveHost()

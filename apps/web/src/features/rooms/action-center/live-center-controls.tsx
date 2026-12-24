@@ -6,12 +6,14 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import type {
+  CSSProperties,
   Dispatch,
   KeyboardEvent as ReactKeyboardEvent,
   RefObject,
   SetStateAction,
 } from "react";
-import { useRef } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -69,8 +71,92 @@ export const FILTER_KIND_OPTIONS: readonly {
   { id: "terminals", label: m.filterTypeTerminals },
 ];
 
+interface FilterPopoverLayout {
+  readonly left: number;
+  readonly maxHeight: number;
+  readonly portalHost: HTMLElement | null;
+  readonly top: number;
+  readonly width: number;
+}
+
+const FILTER_POPOVER_WIDTH_PX = 256;
+const FILTER_POPOVER_GAP_PX = 6;
+const FILTER_POPOVER_MARGIN_PX = 8;
+const FILTER_POPOVER_MIN_BELOW_PX = 220;
+
+function computeFilterPopoverLayout(
+  anchor: HTMLElement | null,
+): FilterPopoverLayout {
+  const portalHost =
+    typeof document === "undefined"
+      ? null
+      : (anchor?.closest<HTMLElement>("dialog[open]") ?? document.body);
+  const viewportWidth =
+    typeof window === "undefined" ? 1280 : window.innerWidth || 1280;
+  const viewportHeight =
+    typeof window === "undefined" ? 800 : window.innerHeight || 800;
+  const width = Math.min(
+    FILTER_POPOVER_WIDTH_PX,
+    Math.max(200, viewportWidth - FILTER_POPOVER_MARGIN_PX * 2),
+  );
+  const rect = anchor?.getBoundingClientRect();
+  const hasAnchorRect = Boolean(
+    rect &&
+    (rect.width > 0 || rect.height > 0 || rect.right > 0 || rect.bottom > 0),
+  );
+  if (!rect || !hasAnchorRect) {
+    return {
+      left: FILTER_POPOVER_MARGIN_PX,
+      maxHeight: Math.round(viewportHeight * 0.7),
+      portalHost,
+      top: 48,
+      width,
+    };
+  }
+  const left = Math.round(
+    Math.max(
+      FILTER_POPOVER_MARGIN_PX,
+      Math.min(
+        rect.right - width,
+        viewportWidth - width - FILTER_POPOVER_MARGIN_PX,
+      ),
+    ),
+  );
+  const spaceBelow =
+    viewportHeight -
+    rect.bottom -
+    FILTER_POPOVER_GAP_PX -
+    FILTER_POPOVER_MARGIN_PX;
+  const spaceAbove =
+    rect.top - FILTER_POPOVER_GAP_PX - FILTER_POPOVER_MARGIN_PX;
+  const maxAllowed = Math.round(viewportHeight * 0.7);
+  if (spaceBelow >= FILTER_POPOVER_MIN_BELOW_PX || spaceBelow >= spaceAbove) {
+    return {
+      left,
+      maxHeight: Math.max(160, Math.min(maxAllowed, Math.floor(spaceBelow))),
+      portalHost,
+      top: Math.round(rect.bottom + FILTER_POPOVER_GAP_PX),
+      width,
+    };
+  }
+  const maxHeight = Math.max(160, Math.min(maxAllowed, Math.floor(spaceAbove)));
+  return {
+    left,
+    maxHeight,
+    portalHost,
+    top: Math.round(
+      Math.max(
+        FILTER_POPOVER_MARGIN_PX,
+        rect.top - FILTER_POPOVER_GAP_PX - maxHeight,
+      ),
+    ),
+    width,
+  };
+}
+
 export function LiveCenterFilterPopover({
   agentOptions,
+  anchorRef,
   counts,
   filter,
   filterActive,
@@ -78,6 +164,7 @@ export function LiveCenterFilterPopover({
   setFilter,
 }: {
   agentOptions: readonly LiveCenterAgentOption[];
+  anchorRef?: RefObject<HTMLElement | null>;
   counts: {
     closed: number;
     inProgress: number;
@@ -92,6 +179,22 @@ export function LiveCenterFilterPopover({
   setFilter: Dispatch<SetStateAction<LiveCenterFilterState>>;
 }) {
   const { t } = useTranslation();
+  const [layout, setLayout] = useState<FilterPopoverLayout>(() =>
+    computeFilterPopoverLayout(null),
+  );
+
+  useLayoutEffect(() => {
+    const update = () => {
+      setLayout(computeFilterPopoverLayout(anchorRef?.current ?? null));
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [anchorRef]);
 
   const statusCount = (id: AgentSidebarStatusFilter) => {
     switch (id) {
@@ -110,13 +213,23 @@ export function LiveCenterFilterPopover({
     }
   };
 
-  return (
+  if (!layout.portalHost) return null;
+
+  const style: CSSProperties = {
+    left: `${layout.left}px`,
+    maxHeight: `${layout.maxHeight}px`,
+    top: `${layout.top}px`,
+    width: `${layout.width}px`,
+  };
+
+  return createPortal(
     <div
       aria-label={t(m.filterButton)}
-      className="workspace-scrollbar absolute top-full right-0 z-50 mt-1.5 max-h-[70vh] w-64 overflow-y-auto rounded-xl border border-border bg-popover p-2.5 shadow-lg"
+      className="workspace-scrollbar fixed z-50 overflow-y-auto rounded-xl border border-border bg-popover p-2.5 shadow-lg"
       data-testid="live-center-filter-popover"
       ref={popoverRef}
       role="dialog"
+      style={style}
     >
       <p className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
         {t(tm.filterStatusHeading)}
@@ -286,7 +399,8 @@ export function LiveCenterFilterPopover({
           {t(tm.filterClearAll)}
         </button>
       ) : null}
-    </div>
+    </div>,
+    layout.portalHost,
   );
 }
 

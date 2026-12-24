@@ -13,13 +13,20 @@ public struct RoomContextTelemetrySheet: View {
 
     @Bindable public var store: LingerAppStore
     public let roomId: String
+    private let capturedWorkspace: WorkspaceLease?
 
     @State private var telemetry: RoomContextTelemetryResponseDTO?
     @State private var loading = true
 
-    public init(store: LingerAppStore, roomId: String) {
+    public init(store: LingerAppStore, roomId: String, workspace: WorkspaceLease? = nil) {
         self.store = store
         self.roomId = roomId
+        self.capturedWorkspace = workspace ?? store.currentWorkspace
+    }
+
+    private var activeWorkspace: WorkspaceLease? {
+        guard let capturedWorkspace, capturedWorkspace === store.currentWorkspace else { return nil }
+        return capturedWorkspace
     }
 
     public var body: some View {
@@ -86,9 +93,23 @@ public struct RoomContextTelemetrySheet: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task {
+            guard let workspace = activeWorkspace else {
+                dismiss()
+                return
+            }
             loading = true
-            telemetry = await store.fetchRoomContextTelemetry(roomId: roomId)
+            let result = await store.fetchRoomContextTelemetry(roomId: roomId, workspace: workspace)
+            guard workspace === store.currentWorkspace else {
+                dismiss()
+                return
+            }
+            telemetry = result
             loading = false
+        }
+        .onChange(of: store.currentWorkspace?.id) { _, _ in
+            if activeWorkspace == nil {
+                dismiss()
+            }
         }
     }
 }
@@ -102,6 +123,7 @@ public struct LocalJurySheet: View {
 
     @Bindable public var store: LingerAppStore
     public let roomId: String
+    private let capturedWorkspace: WorkspaceLease?
 
     @State private var topicDraft = ""
     @State private var guardStatus: JuryMemoryGuardStatusDTO?
@@ -109,9 +131,15 @@ public struct LocalJurySheet: View {
     @State private var running = false
     @State private var posting = false
 
-    public init(store: LingerAppStore, roomId: String) {
+    public init(store: LingerAppStore, roomId: String, workspace: WorkspaceLease? = nil) {
         self.store = store
         self.roomId = roomId
+        self.capturedWorkspace = workspace ?? store.currentWorkspace
+    }
+
+    private var activeWorkspace: WorkspaceLease? {
+        guard let capturedWorkspace, capturedWorkspace === store.currentWorkspace else { return nil }
+        return capturedWorkspace
     }
 
     public var body: some View {
@@ -153,9 +181,18 @@ public struct LocalJurySheet: View {
                             loading: running,
                             enabled: !running && !topicDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ) {
+                            guard let workspace = activeWorkspace else {
+                                dismiss()
+                                return
+                            }
                             Task {
                                 running = true
-                                debateResult = await store.runLocalJuryDebate(roomId: roomId, topic: topicDraft)
+                                let result = await store.runLocalJuryDebate(roomId: roomId, topic: topicDraft, workspace: workspace)
+                                guard workspace === store.currentWorkspace else {
+                                    dismiss()
+                                    return
+                                }
+                                debateResult = result
                                 running = false
                             }
                         }
@@ -197,9 +234,17 @@ public struct LocalJurySheet: View {
                                 loading: posting,
                                 enabled: !posting
                             ) {
+                                guard let workspace = activeWorkspace else {
+                                    dismiss()
+                                    return
+                                }
                                 Task {
                                     posting = true
-                                    let posted = await store.postLocalJuryVerdict(roomId: roomId, verdictCard: card)
+                                    let posted = await store.postLocalJuryVerdict(roomId: roomId, verdictCard: card, workspace: workspace)
+                                    guard workspace === store.currentWorkspace else {
+                                        dismiss()
+                                        return
+                                    }
                                     posting = false
                                     if posted { dismiss() }
                                 }
@@ -221,7 +266,21 @@ public struct LocalJurySheet: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task {
-            guardStatus = await store.fetchLocalJuryGuard()
+            guard let workspace = activeWorkspace else {
+                dismiss()
+                return
+            }
+            let status = await store.fetchLocalJuryGuard(workspace: workspace)
+            guard workspace === store.currentWorkspace else {
+                dismiss()
+                return
+            }
+            guardStatus = status
+        }
+        .onChange(of: store.currentWorkspace?.id) { _, _ in
+            if activeWorkspace == nil {
+                dismiss()
+            }
         }
     }
 }
@@ -235,14 +294,21 @@ public struct InstantReplaySheet: View {
 
     @Bindable public var store: LingerAppStore
     public let roomId: String
+    private let capturedWorkspace: WorkspaceLease?
 
     @State private var runResult: ReplayRunDTO?
     @State private var running = false
     @State private var errorText: String?
 
-    public init(store: LingerAppStore, roomId: String) {
+    public init(store: LingerAppStore, roomId: String, workspace: WorkspaceLease? = nil) {
         self.store = store
         self.roomId = roomId
+        self.capturedWorkspace = workspace ?? store.currentWorkspace
+    }
+
+    private var activeWorkspace: WorkspaceLease? {
+        guard let capturedWorkspace, capturedWorkspace === store.currentWorkspace else { return nil }
+        return capturedWorkspace
     }
 
     public var body: some View {
@@ -262,12 +328,25 @@ public struct InstantReplaySheet: View {
                         loading: running,
                         enabled: !running
                     ) {
+                        guard let workspace = activeWorkspace else {
+                            dismiss()
+                            return
+                        }
                         Task {
                             running = true
                             errorText = nil
                             do {
-                                runResult = try await store.settingsDepthController.runInstantReplayProjection()
+                                let result = try await store.runInstantReplayProjection(workspace: workspace)
+                                guard workspace === store.currentWorkspace else {
+                                    dismiss()
+                                    return
+                                }
+                                runResult = result
                             } catch {
+                                guard workspace === store.currentWorkspace else {
+                                    dismiss()
+                                    return
+                                }
                                 errorText = CoreErrorSanitizer.sanitize(error.localizedDescription) ?? error.localizedDescription
                             }
                             running = false
@@ -294,6 +373,10 @@ public struct InstantReplaySheet: View {
                                 label: TownL10n.string("common_copy", language: language),
                                 leadingIcon: .townLink
                             ) {
+                                guard activeWorkspace != nil else {
+                                    dismiss()
+                                    return
+                                }
                                 if let data = try? CoreBridgeCodec.encoder.encode(runResult),
                                    let json = String(data: data, encoding: .utf8)
                                 {
@@ -317,5 +400,10 @@ public struct InstantReplaySheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .onChange(of: store.currentWorkspace?.id) { _, _ in
+            if activeWorkspace == nil {
+                dismiss()
+            }
+        }
     }
 }

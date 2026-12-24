@@ -14,6 +14,7 @@ import {
 } from "@/features/rooms/action-center/action-center-events";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import milestonesZh from "@/i18n/locales/lingerx/atlas-milestones.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { EvolutionAtlasPage } from "./evolution-atlas-page";
@@ -89,7 +90,7 @@ describe("EvolutionAtlasPage", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders v0.12.0 Genesis telemetry with interactive v0.6.0–v0.12.0 ticks and starts with desktop inspector collapsed", () => {
+  it("renders v0.14.0 Genesis telemetry with interactive v0.6.0–v0.14.0 ticks and starts with desktop inspector collapsed", () => {
     expect(hasUnseenEvolutionPulse()).toBe(true);
 
     renderAtlas();
@@ -108,7 +109,7 @@ describe("EvolutionAtlasPage", () => {
     );
     expect(strip).toHaveTextContent(String(GENESIS_TELEMETRY.upstreamSyncs));
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      "v0.12.0 · NOW",
+      "v0.14.0 · NOW",
     );
 
     // Intermediate minor releases are never skipped and are keyboard-reachable buttons
@@ -121,6 +122,8 @@ describe("EvolutionAtlasPage", () => {
       "v0.10.0",
       "v0.11.0",
       "v0.12.0",
+      "v0.13.0",
+      "v0.14.0",
     ]) {
       const tick = screen.getByTestId(`evolution-spine-tick-${label}`);
       expect(tick).toHaveAttribute("role", "button");
@@ -220,7 +223,7 @@ describe("EvolutionAtlasPage", () => {
     ).toBe("collapsed");
   });
 
-  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0–v0.12.0", () => {
+  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0–v0.14.0", () => {
     renderAtlas();
 
     const desktopCraft = screen.getByTestId("epoch-section-desktop-craft");
@@ -301,6 +304,30 @@ describe("EvolutionAtlasPage", () => {
     fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.12.0"));
     expect(v12ScrollSpy).toHaveBeenCalled();
     expect(v12Node).toHaveAttribute("data-selected", "true");
+
+    const v13Node = screen.getByTestId(
+      "atlas-node-multimodal-hub-hardware-fit-v013",
+    );
+    const v13ScrollSpy = vi.fn();
+    v13Node.scrollIntoView = v13ScrollSpy;
+    Object.defineProperty(v13Node, "offsetParent", {
+      configurable: true,
+      get: () => document.body,
+    });
+
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.13.0"));
+    expect(v13ScrollSpy).toHaveBeenCalled();
+    expect(v13Node).toHaveAttribute("data-selected", "true");
+
+    const storage = screen.getByTestId("atlas-node-model-storage-v014");
+    storage.scrollIntoView = vi.fn();
+    Object.defineProperty(storage, "offsetParent", {
+      configurable: true,
+      get: () => document.body,
+    });
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.14.0"));
+    expect(storage.scrollIntoView).toHaveBeenCalled();
+    expect(storage).toHaveAttribute("data-selected", "true");
   });
 
   it("tracks dynamic running desktop and app-bundle versions on the genesis ruler and focuses the latest Era IV node for unmapped future versions (#1676)", async () => {
@@ -312,19 +339,19 @@ describe("EvolutionAtlasPage", () => {
     };
     const previous = win.lingerDesktop;
     win.lingerDesktop = {
-      version: "0.12.0",
+      version: "0.13.0",
       update: {
-        getInfo: vi.fn(async () => ({ appVersion: "0.13.0" })),
+        getInfo: vi.fn(async () => ({ appVersion: "0.15.0" })),
       },
     };
     try {
       renderAtlas();
       expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-        "v0.12.0 · NOW",
+        "v0.13.0 · NOW",
       );
       await vi.waitFor(() => {
         expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-          "v0.13.0 · NOW",
+          "v0.15.0 · NOW",
         );
       });
       expect(
@@ -336,11 +363,17 @@ describe("EvolutionAtlasPage", () => {
       expect(
         screen.getByTestId("evolution-spine-tick-v0.12.0"),
       ).toBeInTheDocument();
-
-      // Clicking unmapped future v0.13.0 tick falls back to latest Era IV milestone, never oldest v0.5.0
-      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.13.0"));
       expect(
-        screen.getByTestId("atlas-node-point-chat-shield-region-auto-v012"),
+        screen.getByTestId("evolution-spine-tick-v0.13.0"),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.getByTestId("evolution-spine-tick-v0.14.0"),
+      ).toBeInTheDocument();
+      // Unmapped future ticks fall back to the last Era IV milestone.
+      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.15.0"));
+      expect(
+        screen.getByTestId("atlas-node-mobile-outbox-v014"),
       ).toHaveAttribute("data-selected", "true");
       expect(
         screen.getByTestId("atlas-node-network-activity-telemetry"),
@@ -432,13 +465,13 @@ describe("EvolutionAtlasPage", () => {
   it("converges empty-search reset buttons and keeps card accessible names free of duplicated version text", () => {
     renderAtlas();
 
-    // Recent delta card accessible name does not duplicate version (e.g. "v0.12.0 v0.12.0")
-    const v12Card = screen.getByTestId(
-      "atlas-node-local-models-voice-gateway-v012",
+    // Recent delta card accessible name does not duplicate version (e.g. "v0.13.0 v0.13.0")
+    const v13Card = screen.getByTestId(
+      "atlas-node-multimodal-hub-hardware-fit-v013",
     );
-    expect(v12Card.textContent).not.toMatch(/v0\.12\.0\s+v0\.12\.0/u);
+    expect(v13Card.textContent).not.toMatch(/v0\.13\.0\s+v0\.13\.0/u);
     expect(
-      screen.getByTestId("atlas-delta-dot-local-models-voice-gateway-v012"),
+      screen.getByTestId("atlas-delta-dot-multimodal-hub-hardware-fit-v013"),
     ).toHaveAttribute("aria-hidden", "true");
 
     // Search with no matches shows a single reset CTA in the empty state + dedicated Clear search icon
@@ -477,15 +510,21 @@ describe("EvolutionAtlasPage", () => {
       screen.queryByTestId("atlas-node-living-wiki-diff"),
     ).not.toBeInTheDocument();
 
-    // Toggle Recent pulse filter -> shows v0.11.0 / v0.12.0 milestones, hides v0.10.0 & v0.9.0
+    // Recent pulse keeps the two latest minor releases.
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByTestId("evolution-filter-delta"));
     expect(
-      screen.getByTestId("atlas-node-local-models-voice-gateway-v012"),
+      screen.getByTestId("atlas-node-multimodal-hub-hardware-fit-v013"),
     ).toBeInTheDocument();
     expect(
-      screen.getByTestId("atlas-node-ios-swift-android-local-v011"),
+      screen.getByTestId("atlas-node-model-storage-v014"),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("atlas-node-local-models-voice-gateway-v012"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("atlas-node-ios-swift-android-local-v011"),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("atlas-node-horizon-phase2-resource-manager"),
     ).not.toBeInTheDocument();
@@ -638,20 +677,53 @@ describe("EvolutionAtlasPage", () => {
     }
   });
 
+  it("opens the localized v0.14.0 milestone without borrowing a film from an earlier release", async () => {
+    await setLanguage("zh-CN");
+    window.localStorage.setItem(
+      EVOLUTION_ATLAS_SEEN_VERSION_KEY,
+      "0.13.0.20261222",
+    );
+    expect(hasUnseenEvolutionPulse()).toBe(true);
+    renderAtlas();
+    expect(hasUnseenEvolutionPulse()).toBe(false);
+    fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
+    const inspector = screen.getByTestId("evolution-specimen-inspector");
+    const copy = milestonesZh.atlasMilestones;
+    expect(inspector).toHaveTextContent(copy.node_model_storage_v014_title);
+    expect(inspector).toHaveTextContent(copy.node_model_storage_v014_summary);
+    expect(inspector).toHaveTextContent(copy.node_model_storage_v014_after);
+    expect(getActiveSpineTickLabels()).toEqual(["v0.14.0"]);
+    expect(
+      within(inspector).queryByTestId("evolution-inspector-release-film"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("evolution-spine-video-badge-v0.14.0"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.13.0"));
+    expect(
+      within(inspector).getByTestId("evolution-inspector-release-film"),
+    ).toHaveAttribute("data-version", "v0.13.0");
+    fireEvent.change(screen.getByTestId("evolution-atlas-search"), {
+      target: { value: copy.node_mobile_outbox_v014_title },
+    });
+    expect(getActiveSpineTickLabels()).toEqual(["v0.14.0"]);
+    expect(inspector).toHaveTextContent(copy.node_mobile_outbox_v014_after);
+  });
+
   it("localizes Horizon spans and desktop shortcut hints in zh-CN, uses scrollable Genesis SVG, and clears pinned localStorage on Escape while respecting IME keyCode 229 (#1609)", async () => {
     await setLanguage("zh-CN");
     renderAtlas();
 
-    // 1) zh-CN renders localized page chrome and shipped v0.11.0 / v0.12.0 milestones without hardcoded English Horizon labels
+    // 1) zh-CN renders localized page chrome and shipped v0.12.0 / v0.13.0 milestones without hardcoded English Horizon labels
     const pageText =
       screen.getByTestId("evolution-atlas-page").textContent ?? "";
     expect(pageText).not.toContain("Open PRs");
     expect(pageText).not.toContain("Upcoming");
     expect(pageText).toContain(
-      zhCN.evolutionAtlas.node_ios_swift_android_local_v011_title,
+      zhCN.evolutionAtlas.node_local_models_voice_gateway_v012_title,
     );
     expect(pageText).toContain(
-      zhCN.evolutionAtlas.node_local_models_voice_gateway_v012_title,
+      zhCN.evolutionAtlas.node_multimodal_hub_hardware_fit_v013_title,
     );
 
     // 2) Genesis SVG sits in an overflow-x-auto wrapper with readable min-width
@@ -719,7 +791,7 @@ describe("EvolutionAtlasPage", () => {
       screen.getByTestId("evolution-spine-tick-v0.1.0"),
     ).not.toHaveAttribute("data-active");
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      `v0.12.0 · ${nowLabel}`,
+      `v0.14.0 · ${nowLabel}`,
     );
 
     // 2) Repro 1: search "1392" (v0.10.0) -> ONLY v0.10.0 active, never v0.1.0
@@ -749,6 +821,9 @@ describe("EvolutionAtlasPage", () => {
     expect(
       screen.getByTestId("evolution-spine-tick-v0.12.0"),
     ).not.toHaveAttribute("data-active");
+    expect(
+      screen.getByTestId("evolution-spine-tick-v0.13.0"),
+    ).not.toHaveAttribute("data-active");
 
     // Clicking v0.11.0 spine tick while filtered to same-epoch v0.10.0 clears search and jumps to v0.11.0
     fireEvent.change(search, { target: { value: "1392" } });
@@ -771,16 +846,18 @@ describe("EvolutionAtlasPage", () => {
       screen.getByTestId("evolution-spine-tick-v0.1.0"),
     ).not.toHaveAttribute("data-active");
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      `v0.12.0 · ${nowLabel}`,
+      `v0.14.0 · ${nowLabel}`,
     );
 
-    // 4) Clicking each spine tick sequentially keeps unique selection across v0.1.0, v0.9.0, v0.10.0, v0.11.0, v0.12.0
+    // 4) Clicking each spine tick sequentially keeps a unique selection
     for (const tickLabel of [
       "v0.1.0",
       "v0.9.0",
       "v0.10.0",
       "v0.11.0",
       "v0.12.0",
+      "v0.13.0",
+      "v0.14.0",
     ]) {
       fireEvent.click(screen.getByTestId(`evolution-spine-tick-${tickLabel}`));
       expect(getActiveSpineTickLabels()).toEqual([tickLabel]);
@@ -789,7 +866,7 @@ describe("EvolutionAtlasPage", () => {
       screen.getByTestId("evolution-spine-tick-v0.1.0"),
     ).not.toHaveAttribute("data-active");
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      `v0.12.0 · ${nowLabel}`,
+      `v0.14.0 · ${nowLabel}`,
     );
   });
 
@@ -828,6 +905,8 @@ describe("EvolutionAtlasPage", () => {
       ["v0.10.4", ["v0.10.0"]],
       ["v0.11.2", ["v0.11.0"]],
       ["v0.12.0", ["v0.12.0"]],
+      ["v0.13.0", ["v0.13.0"]],
+      ["v0.14.1", ["v0.14.0"]],
       ["v0.100.0", []],
       ["v1.10.0", []],
     ];
@@ -836,10 +915,10 @@ describe("EvolutionAtlasPage", () => {
         <EvolutionGenesisStrip
           activeNodeVersion={activeNodeVersion}
           awakenedCount={10}
-          currentVersionTag="v0.12.0"
+          currentVersionTag="v0.13.0"
           onJumpEpoch={vi.fn()}
           showHorizon={false}
-          totalLandedCount={67}
+          totalLandedCount={72}
         />,
       );
       expect(

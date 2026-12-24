@@ -15,6 +15,7 @@ import {
 import { useRoomMessageWindowTrim } from "./room-message-window";
 import { replaceLoadedRoomMessage } from "./room-projection";
 import { useFocusComposerOnEntry } from "./use-focus-composer-on-entry";
+import { createLocalMessageId } from "./use-room-message-delivery";
 import { usePrefetchPanelAfterPaint } from "./use-prefetch-panel-after-paint";
 import {
   directPeerCanCompose,
@@ -315,8 +316,18 @@ export function useRoomChatTimelineActions(
     const contextIds = (
       value.contextMessages ?? interactions.selectedContextMessages
     ).map((message) => message.id);
-    timeline.scrollToLatest();
-    await chatActions.sendMessage(value);
+    const clientId =
+      value.clientId ?? value.messageIdempotencyKey ?? createLocalMessageId();
+    const anchorToken = timeline.scrollAfterSend({ clientId });
+    const upstreamOnCommitted = value.onCommitted;
+    await chatActions.sendMessage({
+      ...value,
+      clientId,
+      onCommitted: (messageId, createdAt) => {
+        timeline.bindSentPromptMessageId(anchorToken, messageId);
+        upstreamOnCommitted?.(messageId, createdAt);
+      },
+    });
     interactions.clearContext(contextIds);
   }
   const directAgentRegistration =

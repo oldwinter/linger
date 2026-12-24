@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"os"
@@ -89,8 +90,8 @@ func startDaemonControlServer(
 	if unifiedGatewayHandler != nil {
 		server.SetUnifiedGatewayHandler(unifiedGatewayHandler)
 	}
-	if len(localModelsHandlers) > 0 && localModelsHandlers[0] != nil {
-		server.SetLocalModelsHandler(localModelsHandlers[0])
+	if combined := combineLocalModelsHandlers(localModelsHandlers); combined != nil {
+		server.SetLocalModelsHandler(combined)
 	}
 	if err := server.Start(); err != nil {
 		return nil, err
@@ -100,4 +101,66 @@ func startDaemonControlServer(
 		defer closeCancel()
 		_ = server.Close(closeCtx)
 	}, nil
+}
+
+// bufferedResponseWriter captures a handler response so a chain of
+// local-models handlers can fall through on 404 without committing headers
+// to the real connection.
+type bufferedResponseWriter struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func newBufferedResponseWriter() *bufferedResponseWriter {
+	return &bufferedResponseWriter{header: make(http.Header), status: http.StatusOK}
+}
+
+func (b *bufferedResponseWriter) Header() http.Header { return b.header }
+
+func (b *bufferedResponseWriter) WriteHeader(status int) { b.status = status }
+
+func (b *bufferedResponseWriter) Write(data []byte) (int, error) { return b.body.Write(data) }
+
+func (b *bufferedResponseWriter) flushTo(w http.ResponseWriter) {
+	for key, values := range b.header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	w.WriteHeader(b.status)
+	_, _ = w.Write(b.body.Bytes())
+}
+
+// combineLocalModelsHandlers mounts every supplied local-models handler
+// behind one control-socket handler. A 404 from one handler falls through to
+// the next, so no endpoint group can be silently dropped by wiring order.
+func combineLocalModelsHandlers(handlers []http.Handler) http.Handler {
+	var live []http.Handler
+	for _, handler := range handlers {
+		if handler != nil {
+			live = append(live, handler)
+		}
+	}
+	if len(live) == 0 {
+		return nil
+	}
+	if len(live) == 1 {
+		return live[0]
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var last *bufferedResponseWriter
+		for _, handler := range live {
+			buffered := newBufferedResponseWriter()
+			handler.ServeHTTP(buffered, r)
+			last = buffered
+			if buffered.status != http.StatusNotFound {
+				buffered.flushTo(w)
+				return
+			}
+		}
+		if last != nil {
+			last.flushTo(w)
+		}
+	})
 }

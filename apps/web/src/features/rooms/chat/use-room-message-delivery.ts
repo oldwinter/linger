@@ -24,6 +24,7 @@ import {
   type RoomMessageOutbox,
   type RoomMessageOutboxScope,
 } from "./room-message-outbox";
+import { notifyCommittedIdempotencyKey } from "../room-drafts";
 import { appendRoomMessage } from "./room-projection";
 import { rememberOwnSend } from "./recent-own-sends";
 import type { RoomMessageSender } from "./room-message-sender";
@@ -39,6 +40,7 @@ interface OutboxFailure {
 }
 
 type RoomMessageComposition = MessageComposition & {
+  validateQueuedSend?: () => boolean;
   wireBody?: string;
   contextMessages?: TeamHubMessage[];
 };
@@ -65,6 +67,7 @@ export function useRoomMessageDelivery({
   onMessageCommitted?: (message: {
     body: string;
     contextMessageIds: readonly string[];
+    idempotencyKey: string;
     messageId: string;
     mentions: readonly import("@/features/teamhub/teamhub-types").TeamHubActorRef[];
   }) => void;
@@ -109,7 +112,11 @@ export function useRoomMessageDelivery({
     setOutboxFailure(undefined);
     async function restore() {
       try {
-        const restored = await outbox.list(scope);
+        // A different tab may still be waiting for permission to submit.
+        // Such a draft belongs to the paused queue, never to automatic retry.
+        const restored = (await outbox.list(scope)).filter(
+          (intent) => !("awaitingQueueCheck" in intent),
+        );
         if (canceled) return;
         const normalized = restored.map(normalizeRestoredIntent);
         setOutgoing((current) => {
@@ -189,10 +196,11 @@ export function useRoomMessageDelivery({
   async function commitOutgoing(
     current: OutgoingMessage,
     onAccepted?: () => void,
-    onCommitted?: (messageId: string) => void,
-  ) {
+    onCommitted?: (messageId: string, createdAt?: string) => void,
+    validateQueuedSend?: () => boolean,
+  ): Promise<boolean> {
     if (abortControllersRef.current.has(current.clientId)) {
-      return;
+      return false;
     }
 
     const previousDelivery = deliveryTailRef.current;
@@ -204,14 +212,41 @@ export function useRoomMessageDelivery({
     abortControllersRef.current.set(current.clientId, controller);
     const sending = sendingIntent(current);
     replaceOutgoing(sending);
+    let retryStarted = false;
+    let didCommit = false;
+    let withdrawn = false;
+    let attemptedWrite: Promise<void> | undefined;
+    const beforePost = validateQueuedSend
+      ? () => {
+          if (!validateQueuedSend()) {
+            withdrawn = true;
+            controller.abort();
+          }
+        }
+      : undefined;
 
     try {
       try {
-        const durableWrite = outbox.put(sending);
+        // Keep the callback in this attempt only. A failed cleanup must not
+        // turn an unsent queue item into an interrupted, retryable POST.
+        const durable = validateQueuedSend
+          ? {
+              ...sending,
+              awaitingQueueCheck: true,
+              heldByPerson: true as const,
+            }
+          : sending;
+        const durableWrite = outbox.put(durable);
         durableWritesRef.current.set(current.clientId, durableWrite);
         await durableWrite;
         durableWritesRef.current.delete(current.clientId);
       } catch (error) {
+        if (validateQueuedSend) {
+          setOutgoing((items) =>
+            items.filter((item) => item.clientId !== sending.clientId),
+          );
+          throw new RoomMessageOutboxPersistenceError(error);
+        }
         const failed = outboxPersistenceFailedIntent(sending, error);
         replaceOutgoing(failed);
         throw new RoomMessageOutboxPersistenceError(error);
@@ -220,7 +255,17 @@ export function useRoomMessageDelivery({
       onAccepted?.();
       await previousDelivery;
       if (controller.signal.aborted) {
-        return;
+        return false;
+      }
+      beforePost?.();
+      controller.signal.throwIfAborted();
+      if (!onCommitted) {
+        retryStarted = true;
+        notifyCommittedIdempotencyKey({
+          idempotencyKey: sending.idempotencyKey,
+          kind: "retry_started",
+          roomId,
+        });
       }
       const attempt = (attemptsRef.current.get(current.clientId) ?? 0) + 1;
       attemptsRef.current.set(current.clientId, attempt);
@@ -231,9 +276,18 @@ export function useRoomMessageDelivery({
         at_unix_ms: Date.now(),
         at_perf_ms: performance.now(),
       });
-      networkStartedRef.current.add(current.clientId);
+      if (!validateQueuedSend) networkStartedRef.current.add(current.clientId);
       const result = await composition.createMessage({
         attachments: sending.attachmentInputs,
+        beforePost,
+        onPostStarted: validateQueuedSend
+          ? () => {
+              networkStartedRef.current.add(current.clientId);
+              // Once posted, navigation must recover the normal unknown intent.
+              // A failed promotion leaves the safer paused copy in the queue.
+              attemptedWrite = outbox.put(sending).catch(() => undefined);
+            }
+          : undefined,
         body: sending.wireBody,
         deliveryMode: sending.deliveryMode,
         voiceLiveTurn: sending.voiceLiveTurn,
@@ -292,14 +346,23 @@ export function useRoomMessageDelivery({
         items.filter((item) => item.clientId !== sending.clientId),
       );
       appendRoomMessage(queryClient, messagesQueryKey, result.message);
-      onCommitted?.(result.message.id);
+      didCommit = true;
+      onCommitted?.(result.message.id, result.message.created_at);
+      notifyCommittedIdempotencyKey({
+        createdAt: result.message.created_at,
+        idempotencyKey: sending.idempotencyKey,
+        messageId: result.message.id,
+        roomId,
+      });
       onMessageCommitted?.({
         body: sending.body,
         contextMessageIds: sending.contextMessages.map((message) => message.id),
+        idempotencyKey: sending.idempotencyKey,
         messageId: result.message.id,
         mentions: sending.mentions,
       });
       try {
+        if (attemptedWrite) await attemptedWrite;
         await cancelWritesRef.current.get(sending.clientId);
         await outbox.remove(sending.scope, sending.clientId);
       } catch (error) {
@@ -313,13 +376,22 @@ export function useRoomMessageDelivery({
         );
         throw new RoomMessageOutboxPersistenceError(error);
       }
+      return true;
       // The response is authoritative and already appended. Realtime gap and
       // reconnect recovery still refresh history when it is actually missing.
     } catch (error) {
+      if (withdrawn) {
+        setOutgoing((items) =>
+          items.filter((item) => item.clientId !== sending.clientId),
+        );
+        await outbox.remove(sending.scope, sending.clientId);
+        return false;
+      }
       if (error instanceof RoomMessageOutboxPersistenceError) {
         throw error.cause;
       }
       if (!controller.signal.aborted) {
+        if (attemptedWrite) await attemptedWrite;
         const failed = failedIntent(sending, error);
         replaceOutgoing(failed);
         try {
@@ -331,7 +403,15 @@ export function useRoomMessageDelivery({
         }
         throw error;
       }
+      return false;
     } finally {
+      if (retryStarted && !didCommit) {
+        notifyCommittedIdempotencyKey({
+          idempotencyKey: sending.idempotencyKey,
+          kind: "retry_ended",
+          roomId,
+        });
+      }
       await previousDelivery;
       releaseDelivery();
       if (abortControllersRef.current.get(current.clientId) === controller) {
@@ -399,7 +479,8 @@ export function useRoomMessageDelivery({
         status: attachmentsWereStaged ? "ready" : "staging",
       })),
       body: value.body,
-      clientId: value.messageIdempotencyKey ?? createLocalMessageId(),
+      clientId:
+        value.clientId ?? value.messageIdempotencyKey ?? createLocalMessageId(),
       contextDocumentVersionIds:
         value.documentContexts?.map((context) => context.documentVersionId) ??
         [],
@@ -427,7 +508,18 @@ export function useRoomMessageDelivery({
       current,
     ]);
     try {
-      await commitOutgoing(current, onAccepted, value.onCommitted);
+      const committed = await commitOutgoing(
+        current,
+        onAccepted,
+        value.onCommitted,
+        value.validateQueuedSend,
+      );
+      if (!committed) {
+        return {
+          error: new Error("Message delivery was not confirmed."),
+          ok: false as const,
+        };
+      }
       return { ok: true as const };
     } catch (error) {
       return { error, ok: false as const };
@@ -658,7 +750,7 @@ function normalizeRestoredIntent(intent: PersistedRoomMessageIntent) {
   };
 }
 
-function createLocalMessageId() {
+export function createLocalMessageId() {
   const randomUuid = globalThis.crypto?.randomUUID?.();
   if (randomUuid) {
     return randomUuid;

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
 func TestCorebridgeFTSSnippetUnicodeCaseLengthChange(t *testing.T) {
@@ -61,6 +63,33 @@ func TestCorebridgeFTSSnippetUnicodeCaseLengthChange(t *testing.T) {
 	}
 	if !utf8.ValidString(hits2[0].Snippet) || hits2[0].Snippet != cjkContractWant {
 		t.Fatalf("unexpected snippet for case-contracted CJK body: %q (validUTF8=%v)", hits2[0].Snippet, utf8.ValidString(hits2[0].Snippet))
+	}
+}
+
+func TestCorebridgeMemoryPocketDraftReplacementUsesScopedDelete(t *testing.T) {
+	ctx := t.Context()
+	store, err := OpenWorkspace(ctx, ":memory:", "ten_1", nil, func(context.Context) bool { return true })
+	if err != nil {
+		t.Fatalf("OpenWorkspace: %v", err)
+	}
+	defer store.Close()
+
+	note := api.PocketNote{NoteDate: "2026-12-24", Body: "first"}
+	if err := store.QueuePocketDraft(ctx, "ten_1", note, 0, "pocket-1", "pocket_note.put", note); err != nil {
+		t.Fatalf("QueuePocketDraft initial: %v", err)
+	}
+	initial, err := store.ListOutbox(ctx)
+	if err != nil || len(initial) != 1 {
+		t.Fatalf("initial outbox: %+v (%v)", initial, err)
+	}
+
+	note.Body = "second"
+	if err := store.QueuePocketDraft(ctx, "ten_1", note, initial[0].ID, "pocket-2", "pocket_note.put", note); err != nil {
+		t.Fatalf("QueuePocketDraft replacement: %v", err)
+	}
+	got, err := store.ListOutbox(ctx)
+	if err != nil || len(got) != 1 || got[0].IdempotencyKey != "pocket-2" || got[0].TargetID != "ten_1" {
+		t.Fatalf("replacement outbox: %+v (%v)", got, err)
 	}
 }
 

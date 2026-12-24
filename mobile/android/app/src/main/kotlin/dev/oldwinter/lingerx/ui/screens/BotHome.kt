@@ -1,0 +1,387 @@
+package dev.oldwinter.lingerx.ui.screens
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.*
+import dev.oldwinter.lingerx.ui.components.*
+import dev.oldwinter.lingerx.ui.theme.TownTheme
+
+internal val LocalBotOperations = staticCompositionLocalOf<OpsController> { error("Missing bot operations") }
+
+@Composable
+internal fun AccountCheck(state: LingerUiState, onCancel: () -> Unit) {
+    val colors = TownTheme.colors
+    Box(Modifier.fillMaxSize().background(colors.canvas).safeDrawingPadding(), contentAlignment = Alignment.Center) {
+        Column(Modifier.widthIn(max = 440.dp).verticalScroll(rememberScrollState()).padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            if (!state.workspaceBlocked && state.core.relayPendingCode.isNotBlank()) {
+                RelayPendingVerificationCard(state.core.relayPendingCode, onCancel)
+            } else {
+                TownIcon(R.drawable.ic_town_shield, null, 34.dp, colors.ink)
+                BotText(stringResource(if (state.workspaceBlocked) R.string.bot_hidden_title else R.string.bot_verifying_title),
+                    size = 24, weight = FontWeight.SemiBold, lines = 3)
+                BotText(stringResource(when {
+                    state.unverifiedStore -> R.string.bot_store_unverified
+                    state.workspaceBlocked -> R.string.bot_account_unconfirmed
+                    else -> R.string.bot_verifying_body
+                }),
+                    color = colors.ink.copy(alpha = .78f), lines = Int.MAX_VALUE)
+                TownPrimaryButton(stringResource(when {
+                    state.unverifiedStore -> R.string.bot_connection_options
+                    state.workspaceBlocked -> R.string.bot_original_account
+                    else -> R.string.common_cancel
+                }),
+                    onClick = onCancel, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), maxLines = 3)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberBotOperations(state: LingerUiState, vm: LingerAppViewModel): OpsController {
+    val owner = state.identityKey()
+    val available = state.canUseBotOperations()
+    return key(owner, available) {
+        val scope = rememberCoroutineScope()
+        val ops = remember {
+            val gateway = object : OpsCoreGateway {
+                override val isActive get() = vm.uiState.value.let { it.identityKey() == owner && it.canUseBotOperations() }
+                override fun dispatch(type: String, payload: kotlinx.serialization.json.JsonElement?) =
+                    if (isActive) CoreBridge.dispatch(type, payload) else ActionResponseDto(ok = false)
+            }
+            OpsController(scope, gateway, onToast = { if (gateway.isActive) vm.showToast(it) })
+        }
+        val tab = (state.route as? AppRoute.Main)?.tab
+        LaunchedEffect(tab, available) {
+            if (available && (tab == RootTab.BOTS || tab == RootTab.FEED && !ops.state.value.agentsLoaded)) {
+                ops.refreshAgents(silent = tab == RootTab.FEED)
+            }
+        }
+        ops
+    }
+}
+
+@Composable
+internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel) {
+    val index = LocalBotWorkspace.current
+    val selected = state.profile?.takeIf { it.first == tab }?.second
+    var create by rememberSaveable { mutableStateOf(false) }
+    var devices by remember { mutableStateOf(false) }
+    val pages = rememberSaveableStateHolder()
+    val bot = index.byId[selected]
+    val ops = LocalBotOperations.current
+    val opsUi by ops.state.collectAsState()
+    val online = state.core.demoMode || state.canUseBotOperations()
+    val offline = stringResource(when {
+        state.core.activeHost == null && state.switchableHosts(includeOtherAccounts = true).isNotEmpty() ->
+            R.string.bot_choose_saved_device
+        state.core.identity == null && state.core.hasWorkspaceOwner() ->
+            if (state.core.isConnected && state.core.online) R.string.bot_checking_account else R.string.bot_cached_history
+        else -> R.string.graphite_offline
+    })
+    if (bot != null) {
+        pages.SaveableStateProvider("profile:${bot.id}") {
+            BotDetail(bot, state, vm) { vm.showBotProfile(tab, null) }
+        }
+    } else {
+        TownReadableContainer(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush)) {
+            pages.SaveableStateProvider("list") {
+                BotListContent(tab, state, vm, online, offline, ops, { devices = true }, {
+                    if (vm.canStartSession(state)) create = true
+                }, !create && !devices)
+            }
+        }
+    }
+    if (create && online) CreateRoomSheet({ create = false }) { name, description ->
+        create = false
+        vm.createRoom(name, description, origin = state)
+    }
+    if (devices) DeviceChooser(state, vm) { devices = false }
+    if (online && bot == null && tab == RootTab.BOTS) AgentSheets(opsUi, ops, vm::openDirectRoomWithAgent)
+}
+
+@Composable
+private fun BotListContent(
+    tab: RootTab, state: LingerUiState, vm: LingerAppViewModel, online: Boolean, offline: String, ops: OpsController,
+    devices: () -> Unit, create: () -> Unit, canPrompt: Boolean,
+) {
+    Column(Modifier.fillMaxSize().statusBarsPadding()
+        .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
+        .imePadding()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 57.dp).padding(start = 16.dp, end = 5.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            val title = when (tab) {
+                RootTab.BOTS -> R.string.bot_bots
+                RootTab.SESSIONS -> R.string.bot_sessions
+                RootTab.ACTIVITY -> R.string.bot_activity
+                else -> R.string.bot_feed
+            }
+            BotText(stringResource(title), Modifier.weight(1f).semantics { heading() }, 22, weight = FontWeight.Bold)
+            when (tab) {
+                RootTab.FEED -> BotButton(R.drawable.ic_town_settings, R.string.graphite_settings) {
+                    vm.selectTab(RootTab.PREFERENCES)
+                }
+                RootTab.BOTS -> BotButton(R.drawable.ic_town_plus, R.string.bot_new_bot) {
+                    if (online && state.nativeCoreActive) ops.openCreateAgent() else vm.showToast(offline)
+                }
+                RootTab.SESSIONS -> {
+                    val deviceLabel = stringResource(R.string.bot_devices)
+                    Row(Modifier.widthIn(max = 155.dp).heightIn(min = 48.dp)
+                        .semantics { contentDescription = deviceLabel }
+                        .clickable(role = Role.Button, onClick = devices),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        BotText(state.core.activeHost?.name.orEmpty().ifBlank { stringResource(R.string.bot_devices) },
+                            Modifier.weight(1f, fill = false), 14, TownTheme.colors.inkSecondary)
+                        TownIcon(R.drawable.ic_town_chevron_down, null, 16.dp)
+                    }
+                    BotButton(R.drawable.ic_town_more_horiz, R.string.bot_manage) { vm.selectTab(RootTab.ROOMS) }
+                }
+                else -> Unit
+            }
+        }
+        if (!online) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            14, requestOrange, lines = 3)
+        when (tab) {
+            RootTab.FEED -> BotFeed(state, vm, canPrompt, { vm.showBotProfile(tab, it.id) }, create, devices)
+            RootTab.BOTS -> BotDirectory(state, vm) { vm.showBotProfile(tab, it.id) }
+            RootTab.SESSIONS -> SessionList(state, vm, create)
+            RootTab.ACTIVITY -> ActivityList(state, vm)
+            else -> Unit
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.BotFeed(
+    state: LingerUiState, vm: LingerAppViewModel, canPrompt: Boolean, showBot: (BotProfile) -> Unit,
+    create: () -> Unit, devices: () -> Unit,
+) {
+    val index = LocalBotWorkspace.current
+    val colors = TownTheme.colors
+    val working = index.rooms.filter { it.id in index.working }
+    var showRequests by rememberSaveable { mutableStateOf(false) }
+    var showRuns by rememberSaveable { mutableStateOf(false) }
+    var disconnected by rememberSaveable { mutableStateOf(false) }
+    val others = state.switchableHosts()
+    val list = rememberLazyListState()
+    ModeInvitation(canPrompt && !list.isScrollInProgress)
+    LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(bottom = 12.dp)) {
+        item("avatars") {
+            if (index.bots.isEmpty()) BotEmpty(R.string.bot_no_bots)
+            else LazyRow(contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp)) {
+                items(index.bots, key = { it.id }) { bot ->
+                    Column(Modifier.width(81.dp).clip(RoundedCornerShape(10.dp)).clickable { showBot(bot) }
+                        .padding(vertical = 5.dp, horizontal = 3.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        BotFace(bot.id, 61.dp)
+                        BotText(bot.name, size = 13, color = colors.inkSecondary)
+                    }
+                }
+            }
+        }
+        item("requests") { BotSection(stringResource(R.string.bot_waiting), index.needsYou, total = true) }
+        if (index.needsYou == 0) item { BotEmpty(R.string.bot_no_wait) }
+        val limit = if (showRequests) index.needsYou else 3
+        items(index.requests.take(limit), key = { "decision:${it.roomId}:${it.card.decisionId}" }) {
+            RequestRow(it, state, vm)
+        }
+        items(index.terminals.take((limit - index.requests.size).coerceAtLeast(0))) { item ->
+            BotRow(item.name.orEmpty().ifBlank { item.address }, item.blockReason ?: stringResource(R.string.bot_waiting_input),
+                leading = { Box(Modifier.size(42.dp).background(colors.muted, CircleShape), contentAlignment = Alignment.Center) {
+                    TownIcon(R.drawable.ic_town_terminal, null, 21.dp, requestOrange)
+                } }, trailing = { TownIcon(R.drawable.ic_town_chevron_right, null, 16.dp, colors.inkMuted) }) {
+                vm.openTerminalDetail(item.address, item.computerId, RootTab.FEED)
+            }
+        }
+        item { BotExpand(index.needsYou, showRequests) { showRequests = !showRequests } }
+        item("progress") { BotSection(stringResource(R.string.bot_working), working.size) }
+        if (working.isEmpty()) item { BotEmpty(R.string.bot_no_progress) }
+        items(if (showRuns) working else working.take(3), key = { "run:${it.id}" }) { room ->
+            val bot = index.runningBot(room.id, state.liveScope.activeRuns)
+            BotRow(room.title(), room.summary(), room.timestamp(),
+                leading = { if (bot != null) BotFace(bot.id, progress = true) else TownRoomAvatar(room, index.avatars, 41.dp) }) {
+                vm.openRoom(room.id, botId = bot?.id)
+            }
+        }
+        item { BotExpand(working.size, showRuns) { showRuns = !showRuns } }
+        item("devices") {
+            BotSection(stringResource(R.string.bot_devices), others.size + if (state.core.activeHost == null) 1 else 2)
+            state.core.activeHost?.let { host ->
+                val online = state.canUseBotOperations() && !state.core.demoMode
+                BotRow(host.name, stringResource(when {
+                    state.core.demoMode -> R.string.bot_preview
+                    online -> R.string.bot_online
+                    else -> R.string.bot_offline
+                }), leading = { TownIcon(R.drawable.ic_town_cpu, null, 24.dp, colors.inkSecondary) },
+                    trailing = { Box(Modifier.size(9.dp).background(if (online) colors.successDot else colors.inkSubtle, CircleShape)) },
+                    click = devices)
+            }
+            BotRow(stringResource(R.string.bot_this_phone), stringResource(R.string.bot_local),
+                leading = { TownIcon(R.drawable.ic_town_phone, null, 24.dp, colors.inkSecondary) }) {
+                vm.openLocalChat(state.route)
+            }
+            if (others.isNotEmpty()) BotSection(stringResource(R.string.bot_disconnected), others.size, disconnected) {
+                disconnected = !disconnected
+            }
+        }
+        if (disconnected) items(others) { other -> BotRow(other.name, click = devices) }
+        item {
+            if (state.core.activeHost == null && state.switchableHosts(includeOtherAccounts = true).isNotEmpty()) {
+                BotRow(stringResource(R.string.bot_saved_devices),
+                    leading = { TownIcon(R.drawable.ic_town_cpu, null, 24.dp, colors.inkSecondary) }, click = devices)
+            }
+            BotRow(stringResource(R.string.bot_pair), leading = { TownIcon(R.drawable.ic_town_plus, null, 22.dp, colors.info) }) {
+                vm.openConnect(state.route)
+            }
+        }
+    }
+    Row(Modifier.padding(horizontal = 15.dp, vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).background(colors.muted, CircleShape)
+            .clip(CircleShape).clickable { vm.openSearch(RootTab.FEED) }.padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            TownIcon(R.drawable.ic_town_search, null, 19.dp, colors.inkMuted)
+            BotText(stringResource(R.string.bot_search), size = 15, color = colors.inkMuted)
+        }
+        BotButton(R.drawable.ic_town_plus, R.string.bot_new_session, primary = true, action = create)
+    }
+}
+
+@Composable
+private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: () -> Unit) {
+    val selected = state.settingsScope.activeHost
+    var target by remember(state.identityKey(), selected?.id, selected?.tenantId, selected?.accountId, state.core.suspended) {
+        mutableStateOf<HostProfileDto?>(null)
+    }
+    val host = target
+    var leavingDemo by remember { mutableStateOf(false) }
+    var showOtherAccounts by remember { mutableStateOf(false) }
+    val saved = state.switchableHosts(includeOtherAccounts = true)
+    val own = if (state.core.activeHost == null) saved else state.switchableHosts()
+    if (leavingDemo) {
+        TownConfirmSheet(stringResource(R.string.bot_leave_demo), stringResource(R.string.bot_leave_demo_hint),
+            stringResource(R.string.bot_confirm), { leavingDemo = false }, {
+                close()
+                vm.leaveDemo(state)
+            })
+    } else if (host == null) {
+        TownModalSheet(close, title = stringResource(R.string.bot_devices), scrollable = true) {
+            state.core.activeHost?.let {
+                BotRow(it.name, stringResource(R.string.bot_all_devices),
+                    trailing = { TownIcon(R.drawable.ic_town_check, null) })
+            }
+            if (saved.size > own.size) {
+                BotSection(stringResource(R.string.bot_other_accounts), saved.size - own.size, showOtherAccounts) {
+                    showOtherAccounts = !showOtherAccounts
+                }
+                if (showOtherAccounts) (saved - own.toSet()).forEach { other ->
+                    BotRow(other.name, stringResource(R.string.bot_other_accounts)) { target = other }
+                }
+            }
+            own.forEach { other ->
+                BotRow(other.name, stringResource(R.string.bot_disconnected)) { target = other }
+            }
+            if (state.core.demoMode) BotRow(stringResource(R.string.bot_leave_demo), click = { leavingDemo = true })
+            BotRow(stringResource(R.string.bot_pair), leading = { TownIcon(R.drawable.ic_town_plus, null) }) {
+                close()
+                vm.openConnect(state.route)
+            }
+        }
+    } else {
+        TownConfirmSheet(stringResource(R.string.bot_switch, host.name), stringResource(R.string.bot_switch_body),
+            stringResource(R.string.bot_confirm), { target = null }, {
+                close()
+                val current = vm.uiState.value
+                if (state.identityKey() == current.identityKey() && state.route === current.route &&
+                    (selected?.sameProfile(current.settingsScope.activeHost) ?: (current.settingsScope.activeHost == null))) {
+                    vm.settings.confirmSwitch(host)
+                }
+            })
+    }
+}
+
+@Composable
+private fun ColumnScope.BotDirectory(state: LingerUiState, vm: LingerAppViewModel, show: (BotProfile) -> Unit) {
+    val index = LocalBotWorkspace.current
+    val colors = TownTheme.colors
+    var query by rememberSaveable { mutableStateOf("") }
+    var collapsed by rememberSaveable(query) { mutableStateOf(emptyList<String>()) }
+    val bots = index.bots.filter { bot ->
+        bot.name.contains(query.trim(), true) || bot.rooms.any { it.name.contains(query.trim(), true) }
+    }
+    val waiting = bots.filter { it.requests.isNotEmpty() }
+    val remaining = bots.toMutableList()
+    val groups = index.rooms.filter { it.isGroup }.mapNotNull { room ->
+        val members = remaining.filter { bot -> bot.rooms.any { it.id == room.id } }
+        if (members.size < 2) null else (room to members).also { remaining.removeAll(members.toSet()) }
+    }
+    LazyColumn(Modifier.weight(1f)) {
+        if (bots.isEmpty()) item { BotEmpty(if (index.bots.isEmpty()) R.string.bot_no_bots else R.string.bot_no_results) }
+        if (waiting.isNotEmpty()) {
+            item { BotSection(stringResource(R.string.bot_waiting), waiting.size) }
+            items(waiting, key = { "pending:${it.id}" }) { bot ->
+                RequestRow(bot.requests.first(), state, vm, showBot = show)
+            }
+        }
+        groups.forEach { (room, members) ->
+            val open = room.id !in collapsed
+            item("group:${room.id}") {
+                val status = stringResource(if (open) R.string.bot_expanded else R.string.bot_collapsed)
+                BotRow(room.title(), modifier = Modifier.semantics { stateDescription = status },
+                    leading = {
+                        Box(Modifier.width(58.dp).height(42.dp), contentAlignment = Alignment.CenterStart) {
+                            members.take(3).forEachIndexed { i, bot ->
+                                BotFace(bot.id, 32.dp, false, Modifier.offset(x = (i * 13).dp)
+                                    .border(1.dp, colors.canvasFlush, CircleShape))
+                            }
+                        }
+                    }, trailing = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            BotText(members.size.toString(), size = 14, color = colors.inkMuted)
+                            TownIcon(if (open) R.drawable.ic_town_chevron_down else R.drawable.ic_town_chevron_right,
+                                null, 18.dp, colors.inkMuted)
+                        }
+                    }) { collapsed = if (open) collapsed + room.id else collapsed - room.id }
+            }
+            if (open) items(members, key = { "agent:${it.id}" }) { bot ->
+                DirectoryRow(bot, Modifier.drawBehind {
+                    val x = 27.dp.toPx()
+                    drawLine(colors.borderHairline, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                }.padding(start = 31.dp), show)
+            }
+        }
+        if (remaining.isNotEmpty()) {
+            item { BotSection(stringResource(R.string.bot_personal), remaining.size) }
+            items(remaining, key = { "agent:${it.id}" }) { DirectoryRow(it, Modifier, show) }
+        }
+    }
+    Row(Modifier.padding(horizontal = 15.dp, vertical = 9.dp)) {
+        BotSearch(query, R.string.bot_search_bots) { query = it }
+    }
+}
+
+@Composable
+private fun DirectoryRow(bot: BotProfile, modifier: Modifier, show: (BotProfile) -> Unit) {
+    val recent = bot.rooms.firstOrNull { it.isDirect || it.latestMessage?.author?.id == bot.id }
+    BotRow(bot.name, recent?.summary().orEmpty().ifBlank { bot.description }, recent?.timestamp().orEmpty(), modifier,
+        leading = { BotFace(bot.id, 45.dp) }) { show(bot) }
+}
+
+internal fun RoomListItemDto.title() = name.ifBlank { directPeer?.displayName.orEmpty() }
+internal fun RoomListItemDto.summary() = latestMessage?.rawMessage.orEmpty().ifBlank { description.orEmpty() }
+internal fun RoomListItemDto.timestamp() = latestMessage?.createdAt ?: updatedAt

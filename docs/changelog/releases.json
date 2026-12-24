@@ -2,6 +2,162 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.14.0",
+      "publishedAt": "2026-12-24",
+      "zh": {
+        "headline": "手机先看待办，长对话随时回看，本地模型轻松换盘",
+        "summary": "打开手机就能看到哪些请求在等你确认。在电脑上，想回看前面的问题或换个模型接着聊，都可以留在当前对话里。",
+        "highlights": [
+          {
+            "icon": "shield",
+            "module": "settings",
+            "actionPath": "settings/phones",
+            "title": "在手机上找到需要你确认的事",
+            "summary": "从待处理请求找到对应的助手和会话。切换电脑或账号后，手机会先核对工作区，再取出缓存或发送待发消息。附件和截图也按工作区分开。"
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "回看问题，接着写下一条",
+            "summary": "打开「提问目录」跳到之前的问题，再回到刚才的位置。输入 / 选「填空模板」，就能起草邮件、列清单或比较两个选择。填好后由你发送。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "把本地模型搬到另一块盘",
+            "summary": "在桌面端停止运行模型和下载任务后，就能迁移模型文件夹。跨盘复制后会先校验文件。移除时默认尝试放入回收站。在 Windows 上或回收站不可用时会停下，永久删除要另行勾选。"
+          }
+        ],
+        "fixes": [
+          "对话：常用模型可在本机置顶和排序。遇到部分模型错误时，可以只换模型，也可以换模型并重发原问题。排队的追问会先暂停，撤回后旧标签页也不会再发。",
+          "对话：读长回复时可以停在问题开头，也可以跟着新内容往下看。支持的私聊能调整思考强度。拖动输入框可调整高度，双击边缘恢复自动高度。公式离线也能排版。",
+          "对话：Codex 更新后，LingerX 会重新查找它的启动位置。原会话使用的服务暂时不可用时，会保留会话，方便稍后重试。",
+          "手机端：Android 断网或切换连接时，旧连接会停止发送下一条消息。还没发出的消息保留在队列里，不消耗重试次数。",
+          "本地模型：模型意外退出时，默认 10 分钟内最多尝试重新加载 3 次。手动卸载、内存不足或缺少文件时不会重试。中断的回复需要重新提问。",
+          "隐私：本地模型日志会遮住常见的邮箱地址和个人文件夹路径。操作回执会区分收到的数据和对外发送的数据。",
+          "自动化：即使没有通知，也能在实时中心查到完成记录。等待额度恢复时，列表会标出正在等待的任务。",
+          "工作区：全屏终端不再被侧边栏裁切。世界电台按电台所在地的夏令时显示时间。"
+        ],
+        "knownIssues": [
+          "以下两种情况曾在 macOS 版 v0.13.0 上出现，仍在核实。使用辅助功能切换「数据与迁移」页签时，应用可能退出。后台巡检改用 Codex 时，任务可能在启动时停止。"
+        ]
+      },
+      "en": {
+        "headline": "Review requests on your phone, revisit questions and move local models",
+        "summary": "See what needs your approval when you open the Mobile App. On your computer, jump back to an earlier question or switch models without leaving the conversation.",
+        "highlights": [
+          {
+            "icon": "shield",
+            "module": "settings",
+            "actionPath": "settings/phones",
+            "title": "Find requests that need your attention",
+            "summary": "Follow a pending request to its bot and conversation. After you switch computers or accounts, the Mobile App checks the workspace before using cached data or sending queued messages. Attachments and screenshots stay with their workspace."
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Revisit a question and draft your next message",
+            "summary": "Use Prompt history to jump to a question and back to where you were. Type / and choose Templates to draft an email, make a checklist or compare two options. Fill in the blanks and send when ready."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Move local models to another drive",
+            "summary": "Stop running models and downloads in the desktop app, then move the folder. LingerX verifies the copies before switching drives. Removal tries the Trash first. On Windows or if Trash is unavailable, it stops unless you choose permanent deletion."
+          }
+        ],
+        "fixes": [
+          "Chat: Pin and reorder favorite models on this device. For some model errors, you can switch models with or without resending your question. Queued follow-ups pause, and an older tab will no longer send a withdrawn message.",
+          "Chat: Stay at your question or follow a long reply as it arrives. Adjust thinking effort in supported direct chats, resize the message box by dragging or double-click its edge to reset it. Equations render offline.",
+          "Chat: LingerX looks for Codex again after an update. If the original service is unavailable, LingerX keeps the session so you can retry later.",
+          "Mobile App: On Android, going offline or switching connections stops the old connection before it sends another message. Unsent messages keep their place and remaining retries.",
+          "Local models: After a crash, LingerX can try to reload a model up to three times in ten minutes by default. It skips retries after a manual unload, when memory runs out or when files are missing. Ask again to restart an interrupted reply.",
+          "Privacy: Local model logs mask common email addresses and home folder paths. Action receipts distinguish incoming from outgoing data.",
+          "Automations: Live Center shows completed runs even when they sent no notification. The list identifies tasks waiting for a quota reset.",
+          "Workspace: The sidebar no longer clips the full-screen terminal. World Radio accounts for daylight saving time at the station."
+        ],
+        "knownIssues": [
+          "Two reports from v0.13.0 on macOS are still under investigation. Switching Data & Migration tabs with accessibility tools may close the app. A background check that falls back to Codex may stop during startup."
+        ]
+      }
+    },
+    {
+      "version": "0.13.0",
+      "publishedAt": "2026-12-22",
+      "zh": {
+        "headline": "本地模型多模态中心与硬件适配调优、DeepSeek 插件生态与流式桥接、电脑操控人类接管防打扰、Markdown 预览直编与单条回复一键朗读",
+        "summary": "本次里程碑更新进一步打磨本地模型生态、原生引擎扩展与日常交互手感：带来开放式自定义多模态模型中心与按硬件一键筛选调优，落地 DeepSeek 插件可视化管理与逐字流式桥接，新增电脑操控期间的人类键鼠接管防打扰保护，支持本地 Markdown 预览态所见即所得直编与属性表、单条回复本地语音优先一键朗读，并同步上架 v0.12.0 正式版本影片与进化星图 v0.13.0 里程碑。",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "本地模型多模态中心、自定义模型接入与硬件适配全能调优",
+            "summary": "全新多模态本地模型中心开放自定义模型接入，新增语音活动检测（VAD）卡片与显存池分布拆解，并与命令行能力保持一致；支持按本机硬件一键筛选适配模型、行内直接切换量化版本，提供独立引擎运行日志面板、BYOK 自定义模型别名与统一网关延迟遥测，从挑模型到排查推理耗时一气呵成。"
+          },
+          {
+            "icon": "plug",
+            "module": "computers",
+            "actionPath": "settings/tools/deepseek-extensions",
+            "title": "DeepSeek 插件可视化扩展、流式桥接与电脑操控（CUA）人类接管防打扰",
+            "summary": "在「设置 › 扩展」中可视化浏览、安装、启停与管理 DeepSeek Harness（dsh）插件生态，并内置桥接插件补齐逐字流式回复与严格只读 Look Around 巡检能力；AI 执行电脑操控期间一旦检测到用户移动鼠标或敲击键盘即刻自动暂停并让出控制权，停止操作 3 秒后平滑恢复续跑，彻底告别抢鼠抢键打扰。"
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "本地 Markdown 预览态直编与属性表、单条回复一键朗读与进化星图升级",
+            "summary": "预览本地 Markdown 文档时无需切回源码模式，即可在预览界面直接编辑正文与结构化文档属性表；每条助手回复支持本地语音优先的一键朗读与紧凑悬浮播放控制条，听读切换更轻巧；进化星图升级至 v0.13.0，正式上架 v0.12.0 版本更新影片并新增本版核心演进里程碑。"
+          }
+        ],
+        "fixes": [
+          "升级续聊与运行引擎：修复升级后既有助手继续对话触发上下文归属冲突的问题，旧版已升级数据自动原地无损恢复，同时严守跨实例安全隔离边界",
+          "升级续聊与运行引擎：修复超大工作目录下 Codex 技能扫描投影不可用的问题并加固目录清理，同时消除 DeepSeek 插件加载时的输出竞争以提升稳定性",
+          "对话与界面：修复从远方电波返回原会话时聊天区报错的问题，以及 HTML 预览手动刷新后残留过期提示且未重新载入画面的异常",
+          "对话与界面：补齐 Antigravity 无可选模型引导与实时中心失败分布项的中文本地化文案，修复带前导斜杠的技能名称筛选偏差及进化星图两位数次版本高亮错位",
+          "手册与基础稳定性：同步最新使用手册内容，并完成多项后台运行与跨平台稳定性加固"
+        ]
+      },
+      "en": {
+        "headline": "Multimodal Local Models Hub & Hardware Tuning, DeepSeek Extensions & Streaming Bridge, Human-Takeover CUA Guard, Inline Markdown Editing & Single-Reply Read Aloud",
+        "summary": "This milestone release deepens local AI tuning, native runtime extensibility, and everyday interaction ergonomics: an open multimodal Local Models Hub with one-click hardware-fit filtering, visual DeepSeek plugin management with token-by-token streaming bridge support, automatic human-takeover protection during Computer Use, direct WYSIWYG preview editing with properties tables for local Markdown files, local-first single-reply read aloud, and Evolution Atlas upgraded to v0.13.0 with the published v0.12.0 release film.",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Multimodal Local Models Hub, open custom models & hardware-fit tuning",
+            "summary": "An expanded multimodal Local Models Hub opens up custom model onboarding with a Voice Activity Detection (VAD) card, memory pool breakdown, and CLI parity. Filter compatible models for your machine's hardware in one click, switch quantization variants inline, inspect dedicated engine runtime logs, configure BYOK custom model aliases, and view unified gateway latency timings from one surface."
+          },
+          {
+            "icon": "plug",
+            "module": "computers",
+            "actionPath": "settings/tools/deepseek-extensions",
+            "title": "DeepSeek Harness (dsh) Extensions, streaming bridge & human-takeover CUA protection",
+            "summary": "Discover, install, toggle, and manage DeepSeek Harness (dsh) extensions visually in Settings › Extensions, paired with a built-in bridge extension that adds token-by-token streaming replies and strict read-only Look Around support. During AI Computer Use, any mouse movement or keyboard input automatically pauses control to hand the machine back immediately, then resumes smoothly 3 seconds after input stops."
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Inline local Markdown preview editing, single-reply read aloud & Evolution Atlas v0.13.0",
+            "summary": "Edit body content and structured properties tables directly inside local Markdown previews without switching back to raw source. Every assistant reply gains local-first one-click read aloud with a compact playback control bar. Evolution Atlas upgrades to v0.13.0, publishing the v0.12.0 release film alongside new v0.13.0 milestones."
+          }
+        ],
+        "fixes": [
+          "Upgrade Continuity & Runtimes: Fixed existing assistants hitting context ownership conflicts after upgrading so pre-upgrade conversation state recovers cleanly in place while preserving cross-instance isolation",
+          "Upgrade Continuity & Runtimes: Fixed Codex skill projection failures in large workspaces with hardened directory cleanup, and eliminated an output race during DeepSeek extension execution",
+          "Chat & Interface: Fixed a chat view crash when returning from Briefing, and cleared stale expiry notices while reloading the HTML preview frame on manual refresh",
+          "Chat & Interface: Localized the Antigravity empty-model notice and Live Center failure distribution labels, matched leading-slash skill names in filters, and fixed double-digit minor version highlighting in Evolution Atlas",
+          "Manual & Stability: Synced the latest user manual and hardened background reliability across platforms"
+        ]
+      }
+    },
+    {
       "version": "0.12.0",
       "publishedAt": "2026-12-22",
       "zh": {

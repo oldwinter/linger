@@ -551,11 +551,28 @@ func (s *Service) ListContexts(ctx context.Context, agentID string) ([]Context, 
 	return contextsFromRows(ctx, queries, rows)
 }
 
+// SetContextResidency transitions a Context's target residency under CAS revision checks,
+// optionally rejecting suspension atomically when waiting Runs or steers exist.
 func (s *Service) SetContextResidency(ctx context.Context, input SetContextResidencyInput) (Context, error) {
 	if _, err := DecodeContextKey(input.ContextKey); err != nil || input.ExpectedRevision < 1 || !validResidency(input.TargetResidency) {
 		return Context{}, ErrInvalid
 	}
 	return executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (Context, error) {
+		if input.OnlyIfNoWaitingWork && input.TargetResidency == "suspended" {
+			if _, err := queries.LockAgentExecutionContextForUpdate(ctx, input.ContextKey); err != nil {
+				if isNoRows(err) {
+					return Context{}, ErrNotFound
+				}
+				return Context{}, err
+			}
+			hasWaiting, err := queries.AgentRuntimeContextHasPendingWork(ctx, input.ContextKey)
+			if err != nil {
+				return Context{}, err
+			}
+			if hasWaiting {
+				return Context{}, ErrContextHasWaitingWork
+			}
+		}
 		changed, err := queries.SetAgentExecutionContextResidency(ctx, store.SetAgentExecutionContextResidencyParams{
 			TargetResidency: input.TargetResidency, ContextKey: input.ContextKey,
 			ExpectedRevision: input.ExpectedRevision,

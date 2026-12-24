@@ -91,8 +91,8 @@ func (s *AppStore) resetStudioStateLocked() {
 // the active connected host and publishes the updated snapshot to subscribers.
 func (s *AppStore) RefreshStudioSnapshot(ctx context.Context) error {
 	s.mu.Lock()
-	client := s.client
-	gen := s.connGen
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, gen := session.Client, session.Generation
 	tenantID := strings.TrimSpace(s.tenantID)
 	if client == nil || tenantID == "" {
 		s.studioLoading = false
@@ -107,7 +107,7 @@ func (s *AppStore) RefreshStudioSnapshot(ctx context.Context) error {
 	resp, err := client.GetLiveStudioSnapshot(ctx, tenantID)
 
 	s.mu.Lock()
-	if s.connGen != gen || s.client != client {
+	if s.workspaceGen != gen || s.client != client {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -131,8 +131,8 @@ func (s *AppStore) RefreshStudioSnapshot(ctx context.Context) error {
 // kept strictly in memory and are NEVER persisted to the local SQLite cache.
 func (s *AppStore) RefreshStudioTimelapse(ctx context.Context, unredact bool) error {
 	s.mu.Lock()
-	client := s.client
-	gen := s.connGen
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, gen := session.Client, session.Generation
 	tenantID := strings.TrimSpace(s.tenantID)
 	if client == nil || tenantID == "" {
 		s.studioTimelapseLoading = false
@@ -150,7 +150,7 @@ func (s *AppStore) RefreshStudioTimelapse(ctx context.Context, unredact bool) er
 	})
 
 	s.mu.Lock()
-	if s.connGen != gen || s.client != client {
+	if s.workspaceGen != gen || s.client != client {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -179,12 +179,13 @@ func (s *AppStore) RefreshStudioTimelapse(ctx context.Context, unredact bool) er
 // the active connection session when SSE delivers run, decision, or room updates.
 func (s *AppStore) ScheduleStudioSnapshotRefresh() {
 	s.mu.Lock()
-	if s.client == nil || strings.TrimSpace(s.tenantID) == "" || s.connSessionCtx == nil {
+	session := s.outboxSessionLocked()
+	if session.Client == nil || strings.TrimSpace(s.tenantID) == "" || s.connSessionCtx == nil {
 		s.mu.Unlock()
 		return
 	}
-	gen := s.connGen
-	sessCtx := s.connSessionCtx
+	gen := s.workspaceGen
+	sessCtx := context.WithValue(s.connSessionCtx, workspaceContextKey{}, session)
 	delay := s.studioRefreshDebounce
 	if delay <= 0 {
 		delay = DefaultStudioRefreshDebounce
@@ -196,7 +197,7 @@ func (s *AppStore) ScheduleStudioSnapshotRefresh() {
 	}
 	s.studioRefreshTimer = time.AfterFunc(delay, func() {
 		s.mu.Lock()
-		if s.connGen != gen || s.client == nil {
+		if s.workspaceGen != gen || s.client == nil {
 			s.mu.Unlock()
 			return
 		}

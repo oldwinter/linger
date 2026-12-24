@@ -120,12 +120,15 @@ type AndroidProgressNotifier interface {
 // HandoffProgressTracker tracks active Pocket Handoff Live Activity / Android FCM
 // progress state across hosts in a thread-safe manner and drives AndroidProgressNotifier.
 type HandoffProgressTracker struct {
-	mu       sync.RWMutex
-	notifier AndroidProgressNotifier
-	onChange func(*LiveHandoffState)
-	states   map[string]LiveHandoffState
-	activeID string
-	now      func() time.Time
+	notifierMu      sync.Mutex
+	mu              sync.RWMutex
+	notifier        AndroidProgressNotifier
+	onChange        func(*LiveHandoffState)
+	states          map[string]LiveHandoffState
+	activeID        string
+	resetEpoch      uint64
+	minWorkspaceGen uint64
+	now             func() time.Time
 }
 
 // NewHandoffProgressTracker creates a thread-safe Live Activity & Android fallback tracker.
@@ -179,23 +182,80 @@ func hostTrackerKey(hostID string) string {
 	return k
 }
 
+// ResetEpoch returns the monotonic epoch incremented on every tracker reset.
+func (t *HandoffProgressTracker) ResetEpoch() uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.resetEpoch
+}
+
+// FenceWorkspace advances the minimum workspace generation accepted by
+// ApplyFenced so payloads from superseded workspace generations are discarded.
+func (t *HandoffProgressTracker) FenceWorkspace(generation uint64) {
+	t.mu.Lock()
+	if generation > t.minWorkspaceGen {
+		t.minWorkspaceGen = generation
+	}
+	t.mu.Unlock()
+}
+
 // Apply processes an incoming liveactivity push payload (start, update, or end),
 // updates active state, dispatches ShowOrUpdate or Cancel to AndroidProgressNotifier,
 // and returns the resulting active state (or nil when ended).
 func (t *HandoffProgressTracker) Apply(payload LiveActivityPushPayload) *LiveHandoffState {
+	active, _ := t.applyInternal(payload, false, 0, 0, nil)
+	return active
+}
+
+// ApplyFenced applies payload only while expectedResetEpoch, workspaceGen, and
+// verify remain valid, preventing stale, locked, or cross-workspace payloads
+// from reaching HandoffProgressTracker state or AndroidProgressNotifier.
+func (t *HandoffProgressTracker) ApplyFenced(
+	payload LiveActivityPushPayload,
+	expectedResetEpoch uint64,
+	workspaceGen uint64,
+	verify func() bool,
+) (*LiveHandoffState, bool) {
+	return t.applyInternal(payload, true, expectedResetEpoch, workspaceGen, verify)
+}
+
+func (t *HandoffProgressTracker) applyInternal(
+	payload LiveActivityPushPayload,
+	fenced bool,
+	expectedResetEpoch uint64,
+	workspaceGen uint64,
+	verify func() bool,
+) (*LiveHandoffState, bool) {
 	key := hostTrackerKey(payload.HostID)
 
+	t.notifierMu.Lock()
+	if fenced && verify != nil && !verify() {
+		t.notifierMu.Unlock()
+		return nil, false
+	}
+
 	t.mu.Lock()
+	if fenced {
+		if t.resetEpoch != expectedResetEpoch || (workspaceGen > 0 && workspaceGen < t.minWorkspaceGen) {
+			t.mu.Unlock()
+			t.notifierMu.Unlock()
+			return nil, false
+		}
+	}
 	if existing, ok := t.states[key]; ok {
 		if payload.Timestamp > 0 && existing.Payload.Timestamp > 0 && payload.Timestamp < existing.Payload.Timestamp {
 			active := t.activeCopyLocked()
 			t.mu.Unlock()
-			return active
+			t.notifierMu.Unlock()
+			return active, true
 		}
 	}
 
 	notifier := t.notifier
 	onChange := t.onChange
+	appliedEpoch := t.resetEpoch
+	prevState, hadPrev := t.states[key]
+	prevActiveID := t.activeID
 
 	shouldEnd := payload.Event == LiveActivityEventEnd ||
 		(payload.ActiveCount <= 0 && payload.NeedsYouCount <= 0)
@@ -232,6 +292,21 @@ func (t *HandoffProgressTracker) Apply(payload LiveActivityPushPayload) *LiveHan
 	active := t.activeCopyLocked()
 	t.mu.Unlock()
 
+	if fenced && (t.ResetEpoch() != appliedEpoch || (verify != nil && !verify())) {
+		t.mu.Lock()
+		if t.resetEpoch == appliedEpoch {
+			if hadPrev {
+				t.states[key] = prevState
+			} else {
+				delete(t.states, key)
+			}
+			t.activeID = prevActiveID
+		}
+		t.mu.Unlock()
+		t.notifierMu.Unlock()
+		return nil, false
+	}
+
 	if notifier != nil {
 		if cancelHost {
 			_ = notifier.Cancel(payload.HostID)
@@ -239,15 +314,21 @@ func (t *HandoffProgressTracker) Apply(payload LiveActivityPushPayload) *LiveHan
 			_ = notifier.ShowOrUpdate(*notif)
 		}
 	}
+	t.notifierMu.Unlock()
+
+	if fenced && (t.ResetEpoch() != appliedEpoch || (verify != nil && !verify())) {
+		return nil, false
+	}
 	if onChange != nil {
 		onChange(active)
 	}
-	return active
+	return active, true
 }
 
 // Clear removes tracked handoff state for hostID (or all hosts when hostID is empty)
 // and cancels any corresponding Android ongoing progress notification.
 func (t *HandoffProgressTracker) Clear(hostID string) {
+	t.notifierMu.Lock()
 	t.mu.Lock()
 	notifier := t.notifier
 	onChange := t.onChange
@@ -278,9 +359,40 @@ func (t *HandoffProgressTracker) Clear(hostID string) {
 			_ = notifier.Cancel(id)
 		}
 	}
+	t.notifierMu.Unlock()
 	if onChange != nil {
 		onChange(active)
 	}
+}
+
+// ResetSilent clears all tracked Live Activity states without invoking onChange
+// so callers holding another mutex (such as AppStore.mu) can wipe stale states
+// safely and cancel any Android ongoing notifications outside locks.
+func (t *HandoffProgressTracker) ResetSilent() ([]string, AndroidProgressNotifier) {
+	t.mu.Lock()
+	t.resetEpoch++
+	notifier := t.notifier
+	var cancelIDs []string
+	for _, st := range t.states {
+		cancelIDs = append(cancelIDs, st.Payload.HostID)
+	}
+	t.states = map[string]LiveHandoffState{}
+	t.activeID = ""
+	t.mu.Unlock()
+	return cancelIDs, notifier
+}
+
+func (t *HandoffProgressTracker) cancelAsync(cancelIDs []string, notifier AndroidProgressNotifier) {
+	if notifier == nil || len(cancelIDs) == 0 {
+		return
+	}
+	go func() {
+		t.notifierMu.Lock()
+		defer t.notifierMu.Unlock()
+		for _, id := range cancelIDs {
+			_ = notifier.Cancel(id)
+		}
+	}()
 }
 
 func (t *HandoffProgressTracker) recomputeActiveLocked() {
@@ -580,6 +692,7 @@ func (m *Manager) SyncLiveActivityGrant(
 	if client == nil {
 		return api.PushGrantResponse{}, errors.New("pushbridge: API client is nil")
 	}
+	epoch := m.currentHostEpoch()
 	tokenKind = strings.TrimSpace(tokenKind)
 	if tokenKind != api.LiveActivityTokenKindPushToStart && tokenKind != api.LiveActivityTokenKindActivityUpdate {
 		return api.PushGrantResponse{}, fmt.Errorf("pushbridge: invalid live activity token kind %q", tokenKind)
@@ -635,6 +748,10 @@ func (m *Manager) SyncLiveActivityGrant(
 	}
 
 	m.mu.Lock()
+	if m.hostEpoch != epoch || ctx.Err() != nil {
+		m.mu.Unlock()
+		return api.PushGrantResponse{}, context.Canceled
+	}
 	m.status.LiveActivityGrantActive = true
 	m.mu.Unlock()
 	return grantResp, nil
@@ -646,13 +763,18 @@ func (m *Manager) ClearLiveActivityGrant(ctx context.Context, client *api.Client
 	if client == nil {
 		return errors.New("pushbridge: API client is nil")
 	}
+	epoch := m.currentHostEpoch()
 	if err := client.DeletePhoneLiveActivityGrant(ctx, tokenKind); err != nil {
 		return err
 	}
-	if strings.TrimSpace(tokenKind) == "" {
-		m.mu.Lock()
-		m.status.LiveActivityGrantActive = false
+	m.mu.Lock()
+	if m.hostEpoch != epoch || ctx.Err() != nil {
 		m.mu.Unlock()
+		return context.Canceled
 	}
+	if strings.TrimSpace(tokenKind) == "" {
+		m.status.LiveActivityGrantActive = false
+	}
+	m.mu.Unlock()
 	return nil
 }

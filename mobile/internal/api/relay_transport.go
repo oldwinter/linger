@@ -82,6 +82,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		},
 		OnWelcome:  cfg.OnRelayWelcome,
 		OnApproved: cfg.OnRelayApproved,
+		OnRevoked:  cfg.OnRelayRevoked,
 	})
 	if err != nil {
 		return nil, "", err

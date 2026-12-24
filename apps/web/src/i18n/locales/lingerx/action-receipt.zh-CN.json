@@ -1,0 +1,15 @@
+{
+  "receiptNetwork": {
+    "confirmed": "已确认外发 {traffic}",
+    "hosts": "通信对象：{hosts}",
+    "label": "网络活动",
+    "otherUnknown": "另有网络活动去向未确认。",
+    "proxyDetails": "{sent} 已到本机代理，最终去向无法确认。",
+    "proxyEstimate": "约 {sent} 已到本机代理，最终去向无法确认。",
+    "proxyObserved": "本机代理的最终去向无法确认。",
+    "proxySummary": "去向未确认",
+    "received": "接收 {traffic}",
+    "receivedUnknown": "接收 {traffic} · 去向未确认",
+    "unknown": "无法确认最终去向。"
+  }
+}

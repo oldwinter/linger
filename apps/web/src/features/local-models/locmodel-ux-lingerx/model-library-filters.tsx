@@ -277,12 +277,37 @@ export function resolveActiveVariantResolution(
       return {
         autoSwitchedForFit:
           criteria.fitsOnly &&
-          eligibleVariants[0].model.id !== group.defaultEntry.model.id,
+          visionScopedBaselineId(group, criteria, view) !==
+            eligibleVariants[0].model.id,
         entry: eligibleVariants[0],
       };
     }
   }
   return { autoSwitchedForFit: false, entry: group.defaultEntry };
+}
+
+/**
+ * The entry that would be selected under the same Vision criterion with
+ * `fitsOnly` disabled: the group default when it passes Vision, else the
+ * first Vision-eligible variant. The "Auto-matched size" badge is honest
+ * only when the Fits filter itself disqualifies this Vision-scoped baseline
+ * and promotes a different eligible variant — a Vision-only promotion must
+ * never be mislabeled as a fit-driven switch, in either toggle order.
+ */
+function visionScopedBaselineId(
+  group: ModelCardGroup,
+  criteria: ModelLibraryFilterCriteria,
+  view: LocalModelsView,
+): string {
+  const visionOnly: ModelLibraryFilterCriteria = {
+    fitsOnly: false,
+    visionOnly: criteria.visionOnly,
+  };
+  if (isEntryMatchingFilters(group.defaultEntry, visionOnly, view)) {
+    return group.defaultEntry.model.id;
+  }
+  const scoped = filterGroupVariants(group, visionOnly, view);
+  return scoped[0]?.model.id ?? group.defaultEntry.model.id;
 }
 
 export function resolveActiveVariantEntry(

@@ -92,7 +92,7 @@ final class Wave7GlobalSearchTests: XCTestCase {
         await store.handleSearchHitSelection(msgHit, dismissModal: true)
         await MainActor.run {
             XCTAssertEqual(store.activeTab, .rooms)
-            XCTAssertEqual(store.chatNavigationPath.last, Wave3DemoFixtures.weeklyRoomId)
+            XCTAssertEqual(store.chatNavigationPath.last?.roomID, Wave3DemoFixtures.weeklyRoomId)
             XCTAssertEqual(store.focusCoordinator.activeRequest?.messageId, Wave3DemoFixtures.weeklySummaryMessageId)
         }
     }

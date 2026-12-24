@@ -94,7 +94,7 @@ class LiveOpsController(
     ) {
         if (!gateway.isActive) return
         val payload = buildJsonObject(build)
-        scope.launch(Dispatchers.IO) {
+        scope.captureWorkspaceOnLaunch().launch(Dispatchers.IO) {
             val resp = gateway.dispatch(type, payload)
             withContext(Dispatchers.Main) { onResult(resp) }
         }

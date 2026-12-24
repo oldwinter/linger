@@ -994,7 +994,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
 });
 
 describe("MessageComposer layered slash menu", () => {
-  it("opens Room actions menu on leading / when slashCommands are provided and invokes /jury on Enter", () => {
+  it("opens Room actions menu on leading / when slashCommands are provided and invokes /jury on Enter", async () => {
     const onSelectJury = vi.fn();
     const onSend = vi.fn();
     render(
@@ -1015,7 +1015,7 @@ describe("MessageComposer layered slash menu", () => {
 
     const editor = screen.getByRole("textbox");
     fireEvent.change(editor, { target: { value: "/ju", selectionStart: 3 } });
-    expect(screen.getByText("Room actions")).toBeInTheDocument();
+    expect(await screen.findByText("Room actions")).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /\/jury/i })).toBeInTheDocument();
 
     fireEvent.keyDown(editor, { key: "Enter" });
@@ -1043,7 +1043,9 @@ describe("MessageComposer layered slash menu", () => {
       );
       const editor = screen.getByRole("textbox");
       fireEvent.change(editor, { target: { value: "/", selectionStart: 1 } });
-      expect(screen.getByText(zhCN.composer.roomActions)).toBeInTheDocument();
+      expect(
+        await screen.findByText(zhCN.composer.roomActions),
+      ).toBeInTheDocument();
     } finally {
       resetLanguageForTest();
     }
@@ -1412,5 +1414,82 @@ describe("MessageComposer layered slash menu", () => {
     } finally {
       resetLanguageForTest();
     }
+  });
+
+  it("synchronously scans against an explicit cloud channel override even while current shield channel is still local (P1-3)", async () => {
+    const overview: PrivacyRouterOverview = {
+      available: true,
+      computer_id: "comp-1",
+      gateway_healthy: true,
+      glossary: [],
+      pending_decisions: [],
+      policy: {
+        block_categories: ["EMAIL", "API_KEY"],
+        mode: "strict",
+      },
+      recent_events: [],
+      savings: {
+        calls_local: 0,
+        calls_remote: 0,
+        estimated_saved_usd: 0,
+        tokens_masked: 0,
+      },
+    } as unknown as PrivacyRouterOverview;
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(overview),
+      purgeSession: vi.fn(),
+      submitDecision: vi.fn(),
+      updateGlossary: vi.fn(),
+      updatePolicy: vi.fn(),
+    } as unknown as PrivacyRouterClient;
+
+    let syncedChecker:
+      | ((
+          body: string,
+          channelOverride?: {
+            readonly kind: "direct";
+            readonly runtimeLabel: string;
+          },
+        ) => ReturnType<typeof previewAirlockRedaction>)
+      | null = null;
+
+    render(
+      wrap(
+        <ComposerPrivacyShield
+          channelOverride={{ kind: "local" }}
+          client={client}
+          computerId="comp-1"
+          draftBody="Reach out to alice@example.com"
+          onDraftCheckerSync={(checker) => {
+            syncedChecker = checker;
+          }}
+          roomId="room-local-to-cloud"
+          tenantId="tenant-1"
+        />,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(syncedChecker).not.toBeNull();
+      // Wait for overview policy (block_categories: ["EMAIL", "API_KEY"]) to hydrate into syncedChecker.
+      expect(
+        syncedChecker!("Reach out to alice@example.com", {
+          kind: "direct",
+          runtimeLabel: "OpenAI",
+        }).policyMode,
+      ).toBe("strict");
+    });
+    // Default local channel produces 0 blocks.
+    expect(syncedChecker!("Reach out to alice@example.com").blockedCount).toBe(
+      0,
+    );
+    // Synchronously overriding to direct cloud (e.g. immediately after local->cloud recovery switch)
+    // MUST catch and block the sensitive email without waiting for a React passive effect re-sync!
+    const cloudPreview = syncedChecker!("Reach out to alice@example.com", {
+      kind: "direct",
+      runtimeLabel: "OpenAI",
+    });
+    expect(cloudPreview.blockedCount).toBeGreaterThan(0);
+    expect(cloudPreview.entityCounts.EMAIL).toBe(1);
   });
 });

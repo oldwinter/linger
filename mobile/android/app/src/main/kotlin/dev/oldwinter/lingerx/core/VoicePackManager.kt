@@ -22,6 +22,20 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 
+internal fun LingerUiState.voiceResumeOwner(): String? {
+    if (core.demoMode || core.biometricLocked || core.suspended || !canUseBotOperations()) return null
+    val key = identityKey()
+    return localKey("voice", key.hostId ?: return null, key.tenantId ?: return null,
+        key.accountId ?: return null, key.actorId ?: return null)
+}
+
+internal fun PendingVoiceResume?.authorizedRoom(explicitRoomId: String?, nowEpochMs: Long, ownerKey: String?): String? {
+    if (this == null || ownerKey.isNullOrBlank() || owner != ownerKey || !isFresh(nowEpochMs)) return null
+    val target = roomId.trim()
+    if (explicitRoomId != null && explicitRoomId.trim() != target) return null
+    return target.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
+}
+
 /**
  * Manages the on-demand Android `voice_pack` Split APK (LiveKit WebRTC native libraries).
  *
@@ -33,6 +47,7 @@ import java.io.FileInputStream
 class VoicePackManager(
     private val appContext: Context,
     private val scope: CoroutineScope,
+    private val currentState: () -> LingerUiState,
 ) {
     private val _state = MutableStateFlow(computeInitialState())
     val state: StateFlow<VoicePackUiState> = _state.asStateFlow()
@@ -51,9 +66,6 @@ class VoicePackManager(
     @Volatile
     private var stagedSourceHost: String = "github.com"
 
-    @Volatile
-    private var pendingAutoResumeRoomId: String? = null
-
     init {
         VoicePackInstallBus.setListener { operation, status, message ->
             handleInstallResult(operation, status, message)
@@ -63,26 +75,58 @@ class VoicePackManager(
 
     fun isReady(): Boolean = detectInstallSource() != VoicePackInstallSource.NOT_INSTALLED
 
-    /** Records an intent-delivered room ID or consumes a persisted post-install resume marker. */
+    private val resumeLock = Any()
+    private var authorizedInstall: PendingVoiceResume? = null
+
+    // Capture the caller before any work leaves Main. A later install of the
+    // same room must not be able to reuse an earlier asynchronous completion.
+    private fun authorize(roomId: String?): PendingVoiceResume? = synchronized(resumeLock) {
+        val state = currentState()
+        val owner = state.voiceResumeOwner()
+        val valid = owner != null && roomId != null && (state.route as? AppRoute.Voice)?.roomId == roomId &&
+            state.canResumeVoice(state, roomId)
+        val pending = if (valid) PendingVoiceResume(requireNotNull(roomId), System.currentTimeMillis(), owner) else null
+        authorizedInstall = pending
+        VoicePackPrefs.clearPendingResume(appContext)
+        pending
+    }
+
+    internal fun hasPendingResume() = VoicePackPrefs.readPendingResume(appContext) != null
+
+    // This in-memory marker keeps the setup screen through the permission
+    // activity. Only authorize() may grant a persisted resume on installation.
+    private fun setupRoom(roomId: String?) = roomId?.takeIf { currentState().canKeepVoiceSetup(it) }
+
+    // Leaving call preparation does not cancel an authorized pack installation.
+    // It does revoke its permission to bring the old room back on completion.
+    internal fun forgetPendingCall() {
+        synchronized(resumeLock) {
+            authorizedInstall = null
+            _state.update { it.copy(pendingRoomId = null) }
+            VoicePackPrefs.clearPendingResume(appContext)
+            VoicePackInstallReceiver.cancelResumeNotification(appContext)
+        }
+    }
+
+    /** A late notification cannot recreate permission revoked by leaving, locking or switching. */
     fun resolveAutoResumeRoom(
         explicitRoomId: String? = null,
         isReadyForCall: Boolean,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): String? {
-        refreshStatus()
-        val explicit = explicitRoomId?.trim()?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
-        if (explicit != null) pendingAutoResumeRoomId = explicit
-        val candidate = (pendingAutoResumeRoomId ?: consumePendingVoiceResume(nowEpochMs))
-            ?.trim()
-            ?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
-            ?: return null
-        if (!isReady()) return null
-        if (!isReadyForCall) {
-            pendingAutoResumeRoomId = candidate
+        if (!isReadyForCall) return null
+        val pending = VoicePackPrefs.readPendingResume(appContext) ?: return null
+        val state = currentState()
+        val candidate = pending.authorizedRoom(explicitRoomId, nowEpochMs, state.voiceResumeOwner())
+        if (candidate == null) {
+            forgetPendingCall()
             return null
         }
-        pendingAutoResumeRoomId = null
-        VoicePackInstallReceiver.cancelResumeNotification(appContext)
+        if (!isReady()) return null
+        // Me can arrive before the first room list. Never consume on an
+        // empty hydrate, and never start without actual room membership.
+        if (state.roomsScope.rooms.isEmpty()) return null
+        forgetPendingCall()
         return candidate
     }
 
@@ -165,16 +209,6 @@ class VoicePackManager(
     }
 
     /**
-     * Consumes any fresh pending voice room resume marker recorded before a `MODE_INHERIT_EXISTING`
-     * split install restarted the process.
-     */
-    fun consumePendingVoiceResume(nowEpochMs: Long = System.currentTimeMillis()): String? {
-        val pending = VoicePackPrefs.readPendingResume(appContext) ?: return null
-        VoicePackPrefs.clearPendingResume(appContext)
-        return if (isReady() && pending.isFresh(nowEpochMs)) pending.roomId else null
-    }
-
-    /**
      * Downloads the version-matched Voice Pack manifest + Split APK, verifies SHA-256 and
      * APK package/versionCode/certificate compatibility, then commits the `PackageInstaller`
      * `MODE_INHERIT_EXISTING` session (or asks for `REQUEST_INSTALL_PACKAGES` first).
@@ -214,6 +248,7 @@ class VoicePackManager(
             return
         }
 
+        val pending = authorize(pendingRoomId)
         val initialHost = endpointCandidates.first().sourceHost
         _state.update {
             it.copy(
@@ -225,7 +260,7 @@ class VoicePackManager(
                 expectedSha256 = null,
                 errorCode = null,
                 errorDetail = null,
-                pendingRoomId = pendingRoomId ?: it.pendingRoomId,
+                pendingRoomId = setupRoom(pendingRoomId),
             )
         }
 
@@ -335,7 +370,7 @@ class VoicePackManager(
                     apkFile = destFile,
                     manifest = validated,
                     sourceHost = downloadResult.sourceHost,
-                    pendingRoomId = pendingRoomId ?: _state.value.pendingRoomId,
+                    pending = pending,
                 )
             } catch (ce: CancellationException) {
                 VoicePackPrefs.clearStagedMetadata(appContext)
@@ -423,11 +458,12 @@ class VoicePackManager(
                 return
             }
             StagedInstallAction.NEED_PERMISSION -> {
-                _state.update { it.copy(phase = VoicePackPhase.PERMISSION_REQUIRED) }
+                _state.update { it.copy(phase = VoicePackPhase.PERMISSION_REQUIRED, pendingRoomId = setupRoom(pendingRoomId)) }
                 return
             }
             StagedInstallAction.COMMIT_STAGED -> {
                 val activeToken = token ?: return
+                val pending = authorize(pendingRoomId)
                 val validApk = apk ?: run {
                     operationGate.finish(activeToken)
                     return
@@ -441,7 +477,7 @@ class VoicePackManager(
                         phase = VoicePackPhase.INSTALLING,
                         errorCode = null,
                         errorDetail = null,
-                        pendingRoomId = pendingRoomId ?: it.pendingRoomId,
+                        pendingRoomId = setupRoom(pendingRoomId),
                     )
                 }
                 operationJob?.cancel()
@@ -451,7 +487,7 @@ class VoicePackManager(
                             apkFile = validApk,
                             manifest = validManifest,
                             sourceHost = stagedSourceHost,
-                            pendingRoomId = pendingRoomId ?: _state.value.pendingRoomId,
+                            pending = pending,
                         )
                     } catch (ce: CancellationException) {
                         VoicePackPrefs.clearStagedMetadata(appContext)
@@ -475,13 +511,12 @@ class VoicePackManager(
     }
 
     fun cancelDownload() {
+        forgetPendingCall()
         operationJob?.cancel()
         operationJob = null
         operationGate.reset()
         VoicePackPrefs.clearStagedMetadata(appContext)
-        VoicePackPrefs.clearPendingResume(appContext)
         VoicePackPrefs.clearCacheDir(appContext)
-        VoicePackInstallReceiver.cancelResumeNotification(appContext)
         stagedApkFile = null
         stagedManifest = null
         _state.update {
@@ -574,7 +609,7 @@ class VoicePackManager(
         apkFile: File,
         manifest: VoicePackManifestDto,
         sourceHost: String,
-        pendingRoomId: String?,
+        pending: PendingVoiceResume?,
     ) {
         withContext(Dispatchers.IO) {
             _state.update {
@@ -591,8 +626,10 @@ class VoicePackManager(
                 sizeBytes = manifest.apkSizeBytes,
                 sourceHost = sourceHost,
             )
-            if (!pendingRoomId.isNullOrBlank()) {
-                VoicePackPrefs.savePendingResume(appContext, pendingRoomId)
+            synchronized(resumeLock) {
+                if (pending != null && pending === authorizedInstall && pending.isFresh(System.currentTimeMillis())) {
+                    VoicePackPrefs.savePendingResume(appContext, pending)
+                }
             }
 
             val installer = appContext.packageManager.packageInstaller
@@ -619,8 +656,8 @@ class VoicePackManager(
                     putExtra(VoicePackInstallReceiver.EXTRA_OPERATION, VoicePackInstallReceiver.OP_INSTALL)
                 }
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-                val pending = PendingIntent.getBroadcast(appContext, sessionId, cbIntent, flags)
-                session.commit(pending.intentSender)
+                val callback = PendingIntent.getBroadcast(appContext, sessionId, cbIntent, flags)
+                session.commit(callback.intentSender)
             }
         }
     }

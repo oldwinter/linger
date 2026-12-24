@@ -7,6 +7,13 @@ import org.junit.Test
 
 class MarkdownParserTest {
 
+    @Test
+    fun tableKeepsEscapedTrailingPipesAndPipesInsideInlineCode() {
+        val table = MarkdownParser.parse("Label | Value\n--- | ---\nA | value\\|\nB | `a | b` |").single() as MdBlock.Table
+        assertEquals("value|", table.rows[1][1].single().text)
+        assertEquals(MdRun("a | b", code = true), table.rows[2][1].single())
+    }
+
     private fun inline(text: String) = MarkdownParser.parseInline(text)
 
     @Test
@@ -234,5 +241,32 @@ class MarkdownParserTest {
             mentionRanges("@Scout and @Scout Prime!", listOf("@Scout", "@Scout Prime")),
         )
         assertEquals(emptyList<IntRange>(), mentionRanges("no mentions", listOf("@Scout")))
+    }
+
+    @Test
+    fun tablePreservesInlineStylesEscapedPipesAndFollowingParagraph() {
+        val blocks = MarkdownParser.parse("Summary\n| Name | Done |\n| :--- | ---: |\n| **A** | one\\|two |\nNext")
+        assertEquals(3, blocks.size)
+        val rows = (blocks[1] as MdBlock.Table).rows
+        assertEquals(2, rows.size)
+        assertEquals(true, rows[1][0].single().bold)
+        assertEquals("one|two", rows[1][1].single().text)
+        assertEquals("Next", (blocks.last() as MdBlock.Paragraph).runs.single().text)
+    }
+
+    @Test
+    fun unmatchedTableColumnsStayLiteral() {
+        val blocks = MarkdownParser.parse("A | B | C\n--- | ---\n1 | 2")
+        assertEquals(true, blocks.all { it is MdBlock.Paragraph })
+    }
+
+    @Test fun trailingEmptyTableCellsDoNotEndTheTableOrAddExtraColumns() {
+        val table = MarkdownParser.parse("A | B\n--- | ---\n1 | \n2 |\n| 3 | 4 | \n5 | value\\|").single() as MdBlock.Table
+        assertEquals(5, table.rows.size)
+        assertTrue(table.rows.all { it.size == 2 })
+        assertEquals("", table.rows[1].last().joinToString("") { it.text })
+        assertEquals("", table.rows[2].last().joinToString("") { it.text })
+        assertEquals("4", table.rows[3].last().single().text)
+        assertEquals("value|", table.rows.last().last().single().text)
     }
 }

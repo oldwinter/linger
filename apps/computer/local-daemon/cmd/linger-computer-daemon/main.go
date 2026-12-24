@@ -36,7 +36,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/webaccess"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	localprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
@@ -328,9 +327,8 @@ func run(args []string) (resultErr error) {
 	hostUnifiedBytes, hostMetalWorkingSetBytes := localmodels.DetectHostUnifiedMemory()
 	idleUnloadTTL := resolveLocalModelsIdleUnloadTTL(baseProviderEnvironment, hostUnifiedBytes, runtime.GOOS)
 	var localBackends []localmodels.LocalModelBackend
-	var omlxMu sync.Mutex
-	var omlxBackend *localmodels.OMLXBackend
-	var omlxMode localmodels.OMLXDiscoveryMode
+	var startupOMLXBackend *localmodels.OMLXBackend
+	var startupOMLXMode localmodels.OMLXDiscoveryMode
 	if omlxRes, omlxErr := localmodels.DiscoverOrCreateOMLXBackend(context.Background(), localmodels.OMLXDiscoveryOptions{
 		Environment:      baseProviderEnvironment,
 		StateDirectory:   localModelsDir,
@@ -338,11 +336,12 @@ func run(args []string) (resultErr error) {
 	}); omlxErr != nil {
 		slog.Warn("local_models.omlx_discovery_failed", "error", omlxErr)
 	} else if omlxRes.Backend != nil {
-		omlxBackend = omlxRes.Backend
-		omlxMode = omlxRes.Mode
+		startupOMLXBackend = omlxRes.Backend
+		startupOMLXMode = omlxRes.Mode
 		localBackends = append(localBackends, omlxRes.Backend)
 		slog.Info("local_models.omlx_backend_registered", "mode", omlxRes.Mode, "base_url", omlxRes.BaseURL)
 	}
+	omlxController := newOMLXRuntimeController(startupOMLXBackend, startupOMLXMode, baseProviderEnvironment, localModelsDir, hostUnifiedBytes)
 	var warmupPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	var warmupOMLXPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	var onLocalModelUnloaded atomic.Pointer[func(string)]
@@ -953,7 +952,8 @@ func run(args []string) (resultErr error) {
 		herdrCoreClient.Environment = herdrCoreProcessEnv(terminalEnv)
 		herdrCore = herdrCoreClient
 	}
-	telemetryCollector, stopTelemetry := newDaemonTelemetryCollector(localModels.Snapshot, localModels.ScrapeEngineTelemetry, func() *daemon.Daemon { return localDaemon }, localSpeech, localTts, computer.StateDirectory, localModelsStateDir, localModelsBaseDir)
+	dynamicEngineScraper := omlxController.DynamicEngineTelemetryScraper(localModels)
+	telemetryCollector, stopTelemetry := newDaemonTelemetryCollector(localModels.Snapshot, dynamicEngineScraper, func() bool { return omlxController.CurrentBackend() != nil }, func() *daemon.Daemon { return localDaemon }, localSpeech, localTts, computer.StateDirectory, localModelsStateDir, localModelsBaseDir)
 	defer stopTelemetry()
 	claudeModelSessions := &provider.ClaudeSessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "claude-sessions")}
 	antigravityModelSessions := &provider.AntigravitySessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "antigravity-sessions")}
@@ -1080,81 +1080,9 @@ func run(args []string) (resultErr error) {
 	}
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
 	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
-		localMediaSvc.SetOMLXController(
-			func() bool {
-				omlxMu.Lock()
-				b := omlxBackend
-				omlxMu.Unlock()
-				if b != nil {
-					if b.Running() {
-						return true
-					}
-					probeCtx, cancelProbe := context.WithTimeout(context.Background(), 600*time.Millisecond)
-					defer cancelProbe()
-					return b.Healthy(probeCtx)
-				}
-				return false
-			},
-			func(ctrlCtx context.Context, action string) error {
-				omlxMu.Lock()
-				defer omlxMu.Unlock()
-				switch action {
-				case "start":
-					if omlxBackend != nil {
-						if omlxBackend.Running() {
-							return nil
-						}
-						probeCtx, cancelProbe := context.WithTimeout(ctrlCtx, 600*time.Millisecond)
-						healthy := omlxBackend.Healthy(probeCtx)
-						cancelProbe()
-						if healthy {
-							return nil
-						}
-						if omlxMode == localmodels.OMLXDiscoveryManaged {
-							return omlxBackend.Start(ctrlCtx, baseProviderEnvironment)
-						}
-					}
-					startEnv := maps.Clone(baseProviderEnvironment)
-					if startEnv == nil {
-						startEnv = make(map[string]string)
-					}
-					startEnv[localmodels.OMLXAutoStartEnvKey] = "1"
-					res, discErr := localmodels.DiscoverOrCreateOMLXBackend(ctrlCtx, localmodels.OMLXDiscoveryOptions{
-						Environment:      startEnv,
-						StateDirectory:   localModelsDir,
-						TotalMemoryBytes: hostUnifiedBytes,
-					})
-					if discErr != nil {
-						return discErr
-					}
-					if res.Backend == nil {
-						return &multimodal.ManagerActionError{
-							Code:    "ENGINE_NOT_INSTALLED",
-							Message: "oMLX binary is not installed yet. Install oMLX first.",
-						}
-					}
-					omlxBackend = res.Backend
-					omlxMode = res.Mode
-					return nil
-				case "stop":
-					if omlxBackend == nil {
-						return nil
-					}
-					if omlxMode != localmodels.OMLXDiscoveryManaged {
-						return &multimodal.ManagerActionError{
-							Code:    "EXTERNAL_ENGINE_UNMANAGED",
-							Message: "oMLX is running as an external application; stop it from the oMLX app.",
-						}
-					}
-					return omlxBackend.Stop(ctrlCtx)
-				default:
-					return &multimodal.ManagerActionError{
-						Code:    "ACTION_UNSUPPORTED",
-						Message: fmt.Sprintf("Unsupported oMLX action: %s", action),
-					}
-				}
-			},
-		)
+		localMediaSvc.SetEngineTelemetryScraper(dynamicEngineScraper)
+		localMediaSvc.SetOMLXRunningProbeContext(omlxController.RunningContext)
+		localMediaSvc.SetOMLXController(omlxController.Running, omlxController.Control)
 	}
 	handleLocalModelUnloaded := func(modelID string) {
 		env := currentProviderEnvironment()
@@ -1218,11 +1146,7 @@ func run(args []string) (resultErr error) {
 	unifiedGateway, unifiedGatewayHandler := newDaemonUnifiedGateway(
 		computer.StateDirectory,
 		localModels,
-		func() *localmodels.OMLXBackend {
-			omlxMu.Lock()
-			defer omlxMu.Unlock()
-			return omlxBackend
-		},
+		omlxController.CurrentBackend,
 		localModelsDir,
 		localSpeech,
 		localTts,
@@ -1362,7 +1286,15 @@ func run(args []string) (resultErr error) {
 		OMLXBasePath:        omlxLogBasePath,
 		OnResetDefaults:     localDaemon.ResetLocalModelDefaults,
 	})
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, localModelsControlHandler)
+	localModelsStorageHandler := localmodels.NewModelStorageHTTPHandler(localmodels.ModelStorageOptions{
+		Library:    localModels,
+		ConfigPath: absoluteConfig,
+		PersistBaseDir: func(_ context.Context, newBaseDir string) error {
+			return computerconfig.UpdateLocalModelsBaseDirectory(absoluteConfig, newBaseDir)
+		},
+	})
+	unifiedLocalModelsHandler := localmodels.NewUnifiedLocalModelsControlHandler(localModelsControlHandler, localModelsStorageHandler)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, unifiedLocalModelsHandler)
 	if err != nil {
 		return err
 	}

@@ -303,7 +303,7 @@ function DirectRoomWorkItemDrawerBridge({
 
   const drawer = (
     <div
-      className="work-item-inspector-backdrop fixed inset-0 z-40 flex justify-end bg-black/15"
+      className="work-item-inspector-backdrop fixed inset-0 z-50 flex justify-end bg-black/15"
       data-testid="direct-room-work-item-drawer-overlay"
     >
       <button

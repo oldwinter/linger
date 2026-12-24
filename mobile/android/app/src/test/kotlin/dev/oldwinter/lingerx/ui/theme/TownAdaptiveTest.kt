@@ -8,6 +8,7 @@ import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.resolveFoldableShellKind
 import dev.oldwinter.lingerx.resolveNavigationRailTab
+import dev.oldwinter.lingerx.ui.components.bottomTabLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -15,6 +16,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TownAdaptiveTest {
+    @Test fun terminalOpenedFromFeedKeepsFeedNavigationOnWideScreens() {
+        val feed = AppRoute.TerminalDetail("address", returnTab = RootTab.FEED)
+        assertEquals(RootTab.FEED, resolveNavigationRailTab(feed, RootTab.LIVE))
+        assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(feed, true))
+        assertEquals(FoldableShellKind.TERMINALS_TWO_PANE, resolveFoldableShellKind(feed.copy(returnTab = RootTab.LIVE), true))
+    }
+
 
     @Test
     fun narrowCoverScreen_usesCompactChromeWithTighterMargins() {
@@ -145,6 +153,18 @@ class TownAdaptiveTest {
     }
 
     @Test
+    fun bottomTabLabelsMeetNormalTextContrastOnBothCanvases() {
+        for (colors in listOf(TownLightColors, TownDarkColors)) {
+            for (selected in listOf(false, true)) {
+                val text = colors.bottomTabLabel(selected)
+                val ratio = BotBubbleTheme.contrastRatio(text, colors.canvasFlush)
+                assertTrue("$text on ${colors.canvasFlush} has contrast $ratio", ratio >= 4.5)
+            }
+        }
+        assertEquals(TownDarkColors.inkSubtle, TownDarkColors.bottomTabLabel(false))
+    }
+
+    @Test
     fun darkInkAndControlsMeetContrastOnTheirSurfaces() {
         with(TownDarkColors) {
             for (background in listOf(canvas, sidebar, surface, surfaceElevated, selectedRow)) {
@@ -161,7 +181,31 @@ class TownAdaptiveTest {
     }
 
     @Test
+    fun botEntryPointsPreserveTheirOwnRailTabAndBackAffordanceOnTablets() {
+        for (tab in listOf(RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY)) {
+            val chat = AppRoute.RoomChat("shared", sourceTab = tab, botId = "own")
+            val routes = listOf(chat, AppRoute.RoomInspector("shared", chat),
+                AppRoute.RunWatch("shared", "run", true, chat), AppRoute.HelperDetail("h", returnRoute = chat),
+                AppRoute.HelperDetail("h", returnRoute = AppRoute.Main(tab)))
+            for (route in routes) {
+                assertEquals(tab, resolveNavigationRailTab(route, RootTab.ROOMS))
+                assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(route, true))
+            }
+        }
+        val settings = AppRoute.SettingsDetail(SettingsDetailSection.RULES, RootTab.PREFERENCES)
+        assertEquals(RootTab.PREFERENCES, resolveNavigationRailTab(settings, RootTab.MORE))
+        assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(settings, true))
+        assertEquals(RootTab.FEED, resolveNavigationRailTab(AppRoute.LocalChat(AppRoute.Main()), RootTab.ROOMS))
+    }
+
+    @Test
     fun foldableShellKindAndRailTab_routeAllDestinationsConsistently() {
+        listOf(RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY, RootTab.PREFERENCES).forEach {
+            assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(AppRoute.Main(it), true))
+            assertEquals(it, resolveNavigationRailTab(AppRoute.Main(it), RootTab.MORE))
+        }
+        assertEquals(RootTab.FEED,
+            resolveNavigationRailTab(AppRoute.TerminalDetail("term", returnTab = RootTab.FEED), RootTab.MORE))
         assertEquals(FoldableShellKind.IMMERSIVE, resolveFoldableShellKind(AppRoute.Connect, true))
         assertEquals(FoldableShellKind.IMMERSIVE, resolveFoldableShellKind(AppRoute.Voice("r1", "Room", "a1"), true))
         assertEquals(FoldableShellKind.ROOMS_TWO_PANE, resolveFoldableShellKind(AppRoute.Main(RootTab.ROOMS), true))
@@ -189,5 +233,11 @@ class TownAdaptiveTest {
         assertEquals(RootTab.MORE, resolveNavigationRailTab(AppRoute.SettingsDetail(SettingsDetailSection.EDGE_AI), RootTab.ROOMS))
         assertEquals(RootTab.LIBRARY, resolveNavigationRailTab(AppRoute.Search(RootTab.LIBRARY, "foo"), RootTab.ROOMS))
         assertEquals(RootTab.ROOMS, resolveNavigationRailTab(AppRoute.DocumentReader("d1", "", AppRoute.RoomInspector("r1")), RootTab.LIBRARY))
+    }
+
+    @Test fun helpersKeepMoreSelectedOnTheRail() {
+        for (route in listOf(AppRoute.Helpers, AppRoute.HelperDetail("helper"), AppRoute.ArchivedHelpers)) {
+            assertEquals(RootTab.MORE, resolveNavigationRailTab(route, RootTab.ROOMS))
+        }
     }
 }

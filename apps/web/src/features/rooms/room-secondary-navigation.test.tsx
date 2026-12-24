@@ -15,6 +15,7 @@ import { type ReactElement, type ReactNode, useState } from "react";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetThemeForTest, setThemePreference } from "@/app/theme";
+import * as clipboard from "@/lib/clipboard";
 import { setLanguage, translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
@@ -49,6 +50,9 @@ import * as avatarImages from "./members/actor-avatar-image";
 import { agentOpeningMessages } from "./cards/agent-opening.messages";
 import { cardPromptsMessages } from "./cards/card-prompts.messages";
 import { writeRoomComposerDraft, type RoomComposerDraft } from "./room-drafts";
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
+import { layoutKey } from "./living-ui/preference";
+import { muteRoomMention, setRoomMentionSnooze } from "./room-mention-snooze";
 import { writeCatchUpWalk } from "./catch-up";
 import { clearRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-storage";
 import { roomListMessages as roomList } from "./room-list.messages";
@@ -2077,9 +2081,14 @@ describe("Room navigation pins", () => {
       return element!;
     });
     expect(dialog).toHaveClass("porcelain-confirm-dialog");
-    // The strip ignores the pointer whenever the row is not hovered, and a
-    // dialog inheriting that renders but cannot be clicked.
-    expect(dialog.closest(".row-reveal-action")).toBeNull();
+    // A dialog opened by More must remain independently interactive.
+    const actions = screen
+      .getByRole("button", { name: "More actions for Codex", hidden: true })
+      .closest(".room-row-actions");
+    expect(actions).not.toBeNull();
+    expect(actions).not.toContainElement(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
   });
 
   it("preserves cached room participation on rename and avoids seeding uncached room details", async () => {
@@ -3173,6 +3182,71 @@ describe("Room navigation draft hint", () => {
       </MemoryRouter>
     );
   }
+
+  it("keeps a draft and snoozed mentions on a chat without a message when the menu closes", async () => {
+    const empty = room("Studio", 0, 0);
+    writeRoomComposerDraft({ ...scope, roomId: empty.id }, draft("Unsent"));
+    const now = new Date();
+    setRoomMentionSnooze(
+      scope.accountId,
+      empty.id,
+      new Date(now.getTime() + 3_600_000),
+      now,
+    );
+    render(navigation([empty]));
+    const link = screen.getByRole("link", { name: empty.name });
+    const more = screen.getByRole("button", {
+      name: "More actions for Studio",
+    });
+    fireEvent.click(more);
+    fireEvent.keyDown(await screen.findByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(more).toHaveFocus());
+    expect(within(link).getByText("Draft")).toBeVisible();
+    expect(within(link).getByText("Snoozed")).toBeVisible();
+    expect(link).not.toHaveTextContent("Unsent");
+    expect(within(link).queryByTestId("room-activity-time-Studio")).toBeNull();
+  });
+
+  it("preserves the pinned name, draft, quiet hint and original activity time together", () => {
+    const now = new Date();
+    const rooms = ["Map", "The autumn field trip"].map((name) => {
+      const item = room(name, 1, 0);
+      item.pinned_at = now.toISOString();
+      item.latest_message = {
+        author: item.created_by,
+        created_at: new Date(now.getTime() - 2345 * 86_400_000).toISOString(),
+        id: "latest-" + name,
+        raw_message: "Shared route",
+        room_seq: 4,
+      };
+      writeRoomComposerDraft(
+        { ...scope, roomId: name },
+        draft("Private draft"),
+      );
+      return item;
+    });
+    muteRoomMention(scope.accountId, "Map", now);
+    setRoomMentionSnooze(
+      scope.accountId,
+      "The autumn field trip",
+      new Date(now.getTime() + 3_600_000),
+      now,
+    );
+    render(navigation(rooms));
+    for (const { name } of rooms) {
+      const link = screen.getByRole("link", { name });
+      const content = within(link);
+      expect(content.getByText(name)).toBeVisible();
+      expect(content.getByRole("img", { name: "Pinned" })).toBeVisible();
+      expect(content.getByText("Draft")).toBeVisible();
+      expect(
+        content.getByText(name === "Map" ? "Muted" : "Snoozed"),
+      ).toBeVisible();
+      expect(content.getByText("2345d")).toBeVisible();
+      expect(content.getByText("Shared route")).toBeVisible();
+      expect(link).not.toHaveTextContent("Private draft");
+    }
+  });
 
   it("marks only the Rooms that hold a draft", () => {
     writeRoomComposerDraft(
@@ -4517,6 +4591,337 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     };
   }
 
+  it("names same-name Agent links with the localized local label or the teammate and short computer name", async () => {
+    const local = makeDirectAgent("mini", "Planner");
+    const remote = makeDirectAgent("studio", "Planner");
+    const rooms = [local, remote].map((item) => ({
+      ...item,
+      pinned_at: item.created_at,
+    }));
+    const server = new TeamHubTestServer()
+      .allowUnhandledRoutes()
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [
+          {
+            computer_id: local.id,
+            display_name: "Mini.local",
+            platform: "darwin",
+            status: "online",
+            runtimes: [],
+            workspace_grants: [],
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: rooms.map((item) => ({
+          actor: item.direct_peer,
+          agent_type: "general",
+          created_by: item.created_by,
+          status: "active",
+          runtime: {
+            placement: {
+              type: "local",
+              computer_id: item.id,
+              runtime_type: "codex",
+              workspace_grant_id: "grant",
+            },
+          },
+        })),
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agent-availability", () => ({
+        items: [
+          {
+            actor_id: remote.direct_peer!.id,
+            availability: {
+              active_task_count: 0,
+              label: "Online",
+              status: "online",
+            },
+            local_runtime_status: {
+              computer_id: remote.id,
+              computer_status: "online",
+              display_name: "Jenny-Studio.local",
+              runtime_type: "codex",
+              status: "ready",
+            },
+          },
+        ],
+        page: { has_more: false },
+      }));
+    vi.stubGlobal("lingerDesktop", {
+      computer: {
+        getStatus: async () => ({
+          activeOperations: 0,
+          bridge: "connected",
+          computerId: local.id,
+          runtime: "running",
+        }),
+        onStatus: () => () => {},
+      },
+    });
+    try {
+      renderPinnedNavigation(rooms, server);
+      const mine = await screen.findByRole("link", {
+        name: "Planner This computer",
+      });
+      const theirs = await screen.findByRole("link", {
+        name: "Planner Jenny · Studio",
+      });
+      expect(within(mine).getByText("This computer")).toBeVisible();
+      expect(within(theirs).getByText("Jenny · Studio")).toBeVisible();
+      await act(() => setLanguage("zh-CN"));
+      expect(mine).toHaveAccessibleName(
+        `Planner ${zhCN.agentComputer.thisComputer}`,
+      );
+      expect(
+        within(mine).getByText(zhCN.agentComputer.thisComputer),
+      ).toBeVisible();
+      expect(theirs).toHaveAccessibleName("Planner Jenny · Studio");
+
+      localStorage.setItem(
+        layoutKey(local.tenant_id, undefined, local.id),
+        JSON.stringify({ variant: "A", reveal: false, expiresAt: null }),
+      );
+      act(() => {
+        setExperimentalFeatureEnabled(undefined, "living-ui", true);
+      });
+      const named = zhCN.agentComputer.hostTagLocalNamed.replace(
+        "{name}",
+        "Mini",
+      );
+      const labeled = await screen.findByRole("link", {
+        name: `Planner ${named}`,
+      });
+      expect(within(labeled).getByText(named)).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps Room actions beside the link and unread state in the preview, even without a creation action", () => {
+    const direct = makeDirectAgent("dm-a", "Design", new Date().toISOString());
+    const group = {
+      ...room("project", 3, 0),
+      latest_message: direct.latest_message,
+    };
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[group, direct]}
+          runningRoomIds={[group.id]}
+          tenant={{
+            created_at: group.created_at,
+            id: "tenant-a",
+            name: "Studio",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    for (const { id, name } of [group, direct]) {
+      const link = screen.getByRole("link", { name });
+      const more = screen.getByRole("button", {
+        name: `More actions for ${name}`,
+      });
+      const actions = more.closest(".room-row-actions");
+      expect(actions?.parentElement).toBe(link.parentElement);
+      expect(actions?.querySelectorAll("button")).toHaveLength(1);
+      expect(link).not.toContainElement(more);
+      expect(within(link).getByTestId(`room-activity-time-${id}`)).toHaveClass(
+        "room-row-time",
+      );
+      const row = link.closest("[data-room-row]");
+      expect(row?.querySelector(".row-reveal-action")).toBeNull();
+      fireEvent.click(more);
+      expect(row).toHaveAttribute("data-menu-open", "true");
+      fireEvent.click(more);
+      expect(row).not.toHaveAttribute("data-menu-open");
+    }
+    const preview = screen
+      .getByLabelText("3 unread messages")
+      .closest(".room-row-preview");
+    expect(preview).toHaveTextContent("Latest reply from Design");
+    expect(preview).toContainElement(
+      screen.getByRole("img", { name: "Agent working" }),
+    );
+  });
+
+  it.each(["Room", "Agent"])(
+    "keeps %s feedback with its row through context menus, retries and Escape",
+    async (kind) => {
+      const peer = makeDirectAgent("dm", "Guide", new Date().toISOString());
+      const target = {
+        ...(kind === "Room" ? room("project", 3, 0) : peer),
+        latest_message: peer.latest_message,
+        read_through_room_seq: 1,
+        unread_message_count: 3,
+      };
+      const server = new TeamHubTestServer()
+        .allowUnhandledRoutes()
+        .on("PUT", "/v0/rooms/{roomId}/read-state", () =>
+          teamHubErrorResponse(503, "unavailable"),
+        );
+      const write = vi
+        .spyOn(clipboard, "writeClipboardText")
+        .mockRejectedValueOnce(new Error("Clipboard denied"))
+        .mockResolvedValue(undefined);
+      renderPinnedNavigation([target], server);
+      const link = screen.getByRole("link", { name: target.name });
+      const row = link.closest<HTMLElement>("[data-room-row]")!;
+      const trigger = within(row).getByRole("button", {
+        name: `More actions for ${target.name}`,
+      });
+      fireEvent.contextMenu(link, { clientX: 100, clientY: 120 });
+      const menu = await screen.findByRole("menu");
+      expect(row).toHaveAttribute("data-menu-open", "true");
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(row).not.toContainElement(menu);
+      fireEvent.keyDown(menu, { key: "Escape" });
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expect(row).not.toHaveAttribute("data-menu-open");
+
+      async function select(name: string) {
+        fireEvent.click(trigger);
+        fireEvent.click(await screen.findByRole("menuitem", { name }));
+        expect(row).not.toHaveAttribute("data-menu-open");
+      }
+      const copy = translate(roomSurfaceMessages.copyRoomLink);
+      await select(copy);
+      expect(await within(row).findByRole("alert")).toHaveTextContent(
+        "Copy failed",
+      );
+      await select(translate(roomListMessages.markAsRead));
+      await within(row).findByText(
+        translate(roomListMessages.markAsReadFailed),
+      );
+      expect(within(row).getAllByRole("alert")).toHaveLength(2);
+      await select(copy);
+      expect(await within(row).findByRole("status")).toHaveTextContent(
+        "Copied",
+      );
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(within(row).getByRole("alert")).toHaveTextContent(
+        translate(roomListMessages.markAsReadFailed),
+      );
+      expect(link).toHaveTextContent("Latest reply from Guide");
+      expect(within(link).getByLabelText("3 unread messages")).toBeVisible();
+    },
+  );
+
+  it("keeps unread counts and activity with the Room and Agent when neither has a preview", () => {
+    const group = room("project", 3, 0);
+    const direct = {
+      ...makeDirectAgent("dm-a", "Guide"),
+      unread_message_count: 3,
+      read_through_room_seq: 1,
+    };
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[group, direct]}
+          runningRoomIds={[group.id, direct.id]}
+          tenant={{
+            created_at: group.created_at,
+            id: "tenant-a",
+            name: "Studio",
+          }}
+        />
+      </MemoryRouter>,
+    );
+    for (const item of [group, direct]) {
+      const link = screen.getByRole("link", { name: item.name });
+      const unread = within(link).getByLabelText("3 unread messages");
+      expect(unread.parentElement).toContainElement(
+        within(link).getByRole("img", { name: "Agent working" }),
+      );
+      expect(unread.closest(".room-row-preview")).toBe(
+        unread.parentElement?.parentElement,
+      );
+      expect(unread.closest(".room-row-preview")).not.toContainElement(
+        within(link).getByText(item.name),
+      );
+      expect(link).toHaveAccessibleName(item.name);
+    }
+  });
+
+  it("keeps the parent chat, time and actions available after collapsing an unread Side Chat", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const parent = {
+      ...room("project", 3, 0),
+      name: "Planning the autumn field trip",
+      latest_message: makeDirectAgent(
+        "guide",
+        "Guide",
+        new Date().toISOString(),
+      ).latest_message,
+    };
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+      items: [
+        {
+          created_at: parent.created_at,
+          id: "sc-route",
+          run_state: "idle",
+          side_chat_of_room_id: parent.id,
+          tenant_id: runtime.seed.tenant.id,
+          title: "Alternative route",
+          unread_message_count: 1,
+          updated_at: parent.updated_at,
+        },
+      ],
+    }));
+    renderInDocument(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <RoomSecondaryNavigation
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[parent]}
+              runningRoomIds={[parent.id]}
+              tenant={runtime.seed.tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByTestId("agent-side-chats-toggle-project");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("1");
+    const link = screen.getByRole("link", { name: parent.name });
+    const grid = link.parentElement!;
+    expect(grid).not.toContainElement(toggle);
+    const create = within(grid).getByTestId("group-new-side-chat-project");
+    const more = within(grid).getByRole("button", {
+      name: `More actions for ${parent.name}`,
+    });
+    expect(link).not.toContainElement(create);
+    expect(link).not.toContainElement(more);
+    expect(within(grid).getAllByRole("button")).toHaveLength(2);
+    expect(
+      within(link).getByTestId("room-activity-time-project"),
+    ).toBeVisible();
+    fireEvent.click(more);
+    expect(await screen.findByRole("menu")).toBeVisible();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(more).toHaveFocus());
+    expect(link).toHaveTextContent(parent.name);
+    const preview = within(link)
+      .getByLabelText("3 unread messages")
+      .closest(".room-row-preview");
+    expect(preview).toHaveTextContent("Latest reply from Guide");
+    expect(preview).toContainElement(
+      within(link).getByRole("img", { name: "Agent working" }),
+    );
+  });
+
   it("omits expand controls when an Agent only has its Home Chat and renders relative reply ages", async () => {
     const fixedNow = Date.parse("2026-12-09T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(fixedNow);
@@ -4592,6 +4997,17 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     expect(
       screen.queryByTestId("room-activity-time-dm-empty"),
     ).not.toBeInTheDocument();
+    for (const [kind, id] of [
+      ["agent", "dm-ops"],
+      ["group", "room-release"],
+      ["agent", "dm-empty"],
+    ]) {
+      const create = screen.getByTestId(`${kind}-new-side-chat-${id}`);
+      const actions = create.closest(".room-row-actions");
+      expect(actions?.querySelectorAll("button")).toHaveLength(2);
+      expect(actions?.querySelector('[aria-haspopup="menu"]')).not.toBeNull();
+      expect(create.closest("a")).toBeNull();
+    }
   });
 
   it("expands active Side Chats under their parent Agent, collapses with fresher rollup time, and filters by unread/running", async () => {

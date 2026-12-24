@@ -22,7 +22,9 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
   TeamHubRoutine,
+  TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
+import { setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -33,6 +35,31 @@ const HOUR_MS = 60 * 60 * 1000;
 
 function futureIso(offsetMs: number): string {
   return new Date(Date.now() + offsetMs).toISOString();
+}
+
+function quotaWait(
+  id: string,
+  key: string,
+  title: string,
+): TeamHubScheduledRoutine {
+  return {
+    id,
+    room_id: "room-ops",
+    created_by_actor_id: "actor-human",
+    revision: 1,
+    created_at: "2026-12-10T00:00:00Z",
+    updated_at: "2026-12-10T00:00:00Z",
+    enabled: false,
+    name: `Resume after quota reset: ${title}`,
+    instruction: `Resume Task ${key} automatically once subscription quota resets (scheduled).`,
+    cadence: {
+      kind: "once_wait",
+      wait_event_source: "quota_reset",
+      wait_event_key: key,
+      timezone: "UTC",
+      run_at: futureIso(12 * HOUR_MS),
+    },
+  };
 }
 
 function sampleRooms(): TeamHubRoomListItem[] {
@@ -444,6 +471,148 @@ describe("RoutinesPage", () => {
       "href",
       `/t/${TENANT_ID}/rooms/room-dm/chat`,
     );
+  });
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps quota waits distinct and searchable with full diagnostics on demand (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const key = "workitem_0123456789abcdef1234567890ab34cd";
+      const otherKey = "workitem_0123456789abcdefabcdef012345a89f";
+      const paused = quotaWait("paused", key, "Review inventory");
+      const done = quotaWait("done", otherKey, "Review inventory");
+      done.last_fire_status = "event_triggered";
+      renderRoutinesPage({ routines: [paused, done] });
+      const row = await screen.findByTestId("global-routine-row-paused");
+      const toggle = within(row).getByRole("button", {
+        name: "Review inventory #ab34cd",
+      });
+      expect(
+        screen.getByRole("button", { name: "Review inventory #45a89f" }),
+      ).toBeVisible();
+      expect(row).not.toHaveTextContent(key);
+      expect(row).not.toHaveTextContent("Resume Task");
+      expect(row).toHaveTextContent(
+        language === "en"
+          ? "Automatic resume on quota reset"
+          : "\u914d\u989d\u91cd\u7f6e\u540e\u81ea\u52a8\u6062\u590d",
+      );
+      expect(row).toHaveTextContent(
+        language === "en" ? "deadline" : "\u622a\u6b62",
+      );
+      toggle.focus();
+      fireEvent.click(toggle);
+      expect(toggle).toHaveFocus();
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      const details = document.getElementById(
+        toggle.getAttribute("aria-controls")!,
+      )!;
+      expect(within(details).getByText(key)).toBeVisible();
+      expect(within(details).getByText(paused.name)).toBeVisible();
+      expect(within(details).getByText(paused.instruction)).toBeVisible();
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(row).not.toHaveTextContent(key);
+
+      fireEvent.click(screen.getByTestId("routines-filter-done"));
+      expect(screen.queryByTestId("global-routine-row-paused")).toBeNull();
+      expect(
+        screen.getByTestId("global-routine-row-done"),
+      ).not.toHaveTextContent(otherKey);
+      fireEvent.click(screen.getByTestId("routines-filter-event_wait"));
+      const search = screen.getByTestId("routines-search-input");
+      fireEvent.change(search, { target: { value: key } });
+      expect(screen.getByTestId("global-routine-row-paused")).toBeVisible();
+      expect(screen.queryByTestId("global-routine-row-done")).toBeNull();
+      fireEvent.change(search, { target: { value: "Review inventory" } });
+      expect(screen.getByTestId("global-routine-row-done")).toBeVisible();
+      fireEvent.change(search, { target: { value: "" } });
+      expect(
+        screen.getAllByRole("button", { name: /Review inventory #/ }),
+      ).toHaveLength(2);
+    },
+  );
+
+  it("distinguishes quota waits even when task names and short IDs collide across filters", async () => {
+    const a = quotaWait(
+      "a",
+      "workitem_0123456789abcdef1234567890ab34cd",
+      "Inventory",
+    );
+    const b = quotaWait(
+      "b",
+      "workitem_0123456789abcdef0000000000ab34cd",
+      "Inventory",
+    );
+    b.enabled = true;
+    renderRoutinesPage({ routines: [a, b] });
+    const first = await screen.findByTestId("global-routine-row-a");
+    const second = screen.getByTestId("global-routine-row-b");
+    const title = (row: HTMLElement) =>
+      within(row).getByRole("button", { name: /^Inventory #/ }).textContent;
+    expect(title(first)).toBe("Inventory #ab34cd");
+    const activeName = "Inventory #ab34cd-2";
+    expect(title(second)).toBe(activeName);
+    const search = screen.getByTestId("routines-search-input");
+    fireEvent.change(search, { target: { value: "#ab34cd" } });
+    expect(first).toBeVisible();
+    expect(screen.queryByTestId("global-routine-row-b")).toBeNull();
+    for (const value of ["#ab34cd-2", "ab34cd-2"]) {
+      fireEvent.change(search, { target: { value } });
+      expect(screen.queryByTestId("global-routine-row-a")).toBeNull();
+      expect(title(screen.getByTestId("global-routine-row-b"))).toBe(
+        activeName,
+      );
+    }
+    fireEvent.click(screen.getByTestId("routines-filter-active"));
+    fireEvent.change(search, { target: { value: "" } });
+    expect(screen.queryByTestId("global-routine-row-a")).toBeNull();
+    expect(title(screen.getByTestId("global-routine-row-b"))).toBe(activeName);
+  });
+
+  it("handles ID-only names, missing fields and legacy quota waits without inferring waits from prose", async () => {
+    const key = "workitem_0123456789abcdef1234567890ab34cd";
+    const unnamed = quotaWait("unnamed", key, key);
+    const legacy = quotaWait("legacy", "task_123", "Weekly checks");
+    legacy.name = "Weekly checks";
+    legacy.instruction =
+      "Resume Task task_123 automatically once subscription quota resets.";
+    const missing = quotaWait("missing", key, "");
+    missing.name = "";
+    missing.cadence = {
+      kind: "once_wait",
+      timezone: "UTC",
+      wait_event_source: "quota_reset",
+    };
+    const manual = quotaWait("manual", key, "User text");
+    manual.cadence.wait_event_source = "webhook";
+    const unknown = quotaWait("unknown", key, "New source");
+    unknown.cadence.wait_event_source = "future" as never;
+    renderRoutinesPage({
+      routines: [unnamed, legacy, missing, manual, unknown],
+    });
+    const fallback = await screen.findByTestId("global-routine-row-unnamed");
+    expect(
+      within(fallback).getByRole("button", { name: "Untitled task #ab34cd" }),
+    ).toBeVisible();
+    expect(fallback).not.toHaveTextContent(key);
+    const noKey = screen.getByTestId("global-routine-row-missing");
+    expect(
+      within(noKey).getByRole("button", { name: "Untitled task" }),
+    ).toBeVisible();
+    expect(noKey).not.toHaveTextContent(/deadline|workitem_|Resume Task/);
+    const old = screen.getByTestId("global-routine-row-legacy");
+    expect(
+      within(old).getByRole("button", { name: "Weekly checks #123" }),
+    ).toBeVisible();
+    expect(old).not.toHaveTextContent("task_123");
+    for (const routine of [manual, unknown]) {
+      const row = screen.getByTestId("global-routine-row-" + routine.id);
+      expect(
+        within(row).getByRole("button", { name: routine.name }),
+      ).toBeVisible();
+      expect(within(row).getByText(routine.instruction)).toBeVisible();
+    }
   });
 
   it("filters by search and status tabs, and resets cleanly from filtered empty state", async () => {

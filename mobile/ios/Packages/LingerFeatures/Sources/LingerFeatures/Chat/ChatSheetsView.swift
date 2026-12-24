@@ -712,12 +712,14 @@ public struct ChatRoutineSheet: View {
 
     @Bindable public var store: LingerAppStore
     public let room: RoomListItemDTO
+    private let capturedWorkspace: WorkspaceLease?
 
     private let initialDraft: RoutineFormDraft
 
-    public init(store: LingerAppStore, room: RoomListItemDTO) {
+    public init(store: LingerAppStore, room: RoomListItemDTO, workspace: WorkspaceLease? = nil) {
         self.store = store
         self.room = room
+        self.capturedWorkspace = workspace ?? store.currentWorkspace
         // HARD REDLINE: strictly empty initial draft, never seeded from message text or attachments.
         self.initialDraft = store.makeEmptyChatRoutineDraft(roomId: room.id)
     }
@@ -728,6 +730,7 @@ public struct ChatRoutineSheet: View {
             initialDraft: initialDraft,
             workingDraft: initialDraft,
             fromChat: true,
+            workspace: capturedWorkspace,
             onSaved: { _ in
                 dismiss()
             },

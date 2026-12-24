@@ -98,7 +98,12 @@ export interface ComposerPrivacyShieldProps {
   ) => void;
   readonly onChannelSync?: (channel: PrivacyChannelStatus) => void;
   readonly onDraftCheckerSync?: (
-    checker: ((body: string) => AirlockRedactionPreview) | null,
+    checker:
+      | ((
+          body: string,
+          channelOverride?: PrivacyChannelStatus,
+        ) => AirlockRedactionPreview)
+      | null,
   ) => void;
   /** Optional injected client, computer ID, or channel override for tests. */
   readonly client?: PrivacyRouterClient;
@@ -672,8 +677,12 @@ export function ComposerPrivacyShield({
   const draftPolicyMode = overview?.policy?.mode ?? "off";
   const draftBlockCategories = overview?.policy?.block_categories;
   const checkDraft = useCallback(
-    (body: string): AirlockRedactionPreview =>
-      channel.kind === "local"
+    (
+      body: string,
+      targetChannelOverride?: PrivacyChannelStatus,
+    ): AirlockRedactionPreview => {
+      const activeChannel = targetChannelOverride ?? channel;
+      return activeChannel.kind === "local"
         ? {
             policyMode: draftPolicyMode,
             segments: [],
@@ -687,9 +696,10 @@ export function ComposerPrivacyShield({
             policyMode: draftPolicyMode,
             glossary: overview?.glossary,
             blockCategories: draftBlockCategories,
-            forceScan: channel.kind === "direct",
-          }),
-    [channel.kind, draftBlockCategories, draftPolicyMode, overview?.glossary],
+            forceScan: activeChannel.kind === "direct",
+          });
+    },
+    [channel, draftBlockCategories, draftPolicyMode, overview?.glossary],
   );
 
   useEffect(() => {

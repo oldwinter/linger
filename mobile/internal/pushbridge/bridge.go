@@ -394,12 +394,14 @@ type Manager struct {
 	exchanger      TokenExchanger
 	handoffTracker *HandoffProgressTracker
 
-	mu                 sync.RWMutex
-	started            bool
-	unsubs             []func()
-	status             Status
-	supported          bool
-	onLiveActivityOpen func(rawURI string)
+	mu                     sync.RWMutex
+	started                bool
+	unsubs                 []func()
+	status                 Status
+	hostEpoch              uint64
+	supported              bool
+	onLiveActivityOpen     func(rawURI string)
+	liveActivityAuthorizer func(LiveActivityPushPayload) (generation uint64, allowed bool)
 }
 
 // Options configures a pushbridge Manager.
@@ -453,6 +455,113 @@ func (m *Manager) Status() Status {
 	return m.status
 }
 
+func (m *Manager) currentHostEpoch() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.hostEpoch
+}
+
+// ResetHostStatus clears host- and workspace-scoped push grant fields while
+// preserving device-level OS push capability and token metadata, and advances
+// the internal epoch so in-flight grant syncs from a previous workspace cannot
+// overwrite status after a workspace switch, disconnect, or expiry.
+func (m *Manager) ResetHostStatus() Status {
+	m.mu.Lock()
+	m.hostEpoch++
+	m.status.Enabled = false
+	m.status.GrantActive = false
+	m.status.LiveActivityGrantActive = false
+	m.status.ServiceURL = ""
+	m.status.GrantExpiresAt = ""
+	m.status.LastError = ""
+	m.status.LastErrorCode = ""
+	m.status.Transport = TransportModeUnknown
+	m.refreshTokenStatusLocked()
+	st := m.status
+	m.mu.Unlock()
+	return st
+}
+
+// SetLiveActivityAuthorizer registers a workspace/session/biometric gate checked
+// before any incoming liveactivity push payload reaches HandoffProgressTracker
+// or AndroidProgressNotifier. The callback returns the active workspace generation
+// (nonzero) and whether payload is authorized.
+func (m *Manager) SetLiveActivityAuthorizer(fn func(LiveActivityPushPayload) (generation uint64, allowed bool)) {
+	m.mu.Lock()
+	m.liveActivityAuthorizer = fn
+	m.mu.Unlock()
+}
+
+// FenceWorkspace advances the minimum workspace generation accepted for
+// liveactivity deliveries so payloads from superseded generations are discarded.
+func (m *Manager) FenceWorkspace(generation uint64) {
+	if m.handoffTracker != nil {
+		m.handoffTracker.FenceWorkspace(generation)
+	}
+}
+
+// ResetLiveActivityState clears tracked Pocket Handoff Live Activity states and
+// cancels any active Android ongoing progress notifications without clearing
+// host push grant metadata or invoking AppStore callbacks.
+func (m *Manager) ResetLiveActivityState() {
+	if m.handoffTracker != nil {
+		cancelIDs, notifier := m.handoffTracker.ResetSilent()
+		m.handoffTracker.cancelAsync(cancelIDs, notifier)
+	}
+}
+
+// ResetWorkspaceState resets host-scoped push grant status and clears tracked
+// Pocket Handoff Live Activity states without invoking AppStore callbacks.
+func (m *Manager) ResetWorkspaceState() Status {
+	st := m.ResetHostStatus()
+	m.ResetLiveActivityState()
+	return st
+}
+
+// ApplyLiveActivity applies payload to the HandoffProgressTracker only when
+// authorized by the current workspace/session, biometric state, and generation.
+func (m *Manager) ApplyLiveActivity(payload LiveActivityPushPayload) (*LiveHandoffState, bool) {
+	m.mu.RLock()
+	auth := m.liveActivityAuthorizer
+	epoch := m.hostEpoch
+	tracker := m.handoffTracker
+	m.mu.RUnlock()
+
+	var trackerEpoch uint64
+	if tracker != nil {
+		trackerEpoch = tracker.ResetEpoch()
+	}
+
+	var workspaceGen uint64
+	if auth != nil {
+		gen, allowed := auth(payload)
+		if !allowed || gen == 0 {
+			return nil, false
+		}
+		workspaceGen = gen
+	}
+	if m.currentHostEpoch() != epoch {
+		return nil, false
+	}
+	if tracker == nil {
+		return nil, true
+	}
+
+	verify := func() bool {
+		if m.currentHostEpoch() != epoch {
+			return false
+		}
+		if auth != nil {
+			gen, allowed := auth(payload)
+			if !allowed || gen == 0 || gen != workspaceGen {
+				return false
+			}
+		}
+		return true
+	}
+	return tracker.ApplyFenced(payload, trackerEpoch, workspaceGen, verify)
+}
+
 // Start attaches OS token rotation, foreground message, and notification tap
 // listeners once.
 func (m *Manager) Start(onToken func(token string), onMessage func(PushHandle), onOpened func(PushHandle)) {
@@ -487,8 +596,8 @@ func (m *Manager) Start(onToken func(token string), onMessage func(PushHandle), 
 	})
 	offMsg := prov.OnMessage(func(data []byte) {
 		if la, ok := ParseLiveActivityPush(data); ok {
-			if m.handoffTracker != nil {
-				m.handoffTracker.Apply(la)
+			if _, applied := m.ApplyLiveActivity(la); !applied {
+				return
 			}
 			if onMessage != nil {
 				onMessage(PushHandle{
@@ -507,8 +616,8 @@ func (m *Manager) Start(onToken func(token string), onMessage func(PushHandle), 
 	})
 	offOpen := prov.OnOpened(func(data []byte) {
 		if la, ok := ParseLiveActivityPush(data); ok {
-			if m.handoffTracker != nil && la.Event == LiveActivityEventEnd {
-				m.handoffTracker.Apply(la)
+			if la.Event == LiveActivityEventEnd {
+				_, _ = m.ApplyLiveActivity(la)
 			}
 			m.mu.RLock()
 			openDL := m.onLiveActivityOpen
@@ -548,6 +657,10 @@ func (m *Manager) RegisterDevice(ctx context.Context, firebase *FirebaseConfig) 
 	if m.provider == nil {
 		return "", errors.ErrUnsupported
 	}
+	epoch := m.currentHostEpoch()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if firebase != nil && strings.TrimSpace(firebase.ProjectID) != "" {
 		if err := m.provider.Configure(ctx, *firebase); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 			return "", err
@@ -557,11 +670,16 @@ func (m *Manager) RegisterDevice(ctx context.Context, firebase *FirebaseConfig) 
 	if err != nil {
 		if errors.Is(err, errors.ErrUnsupported) {
 			m.mu.Lock()
-			m.supported = false
-			m.refreshTokenStatusLocked()
+			if m.hostEpoch == epoch && ctx.Err() == nil {
+				m.supported = false
+				m.refreshTokenStatusLocked()
+			}
 			m.mu.Unlock()
 		}
 		return "", err
+	}
+	if ctx.Err() != nil || m.currentHostEpoch() != epoch {
+		return "", context.Canceled
 	}
 	tok = strings.TrimSpace(tok)
 	if tok == "" {
@@ -573,6 +691,10 @@ func (m *Manager) RegisterDevice(ctx context.Context, firebase *FirebaseConfig) 
 		}
 	}
 	m.mu.Lock()
+	if m.hostEpoch != epoch || ctx.Err() != nil {
+		m.mu.Unlock()
+		return "", context.Canceled
+	}
 	m.supported = true
 	m.status.Transport = defaultTransportForKind(ClassifyToken(tok))
 	m.refreshTokenStatusLocked()
@@ -621,6 +743,7 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 	if client == nil {
 		return m.Status(), errors.New("pushbridge: API client is nil")
 	}
+	epoch := m.currentHostEpoch()
 	serviceURL := strings.TrimRight(strings.TrimSpace(host.PushServiceURL), "/")
 	if serviceURL == "" {
 		serviceURL = api.DefaultPushServiceURL
@@ -629,10 +752,14 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 	if !host.PushEnabled {
 		_ = client.DeletePhonePushGrant(ctx)
 		_ = client.DeletePhoneLiveActivityGrant(ctx, "")
+		m.mu.Lock()
+		if m.hostEpoch != epoch || ctx.Err() != nil {
+			m.mu.Unlock()
+			return Status{}, context.Canceled
+		}
 		if m.cfg != nil {
 			_ = m.cfg.DeletePushGrant(host.ID)
 		}
-		m.mu.Lock()
 		m.status.Enabled = false
 		m.status.GrantActive = false
 		m.status.LiveActivityGrantActive = false
@@ -648,7 +775,7 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 
 	hostID := ResolveHostID(host)
 	if hostID == "" {
-		return m.recordError(serviceURL, true, ErrMissingHostID), ErrMissingHostID
+		return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, ErrMissingHostID)
 	}
 
 	rawToken := ""
@@ -669,12 +796,12 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 		if regErr != nil {
 			err = regErr
 		}
-		return m.recordError(serviceURL, true, err), err
+		return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, err)
 	}
 
 	parsed, ok := ParseToken(rawToken)
 	if !ok {
-		return m.recordError(serviceURL, true, ErrInvalidToken), ErrInvalidToken
+		return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, ErrInvalidToken)
 	}
 
 	lang := MapPushLanguage(locale)
@@ -688,7 +815,7 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 	case TokenKindExpo:
 		grantResp, err = requestExpoPushGrant(ctx, m.httpClient, serviceURL, parsed.Canonical, hostID, lang)
 		if err != nil {
-			return m.recordError(serviceURL, true, err), err
+			return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, err)
 		}
 		activeTransport = TransportModeExpo
 
@@ -700,15 +827,15 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 			if m.exchanger != nil {
 				exchanged, exErr := m.exchanger(ctx, parsed.Kind, parsed.Raw)
 				if exErr != nil {
-					return m.recordError(serviceURL, true, exErr), exErr
+					return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, exErr)
 				}
 				if ClassifyToken(exchanged) != TokenKindExpo {
 					exErr = fmt.Errorf("%w: exchanger returned non-Expo token", ErrTokenNotExpo)
-					return m.recordError(serviceURL, true, exErr), exErr
+					return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, exErr)
 				}
 				grantResp, err = requestExpoPushGrant(ctx, m.httpClient, serviceURL, exchanged, hostID, lang)
 				if err != nil {
-					return m.recordError(serviceURL, true, err), err
+					return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, err)
 				}
 				activeTransport = TransportModeExpo
 			} else {
@@ -719,18 +846,18 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 						LegacyExpoOnly: true,
 					}
 				}
-				return m.recordError(serviceURL, true, err), err
+				return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, err)
 			}
 		} else {
-			return m.recordError(serviceURL, true, err), err
+			return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, err)
 		}
 
 	default:
-		return m.recordError(serviceURL, true, ErrInvalidToken), ErrInvalidToken
+		return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, ErrInvalidToken)
 	}
 
 	if err := client.PutPhonePushGrant(ctx, grantResp.Grant, serviceURL); err != nil {
-		return m.recordError(serviceURL, true, err), err
+		return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, err)
 	}
 	prefs := api.PushPreferences{
 		Replies:    host.PushRepliesEnabled(),
@@ -738,10 +865,7 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 		WhenActive: host.PushWhenActive,
 	}
 	if err := client.PutPhonePushPreferences(ctx, prefs); err != nil {
-		return m.recordError(serviceURL, true, err), err
-	}
-	if m.cfg != nil {
-		_ = m.cfg.SavePushGrant(host.ID, grantResp.Grant)
+		return m.recordErrorForEpoch(ctx, epoch, serviceURL, true, err)
 	}
 
 	// Automatic Android FCM progress fallback registration: reuse the already-sealed
@@ -760,6 +884,13 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 	}
 
 	m.mu.Lock()
+	if m.hostEpoch != epoch || ctx.Err() != nil {
+		m.mu.Unlock()
+		return Status{}, context.Canceled
+	}
+	if m.cfg != nil {
+		_ = m.cfg.SavePushGrant(host.ID, grantResp.Grant)
+	}
 	m.status.Enabled = true
 	m.status.GrantActive = true
 	if laGrantActive {
@@ -789,8 +920,16 @@ func (m *Manager) SyncHostPreferences(ctx context.Context, client *api.Client, h
 	})
 }
 
-func (m *Manager) recordError(serviceURL string, enabled bool, err error) Status {
+func (m *Manager) recordErrorForEpoch(ctx context.Context, epoch uint64, serviceURL string, enabled bool, err error) (Status, error) {
 	m.mu.Lock()
+	if m.hostEpoch != epoch {
+		m.mu.Unlock()
+		return Status{}, context.Canceled
+	}
+	if ctx.Err() != nil {
+		m.mu.Unlock()
+		return Status{}, err
+	}
 	m.status.Enabled = enabled
 	m.status.GrantActive = false
 	m.status.ServiceURL = serviceURL
@@ -804,7 +943,7 @@ func (m *Manager) recordError(serviceURL string, enabled bool, err error) Status
 	m.refreshTokenStatusLocked()
 	st := m.status
 	m.mu.Unlock()
-	return st
+	return st, err
 }
 
 func extractPushErrorCode(err error) string {

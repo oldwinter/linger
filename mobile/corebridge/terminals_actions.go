@@ -1304,7 +1304,7 @@ func (r *Runtime) resolveHerdrClient(
 	if r.store == nil {
 		return nil, requestedCompID, nil, false
 	}
-	ac := r.store.Client()
+	ac := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 
 	rawComputers := snap.Computers

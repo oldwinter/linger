@@ -57,6 +57,9 @@ data class WorkIdentityScopeKey(
     val tenantId: String?,
     val accountId: String?,
     val actorId: String?,
+    val workspaceScope: String? = null,
+    val workspaceGeneration: ULong? = null,
+    val workspaceVerified: Boolean? = null,
 ) {
     companion object {
         fun from(
@@ -70,6 +73,9 @@ data class WorkIdentityScopeKey(
             tenantId = (core?.tenantId ?: core?.activeHost?.tenantId)?.takeIf { it.isNotBlank() },
             accountId = (core?.identity?.account?.id ?: core?.activeHost?.accountId)?.takeIf { it.isNotBlank() },
             actorId = currentActorId?.takeIf { it.isNotBlank() },
+            workspaceScope = core?.workspaceScope.takeUnless { core?.demoMode == true },
+            workspaceGeneration = core?.workspaceGeneration.takeUnless { core?.demoMode == true },
+            workspaceVerified = core?.workspaceVerified.takeUnless { core?.demoMode == true },
         )
     }
 }
@@ -255,9 +261,9 @@ class WorkController(
         block: suspend () -> Unit,
     ): Job {
         val job = if (dispatcher != null) {
-            scope.launch(dispatcher) { block() }
+            scope.captureWorkspaceOnLaunch().launch(dispatcher) { block() }
         } else {
-            scope.launch { block() }
+            scope.captureWorkspaceOnLaunch().launch { block() }
         }
         activeWorkJobs.add(job)
         job.invokeOnCompletion { activeWorkJobs.remove(job) }
@@ -355,7 +361,7 @@ class WorkController(
                 draftSnapshot.pocketExpectedUpdatedAt?.let { put("expected_updated_at", it) }
                 if (targetTenantId != null) put("expected_tenant_id", targetTenantId)
             }
-            CoroutineScope(ioDispatcher).launch {
+            CoroutineScope(ioDispatcher).captureWorkspaceOnLaunch().launch {
                 if (isSameActiveScope()) {
                     runCatching { gateway.dispatch("work.pocket.save", payload) }
                 }

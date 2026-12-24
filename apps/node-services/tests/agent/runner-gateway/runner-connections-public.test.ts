@@ -2100,4 +2100,182 @@ describe("RunnerGateway local Computer reconnect wait", () => {
       gateway.close();
     }
   });
+
+  it("emits ordered per-runtime ready notifications strictly after touch/snapshot/refresh and only on unready->ready transitions", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
+    const registry = testRegistryOf(gateway);
+    const peer = new RecordingPeer();
+    const events: string[] = [];
+    const readyCalls: Array<{
+      computerId: string;
+      runtimeTypes?: readonly string[];
+    }> = [];
+    const unsubscribe = gateway.subscribeLocalComputerReady(
+      (computerId, runtimeTypes) => {
+        events.push(`ready:${(runtimeTypes ?? ["*"]).join(",")}`);
+        readyCalls.push({ computerId, runtimeTypes });
+      },
+    );
+    try {
+      const [codexDiag, claudeDiag, piDiag] = runtimeDiagnostics({
+        ready: ["codex", "pi"],
+        authenticationRequired: ["claude"],
+      });
+      // pi starts ready with an explicit empty model catalog -> NOT execution ready.
+      piDiag.models = [];
+      const connection = await acceptReadyConnection(gateway, peer, {
+        ...hello(),
+        runtimes: ["codex", "claude", "pi"],
+        runtime_diagnostics: [
+          codexDiag,
+          claudeDiag,
+          piDiag,
+          {
+            type: "antigravity",
+            status: "error",
+            protocol: "acp",
+            checked_at: "2026-07-29T00:00:00.000Z",
+            models: [],
+            error: {
+              code: "RUNTIME_DIAGNOSTIC_FAILED",
+              message: "Antigravity catalog empty",
+            },
+          },
+        ],
+      });
+      readyCalls.length = 0;
+      events.length = 0;
+
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "codex"),
+      ).toBe(true);
+      expect(gateway.isLocalRuntimeExecutionReady("runner-local", "pi")).toBe(
+        false,
+      );
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "claude"),
+      ).toBe(false);
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "antigravity"),
+      ).toBe(false);
+
+      // Spy on touch and peer.send to assert strict ordering before ready notification.
+      const originalTouch = registry.touch.bind(registry);
+      vi.spyOn(registry, "touch").mockImplementation(async (...args) => {
+        await originalTouch(...args);
+        events.push("touch");
+      });
+      const originalSend = peer.send.bind(peer);
+      vi.spyOn(peer, "send").mockImplementation((frame) => {
+        if (frame.type === "runtime.registration.snapshot") {
+          events.push("snapshot");
+        }
+        return originalSend(frame);
+      });
+
+      // 1) Steady-state / downgrade (codex ready -> error): MUST NOT notify ready.
+      const [codexErr, claudeAuth, piEmpty] = runtimeDiagnostics({
+        ready: ["pi"],
+        authenticationRequired: ["claude"],
+      });
+      codexErr.status = "error";
+      codexErr.error = {
+        code: "RUNTIME_DIAGNOSTIC_FAILED",
+        message: "codex degraded",
+      };
+      piEmpty.models = [];
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:10.000Z",
+        revision: 2,
+        runtime_diagnostics: [codexErr, claudeAuth, piEmpty],
+      });
+      expect(readyCalls).toEqual([]);
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "codex"),
+      ).toBe(false);
+
+      // 2) Transitions: claude (auth_required -> ready), pi (models:[] -> [m]),
+      //    antigravity (error -> ready); codex remains error.
+      events.length = 0;
+      const [codexStillErr, claudeReady, piReady] = runtimeDiagnostics({
+        ready: ["claude", "pi"],
+      });
+      codexStillErr.status = "error";
+      codexStillErr.error = {
+        code: "RUNTIME_DIAGNOSTIC_FAILED",
+        message: "codex degraded",
+      };
+      piReady.models = [
+        { id: "pi-default", label: "Pi Default", allowed_reasoning_effort: [] },
+      ];
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:20.000Z",
+        revision: 3,
+        runtime_diagnostics: [
+          codexStillErr,
+          claudeReady,
+          piReady,
+          {
+            type: "antigravity",
+            status: "ready",
+            protocol: "acp",
+            checked_at: "2026-07-29T00:00:20.000Z",
+            models: [
+              { id: "ag-pro", label: "AG Pro", allowed_reasoning_effort: [] },
+            ],
+          },
+        ],
+      });
+
+      expect(readyCalls).toHaveLength(1);
+      expect(readyCalls[0]?.computerId).toBe("runner-local");
+      expect([...(readyCalls[0]?.runtimeTypes ?? [])].sort()).toEqual([
+        "antigravity",
+        "claude",
+        "pi",
+      ]);
+      // Ready notification MUST come strictly after touch and registration snapshot.
+      const touchIdx = events.indexOf("touch");
+      const snapshotIdx = events.indexOf("snapshot");
+      const readyIdx = events.findIndex((entry) => entry.startsWith("ready:"));
+      expect(touchIdx).toBeGreaterThanOrEqual(0);
+      expect(snapshotIdx).toBeGreaterThan(touchIdx);
+      expect(readyIdx).toBeGreaterThan(snapshotIdx);
+
+      // 3) Repeat identical diagnostics -> zero duplicate ready notifications.
+      readyCalls.length = 0;
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:30.000Z",
+        revision: 4,
+        runtime_diagnostics: [
+          codexStillErr,
+          claudeReady,
+          piReady,
+          {
+            type: "antigravity",
+            status: "ready",
+            protocol: "acp",
+            checked_at: "2026-07-29T00:00:30.000Z",
+            models: [
+              { id: "ag-pro", label: "AG Pro", allowed_reasoning_effort: [] },
+            ],
+          },
+        ],
+      });
+      expect(readyCalls).toEqual([]);
+      connection.disconnect();
+    } finally {
+      unsubscribe();
+      gateway.close();
+    }
+  });
 });

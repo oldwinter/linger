@@ -1235,7 +1235,7 @@ export function RoomNavigation({
     <button
       aria-keyshortcuts="Control+k Meta+k"
       aria-label={t(navigationMessages.search)}
-      className="ml-auto inline-flex h-7 shrink-0 items-center gap-2 rounded-md border border-border/75 bg-card/80 px-2.5 text-xs text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="app-web-topbar-search ml-auto inline-flex h-7 shrink-0 items-center gap-2 rounded-md border border-border/75 bg-card/80 px-2.5 text-xs text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       data-testid="topbar-search-button"
       onClick={() => {
         onOpenSearch?.();
@@ -1248,7 +1248,7 @@ export function RoomNavigation({
     >
       <Icon className="shrink-0 opacity-80" icon={Search01Icon} size={13} />
       <span>{t(navigationMessages.search)}</span>
-      <kbd className="hidden rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-app-muted sm:inline-flex">
+      <kbd className="app-web-topbar-search-kbd hidden rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-app-muted sm:inline-flex">
         {topBarSearchShortcut}
       </kbd>
     </button>

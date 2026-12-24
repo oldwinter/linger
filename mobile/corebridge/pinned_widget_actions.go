@@ -31,7 +31,7 @@ func (r *Runtime) handlePinnedList(ctx context.Context, payload json.RawMessage)
 		return companionDemoFor(d).listPinnedWidgets(), "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
@@ -111,7 +111,7 @@ func (r *Runtime) handlePinnedCreate(ctx context.Context, payload json.RawMessag
 		return res, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
@@ -190,7 +190,7 @@ func (r *Runtime) handlePinnedUpdate(ctx context.Context, payload json.RawMessag
 		return res, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
@@ -257,7 +257,7 @@ func (r *Runtime) handlePinnedDelete(ctx context.Context, payload json.RawMessag
 		return res, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")

@@ -32,8 +32,11 @@ import { AgentRunnerDesiredStateError } from "../runner-gateway/agent-runner-des
 import {
   LocalAgentRunnerReadinessError,
   LocalComputerOfflineError,
+  LocalRuntimeAdmissionUnavailableError,
   isLocalComputerOfflineError,
+  type LocalRuntimeType,
 } from "../runner-gateway/local-computer-management.js";
+import { classifyRunnerGatewayRunFailure } from "../runner-gateway/remote-run-failure.js";
 import type { LocalMcpRelayRegistrar } from "../runner-gateway/local-mcp-relay.js";
 import { mapLocalRuntimeHistory } from "../runner-gateway/local-runtime-history.js";
 import {
@@ -64,6 +67,7 @@ import type { FlashbackSettings } from "../agent-features/flashback/index.js";
 import {
   RunWakeDispatcher,
   type RunWakeKind,
+  type RunWakeSource,
 } from "../agent-features/inbox-source/index.js";
 import {
   createTeamHubContextRuntimeState,
@@ -76,6 +80,8 @@ import {
 import { createTeamHubGhostStore } from "./ghost-store.js";
 import {
   TeamHubRuntimeStateError,
+  isTeamHubEndpointUnsupported,
+  isTeamHubNotFound,
   type TeamHubRuntimeStateClient,
 } from "./teamhub-runtime-state-client.js";
 import {
@@ -227,15 +233,25 @@ export const supportsRoomContextPreparation = (
   runtime.placement.runtimeType === "codex" &&
   gateway?.supportsDurableCodexSession?.(runtime.placement.computerId) === true;
 
-/** True only while the Local Computer's runner can execute right now; never wakes it. */
+/** True only while the target Local Runtime can execute right now; never wakes it. */
 export const isLocalRuntimeExecutionReady = (
   runtime: Readonly<LocalRuntimeSettings>,
   gateway?: Pick<
     NonNullable<AgentManagerApplicationOptions["runnerGateway"]>,
-    "isLocalComputerExecutionReady"
+    "isLocalComputerExecutionReady" | "isLocalRuntimeExecutionReady"
   >,
-): boolean =>
-  gateway?.isLocalComputerExecutionReady(runtime.placement.computerId) === true;
+): boolean => {
+  if (gateway?.isLocalRuntimeExecutionReady) {
+    return gateway.isLocalRuntimeExecutionReady(
+      runtime.placement.computerId,
+      runtime.placement.runtimeType,
+    );
+  }
+  return (
+    gateway?.isLocalComputerExecutionReady(runtime.placement.computerId) ===
+    true
+  );
+};
 
 /**
  * Whether a presence hint may activate this Context without input now. Only
@@ -250,7 +266,7 @@ export const allowsPresencePreparation = (
   },
   gateway?: Pick<
     NonNullable<AgentManagerApplicationOptions["runnerGateway"]>,
-    "isLocalComputerExecutionReady"
+    "isLocalComputerExecutionReady" | "isLocalRuntimeExecutionReady"
   >,
 ): boolean =>
   target.ref.kind === "meta" &&
@@ -274,34 +290,23 @@ export interface AgentManagerApplicationOptions {
   readonly contextHost: AgentContextHost;
   readonly runnerGateway?: LocalContextRuntimeGateway & {
     readonly isLocalComputerExecutionReady: (computerId: string) => boolean;
+    readonly isLocalRuntimeExecutionReady?: (
+      computerId: string,
+      runtimeType: LocalRuntimeType,
+    ) => boolean;
     readonly canReadDetachedHistory?: (
       computerId: string,
-      runtimeType:
-        | "codex"
-        | "claude"
-        | "pi"
-        | "antigravity"
-        | "gemini"
-        | "cursor"
-        | "opencode"
-        | "hermes"
-        | "dsh",
+      runtimeType: LocalRuntimeType,
     ) => boolean;
     readonly supportsSessionCompaction?: (
       computerId: string,
-      runtimeType:
-        | "codex"
-        | "claude"
-        | "pi"
-        | "antigravity"
-        | "gemini"
-        | "cursor"
-        | "opencode"
-        | "hermes"
-        | "dsh",
+      runtimeType: LocalRuntimeType,
     ) => boolean;
     readonly subscribeLocalComputerReady?: (
-      listener: (computerId: string) => void,
+      listener: (
+        computerId: string,
+        readyRuntimeTypes?: readonly LocalRuntimeType[],
+      ) => void,
     ) => () => void;
   };
   readonly contextViewSessions: ContextViewSessions;
@@ -486,12 +491,40 @@ export const shouldSuspendContextRestoreFailure = (input: {
   );
 };
 
-// Offline is a wait for a Computer, not a failed Provider retry budget.
-// Keep the active intent so ready events and restart recovery can resume pending work.
+export const isLocalRuntimeAdmissionUnavailableError = (
+  error: unknown,
+): boolean =>
+  error instanceof LocalRuntimeAdmissionUnavailableError ||
+  (error instanceof AggregateError &&
+    error.errors.length > 0 &&
+    error.errors.every(isLocalRuntimeAdmissionUnavailableError));
+
+export const classifyContextRestoreRetryCategory = (input: {
+  readonly error: unknown;
+}): string => {
+  if (isLocalRuntimeAdmissionUnavailableError(input.error)) {
+    return "runtime_admission_unavailable";
+  }
+  if (isTransientMcpContextResolverFailure(input.error)) {
+    return "mcp_transient";
+  }
+  if (isLocalComputerOfflineError(input.error)) {
+    return "computer_offline";
+  }
+  return "other";
+};
+
+// Runtime admission unavailability (online Computer, broken/unready Runtime)
+// uses a bounded 5-retry budget (~750s cumulative across 30s..300s backoff,
+// covering daemon 240s recovery) before failing waiting Runs atomically.
+// Plain Computer offline remains unbounded so sleeping Computers still resume.
 export const resolveContextRestoreMaxRetryAttempts = (input: {
   readonly error: unknown;
-}): number | undefined =>
-  isTransientMcpContextResolverFailure(input.error) ? 6 : undefined;
+}): number | undefined => {
+  if (isLocalRuntimeAdmissionUnavailableError(input.error)) return 5;
+  if (isTransientMcpContextResolverFailure(input.error)) return 6;
+  return undefined;
+};
 
 const RECOVERABLE_RESTORE_IDENTITY_CODES = new Set([
   "identity_unavailable",
@@ -766,8 +799,11 @@ export const createAgentManagerApplication = (
     features,
     ...(runWakes
       ? {
-          redeliverWake: (contextKey: string, kind: RunWakeKind) =>
-            runWakes.wake(contextKey, kind),
+          redeliverWake: (
+            contextKey: string,
+            kind: RunWakeKind,
+            source?: RunWakeSource,
+          ) => runWakes.wake(contextKey, kind, source),
         }
       : {}),
     identityResolver: options.identityResolver,
@@ -816,6 +852,75 @@ export const createAgentManagerApplication = (
       shouldSuspend: shouldSuspendContextRestoreFailure,
       maxRetryAttempts: resolveContextRestoreMaxRetryAttempts,
       retryDelayMs: resolveContextRestoreRetryDelayMs,
+      classifyRetryCategory: classifyContextRestoreRetryCategory,
+      readyScopeKey: (runtime) =>
+        `${runtime.placement.computerId}\0${runtime.placement.runtimeType}`,
+      isRuntimeReady: (runtime) =>
+        isLocalRuntimeExecutionReady(runtime, options.runnerGateway),
+      ...(stateBackend.kind === "teamhub"
+        ? {
+            failUnavailableWaiting: async ({
+              ref,
+              runtime,
+              error,
+              minWaitMs,
+              suspendIfEmpty,
+              signal,
+            }) => {
+              if (!stateBackend.client.failUnavailableWaiting) {
+                return "unsupported" as const;
+              }
+              const failure = classifyRunnerGatewayRunFailure(
+                error,
+                runtime.placement.runtimeType,
+              ) ?? {
+                code: "computer_unavailable" as const,
+                runtime_type: runtime.placement.runtimeType,
+              };
+              const errorMessage =
+                error instanceof Error && error.message.trim().length > 0
+                  ? error.message
+                  : `Local Computer runtime "${runtime.placement.runtimeType}" remained unavailable`;
+              try {
+                const result = await stateBackend.client.failUnavailableWaiting(
+                  {
+                    context_key: encodeExecutionContextRef(ref),
+                    epoch: stateBackend.client.epoch,
+                    min_wait_ms: Math.max(0, Math.floor(minWaitMs)),
+                    error: errorMessage,
+                    failure,
+                    suspend_if_empty: suspendIfEmpty,
+                  },
+                  signal,
+                );
+                if (result.context) {
+                  runtimeStateContextStore?.observeContext(result.context);
+                }
+                return {
+                  skippedRunning: result.skipped_running,
+                  failedRunIds: result.failed_run_ids,
+                  settledSteerCount: result.settled_steer_count,
+                  remainingWaitingCount: result.remaining_waiting_count,
+                  ...(result.next_eligible_at
+                    ? { nextEligibleAt: result.next_eligible_at }
+                    : {}),
+                  ...(result.retry_after_ms !== undefined
+                    ? { retryAfterMs: result.retry_after_ms }
+                    : {}),
+                  suspended: result.suspended,
+                };
+              } catch (callError) {
+                if (isTeamHubEndpointUnsupported(callError)) {
+                  return "unsupported" as const;
+                }
+                if (isTeamHubNotFound(callError)) {
+                  return "not_found" as const;
+                }
+                throw callError;
+              }
+            },
+          }
+        : {}),
     },
     shouldActivateOnRestore: async ({ ref }) =>
       stateBackend.kind === "teamhub"
@@ -868,11 +973,23 @@ export const createAgentManagerApplication = (
   // quietly, so a Context terminal during shutdown never observes a TDZ.
   agentMemoryServices?.start(agentManager);
   let unsubscribeLocalComputerReady =
-    options.runnerGateway?.subscribeLocalComputerReady?.((computerId) => {
-      agentManager.wakeDeferredContextRestores(
-        ({ runtime }) => runtime.placement.computerId === computerId,
-      );
-    });
+    options.runnerGateway?.subscribeLocalComputerReady?.(
+      (computerId, readyRuntimeTypes) => {
+        const readyScopeKeys = readyRuntimeTypes?.map(
+          (runtimeType) => `${computerId}\0${runtimeType}`,
+        );
+        agentManager.wakeDeferredContextRestores(({ runtime }) => {
+          if (runtime.placement.computerId !== computerId) return false;
+          if (
+            readyRuntimeTypes !== undefined &&
+            !readyRuntimeTypes.includes(runtime.placement.runtimeType)
+          ) {
+            return false;
+          }
+          return isLocalRuntimeExecutionReady(runtime, options.runnerGateway);
+        }, readyScopeKeys);
+      },
+    );
   runWakes?.start();
   return {
     agentManager,
@@ -913,9 +1030,14 @@ export const createAgentManagerApplication = (
         admit: async (ref) => {
           const runtime = (await ghostStore.get(ref.agentId))?.runtime;
           if (!runtime || !gateway) return { status: "ineligible" };
-          return isLocalRuntimeExecutionReady(runtime, gateway)
-            ? { status: "eligible", computerId: runtime.placement.computerId }
-            : { status: "offline", computerId: runtime.placement.computerId };
+          const { computerId, runtimeType } = runtime.placement;
+          if (!gateway.isLocalComputerExecutionReady(computerId)) {
+            return { status: "offline", computerId, runtimeType };
+          }
+          if (!isLocalRuntimeExecutionReady(runtime, gateway)) {
+            return { status: "runtime_unavailable", computerId, runtimeType };
+          }
+          return { status: "eligible", computerId, runtimeType };
         },
         isRecoverableFailure: (error) =>
           isRecoverableContextRestoreFailure({ error }),

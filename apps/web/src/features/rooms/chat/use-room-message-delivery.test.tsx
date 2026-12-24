@@ -24,6 +24,7 @@ import type {
 import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
+import { subscribeCommittedIdempotencyKeys } from "../room-drafts";
 import { composerMessages } from "./composer.messages";
 import {
   roomMessageSender,
@@ -39,6 +40,193 @@ describe("Room Message delivery identity", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it.each([false, true])(
+    "rechecks queued text after the preceding delivery (withdrawn=%s)",
+    async (withdrawn) => {
+      let finishFirst!: (message: ReturnType<typeof committedMessage>) => void;
+      const first = new Promise<ReturnType<typeof committedMessage>>(
+        (resolve) => {
+          finishFirst = resolve;
+        },
+      );
+      const createMessage = vi
+        .fn<TestRouteHandler>()
+        .mockImplementationOnce(() => first)
+        .mockImplementation(() => committedMessage());
+      const { result } = renderLiveDelivery({ createMessage });
+      let allowed = true;
+      const validateQueuedSend = vi.fn(() => allowed);
+      await act(async () => {
+        await result.current.enqueueMessage({
+          body: "First",
+          files: [],
+          mentions: [],
+        });
+      });
+      const receipt = vi.fn();
+      await act(async () => {
+        const queued = result.current.sendMessage({
+          body: "Second",
+          files: [],
+          mentions: [],
+          messageIdempotencyKey: "queue-second",
+          onCommitted: receipt,
+          validateQueuedSend,
+        });
+        await Promise.resolve();
+        expect(validateQueuedSend).not.toHaveBeenCalled();
+        allowed = !withdrawn;
+        finishFirst(committedMessage());
+        expect((await queued).ok).toBe(!withdrawn);
+      });
+      expect(receipt).toHaveBeenCalledTimes(withdrawn ? 0 : 1);
+      expect(createMessage).toHaveBeenCalledTimes(withdrawn ? 1 : 2);
+      expect(result.current.outgoing).toEqual([]);
+    },
+  );
+
+  it("never restores a pre-POST queued intent for retry, even if cleanup fails", async () => {
+    const scope = testOutboxScope("room-1");
+    const storage = createMemoryRoomMessageOutbox();
+    let saved!: () => void;
+    const persisted = new Promise<void>((resolve) => {
+      saved = resolve;
+    });
+    let release!: () => void;
+    const outbox = {
+      ...storage,
+      async put(intent: PersistedRoomMessageIntent) {
+        await storage.put(intent);
+        saved();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      },
+      remove: vi.fn().mockRejectedValue(new Error("Read only")),
+    };
+    const create = vi.fn<TestRouteHandler>(() => committedMessage());
+    const { client } = messageClient(create);
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const mount = () =>
+      renderHook(
+        () =>
+          useRoomMessageDelivery({
+            composition: liveComposition(client),
+            messagesQueryKey: ["messages"],
+            roomId: scope.roomId,
+            outbox,
+            outboxScope: scope,
+          }),
+        { wrapper },
+      );
+    const a = mount();
+    let valid = true;
+    const send = () =>
+      a.result.current.sendMessage({
+        body: "Queued",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "queued-unposted",
+        onCommitted: vi.fn(),
+        validateQueuedSend: () => valid,
+      });
+    let pending!: ReturnType<typeof send>;
+    await act(async () => {
+      pending = send();
+      await persisted;
+    });
+    const stored = await storage.list(scope);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).not.toHaveProperty("validateQueuedSend");
+    const b = mount();
+    await act(async () => {
+      valid = false;
+      release();
+      expect((await pending).ok).toBe(false);
+    });
+    expect(outbox.remove).toHaveBeenCalledWith(scope, "queued-unposted");
+    expect(a.result.current.outgoing).toEqual([]);
+    expect(b.result.current.outgoing).toEqual([]);
+    const reloaded = mount();
+    await act(async () => {
+      await storage.list(scope);
+    });
+    expect(reloaded.result.current.outgoing).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("restores a queued POST that reached the network before navigation", async () => {
+    const outbox = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    const create = vi.fn<TestRouteHandler>(() => new Promise(() => {}));
+    const { client } = messageClient(create);
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const mount = () =>
+      renderHook(
+        () =>
+          useRoomMessageDelivery({
+            composition: liveComposition(client),
+            messagesQueryKey: ["messages"],
+            roomId: scope.roomId,
+            outbox,
+            outboxScope: scope,
+          }),
+        { wrapper },
+      );
+    const first = mount();
+    act(() => {
+      void first.result.current.sendMessage({
+        body: "Posted",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "posted",
+        onCommitted: vi.fn(),
+        validateQueuedSend: () => true,
+      });
+    });
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    first.unmount();
+    const restored = mount();
+    await waitFor(() =>
+      expect(restored.result.current.outgoing[0]).toMatchObject({
+        body: "Posted",
+        idempotencyKey: "posted",
+        status: "unknown",
+      }),
+    );
+    expect(restored.result.current.outgoing[0]?.heldByPerson).toBeFalsy();
+  });
+
+  it("keeps an already attempted queue POST retryable under its original key", async () => {
+    const create = vi
+      .fn<TestRouteHandler>()
+      .mockRejectedValueOnce(new TypeError("Lost response"))
+      .mockImplementationOnce(() => committedMessage());
+    const { result, server } = renderLiveDelivery({ createMessage: create });
+    const validateQueuedSend = vi.fn(() => true);
+    await act(async () => {
+      await result.current.sendMessage({
+        body: "Sent",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "attempted",
+        onCommitted: vi.fn(),
+        validateQueuedSend,
+      });
+    });
+    expect(result.current.outgoing[0]?.status).toBe("unknown");
+    validateQueuedSend.mockReturnValue(false);
+    act(() => result.current.retryMessage("attempted"));
+    await waitFor(() => expect(result.current.outgoing).toEqual([]));
+    expect(idempotencyKeys(server)).toEqual(["attempted", "attempted"]);
   });
 
   it("keeps confirmed history fresh after appending the authoritative response", async () => {
@@ -1353,8 +1541,186 @@ describe("Room Message delivery identity", () => {
     );
     expect(onMessageCommitted).toHaveBeenCalledOnce();
     expect(onMessageCommitted).toHaveBeenCalledWith(
-      expect.objectContaining({ messageId: "message-1", mentions: [agent] }),
+      expect.objectContaining({
+        idempotencyKey: expect.any(String),
+        messageId: "message-1",
+        mentions: [agent],
+      }),
     );
+  });
+
+  it("returns ok=false when an in-flight sendMessage is aborted instead of reporting false success (P1-6)", async () => {
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>(
+      ({ signal }) =>
+        new Promise((_, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError")),
+          );
+        }),
+    );
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const scope = testOutboxScope("room-abort");
+    const outbox = createMemoryRoomMessageOutbox();
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey: ["messages"],
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    let sendOutcomePromise!: Promise<{ ok: boolean }>;
+    act(() => {
+      sendOutcomePromise = result.current.sendMessage({
+        body: "Abort me",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "idem-abort-check",
+      });
+    });
+    await waitFor(() => expect(createMessage).toHaveBeenCalledOnce());
+    await act(() =>
+      result.current.cancelMessage(result.current.outgoing[0]!.clientId),
+    );
+    const outcome = await sendOutcomePromise;
+    expect(outcome.ok).toBe(false);
+  });
+
+  it("emits retry_started, retry_ended, and committed(createdAt) during real visibilitychange outbox retries (R7 P1-1/P1-2)", async () => {
+    const events: Array<{
+      readonly createdAt?: string;
+      readonly idempotencyKey: string;
+      readonly kind?: string;
+      readonly messageId?: string;
+      readonly roomId: string;
+    }> = [];
+    const unsubscribe = subscribeCommittedIdempotencyKeys((event) => {
+      events.push(event);
+    });
+
+    const createdIso = "2026-12-24T03:26:00.050Z";
+    let call = 0;
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>(() => {
+      call += 1;
+      if (call === 1 || call === 2) {
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }
+      return Promise.resolve({
+        message: {
+          attachments: [],
+          author: {
+            display_name: "You",
+            id: "actor-1",
+            kind: "human",
+            tenant_id: "tenant-1",
+          },
+          created_at: createdIso,
+          id: "msg-vis-committed",
+          message_kind: "conversation",
+          raw_message: "Retry me on visibility",
+          room_id: "room-vis",
+          segments: [{ content: "Retry me on visibility", type: "text" }],
+          tenant_id: "tenant-1",
+        },
+        presentation: { attachments: [], mentions: [] },
+      });
+    });
+
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const scope = testOutboxScope("room-vis");
+    const outbox = createMemoryRoomMessageOutbox();
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey: ["messages"],
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    let hidden = false;
+    const hiddenSpy = vi
+      .spyOn(document, "hidden", "get")
+      .mockImplementation(() => hidden);
+
+    try {
+      // Attempt 1 (direct sendMessage with onCommitted) fails -> unknown status, 0 retry_started events.
+      const directCommitted = vi.fn();
+      const first = await act(() =>
+        result.current.sendMessage({
+          body: "Retry me on visibility",
+          files: [],
+          mentions: [],
+          messageIdempotencyKey: "idem-vis-r7",
+          onCommitted: directCommitted,
+        }),
+      );
+      expect(first.ok).toBe(false);
+      expect(result.current.outgoing[0]?.status).toBe("unknown");
+      expect(events).toEqual([]);
+
+      // Visibility retry #1 fails -> emits retry_started followed by retry_ended.
+      act(() => {
+        hidden = true;
+        document.dispatchEvent(new Event("visibilitychange"));
+        hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() =>
+        expect(events).toEqual([
+          {
+            idempotencyKey: "idem-vis-r7",
+            kind: "retry_started",
+            roomId: "room-vis",
+          },
+          {
+            idempotencyKey: "idem-vis-r7",
+            kind: "retry_ended",
+            roomId: "room-vis",
+          },
+        ]),
+      );
+
+      // Visibility retry #2 succeeds -> emits retry_started followed by committed with server created_at!
+      events.length = 0;
+      act(() => {
+        hidden = true;
+        document.dispatchEvent(new Event("visibilitychange"));
+        hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() =>
+        expect(events).toEqual([
+          {
+            idempotencyKey: "idem-vis-r7",
+            kind: "retry_started",
+            roomId: "room-vis",
+          },
+          {
+            createdAt: createdIso,
+            idempotencyKey: "idem-vis-r7",
+            messageId: "msg-vis-committed",
+            roomId: "room-vis",
+          },
+        ]),
+      );
+    } finally {
+      hiddenSpy.mockRestore();
+      unsubscribe();
+    }
   });
 });
 

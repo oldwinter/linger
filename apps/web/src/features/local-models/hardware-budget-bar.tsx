@@ -17,6 +17,7 @@ import { cn } from "@/lib/cn";
 
 import { localModelsCustomHubMessages as ch } from "./multi-angle/custom-hub.messages";
 import { localModelsMessages as m } from "./local-models.messages";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 import type {
   LocalModelPool,
   LocalModelsView,
@@ -306,15 +307,21 @@ function PoolBudgetRow({
   readonly view: LocalModelsView;
 }) {
   const [selectedSegment, setSelectedSegment] = useState<string | null>(null);
-  const label = poolLabel(view, pool, t);
+  const unified = pool.kind === "unified";
+  const label = unified ? t(ux.budgetPool) : poolLabel(view, pool, t);
   const externalHolders = extractExternalHolders(pool);
   const otherBytes = poolOtherBytes(pool);
   const unaccountedBytes = poolUnaccountedBytes(pool);
   const freeBytes = poolFreeBytes(pool);
+  const usage = {
+    free: formatGigabytes(freeBytes, t),
+    total: formatGigabytes(pool.total_bytes, t),
+    used: formatGigabytes(pool.used_bytes, t),
+  };
 
   const segments: SegmentedBarSegment[] = [];
   let modelColorIndex = 0;
-  for (const holder of pool.holders) {
+  for (const holder of objectEntriesOnly(pool.holders)) {
     if (holder.bytes <= 0) continue;
     const colorVar =
       holder.kind === "model"
@@ -334,7 +341,10 @@ function PoolBudgetRow({
       dataAttributes: { "data-external-apps-segment": pool.id },
       id: "external",
       interactive: externalHolders.length > 0,
-      label: t(m.hardwareBudgetExternalApps),
+      label:
+        unified && !Array.isArray(pool.external_holders)
+          ? t(ux.budgetOther)
+          : t(m.hardwareBudgetExternalApps),
       value: otherBytes,
     });
   }
@@ -354,7 +364,7 @@ function PoolBudgetRow({
       hatch: "free",
       id: "free",
       interactive: false,
-      label: t(m.hardwareBudgetFreeHeadroom),
+      label: unified ? t(ux.budgetPoolFree) : t(m.hardwareBudgetFreeHeadroom),
       value: freeBytes,
     });
   }
@@ -376,7 +386,9 @@ function PoolBudgetRow({
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate font-medium text-foreground">
-            {isSecondary ? t(m.hardwareBudgetHostRamOffload) : label}
+            {isSecondary && !unified
+              ? t(m.hardwareBudgetHostRamOffload)
+              : label}
           </span>
           {externalHolders.length > 0 ? (
             <button
@@ -402,19 +414,28 @@ function PoolBudgetRow({
             </button>
           ) : null}
         </div>
-        <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
-          {formatGigabytes(pool.used_bytes, t)} /{" "}
-          {formatGigabytes(pool.total_bytes, t)} ·{" "}
-          {t(m.memoryFree, { free: formatGigabytes(freeBytes, t) })}
+        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+          {unified ? (
+            t(ux.budgetPoolFreeSummary, usage)
+          ) : (
+            <>
+              {usage.used} / {usage.total} ·{" "}
+              {t(m.memoryFree, { free: usage.free })}
+            </>
+          )}
         </span>
       </div>
 
       <SegmentedBar
-        ariaLabel={t(m.poolInUse, {
-          pool: label,
-          total: formatGigabytes(pool.total_bytes, t),
-          used: formatGigabytes(pool.used_bytes, t),
-        })}
+        ariaLabel={
+          unified
+            ? t(ux.budgetPoolSummary, usage)
+            : t(m.poolInUse, {
+                pool: label,
+                total: usage.total,
+                used: usage.used,
+              })
+        }
         formatValue={(bytes) => formatGigabytes(bytes, t)}
         onSelect={externalHolders.length > 0 ? toggleExternal : undefined}
         segments={segments}
@@ -457,9 +478,6 @@ export function HardwareBudgetBar({
   readonly view: LocalModelsView;
 }) {
   const t = useT();
-  const [selectedUmaSegment, setSelectedUmaSegment] = useState<string | null>(
-    null,
-  );
 
   const umaBudget = useMemo(
     () => computeUnifiedMultimodalBudget(view, liveMultimodalStatus),
@@ -507,21 +525,54 @@ export function HardwareBudgetBar({
     );
   }
 
-  // Unified memory segments + markers + external holders on UMA hosts.
-  const umaExternalHolders = unifiedPool
-    ? extractExternalHolders(unifiedPool)
-    : [];
-  const umaExternalBytes = unifiedPool ? poolOtherBytes(unifiedPool) : 0;
+  // Only model bytes share the model thresholds. The pool has its own snapshot
+  // and may cover less than the host's physical RAM.
   const umaSegments: SegmentedBarSegment[] = [];
   const umaMarkers: SegmentedBarMarker[] = [];
 
+  const liveArbiter = umaBudget?.liveConnected
+    ? liveMultimodalStatus?.arbiter
+    : undefined;
+  const missingRetrieval =
+    umaBudget?.retrievalFootprint.kind === "telemetry_unavailable";
+  const estimatedLimit = !(liveArbiter && liveArbiter.safe_budget_bytes > 0);
+  const estimated =
+    umaBudget &&
+    (umaBudget.retrievalFootprint.kind === "estimated_resident" ||
+      umaBudget.residentMemoryEstimated ||
+      !liveArbiter ||
+      umaBudget.loadedLlmBytes > liveArbiter.loaded_llm_bytes);
+  let modelSummary = "";
   if (umaBudget) {
+    modelSummary =
+      !liveArbiter && missingRetrieval && umaBudget.activeModelBytes === 0
+        ? t(ux.budgetUnknown)
+        : t(
+            estimated
+              ? ux.budgetEstimated
+              : missingRetrieval
+                ? ux.budgetKnown
+                : ux.budgetUsage,
+            {
+              active: formatGigabytes(umaBudget.activeModelBytes, t),
+              limit: formatGigabytes(umaBudget.safeCeilingBytes, t),
+            },
+          );
+
     if (umaBudget.pinnedBytes > 0) {
+      const pinnedLabel =
+        umaBudget.retrievalFootprint.kind === "measured_resident"
+          ? t(m.hardwareBudgetPinnedRetrievalMeasured)
+          : t(m.hardwareBudgetPinnedRetrievalEstimated);
       umaSegments.push({
         colorVar: "var(--telemetry-wired)",
+        dataAttributes: {
+          "data-memory-segment": "pinned",
+          "data-retrieval-basis": umaBudget.retrievalFootprint.kind,
+        },
         id: "pinned",
         interactive: false,
-        label: t(m.hardwareBudgetPinnedRetrieval),
+        label: pinnedLabel,
         value: umaBudget.pinnedBytes,
       });
     }
@@ -565,89 +616,34 @@ export function HardwareBudgetBar({
         value: umaBudget.activeMultimodalBytes,
       });
     }
-    if (umaExternalBytes > 0) {
-      umaSegments.push({
-        colorVar: "var(--telemetry-apps)",
-        dataAttributes: { "data-external-apps-segment": "unified" },
-        id: "external",
-        interactive: umaExternalHolders.length > 0,
-        label: t(m.hardwareBudgetExternalApps),
-        value: umaExternalBytes,
-      });
-    }
-    const accountedUma =
-      umaBudget.pinnedBytes +
-      umaBudget.loadedLlmBytes +
-      umaBudget.onnxResidentBytes +
-      umaBudget.audioResidentBytes +
-      umaBudget.activeMultimodalBytes +
-      umaExternalBytes;
-    const freeHeadroom = Math.max(0, umaBudget.totalBytes - accountedUma);
-    if (freeHeadroom > 0) {
-      umaSegments.push({
-        colorVar: "var(--telemetry-free)",
-        hatch: "free",
-        id: "free",
-        interactive: false,
-        label: t(m.hardwareBudgetFreeHeadroom),
-        value: freeHeadroom,
-      });
-    }
-
-    // Safe Ceiling (15 GiB) + Safe Redline (15.5 GiB) on 24 GiB Macs;
-    // Safe Ceiling + Usable Pool limit on larger UMA hosts.
+    // The default planning target is distinct from the arbiter's model limit.
     if (
       umaBudget.safeCeilingBytes === DEFAULT_24GB_SAFE_CEILING_BYTES &&
-      umaBudget.totalBytes > SAFE_CEILING_24GB_BYTES
+      umaBudget.totalBytes === 24 * GIB
     ) {
       umaMarkers.push({
         id: "safe-ceiling",
-        label: t(m.hardwareBudgetSafeCeiling, {
+        label: t(ux.budgetTarget, {
           size: formatGigabytes(SAFE_CEILING_24GB_BYTES, t),
         }),
         tone: "warn",
         value: SAFE_CEILING_24GB_BYTES,
       });
-      umaMarkers.push({
-        id: "safe-redline",
-        label: t(m.hardwareBudgetSafeRedline, {
-          size: formatGigabytes(umaBudget.safeCeilingBytes, t),
-        }),
-        tone: "danger",
-        value: umaBudget.safeCeilingBytes,
-      });
-    } else {
-      umaMarkers.push({
-        id: "safe-redline",
-        label: t(m.hardwareBudgetSafeCeiling, {
-          size: formatGigabytes(umaBudget.safeCeilingBytes, t),
-        }),
-        tone: "danger",
-        value: umaBudget.safeCeilingBytes,
-      });
-      if (
-        unifiedPool &&
-        unifiedPool.total_bytes > umaBudget.safeCeilingBytes &&
-        unifiedPool.total_bytes < umaBudget.totalBytes
-      ) {
-        umaMarkers.push({
-          id: "usable-limit",
-          label: t(m.hardwareBudgetUsableLimit, {
-            size: formatGigabytes(unifiedPool.total_bytes, t),
-          }),
-          tone: "ink",
-          value: unifiedPool.total_bytes,
-        });
-      }
     }
+    umaMarkers.push({
+      id: "safe-redline",
+      label: t(estimatedLimit ? ux.budgetEstimatedLimit : ux.budgetLimit, {
+        size: formatGigabytes(umaBudget.safeCeilingBytes, t),
+      }),
+      tone: "danger",
+      value: umaBudget.safeCeilingBytes,
+    });
   }
 
   const allExternalHolders = pools.flatMap((pool) =>
     extractExternalHolders(pool),
   );
   const totalReclaimable = closeableExternalBytes(allExternalHolders);
-  const showUmaExternal =
-    selectedUmaSegment === "external" && umaExternalHolders.length > 0;
 
   const historySamples = objectEntriesOnly(telemetryHistory);
   const memoryPctSeries = historySamples.map((s) => s.memory_used_pct);
@@ -669,6 +665,7 @@ export function HardwareBudgetBar({
       aria-label={t(m.hardwareBudgetRegion)}
       className="mt-3 rounded-2xl border border-border bg-card px-4 py-3.5"
       data-hardware-budget-bar={mode}
+      data-retrieval-footprint-state={umaBudget?.retrievalFootprint.kind}
     >
       <div className="flex flex-wrap items-start justify-between gap-2.5">
         <div className="min-w-0 flex-1">
@@ -687,23 +684,6 @@ export function HardwareBudgetBar({
                     : t(m.hardwareBudgetTitleSystem)}
               </h2>
             </span>
-            {umaBudget ? (
-              <StatusPill
-                tone={
-                  umaBudget.overSafeCeiling
-                    ? "danger"
-                    : umaBudget.nearSafeCeiling
-                      ? "warning"
-                      : "success"
-                }
-              >
-                {umaBudget.overSafeCeiling
-                  ? t(m.multimodalBudgetStatusOver)
-                  : umaBudget.nearSafeCeiling
-                    ? t(m.multimodalBudgetStatusNear)
-                    : t(m.multimodalBudgetStatusSafe)}
-              </StatusPill>
-            ) : null}
           </div>
           {hardwareChips.length > 0 ? (
             <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
@@ -748,7 +728,11 @@ export function HardwareBudgetBar({
               />
               {latestSample ? (
                 <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-                  {Math.round(latestSample.memory_used_pct)}%
+                  {umaBudget
+                    ? t(ux.budgetHostUsed, {
+                        pct: Math.round(latestSample.memory_used_pct),
+                      })
+                    : `${Math.round(latestSample.memory_used_pct)}%`}
                 </span>
               ) : null}
             </div>
@@ -788,84 +772,57 @@ export function HardwareBudgetBar({
       <div className="mt-3">
         {mode === "uma" && umaBudget ? (
           <>
-            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium text-foreground">
-                  {t(m.multimodalBudgetActive, {
-                    active: formatGigabytes(umaBudget.activeModelBytes, t),
-                    ceiling: formatGigabytes(umaBudget.safeCeilingBytes, t),
+            <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs tabular-nums">
+              <span className="font-medium text-foreground">
+                {modelSummary}
+              </span>
+              {umaBudget.overSafeCeiling ? (
+                <StatusPill tone="danger">{t(ux.budgetOver)}</StatusPill>
+              ) : umaBudget.nearSafeCeiling ? (
+                <StatusPill tone="warning">{t(ux.budgetNear)}</StatusPill>
+              ) : !missingRetrieval && !estimated && !estimatedLimit ? (
+                <StatusPill tone="success">{t(ux.budgetWithin)}</StatusPill>
+              ) : null}
+              {missingRetrieval ? (
+                <span
+                  className="rounded-md bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                  data-retrieval-telemetry-notice=""
+                >
+                  {t(m.hardwareBudgetRetrievalTelemetryUnavailable, {
+                    size: formatGigabytes(umaBudget.retrievalEstimatedBytes, t),
                   })}
                 </span>
-                {umaExternalHolders.length > 0 ? (
-                  <button
-                    aria-expanded={showUmaExternal}
-                    className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() =>
-                      setSelectedUmaSegment((current) =>
-                        current === "external" ? null : "external",
-                      )
-                    }
-                    type="button"
-                  >
-                    <span>
-                      {t(m.hardwareBudgetExternalApps)} ·{" "}
-                      {t(m.hardwareBudgetExternalHoldersToggle, {
-                        count: umaExternalHolders.length,
-                      })}
-                    </span>
-                    <Icon
-                      className={cn(
-                        "transition-transform duration-150 motion-reduce:transition-none",
-                        showUmaExternal && "rotate-180",
-                      )}
-                      icon={ArrowDown01Icon}
-                      size={12}
-                    />
-                  </button>
-                ) : null}
-              </div>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {t(m.multimodalBudgetSafeLine, {
-                  ceiling: formatGigabytes(umaBudget.safeCeilingBytes, t),
-                  total: formatGigabytes(umaBudget.totalBytes, t),
-                })}
-              </span>
+              ) : null}
             </div>
-
             <SegmentedBar
-              ariaLabel={t(m.multimodalBudgetBarAria, {
-                active: formatGigabytes(umaBudget.activeModelBytes, t),
-                ceiling: formatGigabytes(umaBudget.safeCeilingBytes, t),
-                total: formatGigabytes(umaBudget.totalBytes, t),
-              })}
+              ariaLabel={modelSummary}
               formatValue={(bytes) => formatGigabytes(bytes, t)}
               markers={umaMarkers}
-              onSelect={
-                umaExternalHolders.length > 0
-                  ? (id) => {
-                      if (id === "external") {
-                        setSelectedUmaSegment((current) =>
-                          current === "external" ? null : "external",
-                        );
-                      }
-                    }
-                  : undefined
-              }
               segments={umaSegments}
-              selectedId={selectedUmaSegment}
               showLegend
               size="md"
-              total={umaBudget.totalBytes}
+              total={Math.max(
+                umaBudget.safeCeilingBytes,
+                umaBudget.activeModelBytes,
+              )}
             />
 
-            {showUmaExternal ? (
-              <ExternalHoldersPanel
-                holders={umaExternalHolders}
-                poolName="unified"
+            {unifiedPool &&
+            unifiedPool.total_bytes > 0 &&
+            Number.isFinite(unifiedPool.used_bytes) &&
+            unifiedPool.used_bytes >= 0 ? (
+              <PoolBudgetRow
+                isSecondary
+                pool={unifiedPool}
                 pressure={pressure}
                 t={t}
+                view={view}
               />
-            ) : null}
+            ) : (
+              <p className="mt-3 text-xs text-muted-foreground">
+                {t(ux.budgetPoolUnavailable)}
+              </p>
+            )}
           </>
         ) : (
           <div>

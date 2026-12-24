@@ -150,7 +150,7 @@ func (r *Runtime) handleRoomsInspect(ctx context.Context, payload json.RawMessag
 	if d := r.demoRef(); d != nil {
 		return d.inspectRoom(roomID), "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -346,7 +346,7 @@ func (r *Runtime) handleRoomsUpdate(ctx context.Context, payload json.RawMessage
 		r.coalescer.MarkDirty("rooms", "room:"+roomID)
 		return map[string]any{"room": rm, "demo": true}, "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -385,7 +385,7 @@ func (r *Runtime) handleRoomsAddMember(ctx context.Context, payload json.RawMess
 		r.coalescer.MarkDirty("rooms", "room:"+roomID)
 		return map[string]any{"member": member, "demo": true}, "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -420,7 +420,7 @@ func (r *Runtime) handleRoomsRemoveMember(ctx context.Context, payload json.RawM
 		r.coalescer.MarkDirty("rooms", "room:"+roomID)
 		return map[string]any{"removed": true, "actor_id": actorID, "demo": true}, "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -447,7 +447,7 @@ func (r *Runtime) handleRoomsCreateShare(ctx context.Context, payload json.RawMe
 		dto := d.createRoomShare(roomID)
 		return map[string]any{"share": dto, "share_url": dto.ShareURL, "demo": true}, "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -479,7 +479,7 @@ func (r *Runtime) handleRoomsRevokeShare(ctx context.Context, payload json.RawMe
 		d.revokeRoomShare(roomID, shareID)
 		return map[string]any{"revoked": true, "share_id": shareID, "demo": true}, "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}

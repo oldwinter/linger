@@ -469,8 +469,9 @@ fun rememberDesktopModelUnavailable(
             unavailable = false
             return@LaunchedEffect
         }
+        val visit = CoreBridge.capture("ops.compute.refresh") ?: return@LaunchedEffect
         val snapshot = withContext(Dispatchers.IO) {
-            val resp = CoreBridge.dispatch("ops.compute.refresh", null)
+            val resp = CoreBridge.dispatch(visit, "ops.compute.refresh", null)
             if (resp.ok && resp.data != null) {
                 runCatching {
                     CoreBridgeJson.decodeFromJsonElement<OpsComputeSnapshotDto>(resp.data)
@@ -479,7 +480,7 @@ fun rememberDesktopModelUnavailable(
                 null
             }
         }
-        unavailable = isDesktopModelUnavailable(snapshot)
+        if (CoreBridge.current(visit, "ops.compute.refresh")) unavailable = isDesktopModelUnavailable(snapshot)
     }
     return unavailable
 }

@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type {
   TeamHubLocalComputerPage,
   TeamHubTenantAgent,
@@ -27,6 +28,64 @@ import {
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
 
 describe("EditAgentRuntimeDialog", () => {
+  it("keeps offline catalog rules, then removes the cached chat picker and blocks saves on loss of access", async () => {
+    const computer = localComputer("computer-old", "Old Mac", "offline");
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onSave = vi.fn();
+    renderDialog({
+      chatAccountId: "demo",
+      computersOverride: { items: [computer] },
+      onSave,
+      queryClient,
+    });
+    await waitFor(() =>
+      expect(setting("Model")).toHaveTextContent("Codex default"),
+    );
+    await openSetting("Model");
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Pin Codex fast to favorites",
+      }),
+    );
+    expect(screen.getByText("Favorites")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save Runtime" })).toBeEnabled();
+    const queryKey = localComputersQueryKey("tenant-northstar");
+    await act(async () => {
+      queryClient.setQueryData(queryKey, {
+        items: [{ ...computer, workspace_grants: [] }],
+      });
+    });
+    await waitFor(() => expect(setting("Model")).toBeDisabled());
+    expect(screen.queryByText("Favorites")).toBeNull();
+    expect(screen.queryByText("Codex fast")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save Runtime" })).toBeDisabled();
+    await act(async () => {
+      queryClient.setQueryData(queryKey, { items: [computer] });
+    });
+    await openSetting("Model");
+    expect(await screen.findByText("Favorites")).toBeVisible();
+    await act(async () => {
+      await expect(
+        queryClient.fetchQuery({
+          queryKey,
+          queryFn: async () => {
+            throw new TeamHubError({
+              code: "FORBIDDEN",
+              message: "Forbidden",
+              status: 403,
+            });
+          },
+        }),
+      ).rejects.toThrow("Forbidden");
+    });
+    await waitFor(() => expect(setting("Model")).toBeDisabled());
+    expect(screen.queryByText("Codex fast")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save Runtime" })).toBeDisabled();
+    expect(onSave).not.toHaveBeenCalled();
+    localStorage.clear();
+  });
   it("shows the saved model as it is while the computers load", () => {
     renderDialog({ onSave: vi.fn(), computersPending: true });
     expect(setting("Model")).toHaveTextContent("codex-default");
@@ -1938,6 +1997,7 @@ function mockLocalModelsApi(overrides: Record<string, unknown>) {
 
 function renderDialog({
   api,
+  chatAccountId,
   field = "runtime",
   onClose = vi.fn(),
   onSave,
@@ -1949,6 +2009,7 @@ function renderDialog({
   }),
 }: {
   api?: { GET: ReturnType<typeof vi.fn> };
+  chatAccountId?: string;
   queryClient?: QueryClient;
   field?: AgentRuntimeField;
   onClose?: () => void;
@@ -1975,6 +2036,7 @@ function renderDialog({
     <MemoryRouter>
       <QueryClientProvider client={queryClient}>
         <EditAgentRuntimeDialog
+          chatAccountId={chatAccountId}
           field={field}
           client={client}
           isPending={false}

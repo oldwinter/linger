@@ -13,8 +13,10 @@ import (
 
 	"github.com/flynn/noise"
 	"github.com/gorilla/websocket"
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
@@ -29,6 +31,37 @@ type pendingTestGateway struct {
 	sessions    []*pendingGatewayConn
 	resumeCount int
 	pairCount   int
+}
+
+func TestRelayPhoneRevocationForgetsWorkspaceProof(t *testing.T) {
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	profile := config.HostProfile{
+		ID:            "relay_host",
+		Mode:          config.HostModeRelay,
+		RelayURL:      "wss://relay.invalid",
+		AccountID:     "account",
+		TenantID:      "tenant",
+		HostPublicKey: "host-key",
+		AddedAt:       time.Unix(1, 0),
+	}
+	if err := cfg.UpsertHost(profile); err != nil {
+		t.Fatal(err)
+	}
+	binding := config.BindCredentials("token", []byte("noise"))
+	if err := cfg.RememberWorkspace(profile, binding); err != nil {
+		t.Fatal(err)
+	}
+	store := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer store.Close()
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		if err := cfg.RememberWorkspace(profile, binding); err != nil {
+			t.Fatal(err)
+		}
+		store.forgetWorkspaceProofForRelayError(profile.ID, &relaytransport.RefusedError{Code: code})
+		if cfg.CanResumeWorkspace(profile, binding) {
+			t.Fatalf("%s retained the workspace proof", code)
+		}
+	}
 }
 
 type pendingGatewayConn struct {
@@ -543,4 +576,311 @@ func TestConnectHostResumesPendingRelayPhoneIntoApprovalWait(t *testing.T) {
 	if cur.Phase != PhaseConnected || cur.RelayPendingCode != "" {
 		t.Fatalf("expected ConnectHost pending session to reach PhaseConnected after approval, got phase=%q code=%q err=%q", cur.Phase, cur.RelayPendingCode, cur.TransientError)
 	}
+}
+
+func TestRelayPostConnectRevocationClearsProofAndBlocksOfflineReconnect(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code, func(t *testing.T) {
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := &pendingTestGateway{
+				key:        hostKey,
+				approved:   true,
+				apiHandler: testTeamHubMux(0),
+			}
+			srv := gw.start(t)
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			prefs := config.NewMemoryPreferencesBackend()
+			secrets := config.NewMemorySecretsBackend()
+			cfgStore := config.NewStore(prefs, secrets)
+			dataDir := t.TempDir()
+
+			profile := config.HostProfile{
+				ID:            "relay_revoked_" + strings.ToLower(code),
+				Name:          "Studio Mac",
+				Mode:          config.HostModeRelay,
+				LANNoiseURLs:  []string{wsURL},
+				HostPublicKey: relaytransport.EncodeKey(hostKey.Public),
+				RelayHostID:   relaytransport.HostIDOf(hostKey.Public),
+				AddedAt:       time.Now().UTC(),
+			}
+			if err := cfgStore.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfgStore.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+
+			store := NewAppStore(Options{
+				ConfigStore: cfgStore,
+				DataDir:     dataDir,
+			})
+			defer store.Close()
+
+			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
+				t.Fatalf("ConnectHost: %v", err)
+			}
+			snap := store.Snapshot()
+			if snap.Phase != PhaseConnected || len(snap.Rooms) != 1 || snap.WorkspaceScope == "" {
+				t.Fatalf("expected connected workspace with 1 room, got phase=%q rooms=%d scope=%q", snap.Phase, len(snap.Rooms), snap.WorkspaceScope)
+			}
+			binding := config.BindCredentials("", phoneKey.Private)
+			savedProf, ok := cfgStore.Host(profile.ID)
+			if !ok || !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("expected workspace proof recorded after verified connect")
+			}
+
+			// Wait briefly for SSE to establish, then revoke phone live over the socket (4403 CloseRefused + refusedCode).
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if store.Snapshot().SSEState == realtime.StateConnected {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			gw.rejectLive(code)
+
+			deadline = time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				cur := store.Snapshot()
+				if cur.Phase == PhaseExpired && !cfgStore.CanResumeWorkspace(savedProf, binding) {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			cur := store.Snapshot()
+			if cur.Phase != PhaseExpired {
+				t.Fatalf("%s: expected PhaseExpired after live revocation, got phase=%q sse=%q err=%q", code, cur.Phase, cur.SSEState, cur.TransientError)
+			}
+			if cur.WorkspaceScope != "" || len(cur.Rooms) != 0 || store.Cache() != nil {
+				t.Fatalf("%s: expected workspace cleared after revocation, got scope=%q rooms=%d cache=%v", code, cur.WorkspaceScope, len(cur.Rooms), store.Cache() != nil)
+			}
+			if cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("%s: workspace proof survived live revocation", code)
+			}
+
+			// Now shut down the synthetic gateway completely (host offline) and start a fresh AppStore
+			// pointing at the same persisted prefs/secrets/dataDir. Offline reconnect must NOT reopen the revoked workspace.
+			store.Close()
+			srv.Close()
+
+			offlineCfg := config.NewStore(prefs, secrets)
+			offlineStore := NewAppStore(Options{
+				ConfigStore: offlineCfg,
+				DataDir:     dataDir,
+			})
+			defer offlineStore.Close()
+
+			offlineCtx, offlineCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer offlineCancel()
+			_ = offlineStore.ConnectHost(offlineCtx, profile.ID)
+
+			offlineSnap := offlineStore.Snapshot()
+			if offlineSnap.WorkspaceScope != "" || len(offlineSnap.Rooms) != 0 || offlineStore.Cache() != nil {
+				t.Fatalf("%s: offline reconnect reopened revoked workspace: scope=%q rooms=%d cache=%v", code, offlineSnap.WorkspaceScope, len(offlineSnap.Rooms), offlineStore.Cache() != nil)
+			}
+		})
+	}
+}
+
+func TestRelayRevocationDuringRefreshAndOutboxReplay(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code, func(t *testing.T) {
+			if !identityDenied(&relaytransport.RefusedError{Code: code}) {
+				t.Fatalf("identityDenied(RefusedError{%s}) = false, want true", code)
+			}
+			if !identityDenied(&relaytransport.CloseError{Code: relaytransport.CloseRefused, Reason: code}) {
+				t.Fatalf("identityDenied(CloseError{%s}) = false, want true", code)
+			}
+
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := &pendingTestGateway{
+				key:        hostKey,
+				approved:   true,
+				apiHandler: testTeamHubMux(0),
+			}
+			srv := gw.start(t)
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			prefs := config.NewMemoryPreferencesBackend()
+			secrets := config.NewMemorySecretsBackend()
+			cfgStore := config.NewStore(prefs, secrets)
+			dataDir := t.TempDir()
+			profile := config.HostProfile{
+				ID:            "relay_replay_" + strings.ToLower(code),
+				Name:          "Studio Mac",
+				Mode:          config.HostModeRelay,
+				LANNoiseURLs:  []string{wsURL},
+				HostPublicKey: relaytransport.EncodeKey(hostKey.Public),
+				RelayHostID:   relaytransport.HostIDOf(hostKey.Public),
+				AddedAt:       time.Now().UTC(),
+			}
+			if err := cfgStore.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfgStore.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+			store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dataDir})
+			defer store.Close()
+
+			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
+				t.Fatalf("ConnectHost: %v", err)
+			}
+			binding := config.BindCredentials("", phoneKey.Private)
+			savedProf, _ := cfgStore.Host(profile.ID)
+			if !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatal("expected workspace proof after connect")
+			}
+
+			// Verify acceptReplayResult treats PHONE_REMOVED / PHONE_UNKNOWN identically to ErrUnauthorized:
+			// expires workspace, clears proof immediately, and returns false (stopping replay without consuming item).
+			session := store.OutboxSession()
+			if accepted := store.acceptReplayResult(session, &relaytransport.RefusedError{Code: code}); accepted {
+				t.Fatalf("acceptReplayResult(%s) = true, want false", code)
+			}
+			if store.Snapshot().Phase != PhaseExpired {
+				t.Fatalf("expected PhaseExpired after acceptReplayResult(%s), got %q", code, store.Snapshot().Phase)
+			}
+			if cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("workspace proof survived acceptReplayResult(%s)", code)
+			}
+
+			// Re-verify RefreshActiveHost path when host refuses resume with RefusedError{code}:
+			// reconnect fresh, drop socket, set refusedCode so next dial fails on handshake, then RefreshActiveHost.
+			gw.mu.Lock()
+			gw.refusedCode = ""
+			gw.mu.Unlock()
+			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
+				t.Fatalf("second ConnectHost: %v", err)
+			}
+			savedProf, _ = cfgStore.Host(profile.ID)
+			if !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatal("expected workspace proof after second connect")
+			}
+			gw.mu.Lock()
+			gw.refusedCode = code
+			gw.mu.Unlock()
+			gw.dropAllSockets()
+			time.Sleep(25 * time.Millisecond)
+
+			err = store.RefreshActiveHost(context.Background())
+			if err == nil {
+				t.Fatalf("expected RefreshActiveHost to fail on %s", code)
+			}
+			if store.Snapshot().Phase != PhaseExpired {
+				t.Fatalf("expected PhaseExpired after RefreshActiveHost(%s), got %q", code, store.Snapshot().Phase)
+			}
+			if cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("workspace proof survived RefreshActiveHost(%s)", code)
+			}
+		})
+	}
+}
+
+func TestMergeRelayWelcomeFencedAgainstStaleGenerationAndHostSwitch(t *testing.T) {
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	addedA := time.Unix(100, 0).UTC()
+	addedB := time.Unix(200, 0).UTC()
+	hostA := config.HostProfile{
+		ID:            "host_a",
+		Name:          "Host A",
+		Mode:          config.HostModeRelay,
+		RelayURL:      "wss://relay-a.example",
+		LANNoiseURLs:  []string{"ws://192.168.1.10:7787"},
+		HostPublicKey: "key-a",
+		PhoneID:       "phone_a_orig",
+		AddedAt:       addedA,
+	}
+	hostB := config.HostProfile{
+		ID:            "host_b",
+		Name:          "Host B",
+		Mode:          config.HostModeRelay,
+		RelayURL:      "wss://relay-b.example",
+		LANNoiseURLs:  []string{"ws://192.168.1.20:7787"},
+		HostPublicKey: "key-b",
+		PhoneID:       "phone_b_orig",
+		AddedAt:       addedB,
+	}
+	if err := cfg.UpsertHost(hostA); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.UpsertHost(hostB); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(hostB.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer store.Close()
+
+	store.mu.Lock()
+	store.connGen = 5
+	store.identityHostID = hostB.ID
+	store.profileAddedAt = addedB
+	store.phase = PhaseConnected
+	store.mu.Unlock()
+
+	staleWelcome := relaytransport.WelcomePayload{
+		Type:    "welcome",
+		PhoneID: "phone_poisoned",
+		LAN:     []string{"ws://10.0.0.99:7787"},
+		Relay:   "wss://evil-relay.example",
+	}
+
+	// 1. Wrong connGen must be ignored.
+	store.mergeRelayWelcome(hostB.ID, 4, addedB, staleWelcome)
+	// 2. Inactive hostID must be ignored even with matching connGen.
+	store.mergeRelayWelcome(hostA.ID, 5, addedA, staleWelcome)
+	// 3. Mismatched AddedAt (re-paired profile incarnation) must be ignored.
+	store.mergeRelayWelcome(hostB.ID, 5, addedB.Add(-time.Second), staleWelcome)
+
+	gotA, _ := cfg.Host(hostA.ID)
+	gotB, _ := cfg.Host(hostB.ID)
+	if gotA.PhoneID != "phone_a_orig" || gotB.PhoneID != "phone_b_orig" {
+		t.Fatalf("stale mergeRelayWelcome mutated host profiles: A=%+v B=%+v", gotA, gotB)
+	}
+
+	// 4. Expired phase must also reject welcome merges.
+	store.mu.Lock()
+	store.phase = PhaseExpired
+	store.mu.Unlock()
+	store.mergeRelayWelcome(hostB.ID, 5, addedB, staleWelcome)
+	gotB, _ = cfg.Host(hostB.ID)
+	if gotB.PhoneID != "phone_b_orig" {
+		t.Fatalf("expired mergeRelayWelcome mutated host B: %+v", gotB)
+	}
+
+	// 5. Current connGen + active host + matching AddedAt + active phase succeeds.
+	store.mu.Lock()
+	store.phase = PhaseConnected
+	store.mu.Unlock()
+	goodWelcome := relaytransport.WelcomePayload{
+		Type:    "welcome",
+		PhoneID: "phone_b_updated",
+		LAN:     []string{"ws://192.168.1.21:7787"},
+	}
+	store.mergeRelayWelcome(hostB.ID, 5, addedB, goodWelcome)
+	gotB, _ = cfg.Host(hostB.ID)
+	if gotB.PhoneID != "phone_b_updated" || len(gotB.LANNoiseURLs) == 0 || gotB.LANNoiseURLs[0] != "ws://192.168.1.21:7787" {
+		t.Fatalf("valid mergeRelayWelcome did not update host B: %+v", gotB)
+	}
+
+	// Sanity check api import stays used for compile clarity.
+	_ = api.ErrUnauthorized
 }

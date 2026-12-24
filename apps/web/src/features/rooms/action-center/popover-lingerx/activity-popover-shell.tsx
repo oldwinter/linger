@@ -202,6 +202,18 @@ function hasOpenNestedOverlay(panel: HTMLElement | null): boolean {
     return true;
   }
   if (panel?.querySelector('[data-snooze-preset-open="true"]')) return true;
+  const liveCenterFilter = document.querySelector<HTMLElement>(
+    '[data-testid="live-center-filter-popover"]',
+  );
+  if (
+    liveCenterFilter &&
+    liveCenterFilter.isConnected &&
+    !liveCenterFilter.hidden &&
+    !liveCenterFilter.closest("[hidden]") &&
+    liveCenterFilter.getAttribute("aria-hidden") !== "true"
+  ) {
+    return true;
+  }
   for (const popup of document.querySelectorAll<HTMLElement>(
     '[role="menu"], [role="listbox"]',
   )) {
@@ -436,8 +448,8 @@ export function ActivityPopoverShell({
   const isAnchored = geometry.layoutMode === "anchored";
   const isMobile = geometry.layoutMode === "mobile";
   const backdropZ =
-    panelMode === "overlay" || !isAnchored ? "z-[58]" : "z-[47]";
-  const panelZ = panelMode === "overlay" || !isAnchored ? "z-[59]" : "z-[48]";
+    panelMode === "overlay" || !isAnchored ? "z-[58]" : "z-[48]";
+  const panelZ = panelMode === "overlay" || !isAnchored ? "z-[59]" : "z-[49]";
 
   return createPortal(
     <>

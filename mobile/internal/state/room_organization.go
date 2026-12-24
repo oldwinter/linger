@@ -773,7 +773,7 @@ func moveInStringSlice(items []string, sourceID, targetID, position string) []st
 
 // --- AppStore persistence & reactive mutation methods ---
 
-func (s *AppStore) roomOrgScopeKeysLocked() (primaryKey, fallbackHostKey string) {
+func (s *AppStore) roomOrgScopeKeyLocked() string {
 	hostID := ""
 	accountID := ""
 	if ah, ok := s.cfg.ActiveHost(); ok {
@@ -784,22 +784,53 @@ func (s *AppStore) roomOrgScopeKeysLocked() (primaryKey, fallbackHostKey string)
 		(hostID == "" || s.identityHostID == hostID) {
 		accountID = strings.TrimSpace(s.identity.Account.ID)
 	}
-	primaryKey = config.RoomOrganizationScopeKey(hostID, accountID)
-	if hostID != "" && accountID != "" {
-		fallbackHostKey = config.RoomOrganizationHostFallbackKey(hostID)
+	if hostID == "" {
+		return config.RoomOrganizationScopeKey("", "")
 	}
-	return primaryKey, fallbackHostKey
+	if accountID == "" {
+		return ""
+	}
+	return config.RoomOrganizationScopeKey(hostID, accountID)
+}
+
+func (s *AppStore) authorizedRoomOrgScopeKeyLocked() (string, error) {
+	if s.biometricLocked || s.phase == PhaseExpired {
+		return "", errors.New("state: room organization requires an unlocked active workspace")
+	}
+	if s.cfg == nil {
+		return "", errors.New("state: room organization requires a workspace")
+	}
+	ah, hasHost := s.cfg.ActiveHost()
+	if !hasHost {
+		if s.identityHostID != "" || len(s.cfg.Hosts()) > 0 {
+			return "", errors.New("state: room organization requires an active workspace")
+		}
+		// No-host demo mode only: preserve unscoped sidebar organization when no host exists.
+		return config.RoomOrganizationScopeKey("", ""), nil
+	}
+	session := s.outboxSessionLocked()
+	if s.workspaceGen == 0 || session.Generation == 0 || session.Generation != s.workspaceGen ||
+		session.Scope == "" || session.Scope != s.workspaceScope ||
+		session.hostID != ah.ID || s.identityHostID != ah.ID {
+		return "", errors.New("state: room organization requires an active verified workspace")
+	}
+	if !session.Verified && !s.cfg.CanResumeWorkspace(ah, s.workspaceKey) {
+		return "", errors.New("state: room organization requires a verified workspace lease")
+	}
+	primary := s.roomOrgScopeKeyLocked()
+	if primary == "" {
+		return "", errors.New("state: room organization requires a verified workspace")
+	}
+	return primary, nil
 }
 
 func (s *AppStore) loadRoomOrganizationLocked() config.RoomSidebarOrganization {
-	primary, fallback := s.roomOrgScopeKeysLocked()
+	primary, err := s.authorizedRoomOrgScopeKeyLocked()
+	if err != nil || primary == "" {
+		return config.DefaultRoomSidebarOrganization()
+	}
 	if org, ok := s.cfg.RoomSidebarOrganization(primary); ok {
 		return org
-	}
-	if fallback != "" {
-		if org, ok := s.cfg.RoomSidebarOrganization(fallback); ok {
-			return org
-		}
 	}
 	return config.DefaultRoomSidebarOrganization()
 }
@@ -813,7 +844,11 @@ func (s *AppStore) RoomOrganization() config.RoomSidebarOrganization {
 
 func (s *AppStore) mutateRoomOrganization(fn func(cur config.RoomSidebarOrganization) (config.RoomSidebarOrganization, error)) error {
 	s.mu.Lock()
-	primary, fallback := s.roomOrgScopeKeysLocked()
+	primary, err := s.authorizedRoomOrgScopeKeyLocked()
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	cur := s.loadRoomOrganizationLocked()
 	next, err := fn(cur)
 	if err != nil {
@@ -821,9 +856,6 @@ func (s *AppStore) mutateRoomOrganization(fn func(cur config.RoomSidebarOrganiza
 		return err
 	}
 	saveErr := s.cfg.SetRoomSidebarOrganization(primary, next)
-	if saveErr == nil && fallback != "" && fallback != primary {
-		_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
-	}
 	if saveErr == nil {
 		s.noteLocalRoomOrgMutationLocked()
 	}

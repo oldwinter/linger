@@ -2020,6 +2020,111 @@ describe("TaskSidebar", () => {
 
     await waitFor(() => expect(onExitAnimationEnd).toHaveBeenCalled());
   });
+
+  it("exits terminal fullscreen portal when switching tabs via Ctrl+Alt+Right or hiding the sidebar without unmounting the workbench", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "comp-sidebar-1",
+          display_name: "Dev Mac",
+          status: "online",
+        },
+      ],
+    }));
+    runtime.server.on(
+      "GET",
+      "/api/v1/computers/{computerId}/herdr-core/status",
+      () => teamHubErrorResponse(503, "HERDR_CORE_UNAVAILABLE", "stopped"),
+    );
+
+    const terminalTab: PanelTab = {
+      id: panelTabKey("terminals", {}),
+      kind: "terminals",
+      lastActivatedAt: 2,
+      title: "Terminals",
+    };
+    const collabTab: PanelTab = {
+      id: panelTabKey("collaboration", {}),
+      kind: "collaboration",
+      lastActivatedAt: 1,
+      title: "Collaboration",
+    };
+    const tabs = [terminalTab, collabTab];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    let activeTabId = terminalTab.id;
+    let sidebarOpen = true;
+    const renderTree = () => (
+      <TaskSidebar
+        accountId="account-1"
+        activeTabId={activeTabId}
+        actors={[codexActor]}
+        documents={[]}
+        lastActivatedAt={{ [terminalTab.id]: 2, [collabTab.id]: 1 }}
+        mentionOptions={[codex]}
+        onActiveChange={(nextId) => {
+          activeTabId = nextId;
+          rerender(wrapSidebar(renderTree(), runtime, queryClient));
+        }}
+        onCloseTab={vi.fn()}
+        onCollapse={vi.fn()}
+        onCreate={vi.fn()}
+        onRestoreClosed={vi.fn()}
+        open={sidebarOpen}
+        roomId="room-all"
+        roomMembers={[codex]}
+        roomName="Product"
+        tabs={tabs}
+        tasksByMessageId={{}}
+        tenantId="tenant-1"
+      />
+    );
+
+    const { rerender } = render(
+      wrapSidebar(renderTree(), runtime, queryClient),
+    );
+
+    const workbench = await screen.findByTestId("herdr-core-workbench");
+    const toggleBtn = screen.getByTestId("herdr-toggle-fullscreen");
+    toggleBtn.focus();
+    fireEvent.click(toggleBtn);
+    expect(screen.getByTestId("herdr-fullscreen-portal").parentElement).toBe(
+      document.body,
+    );
+
+    // Switching tabs with Ctrl+Alt+ArrowRight exits the fullscreen portal
+    // while keeping the exact same mounted workbench node parked in the tabpanel.
+    fireEvent.keyDown(window, {
+      altKey: true,
+      ctrlKey: true,
+      key: "ArrowRight",
+    });
+    expect(activeTabId).toBe(collabTab.id);
+    expect(screen.queryByTestId("herdr-fullscreen-portal")).toBeNull();
+    expect(document.body.contains(workbench)).toBe(true);
+    expect(
+      document
+        .getElementById(`panel-view-${terminalTab.id}`)
+        ?.contains(workbench),
+    ).toBe(true);
+
+    // Switching back to Terminals and re-expanding, then hiding the sidebar
+    // also exits fullscreen without unmounting the workbench.
+    activeTabId = terminalTab.id;
+    rerender(wrapSidebar(renderTree(), runtime, queryClient));
+    fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
+    expect(screen.getByTestId("herdr-fullscreen-portal").parentElement).toBe(
+      document.body,
+    );
+
+    sidebarOpen = false;
+    rerender(wrapSidebar(renderTree(), runtime, queryClient));
+    expect(screen.queryByTestId("herdr-fullscreen-portal")).toBeNull();
+    expect(document.body.contains(workbench)).toBe(true);
+  });
 });
 
 function renderSidebar({

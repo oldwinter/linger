@@ -14,6 +14,91 @@ import org.junit.Test
 import java.io.File
 
 class SettingsModelsTest {
+    @Test fun failureAfterActiveUnpairDisconnectStillReleasesTheOldWorkspace() {
+        val host = HostProfileDto(id = "current")
+        var state = LingerUiState(nativeCoreActive = true, core = CoreScopeDto(activeHost = host))
+        val events = mutableListOf<String>()
+        val settings = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { state }, updateState = { state = it(state) },
+            refresh = { events += "refresh"; assertNull(state.core.activeHost) },
+            showMessage = { _, failure -> assertTrue(failure); events += "failure" }, strings = { "" },
+            dispatch = { type, _ -> events += type; ActionResponseDto(ok = false) },
+            onHostSwitched = { events += "reset"; state = state.afterNativeDisconnect() },
+            onSignedOut = { error("profile removal failed") },
+        )
+        settings.unpair(host)
+        assertEquals(listOf("host.unpair", "reset", "failure", "refresh"), events)
+        assertFalse(state.restricted)
+    }
+
+    @Test
+    fun changingTheActiveHostClosesVoiceBeforeConnectingAndReloadsTheEntireWorkspace() {
+        val events = mutableListOf<String>()
+        val current = HostProfileDto(id = "current")
+        val target = HostProfileDto(id = "target")
+        val state = LingerUiState(nativeCoreActive = true, core = CoreScopeDto(activeHost = current))
+        val settings = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { state }, updateState = {}, refresh = { scopes ->
+                assertTrue(scopes.containsAll(workspaceScopes))
+                events.add("refresh")
+            },
+            showMessage = { _, _ -> }, strings = { "%s" },
+            changeClient = { switch ->
+                events.add("endVoice")
+                switch()
+            },
+            onHostSwitched = { events.add("reset") }, onSignedOut = {},
+            dispatch = { type, _ -> events.add(type); ActionResponseDto(ok = true) },
+        )
+        settings.switchHost(target)
+        assertEquals(listOf("endVoice", "host.disconnect", "reset", "host.connect", "refresh"), events)
+        events.clear()
+        settings.unpair(target)
+        assertEquals(listOf("host.unpair", "refresh"), events)
+        events.clear()
+        settings.unpair(current)
+        assertEquals(listOf("endVoice", "host.unpair", "reset", "refresh"), events)
+    }
+
+
+    @Test fun switchConfirmationRechecksTheSavedProfileAndRequiresAnUnlockedVisit() {
+        val target = HostProfileDto("cabin", "Cabin PC", accountId = "person", tenantId = "team")
+        val saved = SettingsScopeDto(activeHost = target, hosts = listOf(target))
+        val idle = LingerUiState(nativeCoreActive = true, settingsScope = saved)
+        var state = idle
+        val events = mutableListOf<String>()
+        val controller = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { state }, updateState = {}, refresh = {}, showMessage = { _, _ -> },
+            strings = { "%s" }, onHostSwitched = { events += "reset" }, onSignedOut = {},
+            dispatch = { type, _ -> events += type; ActionResponseDto(ok = true) })
+        for (changed in listOf(idle.copy(core = CoreScopeDto(suspended = true)),
+            idle.copy(core = CoreScopeDto(biometricLocked = true)), idle.copy(workspaceBlocked = true),
+            idle.copy(settingsScope = SettingsScopeDto()),
+            idle.copy(settingsScope = saved.copy(hosts = listOf(target.copy(accountId = "other")))))) {
+            state = changed
+            controller.confirmSwitch(target)
+            assertTrue(events.isEmpty())
+        }
+        state = idle.copy(settingsScope = saved.copy(hosts = listOf(target.copy(lastRttMs = 38))))
+        controller.confirmSwitch(target)
+        assertEquals(listOf("host.disconnect", "reset", "host.connect"), events)
+    }
+
+    @Test fun disconnectFailureNeverConnectsOrAdoptsAnotherOwner() {
+        val events = mutableListOf<String>()
+        val controller = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { LingerUiState(nativeCoreActive = true) }, updateState = {}, refresh = { events += "refresh" },
+            strings = { "failed" }, showMessage = { _, failed -> assertTrue(failed); events += "failure" },
+            onHostSwitched = { error("no disconnect") }, onSignedOut = {},
+            dispatch = { type, _ -> events.add(type); ActionResponseDto(ok = false) },
+        )
+        controller.switchHost(HostProfileDto("other"))
+        assertEquals(listOf("host.disconnect", "failure", "refresh"), events)
+    }
 
     @Test
     fun `settings scope decodes Go updater and cache keys plus devices`() {
@@ -278,5 +363,27 @@ class SettingsModelsTest {
         )
         assertTrue(legacySlimFallback.isOfflineFullFallbackToSlim(localVoiceLibsBundled = true))
         assertFalse(legacySlimFallback.isOfflineFullFallbackToSlim(localVoiceLibsBundled = false))
+    }
+
+    @Test fun switchAndUnpairConfirmationsSurviveTheHostReset() {
+        val target = HostProfileDto(id = "second", name = "Review")
+        var state = LingerUiState(nativeCoreActive = true)
+        val order = mutableListOf<String>()
+        val controller = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { state }, updateState = {}, refresh = {
+                order += "refresh"
+                state = state.withWorkspaceCore(CoreScopeDto(activeHost = target.takeIf { state.core.activeHost == null }))
+            },
+            strings = { if (it == R.string.settings_toast_switched) "switch %s" else "removed" },
+            showMessage = { text, _ -> order += text },
+            onHostSwitched = { order += "reset" }, onSignedOut = { order += "signout" },
+            dispatch = { _, _ -> ActionResponseDto(ok = true) },
+        )
+        controller.switchHost(target)
+        assertEquals(listOf("reset", "refresh", "switch Review"), order)
+        order.clear()
+        controller.unpair(target)
+        assertEquals(listOf("reset", "refresh", "signout", "removed"), order)
     }
 }

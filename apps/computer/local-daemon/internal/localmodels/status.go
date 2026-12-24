@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -322,6 +323,24 @@ func sanitizeStorage(raw json.RawMessage, state string) *wire.LocalModelStorage 
 	if err := json.Unmarshal(trimmed, &parsed); err != nil {
 		return nil
 	}
+	// Detect malformed present entries on the RAW paths before any
+	// trimming/cleaning/clipping below loses the evidence.
+	malformed := len(parsed.Files) > 256
+	for _, entry := range parsed.Files {
+		if !entry.Present {
+			continue
+		}
+		trimmedPath := strings.TrimSpace(entry.Path)
+		if trimmedPath == "" || entry.Path != trimmedPath || entry.Path != filepath.Clean(entry.Path) || utf8.RuneCountInString(trimmedPath) > 4096 {
+			malformed = true
+		}
+	}
+	if malformed {
+		// Stateless fail-closed: no storage inventory is exposed, so Trash
+		// delete refuses (storage unknown) instead of trusting normalized
+		// paths that may match unrelated files.
+		return nil
+	}
 	dir := clip(strings.TrimSpace(parsed.Dir), 4096)
 	primaryPath := clip(strings.TrimSpace(parsed.PrimaryPath), 4096)
 	if dir == "" || primaryPath == "" || len(parsed.Files) == 0 {
@@ -495,7 +514,9 @@ func sanitizeModel(model *wire.LocalModel) {
 		if !slices.Contains(errorCodes, model.Error.Code) {
 			model.Error.Code = "UNKNOWN_ERROR"
 			model.Error.Cause, model.Error.Path = "", ""
-		} else if model.Error.Cause != "" && !slices.Contains(errorCauses, model.Error.Cause) {
+		} else if model.Error.Cause != "" && !slices.Contains(errorCauses, model.Error.Cause) && model.Error.Cause != internalTransientCrashCause {
+			// internalTransientCrashCause is a parser-internal typed signal
+			// stripped by Library.read before commit; never wire-visible.
 			model.Error.Cause, model.Error.Path = "", ""
 		}
 		if model.Error.Pool != "" {

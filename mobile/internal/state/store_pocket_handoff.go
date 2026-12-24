@@ -112,23 +112,32 @@ func (s *AppStore) SetAndroidProgressNotifier(n pushbridge.AndroidProgressNotifi
 // UpdateLiveHandoff applies a liveactivity push payload through pushbridge's
 // HandoffProgressTracker and mirrors the active state into AppStore snapshots.
 func (s *AppStore) UpdateLiveHandoff(payload pushbridge.LiveActivityPushPayload) *pushbridge.LiveHandoffState {
-	if s.pushMgr != nil && s.pushMgr.HandoffTracker() != nil {
-		active := s.pushMgr.HandoffTracker().Apply(payload)
+	if s.pushMgr != nil {
+		active, applied := s.pushMgr.ApplyLiveActivity(payload)
+		if !applied {
+			return nil
+		}
 		s.setLiveHandoffState(active)
-		return active
+		return s.Snapshot().LiveHandoff
 	}
-	if payload.Event == pushbridge.LiveActivityEventEnd || (payload.ActiveCount <= 0 && payload.NeedsYouCount <= 0) {
-		s.setLiveHandoffState(nil)
+	s.mu.RLock()
+	_, allowed := s.authorizeLiveActivityLocked(payload)
+	s.mu.RUnlock()
+	if !allowed {
 		return nil
 	}
-	st := &pushbridge.LiveHandoffState{
-		Active:      true,
+	candidate := &pushbridge.LiveHandoffState{
+		Active:      payload.Event != pushbridge.LiveActivityEventEnd && (payload.ActiveCount > 0 || payload.NeedsYouCount > 0),
 		Payload:     payload,
 		DeepLinkURI: payload.DeepLinkURI(),
 		UpdatedAt:   time.Now().UTC(),
 	}
-	s.setLiveHandoffState(st)
-	return st
+	if !candidate.Active {
+		s.setLiveHandoffState(nil)
+		return nil
+	}
+	s.setLiveHandoffState(candidate)
+	return s.Snapshot().LiveHandoff
 }
 
 // ClearLiveHandoff dismisses any active Pocket Handoff live progress banner and
@@ -136,20 +145,85 @@ func (s *AppStore) UpdateLiveHandoff(payload pushbridge.LiveActivityPushPayload)
 func (s *AppStore) ClearLiveHandoff(hostID string) {
 	if s.pushMgr != nil && s.pushMgr.HandoffTracker() != nil {
 		s.pushMgr.HandoffTracker().Clear(hostID)
-		s.setLiveHandoffState(s.pushMgr.HandoffTracker().Active())
+		next := s.pushMgr.HandoffTracker().Active()
+		s.mu.Lock()
+		if next == nil || !next.Active || !s.liveHandoffAllowedLocked(next) {
+			s.liveHandoff = nil
+		} else {
+			cp := *next
+			s.liveHandoff = &cp
+		}
+		s.mu.Unlock()
+		s.notify()
 		return
 	}
 	s.setLiveHandoffState(nil)
+}
+
+func (s *AppStore) authorizeLiveActivity(payload pushbridge.LiveActivityPushPayload) (uint64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.authorizeLiveActivityLocked(payload)
+}
+
+func (s *AppStore) authorizeLiveActivityLocked(payload pushbridge.LiveActivityPushPayload) (uint64, bool) {
+	if s.biometricLocked || s.phase == PhaseExpired {
+		return 0, false
+	}
+	session := s.outboxSessionLocked()
+	if s.workspaceGen == 0 || session.Generation == 0 || session.Generation != s.workspaceGen ||
+		session.Scope == "" || session.Scope != s.workspaceScope || !session.Verified {
+		return 0, false
+	}
+	if s.cfg == nil {
+		return 0, false
+	}
+	ah, ok := s.cfg.ActiveHost()
+	if !ok || s.identityHostID != ah.ID || session.hostID != ah.ID {
+		return 0, false
+	}
+	payloadHost := strings.TrimSpace(payload.HostID)
+	if payloadHost == "" {
+		return 0, false
+	}
+	if ah.ID == payloadHost {
+		return session.Generation, true
+	}
+	resolved := pushbridge.ResolveHostID(ah)
+	if resolved != "" && strings.EqualFold(resolved, payloadHost) {
+		return session.Generation, true
+	}
+	return 0, false
+}
+
+func (s *AppStore) liveHandoffAllowedLocked(next *pushbridge.LiveHandoffState) bool {
+	if next == nil || !next.Active {
+		return false
+	}
+	_, allowed := s.authorizeLiveActivityLocked(next.Payload)
+	return allowed
 }
 
 func (s *AppStore) setLiveHandoffState(next *pushbridge.LiveHandoffState) {
 	s.mu.Lock()
 	if next == nil || !next.Active {
 		s.liveHandoff = nil
-	} else {
-		cp := *next
-		s.liveHandoff = &cp
+		s.mu.Unlock()
+		s.notify()
+		return
 	}
+	if !s.liveHandoffAllowedLocked(next) {
+		if s.liveHandoff != nil && !s.liveHandoffAllowedLocked(s.liveHandoff) {
+			s.liveHandoff = nil
+			s.mu.Unlock()
+			s.notify()
+			return
+		}
+		s.mu.Unlock()
+		return
+	}
+	cp := *next
+	s.liveHandoff = &cp
 	s.mu.Unlock()
 	s.notify()
 }
@@ -165,13 +239,22 @@ func (s *AppStore) SyncLiveActivityGrant(
 	if s.pushMgr == nil {
 		return api.PushGrantResponse{}, errors.New("state: push bridge is unavailable")
 	}
-	ah, ok := s.cfg.ActiveHost()
-	client := s.Client()
-	if !ok || client == nil {
+	if s.isWorkspaceContextStale(ctx) {
+		return api.PushGrantResponse{}, context.Canceled
+	}
+	session, ah, ok := s.sessionWithHostFor(ctx)
+	client := session.Client
+	if !ok || client == nil || session.Scope == "" || session.Generation == 0 || !session.Verified {
 		return api.PushGrantResponse{}, errors.New("state: no active host connected")
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	resp, err := s.pushMgr.SyncLiveActivityGrant(ctx, client, ah, i18n.ActiveLocale(), tokenKind, rawToken, activityID, handoffEnabled)
 	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return api.PushGrantResponse{}, context.Canceled
+	}
 	s.pushStatus = s.pushMgr.Status()
 	s.mu.Unlock()
 	s.notify()
@@ -184,12 +267,22 @@ func (s *AppStore) ClearLiveActivityGrant(ctx context.Context, tokenKind string)
 	if s.pushMgr == nil {
 		return nil
 	}
-	client := s.Client()
-	if client == nil {
+	if s.isWorkspaceContextStale(ctx) {
+		return context.Canceled
+	}
+	session, _, ok := s.sessionWithHostFor(ctx)
+	client := session.Client
+	if !ok || client == nil || session.Scope == "" || session.Generation == 0 || !session.Verified {
 		return errors.New("state: no active host connected")
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	err := s.pushMgr.ClearLiveActivityGrant(ctx, client, tokenKind)
 	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return context.Canceled
+	}
 	s.pushStatus = s.pushMgr.Status()
 	s.mu.Unlock()
 	s.notify()
@@ -234,6 +327,9 @@ func (s *AppStore) QueueQuickAsk(ctx context.Context, utterance, source string) 
 
 // QueueQuickAskRequest keeps the original request identity and parameters on ambiguous network failures.
 func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSession, req api.TenantQuickAskRequest) (int, error) {
+	if current := s.SessionFor(ctx); current.Generation != session.Generation || current.Cache != session.Cache || current.Scope != session.Scope {
+		return 0, context.Canceled
+	}
 	utt := strings.TrimSpace(req.Utterance)
 	ikey := req.IdempotencyKey
 	if utt == "" {
@@ -258,7 +354,7 @@ func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSessi
 		s.refreshQuickAskCount(ctx)
 	} else {
 		s.mu.Lock()
-		if s.dataDir != "" {
+		if s.dataDir != "" || s.connGen != 0 || s.biometricLocked || session != s.outboxSessionLocked() {
 			s.mu.Unlock()
 			return 0, errors.New("state: offline storage unavailable")
 		}
@@ -282,7 +378,7 @@ func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSessi
 // PendingQuickAskItems returns a snapshot of queued Quick-Talk prompts waiting for Mac wake.
 func (s *AppStore) PendingQuickAskItems(ctx context.Context) []QuickAskQueuedItem {
 	var out []QuickAskQueuedItem
-	session := s.OutboxSession()
+	session := s.SessionFor(ctx)
 	if cs := session.Cache; cs != nil {
 		if rows, err := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk); err == nil {
 			for _, row := range rows {
@@ -300,6 +396,10 @@ func (s *AppStore) PendingQuickAskItems(ctx context.Context) []QuickAskQueuedIte
 		}
 	}
 	s.mu.RLock()
+	if session.Generation != s.workspaceGen || s.biometricLocked {
+		s.mu.RUnlock()
+		return nil
+	}
 	for _, job := range s.memQuickAsks {
 		out = append(out, QuickAskQueuedItem{
 			IdempotencyKey: job.IdempotencyKey,
@@ -318,13 +418,18 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 	s.quickAskDrainMu.Lock()
 	defer s.quickAskDrainMu.Unlock()
 
-	session := s.OutboxSession()
+	session := s.ReplaySession(ctx)
 	client := session.Client
 	if client == nil || !session.Online || session.TenantID == "" {
 		return 0, nil
 	}
 
+	ctx, release := session.Bind(ctx)
+	defer release()
 	sendOne := func(dCtx context.Context, ikey string, pl quickAskOutboxPayload) error {
+		if s.OutboxSession() != session {
+			return cache.ErrStopOutboxDrain
+		}
 		tid := strings.TrimSpace(pl.TenantID)
 		if tid == "" {
 			tid = session.TenantID
@@ -339,6 +444,9 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 			TimeoutMs:      pl.TimeoutMs,
 			IdempotencyKey: ikey,
 		})
+		if !s.acceptReplayResult(session, err) {
+			return cache.ErrStopOutboxDrain
+		}
 		return classifyOutboxSendError(err)
 	}
 
@@ -351,7 +459,7 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 				return cache.PermanentOutboxError(uErr)
 			}
 			if pl.TenantID != session.TenantID {
-				return cache.PermanentOutboxError(errors.New("state: invalid quick-ask tenant"))
+				return cache.ErrSkipOutboxItem
 			}
 			return sendOne(dCtx, item.IdempotencyKey, pl)
 		})
@@ -408,6 +516,10 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 
 	if totalSent > 0 {
 		s.mu.Lock()
+		if s.workspaceGen != session.Generation {
+			s.mu.Unlock()
+			return totalSent, lastErr
+		}
 		onFlushed := s.onQuickAskFlushed
 		s.statusMessage = i18n.Tf("quicktalk.toast_flushed", map[string]any{"count": totalSent})
 		s.mu.Unlock()
@@ -422,7 +534,7 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 }
 
 func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
-	cs := s.Cache()
+	cs := s.CacheFor(ctx)
 	if cs == nil {
 		return
 	}
@@ -446,7 +558,8 @@ func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
 func countQuickAsks(items []cache.OutboxItem, tenantID string) int {
 	n := 0
 	for _, item := range items {
-		if item.TargetID == tenantID {
+		var pl quickAskOutboxPayload
+		if tenantID != "" && item.TargetID == tenantID && json.Unmarshal([]byte(item.PayloadJSON), &pl) == nil && pl.TenantID == tenantID {
 			n++
 		}
 	}

@@ -6,69 +6,57 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// MARK: - In-Memory Decoded Image Cache (Scoped to Process, Cleared Easily)
+/// Immutable bytes for a single presentation. The activity provider can be
+/// asked for the data well after the system sheet was first presented.
+struct AttachmentContent: Identifiable, Sendable {
+    let id = UUID()
+    let attachment: MessageAttachmentDTO
+    let workspace: WorkspaceLease
+    let data: Data
 
-@MainActor
-private final class AttachmentImageCache {
-    static let shared = AttachmentImageCache()
-    private var cache: [String: UIImage] = [:]
-
-    func image(for key: String) -> UIImage? {
-        cache[key]
-    }
-
-    func store(_ image: UIImage, for key: String) {
-        if cache.count > 48 {
-            cache.removeAll()
+    func itemProvider() -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.suggestedName = attachment.filename
+        let type = UTType(mimeType: attachment.mediaType) ?? .data
+        provider.registerDataRepresentation(for: type, visibility: .all) { completion in
+            if workspace.isCurrent {
+                completion(data, nil)
+            } else {
+                completion(nil, CancellationError())
+            }
+            return nil
         }
-        cache[key] = image
+        return provider
     }
 }
 
 // MARK: - Rendered Message Attachments (Image Thumbnails + File Cards)
 
-public struct MessageAttachmentsView: View {
-    @Environment(\.townColors) private var colors
-    @Environment(\.townLanguage) private var language
-
-    public let attachments: [MessageAttachmentDTO]
-    public let ink: Color
-    public let muted: Color
-    public let tileBackground: Color
-    public let fetchMedia: (String, Bool) async -> URL?
-    public let onOpenLightbox: (MessageAttachmentDTO, UIImage?) -> Void
-    public let onShareAttachment: (MessageAttachmentDTO) -> Void
-
-    public init(
-        attachments: [MessageAttachmentDTO],
-        ink: Color,
-        muted: Color,
-        tileBackground: Color,
-        fetchMedia: @escaping (String, Bool) async -> URL?,
-        onOpenLightbox: @escaping (MessageAttachmentDTO, UIImage?) -> Void,
-        onShareAttachment: @escaping (MessageAttachmentDTO) -> Void
-    ) {
-        self.attachments = attachments
-        self.ink = ink
-        self.muted = muted
-        self.tileBackground = tileBackground
-        self.fetchMedia = fetchMedia
-        self.onOpenLightbox = onOpenLightbox
-        self.onShareAttachment = onShareAttachment
-    }
+struct MessageAttachmentsView: View {
+    let store: LingerAppStore
+    let workspace: WorkspaceLease
+    let attachments: [MessageAttachmentDTO]
+    let ink: Color
+    let muted: Color
+    let tileBackground: Color
+    let onOpenLightbox: (AttachmentContent) -> Void
+    let onShareAttachment: (MessageAttachmentDTO) -> Void
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(attachments) { att in
+            ForEach(attachments.indices, id: \.self) { index in
+                let att = attachments[index]
                 if att.isImage && (att.localPreviewPath != nil || att.contentPath != nil) {
                     AttachmentImageThumbnailView(
                         attachment: att,
                         ink: ink,
                         muted: muted,
                         placeholderBg: tileBackground,
-                        fetchMedia: fetchMedia,
-                        onOpen: { img in onOpenLightbox(att, img) }
+                        store: store,
+                        workspace: workspace,
+                        onOpen: onOpenLightbox
                     )
+                    .id(att)
                 } else {
                     AttachmentFileCardView(
                         attachment: att,
@@ -90,24 +78,22 @@ private struct AttachmentImageThumbnailView: View {
     let ink: Color
     let muted: Color
     let placeholderBg: Color
-    let fetchMedia: (String, Bool) async -> URL?
-    let onOpen: (UIImage?) -> Void
+    let store: LingerAppStore
+    let workspace: WorkspaceLease
+    let onOpen: (AttachmentContent) -> Void
 
-    @State private var loadedImage: UIImage?
+    @State private var loaded: (content: AttachmentContent, image: UIImage)?
     @State private var failed = false
     @State private var attempt = 0
 
-    private var cacheKey: String {
-        attachment.localPreviewPath ?? attachment.contentPath ?? attachment.id
-    }
-
     var body: some View {
         Group {
-            if let img = loadedImage {
+            if let loaded, workspace === store.attachmentWorkspace {
                 Button {
-                    onOpen(img)
+                    guard workspace === store.attachmentWorkspace else { return }
+                    onOpen(loaded.content)
                 } label: {
-                    Image(uiImage: img)
+                    Image(uiImage: loaded.image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                         .frame(maxWidth: .infinity)
@@ -156,27 +142,12 @@ private struct AttachmentImageThumbnailView: View {
                 }
             }
         }
-        .task(id: "\(cacheKey)#\(attempt)") {
-            if let cached = AttachmentImageCache.shared.image(for: cacheKey), attempt == 0 {
-                loadedImage = cached
-                return
-            }
+        .task(id: attempt) {
             failed = false
-            if let localPath = attachment.localPreviewPath,
-               let data = try? Data(contentsOf: URL(fileURLWithPath: localPath)),
-               let img = UIImage(data: data)
-            {
-                AttachmentImageCache.shared.store(img, for: cacheKey)
-                loadedImage = img
-                return
-            }
-            if let path = attachment.contentPath,
-               let url = await fetchMedia(path, attempt > 0),
-               let data = try? Data(contentsOf: url),
-               let img = UIImage(data: data)
-            {
-                AttachmentImageCache.shared.store(img, for: cacheKey)
-                loadedImage = img
+            let bytes = await store.attachmentData(attachment, workspace: workspace, forceRefresh: attempt > 0)
+            guard !Task.isCancelled, workspace === store.attachmentWorkspace else { return }
+            if let bytes, let image = UIImage(data: bytes) {
+                loaded = (AttachmentContent(attachment: attachment, workspace: workspace, data: bytes), image)
             } else {
                 failed = true
             }
@@ -240,40 +211,29 @@ private struct AttachmentFileCardView: View {
 
 // MARK: - Full-Screen Pinch-to-Zoom Image Lightbox (Save + System Share Sheet)
 
-public struct ImageLightboxView: View {
+struct ImageLightboxView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
     @Environment(\.dismiss) private var dismiss
 
-    public let attachment: MessageAttachmentDTO
-    public let initialImage: UIImage?
-    public let fetchMedia: (String, Bool) async -> URL?
-    public let onSavedToast: () -> Void
+    let store: LingerAppStore
+    let content: AttachmentContent
+    let onSavedToast: () -> Void
+    private var attachment: MessageAttachmentDTO { content.attachment }
 
-    @State private var fullImage: UIImage?
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
     @State private var showShareSheet = false
 
-    public init(
-        attachment: MessageAttachmentDTO,
-        initialImage: UIImage?,
-        fetchMedia: @escaping (String, Bool) async -> URL?,
-        onSavedToast: @escaping () -> Void
-    ) {
-        self.attachment = attachment
-        self.initialImage = initialImage
-        self.fetchMedia = fetchMedia
-        self.onSavedToast = onSavedToast
-    }
-
     private var displayedImage: UIImage? {
-        fullImage ?? initialImage
+        guard content.workspace === store.attachmentWorkspace else { return nil }
+        return UIImage(data: content.data)
     }
 
     public var body: some View {
+        let displayedImage = self.displayedImage
         ZStack {
             colors.viewfinderTop.ignoresSafeArea()
 
@@ -347,6 +307,7 @@ public struct ImageLightboxView: View {
 
                     if let img = displayedImage {
                         Button {
+                            guard content.workspace === store.attachmentWorkspace else { return }
                             UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
                             onSavedToast()
                         } label: {
@@ -360,6 +321,7 @@ public struct ImageLightboxView: View {
                         .accessibilityLabel(TownL10n.string("ios_lightbox_save_photo", language: language))
 
                         Button {
+                            guard content.workspace === store.attachmentWorkspace else { return }
                             showShareSheet = true
                         } label: {
                             TownIcon(.townSendUp, size: 17, tint: colors.viewfinderInk)
@@ -386,24 +348,8 @@ public struct ImageLightboxView: View {
             }
         }
         .sheet(isPresented: $showShareSheet) {
-            if let img = displayedImage {
-                ActivityShareSheet(items: [img])
-            }
-        }
-        .task {
-            if fullImage == nil {
-                if let local = attachment.localPreviewPath,
-                   let data = try? Data(contentsOf: URL(fileURLWithPath: local)),
-                   let img = UIImage(data: data)
-                {
-                    fullImage = img
-                } else if let path = attachment.contentPath,
-                          let url = await fetchMedia(path, false),
-                          let data = try? Data(contentsOf: url),
-                          let img = UIImage(data: data)
-                {
-                    fullImage = img
-                }
+            if content.workspace === store.attachmentWorkspace {
+                ActivityShareSheet(content: content)
             }
         }
     }
@@ -574,16 +520,12 @@ public struct DocumentPickerSheet: UIViewControllerRepresentable {
     }
 }
 
-public struct ActivityShareSheet: UIViewControllerRepresentable {
-    public let items: [Any]
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let content: AttachmentContent
 
-    public init(items: [Any]) {
-        self.items = items
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItemsConfiguration: UIActivityItemsConfiguration(itemProviders: [content.itemProvider()]))
     }
 
-    public func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-
-    public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

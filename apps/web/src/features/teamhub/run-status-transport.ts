@@ -9,6 +9,7 @@ import { roomDiagnostic } from "@/lib/room-diagnostics";
 export interface RunStatusSubscription {
   onCollection: (runs: TeamHubRunStatus[]) => void;
   onError?: (error: Error) => void;
+  onInitialSnapshotLoaded?: () => void;
   onSessionExpired: (reason: TeamHubAuthenticationReason) => void;
   roomId: string;
 }
@@ -47,6 +48,7 @@ export function createRunStatusTransport({
     subscribe(input) {
       let runs = new Map<string, TeamHubRunStatus>();
       let disposed = false;
+      let hasInitialSnapshot = false;
       let loads = 0;
       let failedLoads = 0;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -77,6 +79,10 @@ export function createRunStatusTransport({
           }
           failedLoads = 0;
           publish();
+          if (!hasInitialSnapshot) {
+            hasInitialSnapshot = true;
+            input.onInitialSnapshotLoaded?.();
+          }
         } catch (error) {
           if (disposed || current !== loads) return;
           if (error instanceof TeamHubError && error.status === 401) {

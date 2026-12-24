@@ -8621,6 +8621,27 @@ func (e LocalMultimodalActionRequestTargetType) Valid() bool {
 	}
 }
 
+// Defines values for LocalMultimodalArbiterStatusPinnedResidentBasis.
+const (
+	LocalMultimodalArbiterPinnedResidentBasisEstimated   LocalMultimodalArbiterStatusPinnedResidentBasis = "estimated"
+	LocalMultimodalArbiterPinnedResidentBasisMeasured    LocalMultimodalArbiterStatusPinnedResidentBasis = "measured"
+	LocalMultimodalArbiterPinnedResidentBasisUnavailable LocalMultimodalArbiterStatusPinnedResidentBasis = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the LocalMultimodalArbiterStatusPinnedResidentBasis enum.
+func (e LocalMultimodalArbiterStatusPinnedResidentBasis) Valid() bool {
+	switch e {
+	case LocalMultimodalArbiterPinnedResidentBasisEstimated:
+		return true
+	case LocalMultimodalArbiterPinnedResidentBasisMeasured:
+		return true
+	case LocalMultimodalArbiterPinnedResidentBasisUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalMultimodalEngineViewId.
 const (
 	LocalMultimodalEngineViewIdMflux       LocalMultimodalEngineViewId = "mflux"
@@ -11401,19 +11422,19 @@ func (e PersonalWikiRelatedMode) Valid() bool {
 
 // Defines values for PersonalWikiSearchMatchSource.
 const (
-	PersonalWikiSearchMatchSourceHybrid   PersonalWikiSearchMatchSource = "hybrid"
-	PersonalWikiSearchMatchSourceLexical  PersonalWikiSearchMatchSource = "lexical"
-	PersonalWikiSearchMatchSourceSemantic PersonalWikiSearchMatchSource = "semantic"
+	Hybrid   PersonalWikiSearchMatchSource = "hybrid"
+	Lexical  PersonalWikiSearchMatchSource = "lexical"
+	Semantic PersonalWikiSearchMatchSource = "semantic"
 )
 
 // Valid indicates whether the value is a known member of the PersonalWikiSearchMatchSource enum.
 func (e PersonalWikiSearchMatchSource) Valid() bool {
 	switch e {
-	case PersonalWikiSearchMatchSourceHybrid:
+	case Hybrid:
 		return true
-	case PersonalWikiSearchMatchSourceLexical:
+	case Lexical:
 		return true
-	case PersonalWikiSearchMatchSourceSemantic:
+	case Semantic:
 		return true
 	default:
 		return false
@@ -14189,6 +14210,27 @@ func (e SystemTelemetryEventSeverity) Valid() bool {
 	case SystemTelemetryEventSeverityInfo:
 		return true
 	case SystemTelemetryEventSeverityWarn:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemTelemetryMemoryPinnedRetrievalSource.
+const (
+	SystemTelemetryMemoryPinnedRetrievalSourceEstimated   SystemTelemetryMemoryPinnedRetrievalSource = "estimated"
+	SystemTelemetryMemoryPinnedRetrievalSourceMeasured    SystemTelemetryMemoryPinnedRetrievalSource = "measured"
+	SystemTelemetryMemoryPinnedRetrievalSourceUnavailable SystemTelemetryMemoryPinnedRetrievalSource = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the SystemTelemetryMemoryPinnedRetrievalSource enum.
+func (e SystemTelemetryMemoryPinnedRetrievalSource) Valid() bool {
+	switch e {
+	case SystemTelemetryMemoryPinnedRetrievalSourceEstimated:
+		return true
+	case SystemTelemetryMemoryPinnedRetrievalSourceMeasured:
+		return true
+	case SystemTelemetryMemoryPinnedRetrievalSourceUnavailable:
 		return true
 	default:
 		return false
@@ -27991,23 +28033,40 @@ type LocalMultimodalActionResponse struct {
 
 // LocalMultimodalArbiterStatus Live unified-memory MemoryArbiter status reported by an online Local Computer.
 type LocalMultimodalArbiterStatus struct {
-	ActiveLeases            int       `json:"active_leases"`
-	ActiveModality          *string   `json:"active_modality,omitempty"`
-	ActiveMultimodalBytes   int64     `json:"active_multimodal_bytes"`
-	AudioActiveModels       *[]string `json:"audio_active_models,omitempty"`
-	AudioResidentBytes      *int64    `json:"audio_resident_bytes,omitempty"`
-	ExclusiveActive         bool      `json:"exclusive_active"`
-	HostTotalMemoryBytes    int64     `json:"host_total_memory_bytes"`
-	LoadedLlmBytes          int64     `json:"loaded_llm_bytes"`
-	OnnxActiveModels        *[]string `json:"onnx_active_models,omitempty"`
-	OnnxResidentBytes       *int64    `json:"onnx_resident_bytes,omitempty"`
-	PinnedBytes             int64     `json:"pinned_bytes"`
+	ActiveLeases          int       `json:"active_leases"`
+	ActiveModality        *string   `json:"active_modality,omitempty"`
+	ActiveMultimodalBytes int64     `json:"active_multimodal_bytes"`
+	AudioActiveModels     *[]string `json:"audio_active_models,omitempty"`
+	AudioResidentBytes    *int64    `json:"audio_resident_bytes,omitempty"`
+	ExclusiveActive       bool      `json:"exclusive_active"`
+	HostTotalMemoryBytes  int64     `json:"host_total_memory_bytes"`
+	LoadedLlmBytes        int64     `json:"loaded_llm_bytes"`
+	OnnxActiveModels      *[]string `json:"onnx_active_models,omitempty"`
+	OnnxResidentBytes     *int64    `json:"onnx_resident_bytes,omitempty"`
+
+	// OnnxRetrievalResidentBytes Estimated resident bytes held specifically by active ONNX retrieval models (embedding and reranker) that are already reconciled into pinned_resident_bytes. Deduct once from onnx_resident_bytes to obtain non-retrieval ONNX memory (such as OCR) without double-counting.
+	OnnxRetrievalResidentBytes *int64 `json:"onnx_retrieval_resident_bytes,omitempty"`
+
+	// PinnedActiveModels Currently resident local retrieval model identifiers observed by the runtime.
+	PinnedActiveModels *[]string `json:"pinned_active_models,omitempty"`
+
+	// PinnedBytes Configured unified-memory safety reserve in bytes for pinned local retrieval models in the arbiter budget.
+	PinnedBytes int64 `json:"pinned_bytes"`
+
+	// PinnedResidentBasis Measurement provenance for pinned_resident_bytes (measured from live engine telemetry, estimated from active runtime state, or unavailable when residency cannot be verified).
+	PinnedResidentBasis *LocalMultimodalArbiterStatusPinnedResidentBasis `json:"pinned_resident_basis,omitempty"`
+
+	// PinnedResidentBytes Live resident memory in bytes held by loaded local retrieval models (0 when unloaded or stopped; distinct from the static pinned_bytes budget reserve).
+	PinnedResidentBytes     *int64    `json:"pinned_resident_bytes,omitempty"`
 	QueuedWaiters           int       `json:"queued_waiters"`
 	ResidentMemoryEstimated *bool     `json:"resident_memory_estimated,omitempty"`
 	SafeBudgetBytes         int64     `json:"safe_budget_bytes"`
 	YieldedModels           *[]string `json:"yielded_models,omitempty"`
 	YieldedToModality       *string   `json:"yielded_to_modality,omitempty"`
 }
+
+// LocalMultimodalArbiterStatusPinnedResidentBasis Measurement provenance for pinned_resident_bytes (measured from live engine telemetry, estimated from active runtime state, or unavailable when residency cannot be verified).
+type LocalMultimodalArbiterStatusPinnedResidentBasis string
 
 // LocalMultimodalEngineView Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video).
 type LocalMultimodalEngineView struct {
@@ -34219,17 +34278,20 @@ type SystemTelemetryMemory struct {
 	MultimodalBytes *int64 `json:"multimodal_bytes,omitempty"`
 	OsWiredBytes    *int64 `json:"os_wired_bytes,omitempty"`
 
-	// PinnedRetrievalBytes Pinned local retrieval models (embedding and reranker) from the memory arbiter.
-	PinnedRetrievalBytes       *int64   `json:"pinned_retrieval_bytes,omitempty"`
-	RecommendedWorkingSetBytes *int64   `json:"recommended_working_set_bytes,omitempty"`
-	SwapIoMbS                  *float32 `json:"swap_io_mb_s,omitempty"`
-	SwapTotalBytes             *int64   `json:"swap_total_bytes,omitempty"`
-	SwapUsedBytes              *int64   `json:"swap_used_bytes,omitempty"`
-	SystemRamAvailableBytes    int64    `json:"system_ram_available_bytes"`
-	SystemRamTotalBytes        int64    `json:"system_ram_total_bytes"`
-	SystemRamUsedBytes         int64    `json:"system_ram_used_bytes"`
-	TotalBytes                 int64    `json:"total_bytes"`
-	UsedBytes                  int64    `json:"used_bytes"`
+	// PinnedRetrievalBytes Live resident local retrieval models (embedding and reranker) memory in bytes when actually loaded; omitted when no retrieval model is resident.
+	PinnedRetrievalBytes *int64 `json:"pinned_retrieval_bytes,omitempty"`
+
+	// PinnedRetrievalSource Provenance of pinned_retrieval_bytes (measured from live engine telemetry, estimated from an active runtime, or unavailable when residency cannot be verified; absent on legacy daemons that reported static arbiter reserve).
+	PinnedRetrievalSource      *SystemTelemetryMemoryPinnedRetrievalSource `json:"pinned_retrieval_source,omitempty"`
+	RecommendedWorkingSetBytes *int64                                      `json:"recommended_working_set_bytes,omitempty"`
+	SwapIoMbS                  *float32                                    `json:"swap_io_mb_s,omitempty"`
+	SwapTotalBytes             *int64                                      `json:"swap_total_bytes,omitempty"`
+	SwapUsedBytes              *int64                                      `json:"swap_used_bytes,omitempty"`
+	SystemRamAvailableBytes    int64                                       `json:"system_ram_available_bytes"`
+	SystemRamTotalBytes        int64                                       `json:"system_ram_total_bytes"`
+	SystemRamUsedBytes         int64                                       `json:"system_ram_used_bytes"`
+	TotalBytes                 int64                                       `json:"total_bytes"`
+	UsedBytes                  int64                                       `json:"used_bytes"`
 
 	// VoiceBytes Resident local speech-to-text and text-to-speech runtime memory footprint.
 	VoiceBytes     *int64 `json:"voice_bytes,omitempty"`
@@ -34237,6 +34299,9 @@ type SystemTelemetryMemory struct {
 	VramTotalBytes *int64 `json:"vram_total_bytes,omitempty"`
 	VramUsedBytes  *int64 `json:"vram_used_bytes,omitempty"`
 }
+
+// SystemTelemetryMemoryPinnedRetrievalSource Provenance of pinned_retrieval_bytes (measured from live engine telemetry, estimated from an active runtime, or unavailable when residency cannot be verified; absent on legacy daemons that reported static arbiter reserve).
+type SystemTelemetryMemoryPinnedRetrievalSource string
 
 // SystemTelemetryMemoryPressure defines model for SystemTelemetryMemoryPressure.
 type SystemTelemetryMemoryPressure string

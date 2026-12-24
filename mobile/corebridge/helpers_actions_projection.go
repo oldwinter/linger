@@ -226,25 +226,23 @@ func classifyHelperAPIError(err error) string {
 	return ""
 }
 
-func (r *Runtime) requireHelpersClient() (*api.Client, string, error) {
-	client := r.store.Client()
-	snap := r.store.Snapshot()
-	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
+func (r *Runtime) requireHelpersClient(ctx context.Context) (*api.Client, string, error) {
+	session := r.store.SessionFor(ctx)
+	if session.Client == nil || strings.TrimSpace(session.TenantID) == "" {
 		return nil, "", errors.New("corebridge: not connected to a host")
 	}
-	return client, snap.TenantID, nil
+	return session.Client, session.TenantID, nil
 }
 
-func (r *Runtime) optionalHelpersClient(snap state.Snapshot) (*api.Client, string) {
+func (r *Runtime) optionalHelpersClient(ctx context.Context, snap state.Snapshot) (*api.Client, string) {
 	if r.hasDemo() {
 		return nil, ""
 	}
-	tenantID := strings.TrimSpace(snap.TenantID)
-	client := r.store.Client()
-	if client == nil || tenantID == "" {
+	session := r.store.SessionFor(ctx)
+	if session.Client == nil || session.Generation != snap.WorkspaceGeneration || session.TenantID == "" || session.TenantID != snap.TenantID {
 		return nil, ""
 	}
-	return client, tenantID
+	return session.Client, session.TenantID
 }
 
 func isHelpersSnapshotOffline(snap state.Snapshot) bool {

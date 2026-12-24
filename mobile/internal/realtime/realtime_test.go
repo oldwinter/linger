@@ -12,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/flynn/noise"
+	"github.com/gorilla/websocket"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -840,4 +843,99 @@ func TestStreamManagerPauseDuringReconnectAttemptNeverDialsAgain(t *testing.T) {
 
 	cancel()
 	<-doneCh
+}
+
+func TestStreamManagerExpiresOnRelayPhoneRevocation(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run("OpenSSE_"+code, func(t *testing.T) {
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			var dialAttempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				dialAttempts.Add(1)
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				wire := relaytransport.NewWSWire(conn)
+				defer wire.Close(relaytransport.CloseRefused, code)
+				hs, err := noise.NewHandshakeState(noise.Config{
+					CipherSuite: relaytransport.CipherSuite,
+					Pattern:     noise.HandshakeXK,
+					Initiator:   false,
+					Prologue:    relaytransport.Prologue(hostKey.Public),
+					StaticKeypair: noise.DHKey{
+						Private: hostKey.Private,
+						Public:  hostKey.Public,
+					},
+				})
+				if err != nil {
+					return
+				}
+				first, err := wire.Read(r.Context())
+				if err != nil {
+					return
+				}
+				if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+					return
+				}
+				second, _, _, err := hs.WriteMessage(nil, nil)
+				if err != nil || wire.Write(r.Context(), second) != nil {
+					return
+				}
+				third, err := wire.Read(r.Context())
+				if err != nil {
+					return
+				}
+				_, _, sendCipher, err := hs.ReadMessage(nil, third)
+				if err != nil {
+					return
+				}
+				welcomeBytes, _ := json.Marshal(relaytransport.WelcomePayload{Type: "error", Code: code})
+				ct, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
+				if err == nil {
+					_ = wire.Write(r.Context(), ct)
+				}
+			}))
+			defer srv.Close()
+
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+			client, err := api.NewClient(api.ClientConfig{
+				Mode:            api.AuthModeRelay,
+				LANNoiseURLs:    []string{wsURL},
+				HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+				PhonePrivateKey: phoneKey.Private,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = client.Close() }()
+
+			var expiredCode string
+			mgr := realtime.NewStreamManager(client, realtime.StreamCallbacks{
+				OnSessionExpired: func(c, _ string) {
+					expiredCode = c
+				},
+			}, realtime.StreamOptions{BaseBackoff: 30 * time.Millisecond})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := mgr.Run(ctx); err == nil {
+				t.Fatalf("expected StreamManager.Run to return revocation error for %s", code)
+			}
+			if mgr.State() != realtime.StateExpired || expiredCode != code {
+				t.Fatalf("got state=%s expiredCode=%q, want expired/%s", mgr.State(), expiredCode, code)
+			}
+			if got := dialAttempts.Load(); got != 1 {
+				t.Fatalf("expected StreamManager to stop after 1 revoked dial, got %d", got)
+			}
+		})
+	}
 }

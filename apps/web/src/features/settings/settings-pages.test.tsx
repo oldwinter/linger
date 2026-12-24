@@ -731,6 +731,8 @@ describe("Browser preferences", () => {
     "linger:recent-skills:v1:tenant-a",
     "linger.reply-telemetry.visibility.v1",
     "linger.read-aloud.rate.v1",
+    "lingerx.chat-ux.streaming-scroll.v1",
+    "lingerx.chat-ux.composer-height.v1",
   ];
 
   it("lists every registered preference and disables Clear when nothing is stored", async () => {
@@ -772,6 +774,7 @@ describe("Browser preferences", () => {
       "Skill test cases for this account",
       "Reply inference stats display",
       "Read aloud playback speed",
+      "Chat streaming scroll and input height",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),

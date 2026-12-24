@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -327,7 +333,31 @@ function createHarness(
       </QueryClientProvider>,
     );
 
-  return { calls, queryClient, renderWithProviders, runtime };
+  return {
+    calls,
+    queryClient,
+    renderWithProviders,
+    runtime,
+    setItems(items: ActionHomeItem[]) {
+      currentItems = items;
+    },
+  };
+}
+
+function expectStaticTotal(count: number, label: string) {
+  const section = within(screen.getByTestId("action-home-section"));
+  const badge = section.getByTestId("action-home-count");
+  expect(badge.textContent).toBe(String(count));
+  expect(badge).toHaveAttribute("aria-hidden", "true");
+  const text = section.getByText(label);
+  expect(
+    section.getByRole("heading", { level: 2 }).parentElement,
+  ).toContainElement(text);
+  expect(
+    text.closest(
+      '[aria-hidden="true"], [aria-live], [role="status"], [role="alert"]',
+    ),
+  ).toBeNull();
 }
 
 describe("Action Home feed, in-place verb actions, and mute learning", () => {
@@ -339,6 +369,84 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     resetLanguageForTest();
     vi.restoreAllMocks();
     clearAllActionHomeLocalState();
+  });
+
+  it.each(["en", "zh-CN"] as const)(
+    "reports the card total without promising one-click completion after refresh (%s, #2078)",
+    async (language) => {
+      await setLanguage(language);
+      const items = sampleItems();
+      const decision = items[0]!;
+      const reviewOnly: ActionHomeItem = {
+        ...decision,
+        decision: { ...decision.decision!, can_quick_approve: false },
+        secondary_verb_kind: undefined,
+        verb_kind: "review",
+      };
+      const harness = createHarness([reviewOnly, ...items.slice(1)]);
+      harness.renderWithProviders(
+        <BriefingActionHomeBar tenantId="tenant_1" />,
+      );
+
+      const zh = language === "zh-CN";
+      const oneItem = zh
+        ? zhCN.workItems.itemCount.other.replace("{count}", "1")
+        : "1 item";
+      const badge = await screen.findByTestId("action-home-count");
+      expect(screen.getAllByRole("article")).toHaveLength(4);
+      expect(
+        screen.getByTestId(`action-home-primary-${decision.id}`),
+      ).toHaveTextContent(zh ? zhCN.actionHome.verbReview : "Review details");
+      expect(
+        screen.queryByTestId(`action-home-secondary-${decision.id}`),
+      ).toBeNull();
+      expect(screen.getByRole("region")).not.toHaveTextContent(
+        zh
+          ? zhCN.actionHome.sectionSubtitle.replace("{count}", "4")
+          : "one-click",
+      );
+      expectStaticTotal(
+        4,
+        zh ? zhCN.workItems.itemCount.other.replace("{count}", "4") : "4 items",
+      );
+
+      harness.setItems([reviewOnly]);
+      fireEvent.click(screen.getByTestId("action-home-refresh"));
+      await waitFor(() => expect(badge).toHaveTextContent(/^1$/));
+      expect(screen.getByRole("region")).not.toHaveTextContent(
+        zh ? zhCN.actionHome.sectionSubtitleSingle : "one-click",
+      );
+      expectStaticTotal(1, oneItem);
+      expect(screen.queryByRole("status")).toBeNull();
+
+      harness.setItems([]);
+      fireEvent.click(screen.getByTestId("action-home-refresh"));
+      await screen.findByTestId("action-home-calm-empty");
+      expect(screen.queryByTestId("action-home-count")).toBeNull();
+      expect(screen.queryByText(oneItem)).toBeNull();
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(harness.calls).toEqual([]);
+    },
+  );
+
+  it("announces only the archive receipt when an approval remains in Live Center (#2078)", async () => {
+    const items = sampleItems();
+    const tracking = items[3]!;
+    const approval: ActionHomeItem = { ...items[0]!, verb_kind: "approve" };
+    const harness = createHarness([tracking, approval]);
+    harness.renderWithProviders(
+      <LiveCenterActionHomeStrip tenantId="tenant_1" />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Archive done" }),
+    );
+    const receipt = await screen.findByTestId("action-home-receipt");
+    await waitFor(() => expect(screen.getAllByRole("article")).toHaveLength(1));
+    expect(screen.getAllByRole("status")).toHaveLength(1);
+    expect(screen.getByRole("status")).toBe(receipt);
+    expect(screen.getByRole("button", { name: "Approve & run" })).toBeEnabled();
+    expectStaticTotal(1, "1 item");
+    expect(harness.calls).toEqual(["tracking:trk_1:complete"]);
   });
 
   it("scrolls eight chat cards independently of both toggles and localizes system waits", async () => {
@@ -383,6 +491,10 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     );
     expect(scroller).not.toContainElement(toggle);
     expect(list.children).toHaveLength(2);
+    expectStaticTotal(
+      8,
+      zhCN.workItems.itemCount.other.replace("{count}", "8"),
+    );
     fireEvent.click(toggle);
     expect(list.children).toHaveLength(8);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
@@ -428,6 +540,7 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     expect(
       screen.getByTestId("action-home-card-connector:conn_gmail_1"),
     ).toBeVisible();
+    expectStaticTotal(4, "4 items");
     fireEvent.click(screen.getByTestId("action-home-expand-toggle"));
     expect(
       screen.getByTestId("action-home-card-look_around:sug_1"),
@@ -448,6 +561,10 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     });
     expect(await screen.findByTestId("action-home-receipt")).toHaveTextContent(
       /Draft approved/i,
+    );
+    await waitFor(() => expectStaticTotal(3, "3 items"));
+    expect(screen.getByRole("status")).toBe(
+      screen.getByTestId("action-home-receipt"),
     );
 
     // 2. Tidy up (Look Around)
@@ -597,10 +714,20 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     singleItemHarness.renderWithProviders(
       <LiveCenterActionHomeStrip tenantId="tenant_1" />,
     );
-    fireEvent.click(
-      await screen.findByTestId("action-home-primary-tracking:trk_1"),
+    const archive = await screen.findByTestId(
+      "action-home-primary-tracking:trk_1",
     );
+    expectStaticTotal(1, "1 item");
+    expect(screen.getByRole("region")).not.toHaveTextContent("one-click");
+    fireEvent.click(archive);
     expect(await screen.findByTestId("action-home-receipt")).toBeVisible();
+    await waitFor(() =>
+      expect(screen.queryByTestId("action-home-count")).toBeNull(),
+    );
+    expect(screen.queryByText("1 item")).toBeNull();
+    expect(screen.getByRole("status")).toBe(
+      screen.getByTestId("action-home-receipt"),
+    );
     expect(screen.queryByTestId("action-home-calm-empty")).toBeNull();
     expect(screen.queryByText(/All clear for today/i)).toBeNull();
     expect(
@@ -708,6 +835,7 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
       );
       const section = await screen.findByTestId("action-home-section");
       expect(section).toBeVisible();
+      expectStaticTotal(4, "4 items");
       expect(
         screen.queryByTestId("action-home-card-decision:dec_email_1"),
       ).toBeNull();
@@ -838,6 +966,11 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     expect(await screen.findByTestId("action-home-receipt")).toHaveTextContent(
       /acceptance checklist/i,
     );
+    expect(screen.getByRole("alert")).toBe(
+      screen.getByTestId("action-home-receipt"),
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+    expectStaticTotal(1, "1 item");
 
     // 4. Open work close guard -> shows open-work guidance + detail link.
     mode = "open_work";

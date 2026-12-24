@@ -1,6 +1,8 @@
 package dev.oldwinter.lingerx.ui.components
 
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
@@ -69,7 +71,8 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RootTab
-import dev.oldwinter.lingerx.core.visibleDestinations
+import dev.oldwinter.lingerx.core.rootDestinations
+import dev.oldwinter.lingerx.ui.theme.TownColors
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.time.Duration
@@ -195,123 +198,78 @@ private data class BottomTabSpec(
     @param:DrawableRes val iconRes: Int,
 )
 
-private val BottomTabs = listOf(
-    BottomTabSpec(RootTab.ROOMS, R.string.tab_rooms, R.drawable.ic_town_rooms),
-    BottomTabSpec(RootTab.LIVE, R.string.tab_live, R.drawable.ic_town_live),
-    BottomTabSpec(RootTab.WORK, R.string.tab_work, R.drawable.ic_town_work),
-    BottomTabSpec(RootTab.LIBRARY, R.string.tab_library, R.drawable.ic_town_library),
-    BottomTabSpec(RootTab.MORE, R.string.tab_more, R.drawable.ic_town_more),
-)
-
-@Composable
-private fun visibleTabs(active: RootTab): List<BottomTabSpec> {
-    val simple = LocalModes.current?.session?.simple ?: return BottomTabs
-    val destinations = visibleDestinations(simple, active)
-    return BottomTabs.filter { it.tab in destinations }
-        .map { if (simple && it.tab == RootTab.ROOMS) it.copy(labelRes = R.string.mode_chats) else it }
+private val BottomTabs = rootDestinations.map { tab ->
+    when (tab) {
+        RootTab.FEED -> BottomTabSpec(tab, R.string.bot_feed, R.drawable.ic_town_feed)
+        RootTab.BOTS -> BottomTabSpec(tab, R.string.bot_bots, R.drawable.ic_town_bot)
+        RootTab.SESSIONS -> BottomTabSpec(tab, R.string.bot_sessions, R.drawable.ic_town_rooms)
+        RootTab.ACTIVITY -> BottomTabSpec(tab, R.string.bot_activity, R.drawable.ic_town_activity)
+        RootTab.MORE -> BottomTabSpec(tab, R.string.tab_more, R.drawable.ic_town_more)
+        else -> error("Tools belong in More")
+    }
 }
 
-/**
- * Locked Hybrid v2 calm flush hairline bottom bar with an animated 3.6dp active dot,
- * haptic tick on tab switch, and quiet non-occluding semantic indicator pips.
- */
+@Composable
+private fun NavigationIcon(spec: BottomTabSpec, tint: Color, needsYouCount: Int, waitingBots: Int, unreadRooms: Int) {
+    val badge = when (spec.tab) {
+        RootTab.BOTS -> waitingBots
+        RootTab.ACTIVITY -> unreadRooms
+        else -> 0
+    }
+    val status = when (spec.tab) {
+        RootTab.FEED -> stringResource(R.string.bot_waiting_count, needsYouCount)
+        RootTab.BOTS -> stringResource(R.string.bot_waiting_count, waitingBots)
+        RootTab.ACTIVITY -> "${stringResource(R.string.bot_unread)} $unreadRooms"
+        else -> ""
+    }
+    Box(Modifier.heightIn(min = 28.dp).semantics { if (status.isNotEmpty()) stateDescription = status },
+        contentAlignment = Alignment.Center) {
+        TownIcon(spec.iconRes, null, 23.dp, tint)
+        if (badge > 0) {
+            Text(if (badge > 99) "99+" else badge.toString(), maxLines = 1, fontSize = 10.sp, lineHeight = 13.sp, color = Color.White,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-2).dp).clearAndSetSemantics {}
+                    .background(Color(0xFFCF2934), CircleShape).padding(horizontal = 4.dp, vertical = 1.dp))
+        }
+    }
+}
+
+internal fun TownColors.bottomTabLabel(selected: Boolean): Color = when {
+    selected -> ink
+    isDark -> inkSubtle
+    else -> inkMuted
+}
+
 @Composable
 fun TownBottomBar(
     activeTab: RootTab,
-    unreadRooms: Long,
+    unreadRooms: Int,
     needsYouCount: Int,
+    waitingBots: Int,
     onSelect: (RootTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    val barColor = if (colors.isDark) colors.sidebar else colors.canvasFlush
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(barColor)
-            .navigationBarsPadding(),
-    ) {
-        TownHairline(color = colors.borderHairline)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 58.dp)
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            visibleTabs(activeTab).forEach { spec ->
-                val selected = spec.tab == activeTab
-                val contentColor by animateColorAsState(
-                    targetValue = if (!selected) colors.inkMuted else if (colors.isDark) colors.warn else colors.ink,
-                    animationSpec = tween(durationMillis = 140),
-                    label = "bottom_tab_color_${spec.tab.name}",
-                )
-                val showDotPip = when (spec.tab) {
-                    RootTab.ROOMS -> unreadRooms > 0L && !selected
-                    RootTab.LIVE -> needsYouCount > 0
-                    RootTab.MORE -> needsYouCount > 0 && LocalModes.current?.session?.simple == true
-                    else -> false
-                }
-                val pipColor = if (spec.tab == RootTab.LIVE || spec.tab == RootTab.MORE) colors.dangerDot else colors.ink
-                val pipCutout = barColor
-
+    Column(modifier.fillMaxWidth().background(colors.canvasFlush).navigationBarsPadding()) {
+        TownHairline(color = colors.dividerInset)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+            BottomTabs.forEach { spec ->
+                val selected = spec.tab == activeTab.navigationTab
+                val tint = if (selected) colors.ink else colors.inkSubtle
                 Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 56.dp)
-                        .semantics { this.selected = selected }
-                        .padding(vertical = 2.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Tab,
-                            onClick = {
-                                if (!selected) {
-                                    haptics?.tick()
-                                }
-                                onSelect(spec.tab)
-                            },
-                        ),
+                    Modifier.weight(1f).heightIn(min = 59.dp).semantics { this.selected = selected }
+                        .clickable(role = Role.Tab) {
+                            if (!selected) haptics?.tick()
+                            onSelect(spec.tab)
+                        }.padding(vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Box(
-                        modifier = Modifier.size(width = 44.dp, height = 27.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            TownIcon(
-                                resId = spec.iconRes,
-                                contentDescription = null,
-                                size = 22.dp,
-                                tint = contentColor,
-                            )
-                            if (showDotPip) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 5.dp, y = (-2).dp)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(pipCutout)
-                                        .padding(1.2.dp)
-                                        .clip(CircleShape)
-                                        .background(pipColor),
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = stringResource(spec.labelRes),
-                        style = TownTheme.typography.navLabel.copy(
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        color = contentColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    NavigationIcon(spec, tint, needsYouCount, waitingBots, unreadRooms)
+                    Text(stringResource(spec.labelRes), fontSize = 11.sp, lineHeight = 14.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = colors.bottomTabLabel(selected), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -327,8 +285,9 @@ fun TownBottomBar(
 @Composable
 fun TownNavigationRail(
     activeTab: RootTab,
-    unreadRooms: Long,
+    unreadRooms: Int,
     needsYouCount: Int,
+    waitingBots: Int,
     online: Boolean,
     isDemo: Boolean,
     onSelect: (RootTab) -> Unit,
@@ -402,8 +361,8 @@ fun TownNavigationRail(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                visibleTabs(activeTab).forEach { spec ->
-                    val selected = spec.tab == activeTab
+                BottomTabs.forEach { spec ->
+                    val selected = spec.tab == activeTab.navigationTab
                     val contentColor by animateColorAsState(
                         targetValue = if (selected) colors.ink else colors.inkMuted,
                         animationSpec = tween(durationMillis = 140),
@@ -418,19 +377,12 @@ fun TownNavigationRail(
                         animationSpec = tween(durationMillis = 140),
                         label = "rail_tab_bg_${spec.tab.name}",
                     )
-                    val showDotPip = when (spec.tab) {
-                        RootTab.ROOMS -> unreadRooms > 0L && !selected
-                        RootTab.LIVE -> needsYouCount > 0
-                        RootTab.MORE -> needsYouCount > 0 && LocalModes.current?.session?.simple == true
-                        else -> false
-                    }
-                    val pipColor = if (spec.tab == RootTab.LIVE || spec.tab == RootTab.MORE) colors.dangerDot else colors.ink
-                    val cutout = if (selected) tileBg else colors.sidebar
                     val tileShape = RoundedCornerShape(9.dp)
 
                     Column(
                         modifier = Modifier
                             .width(54.dp)
+                            .semantics { this.selected = selected }
                             .heightIn(min = 50.dp)
                             .clip(tileShape)
                             .background(tileBg)
@@ -456,27 +408,7 @@ fun TownNavigationRail(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            TownIcon(
-                                resId = spec.iconRes,
-                                contentDescription = stringResource(spec.labelRes),
-                                size = 20.dp,
-                                tint = contentColor,
-                            )
-                            if (showDotPip) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 5.dp, y = (-2).dp)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(cutout)
-                                        .padding(1.2.dp)
-                                        .clip(CircleShape)
-                                        .background(pipColor),
-                                )
-                            }
-                        }
+                        NavigationIcon(spec, contentColor, needsYouCount, waitingBots, unreadRooms)
                         Spacer(Modifier.height(3.dp))
                         Text(
                             text = stringResource(spec.labelRes),

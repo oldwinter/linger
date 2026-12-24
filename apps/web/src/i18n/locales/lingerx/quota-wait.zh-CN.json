@@ -1,0 +1,8 @@
+{
+  "quotaWait": {
+    "originalName": "自动化原名",
+    "resume": "配额重置后自动恢复",
+    "resumeBy": "配额重置后自动恢复（截止 {when}）",
+    "untitledTask": "未命名任务"
+  }
+}

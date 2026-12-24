@@ -284,6 +284,9 @@ export interface ExecutionContextStore {
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
   ): Promise<"updated" | "not_found">;
+  suspendIfNoWaitingWork?(
+    ref: ExecutionContextRef,
+  ): Promise<"updated" | "not_found" | "has_waiting_work" | "unsupported">;
   remove(ref: ExecutionContextRef): Promise<"removed" | "not_found">;
   removeByAgent(agentId: string): Promise<number>;
   evictByAgent?(agentId: string): Promise<number>;

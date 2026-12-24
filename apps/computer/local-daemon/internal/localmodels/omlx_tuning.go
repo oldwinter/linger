@@ -157,6 +157,19 @@ func (b *OMLXBackend) ApplyRuntimeRestartTuning(
 		return errors.New("cannot restart attached read-only oMLX server")
 	}
 
+	// Fence and drain crash auto-restart for the whole tuning restart
+	// (including the rollback-to-previous-config path below) so no
+	// automatic load races the process stop/start. The Library installs
+	// the hook when it registers this backend; daemon tuning/rollback and
+	// ResetToDefaults callers are covered through the same entry point.
+	if hook := b.restartFenceHook(); hook != nil {
+		release, err := hook("runtime_restart_tuning")
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+
 	drainTimeout := opts.DrainTimeout
 	if drainTimeout <= 0 {
 		drainTimeout = defaultOMLXRestartDrainTimeout

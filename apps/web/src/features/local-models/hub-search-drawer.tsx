@@ -7,7 +7,15 @@ import {
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, lazy, Suspense, useEffect, useState } from "react";
+import {
+  type FormEvent,
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -482,16 +490,18 @@ export function HubSearchDrawer({
           <FormFeedback tone="danger">{installError}</FormFeedback>
         ) : null}
 
-        {/* Host HubSearchMemoryBudget Strip */}
+        {/* Fit thresholds for candidate models, independent of current pool use. */}
         {budget ? (
           <div
+            aria-label={t(ux.budgetFitGuide)}
             className="rounded-xl border border-border bg-muted/30 px-3.5 py-2.5"
             data-hub-memory-budget=""
+            role="group"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-foreground">
-                  {t(m.hubSearchBudgetTitle)}
+                  {t(ux.budgetFitGuide)}
                 </span>
                 {budget.constrained_24gb ? (
                   <span className="town-badge town-badge-warning">
@@ -501,12 +511,12 @@ export function HubSearchDrawer({
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
                 <span>
-                  {t(m.hubSearchBudgetSafeCeiling, {
+                  {t(ux.budgetLimit, {
                     size: formatGigabytes(budget.safe_budget_bytes, t),
                   })}
                 </span>
                 <span className="text-foreground">
-                  {t(m.hubSearchBudgetAvailableLlm, {
+                  {t(ux.budgetComfortable, {
                     size: formatGigabytes(budget.comfortable_bytes, t),
                   })}
                 </span>
@@ -744,6 +754,30 @@ export function HubSearchDrawer({
   );
 }
 
+function revealEngineLogs(viewport: HTMLElement) {
+  const bounds = viewport.getBoundingClientRect();
+  const panel = viewport.querySelector<HTMLElement>("[data-engine-logs-panel]");
+  const card = panel?.getBoundingClientRect();
+  if (!panel || !card?.height || !bounds.height) return false;
+  const output = panel
+    .querySelector("[data-engine-logs-scroller]")
+    ?.getBoundingClientRect();
+  // Leave a readable preview (including the padded empty state) in place.
+  const previewBottom = output
+    ? Math.min(output.bottom, output.top + 96)
+    : card.bottom;
+  if (card.top < bounds.top || previewBottom > bounds.bottom) {
+    // Reveal the whole card when it fits, keeping the title on short screens.
+    const fromTop = card.top - bounds.top;
+    viewport.scrollTop +=
+      fromTop < 0 ? fromTop : Math.min(fromTop, card.bottom - bounds.bottom);
+  }
+  panel
+    .querySelector<HTMLElement>("[data-engine-logs-close]")
+    ?.focus({ preventScroll: true });
+  return true;
+}
+
 export function LocalModelsHeaderUtilities({
   canRecheck,
   client,
@@ -767,6 +801,35 @@ export function LocalModelsHeaderUtilities({
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const logsTrigger = useRef<HTMLButtonElement | null>(null);
+  const previousScrollTop = useRef(0);
+  useLayoutEffect(() => {
+    const trigger = logsTrigger.current;
+    const viewport = trigger?.closest<HTMLElement>(
+      '[data-testid="settings-content-viewport"]',
+    );
+    if (!trigger || !viewport) return;
+    if (!logsOpen) {
+      logsTrigger.current = null;
+      trigger.focus({ preventScroll: true });
+      const bounds = viewport.getBoundingClientRect();
+      const button = trigger.getBoundingClientRect();
+      if (button.top < bounds.top || button.bottom > bounds.bottom) {
+        viewport.scrollTop = previousScrollTop.current;
+      }
+      return;
+    }
+    previousScrollTop.current = viewport.scrollTop;
+    if (revealEngineLogs(viewport)) return;
+    // A deferred Settings page can mount or acquire its height after the click.
+    const observer = new ResizeObserver(() => {
+      if (revealEngineLogs(viewport)) observer.disconnect();
+    });
+    observer.observe(viewport);
+    const page = trigger.closest("main");
+    if (page) observer.observe(page);
+    return () => observer.disconnect();
+  }, [logsOpen]);
   return (
     <>
       {canRecheck ? (
@@ -795,7 +858,10 @@ export function LocalModelsHeaderUtilities({
         <Button
           aria-pressed={logsOpen}
           data-open-engine-logs=""
-          onClick={onToggleLogs}
+          onClick={(event) => {
+            logsTrigger.current = event.currentTarget;
+            onToggleLogs();
+          }}
           size="compact"
           tone={logsOpen ? "secondary" : "subtle"}
         >

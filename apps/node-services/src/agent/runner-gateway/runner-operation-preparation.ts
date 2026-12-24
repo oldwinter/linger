@@ -13,15 +13,16 @@ import {
   findRuntimeModel,
   isComputerVersionAtLeast,
   LocalComputerModelError,
-  LocalRuntimeAdmissionUnavailableError,
-  LocalRuntimeAuthenticationRequiredError,
   resolveRuntimeModel,
   runtimeModelCatalogForComputer,
   supportsProviderPrepareWarmPrefix,
   type LocalRuntimeModelCatalog,
   type LocalRuntimeModelDefinition,
 } from "./local-computer-management.js";
-import { isServingConnection } from "./runner-connections.js";
+import {
+  assertRuntimeDiagnosticReady,
+  isServingConnection,
+} from "./runner-connections.js";
 import type {
   ConnectedRunner,
   LocalContextRunIdentity,
@@ -186,33 +187,7 @@ export class RunnerOperationPreparation {
     if (!isServingConnection(connection)) {
       throw new RunnerGatewayError(`Runner "${runnerId}" is not ready`);
     }
-    const runtimeDiagnostic = connection.hello.runtime_diagnostics.find(
-      ({ type }) => type === runtimeType,
-    );
-    if (runtimeDiagnostic?.status === "authentication_required") {
-      throw new LocalRuntimeAuthenticationRequiredError(runtimeType);
-    }
-    if (runtimeDiagnostic?.status !== "ready") {
-      const status = runtimeDiagnostic?.status ?? "missing";
-      const diagnosticCode = runtimeDiagnostic?.error?.code;
-      const reason = diagnosticCode ? `, ${diagnosticCode}` : "";
-      throw new LocalRuntimeAdmissionUnavailableError(
-        `Local Computer runtime "${runtimeType}" is unavailable (status: ${status}${reason})`,
-        {
-          diagnosticStatus: status,
-          ...(diagnosticCode ? { diagnosticCode } : {}),
-        },
-      );
-    }
-    if (!connection.hello.runtimes.includes(runtimeType)) {
-      throw new LocalRuntimeAdmissionUnavailableError(
-        `Local Computer does not support runtime "${runtimeType}"`,
-        {
-          diagnosticStatus: "unsupported",
-          diagnosticCode: "RUNTIME_UNSUPPORTED",
-        },
-      );
-    }
+    assertRuntimeDiagnosticReady(connection, runtimeType);
     return connection;
   }
 

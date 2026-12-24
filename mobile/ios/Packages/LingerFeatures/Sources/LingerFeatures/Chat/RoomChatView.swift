@@ -5,10 +5,6 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// Full native SwiftUI Room Chat Timeline matching Android `RoomChatScreen.kt` & Scheme A Graphite Workbench:
-/// streaming Markdown + tables + obsidian code plates, inline image thumbnails + zoomable lightbox,
-/// file cards + PhotosPicker / UIDocumentPicker uploads, scoped drafts, @mention & /skill strips,
-/// repeatable focusMessageId jump + highlight, strict bottom-hiding Jump-to-Latest pill, and Draft Automation.
 public struct RoomChatView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
@@ -19,54 +15,55 @@ public struct RoomChatView: View {
     public let showBackButton: Bool
     public let onBackOverride: (() -> Void)?
 
+    let botID: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AccessibilityFocusState private var countFocused: Bool
+    @State private var drawerOpen = false
     @State private var draftText: String = ""
     @State private var scrollState = ChatScrollState()
     @State private var hasInitialScrolled = false
     @State private var lastSeenMessageCount = 0
     @State private var replyTarget: MessageDTO?
-    @State private var actionTarget: MessageDTO?
-    @State private var excerptTarget: MessageDTO?
-    @State private var forwardTarget: MessageDTO?
-    @State private var routineTarget: MessageDTO?
-    @State private var lightboxItem: LightboxPayload?
-    @State private var shareFileURL: SharePayload?
-    @State private var showAttachSheet = false
+    @State private var actionTarget: ScopedWorkspaceTarget<MessageDTO>?
+    @State private var excerptTarget: ScopedWorkspaceTarget<MessageDTO>?
+    @State private var forwardTarget: ScopedWorkspaceTarget<MessageDTO>?
+    @State private var routineTarget: ScopedWorkspaceTarget<MessageDTO>?
+    @State private var lightboxItem: AttachmentContent?
+    @State private var shareFile: AttachmentContent?
+    @State private var pickerWorkspace: WorkspaceLease?
+    @State private var attachSheetWorkspace: WorkspaceLease?
     @State private var showPhotoPicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showDocumentPicker = false
-    @State private var showSkillPicker = false
+    @State private var skillPickerWorkspace: WorkspaceLease?
     @State private var skillPickerInitialQuery = ""
-    @State private var showInspector = false
-    @State private var showContextTelemetry = false
-    @State private var showLocalJury = false
-    @State private var showInstantReplay = false
-    @State private var showLeaveConfirm = false
+    @State private var inspectorWorkspace: WorkspaceLease?
+    @State private var contextTelemetryWorkspace: WorkspaceLease?
+    @State private var localJuryWorkspace: WorkspaceLease?
+    @State private var instantReplayWorkspace: WorkspaceLease?
+    @State private var leaveConfirmTarget: RoomLeaveConfirmation?
     @State private var expandedThinkingIds: Set<String> = []
     @State private var highlightedMessageId: String?
-    @State private var htmlPreviewTarget: HtmlPreviewTarget?
-    @State private var saveSnippetTarget: MessageDTO?
+    @State private var htmlPreviewTarget: ScopedWorkspaceTarget<HtmlPreviewTarget>?
+    @State private var saveSnippetTarget: ScopedWorkspaceTarget<MessageDTO>?
 
-    private struct LightboxPayload: Identifiable {
-        let id = UUID()
-        let attachment: MessageAttachmentDTO
-        let initialImage: UIImage?
-    }
-
-    private struct SharePayload: Identifiable {
-        let id = UUID()
-        let url: URL
+    private struct RoomLoad: Equatable {
+        let room: String
+        let workspace: UUID?
     }
 
     public init(
         store: LingerAppStore,
         roomId: String,
         showBackButton: Bool = true,
-        onBackOverride: (() -> Void)? = nil
+        onBackOverride: (() -> Void)? = nil,
+        botID: String? = nil
     ) {
         self.store = store
         self.roomId = roomId
         self.showBackButton = showBackButton
         self.onBackOverride = onBackOverride
+        self.botID = botID
     }
 
     private var detail: RoomDetailScopeDTO {
@@ -93,7 +90,8 @@ public struct RoomChatView: View {
     }
 
     private var isThreadView: Bool {
-        !(room?.parentRoomId?.isEmpty ?? true) || room?.isThread == true
+        if let room { return !(room.parentRoomId?.isEmpty ?? true) || room.isThread }
+        return store.hub.pending.contains { $0.roomId == roomId && !($0.parentRoomId?.isEmpty ?? true) }
     }
 
     private var parentRoomName: String? {
@@ -112,84 +110,110 @@ public struct RoomChatView: View {
         return combined.filter { !$0.displayName.isEmpty && $0.id != currentActorId }
     }
 
-    private var memberSubtitle: String {
-        if store.isSimpleMode {
-            if let peer = room?.directPeer?.displayName, !peer.isEmpty, peer != room?.name {
-                return peer
-            }
-            let agents = (room?.memberPreview ?? []).filter { $0.kind.lowercased() == "agent" }
-            if agents.count == 1, !agents[0].displayName.isEmpty {
-                return agents[0].displayName
+    private var currentBot: HubBot? {
+        let hub = store.hub
+        if let botID {
+            return hub.bots.first {
+                $0.id == botID && ($0.mainRoomID == roomId || $0.rooms.contains { $0.id == roomId }
+                    || $0.requests.contains { $0.roomId == roomId } || $0.activeRuns.contains { $0.roomId == roomId })
             }
         }
-        let count: Int
-        if let rm = room {
-            if !rm.memberPreview.isEmpty {
-                count = rm.memberPreview.count
-            } else if rm.directPeer != nil {
-                count = 2
-            } else {
-                count = 1
-            }
-        } else {
-            count = 1
-        }
-        return formatMemberCountLabel(count: count, language: language)
+        if let peer = room?.directPeer { return hub.bot(for: peer, in: roomId) }
+        if let single = hub.bot(in: roomId) { return single }
+        let requesting = hub.waitingBots.filter { $0.requests.contains { $0.roomId == roomId } }
+        return requesting.count == 1 ? requesting.first : nil
     }
 
-    private var ownBubblePalette: BotBubblePalette? {
-        let targetAgent = room?.directPeer ?? room?.memberPreview.first(where: { $0.kind.lowercased() == "agent" })
-        guard let targetAgent else { return nil }
-        let spec = store.avatarSpec(forActorId: targetAgent.id, fallbackSeed: targetAgent.displayName)
-        return BotBubbleTheme.computePalette(hexColor: spec.bgHex, isDark: colors.isDark)
+    private func openTabs(for bot: HubBot) -> [RoomListItemDTO] {
+        let closed = store.closedSessions[bot.id, default: []]
+        return bot.rooms.filter { $0.id == roomId || !closed.contains($0.id) }
+    }
+
+    private func setDrawer(_ open: Bool) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.21)) { drawerOpen = open }
+        if !open { countFocused = true }
+    }
+
+    private func workspaceSheetBinding<Value>(
+        _ target: Binding<ScopedWorkspaceTarget<Value>?>
+    ) -> Binding<ScopedWorkspaceTarget<Value>?> {
+        Binding(
+            get: {
+                guard let current = target.wrappedValue, current.isCurrent(in: store) else { return nil }
+                return current
+            },
+            set: { target.wrappedValue = $0 }
+        )
+    }
+
+    private func workspaceLeaseBinding(
+        _ lease: Binding<WorkspaceLease?>
+    ) -> Binding<WorkspaceLease?> {
+        Binding(
+            get: {
+                guard let current = lease.wrappedValue, current === store.currentWorkspace else { return nil }
+                return current
+            },
+            set: { lease.wrappedValue = $0 }
+        )
     }
 
     public var body: some View {
+        let workspace = store.attachmentWorkspace
+        let currentWorkspace = store.currentWorkspace
         VStack(spacing: 0) {
-            chatHeader
-            TownHairline(color: colors.borderHairline)
-
+            chatHeader(workspace: currentWorkspace)
             if !store.effectiveOnline {
                 offlineNoticeStrip
             }
 
             if isThreadView, let pid = room?.parentRoomId, let pName = parentRoomName {
-                threadParentBanner(parentId: pid, parentName: pName)
+                threadParentBanner(parentId: pid, parentName: pName, workspace: currentWorkspace)
             }
 
             if let bannerRun = store.chatBannerRun(forRoomId: roomId) {
                 RunWatchChatBanner(
                     run: bannerRun,
+                    botName: store.hub.bot(for: bannerRun, in: roomId)?.name,
                     busy: store.runWatchBusyByRunId[bannerRun.id] == true,
                     onOpenRunWatch: {
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         store.openRunWatchFromChat(roomId: roomId, runId: bannerRun.id)
                     },
                     onResume: {
-                        Task { await store.resumeInterruptedRun(roomId: roomId, runId: bannerRun.id) }
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        Task {
+                            await store.resumeInterruptedRun(roomId: roomId, runId: bannerRun.id, workspace: currentWorkspace)
+                        }
                     }
                 )
             } else if store.isStreamingOrRunning(roomId: roomId) {
-                activeRunProgressBanner
+                activeRunProgressBanner(workspace: currentWorkspace)
+            } else if let run = LiveRunsOrdering.roomSummary(detail.runStatuses, roomId: roomId) {
+                let name = store.hub.bot(for: run, in: roomId)?.name ?? run.agent.displayName
+                runSummary(run, agent: sanitizeCliActionSingleLine(name, maxScalars: 80))
+                    .padding(.horizontal, 16).padding(.vertical, 6)
             }
 
-            timelineArea
+            timelineArea(workspace: currentWorkspace)
 
             if room?.isArchived == true {
                 readOnlyNoticeBanner(
                     text: TownL10n.string("chat_actions_archived_banner", language: language),
                     actionTitle: TownL10n.string("room_admin_inspector_open_action", language: language)
                 ) {
-                    showInspector = true
+                    guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                    inspectorWorkspace = currentWorkspace
                 }
             } else if room?.isLeft == true, let rm = room {
                 readOnlyNoticeBanner(
                     text: TownL10n.string("chat_actions_left_banner", language: language),
                     actionTitle: TownL10n.string("participation_swipe_rejoin", language: language)
                 ) {
-                    Task { await store.setRoomParticipation(rm, status: "joined") }
+                    guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                    Task { await store.setRoomParticipation(rm, status: "joined", workspace: currentWorkspace) }
                 }
             } else {
-                TownHairline(color: colors.borderHairline)
                 ChatComposerView(
                     store: store,
                     roomId: roomId,
@@ -200,42 +224,76 @@ public struct RoomChatView: View {
                     replyTarget: replyTarget,
                     isStreaming: store.isStreamingOrRunning(roomId: roomId),
                     draft: $draftText,
-                    onDraftChange: { store.updateDraft(roomId: roomId, text: $0) },
+                    onDraftChange: {
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        store.updateDraft(roomId: roomId, text: $0, workspace: currentWorkspace)
+                    },
                     onClearReply: { replyTarget = nil },
-                    onOpenAttach: { showAttachSheet = true },
+                    onOpenAttach: {
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        pickerWorkspace = workspace
+                        attachSheetWorkspace = currentWorkspace
+                    },
                     onOpenSkillPicker: { q in
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         skillPickerInitialQuery = q
-                        showSkillPicker = true
+                        skillPickerWorkspace = currentWorkspace
                     },
                     onCancelOrRemoveUpload: { localId in
-                        Task { await store.cancelOrRemoveUpload(roomId: roomId, localId: localId) }
+                        Task {
+                            guard let workspace, workspace === store.attachmentWorkspace else { return }
+                            await store.cancelOrRemoveUpload(roomId: roomId, localId: localId)
+                        }
                     },
                     onRetryUpload: { localId in
-                        Task { await store.retryUpload(roomId: roomId, localId: localId) }
+                        Task {
+                            guard let workspace, workspace === store.attachmentWorkspace else { return }
+                            await store.retryUpload(roomId: roomId, localId: localId)
+                        }
                     },
                     onSend: {
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         let textToSend = draftText
                         let replyId = replyTarget?.id
                         draftText = ""
                         replyTarget = nil
                         scrollState.jumpToLatest()
                         Task {
-                            await store.sendMessage(roomId: roomId, text: textToSend, replyToId: replyId)
+                            guard currentWorkspace === store.currentWorkspace else { return }
+                            await store.sendMessage(roomId: roomId, text: textToSend, replyToId: replyId, workspace: currentWorkspace)
+                            guard currentWorkspace === store.currentWorkspace else { return }
                             draftText = store.draftText(for: roomId)
                         }
                     },
                     onStopGenerating: {
-                        Task { await store.stopGenerating(roomId: roomId) }
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        Task { await store.stopGenerating(roomId: roomId, workspace: currentWorkspace) }
                     },
                     onStartVoice: {
-                        Task { await store.startVoiceCall(roomId: roomId) }
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        Task { await store.startVoiceCall(roomId: roomId, workspace: currentWorkspace) }
                     }
                 )
             }
         }
-        .background(colors.canvasChat.ignoresSafeArea())
-        .navigationBarHidden(true)
+        .background(colors.hubDetail.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .accessibilityHidden(drawerOpen)
+        .overlay {
+            if drawerOpen, currentWorkspace != nil, let bot = currentBot {
+                SessionDrawer(store: store, bot: bot, rooms: openTabs(for: bot), current: roomId) {
+                    setDrawer(false)
+                }
+            }
+        }
+        .onChange(of: currentBot?.id) { _, _ in if drawerOpen { setDrawer(false) } }
+        .onChange(of: replyTarget?.id) { _, _ in
+            if replyTarget == nil || store.currentWorkspace != nil {
+                store.draftReplies[roomId] = replyTarget
+            }
+        }
         .onAppear {
+            replyTarget = store.draftReplies[roomId]
             draftText = store.draftText(for: roomId)
         }
         .onChange(of: store.draftRevision) { _, _ in
@@ -244,18 +302,49 @@ public struct RoomChatView: View {
                 draftText = latest
             }
         }
-        .task(id: roomId) {
+        .task(id: RoomLoad(room: roomId, workspace: currentWorkspace?.id)) {
             draftText = store.draftText(for: roomId)
+            guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
             await store.refreshRoomDetail(roomId: roomId, loadFromServer: false)
+            guard currentWorkspace === store.currentWorkspace, !Task.isCancelled else { return }
             await store.refreshPinnedMessages(roomId: roomId)
+            guard currentWorkspace === store.currentWorkspace, !Task.isCancelled else { return }
             applyDebugChatLaunchHooks()
+        }
+        .onChange(of: currentWorkspace?.id) { _, _ in
+            drawerOpen = false
+            leaveConfirmTarget = nil
+            replyTarget = nil
+            actionTarget = nil
+            excerptTarget = nil
+            forwardTarget = nil
+            routineTarget = nil
+            saveSnippetTarget = nil
+            htmlPreviewTarget = nil
+            attachSheetWorkspace = nil
+            skillPickerWorkspace = nil
+            inspectorWorkspace = nil
+            contextTelemetryWorkspace = nil
+            localJuryWorkspace = nil
+            instantReplayWorkspace = nil
+        }
+        .onChange(of: workspace?.id) { _, _ in
+            lightboxItem = nil
+            shareFile = nil
+            pickerWorkspace = nil
+            attachSheetWorkspace = nil
+            showPhotoPicker = false
+            selectedPhotoItem = nil
+            showDocumentPicker = false
         }
         .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
         .onChange(of: selectedPhotoItem) { _, newItem in
-            guard let newItem else { return }
+            guard let newItem, let pickerWorkspace, pickerWorkspace === store.attachmentWorkspace else { return }
             selectedPhotoItem = nil
             Task {
-                if let data = try? await newItem.loadTransferable(type: Data.self) {
+                let data = try? await newItem.loadTransferable(type: Data.self)
+                guard pickerWorkspace === store.attachmentWorkspace else { return }
+                if let data {
                     let filename = "photo-\(Int(Date().timeIntervalSince1970)).jpg"
                     await store.stageAndUploadAttachment(
                         roomId: roomId,
@@ -269,8 +358,9 @@ public struct RoomChatView: View {
             }
         }
         .sheet(isPresented: $showDocumentPicker) {
-            DocumentPickerSheet { data, filename, mime in
+            DocumentPickerSheet { [pickerWorkspace] data, filename, mime in
                 Task {
+                    guard let pickerWorkspace, pickerWorkspace === store.attachmentWorkspace else { return }
                     await store.stageAndUploadAttachment(
                         roomId: roomId,
                         data: data,
@@ -280,42 +370,58 @@ public struct RoomChatView: View {
                 }
             }
         }
-        .sheet(isPresented: $showAttachSheet) {
+        .sheet(item: workspaceLeaseBinding($attachSheetWorkspace)) { sheetWorkspace in
             ComposerAttachSheet(
                 store: store,
                 room: room,
                 skills: store.libraryScope.skillManifests,
                 onInsertMention: { name in
+                    guard sheetWorkspace === store.currentWorkspace else { return }
                     let updated = MentionPickerLogic.insertMention(into: draftText, displayName: name)
                     draftText = updated
-                    store.updateDraft(roomId: roomId, text: updated)
+                    store.updateDraft(roomId: roomId, text: updated, workspace: sheetWorkspace)
                 },
                 onInsertSkill: { skill in
+                    guard sheetWorkspace === store.currentWorkspace else { return }
                     let updated = SkillPickerLogic.insertSkill(into: draftText, skill: skill)
                     draftText = updated
-                    store.updateDraft(roomId: roomId, text: updated)
+                    store.updateDraft(roomId: roomId, text: updated, workspace: sheetWorkspace)
                 },
                 onOpenSkillPicker: {
+                    guard sheetWorkspace === store.currentWorkspace else { return }
                     skillPickerInitialQuery = ""
-                    showSkillPicker = true
+                    skillPickerWorkspace = sheetWorkspace
                 },
-                onPickPhoto: { showPhotoPicker = true },
-                onPickFile: { showDocumentPicker = true }
+                onPickPhoto: {
+                    guard sheetWorkspace === store.currentWorkspace,
+                          pickerWorkspace != nil,
+                          pickerWorkspace === store.attachmentWorkspace else { return }
+                    showPhotoPicker = true
+                },
+                onPickFile: {
+                    guard sheetWorkspace === store.currentWorkspace,
+                          pickerWorkspace != nil,
+                          pickerWorkspace === store.attachmentWorkspace else { return }
+                    showDocumentPicker = true
+                }
             )
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(isPresented: $showSkillPicker) {
+        .sheet(item: workspaceLeaseBinding($skillPickerWorkspace)) { sheetWorkspace in
             SkillPickerSheet(skills: store.libraryScope.skillManifests, initialQuery: skillPickerInitialQuery) { skill in
+                guard sheetWorkspace === store.currentWorkspace else { return }
                 let activeQ = SkillPickerLogic.findActiveSlashQuery(in: draftText)
                 let updated = SkillPickerLogic.insertSkill(into: draftText, skill: skill, activeQuery: activeQ)
                 draftText = updated
-                store.updateDraft(roomId: roomId, text: updated)
+                store.updateDraft(roomId: roomId, text: updated, workspace: sheetWorkspace)
             }
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(item: $actionTarget) { msg in
+        .sheet(item: workspaceSheetBinding($actionTarget)) { target in
+            let msg = target.value
+            let sheetWorkspace = target.workspace
             let isOwn = !currentActorId.isEmpty && msg.author.id == currentActorId
             MessageActionsSheet(
                 message: msg,
@@ -325,71 +431,86 @@ public struct RoomChatView: View {
                 isOwnMessage: isOwn,
                 canDraftRoutine: msg.canStartRoutine(room: room, actorId: currentActorId),
                 onReact: { reactionId in
-                    Task { await store.toggleMessageReaction(roomId: roomId, message: msg, reactionId: reactionId) }
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    Task { await store.toggleMessageReaction(roomId: roomId, message: msg, reactionId: reactionId, workspace: sheetWorkspace) }
                 },
                 onReplyQuote: {
+                    guard sheetWorkspace === store.currentWorkspace else { return }
                     replyTarget = msg
                 },
                 onReplyInThread: {
-                    Task { await store.openOrCreateThread(roomId: roomId, message: msg) }
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    Task { await store.openOrCreateThread(roomId: roomId, message: msg, workspace: sheetWorkspace) }
                 },
                 onTogglePin: {
-                    Task { await store.togglePinMessage(roomId: roomId, messageId: msg.id) }
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    Task { await store.togglePinMessage(roomId: roomId, messageId: msg.id, workspace: sheetWorkspace) }
                 },
                 onForward: {
-                    forwardTarget = msg
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    forwardTarget = ScopedWorkspaceTarget(value: msg, workspace: sheetWorkspace)
                 },
                 onDraftRoutine: {
-                    routineTarget = msg
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    routineTarget = ScopedWorkspaceTarget(value: msg, workspace: sheetWorkspace)
                 },
                 onSaveToHelper: {
-                    saveSnippetTarget = msg
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    saveSnippetTarget = ScopedWorkspaceTarget(value: msg, workspace: sheetWorkspace)
                 },
                 onPinAsLiveCard: {
-                    Task { await store.pinMessageAsCard(roomId: roomId, message: msg) }
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    Task { await store.pinMessageAsCard(roomId: roomId, message: msg, workspace: sheetWorkspace) }
                 },
                 onCreateCommuteCard: {
-                    store.openCommuteCreatorFromMessage(roomId: roomId, message: msg)
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    store.openCommuteCreatorFromMessage(roomId: roomId, message: msg, workspace: sheetWorkspace)
                 },
                 onCopyFull: {
-                    UIPasteboard.general.string = msg.displayText
-                    store.showToast(TownL10n.string("common_copied", language: language))
+                    Self.copyMessageTextIfCurrent(msg.displayText, workspace: sheetWorkspace, in: store, language: language)
                 },
                 onCopyExcerpt: {
-                    excerptTarget = msg
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    excerptTarget = ScopedWorkspaceTarget(value: msg, workspace: sheetWorkspace)
                 },
                 onEditResend: isOwn ? {
+                    guard sheetWorkspace === store.currentWorkspace else { return }
                     draftText = msg.displayText
-                    store.updateDraft(roomId: roomId, text: msg.displayText)
+                    store.updateDraft(roomId: roomId, text: msg.displayText, workspace: sheetWorkspace)
                     if msg.sendFailed {
-                        store.removeLocalMessage(roomId: roomId, messageId: msg.id)
+                        store.removeLocalMessage(roomId: roomId, messageId: msg.id, workspace: sheetWorkspace)
                     }
                 } : nil,
                 onDeleteLocal: msg.sendFailed ? {
-                    store.removeLocalMessage(roomId: roomId, messageId: msg.id)
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    store.removeLocalMessage(roomId: roomId, messageId: msg.id, workspace: sheetWorkspace)
                 } : nil
             )
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(item: $excerptTarget) { msg in
-            MessageExcerptCopySheet(text: msg.displayText) {
+        .sheet(item: workspaceSheetBinding($excerptTarget)) { target in
+            MessageExcerptCopySheet(text: target.value.displayText) {
+                guard target.workspace === store.currentWorkspace else { return }
                 store.showToast(TownL10n.string("common_copied", language: language))
             }
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(item: $forwardTarget) { msg in
+        .sheet(item: workspaceSheetBinding($forwardTarget)) { target in
+            let msg = target.value
+            let sheetWorkspace = target.workspace
             ForwardRoomPickerSheet(store: store, currentRoomId: roomId) { dest in
-                Task { await store.forwardMessage(fromRoomId: roomId, messageId: msg.id, toRoom: dest) }
+                guard sheetWorkspace === store.currentWorkspace else { return }
+                Task { await store.forwardMessage(fromRoomId: roomId, messageId: msg.id, toRoom: dest, workspace: sheetWorkspace) }
             }
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(item: $routineTarget) { _ in
-            if let rm = room {
+        .sheet(item: workspaceSheetBinding($routineTarget)) { target in
+            if let rm = room, target.isCurrent(in: store) {
                 // HARD REDLINE: passes ONLY room, NEVER message text or attachment content!
-                ChatRoutineSheet(store: store, room: rm)
+                ChatRoutineSheet(store: store, room: rm, workspace: target.workspace)
                     .environment(\.townColors, colors)
                     .environment(\.townLanguage, language)
             }
@@ -400,63 +521,67 @@ public struct RoomChatView: View {
             store.debugRoutineMessageId = nil
             if next == "__dismiss__" {
                 routineTarget = nil
-            } else if let msg = messagesWithStream.first(where: { $0.id == next }) {
-                routineTarget = msg
+            } else if let msg = messagesWithStream.first(where: { $0.id == next }),
+                      let currentWorkspace = store.currentWorkspace
+            {
+                routineTarget = ScopedWorkspaceTarget(value: msg, workspace: currentWorkspace)
             }
         }
         #endif
-        .sheet(item: $saveSnippetTarget) { msg in
+        .sheet(item: workspaceSheetBinding($saveSnippetTarget)) { target in
+            let msg = target.value
             SaveSnippetToHelperSheet(
                 store: store,
                 roomId: roomId,
                 messageId: msg.id,
                 snippetText: msg.displayText,
-                defaultCitation: room?.name ?? ""
+                defaultCitation: room?.name ?? "",
+                workspace: target.workspace
             ) {
                 saveSnippetTarget = nil
             }
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(isPresented: $showInspector) {
-            RoomInspectorView(store: store, roomId: roomId) { targetMessageId in
+        .sheet(item: workspaceLeaseBinding($inspectorWorkspace)) { sheetWorkspace in
+            RoomInspectorView(store: store, roomId: roomId, workspace: sheetWorkspace) { targetMessageId in
+                guard sheetWorkspace === store.currentWorkspace else { return }
                 store.requestMessageFocus(roomId: roomId, messageId: targetMessageId)
             }
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(isPresented: $showContextTelemetry) {
-            RoomContextTelemetrySheet(store: store, roomId: roomId)
+        .sheet(item: workspaceLeaseBinding($contextTelemetryWorkspace)) { sheetWorkspace in
+            RoomContextTelemetrySheet(store: store, roomId: roomId, workspace: sheetWorkspace)
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
         }
-        .sheet(isPresented: $showLocalJury) {
-            LocalJurySheet(store: store, roomId: roomId)
+        .sheet(item: workspaceLeaseBinding($localJuryWorkspace)) { sheetWorkspace in
+            LocalJurySheet(store: store, roomId: roomId, workspace: sheetWorkspace)
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
         }
-        .sheet(isPresented: $showInstantReplay) {
-            InstantReplaySheet(store: store, roomId: roomId)
+        .sheet(item: workspaceLeaseBinding($instantReplayWorkspace)) { sheetWorkspace in
+            InstantReplaySheet(store: store, roomId: roomId, workspace: sheetWorkspace)
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
         }
-        .fullScreenCover(item: $lightboxItem) { payload in
-            ImageLightboxView(
-                attachment: payload.attachment,
-                initialImage: payload.initialImage,
-                fetchMedia: { path, force in await store.fetchAuthenticatedMedia(path: path, forceRefresh: force) },
-                onSavedToast: {
+        .fullScreenCover(item: $lightboxItem) { content in
+            if content.workspace === store.attachmentWorkspace {
+                ImageLightboxView(store: store, content: content) {
                     store.showToast(TownL10n.string("ios_lightbox_saved_toast", language: language))
                 }
-            )
-            .environment(\.townColors, colors)
-            .environment(\.townLanguage, language)
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+            }
         }
-        .sheet(item: $shareFileURL) { payload in
-            ActivityShareSheet(items: [payload.url])
+        .sheet(item: $shareFile) { content in
+            if content.workspace === store.attachmentWorkspace {
+                ActivityShareSheet(content: content)
+            }
         }
-        .sheet(item: $htmlPreviewTarget) { target in
-            SandboxedHTMLPreviewSheet(target: target) {
+        .sheet(item: workspaceSheetBinding($htmlPreviewTarget)) { target in
+            SandboxedHTMLPreviewSheet(target: target.value) {
                 htmlPreviewTarget = nil
             }
             .environment(\.townColors, colors)
@@ -464,20 +589,36 @@ public struct RoomChatView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { store.mailCanvasDocumentId != nil },
+                get: {
+                    store.mailCanvasDocumentId != nil
+                        && store.mailCanvasWorkspace != nil
+                        && store.mailCanvasWorkspace === store.currentWorkspace
+                },
                 set: { if !$0 { store.closeMailCanvas() } }
             )
         ) {
-            if let docId = store.mailCanvasDocumentId {
+            if let docId = store.mailCanvasDocumentId,
+               let sheetWorkspace = store.mailCanvasWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
                 MailCanvasReviewSheet(
                     documentId: docId,
                     mail: store.mailCanvasState,
                     loading: store.mailCanvasLoading,
                     busy: store.mailCanvasBusy,
                     error: store.mailCanvasError,
-                    onRetry: { Task { await store.openMailCanvas(documentId: docId) } },
-                    onSend: { Task { await store.sendActiveMailCanvas() } },
-                    onDecline: { Task { await store.declineActiveMailCanvas() } },
+                    onRetry: {
+                        guard sheetWorkspace === store.currentWorkspace else { return }
+                        Task { await store.openMailCanvas(documentId: docId, workspace: sheetWorkspace) }
+                    },
+                    onSend: {
+                        guard sheetWorkspace === store.currentWorkspace else { return }
+                        Task { await store.sendActiveMailCanvas(workspace: sheetWorkspace) }
+                    },
+                    onDecline: {
+                        guard sheetWorkspace === store.currentWorkspace else { return }
+                        Task { await store.declineActiveMailCanvas(workspace: sheetWorkspace) }
+                    },
                     onDismiss: { store.closeMailCanvas() }
                 )
                 .environment(\.townColors, colors)
@@ -485,88 +626,99 @@ public struct RoomChatView: View {
             }
         }
         .confirmationDialog(
-            TownL10n.format("participation_leave_title", language: language, room?.name ?? ""),
-            isPresented: $showLeaveConfirm,
-            titleVisibility: .visible
-        ) {
-            if let rm = room {
-                Button(TownL10n.string("participation_leave_confirm", language: language), role: .destructive) {
-                    Task { await store.setRoomParticipation(rm, status: "left") }
-                }
+            TownL10n.format("participation_leave_title", language: language, leaveConfirmTarget?.room.name ?? ""),
+            isPresented: Binding(
+                get: {
+                    guard let target = leaveConfirmTarget else { return false }
+                    return target.isCurrent(in: store)
+                },
+                set: { if !$0 { leaveConfirmTarget = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: leaveConfirmTarget
+        ) { target in
+            Button(TownL10n.string("participation_leave_confirm", language: language), role: .destructive) {
+                leaveConfirmTarget = nil
+                guard target.isCurrent(in: store) else { return }
+                Task { await target.confirm(in: store) }
             }
-            Button(TownL10n.string("common_cancel", language: language), role: .cancel) {}
-        } message: {
+            Button(TownL10n.string("common_cancel", language: language), role: .cancel) {
+                leaveConfirmTarget = nil
+            }
+        } message: { _ in
             Text(TownL10n.string("participation_leave_body", language: language))
         }
     }
 
     // MARK: - Header & Banners
 
-    private var chatHeader: some View {
-        HStack(spacing: 6) {
+    private func chatHeader(workspace: WorkspaceLease?) -> some View {
+        let bot = currentBot
+        let tabs = bot.map { openTabs(for: $0) } ?? []
+        let hasTabs = !tabs.isEmpty && onBackOverride == nil
+        let fallback = TownL10n.string(isThreadView ? "chat_actions_thread_title" : "rooms_title", language: language)
+        let roomName = room?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = roomName.isEmpty ? fallback : roomName
+        return HStack(spacing: 0) {
             if showBackButton {
-                TownCompactIconButton(
-                    icon: .townBack,
-                    accessibilityLabel: onBackOverride != nil
-                        ? TownL10n.string("ios_live_return_live_a11y", language: language)
-                        : TownL10n.string("chat_back_a11y", language: language)
-                ) {
-                    if let onBackOverride {
-                        onBackOverride()
-                    } else {
-                        store.popCurrentRoom()
-                        dismiss()
-                    }
-                }
+                HubBackButton(onBack: onBackOverride,
+                              labelKey: store.activeTab == .live ? "ios_live_return_live_a11y" : "chat_back_a11y",
+                              drawerOpen: drawerOpen)
             }
-
             Button {
-                showInspector = true
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                inspectorWorkspace = workspace
             } label: {
-                HStack(spacing: 10) {
-                    if let rm = room {
-                        TownRoomAvatarView(
-                            specs: roomAvatarSpecs(rm),
-                            fallbackSeed: rm.name,
-                            size: 36
-                        )
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(isThreadView && room == nil
-                            ? TownL10n.string("chat_actions_thread_title", language: language)
-                            : (room?.name ?? roomId))
-                            .font(TownTypography.subScreenTitle)
-                            .foregroundStyle(colors.ink)
-                            .lineLimit(1)
-                        Text(memberSubtitle)
-                            .font(TownTypography.badge)
-                            .monospacedDigit()
-                            .foregroundStyle(colors.inkMuted)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
+                VStack(spacing: 2) {
+                    Text(bot?.name ?? title).font(.callout.weight(.semibold))
+                        .lineLimit(1).truncationMode(.middle)
+                    let status = store.hubStatus(roomId)
+                    Text(bot == nil || room?.isDirect == true ? status : [title, status].joined(separator: " · "))
+                        .font(.caption).foregroundStyle(colors.hubHint).lineLimit(1).truncationMode(.middle)
                 }
-                .frame(minHeight: TownSpacing.touchTarget)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.leading, hasTabs ? 36 : 0)
                 .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            chatMenu(workspace: workspace)
+            if hasTabs {
+                Button { setDrawer(true) } label: {
+                    Text(tabs.count.formatted()).font(.footnote.weight(.medium))
+                        .frame(minWidth: 22, minHeight: 22)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 1.5))
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityFocused($countFocused)
+                .accessibilityIdentifier("chat.sessions")
+                .accessibilityLabel(store.hubText("sessions"))
+                .accessibilityValue(tabs.count.formatted())
             }
-            .buttonStyle(.plain)
+        }
+        .foregroundStyle(colors.ink).padding(.horizontal, 5).padding(.vertical, 3)
+        .background(colors.hubDetail)
+    }
 
+    private func chatMenu(workspace: WorkspaceLease?) -> some View {
             Menu {
                 Button {
-                    showInspector = true
+                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    inspectorWorkspace = workspace
                 } label: {
                     Label(TownL10n.string("room_admin_inspector_open_action", language: language), systemImage: "info.circle")
                 }
 
                 Button {
-                    showContextTelemetry = true
+                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    contextTelemetryWorkspace = workspace
                 } label: {
                     Label(TownL10n.string("ios_w9_room_context_title", language: language), systemImage: "gauge.medium")
                 }
 
                 if store.experimentalFeaturesSession.isEffectiveEnabled(.localJury, simpleMode: store.isSimpleMode) || store.core.demoMode {
                     Button {
-                        showLocalJury = true
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        localJuryWorkspace = workspace
                     } label: {
                         Label(TownL10n.string("ios_w9_jury_title", language: language), systemImage: "scale.3d")
                     }
@@ -574,21 +726,24 @@ public struct RoomChatView: View {
 
                 if store.experimentalFeaturesSession.isEffectiveEnabled(.instantReplay, simpleMode: store.isSimpleMode) || store.core.demoMode {
                     Button {
-                        showInstantReplay = true
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        instantReplayWorkspace = workspace
                     } label: {
                         Label(TownL10n.string("ios_w9_replay_menu_title", language: language), systemImage: "arrow.counterclockwise.circle")
                     }
                 }
 
                 Button {
-                    Task { await store.startVoiceCall(roomId: roomId) }
+                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    Task { await store.startVoiceCall(roomId: roomId, workspace: workspace) }
                 } label: {
                     Label(TownL10n.string("chat_options_voice", language: language), systemImage: "waveform")
                 }
 
                 if let rm = room {
                     Button {
-                        Task { await store.toggleRoomPin(rm) }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.toggleRoomPin(rm, workspace: workspace) }
                     } label: {
                         Label(
                             TownL10n.string(rm.isPinned ? "chat_options_unpin" : "chat_options_pin", language: language),
@@ -597,13 +752,15 @@ public struct RoomChatView: View {
                     }
 
                     Button {
-                        Task { await store.markRoomRead(rm.id) }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.markRoomRead(rm.id, workspace: workspace) }
                     } label: {
                         Label(TownL10n.string("chat_options_mark_read", language: language), systemImage: "checkmark.circle")
                     }
 
                     Button {
-                        store.toggleRoomMute(rm)
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        store.toggleRoomMute(rm, workspace: workspace)
                     } label: {
                         let muted = store.mutedRoomIds.contains(rm.id)
                         Label(
@@ -615,10 +772,11 @@ public struct RoomChatView: View {
                     Divider()
 
                     Button(role: rm.isLeft ? nil : .destructive) {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
                         if rm.isLeft {
-                            Task { await store.setRoomParticipation(rm, status: "joined") }
+                            Task { await store.setRoomParticipation(rm, status: "joined", workspace: workspace) }
                         } else {
-                            showLeaveConfirm = true
+                            leaveConfirmTarget = RoomLeaveConfirmation(room: rm, workspace: workspace)
                         }
                     } label: {
                         Label(
@@ -633,11 +791,6 @@ public struct RoomChatView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(TownL10n.string("chat_more_a11y", language: language))
-        }
-        .padding(.leading, showBackButton ? 4 : 14)
-        .padding(.trailing, 8)
-        .padding(.vertical, 4)
-        .background(colors.canvasChat)
     }
 
     private var offlineNoticeStrip: some View {
@@ -654,8 +807,9 @@ public struct RoomChatView: View {
         .background(colors.dangerSoft)
     }
 
-    private func threadParentBanner(parentId: String, parentName: String) -> some View {
+    private func threadParentBanner(parentId: String, parentName: String, workspace: WorkspaceLease?) -> some View {
         Button {
+            guard let workspace, workspace === store.currentWorkspace else { return }
             Task { await store.openRoom(parentId) }
         } label: {
             HStack(spacing: 8) {
@@ -674,10 +828,16 @@ public struct RoomChatView: View {
         .buttonStyle(.plain)
     }
 
-    private var activeRunProgressBanner: some View {
-        let activeName = store.streamingMessageByRoom[roomId]?.author.displayName
-            ?? detail.runStatuses.first(where: \.isActive)?.agent.displayName
-            ?? "Scout"
+    private func activeRunProgressBanner(workspace: WorkspaceLease?) -> some View {
+        let hub = store.hub
+        let activeName: String
+        if let author = store.streamingMessageByRoom[roomId]?.author {
+            activeName = hub.bot(for: author, in: roomId)?.name ?? author.displayName
+        } else if let run = detail.runStatuses.first(where: \.isActive) {
+            activeName = hub.bot(for: run, in: roomId)?.name ?? run.agent.displayName
+        } else {
+            activeName = TownL10n.string("common_default_agent", language: language)
+        }
         return HStack(spacing: 8) {
             ProgressView()
                 .scaleEffect(0.75)
@@ -688,7 +848,8 @@ public struct RoomChatView: View {
                 .lineLimit(1)
             Spacer(minLength: 4)
             Button {
-                Task { await store.stopGenerating(roomId: roomId) }
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                Task { await store.stopGenerating(roomId: roomId, workspace: workspace) }
             } label: {
                 Text(TownL10n.string("ios_chat_stop_label", language: language))
                     .font(TownTypography.badge.weight(.semibold))
@@ -724,7 +885,24 @@ public struct RoomChatView: View {
 
     // MARK: - Timeline Stream, Pagination, Anchor Highlight & Jump-to-Latest
 
-    private var timelineArea: some View {
+    private func runSummary(_ run: RoomRunStatusDTO, agent: String? = nil) -> some View {
+        let code = run.status.isEmpty && run.failure != nil ? "failed" : run.status
+        let status = liveRunStatusLabel(code, language: language)
+        let elapsed = run.finishedAt.flatMap { TownTimestampFormatter.parseISO8601($0) }.flatMap {
+            RunElapsed.label(for: run.createdAt, language: language, now: $0)
+        }
+        let parts = [agent, status, elapsed, run.usage?.model].compactMap { $0 }.filter { !$0.isEmpty }
+        return Label(parts.joined(separator: " · "), systemImage: code == "failed" ? "exclamationmark.circle" : "clock")
+            .font(.caption).foregroundStyle(colors.hubHint)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func timelineArea(workspace: WorkspaceLease?) -> some View {
+        let hub = store.hub
+        let history = detail.runStatuses.filter {
+            $0.roomId == roomId && !$0.isActive && $0.explicitMessageSource != nil
+        }
+        let runs = Dictionary(grouping: history, by: { $0.explicitMessageSource?.messageId ?? "" })
         let messages = messagesWithStream
         let justNow = TownL10n.string("common_just_now", language: language)
         let messageMap = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
@@ -747,7 +925,7 @@ public struct RoomChatView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
                             if detail.hasMore {
-                                loadEarlierControl(firstMessageId: messages.first?.id, proxy: proxy)
+                                loadEarlierControl(firstMessageId: messages.first?.id, workspace: workspace, proxy: proxy)
                             }
 
                             ForEach(Array(messages.enumerated()), id: \.element.id) { index, msg in
@@ -761,7 +939,10 @@ public struct RoomChatView: View {
                                 )
                                 let sameAuthorAsPrev = !isDivider
                                     && prev != nil
+                                    && !msg.author.id.isEmpty
                                     && prev?.author.id == msg.author.id
+                                    && prev?.author.kind == msg.author.kind
+                                    && prev?.author.tenantId == msg.author.tenantId
                                     && prev?.card == nil
                                     && msg.card == nil
                                 let isOwn = !currentActorId.isEmpty && msg.author.id == currentActorId
@@ -806,30 +987,37 @@ public struct RoomChatView: View {
                                                 Task { await store.openRoom(targetRoomId, focusMessageId: targetMessageId) }
                                             }
                                         }
-                                    } else if let card = msg.card, let answerReceipt = card.answerReceipt(viewerId: currentActorId) {
+                                    } else if let card = msg.card, let answerReceipt = card.answerReceipt(viewerId: store.effectiveActorIdForDecisions) {
                                         AnswerReceiptBubbleView(
                                             messageId: msg.id,
                                             receipt: answerReceipt,
                                             initiallyExpanded: store.debugExpandAnswerReceipts
                                         )
                                     } else if let card = msg.card {
-                                        inlineDecisionRow(message: msg, card: card, justNow: justNow)
+                                        inlineDecisionRow(message: msg, card: card, justNow: justNow, hub: hub, workspace: workspace)
                                     } else if isOwn {
                                         ownMessageRow(
+                                            hub: hub,
                                             message: msg,
                                             quoted: quoted,
                                             showTimestamp: showOwnTimestamp,
                                             justNow: justNow,
+                                            workspace: workspace,
                                             proxy: proxy
                                         )
                                     } else {
                                         peerMessageRow(
+                                            hub: hub,
                                             message: msg,
                                             quoted: quoted,
                                             groupedWithPrevious: sameAuthorAsPrev,
                                             justNow: justNow,
+                                            workspace: workspace,
                                             proxy: proxy
                                         )
+                                    }
+                                    ForEach(runs[msg.id] ?? []) { run in
+                                        runSummary(run)
                                     }
                                 }
                                 .padding(.vertical, isHighlighted ? 4 : 0)
@@ -925,14 +1113,16 @@ public struct RoomChatView: View {
         }
     }
 
-    private func loadEarlierControl(firstMessageId: String?, proxy: ScrollViewProxy) -> some View {
+    private func loadEarlierControl(firstMessageId: String?, workspace: WorkspaceLease?, proxy: ScrollViewProxy) -> some View {
         let loading = store.isLoadingEarlierByRoom[roomId] == true
         return HStack {
             Spacer()
             Button {
                 let anchorId = firstMessageId
+                guard let workspace, workspace === store.currentWorkspace else { return }
                 Task {
-                    await store.loadEarlierMessages(roomId: roomId)
+                    await store.loadEarlierMessages(roomId: roomId, workspace: workspace)
+                    guard workspace === store.currentWorkspace else { return }
                     if let anchorId {
                         // Keep viewport anchored at the previously topmost message after prepending older history.
                         proxy.scrollTo(anchorId, anchor: .top)
@@ -997,7 +1187,7 @@ public struct RoomChatView: View {
         lastSeenMessageCount = messages.count
         scrollState.observeMessages(count: messages.count, appendedDelta: delta)
         if delta > 0 && scrollState.isAtBottom {
-            withAnimation(.easeOut(duration: 0.20)) {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) {
                 proxy.scrollTo(ChatScrollState.bottomAnchorID, anchor: .bottom)
             }
         }
@@ -1018,7 +1208,7 @@ public struct RoomChatView: View {
             scrollState.setAtBottom(true)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            withAnimation(.easeInOut(duration: 0.28)) {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) {
                 proxy.scrollTo(isLastMessage ? ChatScrollState.bottomAnchorID : target.messageId, anchor: scrollAnchor)
             }
         }
@@ -1028,106 +1218,95 @@ public struct RoomChatView: View {
     // MARK: - Message Rows
 
     private func peerMessageRow(
+        hub: BotHub,
         message: MessageDTO,
         quoted: MessageDTO?,
         groupedWithPrevious: Bool,
         justNow: String,
+        workspace: WorkspaceLease?,
         proxy: ScrollViewProxy
     ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            if groupedWithPrevious {
-                Spacer().frame(width: 32)
-            } else {
-                actorAvatar(message.author, size: 32)
+        let speaker = hub.bot(for: message.author, in: roomId)
+        return VStack(alignment: .leading, spacing: 5) {
+            if !groupedWithPrevious {
+                HStack(spacing: 6) {
+                    HubAuthorAvatar(store: store, actor: message.author, bot: speaker, size: 21)
+                    Text(speaker?.name ?? message.author.displayName)
+                        .font(TownTypography.meta.weight(.medium))
+                        .foregroundStyle(colors.inkSecondary)
+                    if !message.createdAt.isEmpty {
+                        Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(colors.inkSubtle)
+                    }
+                }
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                if !groupedWithPrevious {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(message.author.displayName)
-                            .font(TownTypography.meta.weight(.medium))
-                            .foregroundStyle(colors.inkSecondary)
-                        if !message.createdAt.isEmpty {
-                            Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
-                                .font(.system(size: 11))
-                                .monospacedDigit()
-                                .foregroundStyle(colors.inkSubtle)
+            if let summary = message.thinkingSummary, !summary.isEmpty {
+                thinkingDisclosure(messageId: message.id, summary: summary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                if let quoted {
+                    quotedMessageBar(quoted, hub: hub, ink: colors.inkSecondary, muted: colors.inkMuted, proxy: proxy)
+                }
+                if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    TownMarkdownView(
+                        markdown: message.displayText,
+                        style: .peer(colors: colors),
+                        mentions: message.mentionTokens,
+                        onCopyCode: { _ in
+                            store.showToast(TownL10n.string("common_copied", language: language))
                         }
-                    }
-                }
-
-                if let summary = message.thinkingSummary, !summary.isEmpty {
-                    thinkingDisclosure(messageId: message.id, summary: summary)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    if let quoted {
-                        quotedMessageBar(quoted, ink: colors.inkSecondary, muted: colors.inkMuted, proxy: proxy)
-                    }
-                    if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        TownMarkdownView(
-                            markdown: message.displayText,
-                            style: .peer(colors: colors),
-                            mentions: message.mentionTokens,
-                            onCopyCode: { _ in
-                                store.showToast(TownL10n.string("common_copied", language: language))
-                            }
-                        )
-                    }
-                    if !message.attachments.isEmpty {
-                        MessageAttachmentsView(
-                            attachments: message.attachments,
-                            ink: colors.ink,
-                            muted: colors.inkMuted,
-                            tileBackground: colors.muted,
-                            fetchMedia: { path, force in await store.fetchAuthenticatedMedia(path: path, forceRefresh: force) },
-                            onOpenLightbox: { att, img in lightboxItem = LightboxPayload(attachment: att, initialImage: img) },
-                            onShareAttachment: { att in shareAttachment(att) }
-                        )
-                    }
-                    MessageDecisionSurfacesView(
-                        message: message,
-                        onOpenMailCanvas: { docId in Task { await store.openMailCanvas(documentId: docId) } },
-                        onOpenHtmlPreview: { target in htmlPreviewTarget = target }
                     )
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: TownRadius.bubble, style: .continuous)
-                        .fill(colors.bubblePeer)
+                attachments(for: message, ink: colors.ink, muted: colors.inkMuted, background: colors.muted)
+                MessageDecisionSurfacesView(
+                    message: message,
+                    onOpenMailCanvas: { docId in
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.openMailCanvas(documentId: docId, workspace: workspace) }
+                    },
+                    onOpenHtmlPreview: { target in
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        htmlPreviewTarget = ScopedWorkspaceTarget(value: target, workspace: workspace)
+                    }
                 )
-                .contextMenu {
-                    messageContextMenuItems(for: message, isOwn: false)
-                }
-                .onLongPressGesture {
-                    actionTarget = message
-                }
-
-                reactionsAndThreadRow(message: message, isOwn: false)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 4)
+            .contextMenu {
+                messageContextMenuItems(for: message, isOwn: false, workspace: workspace)
+            }
+            .onLongPressGesture {
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                actionTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
+            }
+
+            reactionsAndThreadRow(message: message, isOwn: false, workspace: workspace)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func ownMessageRow(
+        hub: BotHub,
         message: MessageDTO,
         quoted: MessageDTO?,
         showTimestamp: Bool,
         justNow: String,
+        workspace: WorkspaceLease?,
         proxy: ScrollViewProxy
     ) -> some View {
-        let palette = ownBubblePalette
-        let bubbleBg = palette?.background ?? colors.bubbleOwn
-        let bubbleInk = palette?.ink ?? colors.bubbleOwnInk
-        let isLightSurf = palette?.isLightSurface ?? !colors.isDark
+        let bubbleBg = colors.hubPanel
+        let bubbleInk = colors.ink
+        let isLightSurf = !colors.isDark
 
         return HStack {
             Spacer(minLength: 44)
             VStack(alignment: .trailing, spacing: 4) {
                 VStack(alignment: .leading, spacing: 6) {
                     if let quoted {
-                        quotedMessageBar(quoted, ink: bubbleInk, muted: bubbleInk.opacity(0.76), proxy: proxy)
+                        quotedMessageBar(quoted, hub: hub, ink: bubbleInk, muted: bubbleInk.opacity(0.76), proxy: proxy)
                     }
                     if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         TownMarkdownView(
@@ -1144,17 +1323,7 @@ public struct RoomChatView: View {
                             }
                         )
                     }
-                    if !message.attachments.isEmpty {
-                        MessageAttachmentsView(
-                            attachments: message.attachments,
-                            ink: bubbleInk,
-                            muted: bubbleInk.opacity(0.78),
-                            tileBackground: bubbleInk.opacity(0.12),
-                            fetchMedia: { path, force in await store.fetchAuthenticatedMedia(path: path, forceRefresh: force) },
-                            onOpenLightbox: { att, img in lightboxItem = LightboxPayload(attachment: att, initialImage: img) },
-                            onShareAttachment: { att in shareAttachment(att) }
-                        )
-                    }
+                    attachments(for: message, ink: bubbleInk, muted: bubbleInk.opacity(0.78), background: bubbleInk.opacity(0.12))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -1163,15 +1332,19 @@ public struct RoomChatView: View {
                         .fill(bubbleBg)
                 )
                 .contextMenu {
-                    messageContextMenuItems(for: message, isOwn: true)
+                    messageContextMenuItems(for: message, isOwn: true, workspace: workspace)
                 }
                 .onLongPressGesture {
-                    actionTarget = message
+                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    actionTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
                 }
 
                 if message.sendFailed {
                     Button {
-                        Task { await store.retryFailedMessage(roomId: roomId, message: message) }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task {
+                            await store.retryFailedMessage(roomId: roomId, message: message, workspace: workspace)
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             TownIcon(.townAlert, size: 12, tint: colors.danger)
@@ -1183,7 +1356,7 @@ public struct RoomChatView: View {
                     .buttonStyle(.plain)
                 }
 
-                reactionsAndThreadRow(message: message, isOwn: true)
+                reactionsAndThreadRow(message: message, isOwn: true, workspace: workspace)
 
                 if showTimestamp && !message.createdAt.isEmpty {
                     Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
@@ -1196,14 +1369,15 @@ public struct RoomChatView: View {
         }
     }
 
-    private func inlineDecisionRow(message: MessageDTO, card: DecisionCardDTO, justNow: String) -> some View {
+    private func inlineDecisionRow(message: MessageDTO, card: DecisionCardDTO, justNow: String, hub: BotHub, workspace: WorkspaceLease?) -> some View {
+        let speaker = hub.bot(for: message.author, in: roomId)
         let scope = store.core.identityScopeKey(nativeCoreActive: store.diagnostics.isNativeActive)
         let attempt = OutboundAttempt(scope: scope, roomId: roomId, decisionId: card.decisionId, version: card.version)
         return HStack(alignment: .top, spacing: 10) {
-            actorAvatar(message.author, size: 32)
+            HubAuthorAvatar(store: store, actor: message.author, bot: speaker, size: 32)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Text(message.author.displayName)
+                    Text(speaker?.name ?? message.author.displayName)
                         .font(TownTypography.meta.weight(.medium))
                         .foregroundStyle(colors.inkSecondary)
                     if !message.createdAt.isEmpty {
@@ -1217,7 +1391,8 @@ public struct RoomChatView: View {
                 DecisionCardView(
                     roomId: roomId,
                     card: card,
-                    currentActorId: currentActorId,
+                    currentActorId: store.effectiveActorIdForDecisions,
+                    requesterBotName: hub.bot(for: card.requester, in: roomId)?.name,
                     online: store.effectiveOnline,
                     defaultExpanded: false,
                     hidePendingStatusBadge: false,
@@ -1227,9 +1402,13 @@ public struct RoomChatView: View {
                     reviewDraftKey: store.reviewDraftKey(roomId: roomId, card: card),
                     scopedDrafts: store.isolation.scopedDrafts,
                     draftRevision: store.draftRevision,
-                    loadConnections: { await store.fetchExternalConnections() },
-                    fetchScreenshot: { decisionId, force in
-                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force)
+                    loadConnections: {
+                        guard let workspace, workspace === store.currentWorkspace else { return [] }
+                        return await store.fetchExternalConnections(workspace: workspace)
+                    },
+                    screenshotWorkspace: store.attachmentOwner(roomId: roomId, message: message),
+                    fetchScreenshot: { decisionId, force, workspace in
+                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force, workspace: workspace)
                     },
                     onVerifyDelivery: {
                         store.showToast(TownL10n.string("ios_draft_verify_delivery_toast", language: language))
@@ -1243,7 +1422,8 @@ public struct RoomChatView: View {
                         }
                     },
                     onSubmit: { submission in
-                        await store.submitDecision(roomId: roomId, card: card, submission: submission)
+                        guard let workspace, workspace === store.currentWorkspace else { return (false, nil) }
+                        return await store.submitDecision(roomId: roomId, card: card, submission: submission, workspace: workspace)
                     }
                 )
             }
@@ -1295,6 +1475,7 @@ public struct RoomChatView: View {
 
     private func quotedMessageBar(
         _ quoted: MessageDTO,
+        hub: BotHub,
         ink: Color,
         muted: Color,
         proxy: ScrollViewProxy
@@ -1308,7 +1489,7 @@ public struct RoomChatView: View {
                     .fill(muted.opacity(0.65))
                     .frame(width: 2.5, height: 24)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(quoted.author.displayName)
+                    Text(hub.bot(for: quoted.author, in: roomId)?.name ?? quoted.author.displayName)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(ink)
                         .lineLimit(1)
@@ -1330,7 +1511,7 @@ public struct RoomChatView: View {
     }
 
     @ViewBuilder
-    private func reactionsAndThreadRow(message: MessageDTO, isOwn: Bool) -> some View {
+    private func reactionsAndThreadRow(message: MessageDTO, isOwn: Bool, workspace: WorkspaceLease?) -> some View {
         let showThread = !isThreadView && (message.thread?.replyCount ?? 0) > 0 && !(message.thread?.threadRoomId.isEmpty ?? true)
         if !message.reactions.isEmpty || showThread {
             HStack(spacing: 6) {
@@ -1338,7 +1519,8 @@ public struct RoomChatView: View {
                 ForEach(message.reactions) { reaction in
                     let reacted = reaction.isReactedBy(currentActorId)
                     Button {
-                        Task { await store.toggleMessageReaction(roomId: roomId, message: message, reactionId: reaction.reactionId) }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.toggleMessageReaction(roomId: roomId, message: message, reactionId: reaction.reactionId, workspace: workspace) }
                     } label: {
                         HStack(spacing: 4) {
                             Text(ReactionCatalog.displayEmoji(for: reaction.reactionId))
@@ -1364,6 +1546,7 @@ public struct RoomChatView: View {
 
                 if showThread, let thread = message.thread {
                     Button {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
                         Task { await store.openRoom(thread.threadRoomId) }
                     } label: {
                         HStack(spacing: 4) {
@@ -1394,22 +1577,37 @@ public struct RoomChatView: View {
         }
     }
 
+    @discardableResult
+    static func copyMessageTextIfCurrent(
+        _ text: String,
+        workspace: WorkspaceLease?,
+        in store: LingerAppStore,
+        language: AppLanguagePreference,
+        writePasteboard: (String) -> Void = { UIPasteboard.general.string = $0 }
+    ) -> Bool {
+        guard let workspace, workspace === store.currentWorkspace else { return false }
+        writePasteboard(text)
+        store.showToast(TownL10n.string("common_copied", language: language))
+        return true
+    }
+
     @ViewBuilder
-    private func messageContextMenuItems(for message: MessageDTO, isOwn: Bool) -> some View {
+    private func messageContextMenuItems(for message: MessageDTO, isOwn: Bool, workspace: WorkspaceLease?) -> some View {
         Button {
-            UIPasteboard.general.string = message.displayText
-            store.showToast(TownL10n.string("common_copied", language: language))
+            Self.copyMessageTextIfCurrent(message.displayText, workspace: workspace, in: store, language: language)
         } label: {
             Label(TownL10n.string("chat_actions_copy_text", language: language), systemImage: "doc.on.doc")
         }
 
         Button {
-            excerptTarget = message
+            guard let workspace, workspace === store.currentWorkspace else { return }
+            excerptTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
         } label: {
             Label(TownL10n.string("ios_chat_copy_excerpt", language: language), systemImage: "text.cursor")
         }
 
         Button {
+            guard let workspace, workspace === store.currentWorkspace else { return }
             replyTarget = message
         } label: {
             Label(TownL10n.string("ios_chat_reply_action", language: language), systemImage: "arrowshape.turn.up.left")
@@ -1417,14 +1615,16 @@ public struct RoomChatView: View {
 
         if !isThreadView {
             Button {
-                Task { await store.openOrCreateThread(roomId: roomId, message: message) }
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                Task { await store.openOrCreateThread(roomId: roomId, message: message, workspace: workspace) }
             } label: {
                 Label(TownL10n.string("chat_actions_reply_thread", language: language), systemImage: "bubble.left.and.bubble.right")
             }
         }
 
         Button {
-            Task { await store.togglePinMessage(roomId: roomId, messageId: message.id) }
+            guard let workspace, workspace === store.currentWorkspace else { return }
+            Task { await store.togglePinMessage(roomId: roomId, messageId: message.id, workspace: workspace) }
         } label: {
             let pinned = store.isMessagePinned(roomId: roomId, messageId: message.id)
             Label(
@@ -1434,14 +1634,16 @@ public struct RoomChatView: View {
         }
 
         Button {
-            forwardTarget = message
+            guard let workspace, workspace === store.currentWorkspace else { return }
+            forwardTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
         } label: {
             Label(TownL10n.string("chat_actions_forward_message", language: language), systemImage: "arrowshape.turn.up.forward")
         }
 
         if message.canStartRoutine(room: room, actorId: currentActorId) {
             Button {
-                routineTarget = message
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                routineTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
             } label: {
                 Label(TownL10n.string("graphite_routine", language: language), systemImage: "clock.arrow.2.circlepath")
             }
@@ -1449,15 +1651,17 @@ public struct RoomChatView: View {
 
         if isOwn {
             Button {
+                guard let workspace, workspace === store.currentWorkspace else { return }
                 draftText = message.displayText
-                store.updateDraft(roomId: roomId, text: message.displayText)
+                store.updateDraft(roomId: roomId, text: message.displayText, workspace: workspace)
             } label: {
                 Label(TownL10n.string("ios_chat_edit_resend", language: language), systemImage: "pencil")
             }
         }
 
         Button {
-            actionTarget = message
+            guard let workspace, workspace === store.currentWorkspace else { return }
+            actionTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
         } label: {
             Label(TownL10n.string("chat_actions_sheet_title", language: language), systemImage: "ellipsis.circle")
         }
@@ -1465,44 +1669,26 @@ public struct RoomChatView: View {
 
     // MARK: - Helpers
 
-    private func actorAvatar(_ actor: ActorRefDTO, size: CGFloat) -> some View {
-        Group {
-            if actor.kind.lowercased() == "human" {
-                TownHumanInitialAvatarView(displayName: actor.displayName, seed: actor.id, size: size)
-            } else {
-                TownAgentAvatarView(
-                    spec: store.avatarSpec(forActorId: actor.id, fallbackSeed: actor.displayName.isEmpty ? actor.id : actor.displayName),
-                    size: size
-                )
-            }
-        }
-    }
-
-    private func roomAvatarSpecs(_ room: RoomListItemDTO) -> [TownAvatarSpec] {
-        if let peer = room.directPeer {
-            return [store.avatarSpec(forActorId: peer.id, fallbackSeed: peer.displayName.isEmpty ? room.name : peer.displayName)]
-        }
-        let specs = room.memberPreview.prefix(4).map {
-            store.avatarSpec(forActorId: $0.id, fallbackSeed: $0.displayName.isEmpty ? $0.id : $0.displayName)
-        }
-        return specs.isEmpty ? [TownAvatarSpec.fromSeed(room.name)] : specs
-    }
-
-    private func shareAttachment(_ att: MessageAttachmentDTO) {
-        if let local = att.localPreviewPath {
-            shareFileURL = SharePayload(url: URL(fileURLWithPath: local))
-            return
-        }
-        guard let path = att.contentPath else {
-            store.showToast(TownL10n.string("chat_actions_share_unavailable", language: language))
-            return
-        }
-        Task {
-            if let url = await store.fetchAuthenticatedMedia(path: path, forceRefresh: false) {
-                shareFileURL = SharePayload(url: url)
-            } else {
-                store.showToast(TownL10n.string("chat_actions_share_failed", language: language), isError: true)
-            }
+    @ViewBuilder
+    private func attachments(for message: MessageDTO, ink: Color, muted: Color, background: Color) -> some View {
+        if !message.attachments.isEmpty, let workspace = store.attachmentOwner(roomId: roomId, message: message) {
+            MessageAttachmentsView(
+                store: store, workspace: workspace, attachments: message.attachments,
+                ink: ink, muted: muted, tileBackground: background,
+                onOpenLightbox: { lightboxItem = $0 },
+                onShareAttachment: { attachment in
+                    Task {
+                        let bytes = await store.attachmentData(attachment, workspace: workspace)
+                        guard workspace === store.attachmentWorkspace, !Task.isCancelled else { return }
+                        if let bytes {
+                            shareFile = AttachmentContent(attachment: attachment, workspace: workspace, data: bytes)
+                        } else {
+                            store.showToast(TownL10n.string("chat_actions_share_failed", language: language), isError: true)
+                        }
+                    }
+                }
+            )
+            .id(workspace.id)
         }
     }
 
@@ -1510,26 +1696,37 @@ public struct RoomChatView: View {
         #if DEBUG
         if store.debugOpenLightboxOnLaunch {
             store.debugOpenLightboxOnLaunch = false
-            if let imgAtt = messagesWithStream.flatMap(\.attachments).first(where: \.isImage) {
-                let preview = imgAtt.localPreviewPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.flatMap(UIImage.init(data:))
-                lightboxItem = LightboxPayload(attachment: imgAtt, initialImage: preview)
+            if let message = messagesWithStream.first(where: { $0.attachments.contains(where: \.isImage) }),
+               let attachment = message.attachments.first(where: \.isImage),
+               let workspace = store.attachmentOwner(roomId: roomId, message: message) {
+                Task {
+                    guard let data = await store.attachmentData(attachment, workspace: workspace),
+                          workspace === store.attachmentWorkspace else { return }
+                    lightboxItem = AttachmentContent(attachment: attachment, workspace: workspace, data: data)
+                }
             }
         }
         if let targetId = store.debugActionsMessageId {
             store.debugActionsMessageId = nil
-            if let msg = messagesWithStream.first(where: { $0.id == targetId }) {
-                actionTarget = msg
+            if let msg = messagesWithStream.first(where: { $0.id == targetId }),
+               let currentWorkspace = store.currentWorkspace
+            {
+                actionTarget = ScopedWorkspaceTarget(value: msg, workspace: currentWorkspace)
             }
         }
         if let targetId = store.debugRoutineMessageId {
             store.debugRoutineMessageId = nil
-            if let msg = messagesWithStream.first(where: { $0.id == targetId }) {
-                routineTarget = msg
+            if let msg = messagesWithStream.first(where: { $0.id == targetId }),
+               let currentWorkspace = store.currentWorkspace
+            {
+                routineTarget = ScopedWorkspaceTarget(value: msg, workspace: currentWorkspace)
             }
         }
         if store.debugOpenInspectorOnLaunch {
             store.debugOpenInspectorOnLaunch = false
-            showInspector = true
+            if let currentWorkspace = store.currentWorkspace {
+                inspectorWorkspace = currentWorkspace
+            }
         }
         #endif
     }

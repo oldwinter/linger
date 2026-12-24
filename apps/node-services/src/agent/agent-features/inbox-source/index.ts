@@ -4,6 +4,7 @@ export {
   RunWakeDispatcher,
   type RunWakeDispatcherOptions,
 } from "./run-wake-dispatcher.js";
+export { nextWaitingSnapshotTick } from "./types.js";
 export type {
   CanonicalInboxMessage,
   InboxId,
@@ -12,6 +13,7 @@ export type {
   NotificationContextInput,
   NotificationContextMessage,
   RunWakeKind,
+  RunWakeSource,
   RunWakeTarget,
   RunWakeTargetHandle,
   RunWakeTargetRegistrar,

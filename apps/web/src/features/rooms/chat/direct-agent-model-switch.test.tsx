@@ -1,5 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -27,6 +29,10 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { DirectAgentModelSwitch } from "./direct-agent-model-switch";
+import {
+  clearAllModelRecoveryTurnState,
+  isModelSwitchInFlight,
+} from "./model-recovery-lingerx/model-recovery-turn-store";
 
 const runtimeModels = [
   {
@@ -43,12 +49,47 @@ const runtimeModels = [
 
 describe("Direct Agent runtime settings", () => {
   afterEach(() => {
+    cleanup();
     resetLanguageForTest();
+    clearAllModelRecoveryTurnState();
   });
 
   it("hides the entry from another Agent sponsor", () => {
     renderSwitch({ currentActorId: "someone-else" });
     expect(screen.queryByRole("button")).toBeNull();
+  });
+  it("keeps pinning and reselecting the current model local until another choice is confirmed", async () => {
+    const updateTenantAgent = vi.fn(() => ({
+      ...localAgent(),
+      configuration_revision: 5,
+    }));
+    renderSwitch({
+      updateTenantAgent,
+      accountId: "demo-owner",
+      roomId: "demo-room",
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: /5\.4 Sol · Thinking/ }),
+    );
+    const model = await screen.findByRole("combobox", { name: "Agent model" });
+    await waitFor(() => expect(model).toHaveTextContent("5.4 Sol"));
+    fireEvent.click(model);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Pin 5.4 Luna to favorites" }),
+    );
+    fireEvent.click(screen.getByRole("option", { name: /5\.4 Sol/ }));
+    expect(
+      screen.getByRole("combobox", { name: "Agent thinking depth" }),
+    ).toHaveTextContent("Medium");
+    expect(updateTenantAgent).not.toHaveBeenCalled();
+    fireEvent.click(model);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Unpin 5.4 Luna" }),
+    );
+    fireEvent.click(screen.getByRole("option", { name: /5\.4 Luna/ }));
+    expect(updateTenantAgent).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Save Runtime" }));
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
   });
   it("keeps one summary entry and saves only after confirming the full dialog", async () => {
     const updateTenantAgent = vi.fn(({ body }: { body: unknown }) => ({
@@ -1304,17 +1345,75 @@ describe("Direct Agent runtime settings", () => {
       ),
     );
   });
+
+  it("blocks Quick Thinking-Depth PATCH across unmount/remount while a full runtime save holds the scope lock (P1-5)", async () => {
+    let resolveFullSave!: (value: unknown) => void;
+    const updateTenantAgent = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveFullSave = resolve;
+        }),
+    );
+    const scopeKey = "scope-p1-5-dialog-vs-quick-effort";
+    const first = renderSwitch({
+      modelSwitchLockScopeKey: scopeKey,
+      roomId: "room-chat-42",
+      updateTenantAgent,
+    });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "5.4 Sol · Thinking: Medium" }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Runtime settings" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("combobox", { name: "Agent model" }));
+    fireEvent.click(await screen.findByRole("option", { name: /5\.4 Luna/u }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Runtime" }));
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+    expect(isModelSwitchInFlight(scopeKey)).toBe(true);
+
+    // Unmount and remount same scope while full save is still in flight.
+    first.unmount();
+    renderSwitch({
+      modelSwitchLockScopeKey: scopeKey,
+      roomId: "room-chat-42",
+      updateTenantAgent,
+    });
+
+    const effortTrigger = await screen.findByTestId("thinking-effort-trigger");
+    expect(effortTrigger).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(effortTrigger);
+    const highOption = await screen.findByRole("menuitemradio", {
+      name: /High/u,
+    });
+    expect(highOption).toBeDisabled();
+    fireEvent.click(highOption);
+    expect(updateTenantAgent).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFullSave({
+        ...localAgent(),
+        configuration_revision: 5,
+      });
+    });
+    await waitFor(() => expect(isModelSwitchInFlight(scopeKey)).toBe(false));
+  });
 });
 
 function renderSwitch({
+  accountId,
   busy = false,
   currentActorId = "actor-jenny",
+  modelSwitchLockScopeKey,
   registration = localAgent(),
   roomId,
   updateTenantAgent = vi.fn(),
 }: {
+  accountId?: string;
   busy?: boolean;
   currentActorId?: string;
+  modelSwitchLockScopeKey?: string;
   registration?: TeamHubTenantAgent;
   roomId?: string;
   updateTenantAgent?: TestRouteHandler;
@@ -1352,9 +1451,11 @@ function renderSwitch({
         }
       >
         <DirectAgentModelSwitch
+          accountId={accountId}
           busy={busy}
           client={runtime.client}
           currentActorId={currentActorId}
+          modelSwitchLockScopeKey={modelSwitchLockScopeKey}
           registration={registration}
           roomId={roomId}
           tenantId="tenant-northstar"

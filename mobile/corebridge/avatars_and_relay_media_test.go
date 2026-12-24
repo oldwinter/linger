@@ -76,7 +76,7 @@ func TestMediaFetchResolvesRelativeAvatarPathOverRelayWSS(t *testing.T) {
 
 	// Simulate Noise_XK Relay mode where ActiveEndpoint is wss:// while
 	// api.Client tunnels HTTP requests over the E2EE transport using https://mobile.invalid.
-	baseEndpoint := rt.mediaBaseEndpoint("wss://relay.example.test/v1/relay/ws")
+	baseEndpoint := rt.mediaBaseEndpoint(t.Context(), "wss://relay.example.test/v1/relay/ws")
 	if strings.HasPrefix(strings.ToLower(baseEndpoint), "ws") {
 		baseEndpoint = "https://mobile.invalid"
 	}

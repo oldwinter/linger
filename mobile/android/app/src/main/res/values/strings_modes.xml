@@ -5,7 +5,7 @@
     <string name="mode_simple">Simple</string>
     <string name="mode_simple_hint">Focus on chats. Find tools in More.</string>
     <string name="mode_expert">Expert</string>
-    <string name="mode_expert_hint">Keep Live and Library nearby. Find Work in More and filters in Search.</string>
+    <string name="mode_expert_hint">See chat status and context usage, and expand desktop tools.</string>
     <string name="mode_search_filter">Search and filter rooms</string>
     <string name="mode_close_search">Close search</string>
     <string name="mode_workspace_options">Rules, integrations, AI, notifications and labs</string>

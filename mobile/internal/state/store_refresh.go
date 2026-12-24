@@ -9,18 +9,47 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/helpers"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
-func (s *AppStore) beginRefreshAttempt() (*api.Client, uint64, uint64) {
+func (s *AppStore) beginRefreshAttempt(recheck chan struct{}) (*api.Client, uint64, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.client == nil {
+	if s.client == nil || s.biometricLocked || recheck != nil && (s.rechecking != recheck || !s.online) {
 		return nil, s.connGen, 0
 	}
 	s.refreshSeq++
 	return s.client, s.connGen, s.refreshSeq
+}
+
+func identityDenied(err error) bool {
+	if relaytransport.IsPhoneRevokedError(err) {
+		return true
+	}
+	var response *api.APIError
+	return errors.Is(err, api.ErrUnauthorized) || errors.As(err, &response) && response.StatusCode == 403
+}
+
+func (s *AppStore) revokeRefresh(client *api.Client, gen, seq uint64) {
+	var streamCancel context.CancelFunc
+	s.mu.Lock()
+	if s.client == client && s.connGen == gen && seq >= s.appliedRefreshSeq {
+		s.appliedRefreshSeq = seq
+		s.expireWorkspaceLocked()
+		s.sseState = realtime.StateExpired
+		streamCancel = s.streamCancel
+		s.streamCancel = nil
+		s.stream = nil
+	}
+	s.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel()
+	}
+	s.notify()
 }
 
 func (s *AppStore) isRefreshSuperseded(connGen uint64, client *api.Client, seq uint64) bool {
@@ -54,17 +83,70 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 }
 
 func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) error {
-	client, connGen, myRefreshSeq := s.beginRefreshAttempt()
+	return s.refreshHost(ctx, targets, nil)
+}
+
+// A reachability check needs only the identity leg. The stream already
+// schedules a full catch-up, including the per-room routine refreshes.
+func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, recheck chan struct{}) error {
+	client, connGen, myRefreshSeq := s.beginRefreshAttempt(recheck)
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
 
 	me, err := client.GetMe(ctx)
-	if err != nil {
+	if err != nil || strings.TrimSpace(me.Account.ID) == "" {
+		if err == nil {
+			err = api.ErrUnauthorized
+		}
+		if identityDenied(err) {
+			s.revokeRefresh(client, connGen, myRefreshSeq)
+		}
 		return err
 	}
 
+	// Revoke a previous binding as soon as the authenticated account
+	// changes, including when the following tenant request fails or stalls.
+	s.mu.Lock()
+	if s.connGen != connGen || s.client != client || myRefreshSeq < s.appliedRefreshSeq || ctx.Err() != nil {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if h, ok := s.cfg.ActiveHost(); ok && h.AccountID != "" && h.AccountID != me.Account.ID {
+		s.appliedRefreshSeq = myRefreshSeq
+		s.expireWorkspaceLocked()
+	}
+	s.mu.Unlock()
+
 	tenants, tenantErr := client.ListTenants(ctx)
+	if identityDenied(tenantErr) {
+		// Loss of tenant access is an authoritative directory update for
+		// a previously verified session. It is not proof of a tenantless
+		// workspace. Hide its data and leave the original database intact.
+		accessErr := tenantErr
+		s.mu.Lock()
+		if s.connGen != connGen || s.client != client || myRefreshSeq < s.appliedRefreshSeq {
+			s.mu.Unlock()
+			return context.Canceled
+		}
+		if !errors.Is(tenantErr, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(tenantErr) && s.workspaceScope != "" {
+			_, _ = s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, "")
+		}
+		s.appliedRefreshSeq = myRefreshSeq
+		s.expireWorkspaceLocked()
+		if relaytransport.IsPhoneRevokedError(tenantErr) {
+			s.sseState = realtime.StateExpired
+		}
+		streamCancel := s.streamCancel
+		s.streamCancel = nil
+		s.stream = nil
+		s.mu.Unlock()
+		if streamCancel != nil {
+			streamCancel()
+		}
+		s.notify()
+		return accessErr
+	}
 	tenantID := ""
 	if len(tenants) > 0 {
 		tenantID = tenants[0].ID
@@ -79,11 +161,40 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 
 	var compStatus *api.CompanionStatus
 	if client.Mode() == api.AuthModeCompanion {
-		if st, stErr := client.GetCompanionStatus(ctx); stErr == nil {
+		st, stErr := client.GetCompanionStatus(ctx)
+		if identityDenied(stErr) {
+			s.revokeRefresh(client, connGen, myRefreshSeq)
+			return stErr
+		}
+		if stErr == nil {
 			compStatus = &st
+			s.mu.Lock()
+			h, ok := s.cfg.ActiveHost()
+			if ok && h.DeviceID != "" && st.HostID != "" && h.Mode == config.HostModeCompanion && st.HostID != h.ID && s.connGen == connGen && s.client == client && myRefreshSeq >= s.appliedRefreshSeq {
+				s.appliedRefreshSeq = myRefreshSeq
+				s.expireWorkspaceLocked()
+				s.mu.Unlock()
+				s.notify()
+				return api.ErrUnauthorized
+			}
+			s.mu.Unlock()
 		}
 	}
-
+	if s.isRefreshSuperseded(connGen, client, myRefreshSeq) {
+		return nil
+	}
+	if err := s.bindWorkspace(ctx, client, connGen, myRefreshSeq, &me, tenantID); err != nil {
+		return err
+	}
+	session := s.OutboxSession()
+	if !session.Verified || session.Client != client {
+		return context.Canceled
+	}
+	if recheck != nil {
+		return nil
+	}
+	ctx, cancel := session.Bind(ctx)
+	defer cancel()
 	var rooms []api.RoomListItem
 	var activeRuns []api.RoomRunStatus
 	var runningTasks []api.TenantRunningTask
@@ -122,6 +233,19 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	currentRoomID := strings.TrimSpace(s.roomBodies.current)
 	s.mu.RUnlock()
 
+	var revokedMu sync.Mutex
+	var revokedErr error
+	noteRevoked := func(err error) {
+		if !relaytransport.IsPhoneRevokedError(err) {
+			return
+		}
+		revokedMu.Lock()
+		if revokedErr == nil {
+			revokedErr = err
+		}
+		revokedMu.Unlock()
+	}
+
 	if tenantID != "" {
 		const maxRefreshConcurrency = 6
 		sem := make(chan struct{}, maxRefreshConcurrency)
@@ -147,6 +271,8 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 				needsYouDecisions, snoozedDecisions = partitionNeedsYouDecisions(ny.Decisions)
 				waitingWorkItems, snoozedWorkItems = partitionNeedsYouWorkItems(ny.WaitingWorkItems)
 				blockedTerminals, snoozedTerminals = partitionNeedsYouTerminals(ny.HerdrTerminals)
+			} else {
+				noteRevoked(nyErr)
 			}
 		})
 		runBounded(func() {
@@ -156,6 +282,8 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 				directoryComplete = !rp.Page.HasMore && (rp.Page.NextCursor == nil || *rp.Page.NextCursor == "")
 			} else if routineAccessLost(rErr) {
 				roomsLoaded, directoryComplete = true, true
+			} else {
+				noteRevoked(rErr)
 			}
 		})
 		runBounded(func() {
@@ -195,17 +323,22 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 							}
 						}
 					} else {
+						noteRevoked(rsErr)
 						failedRunStatusRooms[rid] = true
 					}
 				}
 				for _, r := range runsByID {
 					activeRuns = append(activeRuns, r)
 				}
+			} else {
+				noteRevoked(aErr)
 			}
 		})
 		runBounded(func() {
 			if ap, aErr := client.ListActors(ctx, tenantID, 100, ""); aErr == nil {
 				actors = ap.Items
+			} else {
+				noteRevoked(aErr)
 			}
 		})
 		runBounded(func() {
@@ -223,27 +356,38 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 				agents = ag.Items
 				allAgents = ag.Items
 				agentsLoaded = true
+			} else {
+				noteRevoked(aErr)
+				noteRevoked(fallbackErr)
 			}
 		})
 		runBounded(func() {
 			if av, aErr := client.ListTenantAgentAvailability(ctx, tenantID); aErr == nil {
 				avail = av
+			} else {
+				noteRevoked(aErr)
 			}
 		})
 		runBounded(func() {
 			if sk, sErr := client.ListSkillManifests(ctx, tenantID); sErr == nil {
 				skills = sk.Items
+			} else {
+				noteRevoked(sErr)
 			}
 		})
 		runBounded(func() {
 			if wp, wErr := client.ListWorkItems(ctx, tenantID, "", 50, ""); wErr == nil {
 				workItems = wp.Items
 				workItemsLoaded = true
+			} else {
+				noteRevoked(wErr)
 			}
 		})
 		runBounded(func() {
 			if np, nErr := client.ListPocketNotes(ctx, tenantID, 14, ""); nErr == nil {
 				notes = np.Items
+			} else {
+				noteRevoked(nErr)
 			}
 		})
 		runBounded(func() {
@@ -252,17 +396,25 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 				if len(cs) > 0 {
 					if lm, lmErr := client.GetLocalComputerModels(ctx, tenantID, cs[0].ComputerID); lmErr == nil {
 						localModels = &lm
+					} else {
+						noteRevoked(lmErr)
 					}
 					if ms, msErr := client.GetLocalComputerModelSource(ctx, tenantID, cs[0].ComputerID); msErr == nil {
 						modelSource = &ms
+					} else {
+						noteRevoked(msErr)
 					}
 				}
+			} else {
+				noteRevoked(cErr)
 			}
 		})
 		runBounded(func() {
 			if stSnap, stErr := client.GetLiveStudioSnapshot(ctx, tenantID); stErr == nil {
 				studioSnap = cloneStudioSnapshot(&stSnap)
 				studioSyncedAt = time.Now().UTC()
+			} else {
+				noteRevoked(stErr)
 			}
 		})
 		runBounded(func() {
@@ -270,11 +422,15 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 				cp := pwList
 				pinnedList = &cp
 				pinnedSyncedAt = time.Now().UTC()
+			} else {
+				noteRevoked(pwErr)
 			}
 		})
 		runBounded(func() {
 			if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
 				docs = dp.Items
+			} else {
+				noteRevoked(dErr)
 			}
 		})
 		if helperBackend != nil {
@@ -282,6 +438,8 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 				if hs, supported, hErr := helperBackend.ListHelpers(ctx, client, tenantID); hErr == nil && supported {
 					backendHelpers = hs
 					backendHelpersLoaded = true
+				} else {
+					noteRevoked(hErr)
 				}
 			})
 		}
@@ -289,7 +447,14 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	} else {
 		if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
 			docs = dp.Items
+		} else {
+			noteRevoked(dErr)
 		}
+	}
+
+	if revokedErr != nil {
+		s.revokeRefresh(client, connGen, myRefreshSeq)
+		return revokedErr
 	}
 
 	if s.isRefreshSuperseded(connGen, client, myRefreshSeq) {
@@ -297,6 +462,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	}
 
 	// Reconcile membership even on directory or unrelated invalidations.
+
 	if err := s.refreshRoutines(ctx, client, tenantID, rooms, targets, directoryComplete); err != nil {
 		return err
 	}
@@ -324,19 +490,10 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		s.mu.Unlock()
 		return nil
 	}
-	// Pairing may select another profile before it replaces this client.
-	// Only persist the identity for the host bound to this generation.
-	current, err := s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, tenantID)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	if !current {
+	if s.outboxSessionLocked().Generation != session.Generation || ctx.Err() != nil {
 		s.mu.Unlock()
 		return context.Canceled
 	}
-	s.appliedRefreshSeq = myRefreshSeq
-	s.identity = &me
 	s.tenants = tenants
 	if !roomsLoaded && tenantID == s.tenantID {
 		rooms = append([]api.RoomListItem(nil), s.rooms...)
@@ -462,7 +619,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		}
 		if st, err := cs.Stats(ctx); err == nil {
 			s.mu.Lock()
-			if s.connGen == connGen && s.client == client {
+			if s.connGen == connGen && s.client == client && s.cacheStore == cs {
 				s.cacheStats = st
 			}
 			s.mu.Unlock()

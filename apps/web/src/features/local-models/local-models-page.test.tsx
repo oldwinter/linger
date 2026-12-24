@@ -1005,6 +1005,179 @@ describe("LocalModelsPage", () => {
     );
   });
 
+  it("uses the local Trash bridge end to end when the selected Computer is this Desktop", async () => {
+    const trashDeleteModel = vi.fn(
+      async (request: { modelId: string; permanent: boolean }) => ({
+        ok: true as const,
+        data: {
+          modelId: request.modelId,
+          permanent: request.permanent,
+          trashed: !request.permanent,
+          freedBytes: request.permanent ? 123 : 0,
+        },
+      }),
+    );
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        enroll: () => Promise.reject(new Error("not used")),
+        getStatus: () =>
+          Promise.resolve({
+            activeOperations: 0,
+            bridge: "connected",
+            computerId: "computer-lab",
+            runtime: "ready",
+          }),
+        onStatus: () => () => undefined,
+      },
+      localModelsUx: {
+        getModelStorage: async () => ({
+          ok: true as const,
+          data: {
+            modelsDir: "/models",
+            totalBytes: 123,
+            freeBytes: 456,
+            busy: false,
+            relocation: {
+              phase: "preflight" as const,
+              filesTotal: 0,
+              filesCopied: 0,
+              bytesTotal: 0,
+              bytesCopied: 0,
+              speedBps: 0,
+              sameFilesystem: true,
+            },
+          },
+        }),
+        trashDeleteModel,
+      },
+    };
+    const fixture = setup();
+    fixture.runtime.server.on("GET", modelSourcePath, ({ params }) =>
+      Response.json({
+        computer_id: params.computerId,
+        online: true,
+        status: {
+          byok: { configured: false, key_saved: false },
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "localmodels-library/qwen3-coder-30b",
+        },
+        viewer_is_owner: true,
+      }),
+    );
+    await renderPage(fixture, "?computer=computer-lab");
+    await findModels();
+
+    // The relocate shortcut is enabled for this Desktop's own Computer.
+    const shortcut = await screen.findByRole("button", {
+      name: "Move models to another drive",
+    });
+    expect(shortcut).toHaveProperty("disabled", false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+    fireEvent.click(
+      within(
+        screen.getByRole("region", { name: "Qwen3 Coder 30B details" }),
+      ).getByRole("button", { name: "Remove from computer" }),
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: "Remove Qwen3 Coder 30B?",
+    });
+    // Trash by default; ticking permanent switches the payload.
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Move to Trash" }),
+    );
+    await waitFor(() =>
+      expect(trashDeleteModel).toHaveBeenCalledWith({
+        modelId: "qwen3-coder-30b:Q4_K_M",
+        permanent: false,
+      }),
+    );
+    expect(fixture.actions).toEqual([]);
+  });
+
+  it("keeps remote Computers on the remote remove path and disables the local shortcut", async () => {
+    const trashDeleteModel = vi.fn();
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        enroll: () => Promise.reject(new Error("not used")),
+        getStatus: () =>
+          Promise.resolve({
+            activeOperations: 0,
+            bridge: "connected",
+            // This Desktop is computer-mac; the page opens computer-lab.
+            computerId: "computer-mac",
+            runtime: "ready",
+          }),
+        onStatus: () => () => undefined,
+      },
+      localModelsUx: {
+        getModelStorage: async () => ({
+          ok: true as const,
+          data: {
+            modelsDir: "/models",
+            totalBytes: 123,
+            freeBytes: 456,
+            busy: false,
+            relocation: {
+              phase: "preflight" as const,
+              filesTotal: 0,
+              filesCopied: 0,
+              bytesTotal: 0,
+              bytesCopied: 0,
+              speedBps: 0,
+              sameFilesystem: true,
+            },
+          },
+        }),
+        trashDeleteModel,
+      },
+    };
+    const fixture = setup();
+    fixture.runtime.server.on("GET", modelSourcePath, ({ params }) =>
+      Response.json({
+        computer_id: params.computerId,
+        online: true,
+        status: {
+          byok: { configured: false, key_saved: false },
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "localmodels-library/qwen3-coder-30b",
+        },
+        viewer_is_owner: true,
+      }),
+    );
+    await renderPage(fixture, "?computer=computer-lab");
+    await findModels();
+
+    const shortcut = await screen.findByRole("button", {
+      name: "Move models to another drive",
+    });
+    expect(shortcut).toHaveProperty("disabled", true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+    fireEvent.click(
+      within(
+        screen.getByRole("region", { name: "Qwen3 Coder 30B details" }),
+      ).getByRole("button", { name: "Remove from computer" }),
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: "Remove Qwen3 Coder 30B?",
+    });
+    expect(within(dialog).queryByTestId("remove-model-permanent")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(fixture.actions).toEqual([
+        {
+          body: { action: "remove" },
+          computerId: "computer-lab",
+          modelId: "qwen3-coder-30b:Q4_K_M",
+        },
+      ]),
+    );
+    expect(trashDeleteModel).not.toHaveBeenCalled();
+  });
+
   it("lists the Agents of a downloaded model and warns before removing it", async () => {
     const view = labView();
     // TeamHub matches Agents by pi_model, which a model keeps while idle.

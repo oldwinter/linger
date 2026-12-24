@@ -36,6 +36,7 @@ import {
 } from "@/features/auth/desktop-local-account";
 import { DesktopPowerAwakeSettings } from "@/features/local-computer/desktop-power-awake-settings";
 import { DesktopPreventSleep } from "@/features/local-computer/desktop-prevent-sleep";
+import { ChatUxSettingsRow } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-settings-row";
 import { ReplyTelemetrySettingsRow } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-settings-row";
 import { usePrimaryNavPreferences } from "@/features/rooms/primary-navigation/primary-nav-storage";
 import { navigationMessages } from "@/features/rooms/room-navigation.messages";
@@ -236,6 +237,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         <DesktopNotificationsSettings accountId={accountId} embedded />
         <DesktopPowerAwakeSettings />
         <DesktopPreventSleep />
+        <ChatUxSettingsRow />
       </SettingsCard>
       {navCustomizerOpen && !mode?.simple ? (
         <Suspense fallback={null}>

@@ -879,6 +879,71 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
   });
 
   describe("Engine logs panel: scroll threshold, source-switch copy cancel, reset defaults (P0-1, P1-1, P2-1)", () => {
+    it("reveals clipped output once per open and returns focus within Settings", async () => {
+      const getEngineLogs: DesktopLocalModelsUxBridge["getEngineLogs"] =
+        async ({ source = "omlx" } = {}) => ({
+          available: true,
+          redacted: true,
+          lines: [`sample ${source} line`],
+          source,
+          sources: [
+            { available: true, id: "omlx", label: "oMLX" },
+            { available: true, id: "llama-server", label: "llama-server" },
+          ],
+          truncated: false,
+          updatedAt: "2026-12-24T00:00:00Z",
+        });
+      setDesktopLocalModelsUx({ getEngineLogs }, "computer-lab");
+      await renderModelsPage({
+        source: { mode: "local", runtime: "pi" },
+        view: labView(),
+      });
+      const trigger = await screen.findByRole("button", {
+        name: "Engine logs",
+      });
+      const viewport = trigger.closest("main")!.parentElement!;
+      viewport.dataset.testid = "settings-content-viewport";
+      let top = 580;
+      vi.spyOn(
+        HTMLElement.prototype,
+        "getBoundingClientRect",
+      ).mockImplementation(function (this: HTMLElement) {
+        const offset = viewport.scrollTop;
+        if (this === viewport) return new DOMRect(0, 44, 800, 600);
+        if (this === trigger) return new DOMRect(0, 70 - offset, 80, 28);
+        if (this.hasAttribute("data-engine-logs-panel"))
+          return new DOMRect(0, top - offset, 800, 492);
+        if (this.hasAttribute("data-engine-logs-scroller"))
+          return new DOMRect(0, top + 125 - offset, 800, 320);
+        return new DOMRect();
+      });
+
+      trigger.focus();
+      fireEvent.click(trigger);
+      const close = await screen.findByRole("button", { name: "Close" });
+      const log = await screen.findByRole("log");
+      expect(log.getBoundingClientRect().bottom).toBeLessThanOrEqual(644);
+      expect(close).toHaveFocus();
+      viewport.scrollTop = 20;
+      fireEvent.click(screen.getByRole("tab", { name: "llama-server" }));
+      expect(await screen.findByText("sample llama-server line")).toBeVisible();
+      expect(viewport.scrollTop).toBe(20);
+      viewport.scrollTop = 450;
+      fireEvent.click(close);
+      expect(trigger).toHaveFocus();
+      expect(viewport.scrollTop).toBe(0);
+      expect(trigger.getBoundingClientRect().top).toBeGreaterThanOrEqual(44);
+
+      top = 390;
+      viewport.scrollTop = 0;
+      fireEvent.click(trigger);
+      expect(viewport.scrollTop).toBe(0);
+      fireEvent.click(trigger);
+      top = 800;
+      fireEvent.click(trigger);
+      expect(viewport.scrollTop).toBeGreaterThan(500);
+    });
+
     it("unlocks auto-scroll on a 1-line upward scroll, cancels stale copy promises across source switches, and handles reset defaults", async () => {
       const pendingCopyResolvers: (() => void)[] = [];
       const writeText = vi.fn().mockImplementation(

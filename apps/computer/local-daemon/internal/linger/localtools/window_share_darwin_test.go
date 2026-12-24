@@ -5,6 +5,7 @@ package localtools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -767,10 +768,11 @@ done
 	if closedAfterRelease {
 		t.Fatal("releaseWindowShare on shared session must not close Manager singleton")
 	}
-	// Wait for the fake helper shell to consume stop_task before Manager.Close kills it.
+	// The sorted per-window stops follow stop_task. Wait for the last one
+	// before Manager.Close kills the helper.
 	waitDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(waitDeadline) {
-		if rawNow, readErr := os.ReadFile(logPath); readErr == nil && strings.Contains(string(rawNow), `"stop_task":"task-a"`) {
+		if rawNow, readErr := os.ReadFile(logPath); readErr == nil && strings.Contains(string(rawNow), `"stop":102}`) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -910,32 +912,78 @@ done
 	op.cua = &cuaSession{
 		op:                op,
 		lost:              true,
+		leased:            100,
 		windowShare:       w,
 		windowShareShared: true,
 	}
-	m.recordComputerUseWindow(op, 100, "com.apple.Notes", "Notes", 42)
-	w.watchWindowForTask("task-live", 42, 100, "Notes", "com.apple.Notes")
+	peer := &operation{manager: m, label: "task-peer"}
+	peer.cua = &cuaSession{op: peer, windowShare: m.sharedWindowShare(), windowShareShared: true}
 
-	m.openCuaSession = func(_ context.Context, _ *operation) (*cuaSession, []tool, error) {
-		return &cuaSession{op: op, windowShare: w, windowShareShared: true}, nil, nil
-	}
-	if _, err := op.ensureCua(context.Background()); err != nil {
-		t.Fatalf("ensureCua: %v", err)
-	}
-	// Trigger a second command so any prior stop_task would already be flushed to disk.
-	w.watchWindowForTask("task-live", 43, 100, "Notes", "com.apple.Notes")
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if raw, readErr := os.ReadFile(logPath); readErr == nil && strings.Contains(string(raw), `"watch":43`) {
-			break
+	// Consume exactly the next complete helper command. A previous watch or
+	// an intervening stop must never satisfy the post-replacement check.
+	var offset int
+	watch := func(session *cuaSession, id uint32) {
+		t.Helper()
+		task := session.windowShareTaskID()
+		m.recordComputerUseWindow(session.op, 100, "com.apple.Notes", "Notes", id)
+		session.windowShare.watchWindowForTask(task, id, 100, "Notes", "com.apple.Notes")
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			raw, err := os.ReadFile(logPath)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if len(raw) > offset && raw[len(raw)-1] == '\n' {
+				var cmd struct {
+					TaskID string `json:"task_id"`
+					Watch  uint32 `json:"watch"`
+				}
+				if err := json.Unmarshal(raw[offset:], &cmd); err != nil || cmd.TaskID != task || cmd.Watch != id {
+					t.Fatalf("want watch %d for %s, got %s", id, task, raw[offset:])
+				}
+				t.Logf("helper received watch %d for %s", id, task)
+				offset = len(raw)
+				return
+			}
+			if w.helperPID() == 0 || time.Now().After(deadline) {
+				t.Fatalf("helper missing watch %d for %s, log:\n%s", id, task, raw)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	raw, err := os.ReadFile(logPath)
-	if err != nil {
+	watch(op.cua, 42)
+	watch(peer.cua, 42)
+	pid := w.helperPID()
+
+	m.openCuaSession = func(ctx context.Context, _ *operation) (*cuaSession, []tool, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		return &cuaSession{op: op, windowShare: m.sharedWindowShare(), windowShareShared: true}, nil, nil
+	}
+	previous := op.cua
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := op.ensureCua(ctx); !errors.Is(err, context.Canceled) || op.cua != previous || w.helperPID() != pid {
+		t.Fatalf("canceled open must leave the previous session and helper intact, err = %v", err)
+	}
+	next, err := op.ensureCua(t.Context())
+	if err != nil || next == nil || next == previous || next != op.cua || next.windowShare != w || !next.windowShareShared || next.leased != 100 {
+		t.Fatalf("expected a replacement session with the same watcher and lease, err = %v", err)
+	}
+	watch(next, 43)
+	watch(peer.cua, 44)
+	w.mu.Lock()
+	_, live := w.watchedByTask[op.label][42]
+	_, other := w.watchedByTask[peer.label][42]
+	w.mu.Unlock()
+	if !live || !other || w.helperPID() != pid {
+		t.Fatal("replacement must preserve both tasks' original watches on the same helper")
+	}
+	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), `"stop_task"`) {
-		t.Fatalf("ensureCua replacement on shared watcher must not emit stop_task:\n%s", string(raw))
+	if m.sharedWindowShareIfStarted() != nil || w.helperPID() != 0 {
+		t.Fatal("Manager.Close must release the shared watcher and its helper")
 	}
 }

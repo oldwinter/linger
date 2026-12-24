@@ -79,6 +79,9 @@ export function useRoomAgentStreamingStatus({
     progressVersion,
     runtimePresentationEventsByRunStatusId:
       runtimePresentations.eventsByRunStatusId,
+    synchronized:
+      runStatusCollection.initialSnapshotLoaded ??
+      runStatusCollection.synchronized,
   };
 }
 

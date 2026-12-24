@@ -458,6 +458,7 @@ export function createDesktopLocalVaultsHost(options: {
   const localModelsUx = new LocalModelsUxBridge({
     requestDaemon,
     userDataDir: options.userData,
+    pickDirectory: pickDirectoryCreatable,
   });
 
   return {

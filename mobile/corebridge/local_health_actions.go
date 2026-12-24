@@ -165,7 +165,7 @@ func (r *Runtime) handleOpsLocalHealthOverview(ctx context.Context, payload json
 			Demo:       true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -212,7 +212,7 @@ func (r *Runtime) handleOpsLocalHealthRun(ctx context.Context, payload json.RawM
 			Demo:       true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -290,7 +290,7 @@ func (r *Runtime) handleOpsLocalHealthApply(ctx context.Context, payload json.Ra
 			Demo:       true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -374,7 +374,7 @@ func (r *Runtime) handleOpsLocalHealthRollback(ctx context.Context, payload json
 			Demo:       true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -455,7 +455,7 @@ func (r *Runtime) handleOpsLocalHealthDismiss(ctx context.Context, payload json.
 			Demo:       true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}

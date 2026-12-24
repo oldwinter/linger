@@ -695,9 +695,17 @@ describe("CompanionSettingsPage", () => {
     await waitFor(() => expect(unpublishSpy).toHaveBeenCalledOnce());
 
     // 4. Two-step revoke paired phone
-    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Revoke iPhone 16 Pro · Pairing 7E99-D633",
+      }),
+    );
     expect(revokePhoneSpy).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Confirm revoke" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Confirm revoke for iPhone 16 Pro · Pairing 7E99-D633",
+      }),
+    );
     await waitFor(() => expect(revokePhoneSpy).toHaveBeenCalledOnce());
 
     // 5. Redeem voucher code
@@ -1165,6 +1173,71 @@ describe("CompanionSettingsPage", () => {
     expect(within(dialog).queryByText(expectedBip39Error)).toBeNull();
   });
 
+  it("keeps inline cancel and confirm on the same pairing when duplicate names reorder", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const runtime = createTestTeamHubRuntime();
+      const first = {
+        confirmation_code: "",
+        connected: false,
+        id: "phone-pixel",
+        last_seen_at: "2026-12-21T07:00:00Z",
+        name: "Pixel 9",
+        paired_at: "2026-12-20T07:00:00Z",
+        platform: "android",
+        status: "approved",
+      } as const;
+      const second = { ...first, id: "phone-iphone" };
+      const state = mockCompanionServer(runtime, {
+        phones: [first, second],
+        status: baseStatus(),
+      });
+      const revoke = vi.fn(({ params }: { params: Record<string, string> }) => {
+        state.setPhones(
+          [first, second].filter((phone) => phone.id !== params.phoneId),
+        );
+      });
+      runtime.server.on("DELETE", "/v0/me/phones/{phoneId}", revoke);
+      renderCompanionPage(runtime, { simple: false });
+      const list = await screen.findByRole("list", {
+        name: "Paired mobile devices",
+      });
+      const one = "Pixel 9 · Pairing E1E2-FA32";
+      const two = "Pixel 9 · Pairing C7BD-9CC7";
+      const button = (name: string) =>
+        within(list).getByRole("button", { name });
+      expect(within(list).getAllByText("Paired · offline")).toHaveLength(2);
+      expect(within(list).getByText("Pairing E1E2-FA32")).toBeVisible();
+      expect(within(list).getByText("Pairing C7BD-9CC7")).toBeVisible();
+      for (const phone of [first, second])
+        expect(list.outerHTML).not.toContain(phone.id);
+      const open = button(`Revoke ${two}`);
+      open.focus();
+      fireEvent.click(open);
+      const cancel = button(`Cancel revocation of ${two}`);
+      expect(cancel).toHaveFocus();
+      fireEvent.click(cancel);
+      expect(button(`Revoke ${two}`)).toHaveFocus();
+      fireEvent.click(open);
+      state.setPhones([second, first]);
+      await act(() => vi.advanceTimersByTimeAsync(3_000));
+      const rows = within(list).getAllByRole("listitem");
+      expect(rows[0]).toHaveAccessibleName(two);
+      expect(rows[1]).toHaveAccessibleName(one);
+      expect(button(`Revoke ${one}`)).toBeVisible();
+      expect(revoke).not.toHaveBeenCalled();
+      fireEvent.click(button(`Confirm revoke for ${two}`));
+      await waitFor(() => expect(revoke).toHaveBeenCalledOnce());
+      expect(revoke.mock.calls[0]?.[0].params.phoneId).toBe(second.id);
+      await waitFor(() =>
+        expect(within(list).getAllByRole("listitem")).toHaveLength(1),
+      );
+      expect(button(`Revoke ${one}`)).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps Pair via QR disabled until paired phones load and polls for pending phones automatically", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
@@ -1237,7 +1310,11 @@ describe("CompanionSettingsPage", () => {
       await act(() => vi.advanceTimersByTimeAsync(3_000));
 
       expect(await screen.findByText("Pixel 9")).toBeVisible();
-      expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
+      expect(
+        screen.getByRole("button", {
+          name: "Approve Pixel 9 · Pairing 70DD-1BCA",
+        }),
+      ).toBeVisible();
     } finally {
       vi.useRealTimers();
     }
