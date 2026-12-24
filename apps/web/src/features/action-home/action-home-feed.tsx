@@ -178,7 +178,7 @@ export function ActionHomeFeed({
               >
                 {totalItems}
               </span>
-              <span className="sr-only" role="status">
+              <span className="sr-only">
                 {t(workItemsMessages.itemCount, { count: totalItems })}
               </span>
             </>
