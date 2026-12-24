@@ -52,7 +52,21 @@ public final class LingerAppStore {
     public private(set) var modeSession: ModeSession
 
     // Core snapshots
-    public var core: CoreScopeDTO = CoreScopeDTO()
+    public var core: CoreScopeDTO = CoreScopeDTO() {
+        didSet {
+            if !core.sameWorkspace(as: oldValue) {
+                if core.workspaceVerified != nil || oldValue.workspaceVerified != nil || core.biometricLocked {
+                    retireWorkspaceContent()
+                } else {
+                    invalidateWorkspace()
+                    if !oldValue.biometricLocked { workspaceLease = core.makeWorkspace() }
+                }
+            }
+        }
+    }
+    var workspaceEpoch: UInt64 = 0
+    var workspaceLease: WorkspaceLease? = WorkspaceLease()
+    var roomAttachmentOwners: [String: WorkspaceLease] = [:]
     public var hosts: [HostProfileDTO] = []
     public var coreDiscoveredHosts: [DiscoveredHostDTO] = []
     public var roomsScope: RoomsScopeDTO = RoomsScopeDTO()
@@ -84,7 +98,7 @@ public final class LingerAppStore {
     public var chatNavigationPath: [HubDestination] = []
     var hubGeneration: UInt64 = 0
     private var hostSwitchSequence: UInt64 = 0
-    private var connectingHost = false
+    private(set) var connectingHost = false
     var returnToBotTasks: String?
 
     // Local reads can outlive the network connection, never the reconciled account.
@@ -999,12 +1013,22 @@ public final class LingerAppStore {
     ) async {
         guard !connectingHost else { return }
         let generation = hubGeneration
-        let resp = await bridge.snapshot(scopes: scopes)
-        guard generation == hubGeneration else { return }
+        let epoch = workspaceEpoch
+        let control = scopes.filter { ["core", "hosts", "discovered", "settings", "diagnostics"].contains($0) }
+        let content = scopes.filter { !control.contains($0) }
         var reloadHelpers = false
-        if resp.ok && resp.unchanged != true && resp.rev >= lastSnapshotRev {
+        // Discover cold starts, switches and unlocks without pinning the control
+        // read to the outgoing workspace. Never take business data from it.
+        if !control.isEmpty {
+            let resp = await bridge.snapshot(scopes: control)
+            guard generation == hubGeneration, epoch == workspaceEpoch, !Task.isCancelled,
+                  resp.ok, resp.unchanged != true, resp.rev >= lastSnapshotRev else { return }
             lastSnapshotRev = resp.rev
-            if let decodedCore = resp.decodeScope(CoreScopeDTO.self, forKey: "core") {
+            if control.contains("core") {
+                guard let decodedCore = resp.decodeScope(CoreScopeDTO.self, forKey: "core") else {
+                    retireWorkspaceContent()
+                    return
+                }
                 let prevDemo = core.demoMode
                 let prevRelayPending = core.relayPendingCode
                 let connectionChanged = core.isConnected != decodedCore.isConnected || core.online != decodedCore.online
@@ -1072,6 +1096,7 @@ public final class LingerAppStore {
                     clearWave3TransientChatState()
                     clearWave8VoiceAndCompanionState()
                 }
+                if workspaceLease == nil { workspaceLease = decodedCore.makeWorkspace() }
                 workController.syncScope(scopeKey)
                 helpersController.syncScope(scopeKey)
                 syncWave7ControllersWithCurrentScope()
@@ -1085,22 +1110,26 @@ public final class LingerAppStore {
             if let decodedDiscovered = resp.decodeScope([DiscoveredHostDTO].self, forKey: "discovered") {
                 coreDiscoveredHosts = decodedDiscovered
             }
-            // An extra demo host has no bridge snapshot of its own.
-            if simulatedActiveHostOverride == nil, let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
-                roomsScope = enrichedRoomsScope(decodedRooms)
-            }
-            if simulatedActiveHostOverride == nil, let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
-                liveScope = enrichedLiveScope(decodedLive)
-            }
-            if simulatedActiveHostOverride == nil, let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
-                libraryScope = enrichedLibraryScope(decodedLibrary)
-            }
             if let decodedSettings = resp.decodeScope(SettingsScopeDTO.self, forKey: "settings") {
                 let existingDevices = settingsScope.companionDevices
                 settingsScope = decodedSettings
                 if settingsScope.companionDevices.isEmpty && !simulatedExtraHosts.isEmpty {
                     settingsScope.companionDevices = existingDevices
                 }
+            }
+        }
+        if !content.isEmpty, simulatedActiveHostOverride == nil, let workspace = currentWorkspace,
+           let resp = await readWorkspace(content, workspace: workspace),
+           workspace === currentWorkspace, resp.rev >= lastSnapshotRev {
+            lastSnapshotRev = resp.rev
+            if let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
+                roomsScope = enrichedRoomsScope(decodedRooms)
+            }
+            if let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
+                liveScope = enrichedLiveScope(decodedLive)
+            }
+            if let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
+                libraryScope = enrichedLibraryScope(decodedLibrary)
             }
         }
         if reloadHelpers, generation == hubLoadGeneration {
@@ -1885,12 +1914,12 @@ public final class LingerAppStore {
 
     public func handleScenePhase(_ phase: ScenePhase) async {
         let shouldAutoUnlock = lockController.handleScenePhase(phase)
-        if lockController.isLocked { helpersController.invalidateReads() }
+        if lockController.isLocked {
+            helpersController.invalidateReads()
+            core.biometricLocked = true
+        }
         switch phase {
         case .background:
-            if lockController.isLocked {
-                core.biometricLocked = true
-            }
             _ = await bridge.dispatch(
                 type: "lifecycle.setSuspended",
                 payload: .object(["suspended": .bool(true)])
@@ -1918,6 +1947,7 @@ public final class LingerAppStore {
                 type: "lifecycle.setBiometricLocked",
                 payload: .object(["locked": .bool(false)])
             )
+            await refreshAllScopes(scopes: ["core"])
             await flushDeepLinksIfReady()
             flushDeferredNotificationIfReady()
             drainPendingShareHandoffIfUnlocked()
@@ -1938,6 +1968,7 @@ public final class LingerAppStore {
             type: "lifecycle.setBiometricLocked",
             payload: .object(["locked": .bool(false)])
         )
+        await refreshAllScopes(scopes: ["core"])
         await flushDeepLinksIfReady()
     }
 
@@ -2081,7 +2112,7 @@ public final class LingerAppStore {
             type: "i18n.format",
             payload: .object(["key": .string("app.name")])
         )
-        let snap = await bridge.snapshot(scopes: ["core", "rooms", "live", "library", "settings"])
+        let snap = await bridge.snapshot(scopes: ["core", "settings"])
         let after = await bridge.diagnostics()
         diagnostics = after
 

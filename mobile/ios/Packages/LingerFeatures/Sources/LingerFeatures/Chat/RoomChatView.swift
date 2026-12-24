@@ -28,8 +28,9 @@ public struct RoomChatView: View {
     @State private var excerptTarget: MessageDTO?
     @State private var forwardTarget: MessageDTO?
     @State private var routineTarget: MessageDTO?
-    @State private var lightboxItem: LightboxPayload?
-    @State private var shareFileURL: SharePayload?
+    @State private var lightboxItem: AttachmentContent?
+    @State private var shareFile: AttachmentContent?
+    @State private var pickerWorkspace: WorkspaceLease?
     @State private var showAttachSheet = false
     @State private var showPhotoPicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -46,15 +47,9 @@ public struct RoomChatView: View {
     @State private var htmlPreviewTarget: HtmlPreviewTarget?
     @State private var saveSnippetTarget: MessageDTO?
 
-    private struct LightboxPayload: Identifiable {
-        let id = UUID()
-        let attachment: MessageAttachmentDTO
-        let initialImage: UIImage?
-    }
-
-    private struct SharePayload: Identifiable {
-        let id = UUID()
-        let url: URL
+    private struct RoomLoad: Equatable {
+        let room: String
+        let workspace: UUID?
     }
 
     public init(
@@ -140,6 +135,8 @@ public struct RoomChatView: View {
     }
 
     public var body: some View {
+        let workspace = store.attachmentWorkspace
+        let currentWorkspace = store.currentWorkspace
         VStack(spacing: 0) {
             chatHeader
             if !store.effectiveOnline {
@@ -159,7 +156,10 @@ public struct RoomChatView: View {
                         store.openRunWatchFromChat(roomId: roomId, runId: bannerRun.id)
                     },
                     onResume: {
-                        Task { await store.resumeInterruptedRun(roomId: roomId, runId: bannerRun.id) }
+                        Task {
+                            guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                            await store.resumeInterruptedRun(roomId: roomId, runId: bannerRun.id)
+                        }
                     }
                 )
             } else if store.isStreamingOrRunning(roomId: roomId) {
@@ -197,30 +197,42 @@ public struct RoomChatView: View {
                     replyTarget: replyTarget,
                     isStreaming: store.isStreamingOrRunning(roomId: roomId),
                     draft: $draftText,
-                    onDraftChange: { store.updateDraft(roomId: roomId, text: $0) },
+                    onDraftChange: {
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        store.updateDraft(roomId: roomId, text: $0)
+                    },
                     onClearReply: { replyTarget = nil },
-                    onOpenAttach: { showAttachSheet = true },
+                    onOpenAttach: {
+                        pickerWorkspace = workspace
+                        showAttachSheet = true
+                    },
                     onOpenSkillPicker: { q in
                         skillPickerInitialQuery = q
                         showSkillPicker = true
                     },
                     onCancelOrRemoveUpload: { localId in
-                        Task { await store.cancelOrRemoveUpload(roomId: roomId, localId: localId) }
+                        Task {
+                            guard let workspace, workspace === store.attachmentWorkspace else { return }
+                            await store.cancelOrRemoveUpload(roomId: roomId, localId: localId)
+                        }
                     },
                     onRetryUpload: { localId in
-                        Task { await store.retryUpload(roomId: roomId, localId: localId) }
+                        Task {
+                            guard let workspace, workspace === store.attachmentWorkspace else { return }
+                            await store.retryUpload(roomId: roomId, localId: localId)
+                        }
                     },
                     onSend: {
-                        let epoch = store.hubGeneration
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         let textToSend = draftText
                         let replyId = replyTarget?.id
                         draftText = ""
                         replyTarget = nil
                         scrollState.jumpToLatest()
                         Task {
-                            guard epoch == store.hubGeneration else { return }
+                            guard currentWorkspace === store.currentWorkspace else { return }
                             await store.sendMessage(roomId: roomId, text: textToSend, replyToId: replyId)
-                            guard epoch == store.hubGeneration else { return }
+                            guard currentWorkspace === store.currentWorkspace else { return }
                             draftText = store.draftText(for: roomId)
                         }
                     },
@@ -255,18 +267,32 @@ public struct RoomChatView: View {
                 draftText = latest
             }
         }
-        .task(id: roomId) {
+        .task(id: RoomLoad(room: roomId, workspace: currentWorkspace?.id)) {
             draftText = store.draftText(for: roomId)
+            guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
             await store.refreshRoomDetail(roomId: roomId, loadFromServer: false)
+            guard currentWorkspace === store.currentWorkspace, !Task.isCancelled else { return }
             await store.refreshPinnedMessages(roomId: roomId)
+            guard currentWorkspace === store.currentWorkspace, !Task.isCancelled else { return }
             applyDebugChatLaunchHooks()
+        }
+        .onChange(of: workspace?.id) { _, _ in
+            lightboxItem = nil
+            shareFile = nil
+            pickerWorkspace = nil
+            showAttachSheet = false
+            showPhotoPicker = false
+            selectedPhotoItem = nil
+            showDocumentPicker = false
         }
         .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
         .onChange(of: selectedPhotoItem) { _, newItem in
-            guard let newItem else { return }
+            guard let newItem, let pickerWorkspace, pickerWorkspace === store.attachmentWorkspace else { return }
             selectedPhotoItem = nil
             Task {
-                if let data = try? await newItem.loadTransferable(type: Data.self) {
+                let data = try? await newItem.loadTransferable(type: Data.self)
+                guard pickerWorkspace === store.attachmentWorkspace else { return }
+                if let data {
                     let filename = "photo-\(Int(Date().timeIntervalSince1970)).jpg"
                     await store.stageAndUploadAttachment(
                         roomId: roomId,
@@ -280,8 +306,9 @@ public struct RoomChatView: View {
             }
         }
         .sheet(isPresented: $showDocumentPicker) {
-            DocumentPickerSheet { data, filename, mime in
+            DocumentPickerSheet { [pickerWorkspace] data, filename, mime in
                 Task {
+                    guard let pickerWorkspace, pickerWorkspace === store.attachmentWorkspace else { return }
                     await store.stageAndUploadAttachment(
                         roomId: roomId,
                         data: data,
@@ -451,20 +478,19 @@ public struct RoomChatView: View {
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
         }
-        .fullScreenCover(item: $lightboxItem) { payload in
-            ImageLightboxView(
-                attachment: payload.attachment,
-                initialImage: payload.initialImage,
-                fetchMedia: { path, force in await store.fetchAuthenticatedMedia(path: path, forceRefresh: force) },
-                onSavedToast: {
+        .fullScreenCover(item: $lightboxItem) { content in
+            if content.workspace === store.attachmentWorkspace {
+                ImageLightboxView(store: store, content: content) {
                     store.showToast(TownL10n.string("ios_lightbox_saved_toast", language: language))
                 }
-            )
-            .environment(\.townColors, colors)
-            .environment(\.townLanguage, language)
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+            }
         }
-        .sheet(item: $shareFileURL) { payload in
-            ActivityShareSheet(items: [payload.url])
+        .sheet(item: $shareFile) { content in
+            if content.workspace === store.attachmentWorkspace {
+                ActivityShareSheet(content: content)
+            }
         }
         .sheet(item: $htmlPreviewTarget) { target in
             SandboxedHTMLPreviewSheet(target: target) {
@@ -964,8 +990,11 @@ public struct RoomChatView: View {
             Spacer()
             Button {
                 let anchorId = firstMessageId
+                guard let workspace = store.currentWorkspace else { return }
                 Task {
+                    guard workspace === store.currentWorkspace else { return }
                     await store.loadEarlierMessages(roomId: roomId)
+                    guard workspace === store.currentWorkspace else { return }
                     if let anchorId {
                         // Keep viewport anchored at the previously topmost message after prepending older history.
                         proxy.scrollTo(anchorId, anchor: .top)
@@ -1103,17 +1132,7 @@ public struct RoomChatView: View {
                         }
                     )
                 }
-                if !message.attachments.isEmpty {
-                    MessageAttachmentsView(
-                        attachments: message.attachments,
-                        ink: colors.ink,
-                        muted: colors.inkMuted,
-                        tileBackground: colors.muted,
-                        fetchMedia: { path, force in await store.fetchAuthenticatedMedia(path: path, forceRefresh: force) },
-                        onOpenLightbox: { att, img in lightboxItem = LightboxPayload(attachment: att, initialImage: img) },
-                        onShareAttachment: { att in shareAttachment(att) }
-                    )
-                }
+                attachments(for: message, ink: colors.ink, muted: colors.inkMuted, background: colors.muted)
                 MessageDecisionSurfacesView(
                     message: message,
                     onOpenMailCanvas: { docId in Task { await store.openMailCanvas(documentId: docId) } },
@@ -1167,17 +1186,7 @@ public struct RoomChatView: View {
                             }
                         )
                     }
-                    if !message.attachments.isEmpty {
-                        MessageAttachmentsView(
-                            attachments: message.attachments,
-                            ink: bubbleInk,
-                            muted: bubbleInk.opacity(0.78),
-                            tileBackground: bubbleInk.opacity(0.12),
-                            fetchMedia: { path, force in await store.fetchAuthenticatedMedia(path: path, forceRefresh: force) },
-                            onOpenLightbox: { att, img in lightboxItem = LightboxPayload(attachment: att, initialImage: img) },
-                            onShareAttachment: { att in shareAttachment(att) }
-                        )
-                    }
+                    attachments(for: message, ink: bubbleInk, muted: bubbleInk.opacity(0.78), background: bubbleInk.opacity(0.12))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -1194,7 +1203,11 @@ public struct RoomChatView: View {
 
                 if message.sendFailed {
                     Button {
-                        Task { await store.retryFailedMessage(roomId: roomId, message: message) }
+                        guard let workspace = store.currentWorkspace else { return }
+                        Task {
+                            guard workspace === store.currentWorkspace else { return }
+                            await store.retryFailedMessage(roomId: roomId, message: message)
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             TownIcon(.townAlert, size: 12, tint: colors.danger)
@@ -1253,8 +1266,9 @@ public struct RoomChatView: View {
                     scopedDrafts: store.isolation.scopedDrafts,
                     draftRevision: store.draftRevision,
                     loadConnections: { await store.fetchExternalConnections() },
-                    fetchScreenshot: { decisionId, force in
-                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force)
+                    screenshotWorkspace: store.attachmentOwner(roomId: roomId, message: message),
+                    fetchScreenshot: { decisionId, force, workspace in
+                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force, workspace: workspace)
                     },
                     onVerifyDelivery: {
                         store.showToast(TownL10n.string("ios_draft_verify_delivery_toast", language: language))
@@ -1491,21 +1505,26 @@ public struct RoomChatView: View {
 
     // MARK: - Helpers
 
-    private func shareAttachment(_ att: MessageAttachmentDTO) {
-        if let local = att.localPreviewPath {
-            shareFileURL = SharePayload(url: URL(fileURLWithPath: local))
-            return
-        }
-        guard let path = att.contentPath else {
-            store.showToast(TownL10n.string("chat_actions_share_unavailable", language: language))
-            return
-        }
-        Task {
-            if let url = await store.fetchAuthenticatedMedia(path: path, forceRefresh: false) {
-                shareFileURL = SharePayload(url: url)
-            } else {
-                store.showToast(TownL10n.string("chat_actions_share_failed", language: language), isError: true)
-            }
+    @ViewBuilder
+    private func attachments(for message: MessageDTO, ink: Color, muted: Color, background: Color) -> some View {
+        if !message.attachments.isEmpty, let workspace = store.attachmentOwner(roomId: roomId, message: message) {
+            MessageAttachmentsView(
+                store: store, workspace: workspace, attachments: message.attachments,
+                ink: ink, muted: muted, tileBackground: background,
+                onOpenLightbox: { lightboxItem = $0 },
+                onShareAttachment: { attachment in
+                    Task {
+                        let bytes = await store.attachmentData(attachment, workspace: workspace)
+                        guard workspace === store.attachmentWorkspace, !Task.isCancelled else { return }
+                        if let bytes {
+                            shareFile = AttachmentContent(attachment: attachment, workspace: workspace, data: bytes)
+                        } else {
+                            store.showToast(TownL10n.string("chat_actions_share_failed", language: language), isError: true)
+                        }
+                    }
+                }
+            )
+            .id(workspace.id)
         }
     }
 
@@ -1513,9 +1532,14 @@ public struct RoomChatView: View {
         #if DEBUG
         if store.debugOpenLightboxOnLaunch {
             store.debugOpenLightboxOnLaunch = false
-            if let imgAtt = messagesWithStream.flatMap(\.attachments).first(where: \.isImage) {
-                let preview = imgAtt.localPreviewPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.flatMap(UIImage.init(data:))
-                lightboxItem = LightboxPayload(attachment: imgAtt, initialImage: preview)
+            if let message = messagesWithStream.first(where: { $0.attachments.contains(where: \.isImage) }),
+               let attachment = message.attachments.first(where: \.isImage),
+               let workspace = store.attachmentOwner(roomId: roomId, message: message) {
+                Task {
+                    guard let data = await store.attachmentData(attachment, workspace: workspace),
+                          workspace === store.attachmentWorkspace else { return }
+                    lightboxItem = AttachmentContent(attachment: attachment, workspace: workspace, data: data)
+                }
             }
         }
         if let targetId = store.debugActionsMessageId {

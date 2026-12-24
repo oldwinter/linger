@@ -52,11 +52,17 @@ public struct RunWatchView: View {
         store.runWatchSyncingByRunId[runId] == true
     }
 
+    private struct RunRead: Equatable {
+        let runId: String
+        let workspace: UUID?
+    }
+
     private var isBusy: Bool {
         store.runWatchBusyByRunId[runId] == true
     }
 
     public var body: some View {
+        let workspace = store.currentWorkspace
         let currentModel = model
         let visibleActivities = RunPresentationFold.filter(currentModel.activities, by: activityFilter)
         let agentName = (runMeta?.agent.displayName.isEmpty == false)
@@ -109,7 +115,7 @@ public struct RunWatchView: View {
                         icon: .townRefresh,
                         accessibilityLabel: TownL10n.string("runwatch_sync_a11y", language: language)
                     ) {
-                        Task { await store.syncRunPresentation(roomId: roomId, runId: runId) }
+                        store.queueRunPresentation(roomId: roomId, runId: runId)
                     }
                 }
             }
@@ -188,7 +194,10 @@ public struct RunWatchView: View {
                                 leadingIcon: .townPlay,
                                 loading: isBusy
                             ) {
-                                Task { await store.resumeInterruptedRun(roomId: roomId, runId: runId) }
+                                Task {
+                                    guard let workspace, workspace === store.currentWorkspace else { return }
+                                    await store.resumeInterruptedRun(roomId: roomId, runId: runId)
+                                }
                             }
                         }
 
@@ -197,7 +206,10 @@ public struct RunWatchView: View {
                                 label: TownL10n.string("runwatch_redeliver", language: language),
                                 loading: isBusy
                             ) {
-                                Task { await store.redeliverRunInputs(roomId: roomId, runId: runId) }
+                                Task {
+                                    guard let workspace, workspace === store.currentWorkspace else { return }
+                                    await store.redeliverRunInputs(roomId: roomId, runId: runId)
+                                }
                             }
                         }
                     }
@@ -282,13 +294,15 @@ public struct RunWatchView: View {
         }
         .background(colors.canvasFlush.ignoresSafeArea())
         .navigationBarHidden(true)
-        .task(id: runId) {
+        .task(id: RunRead(runId: runId, workspace: workspace?.id)) {
+            guard let workspace, workspace === store.currentWorkspace else { return }
             await store.syncRunPresentation(roomId: roomId, runId: runId)
             while !Task.isCancelled && model.isLive {
                 now = Date()
                 try? await Task.sleep(for: .seconds(1))
             }
         }
+        .onChange(of: workspace?.id) { _, _ in showStopConfirm = false }
         .sheet(isPresented: $showStopConfirm) {
             TownConfirmSheet(
                 title: TownL10n.string("runwatch_stop_title", language: language),
@@ -299,7 +313,10 @@ public struct RunWatchView: View {
                 onCancel: { showStopConfirm = false },
                 onConfirm: {
                     showStopConfirm = false
-                    Task { await store.cancelRun(roomId: roomId, runId: runId) }
+                    Task {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        await store.cancelRun(roomId: roomId, runId: runId)
+                    }
                 }
             )
             .environment(\.townColors, colors)

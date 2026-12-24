@@ -285,19 +285,10 @@ extension LingerAppStore {
         return decoded.connections
     }
 
-    public func fetchDecisionScreenshot(decisionId: String, forceRefresh: Bool = false) async -> URL? {
+    func fetchDecisionScreenshot(decisionId: String, forceRefresh: Bool, workspace: WorkspaceLease) async -> Data? {
         guard !decisionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        let resp = await bridge.dispatch(
-            type: "decisions.screenshot",
-            payload: .object([
-                "decision_id": .string(decisionId),
-                "force_refresh": .bool(forceRefresh),
-            ])
-        )
-        guard resp.ok, let res = try? resp.data?.decode(MediaFetchResultDTO.self), !res.path.isEmpty else {
-            return nil
-        }
-        return URL(fileURLWithPath: res.path)
+        return await mediaData(type: "decisions.screenshot", key: "decision_id", value: decisionId,
+                               workspace: workspace, forceRefresh: forceRefresh)
     }
 
     // MARK: - Mail Canvas Actions (mail.get / mail.send / mail.decline)

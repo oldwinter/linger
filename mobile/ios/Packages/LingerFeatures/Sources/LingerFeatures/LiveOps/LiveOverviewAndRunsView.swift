@@ -686,8 +686,9 @@ public struct LiveNeedsYouView: View {
                                     scopedDrafts: store.isolation.scopedDrafts,
                                     draftRevision: store.draftRevision,
                                     loadConnections: { await store.fetchExternalConnections() },
-                                    fetchScreenshot: { decisionId, force in
-                                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force)
+                                    screenshotWorkspace: store.attachmentWorkspace,
+                                    fetchScreenshot: { decisionId, force, workspace in
+                                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force, workspace: workspace)
                                     },
                                     onVerifyDelivery: {
                                         store.showToast(TownL10n.string("ios_draft_verify_delivery_toast", language: language))

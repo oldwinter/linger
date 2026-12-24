@@ -82,7 +82,8 @@ extension LingerAppStore {
         roomInspectById.removeAll()
         pinnedMessageIdsByRoom.removeAll()
         mutedRoomIds.removeAll()
-        uploadsByRoom.removeAll()
+        invalidateWorkspace()
+        if core.demoMode { workspaceLease = core.makeWorkspace() }
         streamingMessageByRoom.removeAll()
         demoExtraRooms.removeAll()
         demoLocalSentMessagesByRoom.removeAll()
@@ -177,32 +178,39 @@ extension LingerAppStore {
 
     public func draftText(for roomId: String) -> String {
         _ = draftRevision
+        guard currentWorkspace != nil else { return "" }
         return isolation.scopedDrafts.open(key: draftStorageKey(for: roomId))
     }
 
     public func updateDraft(roomId: String, text: String) {
+        guard let workspace = currentWorkspace else { return }
         let key = draftStorageKey(for: roomId)
         isolation.scopedDrafts.edit(key: key, text: text)
         draftRevision &+= 1
-        let generation = hubGeneration
         Task {
-            guard generation == hubGeneration else { return }
-            _ = await bridge.dispatch(
+            guard workspace === currentWorkspace else { return }
+            _ = await dispatchWorkspace(
                 type: "rooms.setDraft",
-                payload: .object([
-                    "room_id": .string(roomId),
-                    "text": .string(text),
-                ])
+                payload: .object(["room_id": .string(roomId), "text": .string(text)]),
+                workspace: workspace
             )
         }
     }
 
+    private func attachmentStorageKey(for roomId: String) -> String {
+        guard let scope = attachmentWorkspace?.scope else { return draftStorageKey(for: roomId) }
+        return draftKey(target: localKey("workspace", scope), roomId: roomId, hostId: core.activeHost?.id ?? "")
+    }
+
     public func pendingUploads(for roomId: String) -> [ComposerUploadItem] {
         _ = draftRevision
+        guard attachmentWorkspace != nil else { return [] }
         if let inMem = uploadsByRoom[roomId] {
             return inMem
         }
-        let restored = isolation.scopedDrafts.openAttachments(key: draftStorageKey(for: roomId))
+        var restored = isolation.scopedDrafts.openAttachments(key: attachmentStorageKey(for: roomId))
+        // A persisted in-flight upload has no live completion in this workspace.
+        for i in restored.indices where restored[i].status == .uploading { restored[i].status = .failed }
         if !restored.isEmpty {
             uploadsByRoom[roomId] = restored
         }
@@ -210,12 +218,13 @@ extension LingerAppStore {
     }
 
     private func persistUploads(roomId: String, items: [ComposerUploadItem]) {
+        guard attachmentWorkspace != nil else { return }
         if items.isEmpty {
             uploadsByRoom.removeValue(forKey: roomId)
         } else {
             uploadsByRoom[roomId] = items
         }
-        isolation.scopedDrafts.setAttachments(key: draftStorageKey(for: roomId), attachments: items)
+        isolation.scopedDrafts.setAttachments(key: attachmentStorageKey(for: roomId), attachments: items)
         draftRevision &+= 1
     }
 
@@ -232,12 +241,6 @@ extension LingerAppStore {
         }
         if let focusMessageId, !focusMessageId.isEmpty {
             _ = focusCoordinator.requestFocus(roomId: roomId, messageId: focusMessageId)
-        }
-        // Hydrate scoped attachments if persisted from an earlier visit / appearance toggle.
-        let key = draftStorageKey(for: roomId)
-        let savedAttachments = isolation.scopedDrafts.openAttachments(key: key)
-        if !savedAttachments.isEmpty && uploadsByRoom[roomId] == nil {
-            uploadsByRoom[roomId] = savedAttachments
         }
         let loadError = await refreshRoomDetail(roomId: roomId, loadFromServer: true)
         guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
@@ -358,22 +361,27 @@ extension LingerAppStore {
             return nil
         }
 
+        guard let workspace = currentWorkspace else { return nil }
         var loadError: String?
-        if loadFromServer {
-            let response = await bridge.dispatch(
+        if loadFromServer && (workspace.scope == nil || canUseWorkspaceNetwork) {
+            let response = await dispatchWorkspace(
                 type: "rooms.loadMessages",
-                payload: .object(["room_id": .string(roomId), "older": .bool(false)])
+                payload: .object(["room_id": .string(roomId), "older": .bool(false)]),
+                workspace: workspace
             )
-            guard generation == hubGeneration else { return nil }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return nil }
             if !response.ok {
                 loadError = CoreErrorSanitizer.sanitize(response.message)
                     ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
             }
         }
         let scopeKey = "room:\(roomId)"
-        let snap = await bridge.snapshot(scopes: [scopeKey], roomId: roomId, runId: nil, sinceRev: 0)
-        guard generation == hubGeneration else { return nil }
-        if snap.ok, var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey) {
+        guard let snap = await readWorkspace([scopeKey], roomId: roomId, workspace: workspace) else {
+            return loadError ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
+        }
+        guard workspace === currentWorkspace else { return nil }
+        if var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey), detail.roomId == roomId {
+            roomAttachmentOwners[roomId] = workspace
             // Preserve local failed messages so user can retry without them vanishing on refresh.
             if let existing = roomDetailsById[roomId] {
                 let failed = existing.messages.filter(\.sendFailed)
@@ -407,14 +415,16 @@ extension LingerAppStore {
             return generation == hubGeneration
         }
 
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return false }
+        let resp = await dispatchWorkspace(
             type: "rooms.loadMessages",
-            payload: .object(["room_id": .string(roomId), "older": .bool(true)])
+            payload: .object(["room_id": .string(roomId), "older": .bool(true)]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return false }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return false }
         let error = resp.ok ? await refreshRoomDetail(roomId: roomId) :
             CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
-        guard generation == hubGeneration else { return false }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return false }
         if let error {
             showToast(error, isError: true)
             return false
@@ -426,7 +436,7 @@ extension LingerAppStore {
 
     /// Only a known, active conversation in the authenticated scope can opt into the native outbox.
     public func canQueueOfflineMessage(in room: RoomListItemDTO?) -> Bool {
-        guard let room, !core.demoMode, !core.online, !simulatedOfflineOverride,
+        guard let room, currentWorkspace != nil, !core.demoMode, !core.online, !simulatedOfflineOverride,
               !lockController.isLocked, !core.biometricLocked,
               core.phase == "reconnecting" || core.phase == "connected",
               let host = core.activeHost, !host.id.isEmpty,
@@ -440,6 +450,7 @@ extension LingerAppStore {
         text: String,
         replyToId: String? = nil
     ) async {
+        guard let workspace = currentWorkspace else { return }
         let generation = hubGeneration
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentUploads = pendingUploads(for: roomId)
@@ -449,7 +460,15 @@ extension LingerAppStore {
         let uploadIds = readyUploads.compactMap(\.uploadId)
         let draftKey = draftStorageKey(for: roomId)
         let finishSend = isolation.scopedDrafts.beginSending(key: draftKey)
-        persistUploads(roomId: roomId, items: [])
+        // Keep the captured attachments recoverable until this workspace has
+        // accepted the send. A late response must not erase newer selections.
+        func completeSend() {
+            finishSend(true)
+            guard !readyUploads.isEmpty else { return }
+            let sent = Set(readyUploads.map(\.localId))
+            let remaining = pendingUploads(for: roomId).filter { !sent.contains($0.localId) }
+            persistUploads(roomId: roomId, items: remaining)
+        }
         draftRevision &+= 1
 
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
@@ -477,9 +496,9 @@ extension LingerAppStore {
                 createdAt: ISO8601DateFormatter().string(from: Date())
             )
             demoLocalSentMessagesByRoom[roomId, default: []].append(sent)
-            finishSend(true)
+            completeSend()
             await refreshRoomDetail(roomId: roomId)
-            guard generation == hubGeneration else { return }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             startDemoStreamingReply(roomId: roomId, promptText: trimmed)
             return
         }
@@ -496,14 +515,14 @@ extension LingerAppStore {
             payload["upload_ids"] = .array(uploadIds.map { .string($0) })
         }
 
-        let resp = await bridge.dispatch(type: "rooms.sendMessage", payload: .object(payload))
-        guard generation == hubGeneration else { return }
+        let resp = await dispatchWorkspace(type: "rooms.sendMessage", payload: .object(payload), workspace: workspace)
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
-            finishSend(true)
+            completeSend()
             await refreshRoomDetail(roomId: roomId)
-            guard generation == hubGeneration else { return }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             await refreshAllScopes(scopes: ["core", "rooms"])
-            guard generation == hubGeneration else { return }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             if core.demoMode {
                 startDemoStreamingReply(roomId: roomId, promptText: trimmed)
             } else if resp.data?.objectValue?["message"]?.objectValue?["id"]?.stringValue == "" {
@@ -512,7 +531,6 @@ extension LingerAppStore {
             }
         } else {
             finishSend(false)
-            persistUploads(roomId: roomId, items: readyUploads)
             let author = ActorRefDTO(
                 id: core.currentActorId().isEmpty ? "act_alex" : core.currentActorId(),
                 tenantId: core.tenantId ?? "",
@@ -622,6 +640,7 @@ extension LingerAppStore {
         rawFilename: String,
         mediaType: String
     ) async {
+        guard attachmentWorkspace != nil else { return }
         let filename = sanitizeAttachmentFilename(rawFilename)
         guard !data.isEmpty else {
             showToast(TownL10n.string("chat_actions_upload_read_failed", language: languagePreference), isError: true)
@@ -676,24 +695,34 @@ extension LingerAppStore {
     public func cancelOrRemoveUpload(roomId: String, localId: String) async {
         var list = pendingUploads(for: roomId)
         guard let idx = list.firstIndex(where: { $0.localId == localId }) else { return }
+        guard let workspace = attachmentWorkspace else { return }
         let removed = list.remove(at: idx)
         persistUploads(roomId: roomId, items: list)
 
-        if let uploadId = removed.uploadId, !uploadId.isEmpty {
-            _ = await bridge.dispatch(
+        if canUseWorkspaceNetwork, let uploadId = removed.uploadId, !uploadId.isEmpty {
+            _ = await dispatchWorkspace(
                 type: "rooms.cancelUpload",
                 payload: .object([
                     "room_id": .string(roomId),
                     "upload_id": .string(uploadId),
-                ])
+                ]),
+                workspace: workspace
             )
         }
+        guard workspace === attachmentWorkspace else { return }
         try? FileManager.default.removeItem(atPath: removed.stagedPath)
     }
 
     private func performUpload(roomId: String, item: ComposerUploadItem) async {
-        let generation = hubGeneration
-        let resp = await bridge.dispatch(
+        guard let workspace = attachmentWorkspace else { return }
+        guard canUseWorkspaceNetwork else {
+            var list = pendingUploads(for: roomId)
+            guard let idx = list.firstIndex(where: { $0.localId == item.localId }) else { return }
+            list[idx].status = .failed
+            persistUploads(roomId: roomId, items: list)
+            return
+        }
+        let resp = await dispatchWorkspace(
             type: "rooms.uploadAttachment",
             payload: .object([
                 "room_id": .string(roomId),
@@ -701,9 +730,10 @@ extension LingerAppStore {
                 "filename": .string(item.filename),
                 "media_type": .string(item.mediaType),
                 "idempotency_key": .string(item.idempotencyKey),
-            ])
+            ]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return }
+        guard workspace === attachmentWorkspace else { return }
         var list = pendingUploads(for: roomId)
         guard let idx = list.firstIndex(where: { $0.localId == item.localId }) else { return }
         if resp.ok, let decoded = try? resp.data?.decode(UploadAttachmentResponseDTO.self), !decoded.upload.id.isEmpty {
@@ -716,20 +746,6 @@ extension LingerAppStore {
                 ?? TownL10n.string("chat_actions_upload_failed", language: languagePreference)
         }
         persistUploads(roomId: roomId, items: list)
-    }
-
-    public func fetchAuthenticatedMedia(path: String, forceRefresh: Bool = false) async -> URL? {
-        let resp = await bridge.dispatch(
-            type: "media.fetch",
-            payload: .object([
-                "url": .string(path),
-                "force_refresh": .bool(forceRefresh),
-            ])
-        )
-        guard resp.ok, let res = try? resp.data?.decode(MediaFetchResultDTO.self), !res.path.isEmpty else {
-            return nil
-        }
-        return URL(fileURLWithPath: res.path)
     }
 
     // MARK: - Message Actions (Reactions, Pins, Forward, Thread, Automation)
@@ -781,11 +797,13 @@ extension LingerAppStore {
             }
             return
         }
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let resp = await dispatchWorkspace(
             type: "rooms.listPins",
-            payload: .object(["room_id": .string(roomId)])
+            payload: .object(["room_id": .string(roomId)]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok, let decoded = try? resp.data?.decode(ListPinsResponseDTO.self) {
             pinnedMessageIdsByRoom[roomId] = Set(decoded.messages.map(\.id))
         }

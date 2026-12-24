@@ -224,7 +224,15 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
     }
 
     public func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
-        let req = ActionRequestDTO(id: id, type: type, payload: payload)
+        await dispatch(type: type, payload: payload, id: id, workspace: nil)
+    }
+
+    public func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        await dispatch(type: type, payload: payload, id: nil, workspace: workspace)
+    }
+
+    private func dispatch(type: String, payload: JSONValue?, id: String?, workspace: WorkspaceLease?) async -> ActionResponseDTO {
+        let req = ActionRequestDTO(id: id, type: type, payload: payload, workspace: workspace)
         guard let reqBytes = try? CoreBridgeCodec.encoder.encode(req) else {
             return ActionResponseDTO(id: id, ok: false, code: "ENCODE_ERROR", message: "Failed to encode action")
         }
@@ -232,6 +240,10 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let raw: (data: Data?, freed: Int) = await withCheckedContinuation { cont in
             ffiQueue.async {
+                guard workspace?.isCurrent != false else {
+                    cont.resume(returning: (nil, 0))
+                    return
+                }
                 var mutableBytes = Array(reqBytes)
                 let buf: LingerBuf = mutableBytes.withUnsafeMutableBufferPointer { rawBuf in
                     let charPtr = rawBuf.baseAddress.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: CChar.self) }
@@ -254,6 +266,7 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
         freedBufferCount += raw.freed
         lastRoundTripMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
 
+        guard workspace?.isCurrent != false else { return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED") }
         guard let respData = raw.data else {
             return ActionResponseDTO(id: id, ok: false, code: "EMPTY_RESPONSE", message: "Empty C ABI response")
         }
@@ -267,7 +280,14 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
     }
 
     public func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO {
-        let req = SnapshotRequestDTO(scopes: scopes, roomId: roomId, runId: runId, sinceRev: sinceRev)
+        await snapshot(SnapshotRequestDTO(scopes: scopes, roomId: roomId, runId: runId, sinceRev: sinceRev), workspace: nil)
+    }
+
+    public func snapshot(scopes: [String], roomId: String?, workspace: WorkspaceLease) async -> SnapshotResponseDTO {
+        await snapshot(SnapshotRequestDTO(scopes: scopes, roomId: roomId, workspace: workspace), workspace: workspace)
+    }
+
+    private func snapshot(_ req: SnapshotRequestDTO, workspace: WorkspaceLease?) async -> SnapshotResponseDTO {
         guard let reqBytes = try? CoreBridgeCodec.encoder.encode(req) else {
             return SnapshotResponseDTO(ok: false, code: "ENCODE_ERROR", message: "Failed to encode snapshot request")
         }
@@ -275,6 +295,10 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let raw: (data: Data?, freed: Int) = await withCheckedContinuation { cont in
             ffiQueue.async {
+                guard workspace?.isCurrent != false else {
+                    cont.resume(returning: (nil, 0))
+                    return
+                }
                 var mutableBytes = Array(reqBytes)
                 let buf: LingerBuf = mutableBytes.withUnsafeMutableBufferPointer { rawBuf in
                     let charPtr = rawBuf.baseAddress.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: CChar.self) }
@@ -297,6 +321,7 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
         freedBufferCount += raw.freed
         lastRoundTripMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
 
+        guard workspace?.isCurrent != false else { return SnapshotResponseDTO(ok: false, code: "WORKSPACE_CHANGED") }
         guard let respData = raw.data else {
             return SnapshotResponseDTO(ok: false, code: "EMPTY_RESPONSE", message: "Empty snapshot response")
         }

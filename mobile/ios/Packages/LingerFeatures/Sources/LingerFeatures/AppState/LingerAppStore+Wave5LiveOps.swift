@@ -236,7 +236,7 @@ extension LingerAppStore {
         if liveNavigationPath.last != dest {
             liveNavigationPath.append(dest)
         }
-        Task { await syncRunPresentation(roomId: roomId, runId: runId) }
+        queueRunPresentation(roomId: roomId, runId: runId)
     }
 
     public func openRunWatchFromChat(roomId: String, runId: String) {
@@ -251,7 +251,7 @@ extension LingerAppStore {
             route = .main(.live)
             liveNavigationPath = [dest]
         }
-        Task { await syncRunPresentation(roomId: roomId, runId: runId) }
+        queueRunPresentation(roomId: roomId, runId: runId)
     }
 
     public func switchRunWatch(roomId: String, newRunId: String) {
@@ -264,7 +264,7 @@ extension LingerAppStore {
         } else {
             liveNavigationPath.append(dest)
         }
-        Task { await syncRunPresentation(roomId: roomId, runId: trimmed) }
+        queueRunPresentation(roomId: roomId, runId: trimmed)
     }
 
     /// Pops the top Live navigation screen, restoring Live Ops with intact filters and scroll anchor.
@@ -401,11 +401,21 @@ extension LingerAppStore {
 
     // MARK: - Run Watch Presentation Sync, Stop, Redeliver & L2 Restart-Resume
 
+    func queueRunPresentation(roomId: String, runId: String) {
+        guard let workspace = currentWorkspace else { return }
+        Task {
+            guard workspace === currentWorkspace else { return }
+            await syncRunPresentation(roomId: roomId, runId: runId)
+        }
+    }
+
     public func syncRunPresentation(roomId: String, runId: String) async {
-        guard !runId.isEmpty else { return }
+        guard !runId.isEmpty, let workspace = currentWorkspace, !Task.isCancelled else { return }
         runWatchSyncingByRunId[runId] = true
         runWatchErrorByRunId.removeValue(forKey: runId)
-        defer { runWatchSyncingByRunId[runId] = false }
+        defer {
+            if workspace === currentWorkspace { runWatchSyncingByRunId[runId] = false }
+        }
 
         if core.demoMode {
             runWatchEventsByRunId[runId] = Wave5DemoFixtures.makeDemoPresentationEvents(
@@ -415,33 +425,39 @@ extension LingerAppStore {
             return
         }
 
-        let resp = await bridge.dispatch(
-            type: "runs.syncPresentation",
-            payload: .object([
-                "room_id": .string(roomId),
-                "run_id": .string(runId),
-            ])
-        )
-        if !resp.ok, let msg = CoreErrorSanitizer.sanitize(resp.message) {
-            runWatchErrorByRunId[runId] = msg
+        if canUseWorkspaceNetwork {
+            let resp = await dispatchWorkspace(
+                type: "runs.syncPresentation",
+                payload: .object([
+                    "room_id": .string(roomId),
+                    "run_id": .string(runId),
+                ]),
+                workspace: workspace
+            )
+            guard workspace === currentWorkspace, !Task.isCancelled else { return }
+            if !resp.ok, let msg = CoreErrorSanitizer.sanitize(resp.message) {
+                runWatchErrorByRunId[runId] = msg
+            }
         }
 
-        let snap = await bridge.snapshot(scopes: ["run:\(runId)", "live"])
-        if snap.ok {
-            if let decoded = snap.decodeScope(RunScopeDTO.self, forKey: "run:\(runId)") {
-                runWatchEventsByRunId[runId] = decoded.events
-            }
-            if let decodedLive = snap.decodeScope(LiveScopeDTO.self, forKey: "live") {
-                liveScope = enrichedLiveScope(decodedLive)
-            }
+        let key = "run:\(runId)"
+        guard let snap = await readWorkspace([key, "live"], workspace: workspace),
+              workspace === currentWorkspace else { return }
+        if let decoded = snap.decodeScope(RunScopeDTO.self, forKey: key), decoded.runId == runId {
+            runWatchEventsByRunId[runId] = decoded.events
+        }
+        if let decodedLive = snap.decodeScope(LiveScopeDTO.self, forKey: "live") {
+            liveScope = enrichedLiveScope(decodedLive)
         }
     }
 
     public func cancelRun(roomId: String, runId: String) async {
-        guard !runId.isEmpty else { return }
+        guard !runId.isEmpty, let workspace = currentWorkspace, canUseWorkspaceNetwork else { return }
         runWatchBusyByRunId[runId] = true
         liveStopRunTarget = nil
-        defer { runWatchBusyByRunId[runId] = false }
+        defer {
+            if workspace === currentWorkspace { runWatchBusyByRunId[runId] = false }
+        }
 
         if core.demoMode {
             demoStoppedRunIds.insert(runId)
@@ -450,16 +466,19 @@ extension LingerAppStore {
             return
         }
 
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "runs.cancel",
             payload: .object([
                 "room_id": .string(roomId),
                 "run_id": .string(runId),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
             await syncRunPresentation(roomId: roomId, runId: runId)
+            guard workspace === currentWorkspace else { return }
             await refreshAllScopes(scopes: ["core", "live", "rooms"])
         } else {
             let msg = CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference)
@@ -469,22 +488,26 @@ extension LingerAppStore {
     }
 
     public func redeliverRunInputs(roomId: String, runId: String) async {
-        guard !runId.isEmpty else { return }
+        guard !runId.isEmpty, let workspace = currentWorkspace, canUseWorkspaceNetwork else { return }
         runWatchBusyByRunId[runId] = true
-        defer { runWatchBusyByRunId[runId] = false }
+        defer {
+            if workspace === currentWorkspace { runWatchBusyByRunId[runId] = false }
+        }
 
         if core.demoMode {
             showToast(TownL10n.string("runwatch_redelivered_toast", language: languagePreference))
             return
         }
 
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "runs.redeliver",
             payload: .object([
                 "room_id": .string(roomId),
                 "run_id": .string(runId),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("runwatch_redelivered_toast", language: languagePreference))
             await syncRunPresentation(roomId: roomId, runId: runId)
@@ -499,11 +522,13 @@ extension LingerAppStore {
     /// `already_active`, `not_resumable`) plus transport failure, switching Run Watch to the resumed run ID.
     @discardableResult
     public func resumeInterruptedRun(roomId: String, runId: String) async -> RunResumeOutcome {
-        guard !runId.isEmpty else {
+        guard !runId.isEmpty, let workspace = currentWorkspace, canUseWorkspaceNetwork else {
             return RunResumeOutcome(kind: .failed)
         }
         runWatchBusyByRunId[runId] = true
-        defer { runWatchBusyByRunId[runId] = false }
+        defer {
+            if workspace === currentWorkspace { runWatchBusyByRunId[runId] = false }
+        }
 
         if core.demoMode {
             if let existing = runStatus(forRunId: runId, roomId: roomId),
@@ -539,14 +564,16 @@ extension LingerAppStore {
             return RunResumeOutcome(kind: .resumed, resumedRunId: newId)
         }
 
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "runs.resume",
             payload: .object([
                 "room_id": .string(roomId),
                 "run_id": .string(runId),
                 "request_id": .string("ios:\(UUID().uuidString)"),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard workspace === currentWorkspace else { return RunResumeOutcome(kind: .failed) }
         let outcome = parseManualResumeOutcome(resp)
         switch outcome.kind {
         case .resumed:
@@ -567,6 +594,7 @@ extension LingerAppStore {
         }
 
         await refreshAllScopes(scopes: ["core", "live", "rooms"])
+        guard workspace === currentWorkspace else { return RunResumeOutcome(kind: .failed) }
         if outcome.shouldSwitchRun, let newId = outcome.resumedRunId {
             switchRunWatch(roomId: roomId, newRunId: newId)
         } else {

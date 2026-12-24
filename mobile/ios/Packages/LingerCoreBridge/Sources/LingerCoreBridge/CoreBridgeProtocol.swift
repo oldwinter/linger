@@ -41,12 +41,25 @@ public protocol CoreBridgeClient: Sendable {
     func start(config: StartConfigDTO) async throws
     func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO
     func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO
+    func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO
+    func snapshot(scopes: [String], roomId: String?, workspace: WorkspaceLease) async -> SnapshotResponseDTO
     func stop() async -> Int32
     func diagnostics() async -> CoreBridgeDiagnostics
     func eventStream() async -> AsyncStream<EventEnvelopeDTO>
 }
 
 public extension CoreBridgeClient {
+    // Legacy clients cannot enforce an ownership stamp. Never silently strip one.
+    func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        guard workspace.isCurrent, workspace.scope == nil else { return ActionResponseDTO(ok: false) }
+        return await dispatch(type: type, payload: payload)
+    }
+
+    func snapshot(scopes: [String], roomId: String?, workspace: WorkspaceLease) async -> SnapshotResponseDTO {
+        guard workspace.isCurrent, workspace.scope == nil else { return SnapshotResponseDTO(ok: false) }
+        return await snapshot(scopes: scopes, roomId: roomId, runId: nil, sinceRev: 0)
+    }
+
     func dispatch(type: String, payload: JSONValue? = nil) async -> ActionResponseDTO {
         await dispatch(type: type, payload: payload, id: nil)
     }

@@ -1,0 +1,142 @@
+import Foundation
+import LingerCoreBridge
+import LingerDomain
+
+extension CoreScopeDTO {
+    func sameWorkspace(as previous: CoreScopeDTO) -> Bool {
+        workspaceScope == previous.workspaceScope && workspaceGeneration == previous.workspaceGeneration
+            && workspaceVerified == previous.workspaceVerified && biometricLocked == previous.biometricLocked
+            && phase == previous.phase && online == previous.online && demoMode == previous.demoMode
+            && activeHost?.id == previous.activeHost?.id && activeHost?.accountId == previous.activeHost?.accountId
+            && activeHost?.tenantId == previous.activeHost?.tenantId && tenantId == previous.tenantId
+            && identity?.account?.id == previous.identity?.account?.id
+    }
+
+    func makeWorkspace() -> WorkspaceLease? {
+        guard !biometricLocked else { return nil }
+        if demoMode { return WorkspaceLease() }
+        if workspaceVerified == nil { return WorkspaceLease() }
+        if workspaceVerified == true {
+            guard let account = identity?.account?.id, !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let tenantId, !tenantId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        }
+        return WorkspaceLease(scope: workspaceScope, generation: workspaceGeneration)
+    }
+}
+
+extension LingerAppStore {
+    func invalidateWorkspace() {
+        workspaceEpoch &+= 1
+        workspaceLease?.invalidate()
+        workspaceLease = nil
+        roomAttachmentOwners.removeAll()
+        uploadsByRoom.removeAll()
+        runWatchEventsByRunId.removeAll()
+        runWatchSyncingByRunId.removeAll()
+        runWatchErrorByRunId.removeAll()
+        runWatchBusyByRunId.removeAll()
+    }
+
+    func dispatchWorkspace(type: String, payload: JSONValue, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        guard workspace === currentWorkspace else { return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED") }
+        let response = await bridge.dispatch(type: type, payload: payload, workspace: workspace)
+        if response.code == "WORKSPACE_CHANGED", workspace === currentWorkspace {
+            retireWorkspaceContent()
+        }
+        return response
+    }
+
+    // A pre-stamp or transitional bridge may ignore the request fields. Verify
+    // the core returned by this same read before projecting any of its contents.
+    func readWorkspace(_ scopes: [String], roomId: String? = nil, workspace: WorkspaceLease) async -> SnapshotResponseDTO? {
+        guard workspace === currentWorkspace, !Task.isCancelled else { return nil }
+        // Old room readers only support a single room scope. Their result never
+        // authorizes live media or a persisted, path-based thumbnail.
+        let needsCore = workspace.scope != nil || roomId == nil
+        let requested = needsCore ? scopes + ["core"] : scopes
+        let snap = await bridge.snapshot(scopes: requested, roomId: roomId, workspace: workspace)
+        guard workspace === currentWorkspace, !Task.isCancelled else { return nil }
+        if snap.code == "WORKSPACE_CHANGED" {
+            retireWorkspaceContent()
+            return nil
+        }
+        guard snap.ok else { return nil }
+        if needsCore {
+            guard let owner = snap.decodeScope(CoreScopeDTO.self, forKey: "core"),
+                  owner.sameWorkspace(as: core) else {
+                retireWorkspaceContent()
+                return nil
+            }
+        }
+        return snap
+    }
+
+    func retireWorkspaceContent() {
+        invalidateWorkspace()
+        roomsScope = RoomsScopeDTO()
+        liveScope = LiveScopeDTO()
+        libraryScope = LibraryScopeDTO()
+        roomDetailsById.removeAll()
+    }
+
+    var currentWorkspace: WorkspaceLease? {
+        guard !connectingHost, !core.biometricLocked, !lockController.isLocked,
+              let lease = workspaceLease, lease.isCurrent else { return nil }
+        if core.demoMode || lease.scope != nil { return lease }
+        guard core.phase == "connected" || core.phase == "reconnecting" else { return nil }
+        return lease
+    }
+
+    var attachmentWorkspace: WorkspaceLease? {
+        guard let lease = currentWorkspace else { return nil }
+        if core.demoMode { return lease }
+        guard let host = core.activeHost, !host.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        // Only the stamped core can vouch for continuity without a live identity.
+        if core.workspaceVerified == false, core.identity == nil { return lease }
+        guard let account = core.identity?.account?.id, !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let tenant = core.tenantId, !tenant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if lease.scope == nil && (!core.isConnected || !effectiveOnline) { return nil }
+        return lease
+    }
+
+    var canUseWorkspaceNetwork: Bool {
+        core.demoMode || (core.workspaceVerified != false && effectiveOnline && core.isConnected)
+    }
+
+    func attachmentOwner(roomId: String, message: MessageDTO) -> WorkspaceLease? {
+        guard let workspace = attachmentWorkspace else { return nil }
+        if core.demoMode { return workspace }
+        guard workspace.scope != nil, roomAttachmentOwners[roomId] === workspace,
+              message.roomId == roomId, !message.tenantId.isEmpty,
+              message.tenantId == (core.tenantId ?? core.activeHost?.tenantId) else { return nil }
+        return workspace
+    }
+
+    /// The bridge owns the authenticated cache. A message-supplied local path is
+    /// never proof of ownership. Only synthetic demo messages have local previews.
+    func attachmentData(_ attachment: MessageAttachmentDTO, workspace: WorkspaceLease, forceRefresh: Bool = false) async -> Data? {
+        guard workspace === attachmentWorkspace, !Task.isCancelled else { return nil }
+        if core.demoMode {
+            guard let path = attachment.localPreviewPath else { return nil }
+            return try? Data(contentsOf: URL(fileURLWithPath: path))
+        }
+        guard workspace.scope != nil, let path = attachment.contentPath else { return nil }
+        return await mediaData(type: "media.fetch", key: "url", value: path, workspace: workspace, forceRefresh: forceRefresh)
+    }
+
+    func mediaData(type: String, key: String, value: String, workspace: WorkspaceLease, forceRefresh: Bool) async -> Data? {
+        guard workspace === attachmentWorkspace, !Task.isCancelled, workspace.scope != nil || core.demoMode else { return nil }
+        let cacheOnly = !canUseWorkspaceNetwork
+        let response = await dispatchWorkspace(
+            type: type,
+            payload: .object([key: .string(value), "force_refresh": .bool(forceRefresh && !cacheOnly)]),
+            workspace: workspace
+        )
+        guard workspace === attachmentWorkspace, !Task.isCancelled, response.ok,
+              let file = try? response.data?.decode(MediaFetchResultDTO.self),
+              !file.path.isEmpty, !cacheOnly || file.cached else { return nil }
+        // Snapshot the bytes while still under the captured owner. A system share
+        // must never reopen a mutable cache URL after another account takes over.
+        return try? Data(contentsOf: URL(fileURLWithPath: file.path))
+    }
+}
