@@ -260,7 +260,7 @@ func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
 		if diag.RTTMs <= 0 && lastRTT > 0 {
 			diag.RTTMs = lastRTT.Milliseconds()
 		}
-		if diag.ActiveTier == "" {
+		if diag.ActiveTier == "" && ep != "" {
 			diag.ActiveTier = relaytransport.RouteRelay
 		}
 		if diag.ActiveEndpoint == "" && ep != "" {

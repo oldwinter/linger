@@ -764,40 +764,56 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 			}
 		}
 	}
+	// Route configuration belongs to the connection, even when /me is
+	// pending. Do not give the caller a workspace session for this operation.
+	s.mu.Lock()
+	before, exists := s.cfg.Host(hostID)
+	if !exists {
+		s.mu.Unlock()
+		return errors.New(i18n.T("state.err.host_not_found"))
+	}
 	ok, err := s.cfg.UpdateHostRelayConfig(hostID, update)
-	if err != nil {
+	if err != nil || !ok {
+		s.mu.Unlock()
+		if err == nil {
+			return errors.New(i18n.T("state.err.host_not_found"))
+		}
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	if !ok {
-		return errors.New(i18n.T("state.err.host_not_found"))
+	s.transientError = ""
+	s.statusMessage = i18n.T("state.toast.host_updated")
+	h, active := s.cfg.ActiveHost()
+	if !active || h.ID != hostID || s.identityHostID != hostID || !s.profileAddedAt.Equal(before.AddedAt) {
+		s.mu.Unlock()
+		s.notify()
+		return nil
 	}
-	if update.HostPublicKey != nil && strings.TrimSpace(*update.HostPublicKey) != "" {
-		if _, err := s.cfg.LoadNoisePrivateKey(hostID); err != nil {
-			if kp, genErr := relaytransport.GenerateKeyPair(); genErr == nil {
-				_ = s.cfg.SaveNoisePrivateKey(hostID, kp.Private)
-			}
-		}
+	client, gen := s.client, s.connGen
+	if before.HostPublicKey != h.HostPublicKey || (client == nil && before.ManualRelayURL != h.ManualRelayURL) {
+		// Never let an old client verify a different computer, or a pending
+		// probe install a client for a withdrawn route.
+		s.selection++
+		s.disconnectLocked() // consumes s.mu, cancels even a pending connect
+		return nil
 	}
-	if session, ah, hasActive := s.sessionWithHostFor(context.Background()); hasActive && ah.ID == hostID && session.Client != nil {
-		client := session.Client
+	s.mu.Unlock()
+	if client != nil {
 		if update.PreferredRoute != nil {
-			client.SetPreferredRoute(ah.EffectivePreferredRoute())
+			client.SetPreferredRoute(h.EffectivePreferredRoute())
 		}
-		if update.RelayURL != nil && client.SetRelayRoutes(ah.ManualRelayURL, ah.EffectiveRelayURLs()) {
-			// Invalidate stale status before the next request or SSE
-			// reconnect selects a remaining route through the dialer.
+		if update.RelayURL != nil && client.SetRelayRoutes(h.ManualRelayURL, h.EffectiveRelayURLs()) {
+			// Closing a Noise session can pause the workspace synchronously.
+			// Only a replacement connection or route supersedes this reset.
 			s.mu.Lock()
-			if s.sameWorkspaceSessionLocked(session) && client.RelayTransport().Session() == nil {
-				s.activeEndpoint, s.activeRouteTier = "", ""
+			if s.connGen == gen && s.client == client && client.RelayTransport().Session() == nil {
+				s.activeVia, s.activeEndpoint, s.activeRouteTier = "", "", ""
 				s.relayEncrypted = false
 				s.routeDiag = relaytransport.RouteDiagnostics{}
 			}
 			s.mu.Unlock()
 		}
 	}
-	s.ClearTransientError()
-	s.SetStatusMessage(i18n.T("state.toast.host_updated"))
 	s.notify()
 	return nil
 }

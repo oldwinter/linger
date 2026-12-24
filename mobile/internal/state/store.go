@@ -572,6 +572,9 @@ func (s *AppStore) Snapshot() Snapshot {
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.client != clientRef {
+		liveDiag = nil
+	}
 	prefs := s.effectivePreferencesLocked()
 	hosts := s.cfg.Hosts()
 	for i := range hosts {
@@ -1211,12 +1214,14 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	connCtx, connCancel := context.WithCancel(ctx)
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s.mu.Lock()
-	if !s.selectionCurrentLocked(ctx) || !s.cfg.PairingComplete(hostID) {
+	current, exists := s.cfg.Host(hostID)
+	if !exists || !current.AddedAt.Equal(profile.AddedAt) || !s.selectionCurrentLocked(ctx) || !s.cfg.PairingComplete(hostID) {
 		s.mu.Unlock()
 		connCancel()
 		sessCancel()
 		return context.Canceled
 	}
+	profile = current
 	if err := s.cfg.SetActiveHost(hostID); err != nil {
 		s.mu.Unlock()
 		connCancel()

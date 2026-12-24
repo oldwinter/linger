@@ -750,7 +750,7 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
-		h := &s.hosts[i]
+		h := s.hosts[i]
 		if h.ID != id {
 			continue
 		}
@@ -758,17 +758,46 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 			h.setManualRelayURL(*update.RelayURL)
 		}
 		if update.HostPublicKey != nil {
-			h.HostPublicKey = publicKey
-			if relayHostID != "" {
-				h.RelayHostID = relayHostID
+			if publicKey != "" {
+				if err := s.ensureNoisePrivateKey(id); err != nil {
+					return false, err
+				}
 			}
+			if h.HostPublicKey != publicKey {
+				// A different computer cannot inherit the old pairing proof.
+				// Leave the original workspace and its pending messages intact.
+				if err := s.ForgetWorkspaceProof(id); err != nil {
+					return false, err
+				}
+				h.AddedAt = time.Now().UTC()
+				h.PhoneID, h.AccountID, h.AccountEmail, h.TenantID = "", "", "", ""
+			}
+			h.HostPublicKey, h.RelayHostID = publicKey, relayHostID
 		}
 		if update.PreferredRoute != nil {
 			h.PreferredRoute = NormalizeRoutePreference(*update.PreferredRoute)
 		}
-		return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		hosts := slices.Clone(s.hosts)
+		hosts[i] = h
+		if err := s.prefs.Set(prefsHostsKey, hosts); err != nil {
+			return false, err
+		}
+		s.hosts = hosts
+		return true, nil
 	}
 	return false, nil
+}
+
+// An unavailable key store must not silently replace an existing phone key.
+func (s *Store) ensureNoisePrivateKey(id string) error {
+	if _, err := s.LoadNoisePrivateKey(id); !errors.Is(err, ErrSecretNotFound) {
+		return err
+	}
+	kp, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		return err
+	}
+	return s.SaveNoisePrivateKey(id, kp.Private)
 }
 
 func (h *HostProfile) setManualRelayURL(raw string) {
