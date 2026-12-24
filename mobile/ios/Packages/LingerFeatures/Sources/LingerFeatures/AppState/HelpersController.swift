@@ -998,8 +998,11 @@ public final class HelpersController {
         content: String,
         citation: String,
         originRoomId: String,
-        originMessageId: String
+        originMessageId: String,
+        workspace: WorkspaceLease? = nil,
+        onWorkspaceChanged: (@MainActor () -> Void)? = nil
     ) async -> Bool {
+        if let workspace, !workspace.isCurrent { return false }
         let gen = scopeGeneration
         let lang = languageProvider()
         if isDemoMode() {
@@ -1012,6 +1015,7 @@ public final class HelpersController {
                     originRoomId: originRoomId,
                     originMessageId: originMessageId
                 )
+                guard workspace?.isCurrent ?? true else { return false }
                 if ok {
                     onToast(TownL10n.string("helpers_save_snippet_done_toast", language: lang), false)
                 }
@@ -1024,6 +1028,7 @@ public final class HelpersController {
                     sourceNoteTitle: title,
                     sourceNoteContent: content
                 )
+                guard workspace?.isCurrent ?? true else { return false }
                 if created != nil {
                     onToast(TownL10n.string("helpers_save_snippet_done_toast", language: lang), false)
                     return true
@@ -1053,22 +1058,71 @@ public final class HelpersController {
             obj["description"] = .string(title.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
-        // Preflight plan step (helpers.fromConversation.plan) for full Go corebridge parity
-        _ = await bridge.dispatch(
-            type: "helpers.fromConversation.plan",
-            payload: .object([
-                "room_id": .string(originRoomId),
-                "message_id": .string(originMessageId),
-                "content": .string(content.trimmingCharacters(in: .whitespacesAndNewlines)),
-            ])
-        )
+        let planPayload: JSONValue = .object([
+            "room_id": .string(originRoomId),
+            "message_id": .string(originMessageId),
+            "content": .string(content.trimmingCharacters(in: .whitespacesAndNewlines)),
+        ])
+        let planResp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                busyAction = nil
+                return false
+            }
+            planResp = await bridge.dispatch(
+                type: "helpers.fromConversation.plan",
+                payload: planPayload,
+                workspace: workspace
+            )
+            if planResp.code == "WORKSPACE_CHANGED" {
+                busyAction = nil
+                workspace.invalidate()
+                onWorkspaceChanged?()
+                return false
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+        } else {
+            planResp = await bridge.dispatch(
+                type: "helpers.fromConversation.plan",
+                payload: planPayload
+            )
+            guard gen == scopeGeneration else { return false }
+        }
+        _ = planResp
 
-        let resp = await bridge.dispatch(type: "helpers.fromConversation.commit", payload: .object(obj))
-        guard gen == scopeGeneration else { return false }
+        let resp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+            resp = await bridge.dispatch(
+                type: "helpers.fromConversation.commit",
+                payload: .object(obj),
+                workspace: workspace
+            )
+            if resp.code == "WORKSPACE_CHANGED" {
+                if gen == scopeGeneration { busyAction = nil }
+                workspace.invalidate()
+                onWorkspaceChanged?()
+                return false
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+        } else {
+            resp = await bridge.dispatch(type: "helpers.fromConversation.commit", payload: .object(obj))
+            guard gen == scopeGeneration else { return false }
+        }
         busyAction = nil
         if resp.ok {
             onToast(TownL10n.string("helpers_save_snippet_done_toast", language: lang), false)
             await onRefreshScopes(["helpers", "library", "rooms"])
+            guard gen == scopeGeneration, workspace?.isCurrent ?? true else { return false }
             await loadHelpers(refresh: false)
             return true
         } else {

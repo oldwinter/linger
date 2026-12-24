@@ -11,6 +11,7 @@ public struct RoomsShellView: View {
     public init(store: LingerAppStore) { self.store = store }
 
     public var body: some View {
+        let currentWorkspace = store.currentWorkspace
         NavigationStack(path: $store.chatNavigationPath) {
             VStack(spacing: 0) {
                 switch store.homeTab {
@@ -26,7 +27,10 @@ public struct RoomsShellView: View {
                     FeedView(store: store, hub: store.hub)
                 case .bots:
                     header {
-                        Button { store.helpersShowCreateSheet = true } label: {
+                        Button {
+                            guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                            store.stageHelpersCreateSheet(workspace: currentWorkspace)
+                        } label: {
                             Image(systemName: "plus").frame(width: 44, height: 44)
                         }.accessibilityLabel(store.hubText("createBot")).accessibilityIdentifier("bots.create")
                     }
@@ -58,14 +62,42 @@ public struct RoomsShellView: View {
                   !store.helpersController.loading else { return }
             await store.helpersController.loadHelpers()
         }
-        .sheet(isPresented: $store.showRoomCreateSheet, onDismiss: { store.newSessionActorID = nil }) {
-            CreateRoomSheet(store: store)
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    store.showRoomCreateSheet
+                        && store.roomCreateSheetWorkspace != nil
+                        && store.roomCreateSheetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearRoomCreateSheet() } }
+            ),
+            onDismiss: { store.clearRoomCreateSheet() }
+        ) {
+            if let sheetWorkspace = store.roomCreateSheetWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
+                CreateRoomSheet(store: store, workspace: sheetWorkspace)
+            }
         }
-        .sheet(isPresented: $store.helpersShowCreateSheet) {
-            HelperEditorSheet(store: store, editing: nil) { helper in
-                store.helpersShowCreateSheet = false
-                if let helper { store.chatNavigationPath.append(.profile("helper:" + helper.id)) }
-            } onDismiss: { store.helpersShowCreateSheet = false }
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    store.helpersShowCreateSheet
+                        && store.helpersCreateSheetWorkspace != nil
+                        && store.helpersCreateSheetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearHelpersCreateSheet() } }
+            )
+        ) {
+            if let sheetWorkspace = store.helpersCreateSheetWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
+                HelperEditorSheet(store: store, editing: nil, workspace: sheetWorkspace) { helper in
+                    store.clearHelpersCreateSheet()
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    if let helper { store.chatNavigationPath.append(.profile("helper:" + helper.id)) }
+                } onDismiss: { store.clearHelpersCreateSheet() }
+            }
         }
     }
 
@@ -134,11 +166,23 @@ private struct SessionsView: View {
     @State private var selectedFilter: RoomsFilter = .all
     @State private var searchQuery: String = ""
     @State private var archivedExpanded: Bool = false
-    @State private var leaveTarget: RoomListItemDTO?
-    @State private var moveSectionTarget: RoomListItemDTO?
-    @State private var inspectorRoomId: String?
+    @State private var leaveTarget: RoomLeaveConfirmation?
+    @State private var moveSectionTarget: ScopedWorkspaceTarget<RoomListItemDTO>?
+    @State private var inspectorRoomTarget: ScopedWorkspaceTarget<String>?
 
     let hub: BotHub
+
+    private func workspaceTargetBinding<Value>(
+        _ target: Binding<ScopedWorkspaceTarget<Value>?>
+    ) -> Binding<ScopedWorkspaceTarget<Value>?> {
+        Binding(
+            get: {
+                guard let current = target.wrappedValue, current.isCurrent(in: store) else { return nil }
+                return current
+            },
+            set: { target.wrappedValue = $0 }
+        )
+    }
 
     private var effectiveFilter: RoomsFilter {
         selectedFilter
@@ -201,13 +245,14 @@ private struct SessionsView: View {
     }
 
     public var body: some View {
+        let currentWorkspace = store.currentWorkspace
         VStack(spacing: 0) {
             HStack {
                 Text(store.hubText("sessions")).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
-                if !workspaces && !store.isSimpleMode { overflowMenu }
+                if !workspaces && !store.isSimpleMode { overflowMenu(workspace: currentWorkspace) }
             }.padding(.leading, 16).padding(.trailing, 6).frame(minHeight: 44)
-            sessions
+            sessions(workspace: currentWorkspace)
         }
         .onAppear {
             if !store.roomsInitialSearchQuery.isEmpty && searchQuery.isEmpty {
@@ -219,64 +264,88 @@ private struct SessionsView: View {
                 searchQuery = next
             }
         }
-        .sheet(isPresented: $store.showRoomOrganizeSheet) {
-            RoomOrganizeSheet(store: store, unpinnedOrder: visibleUnpinnedIds)
-                .environment(\.townColors, colors)
-                .environment(\.townLanguage, language)
+        .onChange(of: currentWorkspace?.id) { _, _ in
+            leaveTarget = nil
+            moveSectionTarget = nil
+            inspectorRoomTarget = nil
         }
-        .sheet(item: $moveSectionTarget) { target in
-            MoveRoomToSectionSheet(store: store, room: target)
-                .environment(\.townColors, colors)
-                .environment(\.townLanguage, language)
-        }
-        .sheet(isPresented: Binding(
-            get: { inspectorRoomId != nil },
-            set: { if !$0 { inspectorRoomId = nil } }
-        )) {
-            if let rid = inspectorRoomId {
-                RoomInspectorView(store: store, roomId: rid) { messageId in
-                    inspectorRoomId = nil
-                    Task { await store.openRoom(rid, focusMessageId: messageId) }
-                }
-                .environment(\.townColors, colors)
-                .environment(\.townLanguage, language)
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    store.showRoomOrganizeSheet
+                        && store.roomOrganizeSheetWorkspace != nil
+                        && store.roomOrganizeSheetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearRoomOrganizeSheet() } }
+            )
+        ) {
+            if let sheetWorkspace = store.roomOrganizeSheetWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
+                RoomOrganizeSheet(store: store, unpinnedOrder: visibleUnpinnedIds, workspace: sheetWorkspace)
+                    .environment(\.townColors, colors)
+                    .environment(\.townLanguage, language)
             }
         }
+        .sheet(item: workspaceTargetBinding($moveSectionTarget)) { target in
+            MoveRoomToSectionSheet(store: store, room: target.value, workspace: target.workspace)
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+        }
+        .sheet(item: workspaceTargetBinding($inspectorRoomTarget)) { target in
+            let rid = target.value
+            let sheetWorkspace = target.workspace
+            RoomInspectorView(store: store, roomId: rid, workspace: sheetWorkspace) { messageId in
+                inspectorRoomTarget = nil
+                guard sheetWorkspace === store.currentWorkspace else { return }
+                Task {
+                    guard sheetWorkspace === store.currentWorkspace else { return }
+                    await store.openRoom(rid, focusMessageId: messageId)
+                }
+            }
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, language)
+        }
         .confirmationDialog(
-            TownL10n.format("participation_leave_title", language: language, leaveTarget?.name ?? ""),
+            TownL10n.format("participation_leave_title", language: language, leaveTarget?.room.name ?? ""),
             isPresented: Binding(
-                get: { leaveTarget != nil },
+                get: {
+                    guard let target = leaveTarget else { return false }
+                    return target.isCurrent(in: store)
+                },
                 set: { if !$0 { leaveTarget = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            if let target = leaveTarget {
-                Button(TownL10n.string("participation_leave_confirm", language: language), role: .destructive) {
-                    leaveTarget = nil
-                    Task { await store.setRoomParticipation(target, status: "left") }
-                }
+            titleVisibility: .visible,
+            presenting: leaveTarget
+        ) { target in
+            Button(TownL10n.string("participation_leave_confirm", language: language), role: .destructive) {
+                leaveTarget = nil
+                guard target.isCurrent(in: store) else { return }
+                Task { await target.confirm(in: store) }
             }
             Button(TownL10n.string("common_cancel", language: language), role: .cancel) {
                 leaveTarget = nil
             }
-        } message: {
+        } message: { _ in
             Text(TownL10n.string("participation_leave_body", language: language))
         }
     }
 
-    private var overflowMenu: some View {
+    private func overflowMenu(workspace: WorkspaceLease?) -> some View {
         Menu {
             if !store.isSimpleMode {
                 Section {
                     Button {
-                        store.showRoomOrganizeSheet = true
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        store.stageRoomOrganizeSheet(workspace: workspace)
                     } label: {
                         Label(TownL10n.string("room_admin_org_sheet_title", language: language), systemImage: "line.3.horizontal.decrease.circle")
                     }
 
                     if unreadRoomCount > 0 {
                         Button {
-                            Task { await store.markAllRoomsRead() }
+                            guard let workspace, workspace === store.currentWorkspace else { return }
+                            Task { await store.markAllRoomsRead(workspace: workspace) }
                         } label: {
                             Label(TownL10n.string("rooms_mark_all_read", language: language), systemImage: "checkmark.circle")
                         }
@@ -303,7 +372,7 @@ private struct SessionsView: View {
         }
     }
 
-    private var sessions: some View {
+    private func sessions(workspace: WorkspaceLease?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HubDeviceButton(store: store).padding(.horizontal, 16)
             Picker(store.hubText("sessions"), selection: $workspaces) {
@@ -312,9 +381,9 @@ private struct SessionsView: View {
             }
             .pickerStyle(.segmented).padding(.horizontal, 16).padding(.bottom, 8)
             if workspaces {
-                workspaceList
+                workspaceList(workspace: workspace)
             } else {
-                roomsNativeList
+                roomsNativeList(workspace: workspace)
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -343,13 +412,16 @@ private struct SessionsView: View {
                 HubSearch(prompt: store.hubText(workspaces ? "searchWorkspaces" : "searchSessions"),
                           text: workspaces ? $workspaceQuery : $searchQuery)
                 if !workspaces {
-                    HubNewButton(label: store.hubText("newSession"), primary: true) { store.createSession() }
+                    HubNewButton(label: store.hubText("newSession"), primary: true) {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        store.createSession(workspace: workspace)
+                    }
                 }
             }.padding(.horizontal, 12).padding(.vertical, 8).background(colors.hubCanvas)
         }
     }
 
-    private var workspaceList: some View {
+    private func workspaceList(workspace: WorkspaceLease?) -> some View {
         let ctrl = store.workspaceController
         let matches = ctrl.workspaces.filter { workspaceQuery.isEmpty || $0.name.localizedStandardContains(workspaceQuery) }
         return ScrollView {
@@ -364,11 +436,13 @@ private struct SessionsView: View {
                 } else {
                     ForEach(matches) { ws in
                         Button {
+                            guard let workspace, workspace === store.currentWorkspace else { return }
                             let generation = store.hubGeneration
                             Task {
-                                guard generation == store.hubGeneration else { return }
+                                guard generation == store.hubGeneration, workspace === store.currentWorkspace else { return }
                                 await ctrl.selectWorkspace(ws.id)
-                                guard generation == store.hubGeneration, ctrl.selectedWorkspaceId == ws.id else { return }
+                                guard generation == store.hubGeneration, workspace === store.currentWorkspace,
+                                      ctrl.selectedWorkspaceId == ws.id else { return }
                                 store.openWorkspaceBrowser()
                             }
                         } label: {
@@ -384,22 +458,22 @@ private struct SessionsView: View {
         .refreshable { await ctrl.loadWorkspaces() }
     }
 
-    private var roomsNativeList: some View {
+    private func roomsNativeList(workspace: WorkspaceLease?) -> some View {
         let sections = visibleSections
         return List {
             if sections.isEmpty && visibleArchivedRooms.isEmpty {
-                emptyStateBlock.listRowBackground(Color.clear).listRowSeparator(.hidden)
+                emptyStateBlock(workspace: workspace).listRowBackground(Color.clear).listRowSeparator(.hidden)
             }
             ForEach(sections) { section in
                 if section.showHeader {
-                    sectionHeaderRow(section)
+                    sectionHeaderRow(section, workspace: workspace)
                         .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
                 }
                 if !section.collapsed {
                     let count = section.rooms.count
                     let limit = expanded.contains(section.id) ? count : 10
                     ForEach(section.rooms.prefix(limit)) { room in
-                        sessionRow(room, hub: hub)
+                        sessionRow(room, hub: hub, workspace: workspace)
                     }
                     if count > limit {
                         Button { expanded.insert(section.id) } label: {
@@ -417,7 +491,7 @@ private struct SessionsView: View {
                         .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 }
                 if show {
-                    ForEach(visibleArchivedRooms) { room in sessionRow(room, hub: hub) }
+                    ForEach(visibleArchivedRooms) { room in sessionRow(room, hub: hub, workspace: workspace) }
                 }
             }
         }
@@ -426,14 +500,17 @@ private struct SessionsView: View {
         .refreshable { await store.refreshHub() }
     }
 
-    private func sessionRow(_ room: RoomListItemDTO, hub: BotHub) -> some View {
+    private func sessionRow(_ room: RoomListItemDTO, hub: BotHub, workspace: WorkspaceLease?) -> some View {
         HubSessionRow(store: store, hub: hub, room: room)
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
-            .contextMenu { roomContextMenu(for: room) }
+            .contextMenu { roomContextMenu(for: room, workspace: workspace) }
             .swipeActions(edge: .leading) {
                 if !room.isArchived {
-                    Button { Task { await store.toggleRoomPin(room) } } label: {
+                    Button {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.toggleRoomPin(room, workspace: workspace) }
+                    } label: {
                         Label(TownL10n.string(room.isPinned ? "rooms_swipe_unpin" : "rooms_swipe_pin", language: language),
                               systemImage: room.isPinned ? "pin.slash" : "pin")
                     }.tint(colors.swipePin)
@@ -442,13 +519,20 @@ private struct SessionsView: View {
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 if !room.isArchived {
                     Button {
-                        if room.isLeft { Task { await store.setRoomParticipation(room, status: "joined") } }
-                        else { leaveTarget = room }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        if room.isLeft {
+                            Task { await store.setRoomParticipation(room, status: "joined", workspace: workspace) }
+                        } else {
+                            leaveTarget = RoomLeaveConfirmation(room: room, workspace: workspace)
+                        }
                     } label: {
                         Label(TownL10n.string(room.isLeft ? "participation_swipe_rejoin" : "participation_swipe_leave",
                                                language: language), systemImage: "rectangle.portrait.and.arrow.right")
                     }.tint(room.isLeft ? colors.swipeOk : colors.swipeDanger)
-                    Button { Task { await store.toggleRoomUnread(room) } } label: {
+                    Button {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.toggleRoomUnread(room, workspace: workspace) }
+                    } label: {
                         Label(TownL10n.string(room.unreadMessageCount > 0 ? "rooms_swipe_read" : "rooms_swipe_unread",
                                                language: language), systemImage: "envelope.badge")
                     }.tint(colors.swipeRead)
@@ -457,7 +541,7 @@ private struct SessionsView: View {
     }
 
 
-    private func sectionHeaderRow(_ section: RoomSectionUI) -> some View {
+    private func sectionHeaderRow(_ section: RoomSectionUI, workspace: WorkspaceLease?) -> some View {
         let title: String
         let dotColor: Color?
         switch section.kind {
@@ -485,7 +569,8 @@ private struct SessionsView: View {
         }
 
         return Button {
-            Task { await store.toggleSectionCollapse(section.id) }
+            guard let workspace, workspace === store.currentWorkspace else { return }
+            Task { await store.toggleSectionCollapse(section.id, workspace: workspace) }
         } label: {
             HStack(spacing: 8) {
                 if let dotColor {
@@ -518,10 +603,11 @@ private struct SessionsView: View {
     }
 
     @ViewBuilder
-    private func roomContextMenu(for room: RoomListItemDTO) -> some View {
+    private func roomContextMenu(for room: RoomListItemDTO, workspace: WorkspaceLease?) -> some View {
         if !room.isArchived {
             Button {
-                Task { await store.toggleRoomPin(room) }
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                Task { await store.toggleRoomPin(room, workspace: workspace) }
             } label: {
                 Label(
                     TownL10n.string(room.isPinned ? "rooms_swipe_unpin" : "rooms_swipe_pin", language: language),
@@ -530,7 +616,8 @@ private struct SessionsView: View {
             }
 
             Button {
-                Task { await store.toggleRoomUnread(room) }
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                Task { await store.toggleRoomUnread(room, workspace: workspace) }
             } label: {
                 Label(
                     TownL10n.string(room.unreadMessageCount > 0 ? "rooms_swipe_read" : "rooms_swipe_unread", language: language),
@@ -539,7 +626,8 @@ private struct SessionsView: View {
             }
 
             Button {
-                store.toggleRoomMute(room)
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                store.toggleRoomMute(room, workspace: workspace)
             } label: {
                 let muted = store.mutedRoomIds.contains(room.id)
                 Label(
@@ -550,7 +638,8 @@ private struct SessionsView: View {
 
             if !store.roomsScope.organization.customSections.isEmpty {
                 Button {
-                    moveSectionTarget = room
+                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    moveSectionTarget = ScopedWorkspaceTarget(value: room, workspace: workspace)
                 } label: {
                     Label(TownL10n.string("room_admin_org_move_to_section", language: language), systemImage: "folder")
                 }
@@ -558,7 +647,8 @@ private struct SessionsView: View {
         }
 
         Button {
-            inspectorRoomId = room.id
+            guard let workspace, workspace === store.currentWorkspace else { return }
+            inspectorRoomTarget = ScopedWorkspaceTarget(value: room.id, workspace: workspace)
         } label: {
             Label(TownL10n.string("room_admin_inspector_open_action", language: language), systemImage: "info.circle")
         }
@@ -569,7 +659,8 @@ private struct SessionsView: View {
             room: room
         ) {
             Button {
-                Task { await store.setRoomArchive(room, archived: !room.isArchived) }
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                Task { await store.setRoomArchive(room, archived: !room.isArchived, workspace: workspace) }
             } label: {
                 Label(
                     TownL10n.string(room.isArchived ? "room_admin_restore_action" : "room_admin_archive_action", language: language),
@@ -581,10 +672,11 @@ private struct SessionsView: View {
         if !room.isArchived {
             Divider()
             Button(role: room.isLeft ? nil : .destructive) {
+                guard let workspace, workspace === store.currentWorkspace else { return }
                 if room.isLeft {
-                    Task { await store.setRoomParticipation(room, status: "joined") }
+                    Task { await store.setRoomParticipation(room, status: "joined", workspace: workspace) }
                 } else {
-                    leaveTarget = room
+                    leaveTarget = RoomLeaveConfirmation(room: room, workspace: workspace)
                 }
             } label: {
                 Label(
@@ -595,7 +687,7 @@ private struct SessionsView: View {
         }
     }
 
-    private var emptyStateBlock: some View {
+    private func emptyStateBlock(workspace: WorkspaceLease?) -> some View {
         VStack(spacing: 12) {
             TownIcon(searchQuery.isEmpty ? .townRooms : .townSearch, size: 30, tint: colors.inkSubtle)
             Text(emptyTitle)
@@ -627,7 +719,8 @@ private struct SessionsView: View {
                 .buttonStyle(.plain)
             } else {
                 Button {
-                    store.createSession()
+                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    store.createSession(workspace: workspace)
                 } label: {
                     Text(TownL10n.string("rooms_create_title", language: language))
                         .font(TownTypography.button)

@@ -307,44 +307,66 @@ extension LingerAppStore {
         guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return }
         liveRefreshSequence &+= 1
         let sequence = liveRefreshSequence
+        var ownedGeneration = hubGeneration
         var ownedEpoch = workspaceEpoch
+        var ownedWorkspace = currentWorkspace
         isRefreshing = true
         defer {
-            if liveRefreshSequence == sequence && workspaceEpoch == ownedEpoch {
+            if liveRefreshSequence == sequence
+                && hubGeneration == ownedGeneration
+                && workspaceEpoch == ownedEpoch
+                && currentWorkspace === ownedWorkspace
+            {
                 isRefreshing = false
             }
         }
 
-        if !core.demoMode, let workspace = currentWorkspace, canUseWorkspaceNetwork {
-            let epochBeforeDispatch = workspaceEpoch
+        if !core.demoMode, let workspace = ownedWorkspace, canUseWorkspaceNetwork {
             let resp = await dispatchWorkspace(type: "inbox.refresh", payload: .object([:]), workspace: workspace)
-            guard liveRefreshSequence == sequence, !Task.isCancelled else { return }
-            guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return }
+            guard liveRefreshSequence == sequence,
+                  !Task.isCancelled,
+                  !connectingHost,
+                  !core.biometricLocked,
+                  !lockController.isLocked else { return }
             if workspace === currentWorkspace {
-                guard workspaceEpoch == epochBeforeDispatch else { return }
+                guard hubGeneration == ownedGeneration, workspaceEpoch == ownedEpoch else { return }
             } else if resp.code == "WORKSPACE_CHANGED",
                       currentWorkspace == nil,
-                      workspaceEpoch == epochBeforeDispatch &+ 1
+                      hubGeneration == ownedGeneration,
+                      workspaceEpoch == ownedEpoch &+ 1
             {
                 ownedEpoch = workspaceEpoch
+                ownedWorkspace = nil
                 isRefreshing = true
             } else {
                 return
             }
         }
-        await refreshAllScopes(scopes: ["core", "rooms", "live", "library"])
-        guard liveRefreshSequence == sequence, !Task.isCancelled,
-              !connectingHost, !core.biometricLocked, !lockController.isLocked,
-              let workspace = currentWorkspace, canUseWorkspaceNetwork else { return }
-        ownedEpoch = workspaceEpoch
-        isRefreshing = true
+        guard let refreshed = await performRefreshAllScopes(scopes: ["core", "rooms", "live", "library"]) else { return }
+        guard liveRefreshSequence == sequence,
+              !Task.isCancelled,
+              !connectingHost,
+              !core.biometricLocked,
+              !lockController.isLocked,
+              refreshed.generation == hubGeneration,
+              refreshed.epoch == workspaceEpoch,
+              refreshed.workspace === currentWorkspace else { return }
+        ownedGeneration = refreshed.generation
+        ownedEpoch = refreshed.epoch
+        ownedWorkspace = refreshed.workspace
+        guard canUseWorkspaceNetwork else { return }
         if liveSubTab == .agents {
+            isRefreshing = true
             await opsController.refreshAgents()
         } else if liveSubTab == .compute {
+            isRefreshing = true
             let cid = opsController.state.selectedComputerId
             await opsController.refreshCompute(computerId: cid.isEmpty ? nil : cid)
         }
-        guard liveRefreshSequence == sequence, workspace === currentWorkspace else { return }
+        guard liveRefreshSequence == sequence,
+              hubGeneration == ownedGeneration,
+              workspaceEpoch == ownedEpoch,
+              refreshed.workspace === currentWorkspace else { return }
     }
 
     public func snoozeDecision(_ item: PendingDecisionDTO, preset: SnoozePreset) async {

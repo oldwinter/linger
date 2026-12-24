@@ -12,6 +12,13 @@ extension LingerAppStore {
     /// first non-archived room when invoked from the More Hub).
     /// Automatically pauses World Radio / Briefing via `AudioFocusCoordinator`.
     public func startVoiceCall(roomId: String? = nil) async {
+        guard let workspace = currentWorkspace else { return }
+        await startVoiceCall(roomId: roomId, workspace: workspace)
+    }
+
+    func startVoiceCall(roomId: String? = nil, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let resolvedRoomId: String = {
             if let explicit = roomId?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
                 return explicit
@@ -33,6 +40,7 @@ extension LingerAppStore {
             return
         }
 
+        let generation = hubGeneration
         let context = buildVoiceCallContext(forRoomId: resolvedRoomId)
         let radioWasPlaying = worldRadioController.isPlayingOrBuffering
         voiceController.beginPreparing(context: context)
@@ -41,13 +49,15 @@ extension LingerAppStore {
             showToast(TownL10n.string("ios_w8_voice_radio_paused_notice", language: languagePreference))
         }
 
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "voice.prepareSession",
             payload: .object([
                 "room_id": .string(resolvedRoomId),
                 "purpose": .string("live"),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
 
         if resp.ok, let prepared = try? resp.data?.decode(VoicePreparedSessionDTO.self) {
             let finalContext = ActiveVoiceCallContext(
@@ -178,7 +188,15 @@ extension LingerAppStore {
 
     /// Pins a chat message directly as a Graphite live card in the Pinned Cards wall (PR #543).
     public func pinMessageAsCard(roomId: String, message: MessageDTO) async {
+        guard let workspace = currentWorkspace else { return }
+        await pinMessageAsCard(roomId: roomId, message: message, workspace: workspace)
+    }
+
+    func pinMessageAsCard(roomId: String, message: MessageDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return }
         syncWave8ControllersWithCurrentScope()
+        let generation = hubGeneration
         let roomName = roomsScope.rooms.first(where: { $0.id == roomId })?.name ?? roomId
         let rawText = message.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
         let firstLine = rawText.split(separator: "\n").first.map(String.init) ?? roomName
@@ -190,8 +208,15 @@ extension LingerAppStore {
             sourceRoomId: roomId,
             sizePreset: .medium,
             desktopPinned: false,
-            metrics: []
+            metrics: [],
+            workspace: workspace,
+            onWorkspaceChanged: { [weak self] in
+                if workspace === self?.currentWorkspace {
+                    self?.retireWorkspaceContent()
+                }
+            }
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if ok {
             openPinnedCards()
         }
@@ -199,6 +224,12 @@ extension LingerAppStore {
 
     /// Creates a Commute Briefing tear-off card pre-bound to `roomId` and opens Pinned Cards.
     public func openCommuteCreatorFromMessage(roomId: String, message: MessageDTO) {
+        guard let workspace = currentWorkspace else { return }
+        openCommuteCreatorFromMessage(roomId: roomId, message: message, workspace: workspace)
+    }
+
+    func openCommuteCreatorFromMessage(roomId: String, message: MessageDTO, workspace: WorkspaceLease) {
+        guard workspace === currentWorkspace else { return }
         syncWave8ControllersWithCurrentScope()
         commuteCreationTarget = (roomId: roomId, messageId: message.id)
         openPinnedCards()

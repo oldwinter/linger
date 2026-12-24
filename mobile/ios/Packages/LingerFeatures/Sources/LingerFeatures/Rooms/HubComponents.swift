@@ -78,9 +78,8 @@ extension LingerAppStore {
         }
     }
 
-    func createSession(for bot: HubBot? = nil) {
-        newSessionActorID = bot?.actor.id
-        showRoomCreateSheet = true
+    func createSession(for bot: HubBot? = nil, workspace: WorkspaceLease? = nil) {
+        stageRoomCreateSheet(for: bot?.actor.id, workspace: workspace ?? currentWorkspace)
     }
 
     func refreshHub() async {

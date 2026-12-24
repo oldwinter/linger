@@ -37,6 +37,17 @@ extension LingerAppStore {
         card: DecisionCardDTO,
         submission: DecisionSubmission
     ) async -> (ok: Bool, error: String?) {
+        guard let workspace = currentWorkspace else { return (false, nil) }
+        return await submitDecision(roomId: roomId, card: card, submission: submission, workspace: workspace)
+    }
+
+    func submitDecision(
+        roomId: String,
+        card: DecisionCardDTO,
+        submission: DecisionSubmission,
+        workspace: WorkspaceLease
+    ) async -> (ok: Bool, error: String?) {
+        guard workspace === currentWorkspace else { return (false, nil) }
         let generation = hubGeneration
         let actorId = effectiveActorIdForDecisions
         let decoded = card.decodeTyped()
@@ -76,7 +87,7 @@ extension LingerAppStore {
                     pendingDecisions: liveScope.pendingDecisions,
                     submission: sanitized
                 )
-                if !valid {
+                if !valid || (workspace.scope != nil && !canUseWorkspaceNetwork) {
                     let msg = TownL10n.string(effectiveOnline ? "graphite_draft_stale" : "ios_draft_offline_no_send", language: languagePreference)
                     showToast(msg, isError: true)
                     return (false, msg)
@@ -96,8 +107,8 @@ extension LingerAppStore {
             }
 
             let payload = sanitized.toCoreBridgePayload(roomId: roomId, decisionId: card.decisionId)
-            let resp = await bridge.dispatch(type: "rooms.decideCard", payload: payload)
-            guard generation == hubGeneration else { return (false, nil) }
+            let resp = await dispatchWorkspace(type: "rooms.decideCard", payload: payload, workspace: workspace)
+            guard generation == hubGeneration, workspace === currentWorkspace else { return (false, nil) }
 
             // Ensure identity scope didn't switch while request was in flight.
             let afterScope = core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive)
@@ -106,9 +117,9 @@ extension LingerAppStore {
             }
 
             await refreshAllScopes(scopes: ["core", "rooms", "live"])
-            guard generation == hubGeneration else { return (false, nil) }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return (false, nil) }
             await refreshRoomDetail(roomId: roomId)
-            guard generation == hubGeneration else { return (false, nil) }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return (false, nil) }
 
             if resp.code == "PAYLOAD_DIGEST_MISMATCH" || resp.code == "VERSION_CONFLICT" {
                 outboundDeliveryTracker.cancelUnlaunchedAttempt(attempt)
@@ -127,15 +138,16 @@ extension LingerAppStore {
             return (completed, completed ? nil : text)
         }
 
+        guard workspace.scope == nil || canUseWorkspaceNetwork else { return (false, nil) }
         // Non-outbound decision card submission via real Go CoreBridge.
         let payload = sanitized.toCoreBridgePayload(roomId: roomId, decisionId: card.decisionId)
-        let resp = await bridge.dispatch(type: "rooms.decideCard", payload: payload)
-        guard generation == hubGeneration else { return (false, nil) }
+        let resp = await dispatchWorkspace(type: "rooms.decideCard", payload: payload, workspace: workspace)
+        guard generation == hubGeneration, workspace === currentWorkspace else { return (false, nil) }
         if resp.ok {
             await refreshAllScopes(scopes: ["core", "rooms", "live"])
-            guard generation == hubGeneration else { return (false, nil) }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return (false, nil) }
             await refreshRoomDetail(roomId: roomId)
-            guard generation == hubGeneration else { return (false, nil) }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return (false, nil) }
             let isDeny = sanitized.decision == DecisionVerb.deny || sanitized.decision == DecisionVerb.skipped
             showToast(TownL10n.string(isDeny ? "chat_approval_skipped_toast" : "chat_approval_approved_toast", language: languagePreference))
             return (true, nil)
@@ -271,6 +283,12 @@ extension LingerAppStore {
     // MARK: - Supporting CoreBridge Decision Actions
 
     public func fetchExternalConnections() async -> [ExternalConnectionDTO] {
+        guard let workspace = currentWorkspace else { return [] }
+        return await fetchExternalConnections(workspace: workspace)
+    }
+
+    func fetchExternalConnections(workspace: WorkspaceLease) async -> [ExternalConnectionDTO] {
+        guard workspace === currentWorkspace else { return [] }
         if core.demoMode {
             return [
                 ExternalConnectionDTO(id: "conn_demo_gmail", provider: "gmail", status: "connected", identityLabel: "alex@linger.dev"),
@@ -278,7 +296,9 @@ extension LingerAppStore {
                 ExternalConnectionDTO(id: "conn_demo_github", provider: "github", status: "connected", identityLabel: "oldwinter"),
             ]
         }
-        let resp = await bridge.dispatch(type: "settings.integrations.get", payload: nil)
+        guard workspace.scope == nil || canUseWorkspaceNetwork else { return [] }
+        let resp = await dispatchWorkspace(type: "settings.integrations.get", payload: .object([:]), workspace: workspace)
+        guard workspace === currentWorkspace else { return [] }
         guard resp.ok, let decoded = try? resp.data?.decode(SettingsIntegrationsResponseDTO.self) else {
             return []
         }
@@ -294,19 +314,32 @@ extension LingerAppStore {
     // MARK: - Mail Canvas Actions (mail.get / mail.send / mail.decline)
 
     public func openMailCanvas(documentId: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await openMailCanvas(documentId: documentId, workspace: workspace)
+    }
+
+    func openMailCanvas(documentId: String, workspace: WorkspaceLease) async {
         let docId = documentId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !docId.isEmpty else { return }
+        guard !docId.isEmpty, workspace === currentWorkspace,
+              workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        mailCanvasRequestSequence &+= 1
+        let sequence = mailCanvasRequestSequence
+        mailCanvasWorkspace = workspace
         mailCanvasDocumentId = docId
         mailCanvasState = nil
         mailCanvasError = nil
         mailCanvasLoading = true
         mailCanvasBusy = false
 
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "mail.get",
-            payload: .object(["document_id": .string(docId)])
+            payload: .object(["document_id": .string(docId)]),
+            workspace: workspace
         )
-        guard mailCanvasDocumentId == docId else { return }
+        guard mailCanvasRequestSequence == sequence,
+              mailCanvasDocumentId == docId,
+              mailCanvasWorkspace === workspace,
+              workspace === currentWorkspace else { return }
         mailCanvasLoading = false
         if resp.ok, let result = try? resp.data?.decode(MailCanvasResultDTO.self) {
             mailCanvasState = result.mail
@@ -320,18 +353,34 @@ extension LingerAppStore {
     }
 
     public func sendActiveMailCanvas() async {
-        guard let docId = mailCanvasDocumentId, let mail = mailCanvasState, !mailCanvasBusy else { return }
-        guard !mail.sourceDigest.isEmpty else { return }
+        guard let workspace = mailCanvasWorkspace, workspace === currentWorkspace else { return }
+        await sendActiveMailCanvas(workspace: workspace)
+    }
+
+    func sendActiveMailCanvas(workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace,
+              mailCanvasWorkspace === workspace,
+              let docId = mailCanvasDocumentId,
+              let mail = mailCanvasState,
+              !mailCanvasBusy,
+              !mail.sourceDigest.isEmpty,
+              workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let sequence = mailCanvasRequestSequence
         mailCanvasBusy = true
         mailCanvasError = nil
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "mail.send",
             payload: .object([
                 "document_id": .string(docId),
                 "source_digest": .string(mail.sourceDigest),
                 "request_id": .string("mail_\(UUID().uuidString.prefix(12))"),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard mailCanvasRequestSequence == sequence,
+              mailCanvasDocumentId == docId,
+              mailCanvasWorkspace === workspace,
+              workspace === currentWorkspace else { return }
         mailCanvasBusy = false
         if resp.ok, let result = try? resp.data?.decode(MailCanvasResultDTO.self) {
             mailCanvasState = result.mail
@@ -346,13 +395,28 @@ extension LingerAppStore {
     }
 
     public func declineActiveMailCanvas() async {
-        guard let docId = mailCanvasDocumentId, !mailCanvasBusy else { return }
+        guard let workspace = mailCanvasWorkspace, workspace === currentWorkspace else { return }
+        await declineActiveMailCanvas(workspace: workspace)
+    }
+
+    func declineActiveMailCanvas(workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace,
+              mailCanvasWorkspace === workspace,
+              let docId = mailCanvasDocumentId,
+              !mailCanvasBusy,
+              workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let sequence = mailCanvasRequestSequence
         mailCanvasBusy = true
         mailCanvasError = nil
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "mail.decline",
-            payload: .object(["document_id": .string(docId)])
+            payload: .object(["document_id": .string(docId)]),
+            workspace: workspace
         )
+        guard mailCanvasRequestSequence == sequence,
+              mailCanvasDocumentId == docId,
+              mailCanvasWorkspace === workspace,
+              workspace === currentWorkspace else { return }
         mailCanvasBusy = false
         if resp.ok, let result = try? resp.data?.decode(MailCanvasResultDTO.self) {
             mailCanvasState = result.mail
@@ -367,6 +431,8 @@ extension LingerAppStore {
     }
 
     public func closeMailCanvas() {
+        mailCanvasRequestSequence &+= 1
+        mailCanvasWorkspace = nil
         mailCanvasDocumentId = nil
         mailCanvasState = nil
         mailCanvasError = nil

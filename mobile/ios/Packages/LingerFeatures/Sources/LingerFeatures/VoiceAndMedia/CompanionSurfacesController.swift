@@ -1105,8 +1105,11 @@ public final class CompanionSurfacesController {
         sourceRoomId: String,
         sizePreset: PinnedWidgetSizePreset,
         desktopPinned: Bool,
-        metrics: [PinnedWidgetMetricDTO]
+        metrics: [PinnedWidgetMetricDTO],
+        workspace: WorkspaceLease? = nil,
+        onWorkspaceChanged: (@MainActor () -> Void)? = nil
     ) async -> Bool {
+        if let workspace, !workspace.isCurrent { return false }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty, !pinnedMutating else { return false }
         let cleanMetrics = metrics.filter {
@@ -1139,8 +1142,27 @@ public final class CompanionSurfacesController {
             })
         }
 
-        let resp = await bridge.dispatch(type: "pinned.create", payload: .object(payload))
-        guard hostEpoch == epoch else { return false }
+        let resp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                pinnedMutating = false
+                return false
+            }
+            resp = await bridge.dispatch(type: "pinned.create", payload: .object(payload), workspace: workspace)
+            if resp.code == "WORKSPACE_CHANGED" {
+                if hostEpoch == epoch { pinnedMutating = false }
+                workspace.invalidate()
+                onWorkspaceChanged?()
+                return false
+            }
+            guard hostEpoch == epoch, workspace.isCurrent else {
+                if hostEpoch == epoch { pinnedMutating = false }
+                return false
+            }
+        } else {
+            resp = await bridge.dispatch(type: "pinned.create", payload: .object(payload))
+            guard hostEpoch == epoch else { return false }
+        }
 
         if resp.ok, let decoded = try? resp.data?.decode(PinnedWidgetMutationResponseDTO.self) {
             if decoded.demo && languageProvider().resolvedCode == "zh-Hans" {

@@ -1011,7 +1011,12 @@ public final class WorkController {
     }
 
     @discardableResult
-    public func saveRoutine(draft: RoutineFormDraft) async -> RoutineRecordDTO? {
+    public func saveRoutine(
+        draft: RoutineFormDraft,
+        workspace: WorkspaceLease? = nil,
+        onWorkspaceChanged: (@MainActor () -> Void)? = nil
+    ) async -> RoutineRecordDTO? {
+        if let workspace, !workspace.isCurrent { return nil }
         let gen = scopeGeneration
         let lang = languageProvider()
         if let err = RoutineCadenceCodec.validateForm(draft) {
@@ -1089,8 +1094,27 @@ public final class WorkController {
         routineSaveBusy = true
         routineSaveError = nil
         let action = draft.isEditing ? "work.routine.update" : "work.routine.create"
-        let resp = await bridge.dispatch(type: action, payload: payload)
-        guard gen == scopeGeneration else { return nil }
+        let resp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                routineSaveBusy = false
+                return nil
+            }
+            resp = await bridge.dispatch(type: action, payload: payload, workspace: workspace)
+            if resp.code == "WORKSPACE_CHANGED" {
+                if gen == scopeGeneration { routineSaveBusy = false }
+                workspace.invalidate()
+                onWorkspaceChanged?()
+                return nil
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { routineSaveBusy = false }
+                return nil
+            }
+        } else {
+            resp = await bridge.dispatch(type: action, payload: payload)
+            guard gen == scopeGeneration else { return nil }
+        }
         routineSaveBusy = false
 
         if resp.ok, let data = resp.data,

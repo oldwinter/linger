@@ -133,8 +133,26 @@ public final class LingerAppStore {
     public var focusCoordinator: MessageFocusCoordinator = MessageFocusCoordinator()
     public var draftRevision: UInt64 = 0
     public var isLoadingEarlierByRoom: [String: Bool] = [:]
-    public var showRoomCreateSheet: Bool = false
-    public var showRoomOrganizeSheet: Bool = false
+    public var showRoomCreateSheet: Bool = false {
+        didSet {
+            if !showRoomCreateSheet {
+                roomCreateSheetWorkspace = nil
+            } else if roomCreateSheetWorkspace !== currentWorkspace {
+                roomCreateSheetWorkspace = currentWorkspace
+            }
+        }
+    }
+    var roomCreateSheetWorkspace: WorkspaceLease?
+    public var showRoomOrganizeSheet: Bool = false {
+        didSet {
+            if !showRoomOrganizeSheet {
+                roomOrganizeSheetWorkspace = nil
+            } else if roomOrganizeSheetWorkspace !== currentWorkspace {
+                roomOrganizeSheetWorkspace = currentWorkspace
+            }
+        }
+    }
+    var roomOrganizeSheetWorkspace: WorkspaceLease?
     public var roomsInitialSearchQuery: String = ""
     public var roomsSearchOpen: Bool = false
     public var debugOpenLightboxOnLaunch: Bool = false
@@ -147,7 +165,17 @@ public final class LingerAppStore {
 
     // Wave 4 Decision Cards, Outbound Draft Review & Receipts state
     public var outboundDeliveryTracker: OutboundDeliveryTracker = OutboundDeliveryTracker()
-    public var mailCanvasDocumentId: String?
+    public var mailCanvasDocumentId: String? {
+        didSet {
+            if mailCanvasDocumentId == nil {
+                mailCanvasWorkspace = nil
+            } else if mailCanvasWorkspace !== currentWorkspace {
+                mailCanvasWorkspace = currentWorkspace
+            }
+        }
+    }
+    var mailCanvasWorkspace: WorkspaceLease?
+    var mailCanvasRequestSequence: UInt64 = 0
     public var mailCanvasState: MailCanvasStateDTO?
     public var mailCanvasLoading: Bool = false
     public var mailCanvasBusy: Bool = false
@@ -236,7 +264,16 @@ public final class LingerAppStore {
     public var workRoutineFormFromChat: Bool = false
     public var workShowProvisioningAlertSheet: Bool = false
     public var moreNavigationPath: [HelpersNavDestination] = []
-    public var helpersShowCreateSheet: Bool = false
+    public var helpersShowCreateSheet: Bool = false {
+        didSet {
+            if !helpersShowCreateSheet {
+                helpersCreateSheetWorkspace = nil
+            } else if helpersCreateSheetWorkspace !== currentWorkspace {
+                helpersCreateSheetWorkspace = currentWorkspace
+            }
+        }
+    }
+    var helpersCreateSheetWorkspace: WorkspaceLease?
     public var helpersSaveSnippetTarget: MessageDTO?
 
     // Wave 7 Library (Docs, Wiki, Memory), Global Search, Terminals & Workspace state
@@ -1053,9 +1090,18 @@ public final class LingerAppStore {
         scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"],
         willLoadHelpers: Bool = false
     ) async {
-        guard !connectingHost else { return }
+        _ = await performRefreshAllScopes(scopes: scopes, willLoadHelpers: willLoadHelpers)
+    }
+
+    @discardableResult
+    func performRefreshAllScopes(
+        scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"],
+        willLoadHelpers: Bool = false
+    ) async -> ScopeRefreshOwnership? {
+        guard !connectingHost else { return nil }
         let generation = hubGeneration
         let epoch = workspaceEpoch
+        let initialWorkspace = currentWorkspace
         let control = scopes.filter { ["core", "hosts", "discovered", "settings", "diagnostics"].contains($0) }
         var content = scopes.filter { !control.contains($0) }
         var reloadHelpers = false
@@ -1063,13 +1109,18 @@ public final class LingerAppStore {
         // read to the outgoing workspace. Never take business data from it.
         if !control.isEmpty {
             let resp = await bridge.snapshot(scopes: control)
-            guard generation == hubGeneration, epoch == workspaceEpoch, !Task.isCancelled,
-                  resp.ok, resp.unchanged != true, resp.rev >= lastSnapshotRev else { return }
+            guard generation == hubGeneration,
+                  epoch == workspaceEpoch,
+                  initialWorkspace === currentWorkspace,
+                  !Task.isCancelled,
+                  resp.ok,
+                  resp.unchanged != true,
+                  resp.rev >= lastSnapshotRev else { return nil }
             lastSnapshotRev = resp.rev
             if control.contains("core") {
                 guard let decodedCore = resp.decodeScope(CoreScopeDTO.self, forKey: "core") else {
                     retireWorkspaceContent()
-                    return
+                    return nil
                 }
                 let prevDemo = core.demoMode
                 let prevRelayPending = core.relayPendingCode
@@ -1178,10 +1229,20 @@ public final class LingerAppStore {
                 }
             }
         }
-        if !content.isEmpty, simulatedActiveHostOverride == nil, let workspace = currentWorkspace {
+        let postControlGeneration = hubGeneration
+        let postControlEpoch = workspaceEpoch
+        let postControlWorkspace = currentWorkspace
+        var contentApplied = content.isEmpty
+        if !content.isEmpty, simulatedActiveHostOverride == nil,
+           let workspace = postControlWorkspace, workspace === currentWorkspace
+        {
             let liveSequence = content.contains("live") ? nextLiveScopeSequence() : nil
             if let resp = await readWorkspace(content, workspace: workspace),
-               workspace === currentWorkspace, resp.rev >= lastSnapshotRev
+               postControlGeneration == hubGeneration,
+               postControlEpoch == workspaceEpoch,
+               workspace === currentWorkspace,
+               !Task.isCancelled,
+               resp.rev >= lastSnapshotRev
             {
                 lastSnapshotRev = resp.rev
                 if let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
@@ -1195,12 +1256,37 @@ public final class LingerAppStore {
                 if let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
                     libraryScope = enrichedLibraryScope(decodedLibrary)
                 }
+                contentApplied = true
             }
         }
+        guard !Task.isCancelled,
+              postControlGeneration == hubGeneration,
+              postControlEpoch == workspaceEpoch,
+              postControlWorkspace === currentWorkspace else { return nil }
         if reloadHelpers, generation == hubLoadGeneration {
             await helpersController.loadHelpers()
+            guard !Task.isCancelled,
+                  postControlGeneration == hubGeneration,
+                  postControlEpoch == workspaceEpoch,
+                  postControlWorkspace === currentWorkspace else { return nil }
         }
-        diagnostics = await bridge.diagnostics()
+        let nextDiagnostics = await bridge.diagnostics()
+        guard !Task.isCancelled,
+              postControlGeneration == hubGeneration,
+              postControlEpoch == workspaceEpoch,
+              postControlWorkspace === currentWorkspace else { return nil }
+        diagnostics = nextDiagnostics
+        guard contentApplied,
+              !connectingHost,
+              !core.biometricLocked,
+              !lockController.isLocked,
+              let activeWorkspace = postControlWorkspace,
+              activeWorkspace === currentWorkspace else { return nil }
+        return ScopeRefreshOwnership(
+            generation: postControlGeneration,
+            epoch: postControlEpoch,
+            workspace: activeWorkspace
+        )
     }
 
     // MARK: - Bonjour LAN Discovery
@@ -2161,14 +2247,56 @@ public final class LingerAppStore {
     }
 
     public func markRoomRead(_ roomId: String) async {
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        await markRoomRead(roomId, workspace: workspace)
+    }
+
+    func markRoomRead(_ roomId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.markRead",
-            payload: .object(["room_id": .string(roomId)])
+            payload: .object(["room_id": .string(roomId)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("rooms_marked_read_toast", language: languagePreference))
         }
         await refreshAllScopes()
+    }
+
+    func runInstantReplayProjection(
+        _ input: ReplayInputDTO = InstantReplayHelper.sampleReconnectReplayInput(),
+        workspace: WorkspaceLease
+    ) async throws -> ReplayRunDTO {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else {
+            throw NSError(
+                domain: "LingerSettingsDepth",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Workspace changed"]
+            )
+        }
+        let data = try CoreBridgeCodec.encoder.encode(input)
+        let jsonValue = try CoreBridgeCodec.decoder.decode(JSONValue.self, from: data)
+        let resp = await dispatchWorkspace(type: "replay.project", payload: jsonValue, workspace: workspace)
+        guard workspace === currentWorkspace else {
+            throw NSError(
+                domain: "LingerSettingsDepth",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Workspace changed"]
+            )
+        }
+        guard resp.ok, let payload = resp.data else {
+            throw NSError(
+                domain: "LingerSettingsDepth",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: CoreErrorSanitizer.sanitize(resp.message) ?? resp.message ?? "Action failed",
+                ]
+            )
+        }
+        return try payload.decode(ReplayRunDTO.self)
     }
 
     public func runLiveCoreHealthCheck() async {

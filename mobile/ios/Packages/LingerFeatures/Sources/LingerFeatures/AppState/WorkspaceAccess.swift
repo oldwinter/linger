@@ -2,6 +2,40 @@ import Foundation
 import LingerCoreBridge
 import LingerDomain
 
+struct ScopeRefreshOwnership {
+    let generation: UInt64
+    let epoch: UInt64
+    let workspace: WorkspaceLease
+}
+
+struct ScopedWorkspaceTarget<Value>: Identifiable {
+    let id = UUID()
+    let value: Value
+    let workspace: WorkspaceLease
+
+    @MainActor
+    func isCurrent(in store: LingerAppStore) -> Bool {
+        workspace === store.currentWorkspace
+    }
+}
+
+struct RoomLeaveConfirmation: Identifiable {
+    let id = UUID()
+    let room: RoomListItemDTO
+    let workspace: WorkspaceLease
+
+    @MainActor
+    func isCurrent(in store: LingerAppStore) -> Bool {
+        workspace === store.currentWorkspace
+    }
+
+    @MainActor
+    func confirm(in store: LingerAppStore) async {
+        guard isCurrent(in: store) else { return }
+        await store.setRoomParticipation(room, status: "left", workspace: workspace)
+    }
+}
+
 extension CoreScopeDTO {
     func sameWorkspace(as previous: CoreScopeDTO) -> Bool {
         workspaceScope == previous.workspaceScope && workspaceGeneration == previous.workspaceGeneration
@@ -45,6 +79,54 @@ extension LingerAppStore {
         clearLiveStopRunTarget()
         clearLiveStopTaskTarget()
         clearLiveDestructiveTerminalTarget()
+        clearRoomCreateSheet()
+        clearRoomOrganizeSheet()
+        clearHelpersCreateSheet()
+        closeMailCanvas()
+    }
+
+    func stageRoomCreateSheet(for actorID: String? = nil, workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearRoomCreateSheet()
+            return
+        }
+        newSessionActorID = actorID
+        roomCreateSheetWorkspace = workspace
+        showRoomCreateSheet = true
+    }
+
+    func clearRoomCreateSheet() {
+        showRoomCreateSheet = false
+        roomCreateSheetWorkspace = nil
+        newSessionActorID = nil
+    }
+
+    func stageRoomOrganizeSheet(workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearRoomOrganizeSheet()
+            return
+        }
+        roomOrganizeSheetWorkspace = workspace
+        showRoomOrganizeSheet = true
+    }
+
+    func clearRoomOrganizeSheet() {
+        showRoomOrganizeSheet = false
+        roomOrganizeSheetWorkspace = nil
+    }
+
+    func stageHelpersCreateSheet(workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearHelpersCreateSheet()
+            return
+        }
+        helpersCreateSheetWorkspace = workspace
+        helpersShowCreateSheet = true
+    }
+
+    func clearHelpersCreateSheet() {
+        helpersShowCreateSheet = false
+        helpersCreateSheetWorkspace = nil
     }
 
     func stageLiveSnoozeTarget(_ item: PendingDecisionDTO, workspace: WorkspaceLease?) {

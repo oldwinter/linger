@@ -15,6 +15,7 @@ private actor AttachmentBridge: CoreBridgeClient {
     var cached = false
     var paused = false
     var pauseSnapshot = false
+    var pauseControlSnapshot = false
     var rejectSnapshot = false
     var failSnapshot = false
     var rejectDispatch = false
@@ -40,6 +41,7 @@ private actor AttachmentBridge: CoreBridgeClient {
 
     func pause() { paused = true }
     func holdSnapshot() { pauseSnapshot = true }
+    func holdControlSnapshot() { pauseControlSnapshot = true }
     func rejectNextSnapshot() { rejectSnapshot = true }
     func failNextSnapshot() { failSnapshot = true }
     func rejectNextDispatch() { rejectDispatch = true }
@@ -61,6 +63,7 @@ private actor AttachmentBridge: CoreBridgeClient {
         }
         paused = false
         pauseSnapshot = false
+        pauseControlSnapshot = false
         XCTFail("The bridge did not receive the request")
     }
 
@@ -71,7 +74,12 @@ private actor AttachmentBridge: CoreBridgeClient {
 
     func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO {
         snapshots.append(SnapshotRequestDTO(scopes: scopes, roomId: roomId))
-        return response(for: scopes)
+        let snap = response(for: scopes)
+        if pauseControlSnapshot {
+            pauseControlSnapshot = false
+            await withCheckedContinuation { held.append($0) }
+        }
+        return snap
     }
 
     private func response(for scopes: [String]) -> SnapshotResponseDTO {
@@ -136,6 +144,27 @@ private actor AttachmentBridge: CoreBridgeClient {
         if type == "rooms.uploadAttachment" {
             let upload = MessageAttachmentUploadDTO(id: "remote", roomId: "r")
             return ActionResponseDTO(ok: true, data: try? .from(UploadAttachmentResponseDTO(upload: upload)))
+        }
+        if type == "mail.get" || type == "mail.send" || type == "mail.decline" {
+            let docId = payload?.objectValue?["document_id"]?.stringValue ?? "doc_mail"
+            let status: String = switch type {
+            case "mail.send": "sent"
+            case "mail.decline": "declined"
+            default: "draft"
+            }
+            let mail = MailCanvasStateDTO(
+                to: "team@example.com",
+                subject: "Draft \(docId)",
+                body: "Body for \(docId)",
+                status: status,
+                sourceDigest: "sha256:abc123",
+                canEdit: true
+            )
+            return ActionResponseDTO(ok: true, data: try? .from(MailCanvasResultDTO(documentId: docId, mail: mail)))
+        }
+        if type == "replay.project" {
+            let run = ReplayRunDTO(source: "corebridge", version: "1", executed: 1, counts: [1])
+            return ActionResponseDTO(ok: true, data: try? .from(run))
         }
         return ActionResponseDTO(ok: true, data: try? .from(result))
     }
@@ -920,5 +949,263 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         XCTAssertEqual(store.runWatchEventsByRunId["same"]?.first?.title, "one/1@sameRevNewest")
         XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@sameRevNewest")
         XCTAssertEqual(store.runWatchSyncingByRunId["same"], false)
+    }
+
+    func testRefreshLiveCenterSuspendedInRefreshAllScopesCannotAdoptStaleEpochOrClobberNewWorkspace() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+
+        // 1. Suspend inside refreshAllScopes control ("core") snapshot while switching to workspace two/2.
+        store.liveSubTab = .agents
+        await bridge.holdControlSnapshot()
+        let suspendedControl = Task { await store.refreshLiveCenter() }
+        try await bridge.waitForRequest(count: 1)
+
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        store.isRefreshing = true
+        let opsBeforeControlResume = await bridge.requests.filter { $0.type == "ops.agents.list" }.count
+        await bridge.resume()
+        await suspendedControl.value
+
+        XCTAssertTrue(store.isRefreshing, "Aborted refreshLiveCenter must not clear the newly active workspace isRefreshing flag")
+        XCTAssertEqual(store.currentWorkspace?.scope, "two")
+        XCTAssertEqual(store.currentWorkspace?.generation, 2)
+        XCTAssertEqual(store.roomsScope.rooms.first?.name, "two/2")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "two/2")
+        let opsAfterControlResume = await bridge.requests.filter { $0.type == "ops.agents.list" }.count
+        XCTAssertEqual(opsBeforeControlResume, opsAfterControlResume)
+        store.isRefreshing = false
+
+        // 2. Suspend inside refreshAllScopes scoped content ("rooms/live/library") readWorkspace while switching to three/3.
+        store.liveSubTab = .compute
+        await bridge.holdSnapshot()
+        let suspendedContent = Task { await store.refreshLiveCenter() }
+        try await bridge.waitForRequest(count: 1)
+
+        await activate(snapshot("three", generation: 3, account: "c"), in: store)
+        store.isRefreshing = true
+        let computeBeforeResume = await bridge.requests.filter { $0.type == "ops.compute.refresh" }.count
+        await bridge.resume()
+        await suspendedContent.value
+
+        XCTAssertTrue(store.isRefreshing, "Suspended content read in refreshLiveCenter must not overwrite or clear new workspace busy state")
+        XCTAssertEqual(store.currentWorkspace?.scope, "three")
+        XCTAssertEqual(store.currentWorkspace?.generation, 3)
+        XCTAssertEqual(store.roomsScope.rooms.first?.name, "three/3")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "three/3")
+        let computeAfterResume = await bridge.requests.filter { $0.type == "ops.compute.refresh" }.count
+        XCTAssertEqual(computeBeforeResume, computeAfterResume)
+        store.isRefreshing = false
+
+        // 3. Retired workspace refreshLiveCenter suspended in control snapshot while an external refresh re-activates
+        // the SAME core (same hubGeneration and workspaceEpoch, fresh WorkspaceLease).
+        store.retireWorkspaceContent()
+        XCTAssertNil(store.currentWorkspace)
+        store.liveSubTab = .agents
+        await bridge.holdControlSnapshot()
+        let staleRecovery = Task { await store.refreshLiveCenter() }
+        try await bridge.waitForRequest(count: 1)
+
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.currentWorkspace?.scope, "three")
+        store.isRefreshing = true
+        let opsBeforeSameCoreResume = await bridge.requests.filter { $0.type == "ops.agents.list" }.count
+        await bridge.resume()
+        await staleRecovery.value
+
+        XCTAssertTrue(store.isRefreshing, "Superseded retired refreshLiveCenter must not clobber same-core re-activated workspace")
+        let opsAfterSameCoreResume = await bridge.requests.filter { $0.type == "ops.agents.list" }.count
+        XCTAssertEqual(opsBeforeSameCoreResume, opsAfterSameCoreResume)
+        store.isRefreshing = false
+
+        // 4. Current-workspace refreshLiveCenter still finishes cleanly and clears isRefreshing.
+        store.liveSubTab = .overview
+        await store.refreshLiveCenter()
+        XCTAssertFalse(store.isRefreshing)
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "three/3")
+    }
+
+    func testLeaseBoundSecondarySheetsMailCanvasAndRoomsShellMutations() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let first = try XCTUnwrap(store.currentWorkspace)
+        let room = RoomListItemDTO(id: "r", name: "Shared Room", unreadMessageCount: 2)
+        let destRoom = RoomListItemDTO(id: "r2", name: "Target Room")
+        let msg = MessageDTO(id: "m1", tenantId: "t", roomId: "r", rawMessage: "Hello")
+        let section = RoomCustomSectionDTO(id: "sec_1", name: "Ops", roomIds: ["r"])
+        let verdictCard = JuryVerdictCardDTO(
+            topic: "Ship?",
+            summary: "Ready",
+            verdictLabel: "consensus",
+            tallies: JuryVerdictTalliesDTO(support: 2, caution: 0, oppose: 0, abstain: 0),
+            jurors: [],
+            consensus: [],
+            recommendedNextSteps: [],
+            roundsCompleted: 1,
+            totalTokens: 100
+        )
+
+        // 1. MailCanvasReviewSheet lease ownership and mid-flight switch protection.
+        await store.openMailCanvas(documentId: "doc_mail_1", workspace: first)
+        XCTAssertEqual(store.mailCanvasDocumentId, "doc_mail_1")
+        XCTAssertTrue(store.mailCanvasWorkspace === first)
+        XCTAssertEqual(store.mailCanvasState?.status, "draft")
+        let mailGetReq = await bridge.requests.last { $0.type == "mail.get" }
+        XCTAssertEqual(mailGetReq?.workspaceScope, "one")
+        XCTAssertEqual(mailGetReq?.workspaceGeneration, 1)
+
+        await bridge.pause()
+        let inFlightSend = Task { await store.sendActiveMailCanvas(workspace: first) }
+        try await bridge.waitForRequest(count: 1)
+        XCTAssertTrue(store.mailCanvasBusy)
+
+        // Stage RoomsShell sheets and leaveTarget under workspace one/1, then switch to two/2.
+        let roomsShellLeave = RoomLeaveConfirmation(room: room, workspace: first)
+        let moveSectionTarget = ScopedWorkspaceTarget(value: room, workspace: first)
+        store.stageRoomCreateSheet(for: "act_bot", workspace: first)
+        store.stageRoomOrganizeSheet(workspace: first)
+        store.stageHelpersCreateSheet(workspace: first)
+        XCTAssertTrue(roomsShellLeave.isCurrent(in: store))
+        XCTAssertTrue(moveSectionTarget.isCurrent(in: store))
+        XCTAssertTrue(store.showRoomCreateSheet)
+        XCTAssertTrue(store.showRoomOrganizeSheet)
+        XCTAssertTrue(store.helpersShowCreateSheet)
+
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        let second = try XCTUnwrap(store.currentWorkspace)
+
+        // Switch must dismiss MailCanvas, RoomsShell sheets, and invalidate leave/move targets immediately.
+        XCTAssertNil(store.mailCanvasDocumentId)
+        XCTAssertNil(store.mailCanvasWorkspace)
+        XCTAssertNil(store.mailCanvasState)
+        XCTAssertFalse(store.mailCanvasBusy)
+        XCTAssertFalse(store.showRoomCreateSheet)
+        XCTAssertNil(store.roomCreateSheetWorkspace)
+        XCTAssertFalse(store.showRoomOrganizeSheet)
+        XCTAssertNil(store.roomOrganizeSheetWorkspace)
+        XCTAssertFalse(store.helpersShowCreateSheet)
+        XCTAssertNil(store.helpersCreateSheetWorkspace)
+        XCTAssertFalse(roomsShellLeave.isCurrent(in: store))
+        XCTAssertFalse(moveSectionTarget.isCurrent(in: store))
+
+        // Open workspace two/2's MailCanvas before resuming workspace one/1's stale mail.send.
+        await store.openMailCanvas(documentId: "doc_mail_2", workspace: second)
+        await bridge.resume()
+        await inFlightSend.value
+        XCTAssertEqual(store.mailCanvasDocumentId, "doc_mail_2")
+        XCTAssertTrue(store.mailCanvasWorkspace === second)
+        XCTAssertEqual(store.mailCanvasState?.status, "draft")
+        XCTAssertFalse(store.mailCanvasBusy)
+
+        // 2. Stale lease `first` must be discarded before ANY write across MailCanvas, RoomInspector,
+        // ChatParitySheets, RoomChat secondary actions, Wave4Decisions, and RoomsShell mutations.
+        let reqCountBeforeStale = await bridge.requests.count
+        await store.openMailCanvas(documentId: "doc_stale", workspace: first)
+        await store.sendActiveMailCanvas(workspace: first)
+        await store.declineActiveMailCanvas(workspace: first)
+        await roomsShellLeave.confirm(in: store)
+        await store.loadRoomInspector(roomId: "r", workspace: first)
+        await store.updateRoomMetadata(roomId: "r", name: "Stale", description: "", workspace: first)
+        await store.setRoomArchive(room, archived: true, workspace: first)
+        await store.addRoomMember(roomId: "r", actorId: "act_a", workspace: first)
+        await store.removeRoomMember(roomId: "r", actorId: "act_a", workspace: first)
+        await store.togglePinMessage(roomId: "r", messageId: "m1", workspace: first)
+        let staleShare = await store.createRoomShare(roomId: "r", workspace: first)
+        XCTAssertNil(staleShare)
+        await store.revokeRoomShare(roomId: "r", shareId: "sh_1", workspace: first)
+        let staleTelemetry = await store.fetchRoomContextTelemetry(roomId: "r", workspace: first)
+        XCTAssertNil(staleTelemetry)
+        let staleGuard = await store.fetchLocalJuryGuard(workspace: first)
+        XCTAssertNil(staleGuard)
+        let staleDebate = await store.runLocalJuryDebate(roomId: "r", topic: "Stale", workspace: first)
+        XCTAssertNil(staleDebate)
+        let staleVerdict = await store.postLocalJuryVerdict(roomId: "r", verdictCard: verdictCard, workspace: first)
+        XCTAssertFalse(staleVerdict)
+        do {
+            _ = try await store.runInstantReplayProjection(workspace: first)
+            XCTFail("Expected stale instant replay projection to throw")
+        } catch {}
+        await store.toggleMessageReaction(roomId: "r", message: msg, reactionId: "thumbs_up", workspace: first)
+        await store.forwardMessage(fromRoomId: "r", messageId: "m1", toRoom: destRoom, workspace: first)
+        await store.openOrCreateThread(roomId: "r", message: msg, workspace: first)
+        let staleSnippet = await store.saveSnippetFromConversation(
+            mode: "new",
+            targetHelperId: nil,
+            newHelperName: "Stale",
+            newHelperKind: .reference,
+            title: "Snippet",
+            content: "Text",
+            citation: "",
+            originRoomId: "r",
+            originMessageId: "m1",
+            workspace: first
+        )
+        XCTAssertFalse(staleSnippet)
+        await store.pinMessageAsCard(roomId: "r", message: msg, workspace: first)
+        await store.createGroupRoom(name: "Stale Group", description: "", memberIds: [], workspace: first)
+        await store.toggleRoomPin(room, workspace: first)
+        await store.toggleRoomUnread(room, workspace: first)
+        await store.markAllRoomsRead(workspace: first)
+        await store.markRoomRead("r", workspace: first)
+        store.toggleRoomMute(room, workspace: first)
+        XCTAssertFalse(store.mutedRoomIds.contains("r"))
+        await store.setRoomSortMode(.runningFirst, unpinnedOrder: ["r"], workspace: first)
+        await store.createCustomSection(name: "Stale", workspace: first)
+        await store.deleteCustomSection(section, workspace: first)
+        await store.assignRoomToSection(roomId: "r", sectionId: "sec_1", sectionName: "Ops", workspace: first)
+        await store.toggleSectionCollapse("sec_1", workspace: first)
+        await store.renameCustomSection(section, newName: "Renamed", workspace: first)
+        await store.moveCustomSection(section, direction: -1, workspace: first)
+        let staleConnections = await store.fetchExternalConnections(workspace: first)
+        XCTAssertTrue(staleConnections.isEmpty)
+        let staleDecision = await store.submitDecision(
+            roomId: "r",
+            card: DecisionCardDTO(decisionId: "dec_1", kind: "approval", status: "pending", title: "Approve", version: 1),
+            submission: DecisionSubmission(decision: DecisionVerb.approve, expectedVersion: 1),
+            workspace: first
+        )
+        XCTAssertFalse(staleDecision.ok)
+        let reqCountAfterStale = await bridge.requests.count
+        XCTAssertEqual(reqCountBeforeStale, reqCountAfterStale, "Stale captured lease must never dispatch any mutation")
+
+        // 3. Active stamped workspace `second` carries workspace_scope + workspace_generation across mutations.
+        let countBeforeSecond = await bridge.requests.count
+        await store.sendActiveMailCanvas(workspace: second)
+        await store.updateRoomMetadata(roomId: "r", name: "Active", description: "Desc", workspace: second)
+        await store.addRoomMember(roomId: "r", actorId: "act_b", workspace: second)
+        _ = await store.postLocalJuryVerdict(roomId: "r", verdictCard: verdictCard, workspace: second)
+        _ = try await store.runInstantReplayProjection(workspace: second)
+        await store.createCustomSection(name: "ActiveSec", workspace: second)
+        let secondStamped = await bridge.requests.dropFirst(countBeforeSecond).filter {
+            ["mail.send", "rooms.update", "rooms.addMember", "rooms.juryVerdict", "replay.project", "rooms.section.create"].contains($0.type)
+        }
+        XCTAssertEqual(secondStamped.count, 6)
+        XCTAssertTrue(secondStamped.allSatisfy { $0.workspaceScope == "two" && $0.workspaceGeneration == 2 })
+
+        // 4. Lock clears active MailCanvas and RoomsShell sheet leases.
+        store.stageRoomCreateSheet(workspace: second)
+        store.stageRoomOrganizeSheet(workspace: second)
+        await store.triggerLockNow()
+        XCTAssertNil(store.mailCanvasDocumentId)
+        XCTAssertNil(store.mailCanvasWorkspace)
+        XCTAssertFalse(store.showRoomCreateSheet)
+        XCTAssertFalse(store.showRoomOrganizeSheet)
+
+        // 5. Legacy bridge (no workspace_scope/generation/verified) retains full compatibility.
+        await store.recoverUnlockByDisablingLock()
+        await activate(snapshot(nil, generation: nil, verified: nil), in: store)
+        let legacy = try XCTUnwrap(store.currentWorkspace)
+        let countBeforeLegacy = await bridge.requests.count
+        await store.openMailCanvas(documentId: "doc_legacy", workspace: legacy)
+        await store.sendActiveMailCanvas(workspace: legacy)
+        await store.declineActiveMailCanvas(workspace: legacy)
+        await store.updateRoomMetadata(roomId: "r", name: "Legacy", description: "", workspace: legacy)
+        let legacyLeave = RoomLeaveConfirmation(room: room, workspace: legacy)
+        await legacyLeave.confirm(in: store)
+        let legacyReqs = await bridge.requests.dropFirst(countBeforeLegacy).filter {
+            ["mail.get", "mail.send", "mail.decline", "rooms.update", "rooms.setParticipation"].contains($0.type)
+        }
+        XCTAssertEqual(legacyReqs.count, 5)
+        XCTAssertTrue(legacyReqs.allSatisfy { $0.workspaceScope == nil && $0.workspaceGeneration == nil })
     }
 }

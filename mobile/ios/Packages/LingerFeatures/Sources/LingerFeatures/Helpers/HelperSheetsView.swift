@@ -10,6 +10,7 @@ public struct HelperEditorSheet: View {
     @Bindable public var store: LingerAppStore
 
     public let editing: HelperDTO?
+    private let capturedWorkspace: WorkspaceLease?
     public let onSaved: (HelperDTO?) -> Void
     public let onDismiss: () -> Void
 
@@ -28,11 +29,13 @@ public struct HelperEditorSheet: View {
     public init(
         store: LingerAppStore,
         editing: HelperDTO?,
+        workspace: WorkspaceLease? = nil,
         onSaved: @escaping (HelperDTO?) -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.store = store
         self.editing = editing
+        self.capturedWorkspace = workspace
         self.onSaved = onSaved
         self.onDismiss = onDismiss
         if let editing {
@@ -41,6 +44,11 @@ public struct HelperEditorSheet: View {
             _ruleText = State(initialValue: editing.rule)
             _selectedKind = State(initialValue: editing.parsedKind)
         }
+    }
+
+    private var isWorkspaceValid: Bool {
+        guard let capturedWorkspace else { return true }
+        return capturedWorkspace === store.currentWorkspace
     }
 
     private var ctrl: HelpersController { store.helpersController }
@@ -242,6 +250,12 @@ public struct HelperEditorSheet: View {
                 }
             }
         }
+        .onChange(of: store.currentWorkspace?.id) { _, _ in
+            if !isWorkspaceValid {
+                ctrl.clearRecommendation()
+                onDismiss()
+            }
+        }
     }
 
     private var canSubmit: Bool {
@@ -253,7 +267,13 @@ public struct HelperEditorSheet: View {
     }
 
     private func submit() {
+        guard isWorkspaceValid else {
+            ctrl.clearRecommendation()
+            onDismiss()
+            return
+        }
         Task {
+            guard isWorkspaceValid else { return }
             if let editing {
                 let patch = HelpersOrganizer.buildHelperUpdatePatch(
                     editing: editing,
@@ -267,6 +287,7 @@ public struct HelperEditorSheet: View {
                     patch: patch,
                     confirmKindChange: confirmKindChangePause
                 )
+                guard isWorkspaceValid else { return }
                 if ok { onSaved(nil) }
             } else {
                 let desc = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? oneSentence : descriptionText
@@ -283,6 +304,7 @@ public struct HelperEditorSheet: View {
                     sourceNoteContent: selectedKind == .reference ? followUpAnswer : "",
                     idempotencyKey: idempotencyKey
                 )
+                guard isWorkspaceValid else { return }
                 if let created {
                     ctrl.clearRecommendation()
                     onSaved(created)
@@ -1090,6 +1112,7 @@ public struct SaveSnippetToHelperSheet: View {
     public let messageId: String
     public let snippetText: String
     public let defaultCitation: String
+    private let capturedWorkspace: WorkspaceLease?
     public let onDismiss: () -> Void
 
     @State private var mode: String = "existing"
@@ -1099,8 +1122,30 @@ public struct SaveSnippetToHelperSheet: View {
     @State private var title: String = ""
     @State private var citation: String = ""
 
+    public init(
+        store: LingerAppStore,
+        roomId: String,
+        messageId: String,
+        snippetText: String,
+        defaultCitation: String,
+        workspace: WorkspaceLease? = nil,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.store = store
+        self.roomId = roomId
+        self.messageId = messageId
+        self.snippetText = snippetText
+        self.defaultCitation = defaultCitation
+        self.capturedWorkspace = workspace ?? store.currentWorkspace
+        self.onDismiss = onDismiss
+    }
+
     private var ctrl: HelpersController { store.helpersController }
     private var lang: AppLanguagePreference { store.languagePreference }
+    private var activeWorkspace: WorkspaceLease? {
+        guard let capturedWorkspace, capturedWorkspace === store.currentWorkspace else { return nil }
+        return capturedWorkspace
+    }
 
     public var body: some View {
         NavigationStack {
@@ -1198,8 +1243,12 @@ public struct SaveSnippetToHelperSheet: View {
                         loading: ctrl.busyAction == "from_conversation",
                         enabled: canSubmit
                     ) {
+                        guard let workspace = activeWorkspace else {
+                            onDismiss()
+                            return
+                        }
                         Task {
-                            let ok = await ctrl.saveSnippetFromConversation(
+                            let ok = await store.saveSnippetFromConversation(
                                 mode: mode,
                                 targetHelperId: mode == "existing" ? targetHelperId : nil,
                                 newHelperName: mode == "new" ? newHelperName : nil,
@@ -1208,8 +1257,10 @@ public struct SaveSnippetToHelperSheet: View {
                                 content: snippetText,
                                 citation: citation,
                                 originRoomId: roomId,
-                                originMessageId: messageId
+                                originMessageId: messageId,
+                                workspace: workspace
                             )
+                            guard workspace === store.currentWorkspace else { return }
                             if ok { onDismiss() }
                         }
                     }
@@ -1226,12 +1277,25 @@ public struct SaveSnippetToHelperSheet: View {
             }
         }
         .task {
+            guard let workspace = activeWorkspace else {
+                onDismiss()
+                return
+            }
             await ctrl.loadHelpers(refresh: false)
+            guard workspace === store.currentWorkspace else {
+                onDismiss()
+                return
+            }
             if targetHelperId.isEmpty {
                 targetHelperId = ctrl.activeHelpers.first?.id ?? ""
             }
             if citation.isEmpty { citation = defaultCitation }
             if title.isEmpty { title = String(snippetText.prefix(40)) }
+        }
+        .onChange(of: store.currentWorkspace?.id) { _, _ in
+            if activeWorkspace == nil {
+                onDismiss()
+            }
         }
     }
 

@@ -615,6 +615,12 @@ extension LingerAppStore {
     }
 
     public func removeLocalMessage(roomId: String, messageId: String) {
+        guard let workspace = currentWorkspace else { return }
+        removeLocalMessage(roomId: roomId, messageId: messageId, workspace: workspace)
+    }
+
+    func removeLocalMessage(roomId: String, messageId: String, workspace: WorkspaceLease) {
+        guard workspace === currentWorkspace else { return }
         if var detail = roomDetailsById[roomId] {
             detail.messages.removeAll { $0.id == messageId }
             roomDetailsById[roomId] = detail
@@ -813,6 +819,15 @@ extension LingerAppStore {
     // MARK: - Message Actions (Reactions, Pins, Forward, Thread, Automation)
 
     public func toggleMessageReaction(roomId: String, message: MessageDTO, reactionId: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await toggleMessageReaction(roomId: roomId, message: message, reactionId: reactionId, workspace: workspace)
+    }
+
+    func toggleMessageReaction(roomId: String, message: MessageDTO, reactionId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
+        let isLocalDemo = core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId
+        guard isLocalDemo || workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
         let actorId = core.currentActorId().isEmpty ? "act_alex" : core.currentActorId()
         let currentlyReacted = message.reactions.first { $0.reactionId == reactionId }?.isReactedBy(actorId) == true
         let add = !currentlyReacted
@@ -829,20 +844,23 @@ extension LingerAppStore {
             roomDetailsById[roomId] = detail
         }
 
-        if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+        if isLocalDemo {
             return
         }
 
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: add ? "rooms.react" : "rooms.unreact",
             payload: .object([
                 "room_id": .string(roomId),
                 "message_id": .string(message.id),
                 "reaction_id": .string(reactionId),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if !resp.ok {
             await refreshRoomDetail(roomId: roomId)
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             showToast(TownL10n.string("chat_actions_action_failed", language: languagePreference), isError: true)
         }
     }
@@ -872,25 +890,41 @@ extension LingerAppStore {
     }
 
     public func togglePinMessage(roomId: String, messageId: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await togglePinMessage(roomId: roomId, messageId: messageId, workspace: workspace)
+    }
+
+    func togglePinMessage(roomId: String, messageId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
         let nextPinned = !isMessagePinned(roomId: roomId, messageId: messageId)
         if nextPinned {
             pinnedMessageIdsByRoom[roomId, default: []].insert(messageId)
         } else {
             pinnedMessageIdsByRoom[roomId]?.remove(messageId)
         }
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: nextPinned ? "rooms.pinMessage" : "rooms.unpinMessage",
-            payload: .object(["room_id": .string(roomId), "message_id": .string(messageId)])
+            payload: .object(["room_id": .string(roomId), "message_id": .string(messageId)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok || core.demoMode {
             showToast(TownL10n.string(nextPinned ? "chat_actions_pinned_toast" : "chat_actions_unpinned_toast", language: languagePreference))
         } else {
             await refreshPinnedMessages(roomId: roomId)
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             showToast(TownL10n.string("chat_actions_action_failed", language: languagePreference), isError: true)
         }
     }
 
     public func forwardMessage(fromRoomId: String, messageId: String, toRoom: RoomListItemDTO) async {
+        guard let workspace = currentWorkspace else { return }
+        await forwardMessage(fromRoomId: fromRoomId, messageId: messageId, toRoom: toRoom, workspace: workspace)
+    }
+
+    func forwardMessage(fromRoomId: String, messageId: String, toRoom: RoomListItemDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         if core.demoMode && fromRoomId == Wave3DemoFixtures.weeklyRoomId {
             if let source = roomDetail(for: fromRoomId).messages.first(where: { $0.id == messageId }) {
                 let fwd = MessageDTO(
@@ -907,14 +941,18 @@ extension LingerAppStore {
                 return
             }
         }
-        let resp = await bridge.dispatch(
+        guard workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.forwardMessage",
             payload: .object([
                 "room_id": .string(fromRoomId),
                 "message_id": .string(messageId),
                 "target_room_id": .string(toRoom.id),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.format("chat_actions_forwarded_toast", language: languagePreference, toRoom.name))
             await refreshAllScopes(scopes: ["rooms"])
@@ -924,14 +962,24 @@ extension LingerAppStore {
     }
 
     public func openOrCreateThread(roomId: String, message: MessageDTO) async {
+        guard let workspace = currentWorkspace else { return }
+        await openOrCreateThread(roomId: roomId, message: message, workspace: workspace)
+    }
+
+    func openOrCreateThread(roomId: String, message: MessageDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         if let existingId = message.thread?.threadRoomId, !existingId.isEmpty {
             await openRoom(existingId)
             return
         }
-        let resp = await bridge.dispatch(
+        guard workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.openThread",
-            payload: .object(["room_id": .string(roomId), "message_id": .string(message.id)])
+            payload: .object(["room_id": .string(roomId), "message_id": .string(message.id)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok, let opened = try? resp.data?.decode(OpenThreadResponseDTO.self), !opened.threadRoomId.isEmpty {
             await openRoom(opened.threadRoomId)
         } else if core.demoMode {
@@ -968,13 +1016,21 @@ extension LingerAppStore {
 
     /// Creates an automation strictly from user-entered fields (NEVER message content or files).
     public func createAutomationFromChat(_ draft: ChatRoutineDraft) async -> Bool {
+        guard let workspace = currentWorkspace else { return false }
+        return await createAutomationFromChat(draft, workspace: workspace)
+    }
+
+    func createAutomationFromChat(_ draft: ChatRoutineDraft, workspace: WorkspaceLease) async -> Bool {
+        guard workspace === currentWorkspace else { return false }
         guard draft.isValidForSubmission else { return false }
-        guard !core.demoMode, core.online, core.isConnected, !lockController.isLocked else {
+        guard !core.demoMode, core.online, core.isConnected, !lockController.isLocked,
+              workspace.scope == nil || canUseWorkspaceNetwork else {
             showToast(
                 TownL10n.string(core.demoMode ? "graphite_routine_demo" : "graphite_access", language: languagePreference)
             )
             return false
         }
+        let generation = hubGeneration
         let cadencePayload: JSONValue = switch draft.cadence {
         case .manual:
             .object(["kind": .string("manual")])
@@ -992,7 +1048,8 @@ extension LingerAppStore {
         if let mentionId = draft.mentionActorId, !mentionId.isEmpty {
             payload["mention_actor_id"] = .string(mentionId)
         }
-        let resp = await bridge.dispatch(type: "work.routine.create", payload: .object(payload))
+        let resp = await dispatchWorkspace(type: "work.routine.create", payload: .object(payload), workspace: workspace)
+        guard generation == hubGeneration, workspace === currentWorkspace else { return false }
         if resp.ok {
             showToast(TownL10n.string("work_routines_toast_saved", language: languagePreference))
             return true
@@ -1001,24 +1058,83 @@ extension LingerAppStore {
         return false
     }
 
+    func saveRoutineFromChat(draft: RoutineFormDraft, workspace: WorkspaceLease) async -> RoutineRecordDTO? {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return nil }
+        let saved = await workController.saveRoutine(
+            draft: draft,
+            workspace: workspace,
+            onWorkspaceChanged: { [weak self] in
+                if workspace === self?.currentWorkspace {
+                    self?.retireWorkspaceContent()
+                }
+            }
+        )
+        guard workspace === currentWorkspace else { return nil }
+        return saved
+    }
+
+    func saveSnippetFromConversation(
+        mode: String,
+        targetHelperId: String?,
+        newHelperName: String?,
+        newHelperKind: HelperKind,
+        title: String,
+        content: String,
+        citation: String,
+        originRoomId: String,
+        originMessageId: String,
+        workspace: WorkspaceLease
+    ) async -> Bool {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return false }
+        let ok = await helpersController.saveSnippetFromConversation(
+            mode: mode,
+            targetHelperId: targetHelperId,
+            newHelperName: newHelperName,
+            newHelperKind: newHelperKind,
+            title: title,
+            content: content,
+            citation: citation,
+            originRoomId: originRoomId,
+            originMessageId: originMessageId,
+            workspace: workspace,
+            onWorkspaceChanged: { [weak self] in
+                if workspace === self?.currentWorkspace {
+                    self?.retireWorkspaceContent()
+                }
+            }
+        )
+        guard workspace === currentWorkspace else { return false }
+        return ok
+    }
+
     // MARK: - Rooms Home Actions (Create, Direct, Pin, Unread, Mute, Leave, Archive, Organize, Inspector)
 
     public func createGroupRoom(name: String, description: String, memberIds: [String]) async {
+        guard let workspace = currentWorkspace else { return }
+        await createGroupRoom(name: name, description: description, memberIds: memberIds, workspace: workspace)
+    }
+
+    func createGroupRoom(name: String, description: String, memberIds: [String], workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let generation = hubGeneration
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "rooms.create",
             payload: .object([
                 "name": .string(trimmed),
                 "description": .string(description.trimmingCharacters(in: .whitespacesAndNewlines)),
                 "member_ids": .array(memberIds.map { .string($0) }),
-            ])
+            ]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self) {
             await refreshAllScopes(scopes: ["core", "rooms"])
-            guard generation == hubGeneration else { return }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             await openRoom(room.id)
         } else if core.demoMode {
             let selectedMembers = libraryScope.agents
@@ -1043,6 +1159,12 @@ extension LingerAppStore {
     }
 
     public func openDirectConversation(with peer: ActorRefDTO, botID: String? = nil) async {
+        guard let workspace = currentWorkspace else { return }
+        await openDirectConversation(with: peer, botID: botID, workspace: workspace)
+    }
+
+    func openDirectConversation(with peer: ActorRefDTO, botID: String? = nil, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         let generation = hubGeneration
         let tenant = core.tenantId ?? activeHostProfile?.tenantId ?? ""
         func allowed(_ id: String) -> Bool { id.isEmpty || tenant.isEmpty || id == tenant }
@@ -1056,17 +1178,18 @@ extension LingerAppStore {
             await openRoom(existing.id, botID: botID)
             return
         }
-        guard !isEffectivelyOffline else { return }
-        let resp = await bridge.dispatch(
+        guard !isEffectivelyOffline, core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let resp = await dispatchWorkspace(
             type: "rooms.openDirect",
-            payload: .object(["peer_actor_id": .string(peer.id)])
+            payload: .object(["peer_actor_id": .string(peer.id)]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self),
            room.isDirect, !room.id.isEmpty, !room.isArchived, !room.isLeft, allowed(room.tenantId),
            room.directPeer == nil || matches(room) {
             await refreshAllScopes(scopes: ["core", "rooms"])
-            guard generation == hubGeneration else { return }
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             // Older bridges may return the room without its direct peer. Confirm it in the refreshed list.
             guard matches(roomsScope.rooms.first { $0.id == room.id } ?? room) else {
                 showToast(TownL10n.string("chat_direct_open_failed", language: languagePreference), isError: true)
@@ -1092,13 +1215,20 @@ extension LingerAppStore {
     }
 
     public func toggleRoomPin(_ room: RoomListItemDTO) async {
+        guard let workspace = currentWorkspace else { return }
+        await toggleRoomPin(room, workspace: workspace)
+    }
+
+    func toggleRoomPin(_ room: RoomListItemDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let generation = hubGeneration
         let nextPinned = !room.isPinned
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "rooms.togglePin",
-            payload: .object(["room_id": .string(room.id), "pinned": .bool(nextPinned)])
+            payload: .object(["room_id": .string(room.id), "pinned": .bool(nextPinned)]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
             roomsScope.rooms[idx].pinnedAt = nextPinned ? ISO8601DateFormatter().string(from: Date()) : nil
         }
@@ -1109,11 +1239,21 @@ extension LingerAppStore {
     }
 
     public func toggleRoomUnread(_ room: RoomListItemDTO) async {
+        guard let workspace = currentWorkspace else { return }
+        await toggleRoomUnread(room, workspace: workspace)
+    }
+
+    func toggleRoomUnread(_ room: RoomListItemDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let generation = hubGeneration
         let prevUnread = room.unreadMessageCount
         if prevUnread > 0 {
-            _ = await bridge.dispatch(type: "rooms.markRead", payload: .object(["room_id": .string(room.id)]))
-            guard generation == hubGeneration else { return }
+            _ = await dispatchWorkspace(
+                type: "rooms.markRead",
+                payload: .object(["room_id": .string(room.id)]),
+                workspace: workspace
+            )
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
                 roomsScope.rooms[idx].unreadMessageCount = 0
             }
@@ -1121,7 +1261,7 @@ extension LingerAppStore {
                 TownL10n.string("rooms_marked_read_toast", language: languagePreference),
                 actionLabel: TownL10n.string("common_undo", language: languagePreference)
             ) { [weak self] in
-                guard let self, generation == self.hubGeneration else { return }
+                guard let self, generation == self.hubGeneration, workspace === self.currentWorkspace else { return }
                 if let idx = self.roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
                     self.roomsScope.rooms[idx].unreadMessageCount = prevUnread
                 }
@@ -1134,16 +1274,22 @@ extension LingerAppStore {
             showToast(TownL10n.string("rooms_marked_unread_toast", language: languagePreference))
         }
         await refreshAllScopes(scopes: ["core", "rooms"])
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
     }
 
     public func markAllRoomsRead() async {
+        guard let workspace = currentWorkspace else { return }
+        await markAllRoomsRead(workspace: workspace)
+    }
+
+    func markAllRoomsRead(workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let generation = hubGeneration
         let prevCounts = Dictionary(
             uniqueKeysWithValues: roomsScope.rooms.filter { $0.unreadMessageCount > 0 }.map { ($0.id, $0.unreadMessageCount) }
         )
-        _ = await bridge.dispatch(type: "rooms.markAllRead")
-        guard generation == hubGeneration else { return }
+        _ = await dispatchWorkspace(type: "rooms.markAllRead", payload: .object([:]), workspace: workspace)
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         for idx in roomsScope.rooms.indices {
             roomsScope.rooms[idx].unreadMessageCount = 0
         }
@@ -1151,7 +1297,7 @@ extension LingerAppStore {
             TownL10n.string("rooms_marked_all_read_toast", language: languagePreference),
             actionLabel: prevCounts.isEmpty ? nil : TownL10n.string("common_undo", language: languagePreference)
         ) { [weak self] in
-            guard let self, generation == self.hubGeneration else { return }
+            guard let self, generation == self.hubGeneration, workspace === self.currentWorkspace else { return }
             for (rid, count) in prevCounts {
                 if let idx = self.roomsScope.rooms.firstIndex(where: { $0.id == rid }) {
                     self.roomsScope.rooms[idx].unreadMessageCount = count
@@ -1160,10 +1306,16 @@ extension LingerAppStore {
             self.dismissToast()
         }
         await refreshAllScopes(scopes: ["core", "rooms"])
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
     }
 
     public func toggleRoomMute(_ room: RoomListItemDTO) {
+        guard let workspace = currentWorkspace else { return }
+        toggleRoomMute(room, workspace: workspace)
+    }
+
+    func toggleRoomMute(_ room: RoomListItemDTO, workspace: WorkspaceLease) {
+        guard workspace === currentWorkspace else { return }
         if mutedRoomIds.contains(room.id) {
             mutedRoomIds.remove(room.id)
             showToast(TownL10n.string("ios_rooms_unmuted_toast", language: languagePreference))
@@ -1205,12 +1357,19 @@ extension LingerAppStore {
     }
 
     public func setRoomArchive(_ room: RoomListItemDTO, archived: Bool) async {
+        guard let workspace = currentWorkspace else { return }
+        await setRoomArchive(room, archived: archived, workspace: workspace)
+    }
+
+    func setRoomArchive(_ room: RoomListItemDTO, archived: Bool, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let generation = hubGeneration
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "rooms.archive",
-            payload: .object(["room_id": .string(room.id), "archived": .bool(archived)])
+            payload: .object(["room_id": .string(room.id), "archived": .bool(archived)]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
             roomsScope.rooms[idx].archivedAt = archived ? ISO8601DateFormatter().string(from: Date()) : nil
         }
@@ -1223,29 +1382,45 @@ extension LingerAppStore {
     }
 
     public func setRoomSortMode(_ mode: RoomSortMode, unpinnedOrder: [String]) async {
+        guard let workspace = currentWorkspace else { return }
+        await setRoomSortMode(mode, unpinnedOrder: unpinnedOrder, workspace: workspace)
+    }
+
+    func setRoomSortMode(_ mode: RoomSortMode, unpinnedOrder: [String], workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let generation = hubGeneration
-        _ = await bridge.dispatch(
+        _ = await dispatchWorkspace(
             type: "rooms.setSortMode",
             payload: .object([
                 "sort_mode": .string(mode.rawValue),
                 "current_unpinned_order": .array(unpinnedOrder.map { .string($0) }),
-            ])
+            ]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         roomsScope.organization.sortMode = mode.rawValue
         await refreshAllScopes(scopes: ["rooms"])
     }
 
     public func createCustomSection(name: String, initialRoomId: String = "") async {
+        guard let workspace = currentWorkspace else { return }
+        await createCustomSection(name: name, initialRoomId: initialRoomId, workspace: workspace)
+    }
+
+    func createCustomSection(name: String, initialRoomId: String = "", workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let resp = await bridge.dispatch(
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.section.create",
             payload: .object([
                 "name": .string(trimmed),
                 "initial_room_id": .string(initialRoomId),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.format("room_admin_toast_section_created", language: languagePreference, trimmed))
         }
@@ -1253,10 +1428,19 @@ extension LingerAppStore {
     }
 
     public func deleteCustomSection(_ section: RoomCustomSectionDTO) async {
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        await deleteCustomSection(section, workspace: workspace)
+    }
+
+    func deleteCustomSection(_ section: RoomCustomSectionDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.section.delete",
-            payload: .object(["section_id": .string(section.id)])
+            payload: .object(["section_id": .string(section.id)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.format("room_admin_toast_section_deleted", language: languagePreference, section.name))
         }
@@ -1264,13 +1448,22 @@ extension LingerAppStore {
     }
 
     public func assignRoomToSection(roomId: String, sectionId: String, sectionName: String?) async {
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        await assignRoomToSection(roomId: roomId, sectionId: sectionId, sectionName: sectionName, workspace: workspace)
+    }
+
+    func assignRoomToSection(roomId: String, sectionId: String, sectionName: String?, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.section.assign",
             payload: .object([
                 "room_id": .string(roomId),
                 "section_id": .string(sectionId),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
             if let sectionName, !sectionName.isEmpty {
                 showToast(TownL10n.format("room_admin_toast_moved_to_section", language: languagePreference, sectionName))
@@ -1282,10 +1475,19 @@ extension LingerAppStore {
     }
 
     public func toggleSectionCollapse(_ sectionId: String) async {
-        _ = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        await toggleSectionCollapse(sectionId, workspace: workspace)
+    }
+
+    func toggleSectionCollapse(_ sectionId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        _ = await dispatchWorkspace(
             type: "rooms.section.toggleCollapse",
-            payload: .object(["section_id": .string(sectionId)])
+            payload: .object(["section_id": .string(sectionId)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         let current = roomsScope.organization.collapsedSections[sectionId] == true
         roomsScope.organization.collapsedSections[sectionId] = !current
         await refreshAllScopes(scopes: ["rooms"])
@@ -1294,6 +1496,12 @@ extension LingerAppStore {
     // MARK: - Room Inspector
 
     public func loadRoomInspector(roomId: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await loadRoomInspector(roomId: roomId, workspace: workspace)
+    }
+
+    func loadRoomInspector(roomId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
             let detail = roomDetail(for: roomId)
             let room = detail.room
@@ -1327,24 +1535,37 @@ extension LingerAppStore {
             )
             return
         }
-        let resp = await bridge.dispatch(
+        guard workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.inspect",
-            payload: .object(["room_id": .string(roomId)])
+            payload: .object(["room_id": .string(roomId)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok, let inspect = try? resp.data?.decode(RoomInspectDTO.self) {
             roomInspectById[roomId] = inspect
         }
     }
 
     public func updateRoomMetadata(roomId: String, name: String, description: String) async {
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        await updateRoomMetadata(roomId: roomId, name: name, description: description, workspace: workspace)
+    }
+
+    func updateRoomMetadata(roomId: String, name: String, description: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.update",
             payload: .object([
                 "room_id": .string(roomId),
                 "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
                 "description": .string(description.trimmingCharacters(in: .whitespacesAndNewlines)),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok || core.demoMode {
             if let idx = roomsScope.rooms.firstIndex(where: { $0.id == roomId }) {
                 roomsScope.rooms[idx].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1352,97 +1573,165 @@ extension LingerAppStore {
             }
             showToast(TownL10n.string("room_admin_toast_saved", language: languagePreference))
         }
-        await loadRoomInspector(roomId: roomId)
+        await loadRoomInspector(roomId: roomId, workspace: workspace)
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         await refreshAllScopes(scopes: ["rooms"])
     }
 
     public func createRoomShare(roomId: String) async -> String? {
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return nil }
+        return await createRoomShare(roomId: roomId, workspace: workspace)
+    }
+
+    func createRoomShare(roomId: String, workspace: WorkspaceLease) async -> String? {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return nil }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.createShare",
-            payload: .object(["room_id": .string(roomId)])
+            payload: .object(["room_id": .string(roomId)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return nil }
         if resp.ok {
             showToast(TownL10n.string("room_admin_toast_share_created", language: languagePreference))
-            await loadRoomInspector(roomId: roomId)
+            await loadRoomInspector(roomId: roomId, workspace: workspace)
+            guard generation == hubGeneration, workspace === currentWorkspace else { return nil }
             return resp.data?.objectValue?["share_url"]?.stringValue
         }
         return nil
     }
 
     public func revokeRoomShare(roomId: String, shareId: String) async {
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        await revokeRoomShare(roomId: roomId, shareId: shareId, workspace: workspace)
+    }
+
+    func revokeRoomShare(roomId: String, shareId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.revokeShare",
-            payload: .object(["room_id": .string(roomId), "share_id": .string(shareId)])
+            payload: .object(["room_id": .string(roomId), "share_id": .string(shareId)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("room_admin_toast_share_revoked", language: languagePreference))
-            await loadRoomInspector(roomId: roomId)
+            await loadRoomInspector(roomId: roomId, workspace: workspace)
         }
     }
 
     // MARK: - Wave 9 Closing Parity Actions (Members, Section Rename/Move, Context Telemetry, Local Jury)
 
     public func addRoomMember(roomId: String, actorId: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await addRoomMember(roomId: roomId, actorId: actorId, workspace: workspace)
+    }
+
+    func addRoomMember(roomId: String, actorId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let cleanActor = actorId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanActor.isEmpty else { return }
-        let resp = await bridge.dispatch(
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.addMember",
-            payload: .object(["room_id": .string(roomId), "actor_id": .string(cleanActor)])
+            payload: .object(["room_id": .string(roomId), "actor_id": .string(cleanActor)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok || core.demoMode {
-            await loadRoomInspector(roomId: roomId)
+            await loadRoomInspector(roomId: roomId, workspace: workspace)
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             await refreshAllScopes(scopes: ["rooms"])
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             showToast(TownL10n.string("room_admin_toast_saved", language: languagePreference))
         }
     }
 
     public func removeRoomMember(roomId: String, actorId: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await removeRoomMember(roomId: roomId, actorId: actorId, workspace: workspace)
+    }
+
+    func removeRoomMember(roomId: String, actorId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let cleanActor = actorId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanActor.isEmpty else { return }
-        let resp = await bridge.dispatch(
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.removeMember",
-            payload: .object(["room_id": .string(roomId), "actor_id": .string(cleanActor)])
+            payload: .object(["room_id": .string(roomId), "actor_id": .string(cleanActor)]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok || core.demoMode {
-            await loadRoomInspector(roomId: roomId)
+            await loadRoomInspector(roomId: roomId, workspace: workspace)
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             await refreshAllScopes(scopes: ["rooms"])
+            guard generation == hubGeneration, workspace === currentWorkspace else { return }
             showToast(TownL10n.string("room_admin_toast_saved", language: languagePreference))
         }
     }
 
     public func renameCustomSection(_ section: RoomCustomSectionDTO, newName: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await renameCustomSection(section, newName: newName, workspace: workspace)
+    }
+
+    func renameCustomSection(_ section: RoomCustomSectionDTO, newName: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        let resp = await bridge.dispatch(
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.section.rename",
             payload: .object([
                 "section_id": .string(section.id),
                 "name": .string(clean),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
             await refreshAllScopes(scopes: ["rooms"])
         }
     }
 
     public func moveCustomSection(_ section: RoomCustomSectionDTO, direction: Int) async {
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        await moveCustomSection(section, direction: direction, workspace: workspace)
+    }
+
+    func moveCustomSection(_ section: RoomCustomSectionDTO, direction: Int, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.section.move",
             payload: .object([
                 "section_id": .string(section.id),
                 "direction": .integer(Int64(direction)),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if resp.ok {
             await refreshAllScopes(scopes: ["rooms"])
         }
     }
 
     public func fetchRoomContextTelemetry(roomId: String) async -> RoomContextTelemetryResponseDTO? {
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return nil }
+        return await fetchRoomContextTelemetry(roomId: roomId, workspace: workspace)
+    }
+
+    func fetchRoomContextTelemetry(roomId: String, workspace: WorkspaceLease) async -> RoomContextTelemetryResponseDTO? {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return nil }
+        let resp = await dispatchWorkspace(
             type: "rooms.contextTelemetry",
-            payload: .object(["room_id": .string(roomId)])
+            payload: .object(["room_id": .string(roomId)]),
+            workspace: workspace
         )
+        guard workspace === currentWorkspace else { return nil }
         if resp.ok, let decoded = try? resp.data?.decode(RoomContextTelemetryResponseDTO.self) {
             return decoded
         }
@@ -1450,22 +1739,36 @@ extension LingerAppStore {
     }
 
     public func fetchLocalJuryGuard() async -> JuryMemoryGuardStatusDTO? {
-        let resp = await bridge.dispatch(type: "rooms.juryGuard")
-        guard resp.ok else { return nil }
+        guard let workspace = currentWorkspace else { return nil }
+        return await fetchLocalJuryGuard(workspace: workspace)
+    }
+
+    func fetchLocalJuryGuard(workspace: WorkspaceLease) async -> JuryMemoryGuardStatusDTO? {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return nil }
+        let resp = await dispatchWorkspace(type: "rooms.juryGuard", payload: .object([:]), workspace: workspace)
+        guard workspace === currentWorkspace, resp.ok else { return nil }
         return try? resp.data?.decode(JuryMemoryGuardStatusDTO.self)
     }
 
     public func runLocalJuryDebate(roomId: String, topic: String) async -> LocalArenaDebateResponseDTO? {
+        guard let workspace = currentWorkspace else { return nil }
+        return await runLocalJuryDebate(roomId: roomId, topic: topic, workspace: workspace)
+    }
+
+    func runLocalJuryDebate(roomId: String, topic: String, workspace: WorkspaceLease) async -> LocalArenaDebateResponseDTO? {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return nil }
         let cleanTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTopic.isEmpty else { return nil }
-        let resp = await bridge.dispatch(
+        let resp = await dispatchWorkspace(
             type: "rooms.juryDebate",
             payload: .object([
                 "room_id": .string(roomId),
                 "topic": .string(cleanTopic),
                 "rounds": .integer(2),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard workspace === currentWorkspace else { return nil }
         guard resp.ok else {
             showToast(CoreErrorSanitizer.sanitize(resp.message) ?? "Jury debate failed", isError: true)
             return nil
@@ -1475,14 +1778,24 @@ extension LingerAppStore {
 
     @discardableResult
     public func postLocalJuryVerdict(roomId: String, verdictCard: JuryVerdictCardDTO) async -> Bool {
+        guard let workspace = currentWorkspace else { return false }
+        return await postLocalJuryVerdict(roomId: roomId, verdictCard: verdictCard, workspace: workspace)
+    }
+
+    @discardableResult
+    func postLocalJuryVerdict(roomId: String, verdictCard: JuryVerdictCardDTO, workspace: WorkspaceLease) async -> Bool {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return false }
         guard let encoded = try? JSONValue.from(verdictCard) else { return false }
-        let resp = await bridge.dispatch(
+        let generation = hubGeneration
+        let resp = await dispatchWorkspace(
             type: "rooms.juryVerdict",
             payload: .object([
                 "room_id": .string(roomId),
                 "verdict_card": encoded,
-            ])
+            ]),
+            workspace: workspace
         )
+        guard generation == hubGeneration, workspace === currentWorkspace else { return false }
         if resp.ok || core.demoMode {
             showToast(TownL10n.string("ios_w9_jury_posted_toast", language: languagePreference))
             await refreshRoomDetail(roomId: roomId, loadFromServer: true)

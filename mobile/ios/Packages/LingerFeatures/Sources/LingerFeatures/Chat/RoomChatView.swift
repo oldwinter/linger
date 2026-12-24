@@ -5,23 +5,6 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-struct RoomLeaveConfirmation: Identifiable {
-    let id = UUID()
-    let room: RoomListItemDTO
-    let workspace: WorkspaceLease
-
-    @MainActor
-    func isCurrent(in store: LingerAppStore) -> Bool {
-        workspace === store.currentWorkspace
-    }
-
-    @MainActor
-    func confirm(in store: LingerAppStore) async {
-        guard isCurrent(in: store) else { return }
-        await store.setRoomParticipation(room, status: "left", workspace: workspace)
-    }
-}
-
 public struct RoomChatView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
@@ -41,10 +24,10 @@ public struct RoomChatView: View {
     @State private var hasInitialScrolled = false
     @State private var lastSeenMessageCount = 0
     @State private var replyTarget: MessageDTO?
-    @State private var actionTarget: ScopedSheetTarget<MessageDTO>?
-    @State private var excerptTarget: ScopedSheetTarget<MessageDTO>?
-    @State private var forwardTarget: ScopedSheetTarget<MessageDTO>?
-    @State private var routineTarget: ScopedSheetTarget<MessageDTO>?
+    @State private var actionTarget: ScopedWorkspaceTarget<MessageDTO>?
+    @State private var excerptTarget: ScopedWorkspaceTarget<MessageDTO>?
+    @State private var forwardTarget: ScopedWorkspaceTarget<MessageDTO>?
+    @State private var routineTarget: ScopedWorkspaceTarget<MessageDTO>?
     @State private var lightboxItem: AttachmentContent?
     @State private var shareFile: AttachmentContent?
     @State private var pickerWorkspace: WorkspaceLease?
@@ -61,14 +44,8 @@ public struct RoomChatView: View {
     @State private var leaveConfirmTarget: RoomLeaveConfirmation?
     @State private var expandedThinkingIds: Set<String> = []
     @State private var highlightedMessageId: String?
-    @State private var htmlPreviewTarget: ScopedSheetTarget<HtmlPreviewTarget>?
-    @State private var saveSnippetTarget: ScopedSheetTarget<MessageDTO>?
-
-    private struct ScopedSheetTarget<Value>: Identifiable {
-        let id = UUID()
-        let value: Value
-        let workspace: WorkspaceLease
-    }
+    @State private var htmlPreviewTarget: ScopedWorkspaceTarget<HtmlPreviewTarget>?
+    @State private var saveSnippetTarget: ScopedWorkspaceTarget<MessageDTO>?
 
     private struct RoomLoad: Equatable {
         let room: String
@@ -158,11 +135,11 @@ public struct RoomChatView: View {
     }
 
     private func workspaceSheetBinding<Value>(
-        _ target: Binding<ScopedSheetTarget<Value>?>
-    ) -> Binding<ScopedSheetTarget<Value>?> {
+        _ target: Binding<ScopedWorkspaceTarget<Value>?>
+    ) -> Binding<ScopedWorkspaceTarget<Value>?> {
         Binding(
             get: {
-                guard let current = target.wrappedValue, current.workspace === store.currentWorkspace else { return nil }
+                guard let current = target.wrappedValue, current.isCurrent(in: store) else { return nil }
                 return current
             },
             set: { target.wrappedValue = $0 }
@@ -191,7 +168,7 @@ public struct RoomChatView: View {
             }
 
             if isThreadView, let pid = room?.parentRoomId, let pName = parentRoomName {
-                threadParentBanner(parentId: pid, parentName: pName)
+                threadParentBanner(parentId: pid, parentName: pName, workspace: currentWorkspace)
             }
 
             if let bannerRun = store.chatBannerRun(forRoomId: roomId) {
@@ -293,7 +270,8 @@ public struct RoomChatView: View {
                         Task { await store.stopGenerating(roomId: roomId, workspace: currentWorkspace) }
                     },
                     onStartVoice: {
-                        Task { await store.startVoiceCall(roomId: roomId) }
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        Task { await store.startVoiceCall(roomId: roomId, workspace: currentWorkspace) }
                     }
                 )
             }
@@ -309,7 +287,11 @@ public struct RoomChatView: View {
             }
         }
         .onChange(of: currentBot?.id) { _, _ in if drawerOpen { setDrawer(false) } }
-        .onChange(of: replyTarget?.id) { _, _ in store.draftReplies[roomId] = replyTarget }
+        .onChange(of: replyTarget?.id) { _, _ in
+            if replyTarget == nil || store.currentWorkspace != nil {
+                store.draftReplies[roomId] = replyTarget
+            }
+        }
         .onAppear {
             replyTarget = store.draftReplies[roomId]
             draftText = store.draftText(for: roomId)
@@ -450,7 +432,7 @@ public struct RoomChatView: View {
                 canDraftRoutine: msg.canStartRoutine(room: room, actorId: currentActorId),
                 onReact: { reactionId in
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    Task { await store.toggleMessageReaction(roomId: roomId, message: msg, reactionId: reactionId) }
+                    Task { await store.toggleMessageReaction(roomId: roomId, message: msg, reactionId: reactionId, workspace: sheetWorkspace) }
                 },
                 onReplyQuote: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
@@ -458,31 +440,31 @@ public struct RoomChatView: View {
                 },
                 onReplyInThread: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    Task { await store.openOrCreateThread(roomId: roomId, message: msg) }
+                    Task { await store.openOrCreateThread(roomId: roomId, message: msg, workspace: sheetWorkspace) }
                 },
                 onTogglePin: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    Task { await store.togglePinMessage(roomId: roomId, messageId: msg.id) }
+                    Task { await store.togglePinMessage(roomId: roomId, messageId: msg.id, workspace: sheetWorkspace) }
                 },
                 onForward: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    forwardTarget = ScopedSheetTarget(value: msg, workspace: sheetWorkspace)
+                    forwardTarget = ScopedWorkspaceTarget(value: msg, workspace: sheetWorkspace)
                 },
                 onDraftRoutine: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    routineTarget = ScopedSheetTarget(value: msg, workspace: sheetWorkspace)
+                    routineTarget = ScopedWorkspaceTarget(value: msg, workspace: sheetWorkspace)
                 },
                 onSaveToHelper: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    saveSnippetTarget = ScopedSheetTarget(value: msg, workspace: sheetWorkspace)
+                    saveSnippetTarget = ScopedWorkspaceTarget(value: msg, workspace: sheetWorkspace)
                 },
                 onPinAsLiveCard: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    Task { await store.pinMessageAsCard(roomId: roomId, message: msg) }
+                    Task { await store.pinMessageAsCard(roomId: roomId, message: msg, workspace: sheetWorkspace) }
                 },
                 onCreateCommuteCard: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    store.openCommuteCreatorFromMessage(roomId: roomId, message: msg)
+                    store.openCommuteCreatorFromMessage(roomId: roomId, message: msg, workspace: sheetWorkspace)
                 },
                 onCopyFull: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
@@ -491,19 +473,19 @@ public struct RoomChatView: View {
                 },
                 onCopyExcerpt: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    excerptTarget = ScopedSheetTarget(value: msg, workspace: sheetWorkspace)
+                    excerptTarget = ScopedWorkspaceTarget(value: msg, workspace: sheetWorkspace)
                 },
                 onEditResend: isOwn ? {
                     guard sheetWorkspace === store.currentWorkspace else { return }
                     draftText = msg.displayText
                     store.updateDraft(roomId: roomId, text: msg.displayText, workspace: sheetWorkspace)
                     if msg.sendFailed {
-                        store.removeLocalMessage(roomId: roomId, messageId: msg.id)
+                        store.removeLocalMessage(roomId: roomId, messageId: msg.id, workspace: sheetWorkspace)
                     }
                 } : nil,
                 onDeleteLocal: msg.sendFailed ? {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    store.removeLocalMessage(roomId: roomId, messageId: msg.id)
+                    store.removeLocalMessage(roomId: roomId, messageId: msg.id, workspace: sheetWorkspace)
                 } : nil
             )
             .environment(\.townColors, colors)
@@ -522,15 +504,15 @@ public struct RoomChatView: View {
             let sheetWorkspace = target.workspace
             ForwardRoomPickerSheet(store: store, currentRoomId: roomId) { dest in
                 guard sheetWorkspace === store.currentWorkspace else { return }
-                Task { await store.forwardMessage(fromRoomId: roomId, messageId: msg.id, toRoom: dest) }
+                Task { await store.forwardMessage(fromRoomId: roomId, messageId: msg.id, toRoom: dest, workspace: sheetWorkspace) }
             }
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(item: workspaceSheetBinding($routineTarget)) { _ in
-            if let rm = room {
+        .sheet(item: workspaceSheetBinding($routineTarget)) { target in
+            if let rm = room, target.isCurrent(in: store) {
                 // HARD REDLINE: passes ONLY room, NEVER message text or attachment content!
-                ChatRoutineSheet(store: store, room: rm)
+                ChatRoutineSheet(store: store, room: rm, workspace: target.workspace)
                     .environment(\.townColors, colors)
                     .environment(\.townLanguage, language)
             }
@@ -544,7 +526,7 @@ public struct RoomChatView: View {
             } else if let msg = messagesWithStream.first(where: { $0.id == next }),
                       let currentWorkspace = store.currentWorkspace
             {
-                routineTarget = ScopedSheetTarget(value: msg, workspace: currentWorkspace)
+                routineTarget = ScopedWorkspaceTarget(value: msg, workspace: currentWorkspace)
             }
         }
         #endif
@@ -555,7 +537,8 @@ public struct RoomChatView: View {
                 roomId: roomId,
                 messageId: msg.id,
                 snippetText: msg.displayText,
-                defaultCitation: room?.name ?? ""
+                defaultCitation: room?.name ?? "",
+                workspace: target.workspace
             ) {
                 saveSnippetTarget = nil
             }
@@ -563,25 +546,25 @@ public struct RoomChatView: View {
             .environment(\.townLanguage, language)
         }
         .sheet(item: workspaceLeaseBinding($inspectorWorkspace)) { sheetWorkspace in
-            RoomInspectorView(store: store, roomId: roomId) { targetMessageId in
+            RoomInspectorView(store: store, roomId: roomId, workspace: sheetWorkspace) { targetMessageId in
                 guard sheetWorkspace === store.currentWorkspace else { return }
                 store.requestMessageFocus(roomId: roomId, messageId: targetMessageId)
             }
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
-        .sheet(item: workspaceLeaseBinding($contextTelemetryWorkspace)) { _ in
-            RoomContextTelemetrySheet(store: store, roomId: roomId)
+        .sheet(item: workspaceLeaseBinding($contextTelemetryWorkspace)) { sheetWorkspace in
+            RoomContextTelemetrySheet(store: store, roomId: roomId, workspace: sheetWorkspace)
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
         }
-        .sheet(item: workspaceLeaseBinding($localJuryWorkspace)) { _ in
-            LocalJurySheet(store: store, roomId: roomId)
+        .sheet(item: workspaceLeaseBinding($localJuryWorkspace)) { sheetWorkspace in
+            LocalJurySheet(store: store, roomId: roomId, workspace: sheetWorkspace)
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
         }
-        .sheet(item: workspaceLeaseBinding($instantReplayWorkspace)) { _ in
-            InstantReplaySheet(store: store, roomId: roomId)
+        .sheet(item: workspaceLeaseBinding($instantReplayWorkspace)) { sheetWorkspace in
+            InstantReplaySheet(store: store, roomId: roomId, workspace: sheetWorkspace)
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
         }
@@ -608,20 +591,36 @@ public struct RoomChatView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { store.mailCanvasDocumentId != nil && store.currentWorkspace != nil },
+                get: {
+                    store.mailCanvasDocumentId != nil
+                        && store.mailCanvasWorkspace != nil
+                        && store.mailCanvasWorkspace === store.currentWorkspace
+                },
                 set: { if !$0 { store.closeMailCanvas() } }
             )
         ) {
-            if let docId = store.mailCanvasDocumentId {
+            if let docId = store.mailCanvasDocumentId,
+               let sheetWorkspace = store.mailCanvasWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
                 MailCanvasReviewSheet(
                     documentId: docId,
                     mail: store.mailCanvasState,
                     loading: store.mailCanvasLoading,
                     busy: store.mailCanvasBusy,
                     error: store.mailCanvasError,
-                    onRetry: { Task { await store.openMailCanvas(documentId: docId) } },
-                    onSend: { Task { await store.sendActiveMailCanvas() } },
-                    onDecline: { Task { await store.declineActiveMailCanvas() } },
+                    onRetry: {
+                        guard sheetWorkspace === store.currentWorkspace else { return }
+                        Task { await store.openMailCanvas(documentId: docId, workspace: sheetWorkspace) }
+                    },
+                    onSend: {
+                        guard sheetWorkspace === store.currentWorkspace else { return }
+                        Task { await store.sendActiveMailCanvas(workspace: sheetWorkspace) }
+                    },
+                    onDecline: {
+                        guard sheetWorkspace === store.currentWorkspace else { return }
+                        Task { await store.declineActiveMailCanvas(workspace: sheetWorkspace) }
+                    },
                     onDismiss: { store.closeMailCanvas() }
                 )
                 .environment(\.townColors, colors)
@@ -737,14 +736,16 @@ public struct RoomChatView: View {
                 }
 
                 Button {
-                    Task { await store.startVoiceCall(roomId: roomId) }
+                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    Task { await store.startVoiceCall(roomId: roomId, workspace: workspace) }
                 } label: {
                     Label(TownL10n.string("chat_options_voice", language: language), systemImage: "waveform")
                 }
 
                 if let rm = room {
                     Button {
-                        Task { await store.toggleRoomPin(rm) }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.toggleRoomPin(rm, workspace: workspace) }
                     } label: {
                         Label(
                             TownL10n.string(rm.isPinned ? "chat_options_unpin" : "chat_options_pin", language: language),
@@ -753,13 +754,15 @@ public struct RoomChatView: View {
                     }
 
                     Button {
-                        Task { await store.markRoomRead(rm.id) }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.markRoomRead(rm.id, workspace: workspace) }
                     } label: {
                         Label(TownL10n.string("chat_options_mark_read", language: language), systemImage: "checkmark.circle")
                     }
 
                     Button {
-                        store.toggleRoomMute(rm)
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        store.toggleRoomMute(rm, workspace: workspace)
                     } label: {
                         let muted = store.mutedRoomIds.contains(rm.id)
                         Label(
@@ -806,8 +809,9 @@ public struct RoomChatView: View {
         .background(colors.dangerSoft)
     }
 
-    private func threadParentBanner(parentId: String, parentName: String) -> some View {
+    private func threadParentBanner(parentId: String, parentName: String, workspace: WorkspaceLease?) -> some View {
         Button {
+            guard let workspace, workspace === store.currentWorkspace else { return }
             Task { await store.openRoom(parentId) }
         } label: {
             HStack(spacing: 8) {
@@ -992,7 +996,7 @@ public struct RoomChatView: View {
                                             initiallyExpanded: store.debugExpandAnswerReceipts
                                         )
                                     } else if let card = msg.card {
-                                        inlineDecisionRow(message: msg, card: card, justNow: justNow, hub: hub)
+                                        inlineDecisionRow(message: msg, card: card, justNow: justNow, hub: hub, workspace: workspace)
                                     } else if isOwn {
                                         ownMessageRow(
                                             hub: hub,
@@ -1262,10 +1266,13 @@ public struct RoomChatView: View {
                 attachments(for: message, ink: colors.ink, muted: colors.inkMuted, background: colors.muted)
                 MessageDecisionSurfacesView(
                     message: message,
-                    onOpenMailCanvas: { docId in Task { await store.openMailCanvas(documentId: docId) } },
+                    onOpenMailCanvas: { docId in
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.openMailCanvas(documentId: docId, workspace: workspace) }
+                    },
                     onOpenHtmlPreview: { target in
                         guard let workspace, workspace === store.currentWorkspace else { return }
-                        htmlPreviewTarget = ScopedSheetTarget(value: target, workspace: workspace)
+                        htmlPreviewTarget = ScopedWorkspaceTarget(value: target, workspace: workspace)
                     }
                 )
             }
@@ -1275,10 +1282,10 @@ public struct RoomChatView: View {
             }
             .onLongPressGesture {
                 guard let workspace, workspace === store.currentWorkspace else { return }
-                actionTarget = ScopedSheetTarget(value: message, workspace: workspace)
+                actionTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
             }
 
-            reactionsAndThreadRow(message: message, isOwn: false)
+            reactionsAndThreadRow(message: message, isOwn: false, workspace: workspace)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1331,7 +1338,7 @@ public struct RoomChatView: View {
                 }
                 .onLongPressGesture {
                     guard let workspace, workspace === store.currentWorkspace else { return }
-                    actionTarget = ScopedSheetTarget(value: message, workspace: workspace)
+                    actionTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
                 }
 
                 if message.sendFailed {
@@ -1351,7 +1358,7 @@ public struct RoomChatView: View {
                     .buttonStyle(.plain)
                 }
 
-                reactionsAndThreadRow(message: message, isOwn: true)
+                reactionsAndThreadRow(message: message, isOwn: true, workspace: workspace)
 
                 if showTimestamp && !message.createdAt.isEmpty {
                     Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
@@ -1364,7 +1371,7 @@ public struct RoomChatView: View {
         }
     }
 
-    private func inlineDecisionRow(message: MessageDTO, card: DecisionCardDTO, justNow: String, hub: BotHub) -> some View {
+    private func inlineDecisionRow(message: MessageDTO, card: DecisionCardDTO, justNow: String, hub: BotHub, workspace: WorkspaceLease?) -> some View {
         let speaker = hub.bot(for: message.author, in: roomId)
         let scope = store.core.identityScopeKey(nativeCoreActive: store.diagnostics.isNativeActive)
         let attempt = OutboundAttempt(scope: scope, roomId: roomId, decisionId: card.decisionId, version: card.version)
@@ -1397,7 +1404,10 @@ public struct RoomChatView: View {
                     reviewDraftKey: store.reviewDraftKey(roomId: roomId, card: card),
                     scopedDrafts: store.isolation.scopedDrafts,
                     draftRevision: store.draftRevision,
-                    loadConnections: { await store.fetchExternalConnections() },
+                    loadConnections: {
+                        guard let workspace, workspace === store.currentWorkspace else { return [] }
+                        return await store.fetchExternalConnections(workspace: workspace)
+                    },
                     screenshotWorkspace: store.attachmentOwner(roomId: roomId, message: message),
                     fetchScreenshot: { decisionId, force, workspace in
                         await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force, workspace: workspace)
@@ -1414,7 +1424,8 @@ public struct RoomChatView: View {
                         }
                     },
                     onSubmit: { submission in
-                        await store.submitDecision(roomId: roomId, card: card, submission: submission)
+                        guard let workspace, workspace === store.currentWorkspace else { return (false, nil) }
+                        return await store.submitDecision(roomId: roomId, card: card, submission: submission, workspace: workspace)
                     }
                 )
             }
@@ -1502,7 +1513,7 @@ public struct RoomChatView: View {
     }
 
     @ViewBuilder
-    private func reactionsAndThreadRow(message: MessageDTO, isOwn: Bool) -> some View {
+    private func reactionsAndThreadRow(message: MessageDTO, isOwn: Bool, workspace: WorkspaceLease?) -> some View {
         let showThread = !isThreadView && (message.thread?.replyCount ?? 0) > 0 && !(message.thread?.threadRoomId.isEmpty ?? true)
         if !message.reactions.isEmpty || showThread {
             HStack(spacing: 6) {
@@ -1510,7 +1521,8 @@ public struct RoomChatView: View {
                 ForEach(message.reactions) { reaction in
                     let reacted = reaction.isReactedBy(currentActorId)
                     Button {
-                        Task { await store.toggleMessageReaction(roomId: roomId, message: message, reactionId: reaction.reactionId) }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.toggleMessageReaction(roomId: roomId, message: message, reactionId: reaction.reactionId, workspace: workspace) }
                     } label: {
                         HStack(spacing: 4) {
                             Text(ReactionCatalog.displayEmoji(for: reaction.reactionId))
@@ -1536,6 +1548,7 @@ public struct RoomChatView: View {
 
                 if showThread, let thread = message.thread {
                     Button {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
                         Task { await store.openRoom(thread.threadRoomId) }
                     } label: {
                         HStack(spacing: 4) {
@@ -1577,7 +1590,7 @@ public struct RoomChatView: View {
 
         Button {
             guard let workspace, workspace === store.currentWorkspace else { return }
-            excerptTarget = ScopedSheetTarget(value: message, workspace: workspace)
+            excerptTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
         } label: {
             Label(TownL10n.string("ios_chat_copy_excerpt", language: language), systemImage: "text.cursor")
         }
@@ -1592,7 +1605,7 @@ public struct RoomChatView: View {
         if !isThreadView {
             Button {
                 guard let workspace, workspace === store.currentWorkspace else { return }
-                Task { await store.openOrCreateThread(roomId: roomId, message: message) }
+                Task { await store.openOrCreateThread(roomId: roomId, message: message, workspace: workspace) }
             } label: {
                 Label(TownL10n.string("chat_actions_reply_thread", language: language), systemImage: "bubble.left.and.bubble.right")
             }
@@ -1600,7 +1613,7 @@ public struct RoomChatView: View {
 
         Button {
             guard let workspace, workspace === store.currentWorkspace else { return }
-            Task { await store.togglePinMessage(roomId: roomId, messageId: message.id) }
+            Task { await store.togglePinMessage(roomId: roomId, messageId: message.id, workspace: workspace) }
         } label: {
             let pinned = store.isMessagePinned(roomId: roomId, messageId: message.id)
             Label(
@@ -1611,7 +1624,7 @@ public struct RoomChatView: View {
 
         Button {
             guard let workspace, workspace === store.currentWorkspace else { return }
-            forwardTarget = ScopedSheetTarget(value: message, workspace: workspace)
+            forwardTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
         } label: {
             Label(TownL10n.string("chat_actions_forward_message", language: language), systemImage: "arrowshape.turn.up.forward")
         }
@@ -1619,7 +1632,7 @@ public struct RoomChatView: View {
         if message.canStartRoutine(room: room, actorId: currentActorId) {
             Button {
                 guard let workspace, workspace === store.currentWorkspace else { return }
-                routineTarget = ScopedSheetTarget(value: message, workspace: workspace)
+                routineTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
             } label: {
                 Label(TownL10n.string("graphite_routine", language: language), systemImage: "clock.arrow.2.circlepath")
             }
@@ -1637,7 +1650,7 @@ public struct RoomChatView: View {
 
         Button {
             guard let workspace, workspace === store.currentWorkspace else { return }
-            actionTarget = ScopedSheetTarget(value: message, workspace: workspace)
+            actionTarget = ScopedWorkspaceTarget(value: message, workspace: workspace)
         } label: {
             Label(TownL10n.string("chat_actions_sheet_title", language: language), systemImage: "ellipsis.circle")
         }
@@ -1687,7 +1700,7 @@ public struct RoomChatView: View {
             if let msg = messagesWithStream.first(where: { $0.id == targetId }),
                let currentWorkspace = store.currentWorkspace
             {
-                actionTarget = ScopedSheetTarget(value: msg, workspace: currentWorkspace)
+                actionTarget = ScopedWorkspaceTarget(value: msg, workspace: currentWorkspace)
             }
         }
         if let targetId = store.debugRoutineMessageId {
@@ -1695,7 +1708,7 @@ public struct RoomChatView: View {
             if let msg = messagesWithStream.first(where: { $0.id == targetId }),
                let currentWorkspace = store.currentWorkspace
             {
-                routineTarget = ScopedSheetTarget(value: msg, workspace: currentWorkspace)
+                routineTarget = ScopedWorkspaceTarget(value: msg, workspace: currentWorkspace)
             }
         }
         if store.debugOpenInspectorOnLaunch {
