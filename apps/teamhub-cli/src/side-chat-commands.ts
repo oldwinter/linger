@@ -121,6 +121,15 @@ function optionalRoom(args: CommandArguments): string | undefined {
   const roomId = positional ?? flag;
   return roomId === undefined ? undefined : id(roomId, "room_id");
 }
+function sideChatTarget(args: CommandArguments) {
+  assertPositionals(args, 1);
+  const sideChatId = id(args.positionals[0], "side_chat_id");
+  const roomId = option(args, "--room-id");
+  return {
+    side_chat_id: sideChatId,
+    ...(roomId === undefined ? {} : { room_id: id(roomId, "room_id") }),
+  };
+}
 function enumFlag(
   args: CommandArguments,
   flag: string,
@@ -443,11 +452,7 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
     },
     outputSchema: sideChatSummarySchema,
     async normalize(args) {
-      assertPositionals(args, 1);
-      const sideChatId = id(args.positionals[0], "side_chat_id");
-      const roomId = option(args, "--room-id")
-        ? id(option(args, "--room-id"), "room_id")
-        : undefined;
+      const target = sideChatTarget(args);
       const title = optionalText(args, "--title", 120);
       const effort = enumFlag(args, "--reasoning-effort", [
         "minimal",
@@ -477,8 +482,7 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
         ]);
       return {
         input: {
-          side_chat_id: sideChatId,
-          ...(roomId ? { room_id: roomId } : {}),
+          ...target,
           ...(title ? { title } : {}),
           ...(archive || restore ? { archived: archive } : {}),
           ...(hasBareFlag(args, "--promote") ? { promote: true } : {}),
@@ -566,16 +570,11 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
     },
     outputSchema: sideChatRecapOutputSchema,
     async normalize(args) {
-      assertPositionals(args, 1);
-      const sideChatId = id(args.positionals[0], "side_chat_id");
-      const roomId = option(args, "--room-id")
-        ? id(option(args, "--room-id"), "room_id")
-        : undefined;
+      const target = sideChatTarget(args);
       const summary = optionalText(args, "--summary", 10000);
       return {
         input: {
-          side_chat_id: sideChatId,
-          ...(roomId ? { room_id: roomId } : {}),
+          ...target,
           ...(summary ? { summary } : {}),
           ...(hasBareFlag(args, "--archive") ? { archive: true } : {}),
           ...(hasBareFlag(args, "--steer") ? { steer: true } : {}),
@@ -645,15 +644,10 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
     },
     outputSchema: sideChatComparisonOutputSchema,
     async normalize(args) {
-      assertPositionals(args, 1);
-      const sideChatId = id(args.positionals[0], "side_chat_id");
-      const roomId = option(args, "--room-id")
-        ? id(option(args, "--room-id"), "room_id")
-        : undefined;
+      const target = sideChatTarget(args);
       return {
         input: {
-          side_chat_id: sideChatId,
-          ...(roomId ? { room_id: roomId } : {}),
+          ...target,
           ...(hasBareFlag(args, "--unredacted") ? { unredacted: true } : {}),
         },
       };
@@ -724,16 +718,11 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
     },
     outputSchema: pendingConfirmationOutputSchema,
     async normalize(args) {
-      assertPositionals(args, 1);
-      const sideChatId = id(args.positionals[0], "side_chat_id");
-      const roomId = option(args, "--room-id")
-        ? id(option(args, "--room-id"), "room_id")
-        : undefined;
+      const target = sideChatTarget(args);
       const rationale = optionalText(args, "--rationale", 240);
       return {
         input: {
-          side_chat_id: sideChatId,
-          ...(roomId ? { room_id: roomId } : {}),
+          ...target,
           ...(rationale ? { rationale } : {}),
         },
       };

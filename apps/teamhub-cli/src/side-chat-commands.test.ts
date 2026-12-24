@@ -14,9 +14,12 @@ async function invoke(
 ) {
   const root = await mkdtemp(path.join(tmpdir(), "teamhub-side-chat-"));
   const requests: Request[] = [];
+  let stdout = "";
   let stderr = "";
   try {
-    const code = await runCli(["side-chat", ...args, "--json"], {
+    // Keep a trailing option without a value at the end of argv.
+    const argv = ["side-chat", args[0]!, "--json", ...args.slice(1)];
+    const code = await runCli(argv, {
       cwd: root,
       env: writeCliConfig(root, { scope }),
       fetch: async (input, init) => {
@@ -28,12 +31,14 @@ async function invoke(
           Response.error()
         );
       },
-      stdout: () => {},
+      stdout: (chunk) => {
+        stdout += chunk;
+      },
       stderr: (chunk) => {
         stderr += chunk;
       },
     });
-    return { code, stderr, requests };
+    return { code, stdout, stderr, requests };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -133,6 +138,100 @@ describe.each(["list", "create"])("side-chat %s Room selection", (command) => {
     });
   });
 });
+
+describe.each(["update", "recap", "compare", "delete"])(
+  "side-chat %s Room selection",
+  (command) => {
+    const write = command !== "compare";
+    const args = [
+      command,
+      "side_one",
+      ...(command === "update" ? ["--title", "Review"] : []),
+      ...(write ? ["--operation-id", "op_side_1"] : []),
+    ];
+
+    it.each([
+      ["--room-id="],
+      ["--room-id", ""],
+      ["--room-id", " \t "],
+      ["--room-id", "\u0085"],
+      ["--room-id", "bad room"],
+      ["--room-id", "x".repeat(129)],
+    ])("rejects invalid Room IDs locally (case %#)", async (...selector) => {
+      const result = await invoke([...args, ...selector], current);
+      expect(result.code).toBe(2);
+      expect(result.requests).toHaveLength(0);
+      expect(JSON.parse(result.stderr).error).toMatchObject({
+        code: "invalid_input",
+        details: { issues: [{ path: "room_id", code: "invalid_value" }] },
+      });
+    });
+
+    it.each([
+      { issue: "missing", selector: ["--room-id"] },
+      { issue: "conflict", selector: ["--room-id=one", "--room-id", "two"] },
+    ])("reports a --room-id $issue locally", async ({ issue, selector }) => {
+      const result = await invoke([...args, ...selector], current);
+      expect(result.code).toBe(2);
+      expect(result.requests).toHaveLength(0);
+      expect(JSON.parse(result.stderr).error).toMatchObject({
+        code: "usage",
+        details: { issues: [{ path: "--room-id", code: issue }] },
+      });
+    });
+
+    it.each([
+      { name: "omitted", selector: [], room: {} },
+      {
+        name: "explicit",
+        selector: ["--room-id", " room:one/1 "],
+        room: { room_id: "room:one/1" },
+      },
+    ])("preserves the $name Room target", async ({ selector, room }) => {
+      const { code, stdout, stderr, requests } = await invoke(
+        [...args, ...selector],
+        current,
+      );
+      expect(code, stderr).toBe(command === "delete" ? 6 : 0);
+      expect(stderr).toBe("");
+      if (command === "delete") {
+        expect(JSON.parse(stdout)).toMatchObject({
+          status: "pending_confirmation",
+          action_code: "side_chat.delete",
+          approval_request_id: "dec_side_1",
+        });
+      }
+      expect(requests).toHaveLength(1);
+      const request = requests[0]!;
+      expect(new URL(request.url).pathname).toBe(
+        `/api/agent/v1/side-chats/${command}`,
+      );
+      expect(request.headers.get("x-teamhub-context-id")).toBe(current.id);
+      expect(request.headers.get("x-teamhub-operation-id")).toBe(
+        write ? "op_side_1" : null,
+      );
+      expect(await request.json()).toEqual({
+        side_chat_id: "side_one",
+        ...room,
+        ...(command === "update" ? { title: "Review" } : {}),
+        ...(write ? { operation_id: "op_side_1" } : {}),
+      });
+    });
+
+    it("does not retry a denied target in the current Room", async () => {
+      const result = await invoke(
+        [...args, "--room-id=room_other"],
+        current,
+        Response.json({ error: { code: "not_found" } }, { status: 404 }),
+      );
+      expect(result.code).toBe(5);
+      expect(result.requests).toHaveLength(1);
+      expect(await result.requests[0]!.json()).toMatchObject({
+        room_id: "room_other",
+      });
+    });
+  },
+);
 
 it("does not create a Side Chat in a Task", async () => {
   const result = await invoke(["create"], { kind: "task", id: "task_1" });
