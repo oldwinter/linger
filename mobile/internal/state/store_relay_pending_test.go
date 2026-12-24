@@ -31,6 +31,37 @@ type pendingTestGateway struct {
 	pairCount   int
 }
 
+func TestRelayPhoneRevocationForgetsWorkspaceProof(t *testing.T) {
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	profile := config.HostProfile{
+		ID:            "relay_host",
+		Mode:          config.HostModeRelay,
+		RelayURL:      "wss://relay.invalid",
+		AccountID:     "account",
+		TenantID:      "tenant",
+		HostPublicKey: "host-key",
+		AddedAt:       time.Unix(1, 0),
+	}
+	if err := cfg.UpsertHost(profile); err != nil {
+		t.Fatal(err)
+	}
+	binding := config.BindCredentials("token", []byte("noise"))
+	if err := cfg.RememberWorkspace(profile, binding); err != nil {
+		t.Fatal(err)
+	}
+	store := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer store.Close()
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		if err := cfg.RememberWorkspace(profile, binding); err != nil {
+			t.Fatal(err)
+		}
+		store.forgetWorkspaceProofForRelayError(profile.ID, &relaytransport.RefusedError{Code: code})
+		if cfg.CanResumeWorkspace(profile, binding) {
+			t.Fatalf("%s retained the workspace proof", code)
+		}
+	}
+}
+
 type pendingGatewayConn struct {
 	wire       *relaytransport.WSWire
 	sendCipher *noise.CipherState

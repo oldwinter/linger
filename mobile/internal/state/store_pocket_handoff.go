@@ -165,12 +165,18 @@ func (s *AppStore) SyncLiveActivityGrant(
 	if s.pushMgr == nil {
 		return api.PushGrantResponse{}, errors.New("state: push bridge is unavailable")
 	}
+	session := s.SessionFor(ctx)
 	ah, ok := s.cfg.ActiveHost()
-	client := s.Client()
-	if !ok || client == nil {
+	client := session.Client
+	if !ok || client == nil || session.Scope == "" {
 		return api.PushGrantResponse{}, errors.New("state: no active host connected")
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	resp, err := s.pushMgr.SyncLiveActivityGrant(ctx, client, ah, i18n.ActiveLocale(), tokenKind, rawToken, activityID, handoffEnabled)
+	if !s.sameWorkspaceSession(session) {
+		return api.PushGrantResponse{}, context.Canceled
+	}
 	s.mu.Lock()
 	s.pushStatus = s.pushMgr.Status()
 	s.mu.Unlock()
@@ -184,11 +190,17 @@ func (s *AppStore) ClearLiveActivityGrant(ctx context.Context, tokenKind string)
 	if s.pushMgr == nil {
 		return nil
 	}
-	client := s.Client()
-	if client == nil {
+	session := s.SessionFor(ctx)
+	client := session.Client
+	if client == nil || session.Scope == "" {
 		return errors.New("state: no active host connected")
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	err := s.pushMgr.ClearLiveActivityGrant(ctx, client, tokenKind)
+	if !s.sameWorkspaceSession(session) {
+		return context.Canceled
+	}
 	s.mu.Lock()
 	s.pushStatus = s.pushMgr.Status()
 	s.mu.Unlock()

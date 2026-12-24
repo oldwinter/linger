@@ -57,6 +57,12 @@ func relayPendingErrorPhase(err error) ConnectionPhase {
 	return PhaseDisconnected
 }
 
+func (s *AppStore) forgetWorkspaceProofForRelayError(hostID string, err error) {
+	if relayPendingErrorPhase(err) == PhaseExpired {
+		_ = s.cfg.ForgetWorkspaceProof(hostID)
+	}
+}
+
 // PairWithRelayURI parses a TeamHub Noise_XK pairing URI (`linger://pair?d=...`
 // or `lingerx://pair?d=...`), generates an X25519 phone key pair stored strictly
 // in OS keychain/SecretsBackend, completes the Noise_XK pairing handshake, and
@@ -182,7 +188,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 			s.handleRTTUpdated(myGen, rtt)
 		},
 		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
-			s.mergeRelayWelcome(profileID, w)
+			s.mergeRelayWelcome(profileID, myGen, w)
 		},
 	})
 	if err != nil {
@@ -647,7 +653,13 @@ func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
 	s.notify()
 }
 
-func (s *AppStore) mergeRelayWelcome(hostID string, w relaytransport.WelcomePayload) {
+func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, w relaytransport.WelcomePayload) {
+	s.mu.RLock()
+	current := s.connGen == connGen
+	s.mu.RUnlock()
+	if !current {
+		return
+	}
 	var relayURLs []string
 	var relayPins map[string][]string
 	for _, r := range w.Relays {
@@ -808,31 +820,27 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 // Companion sync, cloud snapshots, Relay posture, and entitlement summary from
 // TeamHub (`/v0/tenants/:tenantId/companion/status`) and caches it in state.
 func (s *AppStore) FetchCompanionCloudStatus(ctx context.Context) (companion.ReadOnlySummary, error) {
-	client := s.Client()
-	if client == nil {
+	session := s.SessionFor(ctx)
+	client := session.Client
+	if client == nil || session.Scope == "" {
 		return companion.ReadOnlySummary{}, errors.New("state: not connected")
 	}
-	s.mu.RLock()
-	tenantID := strings.TrimSpace(s.tenantID)
-	myGen := s.connGen
-	s.mu.RUnlock()
-	if tenantID == "" {
-		if ah, ok := s.cfg.ActiveHost(); ok {
-			tenantID = strings.TrimSpace(ah.TenantID)
-		}
-	}
+	tenantID := strings.TrimSpace(session.TenantID)
 	if tenantID == "" {
 		return companion.ReadOnlySummary{}, errors.New("state: active tenant ID is unavailable")
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	summary, err := client.GetCompanionCloudStatus(ctx, tenantID)
 	if err != nil {
 		return companion.ReadOnlySummary{}, err
 	}
-	s.mu.Lock()
-	if s.connGen == myGen {
-		cp := cloneCompanionReadOnlySummary(summary)
-		s.companionCloudStatus = &cp
+	if !s.sameWorkspaceSession(session) {
+		return companion.ReadOnlySummary{}, context.Canceled
 	}
+	s.mu.Lock()
+	cp := cloneCompanionReadOnlySummary(summary)
+	s.companionCloudStatus = &cp
 	s.mu.Unlock()
 	s.notify()
 	return summary, nil
@@ -1037,7 +1045,7 @@ func (s *AppStore) ConfigureHostPush(ctx context.Context, hostID string, enabled
 		s.SetTransientError(api.PresentError(err))
 		return pushbridge.Status{}, err
 	}
-	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID && s.Client() != nil {
+	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID && s.SessionFor(ctx).Client != nil {
 		st, err := s.SyncPushGrant(ctx)
 		if err != nil {
 			s.SetTransientError(api.PresentError(err))
@@ -1059,7 +1067,8 @@ func (s *AppStore) SyncPushGrant(ctx context.Context) (pushbridge.Status, error)
 		return pushbridge.Status{}, nil
 	}
 	ah, ok := s.cfg.ActiveHost()
-	client := s.Client()
+	session := s.SessionFor(ctx)
+	client := session.Client
 	if !ok || client == nil {
 		st := s.pushMgr.Status()
 		s.mu.Lock()
@@ -1067,8 +1076,16 @@ func (s *AppStore) SyncPushGrant(ctx context.Context) (pushbridge.Status, error)
 		s.mu.Unlock()
 		return st, nil
 	}
+	if session.Scope == "" {
+		return pushbridge.Status{}, errors.New("state: workspace identity is unavailable")
+	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	locale := i18n.ActiveLocale()
 	st, err := s.pushMgr.SyncHostGrant(ctx, client, ah, locale)
+	if !s.sameWorkspaceSession(session) {
+		return pushbridge.Status{}, context.Canceled
+	}
 	s.mu.Lock()
 	s.pushStatus = st
 	s.mu.Unlock()

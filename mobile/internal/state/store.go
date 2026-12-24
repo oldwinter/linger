@@ -1285,7 +1285,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.handleRTTUpdated(myGen, rtt)
 		},
 		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
-			s.mergeRelayWelcome(hostID, w)
+			s.mergeRelayWelcome(hostID, myGen, w)
 		},
 	})
 	if err != nil {
@@ -1322,6 +1322,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			connCancel()
 			sessCancel()
 			if !isSuperseded() {
+				s.forgetWorkspaceProofForRelayError(hostID, probeErr)
 				s.mu.Lock()
 				if s.connGen == myGen {
 					s.connSessionCtx = nil

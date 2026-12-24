@@ -44,6 +44,42 @@ func TestWorkspaceBindingRequiresExactCredentials(t *testing.T) {
 	}
 }
 
+func TestSavePairingDoesNotInheritPreviousAccountIdentity(t *testing.T) {
+	s := NewStore(NewMemoryPreferencesBackend(), NewMemorySecretsBackend())
+	old := HostProfile{
+		ID:         "host",
+		Mode:       HostModeCompanion,
+		AccountID:  "old-account",
+		TenantID:   "old-tenant",
+		PrimaryURL: "https://old.invalid",
+		AddedAt:    time.Unix(1, 0),
+	}
+	if err := s.UpsertHost(old); err != nil {
+		t.Fatal(err)
+	}
+	binding := BindCredentials("old-token", nil)
+	if err := s.RememberWorkspace(old, binding); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.AccountID = ""
+	next.TenantID = ""
+	next.PrimaryURL = "https://new.invalid"
+	if err := s.SavePairing(next, func() error { return s.SaveSecret(next.ID, "new-token") }); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := s.Host(next.ID)
+	if !ok {
+		t.Fatal("paired host was not saved")
+	}
+	if got.AccountID != "" || got.TenantID != "" {
+		t.Fatalf("SavePairing inherited prior identity metadata: %+v", got)
+	}
+	if s.CanResumeWorkspace(got, binding) {
+		t.Fatal("pairing replacement retained prior workspace proof")
+	}
+}
+
 func TestSelectionAndInterruptedPairingAcrossRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "preferences.json")
 	backend := NewFilePreferencesBackend(path)

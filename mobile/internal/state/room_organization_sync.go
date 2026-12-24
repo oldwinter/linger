@@ -282,12 +282,11 @@ func (s *AppStore) runRoomOrgPutWorker(
 			reconciled := fromAPISidebarOrganization(res.Organization)
 			curLocal := s.loadRoomOrganizationLocked()
 			if !config.RoomSidebarOrganizationsEqual(curLocal, reconciled) {
-				primary, fallback := s.roomOrgScopeKeysLocked()
-				if saveErr := s.cfg.SetRoomSidebarOrganization(primary, reconciled); saveErr == nil {
-					if fallback != "" && fallback != primary {
-						_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
+				primary := s.roomOrgScopeKeyLocked()
+				if primary != "" {
+					if saveErr := s.cfg.SetRoomSidebarOrganization(primary, reconciled); saveErr == nil {
+						shouldNotify = true
 					}
-					shouldNotify = true
 				}
 			}
 		}
@@ -425,19 +424,10 @@ func (s *AppStore) runRoomOrgGetWorker(
 	if strings.TrimSpace(res.UpdatedAt) != "" {
 		remoteOrg := fromAPISidebarOrganization(res.Organization)
 		curLocal := s.loadRoomOrganizationLocked()
-		primary, fallback := s.roomOrgScopeKeysLocked()
-		if !config.RoomSidebarOrganizationsEqual(curLocal, remoteOrg) {
+		primary := s.roomOrgScopeKeyLocked()
+		if primary != "" && !config.RoomSidebarOrganizationsEqual(curLocal, remoteOrg) {
 			if saveErr := s.cfg.SetRoomSidebarOrganization(primary, remoteOrg); saveErr == nil {
-				if fallback != "" && fallback != primary {
-					_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
-				}
 				shouldNotify = true
-			}
-		} else if fallback != "" && fallback != primary {
-			if _, hasFallback := s.cfg.RoomSidebarOrganization(fallback); hasFallback {
-				if saveErr := s.cfg.SetRoomSidebarOrganization(primary, remoteOrg); saveErr == nil {
-					_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
-				}
 			}
 		}
 		s.mu.Unlock()

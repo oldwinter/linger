@@ -773,7 +773,7 @@ func moveInStringSlice(items []string, sourceID, targetID, position string) []st
 
 // --- AppStore persistence & reactive mutation methods ---
 
-func (s *AppStore) roomOrgScopeKeysLocked() (primaryKey, fallbackHostKey string) {
+func (s *AppStore) roomOrgScopeKeyLocked() string {
 	hostID := ""
 	accountID := ""
 	if ah, ok := s.cfg.ActiveHost(); ok {
@@ -784,25 +784,25 @@ func (s *AppStore) roomOrgScopeKeysLocked() (primaryKey, fallbackHostKey string)
 		(hostID == "" || s.identityHostID == hostID) {
 		accountID = strings.TrimSpace(s.identity.Account.ID)
 	}
-	primaryKey = config.RoomOrganizationScopeKey(hostID, accountID)
-	if hostID != "" && accountID != "" {
-		fallbackHostKey = config.RoomOrganizationHostFallbackKey(hostID)
+	if hostID == "" {
+		return config.RoomOrganizationScopeKey("", "")
 	}
-	return primaryKey, fallbackHostKey
+	if accountID == "" {
+		return ""
+	}
+	return config.RoomOrganizationScopeKey(hostID, accountID)
 }
 
 func (s *AppStore) loadRoomOrganizationLocked() config.RoomSidebarOrganization {
 	if s.workspaceGen != 0 && s.outboxSessionLocked().Scope == "" {
 		return config.DefaultRoomSidebarOrganization()
 	}
-	primary, fallback := s.roomOrgScopeKeysLocked()
+	primary := s.roomOrgScopeKeyLocked()
+	if primary == "" {
+		return config.DefaultRoomSidebarOrganization()
+	}
 	if org, ok := s.cfg.RoomSidebarOrganization(primary); ok {
 		return org
-	}
-	if fallback != "" {
-		if org, ok := s.cfg.RoomSidebarOrganization(fallback); ok {
-			return org
-		}
 	}
 	return config.DefaultRoomSidebarOrganization()
 }
@@ -820,7 +820,14 @@ func (s *AppStore) mutateRoomOrganization(fn func(cur config.RoomSidebarOrganiza
 		s.mu.Unlock()
 		return errors.New("state: room organization requires a workspace")
 	}
-	primary, fallback := s.roomOrgScopeKeysLocked()
+	primary := s.roomOrgScopeKeyLocked()
+	if primary == "" {
+		if _, ok := s.cfg.ActiveHost(); ok {
+			s.mu.Unlock()
+			return errors.New("state: room organization requires a verified workspace")
+		}
+		primary = config.RoomOrganizationScopeKey("", "")
+	}
 	cur := s.loadRoomOrganizationLocked()
 	next, err := fn(cur)
 	if err != nil {
@@ -828,9 +835,6 @@ func (s *AppStore) mutateRoomOrganization(fn func(cur config.RoomSidebarOrganiza
 		return err
 	}
 	saveErr := s.cfg.SetRoomSidebarOrganization(primary, next)
-	if saveErr == nil && fallback != "" && fallback != primary {
-		_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
-	}
 	if saveErr == nil {
 		s.noteLocalRoomOrgMutationLocked()
 	}

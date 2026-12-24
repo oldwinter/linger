@@ -102,7 +102,7 @@ func TestRoomOrgCloudSyncHydratesServerStateAndPersistsLocally(t *testing.T) {
 	}
 }
 
-func TestRoomOrgCloudSyncLosslessFirstUploadMigrationForLegacyLocalUser(t *testing.T) {
+func TestRoomOrgCloudSyncIgnoresLegacyHostOnlyOrganization(t *testing.T) {
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -149,32 +149,23 @@ func TestRoomOrgCloudSyncLosslessFirstUploadMigrationForLegacyLocalUser(t *testi
 		t.Fatalf("ConfigurePreviewHost: %v", err)
 	}
 
-	// Server had updated_at == "": client must automatically upload legacy local layout once.
-	waitForCondition(t, 2*time.Second, "lossless first-upload migration PUT", func() bool {
-		return srv.SidebarOrganization("ten_1").UpdatedAt != ""
-	})
-
-	cloud := srv.SidebarOrganization("ten_1")
-	if cloud.Organization.SortMode != "running-first" ||
-		fmt.Sprint(cloud.Organization.PinnedOrder) != "[room_general]" ||
-		fmt.Sprint(cloud.Organization.ManualOrder) != "[room_dm_scout room_ops]" ||
-		len(cloud.Organization.CustomSections) != 1 ||
-		cloud.Organization.CustomSections[0].ID != "sec_legacy" ||
-		cloud.Organization.CustomSections[0].Name != "Legacy Group" ||
-		!cloud.Organization.CollapsedSections["custom:sec_legacy"] {
-		t.Fatalf("migrated cloud organization mismatch: %+v", cloud)
+	// A host-only key belongs to an unknown owner and must not hydrate or upload
+	// into the verified account's workspace.
+	time.Sleep(200 * time.Millisecond)
+	if got := store.RoomOrganization(); !config.RoomSidebarOrganizationsEqual(got, config.DefaultRoomSidebarOrganization()) {
+		t.Fatalf("legacy host-only organization was read into the account workspace: %+v", got)
 	}
-	if gotPuts := putCount.Load(); gotPuts != 1 {
-		t.Fatalf("expected exactly 1 migration PUT, got %d", gotPuts)
+	if gotPuts := putCount.Load(); gotPuts != 0 {
+		t.Fatalf("expected no upload for an unowned legacy host-only key, got %d", gotPuts)
 	}
 
-	// Subsequent refresh sees updated_at != "" and identical layout -> zero extra PUTs.
+	// Subsequent refresh still cannot claim the unowned host-only key.
 	if err := store.RefreshActiveHost(context.Background()); err != nil {
 		t.Fatalf("second RefreshActiveHost: %v", err)
 	}
 	time.Sleep(120 * time.Millisecond)
-	if gotPuts := putCount.Load(); gotPuts != 1 {
-		t.Fatalf("expected no extra PUT after migration completed, got %d", gotPuts)
+	if gotPuts := putCount.Load(); gotPuts != 0 {
+		t.Fatalf("expected no upload after refresh for an unowned legacy host-only key, got %d", gotPuts)
 	}
 }
 

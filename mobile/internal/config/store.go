@@ -628,9 +628,6 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 			if profile.AddedAt.IsZero() {
 				profile.AddedAt = s.hosts[i].AddedAt
 			}
-			if profile.AccountID == "" {
-				profile.AccountID = s.hosts[i].AccountID
-			}
 			hosts[i] = cloneHostProfile(profile)
 			updated = true
 			break

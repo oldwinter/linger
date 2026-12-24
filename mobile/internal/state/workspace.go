@@ -324,6 +324,16 @@ func (s *AppStore) SessionFor(ctx context.Context) OutboxSession {
 	return sessionFor(ctx, s.OutboxSession())
 }
 
+func (s *AppStore) sameWorkspaceSession(expected OutboxSession) bool {
+	current := s.OutboxSession()
+	return current.Generation == expected.Generation &&
+		current.connGen == expected.connGen &&
+		current.Scope == expected.Scope &&
+		current.TenantID == expected.TenantID &&
+		current.Client == expected.Client &&
+		current.Cache == expected.Cache
+}
+
 func sessionFor(ctx context.Context, current OutboxSession) OutboxSession {
 	if v, ok := ctx.Value(workspaceContextKey{}).(OutboxSession); ok && (v.Generation != current.Generation || v.Scope != current.Scope || v.connGen != current.connGen) {
 		return OutboxSession{}

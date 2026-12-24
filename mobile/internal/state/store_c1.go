@@ -494,6 +494,8 @@ func (s *AppStore) ToggleRoomPin(ctx context.Context, roomID string, pinned bool
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if err := client.UpdateRoomPin(ctx, roomID, pinned); err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err
@@ -514,15 +516,14 @@ func (s *AppStore) ToggleRoomPin(ctx context.Context, roomID string, pinned bool
 		}
 	}
 	s.transientError = ""
-	primary, fallback := s.roomOrgScopeKeysLocked()
-	curOrg := s.loadRoomOrganizationLocked()
-	nextOrg := ApplyRoomPinChange(curOrg, roomID, pinned)
-	if !config.RoomSidebarOrganizationsEqual(curOrg, nextOrg) {
-		if err := s.cfg.SetRoomSidebarOrganization(primary, nextOrg); err == nil {
-			if fallback != "" && fallback != primary {
-				_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
+	primary := s.roomOrgScopeKeyLocked()
+	if primary != "" {
+		curOrg := s.loadRoomOrganizationLocked()
+		nextOrg := ApplyRoomPinChange(curOrg, roomID, pinned)
+		if !config.RoomSidebarOrganizationsEqual(curOrg, nextOrg) {
+			if err := s.cfg.SetRoomSidebarOrganization(primary, nextOrg); err == nil {
+				s.noteLocalRoomOrgMutationLocked()
 			}
-			s.noteLocalRoomOrgMutationLocked()
 		}
 	}
 	s.mu.Unlock()
@@ -594,6 +595,8 @@ func (s *AppStore) MarkRoomRead(ctx context.Context, roomID string) error {
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	var seq int64
 	s.mu.RLock()
 	for _, r := range s.rooms {
@@ -654,6 +657,8 @@ func (s *AppStore) SetRoomParticipation(ctx context.Context, roomID, status stri
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if _, err := client.SetRoomParticipation(ctx, roomID, status); err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err
@@ -1488,18 +1493,27 @@ func (s *AppStore) RunningTasksForRoom(roomID string) []api.TenantRunningTask {
 // CancelBackgroundTask cancels a running background task via
 // POST /v0/rooms/:roomId/background-tasks/:taskId/cancel and removes it from live state.
 func (s *AppStore) CancelBackgroundTask(ctx context.Context, roomID, taskID string) error {
-	client := s.SessionFor(ctx).Client
+	session := s.SessionFor(ctx)
+	client := session.Client
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	roomID = strings.TrimSpace(roomID)
 	taskID = strings.TrimSpace(taskID)
 	if roomID == "" || taskID == "" {
 		return errors.New("room_id and task_id are required")
 	}
 	if err := client.CancelRoomBackgroundTask(ctx, roomID, taskID); err != nil {
+		if !s.sameWorkspaceSession(session) {
+			return context.Canceled
+		}
 		s.SetTransientError(api.PresentError(err))
 		return err
+	}
+	if !s.sameWorkspaceSession(session) {
+		return context.Canceled
 	}
 	s.mu.Lock()
 	if len(s.runningTasks) > 0 {
@@ -1526,13 +1540,22 @@ func (s *AppStore) CancelBackgroundTask(ctx context.Context, roomID, taskID stri
 
 // CancelRun cancels an active Agent run via POST /v0/rooms/:r/runs/:run/cancel.
 func (s *AppStore) CancelRun(ctx context.Context, roomID, runID string) error {
-	client := s.SessionFor(ctx).Client
+	session := s.SessionFor(ctx)
+	client := session.Client
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if err := client.CancelRoomRun(ctx, roomID, runID); err != nil {
+		if !s.sameWorkspaceSession(session) {
+			return context.Canceled
+		}
 		s.SetTransientError(api.PresentError(err))
 		return err
+	}
+	if !s.sameWorkspaceSession(session) {
+		return context.Canceled
 	}
 	s.mu.Lock()
 	for i := range s.activeRuns {
@@ -1549,13 +1572,22 @@ func (s *AppStore) CancelRun(ctx context.Context, roomID, runID string) error {
 
 // RedeliverRunInputs retries unconfirmed inputs on a stopped run.
 func (s *AppStore) RedeliverRunInputs(ctx context.Context, roomID, runID string) error {
-	client := s.SessionFor(ctx).Client
+	session := s.SessionFor(ctx)
+	client := session.Client
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if err := client.RedeliverRoomRunUnconfirmedInputs(ctx, roomID, runID); err != nil {
+		if !s.sameWorkspaceSession(session) {
+			return context.Canceled
+		}
 		s.SetTransientError(api.PresentError(err))
 		return err
+	}
+	if !s.sameWorkspaceSession(session) {
+		return context.Canceled
 	}
 	s.SetStatusMessage(i18n.T("state.toast.inputs_redelivered"))
 	return nil
@@ -1571,16 +1603,25 @@ func (s *AppStore) ActOnLocalModel(ctx context.Context, computerID, modelID, act
 
 // ActOnLocalModelWithOptions invokes a local model action including optional unload_first and force load.
 func (s *AppStore) ActOnLocalModelWithOptions(ctx context.Context, computerID, modelID string, req api.LocalModelActionRequest) error {
-	client := s.SessionFor(ctx).Client
-	tenantID := s.Snapshot().TenantID
+	session := s.SessionFor(ctx)
+	client := session.Client
+	tenantID := session.TenantID
 	if client == nil || tenantID == "" {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if err := client.ActOnLocalComputerModelWithOptions(ctx, tenantID, computerID, modelID, req); err != nil {
+		if !s.sameWorkspaceSession(session) {
+			return context.Canceled
+		}
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
 	if lm, err := client.GetLocalComputerModels(ctx, tenantID, computerID); err == nil {
+		if !s.sameWorkspaceSession(session) {
+			return context.Canceled
+		}
 		s.mu.Lock()
 		s.localModels = &lm
 		s.transientError = ""
@@ -1592,16 +1633,25 @@ func (s *AppStore) ActOnLocalModelWithOptions(ctx context.Context, computerID, m
 
 // RecheckLocalModels triggers hardware & model catalog recheck on Desktop.
 func (s *AppStore) RecheckLocalModels(ctx context.Context, computerID string) error {
-	client := s.SessionFor(ctx).Client
-	tenantID := s.Snapshot().TenantID
+	session := s.SessionFor(ctx)
+	client := session.Client
+	tenantID := session.TenantID
 	if client == nil || tenantID == "" {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if err := client.RefreshLocalComputerModels(ctx, tenantID, computerID); err != nil {
+		if !s.sameWorkspaceSession(session) {
+			return context.Canceled
+		}
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
 	if lm, err := client.GetLocalComputerModels(ctx, tenantID, computerID); err == nil {
+		if !s.sameWorkspaceSession(session) {
+			return context.Canceled
+		}
 		s.mu.Lock()
 		s.localModels = &lm
 		s.transientError = ""
@@ -1613,15 +1663,24 @@ func (s *AppStore) RecheckLocalModels(ctx context.Context, computerID string) er
 
 // SwitchModelSource switches a Local Computer's model source (local / subscription / byok).
 func (s *AppStore) SwitchModelSource(ctx context.Context, computerID string, req api.ModelSourceSwitchRequest) (api.ModelSourceView, error) {
-	client := s.SessionFor(ctx).Client
-	tenantID := s.Snapshot().TenantID
+	session := s.SessionFor(ctx)
+	client := session.Client
+	tenantID := session.TenantID
 	if client == nil || tenantID == "" {
 		return api.ModelSourceView{}, errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	view, err := client.SwitchLocalComputerModelSource(ctx, tenantID, computerID, req)
 	if err != nil {
+		if !s.sameWorkspaceSession(session) {
+			return api.ModelSourceView{}, context.Canceled
+		}
 		s.SetTransientError(api.PresentError(err))
 		return api.ModelSourceView{}, err
+	}
+	if !s.sameWorkspaceSession(session) {
+		return api.ModelSourceView{}, context.Canceled
 	}
 	s.mu.Lock()
 	s.modelSource = &view
