@@ -8502,6 +8502,35 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(symConfigRoot, "skills", "ext-skill")); !os.IsNotExist(err) {
 			t.Fatalf("external skill was projected through symlinked skills root: %v", err)
 		}
+		// 2b. Symlinked <home>/.claude/skills -> ../.agents/skills (ConfigureClaudeContextHome when workspace == HOME) is allowed when .agents/skills is a real dir, but rejected if .agents/skills itself escapes.
+		wsHome := t.TempDir()
+		writeSyntheticCodexSkill(t, filepath.Join(wsHome, ".agents", "skills", "shared-ok"), "shared-ok", "Shared agent skill")
+		wsClaude := filepath.Join(wsHome, ".claude")
+		if err := os.MkdirAll(wsClaude, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(filepath.Join(wsHome, ".agents", "skills"), filepath.Join(wsClaude, "skills")); err != nil {
+			t.Fatal(err)
+		}
+		if gotShared, err := DiscoverClaudeSkills(wsClaude); err != nil || len(gotShared) != 1 || gotShared[0].Name != "shared-ok" {
+			t.Fatalf("DiscoverClaudeSkills(workspace==HOME .claude/skills -> .agents/skills) = (%+v, %v), want [shared-ok]", gotShared, err)
+		}
+		chainHome := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(chainHome, ".agents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(chainHome, ".claude"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(extDir, filepath.Join(chainHome, ".agents", "skills")); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(filepath.Join(chainHome, ".agents", "skills"), filepath.Join(chainHome, ".claude", "skills")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DiscoverClaudeSkills(filepath.Join(chainHome, ".claude")); err == nil {
+			t.Fatal("DiscoverClaudeSkills accepted chained symlink escaping through .agents/skills")
+		}
 		// 3. Case-variant skills/SYNCED/... and plugins/MARKETPLACES/... are excluded on both case-insensitive and case-sensitive FS.
 		caseHome := filepath.Join(t.TempDir(), ".claude")
 		caseSkills := filepath.Join(caseHome, "skills")
