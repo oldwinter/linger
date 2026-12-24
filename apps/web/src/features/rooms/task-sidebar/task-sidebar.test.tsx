@@ -210,6 +210,7 @@ describe("TaskSidebar", () => {
     const region = screen.getByRole("region", { name: title });
     expect(doc).toHaveAttribute("aria-controls", region.id);
     expect(region).toHaveAttribute("aria-labelledby", doc.id);
+    expect(region).toHaveAttribute("aria-label", title);
     const task = await within(region).findByTestId("md-task-checkbox");
     expect(collectVoiceElements()).toEqual(
       expect.arrayContaining([
@@ -245,6 +246,60 @@ describe("TaskSidebar", () => {
       doc,
     );
     expect(region).toBeVisible();
+  });
+
+  it("guards a reordered macOS draft when closing other views and discarding the last file", async () => {
+    const runtime = threadTestRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/recent-open",
+      () => new Response(null, { status: 204 }),
+    );
+    const title = "Checklist.md";
+    const file = await seedRoomUpload(runtime, "panel-checklist", {
+      file: new File(["- [ ] Pack maps"], title, { type: "text/markdown" }),
+      representationFormat: "markdown",
+    });
+    renderMacSidebar(runtime, [
+      { kind: "agentTasks", title: "Tasks" },
+      { kind: "roomInfo", title: "Room info" },
+      { kind: "file", documentId: file.id, title, previewCurrentVersion: true },
+    ]);
+    const strip = await screen.findByRole("group", { name: "Panel tabs" });
+    const group = within(strip);
+    const doc = group.getByRole("button", { name: title, current: "page" });
+    const tasks = group.getByRole("button", { name: "Tasks" });
+    const info = group.getByRole("button", { name: "Room info" });
+    const task = await screen.findByTestId("md-task-checkbox");
+    fireEvent.click(task);
+    act(() => doc.focus());
+    fireEvent.keyDown(doc, { altKey: true, key: "ArrowLeft", shiftKey: true });
+    expect(doc).toHaveFocus();
+    expect([...strip.querySelectorAll("[aria-controls]")]).toEqual([
+      tasks,
+      doc,
+      info,
+    ]);
+    fireEvent.click(info);
+    expect(info).toHaveAttribute("aria-current", "page");
+    expect(task).not.toBeVisible();
+    fireEvent.contextMenu(info);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close other tabs" }));
+    fireEvent.click(await screen.findByTestId("md-unsaved-continue"));
+    expect(tasks).toBeVisible();
+    expect(info).toBeVisible();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([doc]);
+    expect(task).toBeVisible();
+    expect(task).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(doc, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close tab" }));
+    fireEvent.click(await screen.findByTestId("md-unsaved-discard"));
+    await waitFor(() => expect(info).toHaveFocus());
+    expect(doc).not.toBeInTheDocument();
+    expect(strip).toHaveAttribute("role", "tablist");
+    expect(group.getAllByRole("tab")).toEqual([tasks, info]);
+    expect(info).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel", { name: "Room info" })).toBeVisible();
   });
 
   it("keeps macOS focus and order when the first Files view opens and the last closes", async () => {

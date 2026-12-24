@@ -224,14 +224,15 @@ const liveAreaOrder: VoiceElementArea[] = [
 let offeredElements = new Map<string, HTMLElement>();
 let lastClicked: HTMLElement | undefined;
 
+function hasAriaCurrent(element: HTMLElement) {
+  const current = element.getAttribute("aria-current");
+  return Boolean(current && current !== "false");
+}
+
 /** Whether the page marks this element as the open, selected or pressed one. */
 function isCurrent(element: HTMLElement) {
-  const marked = (name: string, off = "false") => {
-    const value = element.getAttribute(name);
-    return value !== null && value !== off;
-  };
   return (
-    marked("aria-current") ||
+    hasAriaCurrent(element) ||
     element.getAttribute("aria-selected") === "true" ||
     element.getAttribute("aria-pressed") === "true" ||
     element.dataset.state === "active"
@@ -475,7 +476,11 @@ export function voiceInPlaceState(id: string) {
   const control = element?.isConnected
     ? ["aria-expanded", "aria-pressed", "aria-checked", "aria-selected"]
         .map((attribute) => element.getAttribute(attribute) ?? "")
-        .concat(element.dataset.state ?? "", name ?? "")
+        .concat(
+          hasAriaCurrent(element) ? "current" : "",
+          element.dataset.state ?? "",
+          name ?? "",
+        )
         .join("|")
     : "gone";
   const layout = Array.from(document.querySelectorAll<HTMLElement>(layoutParts))
