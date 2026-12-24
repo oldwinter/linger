@@ -28,8 +28,24 @@ func sweepFixture(t *testing.T) (Policy, string, string) {
 	return ReadOnlySweepPolicy(root, filepath.Join(root, "workspace"), temp, home), home, temp
 }
 
+func TestSweepInstallationIDRejectsMissingDeniedAliasBeforeCreation(t *testing.T) {
+	base, home, temp := sweepFixture(t)
+	alias := filepath.Join(filepath.Dir(temp), "denied")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	base.DeniedPaths = append(base.DeniedPaths, filepath.Join(alias, "installation_id"))
+	if _, err := base.WithCodexSweepInstallationID(home, temp); err == nil {
+		t.Fatal("accepted an alias of a denied path")
+	}
+	if _, err := os.Lstat(filepath.Join(home, "installation_id")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("created a file at the denied path: %v", err)
+	}
+}
+
 func TestSweepInstallationIDFailsClosed(t *testing.T) {
 	for _, tc := range []string{
+		"world-writable", "executable", "setuid", "public-temp", "public-root",
 		"existing", "missing", "mode", "contents", "directory", "link", "hardlink", "replacement",
 		"linked-parent", "linked-temp", "shared-parent", "shared-temp", "unprotected", "writable",
 		"denied", "socket", "standard", "no-temp", "workspace", "other-home", "moved-temp",
@@ -57,6 +73,16 @@ func TestSweepInstallationIDFailsClosed(t *testing.T) {
 				must(os.Remove(id))
 			case "mode":
 				must(os.Chmod(id, 0o600))
+			case "world-writable":
+				must(os.Chmod(id, 0o666))
+			case "executable":
+				must(os.Chmod(id, 0o744))
+			case "setuid":
+				must(os.Chmod(id, os.ModeSetuid|0o644))
+			case "public-temp":
+				must(os.Chmod(temp, 0o755))
+			case "public-root":
+				must(os.Chmod(filepath.Dir(home), 0o755))
 			case "contents":
 				must(os.WriteFile(id, []byte("invalid"), 0o644))
 			case "directory":

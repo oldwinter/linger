@@ -100,6 +100,12 @@ func (id *sweepInstallationID) checkRoots(p Policy) error {
 			continue
 		}
 		resolved, err := filepath.EvalSymlinks(path)
+		// Before exclusive creation only the leaf can be missing from an
+		// alias of the ID. Resolve its existing parent without creating it.
+		if errors.Is(err, os.ErrNotExist) && filepath.Base(path) == "installation_id" {
+			resolved, err = filepath.EvalSymlinks(filepath.Dir(path))
+			resolved = filepath.Join(resolved, "installation_id")
+		}
 		if sweepPathWithin(id.path, path) || (err == nil && sweepPathWithin(id.path, resolved)) {
 			return errSweepStorage
 		}

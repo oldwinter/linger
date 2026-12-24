@@ -21,6 +21,7 @@ type localDiagnosticHandler struct {
 	mu      *sync.Mutex
 	secrets []string
 	attrs   []slog.Attr
+	sweep   bool
 }
 
 var diagnosticSecretKey = regexp.MustCompile(`(?i)token|secret|password|authorization|api.?key`)
@@ -29,12 +30,14 @@ var diagnosticBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;]+`)
 var diagnosticCredential = regexp.MustCompile(`(?i)((?:token|api[_-]?key|password|secret|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}]+`)
 
 func localDiagnosticLogger(directory string, spec OperationSpec, environment map[string]string) *slog.Logger {
+	handler := &localDiagnosticHandler{mu: &sync.Mutex{}}
 	if runtime.GOOS == "darwin" && spec.Provider == "codex" {
 		if scope := workspace.CodexSweepScopePath(directory, spec.AgentID, spec.ScopeID); scope != "" {
 			directory = scope
+			handler.sweep = true
 		}
 	}
-	handler := &localDiagnosticHandler{path: filepath.Join(directory, "runner-diagnostics.log"), mu: &sync.Mutex{}}
+	handler.path = filepath.Join(directory, "runner-diagnostics.log")
 	for key, value := range environment {
 		if diagnosticSecretKey.MatchString(key) && len(value) >= 4 {
 			handler.secrets = append(handler.secrets, value)
@@ -67,7 +70,11 @@ func (h *localDiagnosticHandler) redact(value string) string {
 	})
 	value = diagnosticBearer.ReplaceAllString(value, "$1 [REDACTED]")
 	value = diagnosticCredential.ReplaceAllString(value, "${1}[REDACTED]")
-	value = redact.Text(value)
+	if h.sweep {
+		value = redact.FailureText(value)
+	} else {
+		value = redact.Text(value)
+	}
 	if len(value) > 4096 {
 		value = value[:4096]
 	}

@@ -70,7 +70,7 @@ func (h *RuntimeHome) prepareCodexSweep(identity RuntimeHomeIdentity, logger *sl
 		runtimeHomeMu.Unlock()
 		defer privatefs.ReleaseLock(lock)
 		if current, err := os.Lstat(path); err == nil && os.SameFile(info, current) {
-			if err := os.RemoveAll(path); err != nil && logger != nil {
+			if err := removeWithMarkerLast(path, runtimeHomeLockFile); err != nil && logger != nil {
 				logger.Warn("Codex sweep home cleanup failed", "error", err)
 			}
 		}

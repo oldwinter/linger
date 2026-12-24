@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -372,6 +373,11 @@ func (op *codexOperation) finish(ctx context.Context, failure codexFailure) Outc
 				out.PublicDetail = "Codex exited while initializing the read-only sweep. Check Local Computer diagnostics and whether this Codex version supports read-only sweeps."
 			}
 		}
+	}
+	// The daemon also logs the local outcome, including stderr, independently
+	// of the public failure detail. Keep private sweep paths out of both logs.
+	if runtime.GOOS == "darwin" && proc.readOnlySweep && op.spec.RuntimeHome != "" && out.Error != "" {
+		out.Error = redact.FailureText(out.Error)
 	}
 	if failure.setup && setupMethod != "" {
 		attrs := []any{"phase", strings.ReplaceAll(setupMethod, "/", "_") + "_failure", "method", setupMethod,
