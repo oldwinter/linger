@@ -107,7 +107,11 @@ function usePanelTabLayout(
     if (!strip || !rows) return;
     const measure = () => {
       const available = strip.getBoundingClientRect().width;
-      if (!available) return;
+      if (!available) {
+        // A hidden strip can change selection and lose its document rows.
+        setLayout("active");
+        return;
+      }
       setLayout(
         layouts.find(
           (_, index) => rows[index]!.getBoundingClientRect().width <= available,

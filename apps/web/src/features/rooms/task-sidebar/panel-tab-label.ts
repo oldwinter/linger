@@ -43,22 +43,34 @@ export function documentTabHints(tabs: readonly PanelTab[]) {
       ? Array.from(segmenter.segment(text), (part) => part.segment)
       : Array.from(text);
   });
-  const first = names[0]!;
-  let difference = 0;
-  while (
-    first[difference] &&
-    names.every((name) => name[difference] === first[difference])
-  ) {
-    difference++;
-  }
-  const marks = names.map((name) => name[difference] ?? "");
-  const shorts = names.map((name) => {
+  // Compare each name with its closest match. An unrelated third document
+  // must not hide the difference between two otherwise similar names.
+  const differences = names.map((name) => {
+    let longest = 0;
+    for (const other of names) {
+      if (other === name) continue;
+      let shared = 0;
+      while (name[shared] && name[shared] === other[shared]) shared++;
+      longest = Math.max(longest, shared);
+    }
+    return longest;
+  });
+  const marks = names.map((name, index) => name[differences[index]!] ?? "");
+  const shorts = names.map((name, index) => {
     // Keep some context when the difference is near the end of a long name.
     const limit = 7;
-    const start = Math.max(0, Math.min(difference, name.length - limit));
-    const part = name.slice(start, start + limit).join("");
+    const start = Math.max(
+      0,
+      Math.min(differences[index]!, name.length - limit),
+    );
+    // Never replace just the final character with an ellipsis.
     const text =
-      name.length > start + limit ? part.replace(/\.$/u, "") + "…" : part;
+      name.length > start + limit + 1
+        ? name
+            .slice(start, start + limit)
+            .join("")
+            .replace(/\.$/u, "") + "…"
+        : name.slice(start).join("");
     return start ? "…" + text : text;
   });
   // Keep the smallest mark inside the icon target. Use document order when

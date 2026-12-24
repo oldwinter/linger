@@ -282,8 +282,13 @@ describe("PanelTabStrip", () => {
     expect(marks.size).toBe(2);
   });
 
-  it("uses the measured space for file names, then their differing text, then compact marks", () => {
+  it("uses the measured space for file names, then their differing text, then compact marks", ({
+    onTestFinished,
+  }) => {
     const observers = new Map<Element, () => void>();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -303,11 +308,12 @@ describe("PanelTabStrip", () => {
       id: `file:${index}`,
       documentId: String(index),
     }));
-    render(
+    const onActivate = vi.fn();
+    const strip = (activeTabId: string) => (
       <PanelTabStrip
-        activeTabId="agent"
+        activeTabId={activeTabId}
         launcherOpen={false}
-        onActivate={vi.fn()}
+        onActivate={onActivate}
         onClose={vi.fn()}
         onCollapse={vi.fn()}
         onCreate={vi.fn()}
@@ -322,8 +328,9 @@ describe("PanelTabStrip", () => {
           { id: "agent", kind: "agentInfo", title: "Nova", lastActivatedAt: 1 },
           ...docs,
         ]}
-      />,
+      />
     );
+    const { rerender } = render(strip("agent"));
     const list = screen.getByRole("tablist");
     const measure = (node: Element, width: number) =>
       vi
@@ -343,8 +350,8 @@ describe("PanelTabStrip", () => {
     expect(first).toHaveTextContent(docs[0]!.title);
     expect(second).toHaveTextContent(docs[1]!.title);
     resize(350);
-    expect(first).toHaveTextContent("alpha");
-    expect(second).toHaveTextContent("beta");
+    expect(first).toHaveTextContent("…alpha.md");
+    expect(second).toHaveTextContent("…beta.md");
     for (const width of [349, 178]) {
       resize(width);
       expect(first!.textContent).toBeTruthy();
@@ -363,6 +370,21 @@ describe("PanelTabStrip", () => {
     resize(350);
     expect(first).toHaveTextContent("alpha");
     expect(agent).toHaveFocus();
+
+    fireEvent.keyDown(agent!, { key: "ArrowRight" });
+    expect(first).toHaveFocus();
+    expect(onActivate).toHaveBeenCalledWith(docs[0]!.id);
+    resize(0);
+    rerender(strip(docs[0]!.id));
+    expect(list).toHaveAttribute("data-layout", "active");
+    expect(first).toHaveFocus();
+    expect(second!.textContent).toBe("");
+    resize(178);
+    fireEvent.keyDown(first!, { key: "ArrowRight" });
+    expect(second).toHaveFocus();
+    expect(onActivate).toHaveBeenLastCalledWith(docs[1]!.id);
+    fireEvent.keyDown(second!, { key: "ArrowLeft" });
+    expect(first).toHaveFocus();
   });
 
   it("uses distinct SVG paths for every panel kind and the document variant across entry points", () => {

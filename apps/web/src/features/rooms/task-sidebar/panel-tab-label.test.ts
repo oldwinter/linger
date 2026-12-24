@@ -37,6 +37,41 @@ describe("document tab hints", () => {
     expect(hints.get("b")).toEqual({ mark: "l", short: "…July.md" });
   });
 
+  it.each([
+    [
+      "quarterly-release-alpha.md",
+      "quarterly-release-beta.md",
+      "readme.md",
+      "abr",
+    ],
+    ["report.md", "report.json", "coverage.json", "mjc"],
+    [
+      "Cafe\u0301-\u{1f469}\u200d\u{1f4bb}-\u4e00.md",
+      "Caf\u00e9-\u{1f469}\u200d\u{1f4bb}-\u4e8c.md",
+      "readme.md",
+      "\u4e00\u4e8cr",
+    ],
+  ])("keeps meaningful hints for %s and %s beside %s", (a, b, c, marks) => {
+    const hints = documentTabHints([doc("a", a), doc("b", b), doc("c", c)]);
+    expect([...hints.values()].map((hint) => hint.mark).join("")).toBe(marks);
+    expect(hints.get("a")!.short).toContain(marks[0]);
+    expect(hints.get("b")!.short).toContain(marks[1]);
+  });
+
+  it("keeps hints nonempty and distinct for empty and prefix-only names", () => {
+    const hints = documentTabHints([
+      doc("a", ""),
+      doc("b", "weekly"),
+      doc("c", "weekly.md"),
+    ]);
+    expect([...hints.values()].map((hint) => hint.mark)).toEqual([
+      "1",
+      "2",
+      "3",
+    ]);
+    expect([...hints.values()].every((hint) => hint.short)).toBe(true);
+  });
+
   it("falls back to distinct numbers if even the compact labels match", () => {
     const hints = documentTabHints([
       doc("a", "notes.md"),
