@@ -2,7 +2,8 @@
   "issue": 2083,
   "synthetic": true,
   "before": "df7c66e5cdb2a7896e9b07651274c3b5650cd3b0",
-  "after": "438e8282494870038f3d2057558df1a82eb3c91e",
+  "prior": "438e8282494870038f3d2057558df1a82eb3c91e",
+  "after": "3f6f643f40b0b6b028590d01c7f97c3792fcebea",
   "method": "A real queue bar, chat actions, delivery hook, browser outbox and message sender in an isolated Chromium fixture. Each case used a fresh profile shared by its tabs. Only loopback traffic was allowed. The local BFF counted HTTP requests and sent synthetic run updates by SSE. All names, scopes and text are fictional.",
   "scenarios": {
     "clear": "A queued a follow-up. B cleared the queue and closed. Then A received a terminal run with a reply.",
@@ -14,6 +15,9 @@
     "inflight": "The BFF received the POST and withheld its response until after withdrawal. The single POST predates the withdrawal.",
     "reload": "A reloaded before completion.",
     "account, tenant": "B switched, queued new text and closed. A followed the changed owner after completion.",
+    "cold-account, cold-tenant": "B opened under a different identity from its first render, A closed, B queued and reloaded. On the rejected revision B also tried again after reload.",
+    "miss-wait, miss-denied, miss-owner, miss-keep, miss-wait-keep": "No storage events. B cleared and closed unless marked keep. A temporarily lost local storage read access during delivery, including after IndexedDB persistence in wait cases. The fixture then restored access, checked the bar and reloaded.",
+    "delay-remove, delay-edit": "A queued two items, received completion and waited after IndexedDB persistence. B removed or edited the first and closed, then A continued. The remaining queue stayed paused.",
     "room, side": "B queued another item in an independent Room or Side Chat. A delivered its own item only."
   },
   "summary": [
@@ -53,6 +57,41 @@
       "totalPosts": 1
     },
     {
+      "stage": "before",
+      "scenario": "cold-account",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "before",
+      "scenario": "cold-tenant",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "prior",
+      "scenario": "cold-account",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "prior",
+      "scenario": "cold-tenant",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "prior",
+      "scenario": "miss-wait",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
       "stage": "after",
       "scenario": "clear",
       "original": 0,
@@ -163,6 +202,69 @@
       "original": 1,
       "postsBeforeAnyResume": 1,
       "totalPosts": 1
+    },
+    {
+      "stage": "after",
+      "scenario": "cold-account",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "after",
+      "scenario": "cold-tenant",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-wait",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-wait-keep",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-owner",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-denied",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-keep",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "after",
+      "scenario": "delay-remove",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
+    },
+    {
+      "stage": "after",
+      "scenario": "delay-edit",
+      "original": 0,
+      "postsBeforeAnyResume": 0,
+      "totalPosts": 0
     }
   ],
   "runs": [
@@ -173,7 +275,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:45:03.006Z",
+          "at": "2026-12-24T03:13:15.012Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -182,7 +284,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:45:03.097Z",
+          "at": "2026-12-24T03:13:15.118Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -191,43 +293,43 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:45:03.097Z",
+          "at": "2026-12-24T03:13:15.119Z",
           "action": "Clear the queue in tab B"
         },
         {
-          "at": "2026-12-24T02:45:04.165Z",
+          "at": "2026-12-24T03:13:16.182Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:45:04.948Z",
+          "at": "2026-12-24T03:13:16.965Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:45:04.994Z",
+          "at": "2026-12-24T03:13:17.018Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:45:05.937Z",
+          "at": "2026-12-24T03:13:17.961Z",
           "action": "A before release",
           "rows": [],
           "visible": "1 queued\n#1\nSend the sample report\nSend now",
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:45:05.949Z",
+          "at": "2026-12-24T03:13:17.990Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:45:05.954Z",
+          "at": "2026-12-24T03:13:17.997Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:45:07.655Z",
+          "at": "2026-12-24T03:13:19.697Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -246,7 +348,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:51.291Z",
+          "at": "2026-12-24T03:13:20.219Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -255,7 +357,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:51.365Z",
+          "at": "2026-12-24T03:13:20.295Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -264,43 +366,43 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:51.365Z",
+          "at": "2026-12-24T03:13:20.295Z",
           "action": "Remove the item in tab B"
         },
         {
-          "at": "2026-12-24T02:56:51.514Z",
+          "at": "2026-12-24T03:13:20.446Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:56:51.586Z",
+          "at": "2026-12-24T03:13:20.518Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:51.590Z",
+          "at": "2026-12-24T03:13:20.521Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:51.662Z",
+          "at": "2026-12-24T03:13:20.593Z",
           "action": "A before release",
           "rows": [],
           "visible": "1 queued\n#1\nSend the sample report\nSend now",
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:51.662Z",
+          "at": "2026-12-24T03:13:20.593Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:51.667Z",
+          "at": "2026-12-24T03:13:20.600Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:56:52.149Z",
+          "at": "2026-12-24T03:13:21.084Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -319,7 +421,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:45:09.464Z",
+          "at": "2026-12-24T03:13:21.557Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -328,7 +430,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:45:09.545Z",
+          "at": "2026-12-24T03:13:21.627Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -337,15 +439,15 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:45:09.545Z",
+          "at": "2026-12-24T03:13:21.627Z",
           "action": "Edit the queued text in tab B"
         },
         {
-          "at": "2026-12-24T02:45:09.819Z",
+          "at": "2026-12-24T03:13:21.889Z",
           "action": "Tab B saved the edit"
         },
         {
-          "at": "2026-12-24T02:45:09.897Z",
+          "at": "2026-12-24T03:13:21.962Z",
           "action": "B state",
           "rows": [
             "Hold the sample report"
@@ -354,11 +456,11 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:45:09.902Z",
+          "at": "2026-12-24T03:13:21.971Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:45:09.972Z",
+          "at": "2026-12-24T03:13:22.043Z",
           "action": "A before release",
           "rows": [
             "Hold the sample report"
@@ -367,17 +469,17 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:45:09.972Z",
+          "at": "2026-12-24T03:13:22.043Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:45:09.978Z",
+          "at": "2026-12-24T03:13:22.053Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:45:10.459Z",
+          "at": "2026-12-24T03:13:22.536Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -396,7 +498,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:45:08.163Z",
+          "at": "2026-12-24T03:13:23.002Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -405,11 +507,11 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:45:08.163Z",
+          "at": "2026-12-24T03:13:23.003Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:45:08.239Z",
+          "at": "2026-12-24T03:13:23.081Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -418,39 +520,39 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:45:08.239Z",
+          "at": "2026-12-24T03:13:23.081Z",
           "action": "Clear the queue in tab B"
         },
         {
-          "at": "2026-12-24T02:45:08.379Z",
+          "at": "2026-12-24T03:13:23.232Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:45:08.450Z",
+          "at": "2026-12-24T03:13:23.304Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:45:08.455Z",
+          "at": "2026-12-24T03:13:23.313Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:45:08.527Z",
+          "at": "2026-12-24T03:13:23.385Z",
           "action": "A before release",
           "rows": [],
           "visible": "1 queued\n#1\nSend the sample report",
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:45:08.530Z",
+          "at": "2026-12-24T03:13:23.396Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:45:09.013Z",
+          "at": "2026-12-24T03:13:23.881Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -469,7 +571,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:45:10.919Z",
+          "at": "2026-12-24T03:13:24.344Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -478,17 +580,17 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:45:10.919Z",
+          "at": "2026-12-24T03:13:24.344Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:45:10.924Z",
+          "at": "2026-12-24T03:13:24.352Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:45:11.405Z",
+          "at": "2026-12-24T03:13:24.837Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -501,13 +603,13 @@
       "errors": []
     },
     {
-      "stage": "after",
-      "scenario": "clear",
+      "stage": "before",
+      "scenario": "cold-account",
       "browser": "149.0.7827.55",
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:25.922Z",
+          "at": "2026-12-24T03:13:11.853Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -516,7 +618,235 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:26.030Z",
+          "at": "2026-12-24T03:13:11.854Z",
+          "action": "Open tab B under a different account"
+        },
+        {
+          "at": "2026-12-24T03:13:11.930Z",
+          "action": "B opened on its own scope, A closed",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "oldKeyPresent": false
+        },
+        {
+          "at": "2026-12-24T03:13:11.930Z",
+          "action": "Queue under the new account"
+        },
+        {
+          "at": "2026-12-24T03:13:12.166Z",
+          "action": "B submitted",
+          "rows": [
+            "New scope"
+          ],
+          "visible": "1 queued\n#1\nNew scope\nSend now",
+          "paused": "false",
+          "input": ""
+        },
+        {
+          "at": "2026-12-24T03:13:12.166Z",
+          "action": "Reload tab B"
+        },
+        {
+          "at": "2026-12-24T03:13:12.273Z",
+          "action": "B after reload",
+          "rows": [
+            "New scope"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nNew scope",
+          "paused": "true"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "before",
+      "scenario": "cold-tenant",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:13:12.811Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:13:12.811Z",
+          "action": "Open tab B in a different workspace"
+        },
+        {
+          "at": "2026-12-24T03:13:12.875Z",
+          "action": "B opened on its own scope, A closed",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "oldKeyPresent": false
+        },
+        {
+          "at": "2026-12-24T03:13:12.875Z",
+          "action": "Queue in the new workspace"
+        },
+        {
+          "at": "2026-12-24T03:13:13.111Z",
+          "action": "B submitted",
+          "rows": [
+            "New scope"
+          ],
+          "visible": "1 queued\n#1\nNew scope\nSend now",
+          "paused": "false",
+          "input": ""
+        },
+        {
+          "at": "2026-12-24T03:13:13.111Z",
+          "action": "Reload tab B"
+        },
+        {
+          "at": "2026-12-24T03:13:13.220Z",
+          "action": "B after reload",
+          "rows": [
+            "New scope"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nNew scope",
+          "paused": "true"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "prior",
+      "scenario": "cold-account",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:32.608Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:32.611Z",
+          "action": "Open tab B under a different account"
+        },
+        {
+          "at": "2026-12-24T03:12:32.673Z",
+          "action": "B opened on its own scope, A closed",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "oldKeyPresent": true
+        },
+        {
+          "at": "2026-12-24T03:12:32.673Z",
+          "action": "Queue under the new account"
+        },
+        {
+          "at": "2026-12-24T03:12:32.898Z",
+          "action": "B submitted",
+          "rows": [],
+          "visible": "Couldn't save your queued message in this browser. Clear space or send it directly.",
+          "paused": "false",
+          "input": "New scope"
+        },
+        {
+          "at": "2026-12-24T03:12:32.898Z",
+          "action": "Reload tab B"
+        },
+        {
+          "at": "2026-12-24T03:12:33.148Z",
+          "action": "B after reload",
+          "rows": [],
+          "visible": "Couldn't save your queued message in this browser. Clear space or send it directly.",
+          "paused": "false"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "prior",
+      "scenario": "cold-tenant",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:34.933Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:34.959Z",
+          "action": "Open tab B in a different workspace"
+        },
+        {
+          "at": "2026-12-24T03:12:35.053Z",
+          "action": "B opened on its own scope, A closed",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "oldKeyPresent": true
+        },
+        {
+          "at": "2026-12-24T03:12:35.053Z",
+          "action": "Queue in the new workspace"
+        },
+        {
+          "at": "2026-12-24T03:12:37.248Z",
+          "action": "B submitted",
+          "rows": [],
+          "visible": "Couldn't save your queued message in this browser. Clear space or send it directly.",
+          "paused": "false",
+          "input": "New scope"
+        },
+        {
+          "at": "2026-12-24T03:12:37.270Z",
+          "action": "Reload tab B"
+        },
+        {
+          "at": "2026-12-24T03:12:39.400Z",
+          "action": "B after reload",
+          "rows": [],
+          "visible": "Couldn't save your queued message in this browser. Clear space or send it directly.",
+          "paused": "false"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "prior",
+      "scenario": "miss-wait",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:40.795Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:40.796Z",
+          "action": "Existing run finished in tab A"
+        },
+        {
+          "at": "2026-12-24T03:12:40.876Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -525,37 +855,91 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:26.030Z",
+          "at": "2026-12-24T03:12:40.903Z",
+          "action": "B cleared",
+          "rows": [],
+          "visible": null,
+          "paused": null
+        },
+        {
+          "at": "2026-12-24T03:12:41.443Z",
+          "action": "Read access restored"
+        },
+        {
+          "at": "2026-12-24T03:12:41.822Z",
+          "action": "A after access returned",
+          "rows": [],
+          "visible": "Couldn't send the next queued message. The queue is paused so you can retry or edit.",
+          "paused": "false",
+          "denials": 8
+        },
+        {
+          "at": "2026-12-24T03:12:42.675Z",
+          "action": "A after reload",
+          "rows": [],
+          "visible": null,
+          "paused": null
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "clear",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:13:26.526Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:13:26.622Z",
+          "action": "B restored paused",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:13:26.622Z",
           "action": "Clear the queue in tab B"
         },
         {
-          "at": "2026-12-24T02:56:27.118Z",
+          "at": "2026-12-24T03:13:27.699Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:56:27.903Z",
+          "at": "2026-12-24T03:13:28.483Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:27.976Z",
+          "at": "2026-12-24T03:13:28.557Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:28.918Z",
+          "at": "2026-12-24T03:13:29.500Z",
           "action": "A before release",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:28.927Z",
+          "at": "2026-12-24T03:13:29.524Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:30.631Z",
+          "at": "2026-12-24T03:13:31.236Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -572,7 +956,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:31.132Z",
+          "at": "2026-12-24T03:13:31.724Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -581,7 +965,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:31.202Z",
+          "at": "2026-12-24T03:13:31.795Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -590,37 +974,37 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:31.202Z",
+          "at": "2026-12-24T03:13:31.795Z",
           "action": "Remove the item in tab B"
         },
         {
-          "at": "2026-12-24T02:56:31.348Z",
+          "at": "2026-12-24T03:13:31.951Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:56:31.420Z",
+          "at": "2026-12-24T03:13:32.021Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:31.423Z",
+          "at": "2026-12-24T03:13:32.027Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:31.496Z",
+          "at": "2026-12-24T03:13:32.099Z",
           "action": "A before release",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:31.496Z",
+          "at": "2026-12-24T03:13:32.099Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:31.980Z",
+          "at": "2026-12-24T03:13:32.587Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -637,7 +1021,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:33.693Z",
+          "at": "2026-12-24T03:13:34.303Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -646,7 +1030,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:33.796Z",
+          "at": "2026-12-24T03:13:34.412Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -655,15 +1039,15 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:33.796Z",
+          "at": "2026-12-24T03:13:34.412Z",
           "action": "Edit the queued text in tab B"
         },
         {
-          "at": "2026-12-24T02:56:35.497Z",
+          "at": "2026-12-24T03:13:36.118Z",
           "action": "Tab B saved the edit"
         },
         {
-          "at": "2026-12-24T02:56:36.279Z",
+          "at": "2026-12-24T03:13:36.900Z",
           "action": "B state",
           "rows": [
             "Hold the sample report"
@@ -672,11 +1056,11 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:36.322Z",
+          "at": "2026-12-24T03:13:36.977Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:37.265Z",
+          "at": "2026-12-24T03:13:37.920Z",
           "action": "A before release",
           "rows": [
             "Hold the sample report"
@@ -685,11 +1069,11 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:37.305Z",
+          "at": "2026-12-24T03:13:37.957Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:39.013Z",
+          "at": "2026-12-24T03:13:39.669Z",
           "action": "A after completion",
           "rows": [
             "Hold the sample report"
@@ -698,13 +1082,13 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:39.099Z",
+          "at": "2026-12-24T03:13:39.768Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Hold the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:56:39.922Z",
+          "at": "2026-12-24T03:13:40.585Z",
           "action": "A explicitly resumed edit",
           "rows": [],
           "visible": null,
@@ -723,7 +1107,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:44.899Z",
+          "at": "2026-12-24T03:13:48.995Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -732,11 +1116,11 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:44.900Z",
+          "at": "2026-12-24T03:13:48.995Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:44.976Z",
+          "at": "2026-12-24T03:13:49.072Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -745,33 +1129,33 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:44.976Z",
+          "at": "2026-12-24T03:13:49.073Z",
           "action": "Clear the queue in tab B"
         },
         {
-          "at": "2026-12-24T02:56:45.132Z",
+          "at": "2026-12-24T03:13:49.215Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:56:45.204Z",
+          "at": "2026-12-24T03:13:49.288Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:45.209Z",
+          "at": "2026-12-24T03:13:49.295Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:45.282Z",
+          "at": "2026-12-24T03:13:49.367Z",
           "action": "A before release",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:45.772Z",
+          "at": "2026-12-24T03:13:49.856Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -788,7 +1172,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:48.623Z",
+          "at": "2026-12-24T03:13:52.660Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -797,17 +1181,17 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:48.624Z",
+          "at": "2026-12-24T03:13:52.660Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:48.630Z",
+          "at": "2026-12-24T03:13:52.666Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:56:49.113Z",
+          "at": "2026-12-24T03:13:53.151Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -826,7 +1210,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:40.419Z",
+          "at": "2026-12-24T03:13:41.079Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -835,7 +1219,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:40.496Z",
+          "at": "2026-12-24T03:13:41.149Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -844,37 +1228,37 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:40.496Z",
+          "at": "2026-12-24T03:13:41.149Z",
           "action": "Clear the queue in tab B"
         },
         {
-          "at": "2026-12-24T02:56:40.648Z",
+          "at": "2026-12-24T03:13:41.300Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:56:40.720Z",
+          "at": "2026-12-24T03:13:41.373Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:40.724Z",
+          "at": "2026-12-24T03:13:41.378Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:40.797Z",
+          "at": "2026-12-24T03:13:41.449Z",
           "action": "A before release",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:40.797Z",
+          "at": "2026-12-24T03:13:41.450Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:41.288Z",
+          "at": "2026-12-24T03:13:41.935Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -891,7 +1275,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:41.766Z",
+          "at": "2026-12-24T03:13:42.385Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -900,7 +1284,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:41.838Z",
+          "at": "2026-12-24T03:13:42.454Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -909,15 +1293,15 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:41.839Z",
+          "at": "2026-12-24T03:13:42.454Z",
           "action": "Edit the queued text in tab B"
         },
         {
-          "at": "2026-12-24T02:56:42.102Z",
+          "at": "2026-12-24T03:13:42.698Z",
           "action": "Tab B saved the edit"
         },
         {
-          "at": "2026-12-24T02:56:42.176Z",
+          "at": "2026-12-24T03:13:42.770Z",
           "action": "B state",
           "rows": [
             "Hold the sample report"
@@ -926,11 +1310,11 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:42.184Z",
+          "at": "2026-12-24T03:13:42.774Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:42.258Z",
+          "at": "2026-12-24T03:13:42.846Z",
           "action": "A before release",
           "rows": [
             "Hold the sample report"
@@ -939,11 +1323,11 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:42.259Z",
+          "at": "2026-12-24T03:13:42.847Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:42.751Z",
+          "at": "2026-12-24T03:13:43.331Z",
           "action": "A after completion",
           "rows": [
             "Hold the sample report"
@@ -952,13 +1336,13 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:42.823Z",
+          "at": "2026-12-24T03:13:43.378Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Hold the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:56:42.919Z",
+          "at": "2026-12-24T03:13:43.469Z",
           "action": "A explicitly resumed edit",
           "rows": [],
           "visible": null,
@@ -977,7 +1361,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:58:10.578Z",
+          "at": "2026-12-24T03:13:45.404Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -986,7 +1370,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:10.648Z",
+          "at": "2026-12-24T03:13:45.472Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -995,44 +1379,44 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:58:10.648Z",
+          "at": "2026-12-24T03:13:45.472Z",
           "action": "Clear the queue in tab B"
         },
         {
-          "at": "2026-12-24T02:58:10.797Z",
+          "at": "2026-12-24T03:13:45.615Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:58:10.870Z",
+          "at": "2026-12-24T03:13:45.686Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:58:10.874Z",
+          "at": "2026-12-24T03:13:45.691Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:58:10.948Z",
+          "at": "2026-12-24T03:13:45.763Z",
           "action": "A before release",
           "rows": [],
           "visible": "1 queued\n#1\nSend the sample report\nSend now",
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:10.949Z",
+          "at": "2026-12-24T03:13:45.765Z",
           "action": "A clicked stale Send now",
           "rows": [],
           "visible": "1 queued\n#1\nSend the sample report\nSend now",
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:11.264Z",
+          "at": "2026-12-24T03:13:46.085Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:58:11.758Z",
+          "at": "2026-12-24T03:13:46.579Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -1049,7 +1433,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:58:12.267Z",
+          "at": "2026-12-24T03:13:47.058Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -1058,7 +1442,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:12.336Z",
+          "at": "2026-12-24T03:13:47.132Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -1067,15 +1451,15 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:58:12.336Z",
+          "at": "2026-12-24T03:13:47.132Z",
           "action": "Edit the queued text in tab B"
         },
         {
-          "at": "2026-12-24T02:58:12.617Z",
+          "at": "2026-12-24T03:13:47.393Z",
           "action": "Tab B saved the edit"
         },
         {
-          "at": "2026-12-24T02:58:12.691Z",
+          "at": "2026-12-24T03:13:47.466Z",
           "action": "B state",
           "rows": [
             "Hold the sample report"
@@ -1084,11 +1468,11 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:58:12.700Z",
+          "at": "2026-12-24T03:13:47.478Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:58:12.773Z",
+          "at": "2026-12-24T03:13:47.552Z",
           "action": "A before release",
           "rows": [
             "Hold the sample report"
@@ -1097,7 +1481,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:12.775Z",
+          "at": "2026-12-24T03:13:47.553Z",
           "action": "A clicked stale Send now",
           "rows": [
             "Hold the sample report"
@@ -1106,11 +1490,11 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:13.103Z",
+          "at": "2026-12-24T03:13:47.919Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:58:13.596Z",
+          "at": "2026-12-24T03:13:48.416Z",
           "action": "A after completion",
           "rows": [
             "Hold the sample report"
@@ -1119,13 +1503,13 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:58:13.629Z",
+          "at": "2026-12-24T03:13:48.450Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Hold the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:58:13.707Z",
+          "at": "2026-12-24T03:13:48.531Z",
           "action": "A explicitly resumed edit",
           "rows": [],
           "visible": null,
@@ -1144,7 +1528,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:43.397Z",
+          "at": "2026-12-24T03:13:43.925Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -1153,7 +1537,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:43.470Z",
+          "at": "2026-12-24T03:13:43.997Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -1162,43 +1546,43 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:43.470Z",
+          "at": "2026-12-24T03:13:43.997Z",
           "action": "Clear the queue in tab B"
         },
         {
-          "at": "2026-12-24T02:56:43.615Z",
+          "at": "2026-12-24T03:13:44.148Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:56:43.688Z",
+          "at": "2026-12-24T03:13:44.219Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:43.693Z",
+          "at": "2026-12-24T03:13:44.222Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:43.766Z",
+          "at": "2026-12-24T03:13:44.294Z",
           "action": "A before release",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:43.923Z",
+          "at": "2026-12-24T03:13:44.442Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:43.942Z",
+          "at": "2026-12-24T03:13:44.448Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Next sample",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:56:44.422Z",
+          "at": "2026-12-24T03:13:44.932Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -1217,7 +1601,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:46.237Z",
+          "at": "2026-12-24T03:13:50.325Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -1226,17 +1610,17 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:46.238Z",
+          "at": "2026-12-24T03:13:50.326Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:46.246Z",
+          "at": "2026-12-24T03:13:50.333Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:56:46.341Z",
+          "at": "2026-12-24T03:13:50.426Z",
           "action": "B restored paused",
           "rows": [
             "Send the sample report"
@@ -1245,33 +1629,33 @@
           "paused": "true"
         },
         {
-          "at": "2026-12-24T02:56:46.341Z",
+          "at": "2026-12-24T03:13:50.426Z",
           "action": "Clear the queue in tab B"
         },
         {
-          "at": "2026-12-24T02:56:46.497Z",
+          "at": "2026-12-24T03:13:50.582Z",
           "action": "Tab B withdrew the prompt"
         },
         {
-          "at": "2026-12-24T02:56:46.569Z",
+          "at": "2026-12-24T03:13:50.653Z",
           "action": "B state",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:46.574Z",
+          "at": "2026-12-24T03:13:50.658Z",
           "action": "Back in tab A after closing tab B"
         },
         {
-          "at": "2026-12-24T02:56:46.646Z",
+          "at": "2026-12-24T03:13:50.731Z",
           "action": "A before release",
           "rows": [],
           "visible": null,
           "paused": null
         },
         {
-          "at": "2026-12-24T02:56:47.130Z",
+          "at": "2026-12-24T03:13:51.218Z",
           "action": "A after completion",
           "rows": [],
           "visible": null,
@@ -1290,7 +1674,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:47.597Z",
+          "at": "2026-12-24T03:13:51.681Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -1299,11 +1683,11 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:47.618Z",
+          "at": "2026-12-24T03:13:51.705Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:48.101Z",
+          "at": "2026-12-24T03:13:52.190Z",
           "action": "A after completion",
           "rows": [
             "Send the sample report"
@@ -1322,7 +1706,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:49.574Z",
+          "at": "2026-12-24T03:13:53.614Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -1331,7 +1715,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:49.650Z",
+          "at": "2026-12-24T03:13:53.689Z",
           "action": "B switched scope",
           "rows": [
             "New scope"
@@ -1340,11 +1724,11 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:49.652Z",
+          "at": "2026-12-24T03:13:53.692Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:49.961Z",
+          "at": "2026-12-24T03:13:53.998Z",
           "action": "A followed switch",
           "rows": [
             "New scope"
@@ -1363,7 +1747,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:56:50.431Z",
+          "at": "2026-12-24T03:13:54.445Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -1372,7 +1756,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:50.519Z",
+          "at": "2026-12-24T03:13:54.522Z",
           "action": "B switched scope",
           "rows": [
             "New scope"
@@ -1381,11 +1765,11 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:56:50.522Z",
+          "at": "2026-12-24T03:13:54.525Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:56:50.831Z",
+          "at": "2026-12-24T03:13:54.832Z",
           "action": "A followed switch",
           "rows": [
             "New scope"
@@ -1404,7 +1788,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:58:08.442Z",
+          "at": "2026-12-24T03:13:55.276Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -1413,7 +1797,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:08.523Z",
+          "at": "2026-12-24T03:13:55.349Z",
           "action": "B queued in another scope",
           "rows": [
             "Different scope"
@@ -1422,17 +1806,17 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:08.526Z",
+          "at": "2026-12-24T03:13:55.351Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:58:08.533Z",
+          "at": "2026-12-24T03:13:55.356Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:58:09.035Z",
+          "at": "2026-12-24T03:13:55.856Z",
           "action": "A sent its own item only",
           "otherRows": [
             "Different scope"
@@ -1454,7 +1838,7 @@
       "synthetic": true,
       "history": [
         {
-          "at": "2026-12-24T02:58:09.511Z",
+          "at": "2026-12-24T03:13:56.347Z",
           "action": "A enqueued",
           "rows": [
             "Send the sample report"
@@ -1463,7 +1847,7 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:09.589Z",
+          "at": "2026-12-24T03:13:56.427Z",
           "action": "B queued in another scope",
           "rows": [
             "Different scope"
@@ -1472,17 +1856,17 @@
           "paused": "false"
         },
         {
-          "at": "2026-12-24T02:58:09.590Z",
+          "at": "2026-12-24T03:13:56.429Z",
           "action": "Existing run finished in tab A"
         },
         {
-          "at": "2026-12-24T02:58:09.595Z",
+          "at": "2026-12-24T03:13:56.435Z",
           "action": "POST /v0/rooms/sample/messages",
           "body": "@Atlas Send the sample report",
           "idempotencyKeySeen": true
         },
         {
-          "at": "2026-12-24T02:58:10.101Z",
+          "at": "2026-12-24T03:13:56.935Z",
           "action": "A sent its own item only",
           "otherRows": [
             "Different scope"
@@ -1495,6 +1879,591 @@
       "posts": [
         "@Atlas Send the sample report"
       ],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "cold-account",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:43.155Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:43.156Z",
+          "action": "Open tab B under a different account"
+        },
+        {
+          "at": "2026-12-24T03:12:43.220Z",
+          "action": "B opened on its own scope, A closed",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "oldKeyPresent": false
+        },
+        {
+          "at": "2026-12-24T03:12:43.220Z",
+          "action": "Queue under the new account"
+        },
+        {
+          "at": "2026-12-24T03:12:43.455Z",
+          "action": "B submitted",
+          "rows": [
+            "New scope"
+          ],
+          "visible": "1 queued\n#1\nNew scope\nSend now",
+          "paused": "false",
+          "input": ""
+        },
+        {
+          "at": "2026-12-24T03:12:43.456Z",
+          "action": "Reload tab B"
+        },
+        {
+          "at": "2026-12-24T03:12:43.556Z",
+          "action": "B after reload",
+          "rows": [
+            "New scope"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nNew scope",
+          "paused": "true"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "cold-tenant",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:45.339Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:45.374Z",
+          "action": "Open tab B in a different workspace"
+        },
+        {
+          "at": "2026-12-24T03:12:45.468Z",
+          "action": "B opened on its own scope, A closed",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "oldKeyPresent": false
+        },
+        {
+          "at": "2026-12-24T03:12:45.468Z",
+          "action": "Queue in the new workspace"
+        },
+        {
+          "at": "2026-12-24T03:12:47.674Z",
+          "action": "B submitted",
+          "rows": [
+            "New scope"
+          ],
+          "visible": "1 queued\n#1\nNew scope\nSend now",
+          "paused": "false",
+          "input": ""
+        },
+        {
+          "at": "2026-12-24T03:12:47.706Z",
+          "action": "Reload tab B"
+        },
+        {
+          "at": "2026-12-24T03:12:48.209Z",
+          "action": "B after reload",
+          "rows": [
+            "New scope"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nNew scope",
+          "paused": "true"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-wait",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:49.596Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:49.596Z",
+          "action": "Existing run finished in tab A"
+        },
+        {
+          "at": "2026-12-24T03:12:49.685Z",
+          "action": "B restored paused",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:12:49.720Z",
+          "action": "B cleared",
+          "rows": [],
+          "visible": null,
+          "paused": null
+        },
+        {
+          "at": "2026-12-24T03:12:50.261Z",
+          "action": "Read access restored"
+        },
+        {
+          "at": "2026-12-24T03:12:50.641Z",
+          "action": "A after access returned",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "denials": 8
+        },
+        {
+          "at": "2026-12-24T03:12:51.502Z",
+          "action": "A after reload",
+          "rows": [],
+          "visible": null,
+          "paused": null
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-wait-keep",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:51.964Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:51.964Z",
+          "action": "Existing run finished in tab A"
+        },
+        {
+          "at": "2026-12-24T03:12:52.043Z",
+          "action": "B restored paused",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:12:52.043Z",
+          "action": "B left the item in place",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:12:52.582Z",
+          "action": "Read access restored"
+        },
+        {
+          "at": "2026-12-24T03:12:52.960Z",
+          "action": "A after access returned",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nCouldn't send the next queued message. The queue is paused so you can retry or edit.\n\n#1\nSend the sample report",
+          "paused": "true",
+          "denials": 8
+        },
+        {
+          "at": "2026-12-24T03:12:53.823Z",
+          "action": "A after reload",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-owner",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:54.309Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:54.377Z",
+          "action": "B restored paused",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:12:54.400Z",
+          "action": "B cleared",
+          "rows": [],
+          "visible": null,
+          "paused": null
+        },
+        {
+          "at": "2026-12-24T03:12:54.403Z",
+          "action": "Existing run finished in tab A"
+        },
+        {
+          "at": "2026-12-24T03:12:54.963Z",
+          "action": "Read access restored"
+        },
+        {
+          "at": "2026-12-24T03:12:55.342Z",
+          "action": "A after access returned",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "denials": 5
+        },
+        {
+          "at": "2026-12-24T03:12:56.209Z",
+          "action": "A after reload",
+          "rows": [],
+          "visible": null,
+          "paused": null
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-denied",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:56.677Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:56.760Z",
+          "action": "B restored paused",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:12:56.800Z",
+          "action": "B cleared",
+          "rows": [],
+          "visible": null,
+          "paused": null
+        },
+        {
+          "at": "2026-12-24T03:12:56.805Z",
+          "action": "Existing run finished in tab A"
+        },
+        {
+          "at": "2026-12-24T03:12:57.342Z",
+          "action": "Read access restored"
+        },
+        {
+          "at": "2026-12-24T03:12:57.720Z",
+          "action": "A after access returned",
+          "rows": [],
+          "visible": null,
+          "paused": null,
+          "denials": 5
+        },
+        {
+          "at": "2026-12-24T03:12:58.584Z",
+          "action": "A after reload",
+          "rows": [],
+          "visible": null,
+          "paused": null
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "miss-keep",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:12:59.055Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:12:59.125Z",
+          "action": "B restored paused",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:12:59.125Z",
+          "action": "B left the item in place",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:12:59.129Z",
+          "action": "Existing run finished in tab A"
+        },
+        {
+          "at": "2026-12-24T03:12:59.667Z",
+          "action": "Read access restored"
+        },
+        {
+          "at": "2026-12-24T03:13:00.046Z",
+          "action": "A after access returned",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nCouldn't send the next queued message. The queue is paused so you can retry or edit.\n\n#1\nSend the sample report",
+          "paused": "true",
+          "denials": 5
+        },
+        {
+          "at": "2026-12-24T03:13:00.911Z",
+          "action": "A after reload",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nSend the sample report",
+          "paused": "true"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "delay-remove",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:13:01.408Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:13:01.567Z",
+          "action": "Second item pending",
+          "rows": [
+            "Send the sample report",
+            "Tail"
+          ],
+          "visible": "2 queued\n#1\nSend the sample report\nSend now\n#2\nTail\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:13:01.569Z",
+          "action": "Existing run finished in tab A"
+        },
+        {
+          "at": "2026-12-24T03:13:01.677Z",
+          "action": "B restored paused",
+          "rows": [
+            "Send the sample report",
+            "Tail"
+          ],
+          "visible": "2 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 2 queued messages after reload — paused until you confirm\n\n#1\nSend the sample report\n#2\nTail",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:13:01.677Z",
+          "action": "Remove the item in tab B"
+        },
+        {
+          "at": "2026-12-24T03:13:01.835Z",
+          "action": "Tab B withdrew the prompt"
+        },
+        {
+          "at": "2026-12-24T03:13:01.906Z",
+          "action": "B state",
+          "rows": [
+            "Tail"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nTail",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:13:01.911Z",
+          "action": "Back in tab A after closing tab B"
+        },
+        {
+          "at": "2026-12-24T03:13:01.985Z",
+          "action": "A before release",
+          "rows": [
+            "Tail"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nTail",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:13:02.591Z",
+          "action": "A after delayed withdrawal",
+          "rows": [
+            "Tail"
+          ],
+          "visible": "1 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 1 queued message after reload — paused until you confirm\n\n#1\nTail",
+          "paused": "true"
+        }
+      ],
+      "posts": [],
+      "errors": []
+    },
+    {
+      "stage": "after",
+      "scenario": "delay-edit",
+      "browser": "149.0.7827.55",
+      "synthetic": true,
+      "history": [
+        {
+          "at": "2026-12-24T03:13:03.057Z",
+          "action": "A enqueued",
+          "rows": [
+            "Send the sample report"
+          ],
+          "visible": "1 queued\n#1\nSend the sample report\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:13:03.213Z",
+          "action": "Second item pending",
+          "rows": [
+            "Send the sample report",
+            "Tail"
+          ],
+          "visible": "2 queued\n#1\nSend the sample report\nSend now\n#2\nTail\nSend now",
+          "paused": "false"
+        },
+        {
+          "at": "2026-12-24T03:13:03.215Z",
+          "action": "Existing run finished in tab A"
+        },
+        {
+          "at": "2026-12-24T03:13:03.324Z",
+          "action": "B restored paused",
+          "rows": [
+            "Send the sample report",
+            "Tail"
+          ],
+          "visible": "2 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 2 queued messages after reload — paused until you confirm\n\n#1\nSend the sample report\n#2\nTail",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:13:03.324Z",
+          "action": "Edit the queued text in tab B"
+        },
+        {
+          "at": "2026-12-24T03:13:03.575Z",
+          "action": "Tab B saved the edit"
+        },
+        {
+          "at": "2026-12-24T03:13:03.648Z",
+          "action": "B state",
+          "rows": [
+            "Hold the sample report",
+            "Tail"
+          ],
+          "visible": "2 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 2 queued messages after reload — paused until you confirm\n\n#1\nHold the sample report\n#2\nTail",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:13:03.658Z",
+          "action": "Back in tab A after closing tab B"
+        },
+        {
+          "at": "2026-12-24T03:13:03.732Z",
+          "action": "A before release",
+          "rows": [
+            "Hold the sample report",
+            "Tail"
+          ],
+          "visible": "2 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 2 queued messages after reload — paused until you confirm\n\n#1\nHold the sample report\n#2\nTail",
+          "paused": "true"
+        },
+        {
+          "at": "2026-12-24T03:13:04.340Z",
+          "action": "A after delayed withdrawal",
+          "rows": [
+            "Hold the sample report",
+            "Tail"
+          ],
+          "visible": "2 queued\nPaused\nResume sending\nEdit items\nClear\n\nRestored 2 queued messages after reload — paused until you confirm\n\n#1\nHold the sample report\n#2\nTail",
+          "paused": "true"
+        }
+      ],
+      "posts": [],
       "errors": []
     }
   ]
