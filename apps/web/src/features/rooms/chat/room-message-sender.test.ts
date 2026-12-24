@@ -11,6 +11,28 @@ import {
 import { roomMessageSender } from "./room-message-sender";
 
 describe("roomMessageSender", () => {
+  it("checks queue withdrawal after the text-only await and before POST", async () => {
+    const { client, server } = senderClient(vi.fn());
+    const create = vi.fn<TestRouteHandler>(() => committedLiveMessage());
+    server.on("POST", "/v0/rooms/{roomId}/messages", create);
+    const controller = new AbortController();
+    let withdrawn = false;
+    const pending = roomMessageSender(client).createMessage({
+      attachments: [],
+      beforePost: () => {
+        if (withdrawn) controller.abort();
+      },
+      body: "Withdrawn",
+      idempotencyKey: "queue-message-before-post",
+      mentions: [],
+      roomId: "room-1",
+      signal: controller.signal,
+    });
+    withdrawn = true;
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it.each([
     { name: "a text-only send", staged: false },
     { name: "a send with an already staged attachment", staged: true },

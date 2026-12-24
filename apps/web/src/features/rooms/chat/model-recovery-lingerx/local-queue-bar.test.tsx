@@ -22,6 +22,7 @@ import type { MessageComposition } from "../message-composer";
 import {
   LocalQueueBar,
   type LocalQueueEnqueueFn,
+  type LocalQueueBarProps,
   type LocalQueueSendOptions,
 } from "./local-queue-bar";
 import {
@@ -34,6 +35,7 @@ import {
   type LocalQueueScope,
   resetLocalQueueMemoryForReloadTest,
   setLocalQueuePauseReason,
+  updateLocalQueueRuntimeState,
 } from "./local-queue-storage";
 import { enqueueDeferredLocalQueue } from "./model-recovery-composer-slot";
 import {
@@ -86,6 +88,336 @@ describe("LocalQueueBar", () => {
   afterEach(() => {
     cleanup();
     clearAllLocalQueuedPrompts();
+  });
+
+  it.each([{ accountId: "acct-b" }, { tenantId: "tenant-b" }])(
+    "can enqueue on first mount under a new owner %j and reload paused",
+    (change) => {
+      enqueueLocalQueueItem(SCOPE, { body: "Previous owner" });
+      const oldKey = localQueueStorageKey(SCOPE);
+      resetLocalQueueMemoryForReloadTest();
+      const next = { ...SCOPE, ...change };
+      // A render read must neither clear the old queue nor claim the new owner.
+      expect(getLocalQueueSnapshot(next).items).toEqual([]);
+      expect(window.localStorage.getItem(oldKey)).not.toBeNull();
+      const enqueueRef: { current: LocalQueueEnqueueFn | null } = {
+        current: null,
+      };
+      const send = makeCommittingSendSpy();
+      const mount = () =>
+        render(
+          <LocalQueueBar
+            agentWorking
+            canCompose
+            enqueueRef={enqueueRef}
+            onSendMessage={send}
+            runStatuses={[]}
+            scope={next}
+          />,
+        );
+      const first = mount();
+      expect(window.localStorage.getItem(oldKey)).toBeNull();
+      act(() => {
+        expect(
+          enqueueRef.current?.({ body: "New draft", files: [], mentions: [] }),
+        ).toEqual({ ok: true });
+      });
+      expect(screen.getByText("New draft")).toBeVisible();
+      first.unmount();
+      resetLocalQueueMemoryForReloadTest();
+      mount();
+      expect(screen.getByText("New draft")).toBeVisible();
+      expect(screen.getByTestId("local-queue-resume")).toBeVisible();
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([true, false])(
+    "keeps a retry error only for the failed item after read access returns (cleared=%s)",
+    async (cleared) => {
+      const key = localQueueStorageKey(SCOPE);
+      const added = enqueueLocalQueueItem(SCOPE, { body: "Pending" });
+      if (!added.ok) throw new Error("expected enqueue");
+      let reject!: (cause: Error) => void;
+      const pending = new Promise<never>((_, fail) => {
+        reject = fail;
+      });
+      const send = vi.fn(() => pending);
+      const view = () => (
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          onSendMessage={send}
+          runStatuses={[makeRunStatus()]}
+          scope={SCOPE}
+        />
+      );
+      const { rerender } = render(view());
+      fireEvent.click(screen.getByTestId(`local-queue-steer-${added.item.id}`));
+      expect(send).toHaveBeenCalledOnce();
+      if (cleared) window.localStorage.removeItem(key);
+      const read = Storage.prototype.getItem;
+      const denied = vi
+        .spyOn(Storage.prototype, "getItem")
+        .mockImplementation(function (this: Storage, k) {
+          if (k === key) throw new Error("Read denied");
+          return read.call(this, k);
+        });
+      await act(async () => {
+        reject(new Error("Delivery failed"));
+      });
+      denied.mockRestore();
+      rerender(view());
+      if (cleared) {
+        expect(screen.queryByTestId("local-queue-bar")).toBeNull();
+      } else {
+        expect(screen.getByText("Pending")).toBeVisible();
+        expect(screen.getByTestId("local-queue-error")).toBeVisible();
+        expect(screen.getByTestId("local-queue-resume")).toBeVisible();
+      }
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    "remove",
+    "edit",
+    "new guard",
+    "paused",
+    "posted",
+    "new retry",
+    "declined",
+  ])(
+    "settles only the matching attempt when a tab changes a nonempty queue (%s)",
+    async (change) => {
+      const first = enqueueLocalQueueItem(SCOPE, { body: "First" });
+      if (!first.ok) throw new Error("expected enqueue");
+      enqueueLocalQueueItem(SCOPE, { body: "Tail" });
+      const guard = {
+        baselineRunIds: [],
+        observedNewRunId: "prior",
+        observedNewRunCreatedAtMs: 2000,
+        serverCausalFloorMs: 1000,
+      };
+      const newer = { ...guard, observedNewRunId: "newer" };
+      updateLocalQueueRuntimeState(SCOPE, (r) => ({
+        ...r,
+        pendingCompletionCausalGuard: guard,
+      }));
+      let release!: () => void;
+      const wait = new Promise<void>((done) => {
+        release = done;
+      });
+      let allowed: boolean | undefined;
+      const send = vi.fn<LocalQueueBarProps["onSendMessage"]>(
+        async (message) => {
+          if (change === "posted") allowed = message.validateQueuedSend();
+          await wait;
+          if (change === "declined") return false;
+          if (change !== "posted") allowed = message.validateQueuedSend();
+          throw new Error("Unconfirmed");
+        },
+      );
+      render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          onSendMessage={send}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+      expect(send).toHaveBeenCalledOnce();
+      const runtime = () => getLocalQueueRuntimeState(SCOPE);
+      const key = first.item.idempotencyKey;
+      expect(runtime().dispatchAttemptsByKey[key]?.observingActiveSend).toBe(
+        true,
+      );
+      expect(runtime().pendingCompletionCausalGuard).toBeNull();
+      if (change === "new retry") {
+        act(() =>
+          notifyCommittedIdempotencyKey({
+            idempotencyKey: key,
+            kind: "retry_started",
+            roomId: SCOPE.roomId,
+          }),
+        );
+      }
+      const latest = runtime().dispatchAttemptsByKey[key];
+      const storageKey = localQueueStorageKey(SCOPE);
+      const record = JSON.parse(window.localStorage.getItem(storageKey)!);
+      if (change === "edit") {
+        record.items[0].body = "Edited";
+        record.items[0].idempotencyKey = "new-key";
+      } else if (change !== "paused") record.items.shift();
+      record.pausedReason = "reply_failed";
+      window.localStorage.setItem(storageKey, JSON.stringify(record));
+      await act(async () => {
+        if (change === "new guard")
+          updateLocalQueueRuntimeState(SCOPE, (r) => ({
+            ...r,
+            pendingCompletionCausalGuard: newer,
+          }));
+        release();
+        await wait;
+      });
+      expect(runtime().inFlightItemId).toBeNull();
+      if (change !== "declined") expect(allowed).toBe(change === "posted");
+      if (change === "new retry") {
+        expect(latest?.priorAttempt).not.toBeNull();
+        expect(runtime().dispatchAttemptsByKey[key]).toBe(latest);
+      } else if (change === "posted") {
+        expect(runtime().dispatchAttemptsByKey[key]?.observingActiveSend).toBe(
+          false,
+        );
+        expect(runtime().pendingCompletionCausalGuard).toBeNull();
+      } else {
+        expect(runtime().dispatchAttemptsByKey[key]).toBeUndefined();
+        expect(runtime().pendingCompletionCausalGuard).toEqual(
+          change === "new guard" ? newer : guard,
+        );
+      }
+      expect(getLocalQueueSnapshot(SCOPE).pauseReason).toBe("reply_failed");
+      expect(screen.getByText("Tail")).toBeVisible();
+      expect(screen.queryByTestId("local-queue-error")).toBeNull();
+    },
+  );
+
+  it("adopts external edits paused and follows a clear without disturbing another room", () => {
+    const onSendMessage = makeCommittingSendSpy();
+    const key = localQueueStorageKey(SCOPE);
+    enqueueLocalQueueItem(SCOPE, { body: "Original" });
+    const side = { ...SCOPE, sideChatId: "side" };
+    enqueueLocalQueueItem(side, { body: "Unchanged" });
+    const originalSide = getLocalQueueSnapshot(side);
+    render(
+      <LocalQueueBar
+        agentWorking
+        canCompose
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        scope={SCOPE}
+      />,
+    );
+    const record = JSON.parse(window.localStorage.getItem(key)!);
+    record.items[0].body = "Revised";
+    record.items[0].idempotencyKey = "revised";
+    window.localStorage.setItem(key, JSON.stringify(record));
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key }));
+    });
+    expect(screen.getByText("Revised")).toBeVisible();
+    expect(screen.getByTestId("local-queue-resume")).toBeVisible();
+    window.localStorage.removeItem(key);
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", { key, newValue: JSON.stringify(record) }),
+      );
+    });
+    expect(screen.queryByTestId("local-queue-bar")).toBeNull();
+    expect(getLocalQueueSnapshot(side)).toBe(originalSide);
+    expect(onSendMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "clear",
+    "edit",
+    "wrong room",
+    "wrong side chat",
+    "missing owner",
+    "unreadable",
+  ])("blocks automatic dispatch without a storage event after %s", (change) => {
+    const onSendMessage = makeCommittingSendSpy();
+    enqueueLocalQueueItem(SCOPE, { body: "Original" });
+    const view = (working: boolean) => (
+      <LocalQueueBar
+        agentWorking={working}
+        canCompose
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        scope={SCOPE}
+      />
+    );
+    const { rerender } = render(view(true));
+    const key = localQueueStorageKey(SCOPE);
+    const record = JSON.parse(window.localStorage.getItem(key)!);
+    if (change === "clear") window.localStorage.removeItem(key);
+    else if (change === "missing owner")
+      window.localStorage.removeItem(LOCAL_QUEUE_OWNER_KEY);
+    else if (change === "unreadable") {
+      const get = Storage.prototype.getItem;
+      vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+        this: Storage,
+        k,
+      ) {
+        if (k === key) throw new Error("Read denied");
+        return get.call(this, k);
+      });
+    } else {
+      if (change === "edit") record.items[0].body = "Replacement";
+      if (change === "wrong room") record.roomId = "another-room";
+      if (change === "wrong side chat") record.sideChatId = "another-side-chat";
+      window.localStorage.setItem(key, JSON.stringify(record));
+    }
+    rerender(view(false));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    if (change === "edit" || change === "unreadable") {
+      expect(screen.getByTestId("local-queue-resume")).toBeVisible();
+    }
+  });
+
+  it("checks the clicked Send now version without a storage event", () => {
+    const send = makeCommittingSendSpy();
+    const added = enqueueLocalQueueItem(SCOPE, { body: "Original" });
+    if (!added.ok) throw new Error("expected ok");
+    render(
+      <LocalQueueBar
+        agentWorking
+        canCompose
+        onSendMessage={send}
+        runStatuses={[makeRunStatus()]}
+        scope={SCOPE}
+      />,
+    );
+    window.localStorage.removeItem(localQueueStorageKey(SCOPE));
+    fireEvent.click(screen.getByTestId(`local-queue-steer-${added.item.id}`));
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("does not authorize a replacement through stale Resume or high-risk confirmation", async () => {
+    const key = localQueueStorageKey(SCOPE);
+    enqueueLocalQueueItem(SCOPE, { body: "Original" });
+    resetLocalQueueMemoryForReloadTest();
+    const send = vi.fn(
+      (_value: MessageComposition, _options?: LocalQueueSendOptions) =>
+        "blocked_high_risk" as const,
+    );
+    render(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        onSendMessage={send}
+        runStatuses={[]}
+        scope={SCOPE}
+      />,
+    );
+    const record = JSON.parse(window.localStorage.getItem(key)!);
+    record.items[0].body = "Revised";
+    record.items[0].idempotencyKey = "revised";
+    window.localStorage.setItem(key, JSON.stringify(record));
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    expect(send).not.toHaveBeenCalled();
+    expect(await screen.findByText("Revised")).toBeVisible();
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    const confirm = send.mock.calls[0]?.[1]?.confirmStillValid;
+    expect(confirm?.()).toBe(true);
+    const latest = JSON.parse(window.localStorage.getItem(key)!);
+    latest.items[0].idempotencyKey = "edited-back-in-same-millisecond";
+    window.localStorage.setItem(key, JSON.stringify(latest));
+    act(() => {
+      expect(confirm?.()).toBe(false);
+    });
   });
 
   it("auto-pauses queued messages on reply failure and never chain-sends follow-ups", async () => {

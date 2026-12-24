@@ -43,6 +43,7 @@ import {
   enqueueLocalQueueItem,
   getLocalQueueRuntimeState,
   getLocalQueueSnapshot,
+  isCurrentLocalQueueItem,
   type LocalQueueCompletionCausalGuard,
   type LocalQueueDispatchAttemptRecord,
   type LocalQueueDispatchPriorAttempt,
@@ -101,7 +102,9 @@ export interface LocalQueueBarProps {
   >;
   readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onSendMessage: (
-    composition: MessageComposition,
+    composition: MessageComposition & {
+      readonly validateQueuedSend: () => boolean;
+    },
     options?: LocalQueueSendOptions,
   ) => Promise<LocalQueueSendResult> | LocalQueueSendResult;
   readonly outgoingInFlightKeys?: ReadonlySet<string>;
@@ -1126,8 +1129,8 @@ export function LocalQueueBar({
   const scopeKey = localQueueStorageKey(scope);
   const effectiveRoomId = roomId ?? scope.sideChatId ?? scope.roomId;
 
-  // Belt-and-suspenders owner sync on prop changes (ensureHydrated already
-  // runs synchronous owner validation + corrupt-owner scrub before render read).
+  // An explicit identity switch can purge prior state. Passive reads must
+  // leave another tab's owner alone.
   useEffect(() => {
     reconcileLocalQueueOwner(scope.accountId, scope.tenantId);
   }, [scope.accountId, scope.tenantId]);
@@ -1166,6 +1169,7 @@ export function LocalQueueBar({
   const { items, pauseReason } = snapshot;
 
   const [queueError, setQueueError] = useState<{
+    readonly failedItemKey?: string;
     readonly message: string;
     readonly scopeKey: string;
   } | null>(null);
@@ -2228,7 +2232,7 @@ export function LocalQueueBar({
       const liveSnapshot = getLocalQueueSnapshot(scope);
       if (
         liveSnapshot.pauseReason !== null ||
-        !liveSnapshot.items.some((entry) => entry.id === item.id)
+        !liveSnapshot.items.includes(item)
       ) {
         return false;
       }
@@ -2255,7 +2259,7 @@ export function LocalQueueBar({
       if (guardVerdict !== "clear") {
         return false;
       }
-      if (getLocalQueueSnapshot(scope).pauseReason !== null) {
+      if (getLocalQueueSnapshot(scope) !== liveSnapshot) {
         return false;
       }
 
@@ -2321,14 +2325,7 @@ export function LocalQueueBar({
         if (!checkQueueTransportAllowed().ok) return false;
         const currentRuntime = getLocalQueueRuntimeState(scope);
         if (currentRuntime.editingItemId === capturedItemId) return false;
-        const liveItem = getLocalQueueSnapshot(scope).items.find(
-          (entry) => entry.id === capturedItemId,
-        );
-        return Boolean(
-          liveItem &&
-          liveItem.updatedAt === capturedUpdatedAt &&
-          liveItem.body === capturedBody,
-        );
+        return isCurrentLocalQueueItem(scope, item);
       };
 
       const commitRemovalAndTrack = (
@@ -2413,6 +2410,69 @@ export function LocalQueueBar({
         );
       };
 
+      let rejectedBeforePost = false;
+      const settleUnconfirmed = (outcome: LocalQueueSendResult) => {
+        const blocked = outcome === "blocked_high_risk";
+        const rejected = rejectedBeforePost || blocked || outcome === false;
+        const live = getLocalQueueSnapshot(scope, capturedAuthEpoch);
+        const currentItem = live.items.includes(item);
+        if (currentItem && live.pauseReason === null) {
+          setLocalQueuePauseReason(
+            scope,
+            blocked ? "high_risk_blocked" : "send_failed",
+            capturedAuthEpoch,
+          );
+        }
+
+        // A rejected first POST never consumed the preceding turn's guard.
+        // An uncertain POST still needs its observations for an outbox retry.
+        updateLocalQueueRuntimeState(
+          scope,
+          (current) => {
+            const attempts = current.dispatchAttemptsByKey;
+            // Observations keep the same baseline array. A retry creates a new one.
+            if (
+              attempts[capturedIdempotencyKey]?.baselineRunIds !==
+              nextAttempt.baselineRunIds
+            ) {
+              return current;
+            }
+            return {
+              ...current,
+              dispatchAttemptsByKey: rejected
+                ? restoreOrOmitRejectedAttempt(attempts, capturedIdempotencyKey)
+                : stopObservingDispatchAttempt(
+                    attempts,
+                    capturedIdempotencyKey,
+                  ),
+              pendingCompletionCausalGuard:
+                current.pendingCompletionCausalGuard ??
+                (rejected ? capturedCompletionGuard : null),
+              trackedDispatchedTurn:
+                current.trackedDispatchedTurn ===
+                existingRuntime.trackedDispatchedTurn
+                  ? null
+                  : current.trackedDispatchedTurn,
+            };
+          },
+          capturedAuthEpoch,
+        );
+        if (
+          currentItem &&
+          !rejected &&
+          (live.pauseReason === null || live.pauseReason === "send_failed") &&
+          mountedRef.current &&
+          activeScopeKeyRef.current === capturedScopeKey
+        ) {
+          setQueueError({
+            failedItemKey: capturedIdempotencyKey,
+            message: t(m.queueSendError),
+            scopeKey: capturedScopeKey,
+          });
+        }
+        return false;
+      };
+
       try {
         const outcome = await onSendMessage(
           {
@@ -2429,6 +2489,10 @@ export function LocalQueueBar({
               ? { mentionTokens: { ...item.mentionTokens } }
               : {}),
             messageIdempotencyKey: capturedIdempotencyKey,
+            validateQueuedSend: () => {
+              rejectedBeforePost = !isItemVersionStillValid();
+              return !rejectedBeforePost;
+            },
             onCommitted: (messageId, createdAt) => {
               commitRemovalAndTrack(messageId, createdAt);
             },
@@ -2447,133 +2511,26 @@ export function LocalQueueBar({
           return false;
         }
 
-        if (outcome === "blocked_high_risk") {
-          setLocalQueuePauseReason(
-            scope,
-            "high_risk_blocked",
-            capturedAuthEpoch,
-          );
-          updateLocalQueueRuntimeState(
-            scope,
-            (current) => ({
-              ...current,
-              dispatchAttemptsByKey: restoreOrOmitRejectedAttempt(
-                current.dispatchAttemptsByKey,
-                capturedIdempotencyKey,
-              ),
-              inFlightItemId: null,
-              inFlightTrackingKey: null,
-              pendingCompletionCausalGuard:
-                current.pendingCompletionCausalGuard ?? capturedCompletionGuard,
-              trackedDispatchedTurn: null,
-            }),
-            capturedAuthEpoch,
-          );
-          return false;
-        }
-
         if (outcome === "committed" && !confirmedByServer) {
           commitRemovalAndTrack(null);
           return true;
         }
-
-        // Strict confirmation receipt: if the send resolved without invoking
-        // onCommitted (e.g., aborted transport or unconfirmed response), NEVER
-        // drop item A — retain it and pause the queue immediately. Clear or
-        // restore prior attempt when explicitly rejected pre-network
-        // (`outcome === false`); otherwise stop active observation while
-        // preserving any run ID already latched during the send window.
-        if (!confirmedByServer) {
-          setLocalQueuePauseReason(scope, "send_failed", capturedAuthEpoch);
-          updateLocalQueueRuntimeState(
-            scope,
-            (current) => ({
-              ...current,
-              dispatchAttemptsByKey:
-                outcome === false
-                  ? restoreOrOmitRejectedAttempt(
-                      current.dispatchAttemptsByKey,
-                      capturedIdempotencyKey,
-                    )
-                  : stopObservingDispatchAttempt(
-                      current.dispatchAttemptsByKey,
-                      capturedIdempotencyKey,
-                    ),
-              inFlightItemId: null,
-              inFlightTrackingKey: null,
-              pendingCompletionCausalGuard:
-                outcome === false
-                  ? (current.pendingCompletionCausalGuard ??
-                    capturedCompletionGuard)
-                  : current.pendingCompletionCausalGuard,
-              trackedDispatchedTurn: null,
-            }),
-            capturedAuthEpoch,
-          );
-          if (
-            outcome !== false &&
-            mountedRef.current &&
-            activeScopeKeyRef.current === capturedScopeKey
-          ) {
-            setQueueError({
-              message: t(m.queueSendError),
-              scopeKey: capturedScopeKey,
-            });
-          }
-          return false;
-        }
-
-        return true;
+        return confirmedByServer || settleUnconfirmed(outcome);
       } catch {
-        if (getLocalQueueAuthEpoch() !== capturedAuthEpoch) {
-          return false;
-        }
-        if (confirmedByServer) {
-          return true;
-        }
-        setLocalQueuePauseReason(scope, "send_failed", capturedAuthEpoch);
-        updateLocalQueueRuntimeState(
-          scope,
-          (current) => ({
-            ...current,
-            dispatchAttemptsByKey: stopObservingDispatchAttempt(
-              current.dispatchAttemptsByKey,
-              capturedIdempotencyKey,
-            ),
-            inFlightItemId: null,
-            inFlightTrackingKey: null,
-            trackedDispatchedTurn: null,
-          }),
-          capturedAuthEpoch,
-        );
-        if (
-          mountedRef.current &&
-          activeScopeKeyRef.current === capturedScopeKey
-        ) {
-          setQueueError({
-            message: t(m.queueSendError),
-            scopeKey: capturedScopeKey,
-          });
-        }
-        return false;
+        if (getLocalQueueAuthEpoch() !== capturedAuthEpoch) return false;
+        return confirmedByServer || settleUnconfirmed(undefined);
       } finally {
         dispatchInFlightRef.current = false;
         if (getLocalQueueAuthEpoch() === capturedAuthEpoch) {
           updateLocalQueueRuntimeState(
             scope,
             (current) =>
-              current.inFlightItemId === capturedItemId ||
+              current.inFlightItemId === capturedItemId &&
               current.inFlightTrackingKey === capturedIdempotencyKey
                 ? {
                     ...current,
-                    inFlightItemId:
-                      current.inFlightItemId === capturedItemId
-                        ? null
-                        : current.inFlightItemId,
-                    inFlightTrackingKey:
-                      current.inFlightTrackingKey === capturedIdempotencyKey
-                        ? null
-                        : current.inFlightTrackingKey,
+                    inFlightItemId: null,
+                    inFlightTrackingKey: null,
                   }
                 : current,
             capturedAuthEpoch,
@@ -2683,7 +2640,11 @@ export function LocalQueueBar({
   ]);
 
   const visibleError =
-    queueError?.scopeKey === scopeKey ? queueError.message : null;
+    queueError?.scopeKey === scopeKey &&
+    (!queueError.failedItemKey ||
+      items.some((item) => item.idempotencyKey === queueError.failedItemKey))
+      ? queueError.message
+      : null;
 
   if (items.length === 0 && !visibleError) {
     return null;
@@ -2710,7 +2671,7 @@ export function LocalQueueBar({
   }
 
   function saveEditing() {
-    if (!editingItemId) return;
+    if (!editingItemId || getLocalQueueSnapshot(scope) !== snapshot) return;
     if (!editingDraft.trim()) return;
     const saved = updateLocalQueueItem(scope, editingItemId, editingDraft);
     if (saved.ok) {
@@ -2743,6 +2704,7 @@ export function LocalQueueBar({
 
   function handleResume() {
     if (
+      getLocalQueueSnapshot(scope) !== snapshot ||
       isEditing ||
       modelSwitchLocked ||
       sharedUpdateInFlightRef?.current ||
@@ -2829,6 +2791,7 @@ export function LocalQueueBar({
   }
 
   function handleClearAll() {
+    if (getLocalQueueSnapshot(scope) !== snapshot) return;
     if (dispatchInFlightRef.current || dispatchingItemId !== null) return;
     if (!clearLocalQueueScope(scope)) {
       setQueueError({ message: t(m.queueStorageError), scopeKey });
@@ -2838,6 +2801,7 @@ export function LocalQueueBar({
   }
 
   function handleRemoveItem(itemId: string) {
+    if (getLocalQueueSnapshot(scope) !== snapshot) return;
     if (dispatchingItemId === itemId) return;
     const removed = tryRemoveLocalQueueItem(scope, itemId);
     if (!removed.ok && removed.reason === "storage_error") {

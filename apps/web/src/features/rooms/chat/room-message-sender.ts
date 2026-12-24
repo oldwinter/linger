@@ -45,6 +45,8 @@ export interface RoomMessageSender {
     contextMessageIds?: string[];
     voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
     onAttachmentProgress?: (clientId: string, progress: number) => void;
+    beforePost?: () => void;
+    onPostStarted?: () => void;
     roomId: string;
     signal?: AbortSignal;
   }): Promise<{
@@ -222,7 +224,6 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
             text: input.body,
           })
         : { raw_message: "", segments: [] };
-      intent.createAttempted = true;
       const messageInput = {
         ...content,
         ...(input.deliveryMode ? { delivery_mode: input.deliveryMode } : {}),
@@ -239,17 +240,21 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
           ? { attachment_upload_ids: uploads.map((upload) => upload.id) }
           : {}),
       };
+      // Upload settlement yields even for a text-only message.
+      input.beforePost?.();
+      input.signal?.throwIfAborted();
+      intent.createAttempted = true;
       // The message command may have committed before transport failure. Keep
       // the exact upload IDs for an idempotent replay.
-      const message = await teamHubData(
-        client.api.POST("/v0/rooms/{roomId}/messages", {
-          params: {
-            path: { roomId: input.roomId },
-            header: idempotencyHeader(input.idempotencyKey),
-          },
-          body: messageInput,
-        }),
-      );
+      const request = client.api.POST("/v0/rooms/{roomId}/messages", {
+        params: {
+          path: { roomId: input.roomId },
+          header: idempotencyHeader(input.idempotencyKey),
+        },
+        body: messageInput,
+      });
+      input.onPostStarted?.();
+      const message = await teamHubData(request);
       for (const upload of intent.uploads.values()) {
         const uploadID = upload.upload?.id;
         if (
