@@ -1,6 +1,26 @@
 import { defineMessages } from "@/i18n/messages";
 
 export const localModelsUxMessages = defineMessages("localModelsUx", {
+  budgetComfortable: "Comfortable fit ≤ {size}",
+  budgetEstimated: "Estimated model usage · {active} / {limit}",
+  budgetEstimatedLimit: "Estimated model limit · {size}",
+  budgetFitGuide: "Model fit guide",
+  budgetHostUsed: "Host RAM {pct}% used",
+  budgetKnown: "Known model usage · {active} / {limit}",
+  budgetLimit: "Model limit · {size}",
+  budgetNear: "Near model limit",
+  budgetOther: "Other usage",
+  budgetOver: "Over model limit",
+  budgetPool: "Unified memory pool",
+  budgetPoolFree: "Est. pool free",
+  budgetPoolFreeSummary: "{used} / {total} used · {free} estimated free",
+  budgetPoolSummary:
+    "Unified pool · {used} of {total} used · {free} estimated free",
+  budgetPoolUnavailable: "Unified pool usage unavailable",
+  budgetTarget: "Default model target · {size}",
+  budgetUnknown: "Model usage unavailable",
+  budgetUsage: "Local model usage · {active} / {limit}",
+  budgetWithin: "Within model budget",
   byokAliasDescription:
     "For display only. Upstream API requests always send the real Model ID.",
   byokAliasLabel: "Display alias",

@@ -29,6 +29,136 @@ function renderWithRouter(ui: React.ReactElement) {
 }
 
 describe("HardwareBudgetBar", () => {
+  function renderUnified(loaded: number, estimated = false) {
+    const external = loaded ? 1 : 15.6;
+    const view = labView({
+      models: [],
+      pools: [
+        {
+          ...memoryPool(
+            "unified",
+            24,
+            loaded ? [{ id: "demo", name: "Demo", gb: loaded }] : [],
+          ),
+          external_holders: [{ name: "Browser", bytes: gb(external) }],
+          used_bytes: gb(external + loaded + 1),
+        },
+      ],
+    });
+    return renderWithRouter(
+      <HardwareBudgetBar
+        computerId="computer-lab"
+        tenantId="tenant-northstar"
+        view={view}
+        liveMultimodalStatus={{
+          available: true,
+          computer_id: "computer-lab",
+          online: true,
+          arbiter: {
+            active_leases: 0,
+            active_multimodal_bytes: 0,
+            exclusive_active: false,
+            host_total_memory_bytes: gb(24),
+            loaded_llm_bytes: gb(loaded),
+            pinned_bytes: gb(1.3),
+            pinned_resident_basis: estimated ? "estimated" : "measured",
+            pinned_resident_bytes: gb(estimated ? 0.7 : 0),
+            queued_waiters: 0,
+            safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+          },
+        }}
+      />,
+    );
+  }
+
+  it("keeps external apps above the model limit on an independent pool scale", () => {
+    renderUnified(0);
+    const models = screen
+      .getByRole("img", {
+        name: "Local model usage · 0 GB / 15.5 GB",
+      })
+      .closest("[data-segmented-bar]");
+    expect(models?.querySelector("[data-external-apps-segment]")).toBeNull();
+    expect(
+      models?.querySelector('[data-legend-marker="safe-ceiling"]'),
+    ).toHaveTextContent("Default model target · 15 GB");
+    expect(
+      models?.querySelector('[data-legend-marker="safe-redline"]'),
+    ).toHaveTextContent("Model limit · 15.5 GB");
+    expect(screen.getByText("Within model budget")).toBeVisible();
+    const pool = screen
+      .getByRole("img", {
+        name: "Unified pool · 16.6 GB of 24 GB used · 7.4 GB estimated free",
+      })
+      .closest("[data-segmented-bar]");
+    expect(pool?.querySelector("[data-bar-marker]")).toBeNull();
+    expect(pool?.querySelector('[data-legend-id="free"]')).toHaveTextContent(
+      /Est\. pool free\s*7\.4 GB/u,
+    );
+    expect(
+      pool?.querySelector('[data-legend-id="external"]'),
+    ).toHaveTextContent("15.6 GB");
+    expect(
+      pool?.querySelector('[data-legend-id="unaccounted"]'),
+    ).toHaveTextContent("1 GB");
+  });
+
+  it.each([
+    [15, "Near model limit"],
+    [15.5, "Near model limit"],
+    [15.6, "Over model limit"],
+  ] as const)(
+    "compares %s GB of models alone to the live limit",
+    (loaded, status) => {
+      renderUnified(loaded);
+      expect(screen.getByText(status)).toBeVisible();
+      expect(
+        screen.getByRole("img", {
+          name: `Local model usage · ${loaded} GB / 15.5 GB`,
+        }),
+      ).toBeVisible();
+    },
+  );
+
+  it("identifies estimated resident usage in both the legend and model summary", () => {
+    renderUnified(6, true);
+    expect(screen.getByText("Pinned retrieval (est.)")).toBeVisible();
+    expect(
+      screen.getByRole("img", {
+        name: "Estimated model usage · 6.7 GB / 15.5 GB",
+      }),
+    ).toBeVisible();
+  });
+
+  it("does not invent free pool memory or assert safety without telemetry", () => {
+    renderWithRouter(
+      <HardwareBudgetBar
+        computerId="computer-lab"
+        tenantId="tenant-northstar"
+        view={labView({
+          models: [
+            modelView(
+              localModel({
+                id: "demo",
+                name: "Demo",
+                engine: "omlx",
+                state: "idle",
+              }),
+            ),
+          ],
+          pools: [],
+        })}
+      />,
+    );
+    expect(screen.getByText("Unified pool usage unavailable")).toBeVisible();
+    expect(
+      screen.getByRole("img", { name: "Model usage unavailable" }),
+    ).toBeVisible();
+    expect(screen.getByText(/Estimated model limit/u)).toBeVisible();
+    expect(screen.queryByText("Within model budget")).toBeNull();
+    expect(screen.queryByText("Free headroom")).toBeNull();
+  });
+
   it("ignores invalid model, pool and telemetry entries while keeping usable pools", () => {
     const view = labView({
       models: [null as never],
@@ -123,6 +253,11 @@ describe("HardwareBudgetBar", () => {
       container.querySelector('[data-hardware-budget-bar="uma"]'),
     ).toBeVisible();
     expect(screen.getByText("Unified memory budget")).toBeVisible();
+    expect(
+      screen.getByRole("img", {
+        name: "Unified pool · 10.8 GB of 18 GB used · 7.2 GB estimated free",
+      }),
+    ).toBeVisible();
     const engine = screen.getByText("oMLX · Apple Silicon");
     expect(engine.tagName).toBe("P");
     expect(engine.previousElementSibling).toHaveTextContent("24 GB");
@@ -339,6 +474,7 @@ describe("HardwareBudgetBar", () => {
     );
 
     const spark = screen.getByTestId("hardware-budget-sparkline");
+    expect(screen.getByText("Host RAM 71% used")).toBeVisible();
     expect(spark).toBeVisible();
     expect(spark).toHaveAttribute("width", "60");
     expect(spark).toHaveAttribute("height", "18");
@@ -395,7 +531,9 @@ describe("HardwareBudgetBar", () => {
     expect(
       container.querySelector('[data-retrieval-footprint-state="inactive"]'),
     ).toBeVisible();
-    expect(screen.getByText("0 GB / 15.5 GB active")).toBeVisible();
+    expect(
+      screen.getByText("Local model usage · 0 GB / 15.5 GB"),
+    ).toBeVisible();
     expect(
       container.querySelector('[data-memory-segment="pinned"]'),
     ).toBeNull();
@@ -466,7 +604,10 @@ describe("HardwareBudgetBar", () => {
         '[data-retrieval-footprint-state="telemetry_unavailable"]',
       ),
     ).toBeVisible();
-    expect(screen.getByText("0 GB / 15.5 GB active")).toBeVisible();
+    expect(
+      screen.getByText("Known model usage · 0 GB / 15.5 GB"),
+    ).toBeVisible();
+    expect(screen.queryByText("Within model budget")).toBeNull();
     expect(
       container.querySelector("[data-retrieval-telemetry-notice]"),
     ).toHaveTextContent("Retrieval telemetry unavailable · ~1.3 GB reserve");
