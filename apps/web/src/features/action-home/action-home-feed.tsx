@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SourceJumpLink } from "@/features/rooms/source-jump-link";
+import { workItemsMessages } from "@/features/work-items/work-items.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -132,13 +133,6 @@ export function ActionHomeFeed({
     return null;
   }
 
-  const subtitle =
-    totalItems === 0
-      ? t(m.calmDescription)
-      : totalItems === 1
-        ? t(m.sectionSubtitleSingle)
-        : t(m.sectionSubtitle, { count: totalItems });
-
   return (
     <section
       aria-labelledby={headingId}
@@ -176,17 +170,18 @@ export function ActionHomeFeed({
             {t(m.sectionTitle)}
           </h2>
           {totalItems > 0 ? (
-            <span
-              className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card px-1.5 text-[11px] font-medium tabular-nums text-foreground"
-              data-testid="action-home-count"
-            >
-              {totalItems}
-            </span>
-          ) : null}
-          {!isCompact && totalItems > 0 ? (
-            <span className="hidden truncate text-xs text-muted-foreground sm:inline">
-              {subtitle}
-            </span>
+            <>
+              <span
+                aria-hidden="true"
+                className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card px-1.5 text-[11px] font-medium tabular-nums text-foreground"
+                data-testid="action-home-count"
+              >
+                {totalItems}
+              </span>
+              <span className="sr-only" role="status">
+                {t(workItemsMessages.itemCount, { count: totalItems })}
+              </span>
+            </>
           ) : null}
         </div>
 

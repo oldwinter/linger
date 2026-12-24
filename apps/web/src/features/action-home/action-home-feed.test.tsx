@@ -327,7 +327,15 @@ function createHarness(
       </QueryClientProvider>,
     );
 
-  return { calls, queryClient, renderWithProviders, runtime };
+  return {
+    calls,
+    queryClient,
+    renderWithProviders,
+    runtime,
+    setItems(items: ActionHomeItem[]) {
+      currentItems = items;
+    },
+  };
 }
 
 describe("Action Home feed, in-place verb actions, and mute learning", () => {
@@ -340,6 +348,62 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     vi.restoreAllMocks();
     clearAllActionHomeLocalState();
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "reports the card total without promising one-click completion after refresh (%s, #2078)",
+    async (language) => {
+      await setLanguage(language);
+      const items = sampleItems();
+      const decision = items[0]!;
+      const reviewOnly: ActionHomeItem = {
+        ...decision,
+        decision: { ...decision.decision!, can_quick_approve: false },
+        secondary_verb_kind: undefined,
+        verb_kind: "review",
+      };
+      const harness = createHarness([reviewOnly, ...items.slice(1)]);
+      harness.renderWithProviders(
+        <BriefingActionHomeBar tenantId="tenant_1" />,
+      );
+
+      const zh = language === "zh-CN";
+      const badge = await screen.findByTestId("action-home-count");
+      expect(screen.getAllByRole("article")).toHaveLength(4);
+      expect(
+        screen.getByTestId(`action-home-primary-${decision.id}`),
+      ).toHaveTextContent(zh ? zhCN.actionHome.verbReview : "Review details");
+      expect(
+        screen.queryByTestId(`action-home-secondary-${decision.id}`),
+      ).toBeNull();
+      expect(badge).toHaveTextContent(/^4$/);
+      expect(screen.getByRole("region")).not.toHaveTextContent(
+        zh
+          ? zhCN.actionHome.sectionSubtitle.replace("{count}", "4")
+          : "one-click",
+      );
+      expect(badge).toHaveAttribute("aria-hidden", "true");
+      expect(screen.getByRole("status").textContent).toBe(
+        zh ? zhCN.workItems.itemCount.other.replace("{count}", "4") : "4 items",
+      );
+
+      harness.setItems([reviewOnly]);
+      fireEvent.click(screen.getByTestId("action-home-refresh"));
+      await waitFor(() => expect(badge).toHaveTextContent(/^1$/));
+      expect(screen.getByRole("region")).not.toHaveTextContent(
+        zh ? zhCN.actionHome.sectionSubtitleSingle : "one-click",
+      );
+      expect(screen.getByRole("status").textContent).toBe(
+        zh ? zhCN.workItems.itemCount.other.replace("{count}", "1") : "1 item",
+      );
+
+      harness.setItems([]);
+      fireEvent.click(screen.getByTestId("action-home-refresh"));
+      await screen.findByTestId("action-home-calm-empty");
+      expect(screen.queryByTestId("action-home-count")).toBeNull();
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(harness.calls).toEqual([]);
+    },
+  );
 
   it("scrolls eight chat cards independently of both toggles and localizes system waits", async () => {
     await setLanguage("zh-CN");
@@ -383,6 +447,10 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     );
     expect(scroller).not.toContainElement(toggle);
     expect(list.children).toHaveLength(2);
+    expect(screen.getByTestId("action-home-count")).toHaveTextContent(/^8$/);
+    expect(screen.getByRole("status").textContent).toBe(
+      zhCN.workItems.itemCount.other.replace("{count}", "8"),
+    );
     fireEvent.click(toggle);
     expect(list.children).toHaveLength(8);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
