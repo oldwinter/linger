@@ -40,6 +40,20 @@ func requireOwner(pid: pid_t, actual: pid_t, running: Bool, executable: Bool) th
     }
 }
 
+func requireReadOnlyValue(_ result: AXError, writable: Bool) throws {
+    if result == .invalidUIElement {
+        throw RetryableAX.unverified("stale AXValue capability query")
+    }
+    guard result == .success else {
+        throw Stop.unverified("AXValue capability query failed (\(result.rawValue))")
+    }
+    guard !writable else { throw Stop.failed("migration button advertises writable AXValue") }
+}
+
+enum Press {
+    case control, view(Int), repeatCurrent
+}
+
 struct Probe {
     let child: Process
     let binary: URL
@@ -84,7 +98,7 @@ struct Probe {
         }
     }
 
-    func read(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
+    func read(_ element: AXUIElement, _ key: String, immediate: Bool = false) throws -> CFTypeRef? {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.5
         while true {
             try validate(element)
@@ -104,6 +118,7 @@ struct Probe {
             case .stopUnverified(let reason):
                 throw Stop.unverified(reason)
             case .retrySameElement:
+                guard !immediate else { throw Stop.unverified("first AX \(key) read unavailable") }
                 guard ProcessInfo.processInfo.systemUptime < deadline else {
                     throw RetryableAX.unverified("AX \(key) did not converge")
                 }
@@ -122,7 +137,23 @@ struct Probe {
         return try read(element, "AXDescription") as? String
     }
 
-    func check(_ step: String, selected: Int, focused: Int? = nil) throws {
+    func checkRepeat(_ buttons: [AXUIElement], selected: Int, step: String) throws {
+        // Read the pressed button first, before waiting for any renderer receipt.
+        // A stale node after a successful action must never replay the press.
+        do {
+            for index in [selected, 1 - selected] {
+                let current = try read(buttons[index], "AXARIACurrent", immediate: true) as? String
+                let focused = try read(buttons[index], "AXFocused", immediate: true) as? Bool
+                guard current == (index == selected ? "page" : nil), focused == (index == selected)
+                else { throw Stop.failed("\(step) immediate repeat changed selection or focus") }
+            }
+        } catch is RetryableAX {
+            throw Stop.unverified("\(step) immediate repeat lost its AX element")
+        }
+        print("OK  \(step) immediate repeat  AXARIACurrent=page  AXFocused=true  peer=inactive")
+    }
+
+    func check(_ step: String, selected: Int, focused: Int? = nil, press: Press? = nil) throws {
         let receipt = root.appendingPathComponent(step)
         let deadline = ProcessInfo.processInfo.systemUptime + 12
         while !FileManager.default.fileExists(atPath: receipt.path) {
@@ -160,7 +191,7 @@ struct Probe {
                     visited += 1
                     guard visited <= 500 else { throw Stop.unverified("unexpected tree size") }
                     let role = try read(node, "AXRole") as? String
-                    if role == "AXTabGroup" {
+                    if role == "AXGroup", try name(node) == "Data & Migration" {
                         groups.append(node)
                     } else if role == "AXButton",
                         try read(node, "AXDOMIdentifier") as? String == "control"
@@ -174,22 +205,32 @@ struct Probe {
                     try name(controls[0]) == "Control",
                     try name(groups[0]) == "Data & Migration"
                 else {
-                    throw RetryableAX.unverified("\(step) control or tab group mismatch")
+                    throw RetryableAX.unverified("\(step) control or view group mismatch")
                 }
-                let tabs = try children(groups[0])
-                guard tabs.count == 2 else {
-                    throw RetryableAX.unverified("expected two tabs")
+                let buttons = try children(groups[0])
+                guard buttons.count == 2 else {
+                    throw RetryableAX.failed("expected two migration buttons")
                 }
                 let names = ["Export", "Import"]
-                for (index, tab) in tabs.enumerated() {
-                    guard try read(tab, "AXRole") as? String == "AXRadioButton",
-                        try name(tab) == names[index]
+                for (index, button) in buttons.enumerated() {
+                    guard try read(button, "AXRole") as? String == "AXButton",
+                        try name(button) == names[index],
+                        try read(button, "AXEnabled") as? Bool == true
                     else {
-                        throw RetryableAX.unverified("\(step) tab identity mismatch")
+                        throw RetryableAX.failed("\(step) migration button mismatch")
                     }
-                    guard try read(tab, "AXValue") as? Int == (index == selected ? 1 : 0),
-                        try read(tab, "AXFocused") as? Bool == (index == focused)
+                    try validate(button)
+                    var writable: DarwinBoolean = false
+                    let result = AXUIElementIsAttributeSettable(
+                        button, kAXValueAttribute as CFString, &writable)
+                    try requireReadOnlyValue(result, writable: writable.boolValue)
+                    let current = try read(button, "AXARIACurrent") as? String
+                    guard current == (index == selected ? "page" : nil),
+                        try read(button, "AXFocused") as? Bool == (index == focused)
                     else {
+                        if step.hasPrefix("repeat-") || step.hasPrefix("settled-") {
+                            throw Stop.failed("\(step) repeat changed selection or focus")
+                        }
                         throw RetryableAX.failed("\(step) selection or focus")
                     }
                 }
@@ -197,16 +238,24 @@ struct Probe {
                 else {
                     throw RetryableAX.failed("\(step) control focus")
                 }
-                if step == "initial" || step == "restored" {
-                    let target = step == "initial" ? controls[0] : tabs[1]
-                    try performPress(step, pid: pid, target: target)
+                switch press {
+                case .control:
+                    print("Desktop platform=darwin  AXGroup=Data & Migration  AXButton=Export,Import")
+                    try performPress(step, pid: pid, target: controls[0])
+                case .view(let index):
+                    try performPress(step, pid: pid, target: buttons[index])
+                case .repeatCurrent:
+                    try performPress(step, pid: pid, target: buttons[selected])
+                    try checkRepeat(buttons, selected: selected, step: step)
+                case nil:
+                    break
                 }
                 guard interrupted == 0 else { throw Stop.unverified("interrupted") }
                 try ensureChildRunning("\(step) acknowledgement")
                 try Data().write(to: receipt.appendingPathExtension("ack"), options: .atomic)
                 let focus = focused.map { names[$0] }
-                    ?? (step == "AXPress-Control" ? "Control" : "outside tabs")
-                print("OK  \(step)  selected=\(names[selected])  focus=\(focus)")
+                    ?? (step == "AXPress-Control" ? "Control" : "outside buttons")
+                print("OK  \(step)  AXARIACurrent=page on \(names[selected]) only  focus=\(focus)  AXValue writable=false/false")
                 return
             } catch let retry as RetryableAX {
                 try checkSession()
@@ -709,7 +758,7 @@ func run() throws {
         throw Stop.unverified("owned process group unavailable")
     }
     let probe = Probe(child: child, binary: binary, root: root)
-    try probe.check("initial", selected: 0)
+    try probe.check("initial", selected: 0, press: .control)
     print("Renderer sandbox + child ownership verified  |  DOM + native AX")
     try probe.check("AXPress-Control", selected: 0)
     try probe.check("Tab", selected: 0, focused: 1)
@@ -717,10 +766,15 @@ func run() throws {
     try probe.check("Shift-Tab", selected: 1, focused: 0)
     try probe.check("Space", selected: 0, focused: 0)
     try probe.check("filtered", selected: 0)
-    try probe.check("restored", selected: 0)
-    try probe.check("AXPress-Import", selected: 1, focused: 1)
-    try probe.check("click-Export", selected: 0, focused: 0)
+    try probe.check("restored", selected: 0, press: .view(1))
+    try probe.check("AXPress-Import", selected: 1, focused: 1, press: .repeatCurrent)
+    try probe.check("repeat-Import", selected: 1, focused: 1)
+    try probe.check("settled-Import", selected: 1, focused: 1, press: .view(0))
+    try probe.check("AXPress-Export", selected: 0, focused: 0, press: .repeatCurrent)
+    try probe.check("repeat-Export", selected: 0, focused: 0)
+    try probe.check("settled-Export", selected: 0, focused: 0)
     try probe.check("click-Import", selected: 1, focused: 1)
+    try probe.check("click-Export", selected: 0, focused: 0)
     for _ in 0..<100 {
         guard interrupted == 0 else { throw Stop.unverified("interrupted during shutdown") }
         if !child.isRunning { break }
@@ -782,9 +836,19 @@ func runSelfTests() throws {
         try classifyStoppedChild("normal", reason: .exit, status: 1)
     }
 
+    try requireReadOnlyValue(.success, writable: false)
+    passed += 1
+    try expectFailed("writable AXValue") { try requireReadOnlyValue(.success, writable: true) }
+    try expectUnverified("missing AXValue query") {
+        try requireReadOnlyValue(.attributeUnsupported, writable: false)
+    }
+    try expectRetryableUnverified("stale AXValue query") {
+        try requireReadOnlyValue(.invalidUIElement, writable: false)
+    }
+
     // AX read classification across retryable and non-retryable attributes
     let retryable: Set<String> = ["AXWindows", "AXChildren", "AXValue", "AXFocused"]
-    for attr in ["AXMain", "AXRole", "AXDOMIdentifier", "AXTitle", "AXDescription", "AXEnabled", "AXValue"] {
+    for attr in ["AXMain", "AXRole", "AXDOMIdentifier", "AXTitle", "AXDescription", "AXEnabled", "AXValue", "AXARIACurrent"] {
         guard case .reacquire = classifyAXReadError(attr, result: .invalidUIElement, retryableAttributes: retryable)
         else {
             throw Stop.failed("stale invalidUIElement on \(attr) did not trigger reacquire")

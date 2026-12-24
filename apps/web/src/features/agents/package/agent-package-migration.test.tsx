@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DataMigrationSettingsPage } from "@/features/settings/data-migration-settings-page";
@@ -82,6 +82,14 @@ const sampleReleaseAgent: TeamHubTenantAgent = {
   visibility_scope: "sponsor",
 };
 
+function RouteSearch() {
+  return (
+    <span hidden data-testid="route-search">
+      {useLocation().search}
+    </span>
+  );
+}
+
 function renderMigrationPage(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   initialPath = "/t/tenant-northstar/settings/data",
@@ -95,6 +103,7 @@ function renderMigrationPage(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
           <MemoryRouter initialEntries={[initialPath]}>
+            <RouteSearch />
             <Routes>
               <Route
                 element={<DataMigrationSettingsPage />}
@@ -125,13 +134,16 @@ describe("Data & Migration view selection (#2069)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("uses named toggle buttons with a single pressed view on macOS Desktop", async () => {
+  it("keeps a single current page across focus, repeat presses and route changes on macOS Desktop", async () => {
     vi.stubGlobal("lingerDesktop", { platform: "darwin" });
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
       items: [sampleReleaseAgent],
     }));
-    const { queryClient } = renderMigrationPage(runtime);
+    const { queryClient } = renderMigrationPage(
+      runtime,
+      "/t/tenant-northstar/settings/data?agentId=actor-release&keep=1",
+    );
     expect(
       await screen.findByTestId("agent-package-export-view"),
     ).toBeVisible();
@@ -140,31 +152,64 @@ describe("Data & Migration view selection (#2069)", () => {
     );
     const showExport = group.getByRole("button", {
       name: "Export",
-      pressed: true,
+      current: "page",
     });
     const showImport = group.getByRole("button", {
       name: "Import",
-      pressed: false,
+      current: false,
     });
     expect(screen.queryByRole("tab")).toBeNull();
-
-    showImport.focus();
-    expect(showExport).toHaveAttribute("aria-pressed", "true");
-    fireEvent.click(showImport);
-    expect(showImport).toHaveFocus();
-    expect(showImport).toHaveAttribute("aria-pressed", "true");
-    expect(showExport).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByTestId("agent-package-import-view")).toBeVisible();
+    for (const button of [showExport, showImport]) {
+      expect(button).not.toHaveAttribute("aria-selected");
+      expect(button).not.toHaveAttribute("aria-pressed");
+    }
 
     fireEvent.click(showExport);
-    expect(showExport).toHaveAttribute("aria-pressed", "true");
-    expect(showImport).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("route-search").textContent).toBe(
+      "?agentId=actor-release&keep=1",
+    );
+    showImport.focus();
+    expect(showExport).toHaveAttribute("aria-current", "page");
+    fireEvent.click(showImport);
+    expect(screen.getByTestId("route-search").textContent).toBe(
+      "?keep=1&tab=import",
+    );
+    const view = screen.getByTestId("agent-package-import-view");
+    fireEvent.click(showImport);
+    expect(showImport).toHaveFocus();
+    expect(showImport).toHaveAttribute("aria-current", "page");
+    expect(showExport).not.toHaveAttribute("aria-current");
+    expect(screen.getByTestId("agent-package-import-view")).toBe(view);
+    expect(view).toBeVisible();
+
+    fireEvent.click(showExport);
+    expect(showExport).toHaveAttribute("aria-current", "page");
+    expect(showImport).not.toHaveAttribute("aria-current");
     expect(
       await screen.findByTestId("agent-package-export-view"),
     ).toBeVisible();
     expect(
       runtime.server.requests.every((request) => request.method === "GET"),
     ).toBe(true);
+    queryClient.clear();
+  });
+
+  it("marks the Import deep link as current on macOS Desktop", () => {
+    vi.stubGlobal("lingerDesktop", { platform: "darwin" });
+    const { queryClient } = renderMigrationPage(
+      createTestTeamHubRuntime(),
+      "/t/tenant-northstar/settings/data?tab=import",
+    );
+    const group = within(
+      screen.getByRole("group", { name: "Data & Migration" }),
+    );
+    expect(
+      group.getByRole("button", { name: "Import", current: "page" }),
+    ).toBeVisible();
+    expect(group.getByRole("button", { name: "Export" })).not.toHaveAttribute(
+      "aria-current",
+    );
+    expect(screen.getByTestId("agent-package-import-view")).toBeVisible();
     queryClient.clear();
   });
 
@@ -179,6 +224,10 @@ describe("Data & Migration view selection (#2069)", () => {
       const tabs = within(
         screen.getByRole("tablist", { name: "Data & Migration" }),
       );
+      for (const tab of tabs.getAllByRole("tab")) {
+        expect(tab).not.toHaveAttribute("aria-pressed");
+        expect(tab).not.toHaveAttribute("aria-current");
+      }
       expect(
         tabs.getByRole("tab", { name: "Import", selected: true }),
       ).toBeVisible();
