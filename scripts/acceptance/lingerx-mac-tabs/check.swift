@@ -1,0 +1,277 @@
+import AppKit
+import ApplicationServices
+
+// No attach mode, PID argument, global input, permission request or AX setter.
+enum Stop: Error {
+    case unverified(String)
+    case failed(String)
+}
+
+var interrupted: sig_atomic_t = 0
+for signalNumber in [SIGINT, SIGTERM, SIGHUP] {
+    signal(signalNumber) { _ in interrupted = 1 }
+}
+
+func preflight(console: Bool, trusted: Bool) throws {
+    guard console else { throw Stop.unverified("no unlocked local GUI session") }
+    guard trusted else { throw Stop.unverified("no existing Accessibility trust") }
+}
+
+func checkSession() throws {
+    guard interrupted == 0 else { throw Stop.unverified("interrupted") }
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    try preflight(
+        console: getuid() != 0 && session?[kCGSessionUserIDKey] as? uid_t == getuid()
+            && session?[kCGSessionOnConsoleKey] as? Bool == true
+            && session?[kCGSessionLoginDoneKey] as? Bool == true
+            && session?["CGSSessionScreenIsLocked"] as? Bool != true
+            && ProcessInfo.processInfo.environment["SSH_CONNECTION"] == nil,
+        trusted: AXIsProcessTrusted())
+}
+
+func requireOwner(pid: pid_t, actual: pid_t, running: Bool, executable: Bool) throws {
+    guard pid > 1, actual == pid, running, executable else {
+        throw Stop.unverified("child identity mismatch")
+    }
+}
+
+struct Probe {
+    let child: Process
+    let binary: URL
+    let root: URL
+
+    func checkOwner(_ pid: pid_t) throws {
+        try checkSession()
+        let app = NSRunningApplication(processIdentifier: child.processIdentifier)
+        try requireOwner(
+            pid: child.processIdentifier, actual: pid, running: child.isRunning,
+            executable: app?.executableURL?.resolvingSymlinksInPath() == binary)
+    }
+
+    func validate(_ element: AXUIElement) throws {
+        var owner: pid_t = 0
+        guard child.isRunning, AXUIElementGetPid(element, &owner) == .success,
+            owner == child.processIdentifier
+        else { throw Stop.unverified("foreign AX object") }
+    }
+
+    func read(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
+        try validate(element)
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, key as CFString, &value)
+        guard result == .success || result == .attributeUnsupported || result == .noValue
+        else { throw Stop.unverified("AX read unavailable") }
+        return value
+    }
+
+    func children(_ element: AXUIElement) throws -> [AXUIElement] {
+        try read(element, "AXChildren") as? [AXUIElement] ?? []
+    }
+
+    func name(_ element: AXUIElement) throws -> String? {
+        let title = try read(element, "AXTitle") as? String
+        if let title, !title.isEmpty { return title }
+        return try read(element, "AXDescription") as? String
+    }
+
+    func check(_ step: String, selected: Int, focused: Int? = nil) throws {
+        let receipt = root.appendingPathComponent(step)
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
+        while !FileManager.default.fileExists(atPath: receipt.path) {
+            guard interrupted == 0 else { throw Stop.unverified("interrupted") }
+            guard child.isRunning else {
+                if child.terminationStatus == 2 { throw Stop.unverified("sandbox or focus unavailable") }
+                throw Stop.failed("\(step) child exited before DOM check")
+            }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw Stop.failed("\(step) timeout")
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        let pid = pid_t(try String(contentsOf: receipt, encoding: .utf8)) ?? 0
+        try checkOwner(pid)
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 1)
+        guard let windows = try read(app, "AXWindows") as? [AXUIElement], windows.count == 1,
+            try name(windows[0]) == root.lastPathComponent,
+            try read(windows[0], "AXMain") as? Bool == true
+        else {
+            throw Stop.unverified("window mismatch")
+        }
+
+        // Reacquire from this window after each React transition. Reject ambiguity.
+        var queue = [windows[0]]
+        var groups: [AXUIElement] = []
+        var controls: [AXUIElement] = []
+        var visited = 0
+        while let node = queue.popLast() {
+            visited += 1
+            guard visited <= 500 else { throw Stop.unverified("unexpected tree size") }
+            let role = try read(node, "AXRole") as? String
+            if role == "AXTabGroup" {
+                groups.append(node)
+            } else if role == "AXButton", try read(node, "AXDOMIdentifier") as? String == "control" {
+                controls.append(node)
+            } else {
+                queue.append(contentsOf: try children(node))
+            }
+        }
+        guard groups.count == 1, controls.count == 1, try name(controls[0]) == "Control",
+            try name(groups[0]) == "Data & Migration"
+        else {
+            throw Stop.unverified("\(step) control or tab group mismatch")
+        }
+        let tabs = try children(groups[0])
+        guard tabs.count == 2 else { throw Stop.unverified("expected two tabs") }
+        let names = ["Export", "Import"]
+        for (index, tab) in tabs.enumerated() {
+            guard try read(tab, "AXRole") as? String == "AXRadioButton",
+                try name(tab) == names[index]
+            else {
+                throw Stop.unverified("\(step) tab identity mismatch")
+            }
+            guard try read(tab, "AXValue") as? Int == (index == selected ? 1 : 0),
+                try read(tab, "AXFocused") as? Bool == (index == focused)
+            else {
+                throw Stop.failed("\(step) selection or focus")
+            }
+        }
+        guard try read(controls[0], "AXFocused") as? Bool == (step == "AXPress-Control") else {
+            throw Stop.failed("\(step) control focus")
+        }
+        if step == "initial" || step == "restored" {
+            let target = step == "initial" ? controls[0] : tabs[1]
+            try checkOwner(pid)
+            try validate(target)
+            guard try read(target, "AXEnabled") as? Bool == true,
+                AXUIElementPerformAction(target, kAXPressAction as CFString) == .success
+            else { throw Stop.failed("\(step) AXPress") }
+        }
+        try Data().write(to: receipt.appendingPathExtension("ack"))
+        let focus = focused.map { names[$0] } ?? (step == "AXPress-Control" ? "Control" : "outside tabs")
+        print("OK  \(step)  selected=\(names[selected])  focus=\(focus)")
+    }
+}
+
+let files = FileManager.default
+let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let apps = source.appendingPathComponent("../../../apps").standardizedFileURL
+
+func run() throws {
+    try checkSession()
+    let electron = apps.appendingPathComponent("desktop/node_modules/electron/dist/Electron.app")
+    let manifest = try Data(contentsOf: apps.appendingPathComponent("desktop/package.json"))
+    let deps =
+        (try JSONSerialization.jsonObject(with: manifest) as? [String: Any])?["devDependencies"]
+        as? [String: String]
+    let builder = apps.appendingPathComponent("web/node_modules/esbuild/bin/esbuild")
+    guard let bundle = Bundle(url: electron), bundle.bundleIdentifier == "com.github.Electron",
+        let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String,
+        version == deps?["electron"],
+        let binary = bundle.executableURL?.resolvingSymlinksInPath(),
+        files.isExecutableFile(atPath: binary.path), files.isExecutableFile(atPath: builder.path)
+    else {
+        throw Stop.unverified("pinned local Electron or esbuild unavailable")
+    }
+    let build = Process()
+    build.executableURL = builder
+    let root = URL(fileURLWithPath: "/private/tmp/lingerx-tabs-\(UUID().uuidString)")
+    guard mkdir(root.path, 0o700) == 0 else { throw Stop.unverified("private directory unavailable") }
+    defer {
+        do { try files.removeItem(at: root) } catch {
+            print("FAIL  temporary cleanup")
+            exit(1)
+        }
+    }
+    let profile = root.appendingPathComponent("profile")
+    try files.createDirectory(at: profile, withIntermediateDirectories: false)
+    let html = """
+        <!doctype html><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'">
+        <title>\(root.lastPathComponent)</title><div id="root"></div><script src="fixture.js"></script>
+        """
+    try html.write(to: root.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+    build.currentDirectoryURL = root
+    build.environment = [
+        "NODE_PATH": apps.appendingPathComponent("web/node_modules").path, "GOMAXPROCS": "2",
+    ]
+    build.arguments = [
+        source.appendingPathComponent("fixture.tsx").path, "--bundle", "--jsx=automatic",
+        "--alias:@=\(apps.path)/web/src", "--loader:.css=empty", "--define:import.meta.env={}",
+        "--define:process.env.NODE_ENV=\"production\"", "--outfile=fixture.js", "--log-level=error",
+    ]
+    build.standardError = FileHandle.nullDevice
+    try build.run()
+    build.waitUntilExit()
+    guard build.terminationStatus == 0 else { throw Stop.failed("fixture bundle") }
+
+    let child = Process()
+    child.executableURL = binary
+    child.currentDirectoryURL = root
+    child.environment = ["HOME": root.path, "CFFIXED_USER_HOME": root.path, "TMPDIR": root.path]
+    child.arguments = [
+        "--user-data-dir=\(profile.path)", "--enable-sandbox",
+        "--force-renderer-accessibility=complete", "--disable-background-networking",
+        source.appendingPathComponent("electron.mjs").path,
+    ]
+    child.standardOutput = FileHandle.nullDevice
+    child.standardError = FileHandle.nullDevice
+    try checkSession()
+    print("Local GUI + AX trusted  |  Electron \(version)  |  temporary profile")
+    try child.run()
+    defer {
+        if child.isRunning {
+            child.terminate()
+            for _ in 0..<40 where child.isRunning { Thread.sleep(forTimeInterval: 0.05) }
+            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+        }
+        child.waitUntilExit()
+    }
+    let probe = Probe(child: child, binary: binary, root: root)
+    try probe.check("initial", selected: 0)
+    print("Renderer sandbox + child ownership verified  |  DOM + native AX")
+    try probe.check("AXPress-Control", selected: 0)
+    try probe.check("Tab", selected: 0, focused: 1)
+    try probe.check("Enter", selected: 1, focused: 1)
+    try probe.check("Shift-Tab", selected: 1, focused: 0)
+    try probe.check("Space", selected: 0, focused: 0)
+    try probe.check("filtered", selected: 0)
+    try probe.check("restored", selected: 0)
+    try probe.check("AXPress-Import", selected: 1, focused: 1)
+    try probe.check("click-Export", selected: 0, focused: 0)
+    try probe.check("click-Import", selected: 1, focused: 1)
+    for _ in 0..<100 where child.isRunning { Thread.sleep(forTimeInterval: 0.05) }
+    guard !child.isRunning, child.terminationReason == .exit, child.terminationStatus == 0
+    else { throw Stop.failed("unclean Electron shutdown") }
+}
+
+do {
+    if CommandLine.arguments.dropFirst() == ["--self-test"] {
+        for test in [
+            { try preflight(console: false, trusted: true) },
+            { try preflight(console: true, trusted: false) },
+            { try requireOwner(pid: 41, actual: 42, running: true, executable: true) },
+            { try requireOwner(pid: 41, actual: 41, running: false, executable: true) },
+            { try requireOwner(pid: 41, actual: 41, running: true, executable: false) },
+        ] {
+            do {
+                try test()
+                throw Stop.failed("guard accepted unsafe input")
+            } catch Stop.unverified { continue }
+        }
+        print("Guard tests passed (5). Native AX NOT RUN.")
+    } else {
+        guard CommandLine.arguments.count == 1 else { throw Stop.unverified("unexpected arguments") }
+        try run()
+        print("PASS  isolated Electron exited cleanly")
+    }
+} catch Stop.unverified(let reason) {
+    print("UNVERIFIED  \(reason)")
+    exit(2)
+} catch Stop.failed(let reason) {
+    print("FAIL  \(reason)")
+    exit(1)
+} catch {
+    print("UNVERIFIED  local process or file unavailable")
+    exit(2)
+}
