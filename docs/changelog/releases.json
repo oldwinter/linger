@@ -5,71 +5,83 @@
       "version": "0.14.0",
       "publishedAt": "2026-12-24",
       "zh": {
-        "headline": "本地模型轻松换盘，长回复按自己的节奏读",
-        "summary": "磁盘快满时，可以把已下载的模型搬到另一块盘，省去重新下载的时间。读长回复时，可以留在问题开头，也可以跟着最新内容往下看。",
+        "headline": "手机先看待办，长对话随时回看，本地模型轻松换盘",
+        "summary": "打开手机就能看到哪些请求在等你确认。在电脑上，想回看前面的问题或换个模型接着聊，都可以留在当前对话里。",
         "highlights": [
           {
-            "icon": "cpu",
-            "module": "models",
-            "actionPath": "settings/models",
-            "title": "给本机模型换个位置",
-            "summary": "在桌面端停止模型运行和下载后，即可迁移模型文件夹。跨盘时会先复制并校验文件。移除本机模型时默认尝试移入系统回收站，Windows 或回收站不可用时会停下，永久删除需另行勾选。"
-          },
-          {
             "icon": "shield",
-            "module": "models",
-            "actionPath": "settings/models",
-            "title": "模型意外退出后尝试重新加载",
-            "summary": "已加载的模型因临时故障退出时，LingerX 会间隔重试，默认 10 分钟内最多 3 次。手动卸载、内存不足或模型文件缺失时不会自动重试。恢复模型不会自动续写中断的回复。"
+            "module": "settings",
+            "actionPath": "settings/phones",
+            "title": "在手机上找到需要你确认的事",
+            "summary": "从待处理请求找到对应的助手和会话。切换电脑或账号后，手机会先核对工作区，再取出缓存或发送待发消息。附件和截图也按工作区分开。"
           },
           {
             "icon": "message",
             "module": "rooms",
             "actionPath": "rooms",
-            "title": "直接在对话里调整和阅读",
-            "summary": "在支持的私聊中可直接切换思考强度。拖动输入框调整高度，双击边缘恢复自动高度。消息里的行内和独立公式都能离线排版，代码里的写法保留原样。"
+            "title": "回看问题，接着写下一条",
+            "summary": "打开「提问目录」跳到之前的问题，再回到刚才的位置。输入 / 选「填空模板」，就能起草邮件、列清单或比较两个选择。填好后由你发送。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "把本地模型搬到另一块盘",
+            "summary": "在桌面端停止运行模型和下载任务后，就能迁移模型文件夹。跨盘复制后会先校验文件。移除时默认尝试放入回收站。在 Windows 上或回收站不可用时会停下，永久删除要另行勾选。"
           }
         ],
         "fixes": [
-          "对话：Codex 更新后，即使还有任务在运行，LingerX 也会重新查找 Codex，减少追问时因旧路径失效而中断的情况。",
-          "对话：回复结束时，输入框不会再抢走其他输入框或菜单的焦点。",
-          "手机端：断网或切换连接后，旧连接会停止发送排队中的消息。还没发出的消息保留在队列里，不消耗重试次数。",
-          "本地模型：检索占用的内存现在会区分实测值、估算值和预留额度。",
-          "工作区：全屏终端不再被侧边栏裁切。重新选择自动化监听区域时，提示会根据预览中可选的区域变化。"
+          "对话：常用模型可在本机置顶和排序。遇到部分模型错误时，可以只换模型，也可以换模型并重发原问题。排队的追问会先暂停，撤回后旧标签页也不会再发。",
+          "对话：读长回复时可以停在问题开头，也可以跟着新内容往下看。支持的私聊能调整思考强度。拖动输入框可调整高度，双击边缘恢复自动高度。公式离线也能排版。",
+          "对话：Codex 更新后，LingerX 会重新查找它的启动位置。原会话使用的服务暂时不可用时，会保留会话，方便稍后重试。",
+          "手机端：Android 断网或切换连接时，旧连接会停止发送下一条消息。还没发出的消息保留在队列里，不消耗重试次数。",
+          "本地模型：模型意外退出时，默认 10 分钟内最多尝试重新加载 3 次。手动卸载、内存不足或缺少文件时不会重试。中断的回复需要重新提问。",
+          "隐私：本地模型日志会遮住常见的邮箱地址和个人文件夹路径。操作回执会区分收到的数据和对外发送的数据。",
+          "自动化：即使没有通知，也能在实时中心查到完成记录。等待额度恢复时，列表会标出正在等待的任务。",
+          "工作区：全屏终端不再被侧边栏裁切。世界电台按电台所在地的夏令时显示时间。"
+        ],
+        "knownIssues": [
+          "以下两种情况曾在 macOS 版 v0.13.0 上出现，仍在核实。使用辅助功能切换「数据与迁移」页签时，应用可能退出。后台巡检改用 Codex 时，任务可能在启动时停止。"
         ]
       },
       "en": {
-        "headline": "Move local models to another drive and read long replies at your own pace",
-        "summary": "Free up disk space by moving your models without downloading them again. When a reply starts, stay at your question to read from the top or follow the latest text as it arrives.",
+        "headline": "Review requests on your phone, revisit questions and move local models",
+        "summary": "See what needs your approval when you open the Mobile App. On your computer, jump back to an earlier question or switch models without leaving the conversation.",
         "highlights": [
           {
-            "icon": "cpu",
-            "module": "models",
-            "actionPath": "settings/models",
-            "title": "Move or remove models on this computer",
-            "summary": "Stop running models and downloads before moving the folder in the desktop app. LingerX copies and verifies files before switching drives. Removal tries the system Trash first. On Windows or if Trash is unavailable, it stops unless you explicitly choose permanent deletion."
-          },
-          {
             "icon": "shield",
-            "module": "models",
-            "actionPath": "settings/models",
-            "title": "Recover from a temporary model crash",
-            "summary": "If a loaded model exits unexpectedly, LingerX can try to reload it up to three times in ten minutes by default. It skips retries after a manual unload, when memory runs out or when files are missing. Reloading the model does not resume an interrupted reply."
+            "module": "settings",
+            "actionPath": "settings/phones",
+            "title": "Find requests that need your attention",
+            "summary": "Follow a pending request to its bot and conversation. After you switch computers or accounts, the Mobile App checks the workspace before using cached data or sending queued messages. Attachments and screenshots stay with their workspace."
           },
           {
             "icon": "message",
             "module": "rooms",
             "actionPath": "rooms",
-            "title": "Adjust your chat as you go",
-            "summary": "Change thinking effort in supported direct chats. Drag the message box to resize it or double-click its edge to restore automatic sizing. Inline and display equations render offline, while code stays as written."
+            "title": "Revisit a question and draft your next message",
+            "summary": "Use Prompt history to jump to a question and back to where you were. Type / and choose Templates to draft an email, make a checklist or compare two options. Fill in the blanks and send when ready."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Move local models to another drive",
+            "summary": "Stop running models and downloads in the desktop app, then move the folder. LingerX verifies the copies before switching drives. Removal tries the Trash first. On Windows or if Trash is unavailable, it stops unless you choose permanent deletion."
           }
         ],
         "fixes": [
-          "Chat: After a Codex update, LingerX can find the new installation while other work is running, so follow-up messages are less likely to fail because of an outdated path.",
-          "Chat: When a reply finishes, the message box leaves focus on the field or menu you are using.",
-          "Mobile App: Going offline or switching connections stops the old connection from sending more queued messages. Unsent messages stay in the queue with their retries intact.",
-          "Local models: Memory usage for retrieval now distinguishes measurements, estimates and reserved space.",
-          "Workspace: The sidebar no longer clips the full-screen terminal. When you reselect an area to watch, the instructions reflect what you can select in the preview."
+          "Chat: Pin and reorder favorite models on this device. For some model errors, you can switch models with or without resending your question. Queued follow-ups pause, and an older tab will no longer send a withdrawn message.",
+          "Chat: Stay at your question or follow a long reply as it arrives. Adjust thinking effort in supported direct chats, resize the message box by dragging or double-click its edge to reset it. Equations render offline.",
+          "Chat: LingerX looks for Codex again after an update. If the original service is unavailable, LingerX keeps the session so you can retry later.",
+          "Mobile App: On Android, going offline or switching connections stops the old connection before it sends another message. Unsent messages keep their place and remaining retries.",
+          "Local models: After a crash, LingerX can try to reload a model up to three times in ten minutes by default. It skips retries after a manual unload, when memory runs out or when files are missing. Ask again to restart an interrupted reply.",
+          "Privacy: Local model logs mask common email addresses and home folder paths. Action receipts distinguish incoming from outgoing data.",
+          "Automations: Live Center shows completed runs even when they sent no notification. The list identifies tasks waiting for a quota reset.",
+          "Workspace: The sidebar no longer clips the full-screen terminal. World Radio accounts for daylight saving time at the station."
+        ],
+        "knownIssues": [
+          "Two reports from v0.13.0 on macOS are still under investigation. Switching Data & Migration tabs with accessibility tools may close the app. A background check that falls back to Codex may stop during startup."
         ]
       }
     },

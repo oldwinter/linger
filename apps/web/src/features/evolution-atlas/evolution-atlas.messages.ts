@@ -801,6 +801,48 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "If the network dropped mid-queue, the old connection could still try to send the next message.",
   node_mobile_outbox_v014_after:
     "Messages that have yet to be sent keep their place and their remaining retries, even after a quick reconnect.",
+  node_prompt_history_v014_title: "Find an earlier question",
+  node_prompt_history_v014_summary:
+    "Jump back to a question in a long chat and return to where you were reading.",
+  node_prompt_history_v014_before:
+    "Scrolling up to check an answer made it easy to lose your place.",
+  node_prompt_history_v014_after:
+    "Once a chat has at least three prompts, open Prompt history, filter by a word you remember and select a question.",
+  node_draft_templates_v014_title: "Start with a template",
+  node_draft_templates_v014_summary:
+    "Type / in the message box and choose Templates to insert a draft.",
+  node_draft_templates_v014_before:
+    "Asking for an email, a checklist or a comparison meant writing out the instructions each time.",
+  node_draft_templates_v014_after:
+    "Type to fill the first blank, then edit the draft. Your assistant only gets it when you send it.",
+  node_favorite_models_v014_title: "Keep favorite models handy",
+  node_favorite_models_v014_summary:
+    "Search the model list in chat, pin favorites and put them in your preferred order.",
+  node_favorite_models_v014_before:
+    "Finding a model could mean scrolling through the same long list every time.",
+  node_favorite_models_v014_after:
+    "Drag favorites to reorder them without switching models. The order stays on this device for your account and workspace.",
+  node_paused_follow_ups_v014_title: "Review paused follow-ups",
+  node_paused_follow_ups_v014_summary:
+    "When a reply fails, queued follow-ups pause so you can check or edit them.",
+  node_paused_follow_ups_v014_before:
+    "Your next question could go out before you got an answer to the previous one.",
+  node_paused_follow_ups_v014_after:
+    "For supported failures, switch models in chat. If LingerX can identify the original question, you can resend it too. Older tabs respect withdrawals.",
+  node_mobile_requests_v014_title: "Review requests on your phone",
+  node_mobile_requests_v014_summary:
+    "See which requests need your attention and which bot sent them.",
+  node_mobile_requests_v014_before:
+    "Finding the context for a request could take a search through several conversations.",
+  node_mobile_requests_v014_after:
+    "Open the original conversation from a pending request and read what led up to it before deciding.",
+  node_mobile_workspace_v014_title: "Keep workspaces separate on mobile",
+  node_mobile_workspace_v014_summary:
+    "After you switch computers or accounts, the app checks the workspace before reading cached data or sending queued messages.",
+  node_mobile_workspace_v014_before:
+    "A computer address alone could mix up messages and files when two accounts used the same computer.",
+  node_mobile_workspace_v014_after:
+    "Attachments and screenshots stay with their workspace. Late results from the previous workspace cannot update the one you switched to.",
 });
 
 const nodeMessages: Record<string, Message<string>> = {
