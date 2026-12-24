@@ -10,6 +10,8 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { setLanguage } from "@/i18n/language";
+import zhLabels from "@/i18n/locales/lingerx/paired-phone-label.zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -37,6 +39,9 @@ const iphone: PairedPhone = {
   push_enabled: true,
   status: "approved",
 };
+
+const approveIphone = "Approve Ana's iPhone · Pairing C7BD-9CC7";
+const removePixel = "Remove Ana's Pixel · Pairing E1E2-FA32";
 
 function pairingCode(overrides: Partial<PhonePairingCode> = {}) {
   return {
@@ -167,6 +172,82 @@ describe("Settings › Phones", () => {
     expect(rows[1]).toHaveTextContent("Last seen 3 hours ago");
   });
 
+  it("keeps the selected pairing through a poll, same-name additions and removal", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const first = { ...pixel, connected: false, name: "Pixel 9" };
+    const second = { ...first, id: iphone.id };
+    let phones = [first, second];
+    const runtime = renderPage(() => phones);
+    const remove = vi.fn(({ params }: { params: Record<string, string> }) => {
+      phones = phones.filter((phone) => phone.id !== params.phoneId);
+    });
+    runtime.server.on("DELETE", "/v0/me/phones/{phoneId}", remove);
+    const list = await screen.findByRole("list", { name: "Paired phones" });
+    const firstLabel = "Pixel 9 · Pairing E1E2-FA32";
+    const secondLabel = "Pixel 9 · Pairing C7BD-9CC7";
+    for (const [label, tag] of [
+      [firstLabel, "Pairing E1E2-FA32"],
+      [secondLabel, "Pairing C7BD-9CC7"],
+    ] as const) {
+      const row = within(list).getByRole("listitem", { name: label });
+      expect(within(row).getByText(tag)).toBeVisible();
+      expect(
+        within(row).getByRole("button", { name: `Remove ${label}` }),
+      ).toBeVisible();
+    }
+    for (const phone of phones) expect(list.outerHTML).not.toContain(phone.id);
+
+    const action = `Remove ${secondLabel}`;
+    fireEvent.click(within(list).getByRole("button", { name: action }));
+    const dialog = screen.getByRole("dialog", { name: `${action}?` });
+    phones = [
+      second,
+      { ...first, id: "phone-other" },
+      { ...first, last_seen_at: "" },
+    ];
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    expect(within(list).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(list).getByText("Last seen unavailable")).toBeVisible();
+    expect(remove).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: action }));
+    await waitFor(() => expect(remove).toHaveBeenCalledOnce());
+    expect(remove.mock.calls[0]?.[0].params.phoneId).toBe(second.id);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(within(list).queryByRole("button", { name: action })).toBeNull();
+    expect(
+      within(list).getByRole("button", { name: `Remove ${firstLabel}` }),
+    ).toBeVisible();
+  });
+
+  it("disambiguates matching short tags in Chinese without exposing IDs or approval codes in button names", async () => {
+    await setLanguage("zh-CN");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const pending = {
+      ...pixel,
+      connected: false,
+      confirmation_code: "654321",
+      name: "Pixel 9",
+      status: "pending" as const,
+    };
+    const a = { ...pending, id: "phone_f32f8679aabbccddeeff001122334455" };
+    const b = { ...pending, id: "phone_84976a2baabbccddeeff001122334455" };
+    let phones = [a, b];
+    renderPage(() => phones);
+    const { approve, pairing } = zhLabels.pairedPhoneLabel;
+    const tag = pairing.replace("{code}", "6BF2-BF7D-2");
+    const label = approve.replace("{target}", `Pixel 9 · ${tag}`);
+    const button = await screen.findByRole("button", { name: label });
+    expect(screen.getByText(tag)).toBeVisible();
+    expect(
+      screen.getByText(pairing.replace("{code}", "6BF2-BF7D-1")),
+    ).toBeVisible();
+    expect(document.body.innerHTML).not.toContain(a.id);
+    expect(document.body.innerHTML).not.toContain(b.id);
+    phones = [b, a];
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    expect(screen.getByRole("button", { name: label })).toBe(button);
+  });
+
   it("says when no phone is paired", async () => {
     renderPage(() => []);
     expect(await screen.findByText("No phones yet.")).toBeVisible();
@@ -274,7 +355,9 @@ describe("Settings › Phones", () => {
     const list = await screen.findByRole("list", { name: "Paired phones" });
     expect(list).toHaveTextContent("Waiting for approval");
     expect(list).toHaveTextContent("042137");
-    expect(within(list).getByRole("button", { name: "Approve" })).toBeVisible();
+    expect(
+      within(list).getByRole("button", { name: approveIphone }),
+    ).toBeVisible();
   });
 
   it("removes a phone only after confirmation", async () => {
@@ -285,18 +368,16 @@ describe("Settings › Phones", () => {
       return undefined;
     });
     runtime.server.on("DELETE", "/v0/me/phones/{phoneId}", remove);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Actions for Ana's Pixel" }),
-    );
-    const dialog = screen.getByRole("dialog", { name: "Remove Ana's Pixel?" });
+    fireEvent.click(await screen.findByRole("button", { name: removePixel }));
+    const dialog = screen.getByRole("dialog", { name: `${removePixel}?` });
     expect(dialog).toHaveTextContent(
       "It disconnects at once and must be paired again.",
     );
     expect(remove).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: removePixel }));
     await waitFor(() =>
       expect(
-        screen.queryByRole("dialog", { name: "Remove Ana's Pixel?" }),
+        screen.queryByRole("dialog", { name: `${removePixel}?` }),
       ).toBeNull(),
     );
     expect(remove).toHaveBeenCalledOnce();
@@ -756,7 +837,9 @@ describe("Settings › Phones", () => {
     runtime.server.on("DELETE", "/v0/me/phones/{phoneId}", removeSpy);
 
     const list = await screen.findByRole("list", { name: "Paired phones" });
-    const approveButton = within(list).getByRole("button", { name: "Approve" });
+    const approveButton = within(list).getByRole("button", {
+      name: approveIphone,
+    });
     fireEvent.click(approveButton);
     fireEvent.click(approveButton);
     await waitFor(() => expect(approveSpy).toHaveBeenCalledTimes(1));
@@ -764,19 +847,17 @@ describe("Settings › Phones", () => {
     resolveApprove();
     await waitFor(() =>
       expect(
-        within(list).queryByRole("button", { name: "Approve" }),
+        within(list).queryByRole("button", { name: /^Approve\b/ }),
       ).toBeNull(),
     );
     expect(approveSpy).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Actions for Ana's Pixel" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: removePixel }));
     const removeDialog = screen.getByRole("dialog", {
-      name: "Remove Ana's Pixel?",
+      name: `${removePixel}?`,
     });
     const confirmRemove = within(removeDialog).getByRole("button", {
-      name: "Remove",
+      name: removePixel,
     });
     fireEvent.click(confirmRemove);
     fireEvent.click(confirmRemove);
@@ -785,7 +866,7 @@ describe("Settings › Phones", () => {
     resolveRemove();
     await waitFor(() =>
       expect(
-        screen.queryByRole("dialog", { name: "Remove Ana's Pixel?" }),
+        screen.queryByRole("dialog", { name: `${removePixel}?` }),
       ).toBeNull(),
     );
     expect(removeSpy).toHaveBeenCalledTimes(1);
@@ -886,7 +967,9 @@ describe("Settings › Phones", () => {
     renderPage(() => phones);
 
     const list = await screen.findByRole("list", { name: "Paired phones" });
-    expect(within(list).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(
+      within(list).queryByRole("button", { name: /^Approve\b/ }),
+    ).toBeNull();
 
     phones = [
       { ...iphone, status: "pending", confirmation_code: "619204" },
@@ -895,7 +978,9 @@ describe("Settings › Phones", () => {
     await act(() => vi.advanceTimersByTimeAsync(3_000));
 
     expect(await within(list).findByText("619204")).toBeVisible();
-    expect(within(list).getByRole("button", { name: "Approve" })).toBeVisible();
+    expect(
+      within(list).getByRole("button", { name: approveIphone }),
+    ).toBeVisible();
   });
 
   it("mints a fresh pairing code after rejecting a pending phone in PhonePairingDialog", async () => {
