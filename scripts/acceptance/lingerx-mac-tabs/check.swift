@@ -51,15 +51,10 @@ struct Probe {
 
     func ensureChildRunning(_ context: String) throws {
         guard child.isRunning else {
-            guard child.terminationReason == .exit else {
-                throw Stop.failed(
-                    "\(context) child terminated by \(String(describing: child.terminationReason))"
-                )
-            }
-            guard child.terminationStatus == 2 else {
-                throw Stop.failed("\(context) child exited \(child.terminationStatus)")
-            }
-            throw Stop.unverified("\(context) child exited normally with status 2")
+            return try classifyStoppedChild(
+                context,
+                reason: child.terminationReason,
+                status: child.terminationStatus)
         }
     }
 
@@ -234,6 +229,16 @@ struct Probe {
     }
 }
 
+func classifyStoppedChild(
+    _ context: String, reason: Process.TerminationReason, status: Int32
+) throws {
+    guard reason == .exit else {
+        throw Stop.failed("\(context) child terminated by \(String(describing: reason))")
+    }
+    guard status == 2 else { throw Stop.failed("\(context) child exited \(status)") }
+    throw Stop.unverified("\(context) child exited normally with status 2")
+}
+
 let files = FileManager.default
 let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let apps = source.appendingPathComponent("../../../apps").standardizedFileURL
@@ -375,7 +380,19 @@ do {
                 throw Stop.failed("guard accepted unsafe input")
             } catch Stop.unverified { continue }
         }
-        print("Guard tests passed (5). Native AX NOT RUN.")
+        var explicitExitWasUnverified = false
+        do {
+            try classifyStoppedChild("normal", reason: .exit, status: 2)
+        } catch Stop.unverified { explicitExitWasUnverified = true }
+        guard explicitExitWasUnverified else {
+            throw Stop.failed("normal exit 2 was not unverified")
+        }
+        var signalWasFailed = false
+        do {
+            try classifyStoppedChild("signal", reason: .uncaughtSignal, status: 2)
+        } catch Stop.failed { signalWasFailed = true }
+        guard signalWasFailed else { throw Stop.failed("signal status 2 was unverified") }
+        print("Guard tests passed (7). Native AX NOT RUN.")
     } else {
         guard CommandLine.arguments.count == 1 else { throw Stop.unverified("unexpected arguments") }
         try run()
