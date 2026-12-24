@@ -490,16 +490,18 @@ export function HubSearchDrawer({
           <FormFeedback tone="danger">{installError}</FormFeedback>
         ) : null}
 
-        {/* Host HubSearchMemoryBudget Strip */}
+        {/* Fit thresholds for candidate models, independent of current pool use. */}
         {budget ? (
           <div
+            aria-label={t(ux.budgetFitGuide)}
             className="rounded-xl border border-border bg-muted/30 px-3.5 py-2.5"
             data-hub-memory-budget=""
+            role="group"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-foreground">
-                  {t(m.hubSearchBudgetTitle)}
+                  {t(ux.budgetFitGuide)}
                 </span>
                 {budget.constrained_24gb ? (
                   <span className="town-badge town-badge-warning">
@@ -509,12 +511,12 @@ export function HubSearchDrawer({
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
                 <span>
-                  {t(m.hubSearchBudgetSafeCeiling, {
+                  {t(ux.budgetLimit, {
                     size: formatGigabytes(budget.safe_budget_bytes, t),
                   })}
                 </span>
                 <span className="text-foreground">
-                  {t(m.hubSearchBudgetAvailableLlm, {
+                  {t(ux.budgetComfortable, {
                     size: formatGigabytes(budget.comfortable_bytes, t),
                   })}
                 </span>

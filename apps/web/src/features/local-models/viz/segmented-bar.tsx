@@ -201,7 +201,9 @@ export function SegmentedBar({
         })}
       </div>
 
-      {showLegend && safeSegments.some((segment) => segment.safeValue > 0) ? (
+      {showLegend &&
+      (markers.length > 0 ||
+        safeSegments.some((segment) => segment.safeValue > 0)) ? (
         <div
           className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px] tabular-nums"
           data-segmented-legend=""
