@@ -1,0 +1,281 @@
+{
+  "scope": "Isolated Chromium, About and Evolution Atlas routes, synthetic desktop bridge, no product writes or live services",
+  "scenario": "Recorded 0.12.0 to 0.13.0 upgrade, local target 0.8.0, schema_incompatible, bundleVerified false",
+  "checks": "On first render and after browser Back from Evolution Atlas, identical visible text and ARIA snapshot and the same button properties via Accessibility.getFullAXTree. The two report reads were the only recorded guard calls. Empty overflow means no panel element with scrollWidth more than one pixel above clientWidth.",
+  "base": "0d47c40d9f73404e5614652c4705c58b66d8aa15",
+  "head": "aa69f6ec44094fe4c7557ae359567f13d046e9ee",
+  "before": [
+    {
+      "prefix": "before-zh-CN-light-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n\n当前版本\n0.13.0\n上一版本\n0.8.0\n版本回滚\n\n本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n- term: 当前版本\n- definition: 0.13.0\n- term: 上一版本\n- definition: 0.8.0\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "版本回滚",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-zh-CN-dark-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n\n当前版本\n0.13.0\n上一版本\n0.8.0\n版本回滚\n\n本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n- term: 当前版本\n- definition: 0.13.0\n- term: 上一版本\n- definition: 0.8.0\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "版本回滚",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-en-light-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nReturn to the verified previous release stored on this computer if an upgrade affects your workflow.\n\nCurrent\n0.13.0\nPrevious\n0.8.0\nVersion Rollback\n\nDatabase schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: Return to the verified previous release stored on this computer if an upgrade affects your workflow.\n- term: Current\n- definition: 0.13.0\n- term: Previous\n- definition: 0.8.0\n- button \"Version Rollback\" [disabled]\n- paragraph: Database schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Version Rollback",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-en-dark-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nReturn to the verified previous release stored on this computer if an upgrade affects your workflow.\n\nCurrent\n0.13.0\nPrevious\n0.8.0\nVersion Rollback\n\nDatabase schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: Return to the verified previous release stored on this computer if an upgrade affects your workflow.\n- term: Current\n- definition: 0.13.0\n- term: Previous\n- definition: 0.8.0\n- button \"Version Rollback\" [disabled]\n- paragraph: Database schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Version Rollback",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-en-light-360",
+      "rect": {
+        "x": 41,
+        "y": 50.09375,
+        "width": 278,
+        "height": 719.5
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nReturn to the verified previous release stored on this computer if an upgrade affects your workflow.\n\nCurrent\n0.13.0\nPrevious\n0.8.0\nVersion Rollback\n\nDatabase schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: Return to the verified previous release stored on this computer if an upgrade affects your workflow.\n- term: Current\n- definition: 0.13.0\n- term: Previous\n- definition: 0.8.0\n- button \"Version Rollback\" [disabled]\n- paragraph: Database schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Version Rollback",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-zh-CN-dark-360",
+      "rect": {
+        "x": 41,
+        "y": 118.59375,
+        "width": 278,
+        "height": 583.5
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n\n当前版本\n0.13.0\n上一版本\n0.8.0\n版本回滚\n\n本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n- term: 当前版本\n- definition: 0.13.0\n- term: 上一版本\n- definition: 0.8.0\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "版本回滚",
+        "disabled": true
+      }
+    }
+  ],
+  "after": [
+    {
+      "prefix": "after-zh-CN-light-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n本机保留的回滚版本与升级前的版本不同。\n\n当前版本\n0.13.0\n本机回滚候选\n0.8.0\n回滚至 0.8.0\n\n本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 本机保留的回滚版本与升级前的版本不同。\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 0.8.0\n- button \"回滚至 0.8.0\" [disabled]\n- paragraph: 本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    },
+    {
+      "prefix": "after-zh-CN-dark-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n本机保留的回滚版本与升级前的版本不同。\n\n当前版本\n0.13.0\n本机回滚候选\n0.8.0\n回滚至 0.8.0\n\n本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 本机保留的回滚版本与升级前的版本不同。\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 0.8.0\n- button \"回滚至 0.8.0\" [disabled]\n- paragraph: 本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    },
+    {
+      "prefix": "after-en-light-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nThe version kept on this computer differs from the one you upgraded from.\n\nCurrent\n0.13.0\nLocal rollback candidate\n0.8.0\nRoll back to 0.8.0\n\nThe local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: The version kept on this computer differs from the one you upgraded from.\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: 0.8.0\n- button \"Roll back to 0.8.0\" [disabled]\n- paragraph: The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "prefix": "after-en-dark-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nThe version kept on this computer differs from the one you upgraded from.\n\nCurrent\n0.13.0\nLocal rollback candidate\n0.8.0\nRoll back to 0.8.0\n\nThe local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: The version kept on this computer differs from the one you upgraded from.\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: 0.8.0\n- button \"Roll back to 0.8.0\" [disabled]\n- paragraph: The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "prefix": "after-en-light-360",
+      "rect": {
+        "x": 41,
+        "y": 61.09375,
+        "width": 278,
+        "height": 698.5
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nThe version kept on this computer differs from the one you upgraded from.\n\nCurrent\n0.13.0\nLocal rollback candidate\n0.8.0\nRoll back to 0.8.0\n\nThe local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: The version kept on this computer differs from the one you upgraded from.\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: 0.8.0\n- button \"Roll back to 0.8.0\" [disabled]\n- paragraph: The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "prefix": "after-zh-CN-dark-360",
+      "rect": {
+        "x": 41,
+        "y": 127.59375,
+        "width": 278,
+        "height": 564
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n本机保留的回滚版本与升级前的版本不同。\n\n当前版本\n0.13.0\n本机回滚候选\n0.8.0\n回滚至 0.8.0\n\n本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 本机保留的回滚版本与升级前的版本不同。\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 0.8.0\n- button \"回滚至 0.8.0\" [disabled]\n- paragraph: 本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    }
+  ]
+}
