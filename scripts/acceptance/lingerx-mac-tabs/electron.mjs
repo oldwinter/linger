@@ -509,9 +509,9 @@ if (
     }
     if (!(await waitForFocusedIsolation())) return unverified();
 
-    async function verify(step, active, focus, presses = 1, filtered = false) {
+    async function verify(step, active, focus, clicks, filtered = false) {
       if (exiting) return false;
-      const args = JSON.stringify([active, focus, presses, filtered]);
+      const args = JSON.stringify([active, focus, clicks, filtered]);
       if (!focusedIsolation()) {
         unverified();
         return false;
@@ -535,7 +535,12 @@ if (
           throw error;
         }
         if (matched) break;
-        if (i === 99) {
+        // null means the renderer hasn't received the click yet. Never
+        // poll away a mismatch after a repeat or at the settled checkpoint.
+        if (
+          i === 99 ||
+          (matched === false && /^(repeat|settled)-/.test(step))
+        ) {
           if (!focusedIsolation()) {
             unverified();
             return false;
@@ -622,7 +627,7 @@ if (
           if (window.innerWidth <= 0 || window.innerHeight <= 0) {
             return { ok: false, reason: "env" };
           }
-          const tab = document.querySelector('button[role=tab][data-testid=data-migration-tab-${id}]');
+          const tab = document.querySelector('[role=group] > button[data-testid=data-migration-tab-${id}]');
           if (!tab) return { ok: false, reason: "missing" };
           const rect = tab.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) {
@@ -682,16 +687,16 @@ if (
       }
     }
     if (!(await verify("initial", "export", "", 0))) return;
-    if (!(await verify("AXPress-Control", "export", "control"))) return;
+    if (!(await verify("AXPress-Control", "export", "control", 0))) return;
     if (!key("Tab")) return;
     if (!key("Tab")) return;
-    if (!(await verify("Tab", "export", "import"))) return;
+    if (!(await verify("Tab", "export", "import", 0))) return;
     if (!key("Enter")) return;
-    if (!(await verify("Enter", "import", "import"))) return;
+    if (!(await verify("Enter", "import", "import", 1))) return;
     if (!key("Tab", ["shift"])) return;
-    if (!(await verify("Shift-Tab", "import", "export"))) return;
+    if (!(await verify("Shift-Tab", "import", "export", 1))) return;
     if (!key("Space")) return;
-    if (!(await verify("Space", "export", "export"))) return;
+    if (!(await verify("Space", "export", "export", 2))) return;
 
     if (!focusedIsolation()) return unverified();
     try {
@@ -705,14 +710,21 @@ if (
       throw error;
     }
     if (!focusedIsolation()) return unverified();
-    if (!(await verify("filtered", "export", "search", 1, true))) return;
+    if (!(await verify("filtered", "export", "search", 2, true))) return;
     if (!key("Escape")) return;
-    if (!(await verify("restored", "export", "search"))) return;
-    if (!(await verify("AXPress-Import", "import", "import"))) return;
-    if (!(await clickTab("export"))) return;
-    if (!(await verify("click-Export", "export", "export"))) return;
+    if (!(await verify("restored", "export", "search", 2))) return;
+    if (!(await verify("AXPress-Import", "import", "import", 3))) return;
+    if (!(await verify("repeat-Import", "import", "import", 4))) return;
+    await pause(500);
+    if (!(await verify("settled-Import", "import", "import", 4))) return;
+    if (!(await verify("AXPress-Export", "export", "export", 5))) return;
+    if (!(await verify("repeat-Export", "export", "export", 6))) return;
+    await pause(500);
+    if (!(await verify("settled-Export", "export", "export", 6))) return;
     if (!(await clickTab("import"))) return;
-    if (!(await verify("click-Import", "import", "import"))) return;
+    if (!(await verify("click-Import", "import", "import", 7))) return;
+    if (!(await clickTab("export"))) return;
+    if (!(await verify("click-Export", "export", "export", 8))) return;
     if (exiting || !focusedIsolation()) return unverified();
     intentionalClose = true;
     win.close();
