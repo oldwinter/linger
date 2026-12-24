@@ -1107,12 +1107,13 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
   File-based runs and custom wrappers can still use the user's
   OAuth token files (`antigravity-oauth-token`,
   `antigravity-oauth-token-unified`, and `antigravity-oauth-token-unified-session`)
-  and `settings.json` from `~/.gemini/antigravity-cli`. Preparation
-  preserves in-home OAuth token refreshes while
-  the user's source digest stays unchanged (recognizing the single-file marker
-  digest of earlier releases, and keeping regular auth files that `agy` wrote
-  in the home while at least one source file is present), and retires a parked
-  resident for that home before mutating any seeded file.
+  and `settings.json` from `~/.gemini/antigravity-cli`. Preparation keeps
+  in-home access token refreshes when the grant is unchanged. Signing in
+  again with the same account replaces a copy of the previous host grant
+  after retiring that home's parked process. A wrapper can keep an
+  independent grant for its adopted account across host login changes.
+  Replacing the script with a native CLI using Keychain at the same path
+  ends that file-based selection.
 - Turn outcomes report `Outcome.CompactionCount` by counting newly appended
   completed `CHECKPOINT` entries in the session's
   `<appDataDir>/brain/<sessionID>/.system_generated/logs/transcript.jsonl`

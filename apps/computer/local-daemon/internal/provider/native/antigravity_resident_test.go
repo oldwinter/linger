@@ -1255,6 +1255,88 @@ func TestAntigravityResidentHotUpdateRejectsUnknownModelWithoutRawACPCode(t *tes
 	}
 }
 
+func prestartAntigravityLogin(t *testing.T, path string) string {
+	t.Helper()
+	h := newAgyResidentHarness(t, "turn", nil)
+	pre, err := h.runtime().Start(t.Context(), "", RunSpec{Dir: h.dir, PrepareOnly: true, RuntimeHome: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, out := drainAgy(t, pre); out.Status != statusCompleted || !out.Parked {
+		t.Fatal("file login did not prestart")
+	}
+	return h.profile.ContextKey
+}
+
+func TestAntigravityPrestartWrapperGrantChange(t *testing.T) {
+	root := t.TempDir()
+	env := map[string]string{"HOME": t.TempDir()}
+	const login = "antigravity-oauth-token"
+	source := filepath.Join(ws.AntigravityUserAppDataDir(env), login)
+	if err := os.MkdirAll(filepath.Dir(source), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, access, grant string) {
+		t.Helper()
+		data, err := json.Marshal(map[string]string{"email": "file@example.com", "access_token": access, "refresh_token": grant})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(source, "first", "seed")
+	account, ok := ws.ReadAntigravityLocalPublicIdentity(env)
+	if !ok {
+		t.Fatal("missing file login")
+	}
+	id := ws.RuntimeHomeIdentity{TenantID: "tenant", OwnerActorID: "owner", AgentID: "agent", ScopeID: "scope", ProviderType: "antigravity"}
+	options := ws.AntigravityRuntimeHomeOptions{AdoptedAccountKeyHash: account.AccountKeyHash, ExpectedAccountKeyHash: account.AccountKeyHash}
+	prepare := func() string {
+		t.Helper()
+		home, err := ws.PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, id, StopParkedAntigravityResidentForHome, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := home.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return home.Path
+	}
+	path := prepare()
+	key := prestartAntigravityLogin(t, path)
+	isolated := filepath.Join(ws.AntigravityAppDataDir(path), login)
+	write(isolated, "local refresh", "seed")
+	write(source, "host refresh", "seed")
+	if prepare() != path || !ContextHasParkedResident(key) {
+		t.Fatal("access refresh retired the resident")
+	}
+	write(source, "new login", "reissued")
+	if prepare() != path || ContextHasParkedResident(key) {
+		t.Fatal("resident retained the old host grant")
+	}
+	check := func(want string) {
+		t.Helper()
+		data, err := os.ReadFile(isolated)
+		var record map[string]string
+		if err != nil || json.Unmarshal(data, &record) != nil || record["refresh_token"] != want {
+			t.Fatal("wrong isolated grant")
+		}
+	}
+	check("reissued")
+	// The wrapper now owns a grant for the very same account.
+	write(isolated, "wrapper login", "wrapper")
+	write(source, "next login", "next")
+	prepare()
+	check("wrapper")
+	options.UseHostKeychain = true
+	prepare()
+	if _, err := os.Stat(isolated); !os.IsNotExist(err) {
+		t.Fatal("native Keychain kept the wrapper login")
+	}
+}
+
 func TestAntigravityPrestartDoesNotKeepUnifiedFileLoginAfterKeychainSwitch(t *testing.T) {
 	root := t.TempDir()
 	env := map[string]string{"HOME": t.TempDir()}
@@ -1279,19 +1361,12 @@ func TestAntigravityPrestartDoesNotKeepUnifiedFileLoginAfterKeychainSwitch(t *te
 		return home.Path
 	}
 	path := prepare(false)
-	h := newAgyResidentHarness(t, "turn", nil)
-	pre, err := h.runtime().Start(t.Context(), "", RunSpec{Dir: h.dir, PrepareOnly: true, RuntimeHome: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, out := drainAgy(t, pre); out.Status != statusCompleted || !out.Parked {
-		t.Fatal("file login did not prestart")
-	}
+	key := prestartAntigravityLogin(t, path)
 	// A process can still hold the login in memory after consuming the file.
 	if err := os.Remove(filepath.Join(ws.AntigravityAppDataDir(path), login)); err != nil {
 		t.Fatal(err)
 	}
-	if prepare(true) != path || ContextHasParkedResident(h.profile.ContextKey) {
+	if prepare(true) != path || ContextHasParkedResident(key) {
 		t.Fatal("Keychain inherited a resident holding the previous file login")
 	}
 }

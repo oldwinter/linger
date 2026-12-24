@@ -137,10 +137,8 @@ type AntigravityRuntimeHomeOptions struct {
 	// the host seed so unlocked mode self-heals after removing a wrapper.
 	ExpectedAccountKeyHash string
 	// AdoptedAccountKeyHash holds the account hash currently adopted for this
-	// exact executable (such as an account-locking wrapper). When non-empty and
-	// matching the isolated runtime home token, reconciliation preserves the
-	// isolated token even if the host has no token file (Keychain mode) or the
-	// host source digest changed.
+	// exact executable. Only an independent wrapper grant is protected across
+	// host login changes. A copy of the previous host grant must follow it.
 	AdoptedAccountKeyHash string
 }
 
@@ -256,7 +254,11 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	}
 
 	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
-	if !options.UseHostKeychain {
+	if options.UseHostKeychain {
+		// A native binary can replace a script at the same path. Its old
+		// wrapper identity must not keep an isolated file login alive.
+		options.AdoptedAccountKeyHash = ""
+	} else {
 		tokenSource, err = readAntigravitySeedFileFromRoot(sourceRoot, antigravityOAuthTokenFile)
 		if err != nil {
 			return nil, err
@@ -1275,11 +1277,10 @@ func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []by
 		return destErr
 	}
 
-	// Protect an isolated token matching the currently adopted wrapper account
-	// for this executable regardless of whether the host has a token file
-	// (macOS Keychain fileless mode) or whether the host source digest changed.
+	// Discovery can confirm the wrapper's account even when it simply
+	// consumes the host grant. That does not give it ownership of the copy.
 	if destExists && destInfo.Mode().IsRegular() && destInfo.Size() > 0 &&
-		antigravityTokenMatchesAccountHash(homeRoot, tokenRel, adoptedAccountKeyHash) {
+		antigravityWrapperOwnsLogin(homeRoot, tokenRel, adoptedAccountKeyHash, previousMarker, sourceDigest) {
 		return nil
 	}
 
@@ -1360,13 +1361,18 @@ func reconcileAbsentAntigravityLogin(homeRoot *os.Root, fileRel, markerRel, prev
 	return nil
 }
 
-func antigravityTokenMatchesAccountHash(homeRoot *os.Root, tokenRel, accountKeyHash string) bool {
+func antigravityWrapperOwnsLogin(homeRoot *os.Root, tokenRel, accountKeyHash, previousMarker, sourceDigest string) bool {
 	target := strings.TrimSpace(accountKeyHash)
 	if target == "" {
 		return false
 	}
 	destData, err := readAntigravitySeedFileFromRoot(homeRoot, tokenRel)
 	if err != nil || len(destData) == 0 {
+		return false
+	}
+	// Access-token refreshes keep the session digest. When the host grant
+	// changes, only preserve a different grant written by the wrapper.
+	if previousMarker != sourceDigest && previousMarker == antigravityAuthSourceDigest(destData) {
 		return false
 	}
 	destIdentity, ok := ParseAntigravityPublicIdentity(destData)

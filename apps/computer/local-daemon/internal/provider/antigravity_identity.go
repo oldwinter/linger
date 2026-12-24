@@ -226,9 +226,12 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
 		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
 		pinned.customWrapper = ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride)
-		if !pinned.adoptedIdentity && pinned.hasHostActiveIdentity && !pinned.customWrapper {
+		// A confirmed native Keychain login takes precedence over a script
+		// previously observed at this path, even before discovery catches up.
+		if pinned.hasHostActiveIdentity && !pinned.customWrapper && (pinned.hostKeychainActive || !pinned.adoptedIdentity) {
 			activeHash := strings.TrimSpace(pinned.hostActiveIdentity.AccountKeyHash)
-			if activeHash != "" && (pinned.discoveryAccountKeyHash == "" || pinned.discoveryAccountKeyHash != activeHash) {
+			if activeHash != "" && pinned.accountKeyHash != activeHash {
+				pinned.adoptedIdentity = false
 				pinned.accountKeyHash = activeHash
 				pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostActiveIdentity.Email)
 				pinned.adoptedIdentityKnown = true

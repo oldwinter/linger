@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"maps"
@@ -15,26 +16,34 @@ import (
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
-func TestAntigravityFileWrapperWithHostKeychain(t *testing.T) {
-	home := t.TempDir()
-	bin := filepath.Join(home, "bin")
-	write := func(path, content string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
-			t.Fatal(err)
-		}
+func writeAntigravityTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mockAntigravityKeychain(t *testing.T, bin string) string {
+	t.Helper()
 	// Keep both metadata probes inside the test. security uses the process PATH.
-	write(filepath.Join(bin, "security"), "#!/bin/sh\nexit 0\n")
+	writeAntigravityTestFile(t, filepath.Join(bin, "security"), "#!/bin/sh\nexit 0\n")
 	orca := filepath.Join(bin, "orca")
-	write(orca, `#!/bin/sh
+	writeAntigravityTestFile(t, orca, `#!/bin/sh
 echo '{"ok":true,"result":{"activeAccountId":"host","accounts":[{"id":"host","email":"host@example.com","subject":"host"}],"currentAccount":{"email":"host@example.com","subject":"host","identityKnown":true}}}'
 `)
 	t.Setenv("PATH", bin)
+	ws.InvalidateAntigravityOrcaIdentityCache()
 	t.Cleanup(ws.InvalidateAntigravityOrcaIdentityCache)
+	return orca
+}
+
+func TestAntigravityFileWrapperWithHostKeychain(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, "bin")
+	orca := mockAntigravityKeychain(t, bin)
 	helper, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -51,14 +60,14 @@ done
 exec "$TEST_AGY_HELPER" "$@"
 `
 	outside := filepath.Join(home, "custom", "agy")
-	write(agy, wrapper)
-	write(outside, wrapper)
+	writeAntigravityTestFile(t, agy, wrapper)
+	writeAntigravityTestFile(t, outside, wrapper)
 	env := map[string]string{"HOME": home, "PATH": bin, "ORCA_CLI_COMMAND": orca, "TEST_AGY_HELPER": helper, testAgyProtocolHelperEnv: filepath.Join(home, "probe.json")}
 	const fileEmail = "file@example.com"
 	const token = "antigravity-oauth-token"
 	const unified = "antigravity-oauth-token-unified"
 	env["TEST_LOGIN_FILE"] = token
-	write(filepath.Join(ws.AntigravityUserAppDataDir(env), token), testAntigravityOAuthPayload(t, fileEmail, "test", "file"))
+	writeAntigravityTestFile(t, filepath.Join(ws.AntigravityUserAppDataDir(env), token), testAntigravityOAuthPayload(t, fileEmail, "test", "file"))
 	host, state, active := ws.ReadAntigravityHostActivePublicIdentityState(env)
 	if !active || state != ws.AntigravityIdentityKnown || host.Email != "host@example.com" {
 		t.Fatal("fake Keychain not active")
@@ -71,7 +80,7 @@ exec "$TEST_AGY_HELPER" "$@"
 	t.Run("native-keychain", func(t *testing.T) {
 		// A native probe must never be able to fall back to the stale file login.
 		for _, name := range []string{"antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session", "settings.json"} {
-			write(filepath.Join(ws.AntigravityUserAppDataDir(env), name), "{}")
+			writeAntigravityTestFile(t, filepath.Join(ws.AntigravityUserAppDataDir(env), name), "{}")
 		}
 		probe, err := native.ProbeAntigravity(t.Context(), native.NewInvocation(helper, nil).WithEnvironment(env), t.TempDir())
 		if err != nil || probe.AccountKeyHash != host.AccountKeyHash {
@@ -108,8 +117,8 @@ exec "$TEST_AGY_HELPER" "$@"
 				env["HOME"] = t.TempDir()
 				env["TEST_LOGIN_FILE"] = unified
 				dir := ws.AntigravityUserAppDataDir(env)
-				write(filepath.Join(dir, unified), testAntigravityOAuthPayload(t, fileEmail, "test", "file"))
-				write(filepath.Join(dir, unified+"-session"), "")
+				writeAntigravityTestFile(t, filepath.Join(dir, unified), testAntigravityOAuthPayload(t, fileEmail, "test", "file"))
+				writeAntigravityTestFile(t, filepath.Join(dir, unified+"-session"), "")
 			}
 			result, err := Discover(t.Context(), DiscoveryOptions{
 				Runtimes: []string{"antigravity"}, ConfiguredPaths: map[string]string{"antigravity": tc.configured},
@@ -136,6 +145,12 @@ exec "$TEST_AGY_HELPER" "$@"
 					return fakeFailoverRuntime{onStart: func(_ context.Context, prompt string, run native.RunSpec) (*native.Run, error) {
 						calls++
 						_, err := os.Stat(filepath.Join(ws.AntigravityAppDataDir(run.RuntimeHome), tc.login))
+						if prompt == "native" {
+							if os.IsNotExist(err) {
+								return finishedRun(native.Outcome{Status: "completed", Output: "ok"}), nil
+							}
+							return finishedRun(native.Outcome{Status: "failed", FailureCode: "authentication_required"}), nil
+						}
 						if os.IsNotExist(err) {
 							return finishedRun(native.Outcome{Status: "failed", Error: "Authentication required", FailureCode: "authentication_required"}), nil
 						}
@@ -169,6 +184,106 @@ exec "$TEST_AGY_HELPER" "$@"
 			}
 			if _, _, blocked := activeQuotaCooldownForSpecWithIdentity(executor.QuotaCooldown, spec, "probe", host.AccountKeyHash); blocked {
 				t.Fatal("wrapper quota blocked the Keychain account")
+			}
+			if tc.name == "path" {
+				// Replace the script at the same path while discovery is still stale.
+				// Neither a wrapper cooldown nor its login can follow the native binary.
+				writeAntigravityTestFile(t, agy, "\xcf\xfa\xed\xfe")
+				t.Cleanup(func() { writeAntigravityTestFile(t, agy, wrapper) })
+				if res := start("native"); res.Status != "completed" || calls != 3 {
+					t.Errorf("switched native launch with old discovery: code=%s, blocked=%t", res.FailureCode, res.CooldownBlocked)
+				}
+				spec.AccountKeyHash, spec.AccountEmail = host.AccountKeyHash, host.Email
+				if res := start("native"); res.Status != "completed" {
+					t.Errorf("switched native launch with new discovery: code=%s", res.FailureCode)
+				}
+				if _, _, blocked := activeQuotaCooldownForSpecWithIdentity(executor.QuotaCooldown, spec, "probe", file.AccountKeyHash); !blocked {
+					t.Fatal("native launch erased the wrapper cooldown")
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravityPathWrapperRelogin(t *testing.T) {
+	fake := buildAntigravityFakeBinary(t)
+	const legacy = "antigravity-oauth-token"
+	const unified = "antigravity-oauth-token-unified"
+	for _, tc := range []struct {
+		name, login string
+		configured  bool
+	}{
+		{"path", legacy, false},
+		{"configured-same-path", legacy, true},
+		{"path-unified", unified, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, work := t.TempDir(), t.TempDir()
+			agy := filepath.Join(bin, "agy")
+			env := map[string]string{"HOME": t.TempDir(), "PATH": bin, "ORCA_CLI_COMMAND": mockAntigravityKeychain(t, bin), "TEST_ACP": fake, "TEST_LOGIN_FILE": tc.login}
+			source := filepath.Join(ws.AntigravityUserAppDataDir(env), tc.login)
+			env["TEST_CURRENT_GRANT"] = source
+			if tc.login == unified {
+				writeAntigravityTestFile(t, source+"-session", "")
+			}
+			// Only the current synthetic grant can authenticate. The helper's
+			// token-file mode supports the legacy file, so check unified here too.
+			writeAntigravityTestFile(t, agy, `#!/bin/sh
+if [ "$1" = --version ]; then echo 'agy 1.6.4'; exit 0; fi
+export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 NATIVE_AGY_FAKE=signed-out
+for arg in "$@"; do
+    if [ "$prev" = --gemini-dir ] && /usr/bin/cmp -s "$TEST_CURRENT_GRANT" "$arg/antigravity-cli/$TEST_LOGIN_FILE"; then
+        export NATIVE_AGY_FAKE=turn
+        if [ "$TEST_LOGIN_FILE" = antigravity-oauth-token ]; then export NATIVE_AGY_FAKE=token-file; fi
+    fi
+    prev=$arg
+done
+exec "$TEST_ACP" "$@"
+`)
+			if _, state, kc := ws.ReadAntigravityHostActivePublicIdentityState(env); !kc || state != ws.AntigravityIdentityKnown {
+				t.Fatal("missing fake Keychain")
+			}
+			opts := DiscoveryOptions{Runtimes: []string{"antigravity"}, Environment: env, TempBase: t.TempDir(), Timeout: 7 * time.Second}
+			if tc.configured {
+				opts.ConfiguredPaths = map[string]string{"antigravity": agy}
+				opts.ConfiguredPathSources = map[string]string{"antigravity": "config"}
+			}
+			executor := Executor{RuntimeHomeRoot: t.TempDir(), TempBase: t.TempDir(), QuotaCooldown: NewQuotaCooldownTracker(time.Now)}
+			spec := OperationSpec{Provider: "antigravity", OperationKind: "run.start", Model: "gemini-pro", Prompt: "test", Environment: env,
+				TenantID: "tenant", OwnerActorID: "owner", AgentID: "agent", ScopeID: "relogin-" + tc.name, TaskID: "task", WorkingDirectory: work}
+			t.Cleanup(func() { _, _ = native.StopParkedResidentsForContext(spec.ScopeID) })
+			home, err := ws.RuntimeHomePath(executor.RuntimeHomeRoot, ws.RuntimeHomeIdentity{
+				TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID, ScopeID: spec.ScopeID, ProviderType: spec.Provider,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const email = "file@example.com"
+			for _, stage := range []string{"initial", "relogin", "fresh-tracker"} {
+				if stage == "fresh-tracker" {
+					executor.QuotaCooldown = NewQuotaCooldownTracker(time.Now)
+				}
+				grant := testAntigravityOAuthPayload(t, email, "test", stage)
+				writeAntigravityTestFile(t, source, grant)
+				discovery, err := Discover(t.Context(), opts)
+				if err != nil || len(discovery.Diagnostics) != 1 {
+					t.Fatalf("%s discovery: %v", stage, err)
+				}
+				d := discovery.Diagnostics[0]
+				if d.Status != "ready" || !d.AccountIdentityKnown || d.AccountEmail != email || d.ExecutablePath != agy || d.ExecutableOverride != "" {
+					t.Fatalf("%s: unexpected wrapper diagnostic %s", stage, d.Status)
+				}
+				spec.ExecutablePath = d.ExecutablePath
+				spec.AccountKeyHash, spec.AccountEmail, spec.AccountIdentityKnown = d.AccountKeyHash, d.AccountEmail, d.AccountIdentityKnown
+				op, err := executor.Start(t.Context(), spec, func(context.Context, protocol.Event) error { return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				result := <-op.Result
+				isolated, err := os.ReadFile(filepath.Join(ws.AntigravityAppDataDir(home), tc.login))
+				if result.Status != "completed" || err != nil || !bytes.Equal(isolated, []byte(grant)) {
+					t.Errorf("%s: stale isolated login, status=%s code=%s", stage, result.Status, result.FailureCode)
+				}
 			}
 		})
 	}
