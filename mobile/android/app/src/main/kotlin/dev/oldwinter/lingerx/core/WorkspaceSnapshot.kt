@@ -102,7 +102,7 @@ internal class WorkspaceSnapshot(
         // reject a response captured by another visit, while an unowned state
         // is allowed to adopt the current pairing result.
         val staleScopedOwner = prev.identityKey() != requested &&
-            requested.workspaceVerified != null && prev.core.hasWorkspaceOwner()
+            requested.workspaceVerified != null && (prev.core.hasWorkspaceOwner() || prev.core.biometricLocked)
         if (staleScopedOwner || incoming == null && ("core" in resp.data ||
                 prev.identityKey() != requested || requested.workspaceVerified != null)) return null
         var next = prev.copy(lastRev = resp.rev)
@@ -119,10 +119,11 @@ internal class WorkspaceSnapshot(
                     previous.tenantId != null && owner.tenantId != null && previous.tenantId != owner.tenantId)
             val host = raw.activeHost
             val expected = prev.verifyingHost
+            val locked = prev.core.biometricLocked || raw.biometricLocked
             val pairing = !raw.demoMode && (expected != null || raw.relayPendingCode.isNotBlank() ||
                 host != null && (raw.phase != "disconnected" || raw.offlineViewingCache) &&
                 (!host.identified() || cacheOwners?.needsIdentity(host) == true ||
-                    raw.usesWorkspaceContract && !raw.hasWorkspaceOwner() && !raw.biometricLocked))
+                    raw.usesWorkspaceContract && !raw.hasWorkspaceOwner() && !locked))
             // A refused approval and an unauthorized first Me stop the native
             // handshake. Go keeps the selected profile even after disconnect.
             val terminated = raw.pairingEnded && !raw.hasWorkspaceOwner() &&
@@ -157,8 +158,12 @@ internal class WorkspaceSnapshot(
                     raw.copy(identity = null, tenantId = null, offlineViewingCache = false, workspaceScope = null)
                 else -> raw
             }
-            val sanitizedCoreErr = sanitizeCoreErrorMessage(core.transientError)
-            val resolvedBanner = if (WorkIdentityScopeKey.from(prev.nativeCoreActive, core) != prev.identityKey())
+            // A late response predating suspension or lock must not expose the workspace.
+            // Only the explicit unlock handler releases a locally held lock.
+            val mergedCore = core.copy(biometricLocked = locked, suspended = prev.core.suspended)
+                .let { if (locked) it.scrubbedForBiometricLock() else it }
+            val sanitizedCoreErr = sanitizeCoreErrorMessage(mergedCore.transientError)
+            val resolvedBanner = if (WorkIdentityScopeKey.from(prev.nativeCoreActive, mergedCore) != prev.identityKey())
                 sanitizedCoreErr else resolveBannerErrorOnCoreSnapshot(
                 previousBannerError = prev.bannerError,
                 previousCoreError = prev.lastCoreTransientError,
@@ -168,16 +173,13 @@ internal class WorkspaceSnapshot(
                 isOnConnectRoute = prev.route is AppRoute.Connect,
                 wasAwaitingRelayApproval = prev.awaitingRelayApproval,
                 previousRelayPendingCode = prev.core.relayPendingCode,
-                incomingRelayPendingCode = core.relayPendingCode,
-                incomingPhase = core.phase,
-                incomingDemoMode = core.demoMode,
+                incomingRelayPendingCode = mergedCore.relayPendingCode,
+                incomingPhase = mergedCore.phase,
+                incomingDemoMode = mergedCore.demoMode,
             )
-            val relayJustApproved = !blocked && !waiting &&
-                (relayTransition.shouldEnterWorkspace || expected != null && core.hasWorkspaceOwner())
-            // A late response predating suspension must not expose the workspace.
-            // Only the explicit unlock handler releases a locally held lock.
-            next = next.withWorkspaceCore(core.copy(biometricLocked = prev.core.biometricLocked || core.biometricLocked,
-                suspended = prev.core.suspended))
+            val relayJustApproved = !blocked && !waiting && !locked &&
+                (relayTransition.shouldEnterWorkspace || expected != null && mergedCore.hasWorkspaceOwner())
+            next = next.withWorkspaceCore(mergedCore)
             next = next.copy(
                 workspaceBlocked = blocked,
                 unverifiedStore = blocked && (prev.unverifiedStore || host?.let { cacheOwners?.unknown(it.id) } == true),

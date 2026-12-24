@@ -176,6 +176,148 @@ class WorkspaceContractTest {
         assertFalse(isNativeTeardownAction("voice.prepareSession"))
     }
 
+    @Test fun voiceTeardownCarriesWorkspaceStampAcrossSuspendLockOfflineAndRejectsStaleOrUnscoped() {
+        val payload = JsonObject(mapOf("session_id" to JsonPrimitive("vs_42")))
+        val origin = WorkspaceVisit(state(live).identityKey(), 1)
+        val suspended = state(live).suspendForBackground(true)
+        val offlineState = state(offline)
+        val busyState = state(live).copy(busy = true)
+        val locked = state(live).withBiometricWorkspaceLock()
+        val lockedOnSuspend = state(live.copy(prefs = AppPreferencesDto(biometricLock = true))).suspendForBackground(true)
+
+        for (target in listOf(suspended, offlineState, busyState, locked, lockedOnSuspend)) {
+            assertFalse(target.canAccessContent("voice.endSession"))
+            assertTrue(target.allowsNativeAction("voice.endSession"))
+            val sent = mutableListOf<ActionRequestDto>()
+            val ok = ActionResponseDto(ok = true, id = "end")
+            val result = dispatchTeardown(
+                visit = origin,
+                type = "voice.endSession",
+                payload = payload,
+                id = "end",
+                canTeardown = { target.canTeardownVisit(it, 1) },
+                send = { req -> sent.add(req); ok },
+            )
+            assertSame(ok, result)
+            assertEquals(1, sent.size)
+            assertEquals("voice.endSession", sent.single().type)
+            assertEquals("alpha", sent.single().workspaceScope)
+            assertEquals(7uL, sent.single().workspaceGeneration)
+            assertEquals(payload, sent.single().payload)
+        }
+
+        // Ambient offline/suspended calls also keep the active workspace stamp when capture() is null.
+        for (target in listOf(suspended, offlineState)) {
+            val sent = mutableListOf<ActionRequestDto>()
+            val result = dispatchTeardown(
+                visit = WorkspaceVisit(target.identityKey(), 1),
+                type = "voice.endSession",
+                payload = payload,
+                id = "ambient",
+                canTeardown = { target.canTeardownVisit(it, 1) },
+                send = { req -> sent.add(req); ActionResponseDto(ok = true, id = req.id) },
+            )
+            assertTrue(result.ok)
+            assertEquals("alpha", sent.single().workspaceScope)
+            assertEquals(7uL, sent.single().workspaceGeneration)
+        }
+
+        // Native WORKSPACE_CHANGED maps to STALE_SCOPE even during teardown.
+        val changed = dispatchTeardown(
+            visit = origin,
+            type = "voice.endSession",
+            payload = payload,
+            id = "changed",
+            canTeardown = { locked.canTeardownVisit(it, 1) },
+            send = { ActionResponseDto(code = "WORKSPACE_CHANGED") },
+        )
+        assertEquals("STALE_SCOPE", changed.code)
+        assertFalse(changed.ok)
+
+        // Never degrade to an unfenced legacy call when visit is missing, scrubbed, stale, or mismatched.
+        val rejected = listOf(
+            null to state(live),
+            WorkspaceVisit(locked.identityKey(), 1) to locked,
+            WorkspaceVisit(lockedOnSuspend.identityKey(), 1) to lockedOnSuspend,
+            origin to state(live.copy(workspaceGeneration = 8uL)),
+            origin to state(live.copy(workspaceScope = "beta", workspaceGeneration = 8uL)),
+            origin to state(live.copy(activeHost = host.copy(id = "other"))).withBiometricWorkspaceLock(),
+            origin to state(live.copy(identity = CurrentIdentityDto(listOf(ActorDto("other", "team", "human")), AccountRefDto("user")))),
+            origin to state(live).afterNativeDisconnect(),
+            origin to state(live).copy(workspaceBlocked = true),
+            origin.copy(runtime = 2) to state(live),
+            WorkspaceVisit(state(legacy).identityKey(), 1) to state(live),
+            WorkspaceVisit(state(live.copy(demoMode = true)).identityKey(), 1) to state(live),
+        )
+        for ((visit, target) in rejected) {
+            val result = dispatchTeardown(
+                visit = visit,
+                type = "voice.endSession",
+                payload = payload,
+                id = "reject",
+                canTeardown = { target.canTeardownVisit(it, 1) },
+                send = { error("Rejected teardown crossed JNI: $it") },
+            )
+            assertEquals("STALE_SCOPE", result.code)
+            assertFalse(result.ok)
+        }
+
+        // Non-teardown actions cannot use dispatchTeardown.
+        assertEquals("STALE_SCOPE", dispatchTeardown(
+            visit = origin,
+            type = "voice.prepareSession",
+            payload = payload,
+            id = "prepare",
+            canTeardown = { true },
+            send = { error("Non-teardown action crossed JNI") },
+        ).code)
+
+        // Legacy cores and demo mode remain unscoped only for matching legacy/demo owners.
+        for (target in listOf(
+            state(legacy).withBiometricWorkspaceLock(),
+            state(legacy).suspendForBackground(true),
+            state(live.copy(demoMode = true)).withBiometricWorkspaceLock(),
+        )) {
+            val sent = mutableListOf<ActionRequestDto>()
+            val result = dispatchTeardown(
+                visit = WorkspaceVisit(target.identityKey(), 1),
+                type = "voice.endSession",
+                payload = payload,
+                id = "legacy",
+                canTeardown = { target.canTeardownVisit(it, 1) },
+                send = { req -> sent.add(req); ActionResponseDto(ok = true, id = req.id) },
+            )
+            assertTrue(result.ok)
+            assertNull(sent.single().workspaceScope)
+            assertNull(sent.single().workspaceGeneration)
+        }
+        assertEquals("STALE_SCOPE", dispatchTeardown(
+            visit = WorkspaceVisit(state(legacy).identityKey(), 1),
+            type = "voice.endSession",
+            payload = payload,
+            id = "legacy-other-host",
+            canTeardown = { state(legacy.copy(activeHost = host.copy(id = "other"))).canTeardownVisit(it, 1) },
+            send = { error("Cross-host legacy teardown crossed JNI") },
+        ).code)
+    }
+
+    @Test fun canReleaseVoicePreservesLockAndOfflineTeardownWithoutCrossingWorkspaces() {
+        val session = VoicePreparedSessionDto(allowed = true, sessionId = "vs_7", roomId = room.id)
+        val previous = state(live).copy(activeVoiceSession = session)
+        assertTrue(state(live).canReleaseVoice(previous))
+        assertTrue(state(live).suspendForBackground(true).canReleaseVoice(previous))
+        assertTrue(state(live).withBiometricWorkspaceLock().canReleaseVoice(previous))
+        assertTrue(state(live.copy(prefs = AppPreferencesDto(biometricLock = true))).suspendForBackground(true).canReleaseVoice(previous))
+        assertTrue(state(offline).canReleaseVoice(previous))
+        assertFalse(state(offline).copy(cachedActorId = "other").canReleaseVoice(previous))
+        assertFalse(state(live.copy(workspaceGeneration = 8uL)).canReleaseVoice(previous))
+        assertFalse(state(live.copy(workspaceScope = "beta", workspaceGeneration = 8uL)).canReleaseVoice(previous))
+        assertFalse(state(live.copy(activeHost = host.copy(id = "other"))).withBiometricWorkspaceLock().canReleaseVoice(previous))
+        assertFalse(state(live).afterNativeDisconnect().canReleaseVoice(previous))
+        assertFalse(state(live).copy(workspaceBlocked = true).canReleaseVoice(previous))
+        assertFalse(state(live).copy(activeVoiceSession = session).canReleaseVoice(previous))
+    }
+
     @Test fun suspendWithBiometricLockScrubsTheWorkspaceCore() {
         val locked = state(live.copy(prefs = AppPreferencesDto(biometricLock = true))).suspendForBackground(true)
         assertTrue(locked.core.suspended)
@@ -186,6 +328,62 @@ class WorkspaceContractTest {
         assertNull(locked.core.identity)
         assertFalse(locked.core.offlineViewingCache)
         assertFalse(locked.core.hasWorkspaceOwner())
+    }
+
+    @Test fun preLockSnapshotRaceCannotReinjectWorkspaceOwnerAfterBiometricLock() {
+        val before = state(live)
+        val inFlight = snapshot(before, live)
+        for (locked in listOf(
+            before.withBiometricWorkspaceLock(),
+            before.copy(core = live.copy(prefs = AppPreferencesDto(biometricLock = true))).suspendForBackground(true),
+        )) {
+            assertNull(inFlight.merge(locked))
+            assertTrue(locked.core.biometricLocked)
+            assertEquals(false, locked.core.workspaceVerified)
+            assertNull(locked.core.workspaceScope)
+            assertNull(locked.core.workspaceGeneration)
+            assertNull(locked.core.identity)
+            assertFalse(locked.core.hasWorkspaceOwner())
+            assertTrue(locked.roomsScope.rooms.isEmpty())
+            assertNull(locked.activeRoomDetail)
+        }
+
+        val beforeOffline = state(offline)
+        assertNull(snapshot(beforeOffline, offline).merge(beforeOffline.withBiometricWorkspaceLock()))
+
+        // Even if a snapshot starts after local lock before Go acknowledges lock,
+        // merging its pre-lock core must not re-inject workspace ownership fields.
+        val locked = before.withBiometricWorkspaceLock()
+        val afterLocalLock = requireNotNull(snapshot(locked, live).merge(locked))
+        assertTrue(afterLocalLock.core.biometricLocked)
+        assertEquals(false, afterLocalLock.core.workspaceVerified)
+        assertNull(afterLocalLock.core.workspaceScope)
+        assertNull(afterLocalLock.core.workspaceGeneration)
+        assertNull(afterLocalLock.core.identity)
+        assertFalse(afterLocalLock.core.offlineViewingCache)
+        assertFalse(afterLocalLock.core.hasWorkspaceOwner())
+        assertTrue(afterLocalLock.roomsScope.rooms.isEmpty())
+        assertNull(afterLocalLock.activeRoomDetail)
+        // Flipping biometricLocked to false on unlock must not revive pre-lock ownership.
+        assertFalse(afterLocalLock.copy(core = afterLocalLock.core.copy(biometricLocked = false)).core.hasWorkspaceOwner())
+
+        // A Go-emitted locked snapshot carrying a non-zero generation must also scrub cleanly.
+        val goLocked = live.copy(
+            biometricLocked = true,
+            workspaceVerified = false,
+            workspaceScope = null,
+            workspaceGeneration = 7uL,
+            identity = null,
+        )
+        val mergedGoLock = requireNotNull(snapshot(before, goLocked).merge(before))
+        assertTrue(mergedGoLock.core.biometricLocked)
+        assertEquals(false, mergedGoLock.core.workspaceVerified)
+        assertNull(mergedGoLock.core.workspaceScope)
+        assertNull(mergedGoLock.core.workspaceGeneration)
+        assertNull(mergedGoLock.core.identity)
+        assertFalse(mergedGoLock.core.hasWorkspaceOwner())
+        assertTrue(mergedGoLock.roomsScope.rooms.isEmpty())
+        assertNull(mergedGoLock.activeRoomDetail)
     }
 
     @Test fun snapshotRequiresCredentialContinuityEvenIfLegacyCacheFlagsAreSet() {

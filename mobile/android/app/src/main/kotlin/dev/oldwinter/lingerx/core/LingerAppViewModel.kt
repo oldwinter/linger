@@ -92,7 +92,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         release = { previous ->
             if (_uiState.value.canReleaseVoice(previous)) {
                 val id = previous.activeVoiceSession?.sessionId
-                CoreBridge.dispatch("voice.endSession", buildJsonObject { put("session_id", id) })
+                CoreBridge.dispatchTeardown(
+                    previous.identityKey(),
+                    "voice.endSession",
+                    buildJsonObject { put("session_id", id) },
+                )
             }
         },
     )

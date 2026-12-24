@@ -54,21 +54,56 @@ internal fun LingerUiState.canAccessContent(type: String): Boolean {
     }
 }
 
-internal fun LingerUiState.withBiometricWorkspaceLock(): LingerUiState {
-    val lockedCore = core.copy(biometricLocked = true)
-    if (!lockedCore.usesWorkspaceContract || lockedCore.demoMode) return copy(core = lockedCore)
-    return withWorkspaceCore(lockedCore.copy(
+internal fun WorkIdentityScopeKey.usesWorkspaceContract(): Boolean =
+    !demoMode && (workspaceVerified != null || workspaceScope != null || workspaceGeneration != null)
+
+internal fun WorkIdentityScopeKey.hasWorkspaceStamp(): Boolean =
+    !demoMode && !workspaceScope.isNullOrBlank() && workspaceGeneration != null && workspaceGeneration > 0uL
+
+internal fun CoreScopeDto.scrubbedForBiometricLock(): CoreScopeDto {
+    val lockedCore = copy(biometricLocked = true)
+    if (!lockedCore.usesWorkspaceContract || lockedCore.demoMode) return lockedCore
+    return lockedCore.copy(
         workspaceVerified = false,
         workspaceScope = null,
         workspaceGeneration = null,
         identity = null,
         offlineViewingCache = false,
-    ))
+    )
+}
+
+internal fun LingerUiState.withBiometricWorkspaceLock(): LingerUiState {
+    val lockedCore = core.scrubbedForBiometricLock()
+    if (!lockedCore.usesWorkspaceContract || lockedCore.demoMode) return copy(core = lockedCore)
+    return withWorkspaceCore(lockedCore)
 }
 
 internal fun LingerUiState.suspendForBackground(suspended: Boolean): LingerUiState {
     val next = copy(core = core.copy(suspended = suspended))
     return if (suspended && next.core.prefs.biometricLock) next.withBiometricWorkspaceLock() else next
+}
+
+internal fun LingerUiState.canTeardownVisit(visit: WorkspaceVisit, activeRuntime: Long): Boolean {
+    if (!nativeCoreActive || restricted || activeRuntime != visit.runtime ||
+        !allowsNativeAction("voice.endSession")) return false
+    val current = identityKey()
+    val origin = visit.owner
+    if (origin.demoMode || current.demoMode) return origin.demoMode && current.demoMode
+    if (origin.usesWorkspaceContract() || current.usesWorkspaceContract()) {
+        if (!origin.hasWorkspaceStamp() || origin.hostId == null || current.hostId != origin.hostId) return false
+        if (current.tenantId != null && origin.tenantId != null && current.tenantId != origin.tenantId) return false
+        if (current.accountId != null && origin.accountId != null && current.accountId != origin.accountId) return false
+        if (current.actorId != null && origin.actorId != null && current.actorId != origin.actorId) return false
+        if (current.workspaceScope == origin.workspaceScope &&
+            current.workspaceGeneration == origin.workspaceGeneration) {
+            return true
+        }
+        return core.biometricLocked &&
+            current.workspaceScope == null && current.workspaceGeneration == null
+    }
+    return origin.hostId != null && current.hostId == origin.hostId &&
+        (origin.accountId == null || current.accountId == null || current.accountId == origin.accountId) &&
+        (origin.actorId == null || current.actorId == null || current.actorId == origin.actorId)
 }
 
 internal data class WorkspaceVisit(val owner: WorkIdentityScopeKey, val runtime: Long) {
@@ -115,6 +150,19 @@ internal inline fun dispatchContent(
     if (!current(visit, type)) return staleAction(id)
     val result = send(visit.request(type, payload, id))
     return if (current(visit, type) && result.code != "WORKSPACE_CHANGED") result else staleAction(id)
+}
+
+internal inline fun dispatchTeardown(
+    visit: WorkspaceVisit?,
+    type: String,
+    payload: JsonElement?,
+    id: String?,
+    canTeardown: (WorkspaceVisit) -> Boolean,
+    send: (ActionRequestDto) -> ActionResponseDto,
+): ActionResponseDto {
+    if (visit == null || !isNativeTeardownAction(type) || !canTeardown(visit)) return staleAction(id)
+    val result = send(visit.request(type, payload, id))
+    return if (result.code != "WORKSPACE_CHANGED") result else staleAction(id)
 }
 
 internal fun List<String>.hasWorkspaceContent() =
