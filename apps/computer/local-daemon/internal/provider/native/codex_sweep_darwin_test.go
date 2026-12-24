@@ -15,7 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
-func TestCodexSweepOperationLifetime(t *testing.T) {
+func TestP0CodexSweepOperationLifetime(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -45,9 +45,11 @@ func TestCodexSweepOperationLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer home.Close()
-	if second, err := prepare(identity, false); !errors.Is(err, workspace.ErrRuntimeHomeInUse) {
-		_ = second.Close()
-		t.Fatalf("lost the original ScopeID lease: %v", err)
+	for _, sweep := range []bool{false, true} {
+		if second, err := prepare(identity, sweep); !errors.Is(err, workspace.ErrRuntimeHomeInUse) {
+			_ = second.Close()
+			t.Fatalf("lost the original ScopeID lease (sweep=%t): %v", sweep, err)
+		}
 	}
 	peer := identity
 	peer.ScopeID = "other"
@@ -95,9 +97,10 @@ func TestCodexSweepOperationLifetime(t *testing.T) {
 	} {
 		invalid := profile
 		mutate(&invalid)
-		if _, err := newCodexRuntime(invalid).Start(t.Context(), "no action", spec); err == nil {
-			t.Fatal("unmanaged sweep accepted")
+		if _, err := codexSweepProfile(invalid, spec); err == nil {
+			t.Fatal("unmanaged profile accepted")
 		}
+		assertSweepRejected(t, invalid, spec)
 	}
 	outcome, _ := codexDrain(t, newCodexRuntime(profile), "no action", spec)
 	if outcome.Status != statusCompleted || outcome.Output != "NO_ACTION" || !outcome.ExitConfirmed || outcome.Parked {
@@ -152,9 +155,7 @@ func TestCodexSweepOperationLifetime(t *testing.T) {
 	failedPolicy := sandbox.ReadOnlySweepPolicy(root, fake.dir, failedTemp.Path, retry.Path)
 	profile.SandboxPolicy = &failedPolicy
 	spec.RuntimeHome = retry.Path
-	if _, err := newCodexRuntime(profile).Start(t.Context(), "no action", spec); err == nil {
-		t.Fatal("started with another session's installation ID")
-	}
+	assertSweepRejected(t, profile, spec)
 	if err := retry.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -178,5 +179,14 @@ func TestCodexSweepOperationLifetime(t *testing.T) {
 		if data, err := os.ReadFile(filepath.Join(reopened.Path, name)); err != nil || string(data) != "original" {
 			t.Fatalf("modified normal %s: %v", name, err)
 		}
+	}
+}
+
+func assertSweepRejected(t *testing.T, profile Profile, spec RunSpec) {
+	t.Helper()
+	out, events := codexDrain(t, newCodexRuntime(profile), "no action", spec)
+	if out.Status != statusFailed || !strings.Contains(out.PublicDetail, "private storage") ||
+		out.Error != out.PublicDetail || len(events) != 0 || out.SessionID != "" || out.ExitConfirmed || out.ExitUnconfirmed {
+		t.Fatal("expected a final storage rejection without a process or events")
 	}
 }

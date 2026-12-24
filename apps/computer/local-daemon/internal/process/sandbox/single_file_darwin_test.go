@@ -34,12 +34,15 @@ func TestSweepInstallationIDRejectsMissingDeniedAliasBeforeCreation(t *testing.T
 	if err := os.Symlink(home, alias); err != nil {
 		t.Fatal(err)
 	}
-	base.DeniedPaths = append(base.DeniedPaths, filepath.Join(alias, "installation_id"))
-	if _, err := base.WithCodexSweepInstallationID(home, temp); err == nil {
-		t.Fatal("accepted an alias of a denied path")
-	}
-	if _, err := os.Lstat(filepath.Join(home, "installation_id")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("created a file at the denied path: %v", err)
+	for _, suffix := range []string{"", "/"} {
+		policy := base
+		policy.DeniedPaths = append(base.DeniedPaths, filepath.Join(alias, "installation_id")+suffix)
+		if _, err := policy.WithCodexSweepInstallationID(home, temp); err == nil {
+			t.Fatal("accepted an alias of a denied path")
+		}
+		if _, err := os.Lstat(filepath.Join(home, "installation_id")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("created a file at the denied path: %v", err)
+		}
 	}
 }
 

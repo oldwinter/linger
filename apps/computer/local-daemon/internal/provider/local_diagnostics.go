@@ -71,7 +71,7 @@ func (h *localDiagnosticHandler) redact(value string) string {
 	value = diagnosticBearer.ReplaceAllString(value, "$1 [REDACTED]")
 	value = diagnosticCredential.ReplaceAllString(value, "${1}[REDACTED]")
 	if h.sweep {
-		value = redact.FailureText(value)
+		value = redact.SweepFailureText(value)
 	} else {
 		value = redact.Text(value)
 	}
