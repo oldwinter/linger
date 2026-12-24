@@ -1,0 +1,10 @@
+Initial current Local focus none activations 0
+Tab current Local focus Local activations 0
+Tab current Local focus Remote activations 0
+Enter current Remote focus Remote activations 1
+Enter current Remote focus Remote activations 2
+Shift+Tab current Remote focus Local activations 2
+Space current Local focus Local activations 3
+Click current Remote focus Remote activations 4
+Click current Local focus Local activations 5
+Closed page, context, browser and owned server.

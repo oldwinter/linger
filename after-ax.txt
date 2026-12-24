@@ -1,0 +1,20 @@
+Source 7fbe851c46e4350c52fc7da8037a9332387de5cc | macOS 27.2.1 arm64 | Local Companion / Remote Relay (in this order)
+Local GUI + AX trusted  |  Electron 44.7.2  |  temporary profile
+OK  initial  AXGroup Phones AXButton AXARIACurrent=page on Local Companion only  focus=outside buttons  AXValue writable=false/false
+Renderer sandbox + child ownership verified  |  DOM + native AX
+OK  Tab-local  AXGroup Phones AXButton AXARIACurrent=page on Local Companion only  focus=Local Companion  AXValue writable=false/false
+OK  Tab-remote  AXGroup Phones AXButton AXARIACurrent=page on Local Companion only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=false/false
+OK  Enter  AXGroup Phones AXButton AXARIACurrent=page on Remote Relay (Away from Wi-Fi) only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=false/false
+OK  Shift-Tab  AXGroup Phones AXButton AXARIACurrent=page on Remote Relay (Away from Wi-Fi) only  focus=Local Companion  AXValue writable=false/false
+OK  Space  AXGroup Phones AXButton AXARIACurrent=page on Local Companion only  focus=Local Companion  AXValue writable=false/false
+OK  AXPress-remote immediate repeat  AXARIACurrent=page  AXFocused=true  peer=inactive
+OK  AXPress-remote  AXGroup Phones AXButton AXARIACurrent=page on Remote Relay (Away from Wi-Fi) only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=false/false
+OK  repeat-remote  AXGroup Phones AXButton AXARIACurrent=page on Remote Relay (Away from Wi-Fi) only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=false/false
+OK  settled-remote  AXGroup Phones AXButton AXARIACurrent=page on Remote Relay (Away from Wi-Fi) only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=false/false
+OK  AXPress-local immediate repeat  AXARIACurrent=page  AXFocused=true  peer=inactive
+OK  AXPress-local  AXGroup Phones AXButton AXARIACurrent=page on Local Companion only  focus=Local Companion  AXValue writable=false/false
+OK  repeat-local  AXGroup Phones AXButton AXARIACurrent=page on Local Companion only  focus=Local Companion  AXValue writable=false/false
+OK  settled-local  AXGroup Phones AXButton AXARIACurrent=page on Local Companion only  focus=Local Companion  AXValue writable=false/false
+OK  click-remote  AXGroup Phones AXButton AXARIACurrent=page on Remote Relay (Away from Wi-Fi) only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=false/false
+OK  click-local  AXGroup Phones AXButton AXARIACurrent=page on Local Companion only  focus=Local Companion  AXValue writable=false/false
+PASS  isolated Electron exited cleanly

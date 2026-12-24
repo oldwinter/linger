@@ -1,0 +1,12 @@
+Source ca7d84a06e5ba862b7a42648d8f353440e30b466 | macOS 27.2.1 arm64 | Local Companion / Remote Relay (in this order)
+Local GUI + AX trusted  |  Electron 44.7.2  |  temporary profile
+OK  initial  AXTabGroup Phones AXRadioButton/AXTabButton AXValue=1 on Local Companion only  focus=outside buttons  AXValue writable=false/true
+Renderer sandbox + child ownership verified  |  DOM + native AX
+OK  Tab-local  AXTabGroup Phones AXRadioButton/AXTabButton AXValue=1 on Local Companion only  focus=Local Companion  AXValue writable=false/true
+OK  Tab-remote  AXTabGroup Phones AXRadioButton/AXTabButton AXValue=1 on Local Companion only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=false/true
+OK  Enter  AXTabGroup Phones AXRadioButton/AXTabButton AXValue=1 on Remote Relay (Away from Wi-Fi) only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=true/false
+OK  Shift-Tab  AXTabGroup Phones AXRadioButton/AXTabButton AXValue=1 on Remote Relay (Away from Wi-Fi) only  focus=Local Companion  AXValue writable=true/false
+OK  Space  AXTabGroup Phones AXRadioButton/AXTabButton AXValue=1 on Local Companion only  focus=Local Companion  AXValue writable=false/true
+OK  click-remote  AXTabGroup Phones AXRadioButton/AXTabButton AXValue=1 on Remote Relay (Away from Wi-Fi) only  focus=Remote Relay (Away from Wi-Fi)  AXValue writable=true/false
+OK  click-local  AXTabGroup Phones AXRadioButton/AXTabButton AXValue=1 on Local Companion only  focus=Local Companion  AXValue writable=false/true
+PASS  isolated Electron exited cleanly
