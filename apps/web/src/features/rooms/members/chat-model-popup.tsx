@@ -37,7 +37,6 @@ import {
   writeModelPins,
 } from "./model-pin-order";
 import type { ModelChoice } from "./model-setting-select";
-import "./chat-model-popup.css";
 
 interface Props {
   id: string;
@@ -86,11 +85,10 @@ export default function ChatModelPopup({
     [options],
   );
   type Row = (typeof catalog)[number];
-  const available = new Map(
-    catalog
-      .filter((row) => !row.disabled && row.value.trim())
-      .map((row) => [row.key, row]),
-  );
+  const available = new Map<string, Row>();
+  for (const row of catalog) {
+    if (!row.disabled && row.value.trim()) available.set(row.key, row);
+  }
   const pins = (order ?? []).filter((key) => available.has(key));
   const pinned = new Map(pins.map((key, index) => [key, index]));
   const visible = filter
@@ -322,7 +320,7 @@ export default function ChatModelPopup({
               autoComplete="off"
               aria-label={t(m.filterModels)}
               placeholder={t(m.filterModels)}
-              className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
+              className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
               onChange={(event) => setQuery(event.target.value)}
               value={query}
             />
@@ -408,7 +406,11 @@ export default function ChatModelPopup({
               data-pinned={isPin || undefined}
               data-drop={drop?.key === row.key ? drop.edge : undefined}
               onDragOver={(event) => {
-                if (!canMove || !drag.current) return;
+                if (!drag.current) return;
+                if (!canMove) {
+                  setDrop(undefined);
+                  return;
+                }
                 event.preventDefault();
                 event.dataTransfer.dropEffect = "move";
                 if (row.key === drag.current) setDrop(undefined);
