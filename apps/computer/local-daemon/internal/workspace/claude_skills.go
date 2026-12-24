@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -32,61 +31,163 @@ type ClaudeSkill struct {
 // another route would quietly reverse that decision. The second is a
 // marketplace checkout, so a Skill living there has been fetched, not
 // installed.
+type claudeDirRoot struct {
+	path string
+	fold string
+	info os.FileInfo
+}
+
+func matchesClaudeRoot(roots []claudeDirRoot, targetPath string, targetInfo os.FileInfo, strictChild, matchFold bool) bool {
+	cleanTarget := filepath.Clean(targetPath)
+	targetFold := ""
+	if matchFold {
+		targetFold = foldSkillPathKey(cleanTarget)
+	}
+	for _, r := range roots {
+		if r.path != "" && isWithinOrEqualCanonicalRoot(r.path, cleanTarget) && (!strictChild || cleanTarget != r.path) {
+			return true
+		}
+		if matchFold && r.fold != "" && isWithinOrEqualCanonicalRoot(r.fold, targetFold) && (!strictChild || targetFold != r.fold) {
+			return true
+		}
+	}
+	// Walk physical ancestors with os.SameFile so case-insensitive APFS/NTFS
+	// spelling variants (e.g. SYNCED/, MARKETPLACES/) or NFC/NFD aliases
+	// match by physical directory identity.
+	cur := cleanTarget
+	if strictChild {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+	for {
+		var curInfo os.FileInfo
+		if cur == cleanTarget && targetInfo != nil {
+			curInfo = targetInfo
+		} else if info, err := os.Stat(cur); err == nil {
+			curInfo = info
+		}
+		if curInfo != nil {
+			for _, r := range roots {
+				if r.info != nil && os.SameFile(curInfo, r.info) {
+					return true
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return false
+}
+
 func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 	if strings.TrimSpace(configHome) == "" {
 		return nil, nil
 	}
 	cleanConfigHome := filepath.Clean(configHome)
+	userSkillsRoot := filepath.Join(cleanConfigHome, "skills")
+	// Reject a symlink or Windows NTFS junction at the leaf skills root itself
+	// (Lstat checks only the leaf, so parent symlinks like /var -> /private/var
+	// remain valid; ENOENT is treated as empty).
+	if info, err := os.Lstat(userSkillsRoot); err == nil {
+		if isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
+			return nil, errors.New("Claude skills root must be a real directory")
+		}
+	} else if isPermissionError(err) {
+		return nil, ErrSkillDirectoryUnreadable
+	} else if !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
+		return nil, stripPathError(err)
+	}
 	plugins := installedClaudePlugins(cleanConfigHome)
-	var excludedRoots []string
-	for _, dir := range []string{filepath.Join(cleanConfigHome, "skills", "synced"), filepath.Join(cleanConfigHome, "plugins", "marketplaces")} {
-		if resolved, err := resolveDirectoryLinkPath(dir); err == nil {
-			excludedRoots = append(excludedRoots, resolved)
+	resolvedConfigHome, cfgResolveErr := resolveDirectoryLinkPath(cleanConfigHome)
+	if isPermissionError(cfgResolveErr) {
+		return nil, ErrSkillDirectoryUnreadable
+	}
+	if cfgResolveErr != nil {
+		resolvedConfigHome = cleanConfigHome
+	}
+	var excludedRoots []claudeDirRoot
+	for _, rel := range [][]string{{"skills", "synced"}, {"plugins", "marketplaces"}} {
+		logical := filepath.Join(append([]string{resolvedConfigHome}, rel...)...)
+		excludedRoots = append(excludedRoots, claudeDirRoot{path: logical, fold: foldSkillPathKey(logical)})
+		raw := filepath.Join(append([]string{cleanConfigHome}, rel...)...)
+		if resolved, err := resolveDirectoryLinkPath(raw); err == nil {
+			if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+				excludedRoots = append(excludedRoots, claudeDirRoot{path: resolved, fold: foldSkillPathKey(resolved), info: info})
+			} else if isPermissionError(statErr) {
+				return nil, ErrSkillDirectoryUnreadable
+			}
 		} else if isPermissionError(err) {
 			return nil, ErrSkillDirectoryUnreadable
 		}
 	}
-	isExcluded := func(canonical string) bool {
-		return slices.ContainsFunc(excludedRoots, func(ex string) bool { return isWithinOrEqualCanonicalRoot(ex, canonical) })
+	isExcluded := func(canonical string, info os.FileInfo) bool {
+		return matchesClaudeRoot(excludedRoots, canonical, info, false, true)
 	}
 	// Allowed roots: ~/.claude/skills, installed plugin caches, and explicit
 	// user-owned shared skill libraries (~/.agents/skills and Magpie's
 	// ~/.config/magpie/library/skills). Arbitrary external dirs, skills/synced,
 	// and plugins/marketplaces are rejected.
-	allowedCandidates := []string{filepath.Join(cleanConfigHome, "skills")}
+	allowedCandidates := []string{userSkillsRoot}
 	if userHome := filepath.Dir(cleanConfigHome); userHome != "" && userHome != cleanConfigHome {
 		allowedCandidates = append(allowedCandidates,
 			filepath.Join(userHome, ".agents", "skills"),
 			filepath.Join(userHome, ".config", "magpie", "library", "skills"),
 		)
 	}
+	validPlugins := make([]installedClaudePlugin, 0, len(plugins))
 	for _, plugin := range plugins {
-		allowedCandidates = append(allowedCandidates, filepath.Join(plugin.installPath, "skills"))
+		pluginSkills := filepath.Join(plugin.installPath, "skills")
+		if info, err := os.Lstat(plugin.installPath); err != nil || isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
+			if isPermissionError(err) {
+				return nil, ErrSkillDirectoryUnreadable
+			}
+			continue
+		}
+		if info, err := os.Lstat(pluginSkills); err != nil || isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
+			if isPermissionError(err) {
+				return nil, ErrSkillDirectoryUnreadable
+			}
+			continue
+		}
+		validPlugins = append(validPlugins, plugin)
+		allowedCandidates = append(allowedCandidates, pluginSkills)
 	}
-	allowedCanonicalRoots := make([]string, 0, len(allowedCandidates))
+	allowedCanonicalRoots := make([]claudeDirRoot, 0, len(allowedCandidates))
 	for _, dir := range allowedCandidates {
 		if resolved, err := resolveDirectoryLinkPath(dir); err == nil {
-			if !isExcluded(resolved) {
-				allowedCanonicalRoots = append(allowedCanonicalRoots, resolved)
+			info, statErr := os.Stat(resolved)
+			if isPermissionError(statErr) {
+				return nil, ErrSkillDirectoryUnreadable
+			}
+			if statErr == nil && info.IsDir() && !isExcluded(resolved, info) {
+				allowedCanonicalRoots = append(allowedCanonicalRoots, claudeDirRoot{path: resolved, fold: foldSkillPathKey(resolved), info: info})
 			}
 		} else if isPermissionError(err) {
 			return nil, ErrSkillDirectoryUnreadable
 		}
 	}
 	var result []ClaudeSkill
-	seen := map[string]bool{}
+	seenByFold := map[string][]os.FileInfo{}
 	scannedEntries := 0
 	// Boundary note vs Codex: unlike codex_skills.go (which fails closed on
 	// individual ELOOP/manifest errors because Codex CLI scans native roots
-	// directly), Claude discovery only returns verified skills to project and
-	// SyncClaudeSkills drops all inherited skills on discovery error. Individual
-	// bad links, ELOOP, invalid reparse points, and symlinked/self-loop SKILL.md
-	// manifests are therefore rejected per entry to preserve valid sibling
-	// skills, while root EACCES, scan limits, and symlinked .claude/skills fail
-	// closed.
+	// directly), Claude discovery rejects individual bad links, ELOOP, invalid
+	// reparse points, and symlinked/self-loop SKILL.md manifests per entry so
+	// valid sibling skills are preserved, while root-level errors (EACCES, scan
+	// limit, symlink/junction skills root) fail closed and are propagated by
+	// SyncClaudeSkills without clearing existing inherited links.
 	scan := func(root, source, scopeLabel string) error {
-		if resolvedRoot, err := resolveDirectoryLinkPath(root); err == nil && isExcluded(resolvedRoot) {
-			return nil
+		if resolvedRoot, err := resolveDirectoryLinkPath(root); err == nil {
+			rootInfo, _ := os.Stat(resolvedRoot)
+			if isExcluded(resolvedRoot, rootInfo) {
+				return nil
+			}
 		}
 		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
@@ -97,7 +198,7 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".") || entry.Type().IsRegular() || (source == "user" && entry.Name() == "synced") {
+			if strings.HasPrefix(entry.Name(), ".") || entry.Type().IsRegular() || (source == "user" && strings.EqualFold(entry.Name(), "synced")) {
 				continue
 			}
 			entryPath := filepath.Join(root, entry.Name())
@@ -117,7 +218,7 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			if isPermissionError(err) {
 				return ErrSkillDirectoryUnreadable
 			}
-			if err != nil || !dirInfo.IsDir() || isExcluded(canonicalDir) || !isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) {
+			if err != nil || !dirInfo.IsDir() || isExcluded(canonicalDir, dirInfo) || !matchesClaudeRoot(allowedCanonicalRoots, canonicalDir, dirInfo, true, false) {
 				continue
 			}
 			raw, ok, permErr := readConfinedSkillManifestChecked(canonicalDir)
@@ -131,25 +232,32 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			if !ok {
 				continue
 			}
-			canonical := filepath.Join(canonicalDir, "SKILL.md")
-			if seen[canonical] {
+			foldKey := foldSkillPathKey(canonicalDir)
+			duplicate := false
+			for _, prior := range seenByFold[foldKey] {
+				if os.SameFile(prior, dirInfo) {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
 				continue
 			}
 			if len(result) >= 256 {
 				return errors.New("Claude Skill catalog exceeds 256 entries")
 			}
-			seen[canonical] = true
+			seenByFold[foldKey] = append(seenByFold[foldKey], dirInfo)
 			result = append(result, ClaudeSkill{
 				Name: meta.Name, Description: meta.Description,
-				Path: canonical, Source: source, Enabled: true,
+				Path: filepath.Join(canonicalDir, "SKILL.md"), Source: source, Enabled: true,
 			})
 		}
 		return nil
 	}
-	if err := scan(filepath.Join(cleanConfigHome, "skills"), "user", "~/.claude/skills"); err != nil {
+	if err := scan(userSkillsRoot, "user", "~/.claude/skills"); err != nil {
 		return nil, err
 	}
-	for _, plugin := range plugins {
+	for _, plugin := range validPlugins {
 		if err := scan(filepath.Join(plugin.installPath, "skills"), plugin.name, "claude plugin skills"); err != nil {
 			return nil, err
 		}
@@ -311,9 +419,7 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 	}
 	skills, err := DiscoverClaudeSkills(configHome)
 	if err != nil {
-		// Inheritance is additive. An unreadable host tree leaves the Context's
-		// own authorized Skills intact rather than failing the Operation.
-		skills = nil
+		return nil, stripPathError(err)
 	}
 	platform := map[string]bool{}
 	if platformSkillRoot != "" {

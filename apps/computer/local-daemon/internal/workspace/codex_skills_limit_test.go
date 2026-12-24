@@ -8439,6 +8439,95 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 		}
 	})
 
+	t.Run("claude_root_errors_preserve_existing_links_symlink_root_rejected_and_case_variant_exclusions", func(t *testing.T) {
+		t.Parallel()
+		// 1. SyncClaudeSkills propagates root-level errors (scan limit, EACCES, symlink root) and preserves existing links.
+		home := t.TempDir()
+		claudeHome := filepath.Join(home, ".claude")
+		claudeSkills := filepath.Join(claudeHome, "skills")
+		configRoot := filepath.Join(home, "isolated-claude")
+		writeSyntheticCodexSkill(t, filepath.Join(claudeSkills, "kept-skill"), "kept-skill", "Kept skill")
+		linked, err := SyncClaudeSkills(configRoot, claudeHome, "")
+		if err != nil || !slices.Equal(linked, []string{"kept-skill"}) {
+			t.Fatalf("initial SyncClaudeSkills = (%v, %v), want [kept-skill]", linked, err)
+		}
+		// Exceed 4096 entries in ~/.claude/skills -> SyncClaudeSkills must fail and preserve kept-skill link.
+		for i := range MaxCodexSkillScanEntries + 1 {
+			if err := os.WriteFile(filepath.Join(claudeSkills, fmt.Sprintf(".h-%04d", i)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := SyncClaudeSkills(configRoot, claudeHome, ""); !errors.Is(err, ErrSkillScanLimitExceeded) {
+			t.Fatalf("SyncClaudeSkills(scan limit) err = %v, want ErrSkillScanLimitExceeded", err)
+		}
+		if _, err := os.Lstat(filepath.Join(configRoot, "skills", "kept-skill")); err != nil {
+			t.Fatalf("SyncClaudeSkills wiped existing link on scan-limit error: %v", err)
+		}
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			permHome := filepath.Join(t.TempDir(), ".claude")
+			permSkills := filepath.Join(permHome, "skills")
+			permConfigRoot := filepath.Join(t.TempDir(), "isolated")
+			writeSyntheticCodexSkill(t, filepath.Join(permSkills, "still-here"), "still-here", "Keep on EACCES")
+			if _, err := SyncClaudeSkills(permConfigRoot, permHome, ""); err != nil {
+				t.Fatalf("initial SyncClaudeSkills(perm): %v", err)
+			}
+			if err := os.Chmod(permSkills, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(permSkills, 0o700) })
+			if _, err := SyncClaudeSkills(permConfigRoot, permHome, ""); !errors.Is(err, ErrSkillDirectoryUnreadable) {
+				t.Fatalf("SyncClaudeSkills(EACCES) err = %v, want ErrSkillDirectoryUnreadable", err)
+			}
+			if _, err := os.Lstat(filepath.Join(permConfigRoot, "skills", "still-here")); err != nil {
+				t.Fatalf("SyncClaudeSkills wiped existing link on EACCES: %v", err)
+			}
+		}
+		// 2. Symlinked configHome/skills pointing to external dir is rejected by DiscoverClaudeSkills & SyncClaudeSkills.
+		extDir := t.TempDir()
+		writeSyntheticCodexSkill(t, filepath.Join(extDir, "ext-skill"), "ext-skill", "External skill")
+		symClaudeHome := filepath.Join(t.TempDir(), ".claude")
+		if err := os.MkdirAll(symClaudeHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(extDir, filepath.Join(symClaudeHome, "skills")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DiscoverClaudeSkills(symClaudeHome); err == nil {
+			t.Fatal("DiscoverClaudeSkills accepted symlinked configHome/skills root")
+		}
+		symConfigRoot := filepath.Join(t.TempDir(), "isolated")
+		if _, err := SyncClaudeSkills(symConfigRoot, symClaudeHome, ""); err == nil {
+			t.Fatal("SyncClaudeSkills accepted symlinked configHome/skills root")
+		}
+		if _, err := os.Lstat(filepath.Join(symConfigRoot, "skills", "ext-skill")); !os.IsNotExist(err) {
+			t.Fatalf("external skill was projected through symlinked skills root: %v", err)
+		}
+		// 3. Case-variant skills/SYNCED/... and plugins/MARKETPLACES/... are excluded on both case-insensitive and case-sensitive FS.
+		caseHome := filepath.Join(t.TempDir(), ".claude")
+		caseSkills := filepath.Join(caseHome, "skills")
+		writeSyntheticCodexSkill(t, filepath.Join(caseSkills, "good-case"), "good-case", "Good skill")
+		syncedUpper := writeSyntheticCodexSkill(t, filepath.Join(caseSkills, "SYNCED", "acct", "synced-upper"), "synced-upper", "Synced uppercase")
+		marketUpper := writeSyntheticCodexSkill(t, filepath.Join(caseHome, "plugins", "MARKETPLACES", "shop", "skills", "market-upper"), "market-upper", "Market uppercase")
+		if err := createTestDirectoryLink(syncedUpper, filepath.Join(caseSkills, "alias-synced-upper")); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(marketUpper, filepath.Join(caseSkills, "alias-market-upper")); err != nil {
+			t.Fatal(err)
+		}
+		// Also register the uppercase MARKETPLACES path in installed_plugins.json to ensure plugin scan excludes it.
+		marketPluginRoot := filepath.Join(caseHome, "plugins", "MARKETPLACES", "shop")
+		if err := os.WriteFile(filepath.Join(caseHome, "plugins", "installed_plugins.json"), []byte(`{"version":2,"plugins":{"shop@mkt":[{"scope":"user","installPath":`+jsonString(marketPluginRoot)+`}]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := DiscoverClaudeSkills(caseHome)
+		if err != nil {
+			t.Fatalf("DiscoverClaudeSkills(case-variant exclusions) failed: %v", err)
+		}
+		if len(got) != 1 || got[0].Name != "good-case" {
+			t.Fatalf("DiscoverClaudeSkills(case-variant exclusions) = %+v, want only [good-case]", got)
+		}
+	})
+
 	t.Run("user_rules_excluded_from_generated_cap_and_cap_checked_before_linking", func(t *testing.T) {
 		t.Parallel()
 		user := t.TempDir()
