@@ -40,6 +40,7 @@ import {
   formatWorldRadioCityLabel,
 } from "./geo-math";
 import { stationClock } from "./station-clock";
+import { StationClockLabel } from "./station-clock-label";
 import {
   applyWorldRadioAiTunePrompt,
   clearWorldRadioAiTune,
@@ -159,7 +160,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
-  const localClock = station ? stationClock(station, nowTick) : null;
+  const localClock = station ? stationClock(station, nowTick, language) : null;
   const solarPhase = station
     ? computeSolarPhase(station.lat, station.lon, nowTick)
     : "day";
@@ -337,7 +338,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
                 }}
               >
                 <Icon icon={solarPhaseIcon(solarPhase)} size={12} />
-                {localClock ? <span>{localClock.hhmm}</span> : null}
+                <StationClockLabel clock={localClock} />
               </span>
               {showSecondaryCountry ? (
                 <span className="wr-mono-meta">{stationCountryLabel}</span>

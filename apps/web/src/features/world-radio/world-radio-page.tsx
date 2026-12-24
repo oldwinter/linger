@@ -63,6 +63,7 @@ import {
   formatWorldRadioCityLabel,
 } from "./geo-math";
 import { stationClock } from "./station-clock";
+import { StationClockLabel } from "./station-clock-label";
 import {
   applyWorldRadioAiTunePrompt,
   clearWorldRadioAiTune,
@@ -686,7 +687,9 @@ export function WorldRadioPage({
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
-  const localClock = station ? stationClock(station, minuteDate) : null;
+  const localClock = station
+    ? stationClock(station, minuteDate, language)
+    : null;
   const solarPhase = station
     ? computeSolarPhase(station.lat, station.lon, minuteDate)
     : "day";
@@ -1339,7 +1342,7 @@ export function WorldRadioPage({
                       }}
                     >
                       <Icon icon={solarIcon(solarPhase)} size={12} />
-                      {localClock ? <span>{localClock.hhmm}</span> : null}
+                      <StationClockLabel clock={localClock} />
                     </span>
                   ) : null}
                 </div>

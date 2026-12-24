@@ -260,7 +260,7 @@ export function syncWorldRadioDesktopSnapshot(current: WorldRadioState): void {
       )
     : undefined;
   const localTime = station
-    ? (stationClock(station, new Date())?.hhmm ?? "")
+    ? (stationClock(station, new Date(), locale)?.label ?? "")
     : "";
   const bitrateKbps =
     current.sourceMode === "world-radio"

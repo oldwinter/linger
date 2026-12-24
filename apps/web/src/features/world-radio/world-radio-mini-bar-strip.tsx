@@ -14,6 +14,7 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import { formatWorldRadioCityLabel } from "./geo-math";
 import { stationClock } from "./station-clock";
+import { StationClockLabel } from "./station-clock-label";
 import {
   initWorldRadioSession,
   roamNextWorldRadioStation,
@@ -81,7 +82,9 @@ export function WorldRadioMiniBarEnhancement({
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
-  const localClock = station ? stationClock(station, clockTick) : null;
+  const localClock = station
+    ? stationClock(station, clockTick, language)
+    : null;
   const encodedTenant = encodeURIComponent(tenantId);
   const networkHref = `/t/${encodedTenant}/settings/system?tab=network`;
   const stageHref = `/t/${encodedTenant}/radio?break=5`;
@@ -117,7 +120,7 @@ export function WorldRadioMiniBarEnhancement({
           {localClock ? (
             <span className="wr-minibar-clock">
               {"\u00b7 "}
-              <span id={clockId}>{localClock.hhmm}</span>
+              <StationClockLabel clock={localClock} id={clockId} />
             </span>
           ) : null}
           <span className="wr-minibar-icy">
