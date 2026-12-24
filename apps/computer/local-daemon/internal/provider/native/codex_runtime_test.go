@@ -16,6 +16,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 func TestCodexDeliverableOutput(t *testing.T) {
@@ -227,6 +229,9 @@ func TestCodexStartupFailureKeepsSecretsOut(t *testing.T) {
 func TestCodexInitializeExitIsProcessFailure(t *testing.T) {
 	fake := newCodexFake(t, nil, map[string]string{"FAKE_MODES": "init_exit17"})
 	out, _ := codexDrain(t, fake.runtime(nil), "go", fake.spec())
+	if out.PublicDetail != "codex initialize failed: codex process exited" {
+		t.Fatalf("ordinary initialization detail = %q", out.PublicDetail)
+	}
 	if out.Status != statusFailed || !strings.HasPrefix(out.Error, "codex initialize failed: codex process exited") || !out.ExitConfirmed {
 		t.Fatalf("outcome = %+v", out)
 	}
@@ -235,6 +240,35 @@ func TestCodexInitializeExitIsProcessFailure(t *testing.T) {
 	}
 	if out.Diagnostics.ExitCode == nil || *out.Diagnostics.ExitCode != 17 {
 		t.Fatalf("diagnostics = %+v", out.Diagnostics)
+	}
+}
+
+func TestCodexReadOnlySweepExitDetail(t *testing.T) {
+	for _, tc := range []struct {
+		mode, resumeID, wantDetail string
+	}{
+		{"init_exit17", "", "Codex exited while initializing the read-only sweep. Retry the sweep. If it fails again, check the Codex version and available disk space on the Local Computer."},
+		{"exit_on_resume", "original", "codex thread/resume failed: codex process exited"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			fake := newCodexFake(t, nil, map[string]string{
+				"FAKE_MODES":  tc.mode,
+				"FAKE_STDERR": "private diagnostic /Users/test/private operation-123",
+			})
+			spec := fake.spec()
+			spec.CodexPermissionHook = &permission.CodexHook{ReadOnlySweep: true, ReviewPermissions: true}
+			spec.ResumeID = tc.resumeID
+			out, _ := codexDrain(t, fake.runtime(nil), "go", spec)
+			if out.Status != statusFailed || out.FailureCode != "" || !out.ExitConfirmed || out.Diagnostics.ExitCode == nil || *out.Diagnostics.ExitCode != 17 {
+				t.Fatalf("status = %s, code = %q, confirmed = %t, diagnostics = %+v", out.Status, out.FailureCode, out.ExitConfirmed, out.Diagnostics)
+			}
+			if !strings.Contains(out.Error, "private diagnostic") {
+				t.Fatal("lost local stderr")
+			}
+			if out.PublicDetail != tc.wantDetail {
+				t.Fatalf("public detail = %q, want %q", out.PublicDetail, tc.wantDetail)
+			}
+		})
 	}
 }
 
