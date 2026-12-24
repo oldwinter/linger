@@ -95,7 +95,8 @@ const line = (value: unknown) =>
     .trim();
 function id(raw: string | undefined, field: string): string {
   const value = raw?.trim() ?? "";
-  if (!value || value.length > 128 || /\s/u.test(value)) {
+  // Go's TrimSpace also strips U+0085, which could turn a target into a default.
+  if (!value || value.length > 128 || /[\s\u0085]/u.test(value)) {
     throw invalidInput(`Provide a valid ${field}.`, [
       inputIssue(
         field,
@@ -117,7 +118,8 @@ function optionalRoom(args: CommandArguments): string | undefined {
       "use either the positional Room ID or --room-id, not both.",
     );
   }
-  return id(positional ?? flag, "room_id");
+  const roomId = positional ?? flag;
+  return roomId === undefined ? undefined : id(roomId, "room_id");
 }
 function enumFlag(
   args: CommandArguments,
