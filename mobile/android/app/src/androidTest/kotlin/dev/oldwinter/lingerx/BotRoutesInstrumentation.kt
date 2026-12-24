@@ -114,6 +114,7 @@ class BotRoutesInstrumentation : Instrumentation() {
                 "cache" -> checkCachedReading()
                 "thread", "unknown" -> checkUnlistedRoom()
                 "blockedDemo", "original" -> checkReturnFromBlocked()
+                "declined", "expired", "background", "legacy", "offlineActivity", "readyPack", "pairPreview" -> checkReview()
                 "sse", "darkSse", "install", "offlineNew", "rejoin", "switch", "darkSwitch", "waiting", "relay" -> checkReview()
                 "blocked" -> checkBlockedCall()
                 "lockedVoice" -> checkLockedVoice()
@@ -334,7 +335,7 @@ class BotRoutesInstrumentation : Instrumentation() {
             android.content.pm.PackageManager.PERMISSION_DENIED)
         val host = HostProfileDto("studio", "Studio Mac", tenantId = "local", accountId = "sample")
         val core = CoreScopeDto(activeHost = host, tenantId = "local", phase = "connected",
-            prefs = AppPreferencesDto(theme = if (scenario in listOf("darkSse", "darkSwitch", "relay")) "dark" else "light"),
+            prefs = AppPreferencesDto(theme = if (scenario in listOf("darkSse", "darkSwitch", "relay", "expired", "readyPack")) "dark" else "light"),
             identity = CurrentIdentityDto(listOf(ActorDto("alex", "local", "human")), AccountRefDto("sample")))
         val peer = ActorRefDto("scout", "local", "agent", "Scout")
         val room = RoomListItemDto(id = "travel", tenantId = "local", kind = "direct",
@@ -353,6 +354,83 @@ class BotRoutesInstrumentation : Instrumentation() {
             SystemClock.sleep(2000L)
         }
         when (scenario) {
+            "pairPreview" -> {
+                // Stage a local link only. Never confirm or call a host.
+                val boot = LingerUiState(settingsScope = SettingsScopeDto(activeHost = host, hosts = listOf(host)))
+                val fp = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + 1).toByte() })
+                val uri = "lingerx://pair?v=1&host=192.0.2.20&port=48210&tls=1&fp=$fp&code=sample&name=Studio"
+                publish(boot)
+                runOnMainSync { vm.handleDeepLink(uri) }
+                publish(boot.copy(nativeCoreActive = true))
+                runOnMainSync { vm.deepLinks.flushPendingIfReady() }
+                val title = targetContext.getString(R.string.pair_confirm_title)
+                visible(title)
+                shot("preview")
+                publish(vm.uiState.value.withWorkspaceCore(core))
+                shot("hydrated")
+                check(vm.uiState.value.pendingPairConfirmation?.rawUri == uri)
+                tap(targetContext.getString(R.string.common_cancel))
+                await("original computer") { vm.uiState.value.pendingPairConfirmation == null }
+                check(vm.uiState.value.core.activeHost == host)
+                visible("Feed")
+                shot("cancelled")
+            }
+            "legacy" -> {
+                val pins = mutableMapOf<String, String>()
+                val owners = HostCacheOwners(pins::get) { key, value -> pins[key] = value; true }
+                val folder = java.nio.file.Files.createTempDirectory(targetContext.cacheDir.toPath(), "legacy").toFile()
+                val fixture = java.io.File(folder, "studio.sqlite").apply { writeText("synthetic draft") }
+                owners.rememberSaved(listOf(host.copy(accountId = null)), folder)
+                val initial = LingerUiState(nativeCoreActive = true)
+                val result = checkNotNull(WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1,
+                    data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(core))),
+                    initial.identityKey(), cacheOwners = owners).merge(initial))
+                publish(result)
+                visible(targetContext.getString(R.string.bot_hidden_title))
+                shot("legacy")
+                check(result.workspaceBlocked && fixture.readText() == "synthetic draft")
+                check(node(targetContext.getString(R.string.bot_original_account)) == null)
+            }
+            "offlineActivity" -> {
+                val summary = room.copy(latestMessage = LatestMessageSummaryDto("two", 2, "The museum opens at ten.", author = peer))
+                val source = online.copy(core = core.copy(online = false, phase = "reconnecting"),
+                    route = AppRoute.Main(RootTab.ACTIVITY), roomsScope = RoomsScopeDto(rooms = listOf(summary)))
+                publish(source)
+                val cache = vm.javaClass.getDeclaredMethod("cacheFor", LingerUiState::class.java).apply { isAccessible = true }
+                (cache.invoke(vm, source) as MutableMap<String, RoomDetailScopeDto>)[room.id] = history
+                visible("The museum opens at ten.")
+                shot("activity")
+                tap("The museum opens at ten.")
+                uiAutomation.waitForIdle(600L, 5000L)
+                shot("cachedRoom")
+                check((vm.uiState.value.route as? AppRoute.RoomChat)?.focusMessageId == "two")
+                check(!vm.uiState.value.canUseBotOperations())
+                visible("I saved the train times for Saturday.")
+                back()
+                visible("Activity")
+                shot("activityBack")
+            }
+            "readyPack" -> {
+                val visit = online.copy(roomsScope = RoomsScopeDto())
+                val joined = room.copy(participation = RoomParticipation.JOINED)
+                val access = checkNotNull(visit.inspectAccess(chat, RoomInspectDto(room.id, joined)))
+                publish(visit.copy(roomAccess = access))
+                runOnMainSync { vm.openVoice(room.id) }
+                await("pack setup") { vm.uiState.value.route is AppRoute.Voice }
+                uiAutomation.waitForIdle(600L, 5000L)
+                shot("beforeReady")
+                val field = vm.voicePack.javaClass.getDeclaredField("_state").apply { isAccessible = true }
+                val pack = field.get(vm.voicePack) as MutableStateFlow<VoicePackUiState>
+                check(!vm.voicePack.hasPendingResume())
+                pack.value = pack.value.copy(phase = VoicePackPhase.READY, installSource = VoicePackInstallSource.SPLIT_INSTALLED)
+                uiAutomation.waitForIdle(600L, 5000L)
+                shot("ready")
+                check(vm.uiState.value.activeVoiceSession == null && !vm.voiceController.state.value.connected)
+                visible(targetContext.getString(R.string.bot_voice_start))
+                check(node("00:00") == null && !vm.voicePack.hasPendingResume())
+                back()
+                check(vm.uiState.value.route == chat && vm.uiState.value.minimizedVoice == null)
+            }
             "install" -> {
                 publish(online)
                 visible("The museum opens at ten.")
@@ -398,8 +476,8 @@ class BotRoutesInstrumentation : Instrumentation() {
                 shot("offlineResult")
                 check(node("New room") == null && message?.message == targetContext.getString(R.string.bot_create_offline))
             }
-            "waiting", "relay" -> {
-                val relay = scenario == "relay"
+            "waiting", "relay", "declined", "expired", "background" -> {
+                val relay = scenario != "waiting"
                 val ledger = mutableMapOf<String, String>()
                 val owners = HostCacheOwners(ledger::get) { key, value -> ledger[key] = value; true }
                 check(owners.accepts(core))
@@ -417,7 +495,29 @@ class BotRoutesInstrumentation : Instrumentation() {
                 check(pending.verifyingHost != null && !pending.workspaceBlocked && pending.roomsScope.rooms.isEmpty())
                 check(!pending.canWriteRoom(room.id) && !pending.canUseBotOperations())
                 visible(targetContext.getString(if (relay) R.string.connect_relay_verify_title else R.string.bot_verifying_title))
-                val confirmed = merge(pending, core, 4)
+                if (scenario == "declined" || scenario == "expired") {
+                    val expired = scenario == "expired"
+                    val reason = if (expired) "Your session expired." else "Pairing declined on your computer."
+                    val prior = if (expired) merge(pending, interim.copy(phase = "connected", relayPendingCode = ""), 4) else pending
+                    if (expired) { publish(prior); shot("me") }
+                    val failure = merge(prior, interim.copy(phase = if (expired) "expired" else "disconnected",
+                        relayPendingCode = "", transientError = reason), 5)
+                    publish(failure)
+                    shot(if (expired) "expired" else "declined")
+                    check(!failure.restricted && failure.route == AppRoute.Connect && failure.bannerError == reason)
+                    visible(reason)
+                    return
+                }
+                if (scenario == "background") {
+                    runOnMainSync { vm.setSuspended(true) }
+                    val asleep = merge(vm.uiState.value.copy(lastRev = 3), core.copy(suspended = true), 4)
+                    check(asleep.restricted && asleep.roomsScope.rooms.isEmpty())
+                    publish(asleep)
+                    runOnMainSync { vm.setSuspended(false) }
+                    check(vm.uiState.value.verifyingHost != null)
+                }
+                val ready = if (scenario == "background") vm.uiState.value.copy(lastRev = 4) else pending
+                val confirmed = merge(ready, core, 5)
                 check(!confirmed.restricted && confirmed.canWriteRoom(room.id))
                 publish(confirmed)
                 visible("Feed")

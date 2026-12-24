@@ -51,12 +51,13 @@ internal class HostConnection(
         if (prepared && !disconnect()) return ActionResponseDto()
         val response = if (locked() || cancelled()) ActionResponseDto() else request()
         val actual = snapshot()
-        if (!response.ok || cancelled() || locked() || actual?.activeHost == null) {
+        val failed = actual?.pairingEnded == true && !actual.transientError.isNullOrBlank()
+        if (!response.ok || cancelled() || locked() || actual?.activeHost == null || failed) {
             if (!(origin.demoMode && actual?.demoMode == true) && disconnect() && !locked() && !cancelled()) {
                 if (origin.demoMode) dispatch("demo.enable", null)
                 else if (original != null) connect(original, replace = false) { !cancelled() }
             }
-            return if (!response.ok) response else ActionResponseDto()
+            return if (!response.ok) response else ActionResponseDto(message = actual?.transientError)
         }
         val selected = actual.activeHost
         val pending = actual.identity == null || relay && actual.relayPendingCode.isNotBlank()

@@ -93,6 +93,10 @@ class VoicePackManager(
 
     internal fun hasPendingResume() = VoicePackPrefs.readPendingResume(appContext) != null
 
+    // This in-memory marker keeps the setup screen through the permission
+    // activity. Only authorize() may grant a persisted resume on installation.
+    private fun setupRoom(roomId: String?) = roomId?.takeIf { currentState().canKeepVoiceSetup(it) }
+
     // Leaving call preparation does not cancel an authorized pack installation.
     // It does revoke its permission to bring the old room back on completion.
     internal fun forgetPendingCall() {
@@ -256,7 +260,7 @@ class VoicePackManager(
                 expectedSha256 = null,
                 errorCode = null,
                 errorDetail = null,
-                pendingRoomId = pending?.roomId,
+                pendingRoomId = setupRoom(pendingRoomId),
             )
         }
 
@@ -454,7 +458,7 @@ class VoicePackManager(
                 return
             }
             StagedInstallAction.NEED_PERMISSION -> {
-                _state.update { it.copy(phase = VoicePackPhase.PERMISSION_REQUIRED) }
+                _state.update { it.copy(phase = VoicePackPhase.PERMISSION_REQUIRED, pendingRoomId = setupRoom(pendingRoomId)) }
                 return
             }
             StagedInstallAction.COMMIT_STAGED -> {
@@ -473,7 +477,7 @@ class VoicePackManager(
                         phase = VoicePackPhase.INSTALLING,
                         errorCode = null,
                         errorDetail = null,
-                        pendingRoomId = pending?.roomId,
+                        pendingRoomId = setupRoom(pendingRoomId),
                     )
                 }
                 operationJob?.cancel()

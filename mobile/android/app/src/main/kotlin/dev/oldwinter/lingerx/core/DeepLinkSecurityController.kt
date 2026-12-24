@@ -511,6 +511,19 @@ class DeepLinkSecurityController(
     internal val pendingDeepLink: String?
         get() = pending.get()?.uri
 
+    // While a saved host is idle, only a pair link can be dispatched.
+    // Do not race its preview (including native consumption) with auto-connect.
+    internal fun holdsStartup(state: LingerUiState): Boolean =
+        state.pendingPairConfirmation != null || state.core.pendingPairUri.isNotBlank() ||
+            pendingDeepLink?.let { DeepLinkRoutes.resolve(it) is DeepLinkDestination.Pair } == true ||
+            dispatching.get()
+
+    // Go's SetPendingPairURI also emits /more/connect. A preview is a
+    // sheet over the original destination, including during cold startup.
+    internal fun connectionDestination(state: LingerUiState): LingerUiState =
+        if ((state.core.activeHost != null || state.settingsScope.activeHost != null) && holdsStartup(state)) state
+        else state.copy(route = AppRoute.Connect)
+
     internal fun revoke(clearQueued: Boolean = true) {
         generation.incrementAndGet()
         if (clearQueued) pending.set(null)
@@ -529,7 +542,9 @@ class DeepLinkSecurityController(
 
     private fun current(ticket: Long, origin: LingerUiState, link: String): Boolean {
         val now = currentState()
-        return ticket == generation.get() && ready(now, link) && origin.identityKey() == now.identityKey()
+        return ticket == generation.get() && ready(now, link) &&
+            (origin.identityKey() == now.identityKey() ||
+                DeepLinkRoutes.resolve(link) is DeepLinkDestination.Pair && origin.sameVisitAfterHydration(now))
     }
 
     fun isBiometricLockActive(state: LingerUiState = currentState()): Boolean =
@@ -556,7 +571,8 @@ class DeepLinkSecurityController(
             if (state.workspaceBlocked) pending.set(null)
             return
         }
-        if (!state.nativeCoreActive || isBiometricLockActive(state) || state.busy || state.core.suspended || dispatching.get()) return
+        if (!state.nativeCoreActive || isBiometricLockActive(state) || state.busy || state.core.suspended ||
+            state.pendingPairConfirmation != null || dispatching.get()) return
         val queued = pending.get()
         if (queued != null) {
             if (queued.host == null && state.settingsScope.activeHost != null && !ready(state, queued.uri)) {
@@ -595,8 +611,15 @@ class DeepLinkSecurityController(
             onBannerError(strings(R.string.connect_pair_link_invalid))
             return false
         }
-        updateState { it.copy(pendingPairConfirmation = preview, bannerError = null) }
+        stage(preview)
         return true
+    }
+
+    private fun stage(preview: PendingPairConfirmation) {
+        updateState {
+            val core = if (it.core.pendingPairUri == preview.rawUri) it.core.copy(pendingPairUri = "") else it.core
+            it.copy(pendingPairConfirmation = preview, core = core, bannerError = null)
+        }
     }
 
     /**
@@ -657,7 +680,7 @@ class DeepLinkSecurityController(
                             onBannerError(strings(R.string.connect_pair_link_invalid))
                             return@withContext
                         }
-                        updateState { it.copy(pendingPairConfirmation = preview, bannerError = null) }
+                        stage(preview)
                     }
                     return@launch
                 }

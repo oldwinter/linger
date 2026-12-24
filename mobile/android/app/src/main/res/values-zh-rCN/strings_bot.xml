@@ -92,6 +92,11 @@
     <string name="bot_checking_account">已连接电脑，确认账号后即可回复。</string>
     <string name="bot_account_unconfirmed">暂时无法确认消息属于哪个账号。为保护隐私，已隐藏本机保存的消息。</string>
     <string name="bot_hidden_title">已隐藏本机消息</string>
+    <string name="bot_store_unverified">手机上没有足够的信息来确认这段历史属于哪个账号。草稿和待发内容仍保留在手机上。你可以先在原电脑上使用，或连接另一台电脑。</string>
+    <string name="bot_connection_options">返回连接页</string>
+    <string name="bot_voice_ready">语音已就绪</string>
+    <string name="bot_voice_start">开始通话</string>
+    <string name="bot_voice_ready_body">麦克风已关闭。准备好后，点下方按钮开始通话。</string>
     <string name="bot_verifying_title">正在确认账号</string>
     <string name="bot_verifying_body">电脑确认账号后，对话会自动打开。你也可以先取消，稍后再试。</string>
     <string name="bot_room_unconfirmed">确认你有权访问这段对话后，就可以回复了。</string>

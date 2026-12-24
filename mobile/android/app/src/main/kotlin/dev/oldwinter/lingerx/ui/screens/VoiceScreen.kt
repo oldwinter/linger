@@ -163,6 +163,8 @@ fun VoiceScreen(
         }
     }
 
+    val manualStart = !needsVoicePack && !previewMode && preparedSession == null &&
+        liveState.phase == VoiceSessionPhase.IDLE
     val statusText = when {
         needsVoicePack -> when (voicePackState.phase) {
             VoicePackPhase.RESOLVING, VoicePackPhase.DOWNLOADING ->
@@ -304,7 +306,7 @@ fun VoiceScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                Box(
+                if (!manualStart) Box(
                     modifier = Modifier
                         .size(6.dp)
                         .clip(CircleShape)
@@ -318,7 +320,7 @@ fun VoiceScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                Text(
+                if (!manualStart) Text(
                     text = timerText,
                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                     color = colors.inkMuted,
@@ -408,7 +410,7 @@ fun VoiceScreen(
                         style = TownTheme.typography.cardTitle,
                         color = colors.ink,
                     )
-                    Text(
+                    if (!manualStart) Text(
                         text = "· $statusText",
                         style = TownTheme.typography.meta,
                         color = statusTextColor,
@@ -416,7 +418,7 @@ fun VoiceScreen(
                 }
 
                 // 19 fine 2dp vertical acoustic lines driven by real WebRTC audio energy
-                AcousticWaveformStrip(
+                if (!manualStart) AcousticWaveformStrip(
                     active = waveformActive,
                     phase = phase,
                     energy = animatedEnergy,
@@ -448,6 +450,17 @@ fun VoiceScreen(
                     state = voicePackState,
                     actions = voicePackActions,
                     onSwitchToChat = onSwitchToKeyboard,
+                )
+            } else if (manualStart) {
+                VoiceRecoveryCard(
+                    iconRes = R.drawable.ic_town_mic_off,
+                    accentColor = colors.inkMuted,
+                    title = stringResource(R.string.bot_voice_ready),
+                    body = stringResource(R.string.bot_voice_ready_body),
+                    primaryLabel = stringResource(R.string.bot_voice_start),
+                    onPrimary = onRetry,
+                    secondaryLabel = stringResource(R.string.voice_live_switch_to_chat),
+                    onSecondary = onSwitchToKeyboard,
                 )
             } else when (liveState.phase) {
                 VoiceSessionPhase.PERMISSION_REQUIRED, VoiceSessionPhase.PERMISSION_DENIED -> {
@@ -601,7 +614,7 @@ fun VoiceScreen(
             modifier = dockMod.fillMaxWidth(),
             contentAlignment = Alignment.Center,
         ) {
-            VoiceCallDock(
+            if (!manualStart) VoiceCallDock(
                 muted = liveState.muted,
                 speakerOn = liveState.speakerOn,
                 captionsVisible = liveState.captionsVisible,

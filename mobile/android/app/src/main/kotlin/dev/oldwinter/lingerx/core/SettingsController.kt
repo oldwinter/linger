@@ -58,7 +58,7 @@ class SettingsController(
     private val permitsHost: (HostProfileDto) -> Boolean = { true },
     private val useClient: suspend (() -> Unit) -> Unit = { it() },
     private val hostGeneration: () -> Long = { 0L },
-    private val serializeLockChange: (() -> Unit) -> Unit = { it() },
+    private val serializeSnapshotChange: (() -> Unit) -> Unit = { it() },
 ) {
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
@@ -100,6 +100,8 @@ class SettingsController(
 
     fun unpair(host: HostProfileDto) {
         val source = currentState()
+        if (source.restricted || source.core.biometricLocked || source.core.suspended) return
+        val generation = hostGeneration()
         val wasActive = source.core.activeHost?.id == host.id || source.settingsScope.activeHost?.id == host.id
         run(
             busy = SettingsBusy.UNPAIR,
@@ -107,17 +109,26 @@ class SettingsController(
             type = "host.unpair",
             payload = buildJsonObject { put("host_id", host.id) },
             operation = {
-                val now = currentState()
-                if (now.core.biometricLocked || source.identityKey() != now.identityKey() ||
-                    now.settingsScope.hosts.any { it.id == host.id && !it.sameProfile(host) } ||
-                    !wasActive && now.settingsScope.activeHost?.id == host.id) ActionResponseDto()
-                else dispatch("host.unpair", buildJsonObject { put("host_id", host.id) })
+                var result = ActionResponseDto()
+                fun remove() {
+                    val now = currentState()
+                    if (generation != hostGeneration() || now.core.biometricLocked || now.core.suspended ||
+                        now.restricted || source.identityKey() != now.identityKey() ||
+                        now.settingsScope.hosts.any { it.id == host.id && !it.sameProfile(host) } ||
+                        !wasActive && now.settingsScope.activeHost?.id == host.id) return
+                    try {
+                        result = dispatch("host.unpair", buildJsonObject { put("host_id", host.id) })
+                    } finally {
+                        // Go notifies Disconnect before removing the profile.
+                        // Even a failed removal may have changed the active host.
+                        if (wasActive) onHostSwitched()
+                    }
+                }
+                if (wasActive) serializeSnapshotChange(::remove) else remove()
+                result
             },
             scopes = HOST_SCOPES,
-            onOk = {
-                if (wasActive) onHostSwitched()
-                onHostUnpaired(host.id)
-            },
+            onOk = { onHostUnpaired(host.id) },
             afterRefresh = { ok ->
                 if (ok) {
                     if (wasActive && currentState().settingsScope.hosts.isEmpty()) onSignedOut()
@@ -181,10 +192,10 @@ class SettingsController(
             // Close immediately, but only reopen once native lock state and
             // the next snapshot agree. Never wait on JNI from the main thread.
             var unlocked = false
-            serializeLockChange {
-                if (generation != hostGeneration()) return@serializeLockChange
+            serializeSnapshotChange {
+                if (generation != hostGeneration()) return@serializeSnapshotChange
                 if (nativeActive && !dispatch("lifecycle.setBiometricLocked",
-                        buildJsonObject { put("locked", locked) }).ok) return@serializeLockChange
+                        buildJsonObject { put("locked", locked) }).ok) return@serializeSnapshotChange
                 if (!locked) {
                     updateState { st ->
                         if (generation != hostGeneration() || st.core.suspended) st

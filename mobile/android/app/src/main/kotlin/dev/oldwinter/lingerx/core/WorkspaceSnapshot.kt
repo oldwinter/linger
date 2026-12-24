@@ -6,6 +6,9 @@ import kotlinx.serialization.json.decodeFromJsonElement
 // Never infer a clean native store from the arrival of a new identity.
 internal val workspaceScopes = listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings")
 
+internal val CoreScopeDto.pairingEnded get() = !demoMode && relayPendingCode.isBlank() &&
+    (phase == "expired" || phase == "disconnected")
+
 internal fun LingerUiState.metadataScopes(scopes: List<String>) = buildList {
     add("core")
     add("settings")
@@ -79,6 +82,10 @@ internal class WorkspaceSnapshot(
             val pairing = !raw.demoMode && (expected != null || raw.relayPendingCode.isNotBlank() ||
                 host != null && (raw.phase != "disconnected" || raw.offlineViewingCache) &&
                 (!host.identified() || cacheOwners?.needsIdentity(host) == true))
+            // A refused approval and an unauthorized first Me stop the native
+            // handshake. Go keeps the selected profile even after disconnect.
+            val terminated = raw.pairingEnded &&
+                (pairing || prev.awaitingRelayApproval || prev.busy && raw.identity == null && host != null)
             val idle = raw.phase == "disconnected" && raw.identity == null && !raw.offlineViewingCache
             // Go UpsertHost retains the prior account until Me replaces it.
             // During an explicit pair, never take that value as a claim by
@@ -91,14 +98,17 @@ internal class WorkspaceSnapshot(
                     !host.accountId.isNullOrBlank() && !raw.identity?.account?.id.isNullOrBlank() &&
                         raw.identity.account.id != host.accountId ||
                     !host.tenantId.isNullOrBlank() && !raw.tenantId.isNullOrBlank() && raw.tenantId != host.tenantId)
-            val waiting = pairing && (raw.identity == null || !raw.hasWorkspaceOwner() ||
+            val waiting = pairing && !terminated && (raw.identity == null || !raw.hasWorkspaceOwner() ||
+                expected != null && prev.busy ||
                 prev.core.biometricLocked || prev.core.suspended || raw.biometricLocked || raw.suspended)
             val blocked = prev.workspaceBlocked || unexpected || conflict || waiting && expected == null && host == null ||
-                !waiting && cacheConflict
+                !waiting && !terminated && cacheConflict
             val core = when {
                 blocked || waiting -> raw.copy(phase = if (blocked) "disconnected" else "connecting",
                     online = false, identity = null, activeHost = null, tenantId = null, offlineViewingCache = false,
                     pendingDeepLink = "", pendingPairUri = "", relayPendingCode = if (blocked) "" else raw.relayPendingCode)
+                terminated -> raw.copy(online = false, identity = null, activeHost = null, tenantId = null,
+                    offlineViewingCache = false, pendingDeepLink = "", pendingPairUri = "")
                 // Disconnect clears the store but Go keeps the *saved* active profile.
                 previous.hostId == null && raw.phase == "disconnected" && raw.identity == null &&
                     !raw.offlineViewingCache -> raw.copy(activeHost = null)
@@ -123,16 +133,22 @@ internal class WorkspaceSnapshot(
                 (relayTransition.shouldEnterWorkspace || expected != null && core.hasWorkspaceOwner())
             // A late response predating suspension must not expose the workspace.
             // Only the explicit unlock handler releases a locally held lock.
-            next = next.withWorkspaceCore(if (prev.core.biometricLocked) core.copy(biometricLocked = true) else core)
+            next = next.withWorkspaceCore(core.copy(biometricLocked = prev.core.biometricLocked || core.biometricLocked,
+                suspended = if (prev.nativeCoreActive) prev.core.suspended else core.suspended))
             next = next.copy(
                 workspaceBlocked = blocked,
+                unverifiedStore = blocked && (prev.unverifiedStore || host?.let { cacheOwners?.unknown(it.id) } == true),
                 conflictingHost = if (blocked) prev.conflictingHost ?: host ?: expected ?: prev.core.activeHost else null,
                 verifyingHost = if (waiting && !blocked) expected ?: if (provisional) host?.copy(accountId = null) else host else null,
                 lastCoreTransientError = sanitizedCoreErr,
                 awaitingRelayApproval = relayTransition.awaitingRelayApproval,
                 bannerError = if (relayJustApproved) null else resolvedBanner,
-                route = if (relayJustApproved) AppRoute.Main(RootTab.FEED) else next.route,
-                connectReturnRoute = if (relayJustApproved) null else next.connectReturnRoute,
+                route = when {
+                    terminated && !blocked -> AppRoute.Connect
+                    relayJustApproved -> AppRoute.Main(RootTab.FEED)
+                    else -> next.route
+                },
+                connectReturnRoute = if (relayJustApproved || terminated) null else next.connectReturnRoute,
             )
         }
         if (next.restricted || next.core.biometricLocked || next.busy) {

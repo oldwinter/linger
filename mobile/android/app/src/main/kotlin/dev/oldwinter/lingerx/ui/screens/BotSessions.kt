@@ -137,8 +137,8 @@ internal fun ColumnScope.ActivityList(state: LingerUiState, vm: LingerAppViewMod
             items(events, key = { "${it.source.roomId}:${it.source.messageId}" }) { event ->
                 val label = stringResource(R.string.bot_unread)
                 Row(Modifier.fillMaxWidth().clickable {
-                    if (!state.core.demoMode && state.core.identity == null) {
-                        vm.openRoom(event.room.id, focusMessageId = event.source.messageId)
+                    if (!state.core.demoMode && !state.canUseBotOperations()) {
+                        vm.openRoom(event.room.id, focusMessageId = event.source.messageId, sourceTab = RootTab.ACTIVITY)
                     } else vm.openSource(event.source, state)
                 }
                     .padding(start = 14.dp, end = 16.dp, top = 13.dp, bottom = 13.dp),

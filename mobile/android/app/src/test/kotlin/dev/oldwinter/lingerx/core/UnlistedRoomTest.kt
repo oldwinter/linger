@@ -53,6 +53,18 @@ class UnlistedRoomTest {
         assertFalse(browsing.copy(minimizedVoice = minimized.copy(returnChat = chat.copy())).canWriteRoom(room.id))
     }
 
+    @Test fun inspectedRoomKeepsInstallerUiButNeverGrantsAutomaticVoice() {
+        val access = checkNotNull(state.inspectAccess(chat, RoomInspectDto(room.id, room)))
+        val voice = state.copy(route = AppRoute.Voice(room.id, "Page two", "bot", chat), roomAccess = access)
+        val pack = VoicePackUiState(phase = VoicePackPhase.INSTALLING, pendingRoomId = room.id)
+        assertTrue(voice.awaitingVoiceInstaller(pack))
+        assertFalse(voice.canResumeVoice(voice, room.id))
+        assertFalse(voice.copy(roomAccess = null).awaitingVoiceInstaller(pack))
+        assertFalse(voice.copy(core = core.copy(activeHost = host.copy(accountId = "other"))).awaitingVoiceInstaller(pack))
+        assertFalse(voice.copy(core = core.copy(biometricLocked = true)).awaitingVoiceInstaller(pack))
+        assertFalse(voice.awaitingVoiceInstaller(pack.copy(pendingRoomId = null)))
+    }
+
     @Test fun revalidateOnceOnIdentityReturnAndDoNotGrantWritesFromHistoryAlone() {
         val visit = merge(state.copy(roomAccess = state.inspectAccess(chat, RoomInspectDto(room.id, room))))
         val offline = visit.withWorkspaceCore(core.copy(identity = null, phase = "reconnecting"))

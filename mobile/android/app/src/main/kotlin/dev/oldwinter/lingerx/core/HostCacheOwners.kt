@@ -111,4 +111,5 @@ internal class HostCacheOwners(
 internal fun LingerUiState.afterNativeDisconnect(): LingerUiState =
     withWorkspaceCore(CoreScopeDto(prefs = core.prefs, systemDark = core.systemDark,
         activeLocale = core.activeLocale, biometricLocked = core.biometricLocked, suspended = core.suspended,
-        online = false)).copy(workspaceBlocked = false, conflictingHost = null, verifyingHost = null, roomAccess = null)
+        online = false)).copy(workspaceBlocked = false, unverifiedStore = false, conflictingHost = null,
+            verifyingHost = null, roomAccess = null, awaitingRelayApproval = false)

@@ -36,9 +36,17 @@ internal fun AccountCheck(state: LingerUiState, onCancel: () -> Unit) {
                 TownIcon(R.drawable.ic_town_shield, null, 34.dp, colors.ink)
                 BotText(stringResource(if (state.workspaceBlocked) R.string.bot_hidden_title else R.string.bot_verifying_title),
                     size = 24, weight = FontWeight.SemiBold, lines = 3)
-                BotText(stringResource(if (state.workspaceBlocked) R.string.bot_account_unconfirmed else R.string.bot_verifying_body),
+                BotText(stringResource(when {
+                    state.unverifiedStore -> R.string.bot_store_unverified
+                    state.workspaceBlocked -> R.string.bot_account_unconfirmed
+                    else -> R.string.bot_verifying_body
+                }),
                     color = colors.ink.copy(alpha = .78f), lines = Int.MAX_VALUE)
-                TownPrimaryButton(stringResource(if (state.workspaceBlocked) R.string.bot_original_account else R.string.common_cancel),
+                TownPrimaryButton(stringResource(when {
+                    state.unverifiedStore -> R.string.bot_connection_options
+                    state.workspaceBlocked -> R.string.bot_original_account
+                    else -> R.string.common_cancel
+                }),
                     onClick = onCancel, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), maxLines = 3)
             }
         }

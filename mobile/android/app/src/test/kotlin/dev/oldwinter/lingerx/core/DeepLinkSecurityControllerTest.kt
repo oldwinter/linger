@@ -73,6 +73,29 @@ class DeepLinkSecurityControllerTest {
         assertNull(h.controller.pendingDeepLink)
     }
 
+    @Test fun savedHostHydrationCannotDismissAPairPreviewOrCarryItAcrossAccounts() {
+        val boot = LingerUiState(settingsScope = SettingsScopeDto(activeHost = connected.activeHost))
+        for (locked in listOf(false, true)) {
+            val h = Harness(boot.copy(nativeCoreActive = locked, core = CoreScopeDto(biometricLocked = locked)))
+            val uri = if (locked) relayPairUri() else lanPairUri()
+            h.controller.handleDeepLink(uri)
+            h.state = boot.copy(nativeCoreActive = true)
+            assertTrue(h.controller.holdsStartup(h.state))
+            h.controller.flushPendingIfReady()
+            assertTrue(h.controller.holdsStartup(h.state))
+            assertEquals(boot.route, h.state.route)
+            val preview = checkNotNull(h.state.pendingPairConfirmation)
+            assertEquals(uri, preview.rawUri)
+            assertEquals(preview, h.state.withWorkspaceCore(connected).pendingPairConfirmation)
+            assertNull(h.state.withWorkspaceCore(connected.copy(activeHost =
+                connected.activeHost!!.copy(accountId = "other"))).pendingPairConfirmation)
+            h.controller.cancelPendingPair()
+            assertFalse(h.controller.holdsStartup(h.state))
+            assertNull(h.state.withWorkspaceCore(connected).pendingPairConfirmation)
+            assertTrue(h.confirmedPairs.isEmpty())
+        }
+    }
+
     @Test fun waitingRoomLinkNeverCrossesProfilesOrSurvivesRevocation() {
         val target = "lingerx://room/shared"
         val boot = LingerUiState(nativeCoreActive = true, settingsScope = SettingsScopeDto(activeHost = connected.activeHost))
@@ -162,7 +185,11 @@ class DeepLinkSecurityControllerTest {
 
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
 
-        val controller = DeepLinkSecurityController(
+        private fun nativeConnectRoute() {
+            state = controller.connectionDestination(state)
+        }
+
+        val controller: DeepLinkSecurityController = DeepLinkSecurityController(
             scope = scope,
             currentState = { state },
             updateState = { transform -> state = transform(state) },
@@ -174,6 +201,7 @@ class DeepLinkSecurityControllerTest {
                         when (DeepLinkRoutes.resolve(url)) {
                             is DeepLinkDestination.Pair -> {
                                 corePendingPairUri = url
+                                nativeConnectRoute()
                                 ActionResponseDto(
                                     ok = true,
                                     data = buildJsonObject {

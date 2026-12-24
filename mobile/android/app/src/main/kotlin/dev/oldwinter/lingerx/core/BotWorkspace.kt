@@ -276,7 +276,8 @@ internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiSt
         roomsScope = RoomsScopeDto(), liveScope = LiveScopeDto(), libraryScope = LibraryScopeDto(),
         settingsScope = SettingsScopeDto(prefs = incoming.prefs, activeLocale = incoming.activeLocale),
         workItems = emptyList(), libraryDocs = emptyList(), activeRoomDetail = null, discovered = emptyList(),
-        pendingPairConfirmation = null, bannerError = null, lastCoreTransientError = null, pinProbe = null, pinProbeBusy = false,
+        pendingPairConfirmation = pendingPairConfirmation?.takeIf { sameVisitAfterHydration(next) },
+        bannerError = null, lastCoreTransientError = null, pinProbe = null, pinProbeBusy = false,
         activeVoiceSession = null, minimizedVoice = null, connectReturnRoute = null, toast = null, profile = null,
         route = if (route is AppRoute.Connect || route is AppRoute.Main) route else AppRoute.Main(),
     )

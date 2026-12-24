@@ -89,6 +89,7 @@ data class LingerUiState(
     internal val cachedActorId: String? = null,
     // Unannounced native owner changes remain quarantined until an explicit disconnect.
     internal val workspaceBlocked: Boolean = false,
+    internal val unverifiedStore: Boolean = false,
     internal val conflictingHost: HostProfileDto? = null,
     internal val verifyingHost: HostProfileDto? = null,
     val core: CoreScopeDto = CoreScopeDto(),
@@ -141,12 +142,15 @@ internal fun LingerUiState.chatFor(id: String): AppRoute.RoomChat? = when (route
 internal fun LingerUiState.acceptsPreparation(origin: LingerUiState, voice: AppRoute.Voice) =
     route === voice && activeVoiceSession == null && !core.biometricLocked && identityKey() == origin.identityKey()
 
+internal fun LingerUiState.canKeepVoiceSetup(roomId: String) =
+    (route as? AppRoute.Voice)?.roomId == roomId && !core.suspended && !core.demoMode &&
+        activeVoiceSession == null && minimizedVoice == null && canWriteRoom(roomId)
+
 // Only the installer handoff may keep its page while backgrounded. There
 // is no media lease here and a pass through the lock must always revoke it.
 internal fun LingerUiState.awaitingVoiceInstaller(pack: VoicePackUiState): Boolean {
     val voice = route as? AppRoute.Voice ?: return false
-    return !core.prefs.biometricLock && !core.biometricLocked && !core.demoMode &&
-        activeVoiceSession == null && minimizedVoice == null && canWriteRoom(voice.roomId) &&
+    return !core.prefs.biometricLock && canKeepVoiceSetup(voice.roomId) &&
         voice.roomId == pack.pendingRoomId && pack.phase in setOf(VoicePackPhase.PERMISSION_REQUIRED,
             VoicePackPhase.READY_TO_INSTALL, VoicePackPhase.INSTALLING, VoicePackPhase.READY)
 }

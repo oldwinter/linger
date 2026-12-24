@@ -23,6 +23,46 @@ class HostBoundaryTest {
         ActionResponseDto(ok = connected)
     }, { calls += "reset" }, { allowed }, { locked })
 
+    @Test fun relayRejectionOrUnauthorizedMeMustLeaveApprovalAndKeepTheReason() {
+        val relay = a.copy(mode = "relay", tenantId = "", accountId = null)
+        val pending = CoreScopeDto(phase = "connecting", activeHost = relay, relayPendingCode = "123456")
+        fun event(prev: LingerUiState, raw: CoreScopeDto) = checkNotNull(WorkspaceSnapshot(
+            SnapshotResponseDto(ok = true, rev = 9, data = mapOf(
+                "core" to CoreBridgeJson.encodeToJsonElement(CoreScopeDto.serializer(), raw))),
+            prev.identityKey()).merge(prev))
+        val start = LingerUiState(nativeCoreActive = true, route = AppRoute.Connect)
+        val waiting = event(start, pending)
+        assertTrue(waiting.restricted && waiting.awaitingRelayApproval)
+        val preMe = event(waiting, pending.copy(phase = "connected", relayPendingCode = ""))
+        assertTrue(preMe.restricted && !preMe.workspaceBlocked)
+        assertTrue(event(preMe, core(a)).canUseBotOperations())
+        for (held in listOf(preMe.copy(busy = true), preMe.copy(core = preMe.core.copy(suspended = true)),
+            preMe.copy(core = preMe.core.copy(biometricLocked = true)))) {
+            val sealed = event(held, core(a))
+            assertTrue(sealed.restricted && sealed.core.identity == null && !sealed.canUseBotOperations())
+        }
+        for ((phase, cause) in listOf("disconnected" to "Pairing declined", "disconnected" to "Pairing expired",
+            "expired" to "Session expired")) {
+            val failed = pending.copy(phase = phase, transientError = cause, relayPendingCode = "")
+            val result = connection.authenticate(CoreScopeDto(), true, { ActionResponseDto(ok = true) }, { failed }, { false })
+            assertFalse(result.ok)
+            assertEquals(cause, result.message)
+            assertEquals(listOf("host.disconnect", "reset"), calls)
+            calls.clear()
+            for (prev in listOf(waiting, preMe.copy(route = AppRoute.Main()), start.copy(busy = true))) {
+                val done = event(prev, failed)
+                assertFalse("$phase stayed restricted", done.restricted)
+                assertFalse(done.awaitingRelayApproval)
+                assertEquals(AppRoute.Connect, done.route)
+                assertEquals(phase, done.core.phase)
+                assertEquals(cause, done.bannerError)
+                assertNull(done.core.activeHost)
+                assertFalse(done.canUseBotOperations())
+                assertEquals(cause, event(done, failed).bannerError)
+            }
+        }
+    }
+
     @Test fun existingRelayMustKeepItsPendingApprovalUntilMeReturns() {
         val pins = mutableMapOf<String, String>()
         val owners = HostCacheOwners(pins::get) { k, v -> pins[k] = v; true }

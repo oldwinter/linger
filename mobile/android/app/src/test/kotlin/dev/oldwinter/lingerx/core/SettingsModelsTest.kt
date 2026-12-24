@@ -14,6 +14,24 @@ import org.junit.Test
 import java.io.File
 
 class SettingsModelsTest {
+    @Test fun failureAfterActiveUnpairDisconnectStillReleasesTheOldWorkspace() {
+        val host = HostProfileDto(id = "current")
+        var state = LingerUiState(nativeCoreActive = true, core = CoreScopeDto(activeHost = host))
+        val events = mutableListOf<String>()
+        val settings = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { state }, updateState = { state = it(state) },
+            refresh = { events += "refresh"; assertNull(state.core.activeHost) },
+            showMessage = { _, failure -> assertTrue(failure); events += "failure" }, strings = { "" },
+            dispatch = { type, _ -> events += type; ActionResponseDto(ok = false) },
+            onHostSwitched = { events += "reset"; state = state.afterNativeDisconnect() },
+            onSignedOut = { error("profile removal failed") },
+        )
+        settings.unpair(host)
+        assertEquals(listOf("host.unpair", "reset", "failure", "refresh"), events)
+        assertFalse(state.restricted)
+    }
+
     @Test
     fun changingTheActiveHostClosesVoiceBeforeConnectingAndReloadsTheEntireWorkspace() {
         val events = mutableListOf<String>()

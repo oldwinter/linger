@@ -92,6 +92,11 @@
     <string name="bot_checking_account">Connected. Checking your account before you can reply.</string>
     <string name="bot_account_unconfirmed">To protect your privacy, saved messages are hidden until we can confirm which account they belong to.</string>
     <string name="bot_hidden_title">Your messages are hidden</string>
+    <string name="bot_store_unverified">This phone has no reliable record of which account saved this history. Your drafts and unsent changes are still on this phone. You can use your original computer or connect to a different one.</string>
+    <string name="bot_connection_options">Back to connection options</string>
+    <string name="bot_voice_ready">Voice is ready</string>
+    <string name="bot_voice_start">Start call</string>
+    <string name="bot_voice_ready_body">Your microphone is off. Start the call when you’re ready.</string>
     <string name="bot_verifying_title">Checking your account</string>
     <string name="bot_verifying_body">Your conversations will open once your computer confirms your account. You can cancel and try again later.</string>
     <string name="bot_room_unconfirmed">You can reply once access to this conversation is confirmed.</string>
