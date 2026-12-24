@@ -26,6 +26,7 @@ import {
   buildMinimalNodeBuildEnv,
   buildMinimalProbeEnv,
   isSensitiveObjectKey,
+  LIVE_TEMP_PREFIX,
   parseLiveSmokeArgs,
   sanitizeReport,
   sanitizeText,
@@ -48,8 +49,13 @@ const scriptPath = path.join(
 );
 const tempDirs: string[] = [];
 
-const makeTempDir = (prefix: string): string => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+// tsx binds a Unix socket below both nested temp roots. A macOS TMPDIR
+// can already use most of the socket path limit before either is created.
+const signalTempRoot =
+  process.platform === "darwin" ? realpathSync("/tmp") : os.tmpdir();
+
+const makeTempDir = (prefix: string, parent = os.tmpdir()): string => {
+  const dir = mkdtempSync(path.join(parent, prefix));
   tempDirs.push(dir);
   return dir;
 };
@@ -236,8 +242,7 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
       {
         homeAliasPath: `${homeAlias}/.lingerx/secret`,
         homeCanonicalPath: `${canonicalHome}/.codex/auth.json`,
-        privateVarPath:
-          "/private/var/folders/xx/123456/T/linger-upgrade-resume-live-abc/state",
+        privateVarPath: `/private/var/folders/xx/123456/T/${LIVE_TEMP_PREFIX}abc/state`,
         tmpPath: "/tmp/linger-live-123/state",
         // Nested object with sensitive keys, deep arrays, and Error instance:
         nested: {
@@ -1006,9 +1011,9 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
 
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     it(`cleans up staged credentials, temp directories, and child processes with zero residue on ${signal}`, async () => {
-      const harnessRoot = makeTempDir(`linger-live-sig-${signal}-`);
+      const harnessRoot = makeTempDir(`lx-auth-${signal}-`, signalTempRoot);
       const fakeHome = path.join(harnessRoot, "fake-home");
-      const isolatedTmp = path.join(harnessRoot, "isolated-tmp");
+      const isolatedTmp = path.join(harnessRoot, "tmp");
       const fakeBinDir = path.join(harnessRoot, "fake-bins");
       const fakeCliDir = path.join(fakeBinDir, "cli");
       mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
@@ -1080,7 +1085,7 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
 
       const findStagedAuth = (): boolean => {
         for (const entry of readdirSync(isolatedTmp)) {
-          if (!entry.startsWith("linger-upgrade-resume-live-")) continue;
+          if (!entry.startsWith(LIVE_TEMP_PREFIX)) continue;
           const staged = path.join(
             isolatedTmp,
             entry,
@@ -1152,9 +1157,9 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
         return;
       }
 
-      const harnessRoot = makeTempDir(`linger-live-pg-sig-${signal}-`);
+      const harnessRoot = makeTempDir(`lx-pg-${signal}-`, signalTempRoot);
       const fakeHome = path.join(harnessRoot, "fake-home");
-      const isolatedTmp = path.join(harnessRoot, "isolated-tmp");
+      const isolatedTmp = path.join(harnessRoot, "tmp");
       const fakeBinDir = path.join(isolatedTmp, "prebuilt-fixtures");
       const fakeCliDir = path.join(fakeBinDir, "cli");
       mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });

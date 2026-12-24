@@ -63,6 +63,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+export const LIVE_TEMP_PREFIX = "lx-live-";
 const SUPPORTED_RUNTIMES = new Set(["antigravity", "codex"]);
 
 export function parseLiveSmokeArgs(argv) {
@@ -1377,9 +1378,7 @@ export async function main(argv = process.argv.slice(2)) {
       return 0;
     }
 
-    const tmpRoot = mkdtempSync(
-      path.join(os.tmpdir(), "linger-upgrade-resume-live-"),
-    );
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), LIVE_TEMP_PREFIX));
     tracker.tmpRoots.add(tmpRoot);
 
     const isolatedHomeRoot = path.join(tmpRoot, "home");
