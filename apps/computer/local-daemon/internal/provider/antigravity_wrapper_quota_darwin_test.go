@@ -135,8 +135,12 @@ exec "$TEST_AGY_HELPER" "$@"
 				NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
 					return fakeFailoverRuntime{onStart: func(_ context.Context, prompt string, run native.RunSpec) (*native.Run, error) {
 						calls++
-						if _, err := os.Stat(filepath.Join(ws.AntigravityAppDataDir(run.RuntimeHome), tc.login)); err != nil {
+						_, err := os.Stat(filepath.Join(ws.AntigravityAppDataDir(run.RuntimeHome), tc.login))
+						if os.IsNotExist(err) {
 							return finishedRun(native.Outcome{Status: "failed", Error: "Authentication required", FailureCode: "authentication_required"}), nil
+						}
+						if err != nil {
+							return nil, err
 						}
 						if prompt == "exhausted" {
 							return finishedRun(native.Outcome{Status: "failed", Error: "Individual quota reached. Resets in 49h."}), nil
