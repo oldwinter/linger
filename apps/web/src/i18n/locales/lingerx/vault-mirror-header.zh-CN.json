@@ -1,0 +1,7 @@
+{
+  "vaultMirrorHeader": {
+    "loadFailed": "无法加载镜像信息。",
+    "loading": "正在加载镜像信息…",
+    "pathUnavailable": "暂无可用的本地镜像文件夹。"
+  }
+}
