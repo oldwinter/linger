@@ -85,7 +85,7 @@ struct Probe {
     }
 
     func read(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
-        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.5
         while true {
             try validate(element)
             var value: CFTypeRef?
@@ -95,30 +95,20 @@ struct Probe {
                 return value
             }
             try ensureChildRunning("AX \(key)")
-            if result == .apiDisabled {
-                throw Stop.unverified("Accessibility became unavailable")
-            }
-            let transient =
-                result == .cannotComplete || result == .invalidUIElement || result == .noValue
-            if result == .noValue && key == "AXChildren" {
-                return nil
-            }
-            if retryableAttributes.contains(key) && transient {
-                try checkSession()
-                try ensureChildRunning("AX \(key)")
+            try checkSession()
+            switch classifyAXReadError(key, result: result, retryableAttributes: retryableAttributes) {
+            case .returnNil:
+                return value
+            case .reacquire(let reason):
+                throw RetryableAX.unverified(reason)
+            case .stopUnverified(let reason):
+                throw Stop.unverified(reason)
+            case .retrySameElement:
                 guard ProcessInfo.processInfo.systemUptime < deadline else {
-                    if result == .invalidUIElement {
-                        throw RetryableAX.unverified("AX \(key) element changed")
-                    }
-                    throw Stop.unverified("AX \(key) did not converge")
+                    throw RetryableAX.unverified("AX \(key) did not converge")
                 }
                 Thread.sleep(forTimeInterval: 0.04)
-                continue
             }
-            guard result == .attributeUnsupported || result == .noValue else {
-                throw Stop.unverified("AX \(key) read unavailable")
-            }
-            return value
         }
     }
 
@@ -208,20 +198,8 @@ struct Probe {
                     throw RetryableAX.failed("\(step) control focus")
                 }
                 if step == "initial" || step == "restored" {
-                    guard interrupted == 0 else { throw Stop.unverified("interrupted") }
                     let target = step == "initial" ? controls[0] : tabs[1]
-                    try validate(target)
-                    guard try read(target, "AXEnabled") as? Bool == true,
-                        interrupted == 0
-                    else { throw Stop.unverified("interrupted or disabled AX target") }
-                    let action = AXUIElementPerformAction(target, kAXPressAction as CFString)
-                    try ensureChildRunning("\(step) AXPress")
-                    if action == .apiDisabled {
-                        throw Stop.unverified("Accessibility became unavailable during AXPress")
-                    }
-                    guard action == .success else {
-                        throw Stop.failed("\(step) AXPress")
-                    }
+                    try performPress(step, pid: pid, target: target)
                 }
                 guard interrupted == 0 else { throw Stop.unverified("interrupted") }
                 try ensureChildRunning("\(step) acknowledgement")
@@ -244,6 +222,140 @@ struct Probe {
             }
         }
     }
+
+    func isTargetWindowAlive(_ pid: pid_t, target: AXUIElement) -> Bool {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(target, &owner) == .success, owner == pid else {
+            return false
+        }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &windowsRef) == .success,
+            let windows = windowsRef as? [AXUIElement], windows.count == 1
+        else {
+            return false
+        }
+        AXUIElementSetMessagingTimeout(windows[0], 0.25)
+        var titleRef: CFTypeRef?
+        let rawTitle =
+            AXUIElementCopyAttributeValue(windows[0], "AXTitle" as CFString, &titleRef) == .success
+            ? (titleRef as? String) : nil
+        let windowName: String?
+        if let rawTitle, !rawTitle.isEmpty {
+            windowName = rawTitle
+        } else {
+            var descRef: CFTypeRef?
+            windowName =
+                AXUIElementCopyAttributeValue(windows[0], "AXDescription" as CFString, &descRef)
+                == .success ? (descRef as? String) : nil
+        }
+        var mainRef: CFTypeRef?
+        let isMain =
+            AXUIElementCopyAttributeValue(windows[0], "AXMain" as CFString, &mainRef) == .success
+            ? (mainRef as? Bool) : nil
+        return windowName == root.lastPathComponent && isMain == true
+    }
+
+    func performPress(_ step: String, pid: pid_t, target: AXUIElement) throws {
+        guard interrupted == 0 else { throw Stop.unverified("interrupted") }
+        try checkSession()
+        try validate(target)
+        guard try read(target, "AXEnabled") as? Bool == true else {
+            throw Stop.unverified("disabled AX target")
+        }
+        guard interrupted == 0 else { throw Stop.unverified("interrupted") }
+        try checkSession()
+        try validate(target)
+        let action = AXUIElementPerformAction(target, kAXPressAction as CFString)
+        guard interrupted == 0 else { throw Stop.unverified("interrupted during \(step) AXPress") }
+        if action != .success {
+            let settleDeadline = ProcessInfo.processInfo.systemUptime + 0.15
+            while child.isRunning && ProcessInfo.processInfo.systemUptime < settleDeadline {
+                guard interrupted == 0 else {
+                    throw Stop.unverified("interrupted during \(step) AXPress")
+                }
+                Thread.sleep(forTimeInterval: 0.015)
+            }
+        }
+        try ensureChildRunning("\(step) AXPress")
+        try checkSession()
+        let windowAlive = action == .success ? true : isTargetWindowAlive(pid, target: target)
+        try classifyAXPressOutcome(
+            step,
+            action: action,
+            interrupted: interrupted != 0,
+            sessionTrusted: true,
+            windowAlive: windowAlive
+        )
+    }
+}
+
+enum AXReadDecision: Equatable {
+    case retrySameElement
+    case reacquire(String)
+    case returnNil
+    case stopUnverified(String)
+}
+
+func classifyAXReadError(
+    _ key: String,
+    result: AXError,
+    retryableAttributes: Set<String>
+) -> AXReadDecision {
+    switch result {
+    case .apiDisabled:
+        return .stopUnverified("Accessibility became unavailable")
+    case .invalidUIElement:
+        return .reacquire("AX \(key) element changed")
+    case .cannotComplete:
+        return .retrySameElement
+    case .noValue:
+        if key == "AXChildren" {
+            return .returnNil
+        }
+        if retryableAttributes.contains(key) {
+            return .retrySameElement
+        }
+        return .returnNil
+    case .attributeUnsupported:
+        return .returnNil
+    default:
+        return .stopUnverified("AX \(key) read unavailable")
+    }
+}
+
+func classifyAXPressOutcome(
+    _ step: String,
+    action: AXError,
+    interrupted: Bool,
+    sessionTrusted: Bool,
+    windowAlive: Bool
+) throws {
+    guard !interrupted else {
+        throw Stop.unverified("interrupted during \(step) AXPress")
+    }
+    guard sessionTrusted else {
+        throw Stop.unverified("GUI session or Accessibility trust lost during \(step) AXPress")
+    }
+    switch action {
+    case .success:
+        return
+    case .apiDisabled:
+        throw Stop.unverified("Accessibility became unavailable during \(step) AXPress")
+    case .invalidUIElement:
+        if windowAlive {
+            throw RetryableAX.unverified("\(step) AXPress target became stale (invalidUIElement)")
+        }
+        throw Stop.unverified("\(step) AXPress target lost with window (invalidUIElement)")
+    case .cannotComplete:
+        throw Stop.unverified("\(step) AXPress could not complete (cannotComplete)")
+    default:
+        guard windowAlive else {
+            throw Stop.unverified("\(step) AXPress interrupted by external window close")
+        }
+        throw Stop.failed("\(step) AXPress (\(action.rawValue))")
+    }
 }
 
 func classifyStoppedChild(
@@ -259,12 +371,16 @@ func classifyStoppedChild(
     throw Stop.unverified("\(context) child exited normally with status 2")
 }
 
-func waitForCommand(_ process: Process, _ context: String) throws {
+func waitForCommand(_ process: Process, _ context: String, timeout: TimeInterval = 30) throws {
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
     while process.isRunning {
         guard interrupted == 0 else {
-            process.terminate()
-            process.waitUntilExit()
+            _ = terminateUnownedChild(process)
             throw Stop.unverified("interrupted during \(context)")
+        }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            _ = terminateUnownedChild(process)
+            throw Stop.unverified("\(context) timed out")
         }
         Thread.sleep(forTimeInterval: 0.025)
     }
@@ -305,6 +421,57 @@ let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let apps = source.appendingPathComponent("../../../apps").standardizedFileURL
 var cleanupFailure: String?
 
+func recordCleanupFailure(_ detail: String) {
+    if let existing = cleanupFailure {
+        cleanupFailure = "\(existing); \(detail)"
+    } else {
+        cleanupFailure = detail
+    }
+}
+
+struct ExitPlan: Equatable {
+    let code: Int32
+    let lines: [String]
+}
+
+func resolveExitPlan(error: Error?, cleanupFailure: String?) -> ExitPlan {
+    if let error {
+        switch error {
+        case Stop.unverified(let reason):
+            if let cleanupFailure {
+                return ExitPlan(
+                    code: 1,
+                    lines: ["UNVERIFIED  \(reason)", "FAIL  \(cleanupFailure)"]
+                )
+            }
+            return ExitPlan(code: 2, lines: ["UNVERIFIED  \(reason)"])
+        case Stop.failed(let reason):
+            if let cleanupFailure, cleanupFailure != reason {
+                return ExitPlan(
+                    code: 1,
+                    lines: ["FAIL  \(reason)", "FAIL  \(cleanupFailure)"]
+                )
+            }
+            return ExitPlan(code: 1, lines: ["FAIL  \(reason)"])
+        default:
+            if let cleanupFailure {
+                return ExitPlan(
+                    code: 1,
+                    lines: [
+                        "UNVERIFIED  local process or file unavailable",
+                        "FAIL  \(cleanupFailure)",
+                    ]
+                )
+            }
+            return ExitPlan(code: 2, lines: ["UNVERIFIED  local process or file unavailable"])
+        }
+    }
+    if let cleanupFailure {
+        return ExitPlan(code: 1, lines: ["FAIL  \(cleanupFailure)"])
+    }
+    return ExitPlan(code: 0, lines: ["PASS  isolated Electron exited cleanly"])
+}
+
 func processGroupMembers(_ group: pid_t) -> [pid_t]? {
     let query = Process()
     query.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
@@ -326,32 +493,124 @@ func processGroupMembers(_ group: pid_t) -> [pid_t]? {
     return text.split(whereSeparator: { $0.isWhitespace }).compactMap { pid_t($0) }
 }
 
-func terminateProcessGroup(_ child: Process, owned: Bool) -> Bool {
+let processGroupLauncherScript = """
+    use strict;
+    use warnings;
+    use POSIX ();
+    my $ready = shift @ARGV;
+    die "missing ready path\\n" unless defined($ready) && length($ready);
+    $! = 0;
+    my $session = POSIX::setsid();
+    if (!defined($session) || $session == -1) {
+        $! = 0;
+        my $group = POSIX::setpgid(0, 0);
+        if (!defined($group) || $group == -1 || $! != 0) {
+            die "setpgid failed: $!\\n";
+        }
+    }
+    die "process group mismatch\\n" unless getpgrp(0) == $$;
+    my $tmp = "$ready.$$.tmp";
+    open(my $fh, ">", $tmp) or die "ready open: $!\\n";
+    print {$fh} "$$\\n" or die "ready write: $!\\n";
+    close($fh) or die "ready close: $!\\n";
+    rename($tmp, $ready) or die "ready rename: $!\\n";
+    exec @ARGV or die "exec failed: $!\\n";
+    """
+
+func waitForOwnedProcessGroup(
+    _ child: Process,
+    readyFile: URL,
+    timeout: TimeInterval = 5
+) throws -> Bool {
+    let pid = child.processIdentifier
+    guard pid > 1 else { return false }
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    func hasMatchingReadyMarker() -> Bool {
+        guard FileManager.default.fileExists(atPath: readyFile.path),
+            let marker = try? String(contentsOf: readyFile, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return false }
+        return pid_t(marker) == pid
+    }
+    while ProcessInfo.processInfo.systemUptime < deadline {
+        guard interrupted == 0 else {
+            throw Stop.unverified("interrupted during process group setup")
+        }
+        if hasMatchingReadyMarker() {
+            if getpgid(pid) == pid || !child.isRunning {
+                return true
+            }
+        } else if !child.isRunning {
+            return false
+        }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return hasMatchingReadyMarker() && (getpgid(pid) == pid || !child.isRunning)
+}
+
+@discardableResult
+func terminateUnownedChild(_ child: Process) -> Bool {
+    if child.isRunning {
+        child.terminate()
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while child.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if child.isRunning {
+            _ = kill(child.processIdentifier, SIGKILL)
+        }
+    }
+    child.waitUntilExit()
+    return !child.isRunning
+}
+
+func terminateProcessGroup(
+    _ child: Process,
+    owned: Bool,
+    queryMembers: (pid_t) -> [pid_t]? = processGroupMembers
+) -> Bool {
     let group = child.processIdentifier
-    guard owned else {
-        if child.isRunning { child.terminate() }
-        child.waitUntilExit()
+    guard owned, group > 1 else {
+        _ = terminateUnownedChild(child)
         return false
     }
-    guard var members = processGroupMembers(group) else { return false }
-    guard child.isRunning || !members.isEmpty else {
+    let initialMembers = queryMembers(group)
+    if let members = initialMembers, !child.isRunning && members.isEmpty {
         child.waitUntilExit()
         return true
     }
-    guard kill(-group, SIGTERM) == 0 || errno == ESRCH else { return false }
+    var signalFailed = false
+    if kill(-group, SIGTERM) != 0 && errno != ESRCH {
+        signalFailed = true
+        if child.isRunning { child.terminate() }
+    }
     for _ in 0..<40 {
-        guard let current = processGroupMembers(group) else { return false }
-        members = current
-        if !child.isRunning && members.isEmpty { break }
+        if let current = queryMembers(group) {
+            if !child.isRunning && current.isEmpty {
+                child.waitUntilExit()
+                return !signalFailed
+            }
+        } else if !child.isRunning {
+            break
+        }
         Thread.sleep(forTimeInterval: 0.05)
     }
-    guard !child.isRunning && members.isEmpty || kill(-group, SIGKILL) == 0 || errno == ESRCH
-    else { return false }
+    let finalBeforeKill = queryMembers(group)
+    let needsKill = child.isRunning || finalBeforeKill == nil || !(finalBeforeKill?.isEmpty ?? false)
+    if needsKill {
+        if kill(-group, SIGKILL) != 0 && errno != ESRCH {
+            signalFailed = true
+            if child.isRunning { _ = kill(group, SIGKILL) }
+        }
+    }
     child.waitUntilExit()
     for _ in 0..<20 {
-        guard let current = processGroupMembers(group) else { return false }
-        members = current
-        if members.isEmpty { return !child.isRunning }
+        guard let current = queryMembers(group) else {
+            return false
+        }
+        if current.isEmpty {
+            return !child.isRunning && !signalFailed
+        }
         Thread.sleep(forTimeInterval: 0.05)
     }
     return false
@@ -382,8 +641,7 @@ func run() throws {
     guard mkdir(root.path, 0o700) == 0 else { throw Stop.unverified("private directory unavailable") }
     defer {
         do { try files.removeItem(at: root) } catch {
-            print("FAIL  temporary cleanup")
-            cleanupFailure = cleanupFailure ?? "temporary cleanup"
+            recordCleanupFailure("temporary cleanup")
         }
     }
     let profile = root.appendingPathComponent("profile")
@@ -407,13 +665,15 @@ func run() throws {
     try build.run()
     try waitForCommand(build, "fixture bundle")
 
+    let readyFile = root.appendingPathComponent("pgid.ready")
     let child = Process()
     child.executableURL = launcher
     child.currentDirectoryURL = root
     child.environment = ["HOME": root.path, "CFFIXED_USER_HOME": root.path, "TMPDIR": root.path]
     child.arguments = [
-        "-MPOSIX", "-e",
-        "my $session = POSIX::setsid(); if ($session == -1) { my $group = POSIX::setpgid(0, 0); die $! if $group == -1; } exec @ARGV or die $!;",
+        "-e",
+        processGroupLauncherScript,
+        readyFile.path,
         binary.path,
         "--user-data-dir=\(profile.path)", "--enable-sandbox",
         "--force-renderer-accessibility=complete", "--disable-background-networking",
@@ -424,14 +684,30 @@ func run() throws {
     try checkSession()
     print("Local GUI + AX trusted  |  Electron \(version)  |  temporary profile")
     try child.run()
-    let processGroupOwned = getpgid(child.processIdentifier) == child.processIdentifier
+    var processGroupOwned = false
     defer {
-        if !terminateProcessGroup(child, owned: processGroupOwned) {
-            cleanupFailure = cleanupFailure ?? "owned process-group cleanup"
-            print("FAIL  owned process-group cleanup")
+        let owned =
+            processGroupOwned || getpgid(child.processIdentifier) == child.processIdentifier
+        if owned {
+            if !terminateProcessGroup(child, owned: true) {
+                recordCleanupFailure("owned process-group cleanup")
+            }
+        } else {
+            if !terminateUnownedChild(child) {
+                recordCleanupFailure("child process cleanup")
+            }
         }
     }
-    guard processGroupOwned else { throw Stop.unverified("owned process group unavailable") }
+    processGroupOwned = try waitForOwnedProcessGroup(child, readyFile: readyFile)
+    if !processGroupOwned {
+        if !child.isRunning && child.terminationReason == .uncaughtSignal {
+            try classifyStoppedChild(
+                "process group setup",
+                reason: child.terminationReason,
+                status: child.terminationStatus)
+        }
+        throw Stop.unverified("owned process group unavailable")
+    }
     let probe = Probe(child: child, binary: binary, root: root)
     try probe.check("initial", selected: 0)
     print("Renderer sandbox + child ownership verified  |  DOM + native AX")
@@ -454,46 +730,305 @@ func run() throws {
     try requireCleanShutdown(child)
 }
 
-do {
-    if CommandLine.arguments.dropFirst() == ["--self-test"] {
-        for test in [
-            { try preflight(console: false, trusted: true) },
-            { try preflight(console: true, trusted: false) },
-            { try requireOwner(pid: 41, actual: 42, running: true, executable: true) },
-            { try requireOwner(pid: 41, actual: 41, running: false, executable: true) },
-            { try requireOwner(pid: 41, actual: 41, running: true, executable: false) },
-        ] {
-            do {
-                try test()
-                throw Stop.failed("guard accepted unsafe input")
-            } catch Stop.unverified { continue }
-        }
-        var explicitExitWasUnverified = false
+func runSelfTests() throws {
+    var passed = 0
+    func expectUnverified(_ label: String, _ block: () throws -> Void) throws {
         do {
-            try classifyStoppedChild("normal", reason: .exit, status: 2)
-        } catch Stop.unverified { explicitExitWasUnverified = true }
-        guard explicitExitWasUnverified else {
-            throw Stop.failed("normal exit 2 was not unverified")
+            try block()
+            throw Stop.failed("\(label) did not classify as unverified")
+        } catch Stop.unverified {
+            passed += 1
         }
-        var signalWasFailed = false
+    }
+    func expectFailed(_ label: String, _ block: () throws -> Void) throws {
         do {
-            try classifyStoppedChild("signal", reason: .uncaughtSignal, status: 2)
-        } catch Stop.failed { signalWasFailed = true }
-        guard signalWasFailed else { throw Stop.failed("signal status 2 was unverified") }
-        print("Guard tests passed (7). Native AX NOT RUN.")
-    } else {
+            try block()
+            throw Stop.failed("\(label) did not classify as failed")
+        } catch Stop.failed {
+            passed += 1
+        }
+    }
+
+    func expectRetryableUnverified(_ label: String, _ block: () throws -> Void) throws {
+        do {
+            try block()
+            throw Stop.failed("\(label) did not classify as retryable unverified")
+        } catch RetryableAX.unverified {
+            passed += 1
+        }
+    }
+
+    try expectUnverified("no console") { try preflight(console: false, trusted: true) }
+    try expectUnverified("no trust") { try preflight(console: true, trusted: false) }
+    try expectUnverified("pid mismatch") {
+        try requireOwner(pid: 41, actual: 42, running: true, executable: true)
+    }
+    try expectUnverified("not running") {
+        try requireOwner(pid: 41, actual: 41, running: false, executable: true)
+    }
+    try expectUnverified("wrong executable") {
+        try requireOwner(pid: 41, actual: 41, running: true, executable: false)
+    }
+    try expectUnverified("normal exit 2") {
+        try classifyStoppedChild("normal", reason: .exit, status: 2)
+    }
+    try expectFailed("signal status 2") {
+        try classifyStoppedChild("signal", reason: .uncaughtSignal, status: 2)
+    }
+    try expectFailed("normal exit 0 mid-run") {
+        try classifyStoppedChild("normal", reason: .exit, status: 0)
+    }
+    try expectFailed("normal exit 1 mid-run") {
+        try classifyStoppedChild("normal", reason: .exit, status: 1)
+    }
+
+    // AX read classification across retryable and non-retryable attributes
+    let retryable: Set<String> = ["AXWindows", "AXChildren", "AXValue", "AXFocused"]
+    for attr in ["AXMain", "AXRole", "AXDOMIdentifier", "AXTitle", "AXDescription", "AXEnabled", "AXValue"] {
+        guard case .reacquire = classifyAXReadError(attr, result: .invalidUIElement, retryableAttributes: retryable)
+        else {
+            throw Stop.failed("stale invalidUIElement on \(attr) did not trigger reacquire")
+        }
+        guard classifyAXReadError(attr, result: .cannotComplete, retryableAttributes: retryable)
+            == .retrySameElement
+        else {
+            throw Stop.failed("cannotComplete on \(attr) did not retry")
+        }
+    }
+    guard classifyAXReadError("AXChildren", result: .noValue, retryableAttributes: retryable) == .returnNil,
+        classifyAXReadError("AXValue", result: .noValue, retryableAttributes: retryable) == .retrySameElement,
+        classifyAXReadError("AXTitle", result: .noValue, retryableAttributes: retryable) == .returnNil,
+        classifyAXReadError("AXDOMIdentifier", result: .attributeUnsupported, retryableAttributes: retryable) == .returnNil,
+        case .stopUnverified = classifyAXReadError("AXRole", result: .apiDisabled, retryableAttributes: retryable),
+        case .stopUnverified = classifyAXReadError("AXRole", result: .failure, retryableAttributes: retryable)
+    else {
+        throw Stop.failed("AX read error classification mismatch")
+    }
+    passed += 1
+
+    // AXPress classification regressions
+    try expectUnverified("AXPress interrupted") {
+        try classifyAXPressOutcome(
+            "initial", action: .success, interrupted: true, sessionTrusted: true, windowAlive: true)
+    }
+    try expectUnverified("AXPress session untrusted") {
+        try classifyAXPressOutcome(
+            "initial", action: .success, interrupted: false, sessionTrusted: false, windowAlive: true
+        )
+    }
+    try expectRetryableUnverified("AXPress stale invalidUIElement with live window") {
+        try classifyAXPressOutcome(
+            "initial", action: .invalidUIElement, interrupted: false, sessionTrusted: true,
+            windowAlive: true)
+    }
+    try expectUnverified("AXPress stale invalidUIElement with closed window") {
+        try classifyAXPressOutcome(
+            "initial", action: .invalidUIElement, interrupted: false, sessionTrusted: true,
+            windowAlive: false)
+    }
+    try expectUnverified("AXPress cannotComplete") {
+        try classifyAXPressOutcome(
+            "restored", action: .cannotComplete, interrupted: false, sessionTrusted: true,
+            windowAlive: true)
+    }
+    try expectUnverified("AXPress apiDisabled") {
+        try classifyAXPressOutcome(
+            "restored", action: .apiDisabled, interrupted: false, sessionTrusted: true,
+            windowAlive: true)
+    }
+    try expectUnverified("AXPress external window close race") {
+        try classifyAXPressOutcome(
+            "restored", action: .failure, interrupted: false, sessionTrusted: true,
+            windowAlive: false)
+    }
+    try expectFailed("AXPress real failure with live window") {
+        try classifyAXPressOutcome(
+            "restored", action: .actionUnsupported, interrupted: false, sessionTrusted: true,
+            windowAlive: true)
+    }
+    try classifyAXPressOutcome(
+        "initial", action: .success, interrupted: false, sessionTrusted: true, windowAlive: true)
+    passed += 1
+
+    // Top-level exit plan: cleanupFailure must never be masked by PASS, Stop.unverified or generic Error
+    enum DummyError: Error { case boom }
+    guard resolveExitPlan(error: nil, cleanupFailure: nil).code == 0,
+        resolveExitPlan(error: nil, cleanupFailure: "temporary cleanup").code == 1,
+        resolveExitPlan(error: Stop.unverified("interrupted"), cleanupFailure: nil).code == 2,
+        resolveExitPlan(
+            error: Stop.unverified("interrupted"),
+            cleanupFailure: "owned process-group cleanup"
+        ) == ExitPlan(code: 1, lines: ["UNVERIFIED  interrupted", "FAIL  owned process-group cleanup"]),
+        resolveExitPlan(
+            error: DummyError.boom,
+            cleanupFailure: "temporary cleanup"
+        ) == ExitPlan(
+            code: 1,
+            lines: ["UNVERIFIED  local process or file unavailable", "FAIL  temporary cleanup"]
+        ),
+        resolveExitPlan(error: DummyError.boom, cleanupFailure: nil).code == 2,
+        resolveExitPlan(error: Stop.failed("check"), cleanupFailure: "temporary cleanup").code == 1
+    else {
+        throw Stop.failed("cleanupFailure exit-plan precedence regression")
+    }
+    passed += 1
+
+    // Perl POSIX::setpgid undef/errno and process-group synchronization regressions
+    let tempDir = URL(fileURLWithPath: "/private/tmp/lingerx-tabs-selftest-\(UUID().uuidString)")
+    guard mkdir(tempDir.path, 0o700) == 0 else {
+        throw Stop.unverified("self-test private directory unavailable")
+    }
+    defer { try? files.removeItem(at: tempDir) }
+
+    // 1) setpgid returning undef + EPERM must abort before ready marker or exec
+    let failReady = tempDir.appendingPathComponent("fail.ready")
+    let failSentinel = tempDir.appendingPathComponent("must-not-run")
+    let failLauncher = Process()
+    failLauncher.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+    failLauncher.arguments = [
+        "-MPOSIX",
+        "-e",
+        "no warnings 'redefine'; *POSIX::setsid = sub { $! = 1; return -1; }; *POSIX::setpgid = sub { $! = 1; return undef; };",
+        "-e",
+        processGroupLauncherScript,
+        failReady.path,
+        "/usr/bin/touch",
+        failSentinel.path,
+    ]
+    failLauncher.standardOutput = FileHandle.nullDevice
+    failLauncher.standardError = FileHandle.nullDevice
+    try failLauncher.run()
+    let failOwned = try waitForOwnedProcessGroup(failLauncher, readyFile: failReady, timeout: 3)
+    failLauncher.waitUntilExit()
+    guard !failOwned,
+        failLauncher.terminationReason == .exit,
+        failLauncher.terminationStatus != 0,
+        !files.fileExists(atPath: failReady.path),
+        !files.fileExists(atPath: failSentinel.path)
+    else {
+        throw Stop.failed("Perl setpgid undef/errno failure was not caught")
+    }
+    passed += 1
+
+    // 2) Fallback POSIX::setpgid(0, 0) success synchronizes owned process group and cleans up
+    let fallbackReady = tempDir.appendingPathComponent("fallback.ready")
+    let fallbackChild = Process()
+    fallbackChild.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+    fallbackChild.arguments = [
+        "-MPOSIX",
+        "-e",
+        "no warnings 'redefine'; *POSIX::setsid = sub { $! = 1; return -1; };",
+        "-e",
+        processGroupLauncherScript,
+        fallbackReady.path,
+        "/bin/sleep",
+        "10",
+    ]
+    fallbackChild.standardOutput = FileHandle.nullDevice
+    fallbackChild.standardError = FileHandle.nullDevice
+    try fallbackChild.run()
+    var fallbackOwned = false
+    defer { _ = terminateProcessGroup(fallbackChild, owned: fallbackOwned) }
+    fallbackOwned = try waitForOwnedProcessGroup(
+        fallbackChild, readyFile: fallbackReady, timeout: 3)
+    guard fallbackOwned,
+        getpgid(fallbackChild.processIdentifier) == fallbackChild.processIdentifier,
+        terminateProcessGroup(fallbackChild, owned: true)
+    else {
+        throw Stop.failed("Perl setpgid fallback process-group sync failed")
+    }
+    passed += 1
+
+    // 3) Standard setsid launcher synchronizes owned process group and cleans up
+    let syncReady = tempDir.appendingPathComponent("sync.ready")
+    let syncChild = Process()
+    syncChild.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+    syncChild.arguments = [
+        "-e",
+        processGroupLauncherScript,
+        syncReady.path,
+        "/bin/sleep",
+        "10",
+    ]
+    syncChild.standardOutput = FileHandle.nullDevice
+    syncChild.standardError = FileHandle.nullDevice
+    try syncChild.run()
+    var syncOwned = false
+    defer { _ = terminateProcessGroup(syncChild, owned: syncOwned) }
+    syncOwned = try waitForOwnedProcessGroup(syncChild, readyFile: syncReady, timeout: 3)
+    guard syncOwned,
+        getpgid(syncChild.processIdentifier) == syncChild.processIdentifier,
+        terminateProcessGroup(syncChild, owned: true)
+    else {
+        throw Stop.failed("Perl setsid process-group sync failed")
+    }
+    passed += 1
+
+    // 4) Owned process-group cleanup still kills live processes even when pgrep returns nil
+    let nilQueryReady = tempDir.appendingPathComponent("nilquery.ready")
+    let nilQueryChild = Process()
+    nilQueryChild.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+    nilQueryChild.arguments = [
+        "-e",
+        processGroupLauncherScript,
+        nilQueryReady.path,
+        "/bin/sleep",
+        "10",
+    ]
+    nilQueryChild.standardOutput = FileHandle.nullDevice
+    nilQueryChild.standardError = FileHandle.nullDevice
+    try nilQueryChild.run()
+    var nilQueryOwned = false
+    defer { _ = terminateProcessGroup(nilQueryChild, owned: nilQueryOwned) }
+    nilQueryOwned = try waitForOwnedProcessGroup(
+        nilQueryChild, readyFile: nilQueryReady, timeout: 3)
+    guard nilQueryOwned else {
+        throw Stop.failed("nil-query cleanup test process group failed to start")
+    }
+    let nilQueryVerified = terminateProcessGroup(
+        nilQueryChild, owned: true, queryMembers: { _ in nil })
+    guard !nilQueryVerified,
+        !nilQueryChild.isRunning,
+        processGroupMembers(nilQueryChild.processIdentifier) == []
+    else {
+        throw Stop.failed("owned process-group cleanup failed to kill processes when pgrep was nil")
+    }
+    passed += 1
+
+    // 5) Unowned cleanup (owned == false) still terminates live child via SIGTERM/SIGKILL
+    let unownedChild = Process()
+    unownedChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    unownedChild.arguments = ["10"]
+    unownedChild.standardOutput = FileHandle.nullDevice
+    unownedChild.standardError = FileHandle.nullDevice
+    try unownedChild.run()
+    defer { _ = terminateUnownedChild(unownedChild) }
+    let unownedVerified = terminateProcessGroup(unownedChild, owned: false)
+    guard !unownedVerified, !unownedChild.isRunning else {
+        throw Stop.failed("unowned cleanup failed to stop live child")
+    }
+    passed += 1
+
+    print("Guard tests passed (\(passed)). Native AX NOT RUN.")
+}
+
+if CommandLine.arguments.dropFirst() == ["--self-test"] {
+    do {
+        try runSelfTests()
+    } catch {
+        let plan = resolveExitPlan(error: error, cleanupFailure: nil)
+        for line in plan.lines { print(line) }
+        exit(plan.code)
+    }
+} else {
+    var runError: Error?
+    do {
         guard CommandLine.arguments.count == 1 else { throw Stop.unverified("unexpected arguments") }
         try run()
-        if let cleanupFailure { throw Stop.failed(cleanupFailure) }
-        print("PASS  isolated Electron exited cleanly")
+    } catch {
+        runError = error
     }
-} catch Stop.unverified(let reason) {
-    print("UNVERIFIED  \(reason)")
-    exit(2)
-} catch Stop.failed(let reason) {
-    print("FAIL  \(reason)")
-    exit(1)
-} catch {
-    print("UNVERIFIED  local process or file unavailable")
-    exit(2)
+    let plan = resolveExitPlan(error: runError, cleanupFailure: cleanupFailure)
+    for line in plan.lines { print(line) }
+    exit(plan.code)
 }
