@@ -147,6 +147,7 @@ export function useComposerTextarea({
   });
   useComposerTextareaLayout(
     body,
+    bodyRef,
     textareaRef,
     pendingCaretRef,
     highlightContentRef,
@@ -167,6 +168,7 @@ export function syncComposerHighlightScroll(
 
 function useComposerTextareaLayout(
   body: string,
+  bodyRef: RefObject<string>,
   textareaRef: RefObject<HTMLTextAreaElement | null>,
   pendingCaretRef: RefObject<number | null>,
   highlightContentRef: RefObject<HTMLDivElement | null>,
@@ -199,7 +201,8 @@ function useComposerTextareaLayout(
       textareaRef.current,
       highlightContentRef.current,
     );
-    if (pendingCaretRef.current !== null) {
+    // A mount-time insertion can already target the next render's draft.
+    if (pendingCaretRef.current !== null && body === bodyRef.current) {
       textareaRef.current?.setSelectionRange(
         pendingCaretRef.current,
         pendingCaretRef.current,
@@ -209,6 +212,7 @@ function useComposerTextareaLayout(
     }
   }, [
     body,
+    bodyRef,
     customHeight,
     highlightContentRef,
     pendingCaretRef,

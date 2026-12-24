@@ -843,6 +843,13 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "A computer address alone could mix up messages and files when two accounts used the same computer.",
   node_mobile_workspace_v014_after:
     "Attachments and screenshots stay with their workspace. Late results from the previous workspace cannot update the one you switched to.",
+  node_local_model_metrics_v014_title: "Check local model performance",
+  node_local_model_metrics_v014_summary:
+    "See average generation speed in Settings and check how long a reply took to start.",
+  node_local_model_metrics_v014_before:
+    "When a reply felt slow, it was hard to tell how much time passed before the first word appeared.",
+  node_local_model_metrics_v014_after:
+    "If your bot uses a managed local Pi model, open Request metrics on a completed reply. If a matching request is available, you can see the time to first token.",
 });
 
 const nodeMessages: Record<string, Message<string>> = {

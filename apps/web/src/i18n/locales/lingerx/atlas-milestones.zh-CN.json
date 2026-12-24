@@ -47,6 +47,10 @@
     "node_mobile_workspace_v014_title": "手机按工作区分开保存",
     "node_mobile_workspace_v014_summary": "切换电脑或账号后，手机会先核对工作区，再读取缓存或发送待发消息。",
     "node_mobile_workspace_v014_before": "两个账号连接同一台电脑时，只看连接地址可能分不清消息和文件属于谁。",
-    "node_mobile_workspace_v014_after": "附件和截图跟着原工作区。切换后，之前发出的请求即使晚些返回，也不能改写当前工作区的内容。"
+    "node_mobile_workspace_v014_after": "附件和截图跟着原工作区。切换后，之前发出的请求即使晚些返回，也不能改写当前工作区的内容。",
+    "node_local_model_metrics_v014_title": "查看本地模型表现",
+    "node_local_model_metrics_v014_summary": "在设置里查看平均生成速度，也能查看单条回复的首字响应时间。",
+    "node_local_model_metrics_v014_before": "回复慢时，很难判断光是等第一个字就花了多久。",
+    "node_local_model_metrics_v014_after": "如果你的助手使用托管的本地 Pi 模型，在它回复完毕后打开「单次请求数值」。有对应的请求记录时，就能看到首字响应时间。"
   }
 }

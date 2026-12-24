@@ -1528,7 +1528,7 @@ export function RoomChatComposerSection({
               : t(composerMessages.messageThisRoom)
         }
         recentSkillKeys={recentSkillKeys}
-        ref={interactions.composerRef}
+        ref={interactions.attachComposer}
         resolveDocumentLink={(link) => resolveRoomDocumentLink(data, link)}
         selectedContextMessages={interactions.selectedContextMessages}
         skillOptions={combinedSkillOptions}

@@ -17,6 +17,7 @@ import type {
   TeamHubMessagePage,
 } from "@/features/teamhub/teamhub-types";
 
+import { writeRoomComposerDraft } from "../room-drafts";
 import { roomMessagesQueryKey } from "../room-queries";
 
 import { browserRoomMessageOutbox } from "./room-message-outbox";
@@ -89,7 +90,9 @@ describe("Room Chat", () => {
         name: "Reply to message",
       }),
     );
-    const selectedContext = screen.getByLabelText("Selected reply context");
+    const selectedContext = await screen.findByLabelText(
+      "Selected reply context",
+    );
     expect(selectedContext).toHaveTextContent(
       "This exact Message published the selected File.",
     );
@@ -343,9 +346,9 @@ describe("Room Chat", () => {
     fireEvent.click(
       within(mayaMessage!).getByRole("button", { name: "Maya Chen" }),
     );
-    expect(screen.getByRole("textbox", { name: "Message Room" })).toHaveValue(
-      "@Maya Chen ",
-    );
+    expect(
+      await screen.findByRole("textbox", { name: "Message Room" }),
+    ).toHaveValue("@Maya Chen ");
     expect(router.state.location.search).toBe("");
 
     const avatar = within(mayaMessage!).getByRole("img", {
@@ -389,6 +392,36 @@ describe("Room Chat", () => {
       ),
     );
     expect(router.state.location.search).toBe("");
+  });
+
+  it("inserts an author mention once without replacing a saved draft", async () => {
+    writeRoomComposerDraft(
+      {
+        accountId: "account-jenny",
+        tenantId: "tenant-northstar",
+        roomId: "room-all",
+      },
+      {
+        body: "Draft for review",
+        documentContexts: [],
+        documentReferences: [],
+        mentions: [],
+        skillReferences: [],
+      },
+    );
+    await renderRoomChat(createTestTeamHubRuntime(), testQueryClient());
+    const message = await screen.findByText(/I moved the launch notes/);
+    fireEvent.click(
+      within(message.closest("article")!).getByRole("button", {
+        name: "Maya Chen",
+      }),
+    );
+    const editor = await screen.findByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    expect(editor.value).toContain("Draft for review");
+    expect(editor.value.match(/@Maya Chen/g)).toHaveLength(1);
+    cleanup();
   });
 
   it("keeps local Thread inspection available in live mode", async () => {

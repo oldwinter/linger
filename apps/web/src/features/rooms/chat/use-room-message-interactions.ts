@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type {
   TeamHubActorRef,
@@ -35,6 +35,7 @@ function sameMessageList(
 
 export function useRoomMessageInteractions(input: {
   accountId?: string;
+  canCompose: boolean;
   currentActorId?: string;
   mentionOptions: TeamHubActorRef[];
   roomId: string;
@@ -42,7 +43,26 @@ export function useRoomMessageInteractions(input: {
   threadId?: string;
 }) {
   const composerRef = useRef<MessageComposerHandle>(null);
+  const pendingMentions = useRef<TeamHubActorRef[]>([]);
+  const activeScope = useRef<string | null>(null);
+  const { canCompose } = input;
   const scopeKey = `${input.accountId ?? ""}\u0000${input.tenantId}\u0000${input.roomId}\u0000${input.threadId ?? ""}`;
+  useLayoutEffect(() => {
+    activeScope.current = canCompose ? scopeKey : null;
+    const pending = pendingMentions.current;
+    return () => {
+      activeScope.current = null;
+      pending.length = 0;
+    };
+  }, [scopeKey, canCompose]);
+  const attachComposer = useCallback((handle: MessageComposerHandle | null) => {
+    composerRef.current = handle;
+    if (!handle) return;
+    // Drain once, even if StrictMode immediately reattaches the same handle.
+    for (const actor of pendingMentions.current.splice(0)) {
+      handle.insertMention(actor);
+    }
+  }, []);
   const draftScope = useMemo<RoomDraftScope | undefined>(
     () =>
       input.accountId
@@ -107,13 +127,21 @@ export function useRoomMessageInteractions(input: {
       }
     }
 
+    // The timeline can be interactive before the lazy composer mounts.
+    function mentionAuthor(actor: TeamHubActorRef) {
+      if (!canCompose || activeScope.current !== scopeKey) return;
+      if (composerRef.current) composerRef.current.insertMention(actor);
+      else pendingMentions.current.push(actor);
+    }
+
     function replyToMessage(message: TeamHubMessage) {
+      if (!canCompose || activeScope.current !== scopeKey) return;
       updateContextSelection(() => [message]);
       if (
         input.mentionOptions.some((actor) => actor.id === message.author.id) &&
         message.author.id !== input.currentActorId
       ) {
-        composerRef.current?.insertMention(message.author);
+        mentionAuthor(message.author);
       } else {
         composerRef.current?.focus();
       }
@@ -132,8 +160,7 @@ export function useRoomMessageInteractions(input: {
         }),
       composerRef,
       holdReply,
-      mentionAuthor: (actor: TeamHubActorRef) =>
-        composerRef.current?.insertMention(actor),
+      mentionAuthor,
       removeContext: (messageId: string) =>
         updateContextSelection((current) =>
           current.filter((message) => message.id !== messageId),
@@ -142,6 +169,12 @@ export function useRoomMessageInteractions(input: {
       stageQuoteReply: (reply: StagedQuoteReply) =>
         composerRef.current?.stageQuoteReply(reply),
     };
-  }, [draftScope, scopeKey, input.currentActorId, input.mentionOptions]);
-  return { ...actions, selectedContextMessages };
+  }, [
+    canCompose,
+    draftScope,
+    scopeKey,
+    input.currentActorId,
+    input.mentionOptions,
+  ]);
+  return { ...actions, attachComposer, selectedContextMessages };
 }

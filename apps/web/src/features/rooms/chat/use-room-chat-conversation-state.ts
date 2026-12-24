@@ -47,6 +47,10 @@ import {
   useRoomConversation,
 } from "./use-room-conversation";
 import { useRoomMessageInteractions } from "./use-room-message-interactions";
+import {
+  directPeerCanCompose,
+  projectDirectPeerState,
+} from "./room-composer-dock";
 import { useUnansweredFollowUp } from "./use-unanswered-follow-up";
 import { useAnotherMeOnboarding } from "./use-another-me-onboarding";
 import { useRoomTimelineScroll } from "./use-room-timeline-scroll";
@@ -171,8 +175,19 @@ export function useRoomChatConversationState({
       skillManifests.data ?? EMPTY_SKILL_MANIFESTS,
       tenantId,
     );
+  const directPeerState = projectDirectPeerState(
+    room,
+    agentDirectory.data?.items,
+    agentAvailability.data?.items,
+  );
   const interactions = useRoomMessageInteractions({
     accountId: identity.account.id,
+    canCompose:
+      !room.channel &&
+      !room.archived_at &&
+      !room.direct_peer_archived &&
+      room.participation !== "left" &&
+      directPeerCanCompose(directPeerState),
     currentActorId,
     mentionOptions,
     roomId,
@@ -653,6 +668,7 @@ export function useRoomChatConversationState({
     currentActor,
     currentActorId,
     delivery,
+    directPeerState,
     directRoomWorkItems,
     dock,
     dockVisible,

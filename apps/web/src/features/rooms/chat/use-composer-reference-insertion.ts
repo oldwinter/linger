@@ -233,9 +233,12 @@ export function useComposerReferenceInsertion({
     options?: { focus?: boolean },
   ) {
     const textarea = textareaRef.current;
-    const cursor = textarea?.selectionStart ?? body.length;
-    const before = body.slice(0, cursor);
-    const after = body.slice(textarea?.selectionEnd ?? cursor);
+    // Several early clicks may arrive in one commit, before the DOM catches up.
+    const current = bodyRef.current;
+    const pending = current === body ? null : pendingCaretRef.current;
+    const cursor = pending ?? textarea?.selectionStart ?? current.length;
+    const before = current.slice(0, cursor);
+    const after = current.slice(pending ?? textarea?.selectionEnd ?? cursor);
     const prefix = before.length > 0 && !/\s$/.test(before) ? " " : "";
     const suffix = after.length === 0 || !/^\s/.test(after) ? " " : "";
     const token = resolveInsertionMentionToken(actor);
