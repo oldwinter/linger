@@ -144,6 +144,9 @@ describe("local-queue-storage", () => {
       window.localStorage.setItem(LOCAL_QUEUE_OWNER_KEY, owner);
       window.localStorage.setItem(key, record);
       expect(getLocalQueueSnapshot(SCOPE_MAIN).items).toEqual([]);
+      expect(
+        reconcileLocalQueueOwner(SCOPE_MAIN.accountId, SCOPE_MAIN.tenantId),
+      ).toBe(false);
       expect(enqueueLocalQueueItem(SCOPE_MAIN, { body: "Stale" }).ok).toBe(
         false,
       );

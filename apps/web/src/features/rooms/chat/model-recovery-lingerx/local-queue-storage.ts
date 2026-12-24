@@ -496,12 +496,13 @@ function reconcileLocalQueueOwnerInternal(
     }
   }
 
-  // A stale tab must not claim the other tab's owner. Conversely, when we
-  // follow its switch, the new owner's persisted queues are already correct.
+  // A cold render must leave the foreign owner untouched until the mount
+  // effect confirms the switch. A warm tab must never reclaim it on remount.
+  if (status === "foreign" && options.passive) return false;
   const reset =
     switching ||
     status === "corrupt" ||
-    (status === "foreign" && !activeMemoryOwner && !options.passive);
+    (status === "foreign" && !activeMemoryOwner);
   if (reset) {
     bumpLocalQueueAuthEpoch();
     clearMemoryStateOnly(false);
