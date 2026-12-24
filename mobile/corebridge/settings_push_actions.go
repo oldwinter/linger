@@ -27,11 +27,19 @@ type SettingsLiveActivityGrantResultDTO struct {
 	Demo                    bool                 `json:"demo,omitempty"`
 }
 
-func (r *Runtime) handleSettingsPushGet() (any, string, error) {
+func (r *Runtime) handleSettingsPushGet(ctx context.Context) (any, string, error) {
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).getPushState(), "", nil
 	}
-	return r.buildSettingsPushStateDTO(), "", nil
+	session := r.store.SessionFor(ctx)
+	if ctx.Err() != nil {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
+	dto := r.buildSettingsPushStateDTO()
+	if r.store.SessionFor(ctx).Generation != session.Generation {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
+	return dto, "", nil
 }
 
 func (r *Runtime) handlePushConfigure(ctx context.Context, payload json.RawMessage) (any, string, error) {
@@ -74,22 +82,36 @@ func (r *Runtime) handlePushConfigure(ctx context.Context, payload json.RawMessa
 		return nil, "BIOMETRIC_LOCKED", errors.New("corebridge: push configuration blocked while app is biometric locked")
 	}
 
+	session := r.store.SessionFor(ctx)
+	if ctx.Err() != nil {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
 	hostID := strings.TrimSpace(p.HostID)
+	snap := r.store.Snapshot()
 	if hostID == "" {
-		if ah := r.store.Snapshot().ActiveHost; ah != nil {
+		if ah := snap.ActiveHost; ah != nil {
 			hostID = ah.ID
 		}
+	} else if session.Generation != 0 && snap.ActiveHost != nil && snap.ActiveHost.ID != hostID {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
 	}
 	if hostID == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before configuring push notifications")
 	}
 
 	_, err := r.store.ConfigureHostPush(ctx, hostID, p.Enabled, replies, decisions, p.WhenActive, serviceURL, manualToken)
+	if errors.Is(err, context.Canceled) || r.store.SessionFor(ctx).Generation != session.Generation {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
 	r.coalescer.MarkDirty("core", "hosts", "settings")
 	if err != nil {
 		return nil, "", errors.New(pushbridge.PresentError(err))
 	}
-	return r.buildSettingsPushStateDTO(), "", nil
+	dto := r.buildSettingsPushStateDTO()
+	if r.store.SessionFor(ctx).Generation != session.Generation {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
+	return dto, "", nil
 }
 
 func isValidLiveActivityTokenKindArg(tokenKind string) bool {
@@ -136,11 +158,18 @@ func (r *Runtime) handlePushSyncLiveActivityGrant(ctx context.Context, payload j
 		return nil, "BIOMETRIC_LOCKED", errors.New("corebridge: Live Activity grant sync blocked while app is biometric locked")
 	}
 
-	if r.store.SessionFor(ctx).Client == nil {
+	session := r.store.SessionFor(ctx)
+	if ctx.Err() != nil {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
+	if session.Client == nil || session.Scope == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before syncing Live Activity grants")
 	}
 
 	grantResp, err := r.store.SyncLiveActivityGrant(ctx, tokenKind, parsed.Canonical, activityID, p.HandoffEnabled)
+	if errors.Is(err, context.Canceled) || r.store.SessionFor(ctx).Generation != session.Generation {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
 	r.coalescer.MarkDirty("core", "hosts", "settings")
 	if err != nil {
 		code := ""
@@ -151,6 +180,9 @@ func (r *Runtime) handlePushSyncLiveActivityGrant(ctx context.Context, payload j
 	}
 
 	stateDTO := r.buildSettingsPushStateDTO()
+	if r.store.SessionFor(ctx).Generation != session.Generation {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
 	return SettingsLiveActivityGrantResultDTO{
 		Synced:                  true,
 		TokenKind:               tokenKind,
@@ -187,16 +219,29 @@ func (r *Runtime) handlePushClearLiveActivityGrant(ctx context.Context, payload 
 		return nil, "BIOMETRIC_LOCKED", errors.New("corebridge: Live Activity grant clear blocked while app is biometric locked")
 	}
 
-	if r.store.SessionFor(ctx).Client == nil {
+	session := r.store.SessionFor(ctx)
+	if ctx.Err() != nil {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
+	if session.Client == nil || session.Scope == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before clearing Live Activity grants")
 	}
 
 	if err := r.store.ClearLiveActivityGrant(ctx, tokenKind); err != nil {
+		if errors.Is(err, context.Canceled) || r.store.SessionFor(ctx).Generation != session.Generation {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
+		}
 		return nil, "", errors.New(pushbridge.PresentError(err))
+	}
+	if r.store.SessionFor(ctx).Generation != session.Generation {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
 	}
 	r.coalescer.MarkDirty("core", "hosts", "settings")
 
 	stateDTO := r.buildSettingsPushStateDTO()
+	if r.store.SessionFor(ctx).Generation != session.Generation {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
+	}
 	return SettingsLiveActivityGrantResultDTO{
 		Cleared:                 true,
 		TokenKind:               tokenKind,

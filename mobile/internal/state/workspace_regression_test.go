@@ -496,3 +496,296 @@ func TestRoomOrganizationBiometricLockAndNoHostDemoCompatibility(t *testing.T) {
 		t.Fatalf("expected unscoped demo org after UnpairHost, got %+v", got)
 	}
 }
+
+type recordingAndroidProgressNotifier struct {
+	mu      sync.Mutex
+	shown   []pushbridge.AndroidProgressNotification
+	cancels []string
+}
+
+func (r *recordingAndroidProgressNotifier) ShowOrUpdate(n pushbridge.AndroidProgressNotification) error {
+	r.mu.Lock()
+	r.shown = append(r.shown, n)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *recordingAndroidProgressNotifier) Cancel(hostID string) error {
+	r.mu.Lock()
+	r.cancels = append(r.cancels, hostID)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *recordingAndroidProgressNotifier) counts() (shown, cancels int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.shown), len(r.cancels)
+}
+
+func TestAndroidProgressNotifierLiveActivityGatesStaleLockedAndRevoked(t *testing.T) {
+	srvA, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer A: %v", err)
+	}
+	defer srvA.Close()
+	srvA.HostID = "host_la_a"
+	srvA.HostName = "Host LA A"
+	srvA.SeedAllFixtures()
+
+	srvB, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer B: %v", err)
+	}
+	defer srvB.Close()
+	srvB.HostID = "host_la_b"
+	srvB.HostName = "Host LA B"
+	srvB.SeedAllFixtures()
+
+	var revokeB atomic.Bool
+	srvB.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if revokeB.Load() && r.URL.Path == "/v0/me" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return true
+		}
+		return false
+	})
+
+	const relayHostIDA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const relayHostIDB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	hostA := config.HostProfile{
+		ID:             "host_la_a",
+		Name:           "Host LA A",
+		Mode:           config.HostModeCompanion,
+		PrimaryURL:     srvA.URL,
+		TLS:            true,
+		TLSFingerprint: srvA.Fingerprint,
+		RelayHostID:    relayHostIDA,
+		AddedAt:        time.Unix(100, 0).UTC(),
+	}
+	hostB := config.HostProfile{
+		ID:             "host_la_b",
+		Name:           "Host LA B",
+		Mode:           config.HostModeCompanion,
+		PrimaryURL:     srvB.URL,
+		TLS:            true,
+		TLSFingerprint: srvB.Fingerprint,
+		RelayHostID:    relayHostIDB,
+		AddedAt:        time.Unix(200, 0).UTC(),
+	}
+	_ = cfgStore.UpsertHost(hostA)
+	_ = cfgStore.SaveSecret(hostA.ID, srvA.ValidToken)
+	_ = cfgStore.UpsertHost(hostB)
+	_ = cfgStore.SaveSecret(hostB.ID, srvB.ValidToken)
+
+	prov := &fakePushProvider{}
+	notifier := &recordingAndroidProgressNotifier{}
+	store := state.NewAppStore(state.Options{
+		ConfigStore:             cfgStore,
+		DataDir:                 t.TempDir(),
+		PushProvider:            prov,
+		AndroidProgressNotifier: notifier,
+	})
+	defer store.Close()
+	store.StartPushBridge()
+
+	emitLiveActivity := func(hostID string, ts int64, label string) {
+		raw, _ := json.Marshal(map[string]any{
+			"kind":                pushbridge.KindLiveActivity,
+			"event":               pushbridge.LiveActivityEventStart,
+			"timestamp":           ts,
+			"host_id":             hostID,
+			"room_id":             "room_ops",
+			"active_count":        1,
+			"primary_agent_label": label,
+			"state":               "working",
+			"risk_tier":           "low",
+		})
+		prov.emitMessage(raw)
+	}
+
+	waitCancels := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			_, c := notifier.counts()
+			if c >= want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %d AndroidProgressNotifier cancels, got %d", want, c)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// 1. Cold-start before connecting must discard OnMessage liveactivity payloads.
+	emitLiveActivity(relayHostIDA, 1000, "Cold Start Secret")
+	if shown, _ := notifier.counts(); shown != 0 || store.Snapshot().LiveHandoff != nil {
+		t.Fatalf("cold-start OnMessage reached notifier or state: shown=%d lh=%+v", shown, store.Snapshot().LiveHandoff)
+	}
+
+	// 2. Connect Host A -> authorized OnMessage delivers to AndroidProgressNotifier and LiveHandoff.
+	if err := store.ConnectHost(context.Background(), hostA.ID); err != nil {
+		t.Fatalf("ConnectHost A: %v", err)
+	}
+	emitLiveActivity(relayHostIDA, 1001, "Host A Agent")
+	if shown, _ := notifier.counts(); shown != 1 {
+		t.Fatalf("expected 1 ShowOrUpdate for Host A, got %d", shown)
+	}
+	if lh := store.Snapshot().LiveHandoff; lh == nil || lh.Payload.PrimaryAgentLabel != "Host A Agent" {
+		t.Fatalf("expected Host A LiveHandoff active, got %+v", lh)
+	}
+
+	// 3. Biometric lock cancels active notification and blocks incoming locked OnMessage payloads.
+	store.SetBiometricLocked(true)
+	waitCancels(1)
+	emitLiveActivity(relayHostIDA, 1002, "Locked Host A Secret")
+	if shown, _ := notifier.counts(); shown != 1 || store.Snapshot().LiveHandoff != nil {
+		t.Fatalf("locked OnMessage leaked to AndroidProgressNotifier: shown=%d lh=%+v", shown, store.Snapshot().LiveHandoff)
+	}
+	store.SetBiometricLocked(false)
+
+	// 4. Switch to Host B -> stale cross-workspace Host A OnMessage must never reach AndroidProgressNotifier.
+	if err := store.ConnectHost(context.Background(), hostB.ID); err != nil {
+		t.Fatalf("ConnectHost B: %v", err)
+	}
+	emitLiveActivity(relayHostIDA, 1003, "Cross Workspace Host A")
+	if shown, _ := notifier.counts(); shown != 1 || store.Snapshot().LiveHandoff != nil {
+		t.Fatalf("stale Host A OnMessage reached AndroidProgressNotifier on Host B: shown=%d lh=%+v", shown, store.Snapshot().LiveHandoff)
+	}
+
+	// 5. Authorized Host B OnMessage succeeds, then revocation resets state and blocks further payloads.
+	emitLiveActivity(relayHostIDB, 1004, "Host B Agent")
+	if shown, _ := notifier.counts(); shown != 2 {
+		t.Fatalf("expected 2nd ShowOrUpdate for Host B, got %d", shown)
+	}
+	revokeB.Store(true)
+	if err := store.RefreshActiveHost(context.Background()); err == nil {
+		t.Fatal("expected revoked RefreshActiveHost to fail")
+	}
+	waitCancels(2)
+	if store.Snapshot().Phase != state.PhaseExpired || store.Snapshot().LiveHandoff != nil {
+		t.Fatalf("expected PhaseExpired and nil LiveHandoff after revocation, got phase=%s lh=%+v", store.Snapshot().Phase, store.Snapshot().LiveHandoff)
+	}
+	emitLiveActivity(relayHostIDB, 1005, "Post Revocation Host B")
+	if shown, _ := notifier.counts(); shown != 2 || store.Snapshot().LiveHandoff != nil {
+		t.Fatalf("revoked OnMessage reached AndroidProgressNotifier: shown=%d lh=%+v", shown, store.Snapshot().LiveHandoff)
+	}
+}
+
+func TestRoomOrganizationColdStartPostRevocationBlocked(t *testing.T) {
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	srv.SeedWaveC1Fixtures()
+	defer srv.Close()
+
+	var revoke atomic.Bool
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if revoke.Load() && r.URL.Path == "/v0/me" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return true
+		}
+		return false
+	})
+
+	prefs := config.NewMemoryPreferencesBackend()
+	secrets := config.NewMemorySecretsBackend()
+	cfgStore := config.NewStore(prefs, secrets)
+
+	// 1. Connect, create host room organization, and confirm biometric lock is OFF.
+	store1 := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	if err := store1.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	if _, err := store1.CreateRoomCustomSection("Revoked Host Secret", "room_ops"); err != nil {
+		t.Fatalf("CreateRoomCustomSection: %v", err)
+	}
+	if got := store1.RoomOrganization(); len(got.CustomSections) != 1 || got.CustomSections[0].Name != "Revoked Host Secret" {
+		t.Fatalf("expected persisted section before revocation, got %+v", got)
+	}
+
+	// 2. Revoke the host (401 -> PhaseExpired + ForgetWorkspaceProof) and simulate app restart.
+	revoke.Store(true)
+	if err := store1.RefreshActiveHost(context.Background()); err == nil {
+		t.Fatal("expected RefreshActiveHost to fail after revocation")
+	}
+	if store1.Snapshot().Phase != state.PhaseExpired {
+		t.Fatalf("expected PhaseExpired after revocation, got %s", store1.Snapshot().Phase)
+	}
+	store1.Close()
+
+	// 3. Cold-start over the same persisted config backend (BiometricLock=false, workspaceGen=0).
+	restarted := state.NewAppStore(state.Options{
+		ConfigStore: config.NewStore(prefs, secrets),
+		DataDir:     t.TempDir(),
+	})
+	defer restarted.Close()
+	if restarted.IsBiometricLocked() {
+		t.Fatal("expected biometric lock false for cold-start revocation regression")
+	}
+	if got := restarted.RoomOrganization(); !config.IsDefaultRoomSidebarOrganization(got) {
+		t.Fatalf("cold-start after revocation exposed host RoomOrganization: %+v", got)
+	}
+	if got := restarted.Snapshot().RoomOrganization; !config.IsDefaultRoomSidebarOrganization(got) {
+		t.Fatalf("cold-start Snapshot after revocation exposed host RoomOrganization: %+v", got)
+	}
+	if _, err := restarted.CreateRoomCustomSection("Unauthorized Cold Edit", "room_ops"); err == nil {
+		t.Fatal("cold-start after revocation allowed CreateRoomCustomSection")
+	}
+	if err := restarted.SetRoomSortMode(config.RoomSortModeRunningFirst, nil); err == nil {
+		t.Fatal("cold-start after revocation allowed SetRoomSortMode")
+	}
+	if err := restarted.SetRoomOrganization(config.RoomSidebarOrganization{SortMode: config.RoomSortModeManual}); err == nil {
+		t.Fatal("cold-start after revocation allowed SetRoomOrganization")
+	}
+
+	// 4. Attempting offline connect after revocation (workspace proof forgotten) must keep org blocked.
+	srv.Close()
+	if err := restarted.ConnectHost(context.Background(), "preview_host"); err == nil {
+		t.Fatal("expected ConnectHost to fail against closed server after revocation")
+	}
+	if got := restarted.RoomOrganization(); !config.IsDefaultRoomSidebarOrganization(got) {
+		t.Fatalf("offline ConnectHost after revocation exposed host RoomOrganization: %+v", got)
+	}
+	if _, err := restarted.CreateRoomCustomSection("Unauthorized Offline Edit", "room_ops"); err == nil {
+		t.Fatal("offline ConnectHost after revocation allowed CreateRoomCustomSection")
+	}
+
+	// 5. Verify saved host with cleared active host does NOT fall back to no-host demo mode.
+	cfgNoActive := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	_ = cfgNoActive.UpsertHost(config.HostProfile{
+		ID:         "saved_host_only",
+		Name:       "Saved Host",
+		Mode:       config.HostModeDirect,
+		PrimaryURL: "https://example.invalid",
+	})
+	storeWithSavedHost := state.NewAppStore(state.Options{
+		ConfigStore: cfgNoActive,
+		DataDir:     t.TempDir(),
+	})
+	defer storeWithSavedHost.Close()
+	if _, err := storeWithSavedHost.CreateRoomCustomSection("Should Fail", ""); err == nil {
+		t.Fatal("store with saved host and no active selection unexpectedly allowed no-host demo mutation")
+	}
+
+	// 6. Truly zero-host store preserves no-host demo behavior.
+	demoStore := state.NewAppStore(state.Options{
+		ConfigStore: config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
+		DataDir:     t.TempDir(),
+	})
+	defer demoStore.Close()
+	if _, err := demoStore.CreateRoomCustomSection("Demo Only", "demo_room"); err != nil {
+		t.Fatalf("no-host demo CreateRoomCustomSection failed: %v", err)
+	}
+	if got := demoStore.RoomOrganization(); len(got.CustomSections) != 1 || got.CustomSections[0].Name != "Demo Only" {
+		t.Fatalf("expected no-host demo RoomOrganization, got %+v", got)
+	}
+}

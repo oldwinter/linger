@@ -355,6 +355,15 @@ func mediaExtension(contentType, rawURL string) string {
 // storage and response stages. Connection and lifecycle actions themselves
 // necessarily change sessions.
 func workspaceAction(action string) bool {
+	switch action {
+	case "push.configure",
+		"push.syncGrant",
+		"push.syncLiveActivityGrant",
+		"push.clearLiveActivityGrant",
+		"push.register",
+		"host.rotateToken":
+		return true
+	}
 	switch strings.SplitN(action, ".", 2)[0] {
 	case "host", "lifecycle", "pair", "auth", "prefs", "discovery", "qr", "demo", "updater", "push", "diagnostics":
 		return false

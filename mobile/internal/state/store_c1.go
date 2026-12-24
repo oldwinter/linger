@@ -521,8 +521,7 @@ func (s *AppStore) ToggleRoomPin(ctx context.Context, roomID string, pinned bool
 		}
 	}
 	s.transientError = ""
-	primary := s.roomOrgScopeKeyLocked()
-	if primary != "" {
+	if primary, authErr := s.authorizedRoomOrgScopeKeyLocked(); authErr == nil && primary != "" {
 		curOrg := s.loadRoomOrganizationLocked()
 		nextOrg := ApplyRoomPinChange(curOrg, roomID, pinned)
 		if !config.RoomSidebarOrganizationsEqual(curOrg, nextOrg) {

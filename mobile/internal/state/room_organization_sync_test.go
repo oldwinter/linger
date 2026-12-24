@@ -90,12 +90,19 @@ func TestRoomOrgCloudSyncHydratesServerStateAndPersistsLocally(t *testing.T) {
 		t.Fatal("expected cloud hydration to trigger OnNotify")
 	}
 
-	// Verify hydrated state was persisted to local config.Store for instant cold-start rendering.
+	// Verify cold-start hides host organization until a verified workspace lease is acquired,
+	// and restores persisted local organization once reconnected.
 	reloadedStore := state.NewAppStore(state.Options{
 		ConfigStore: config.NewStore(prefs, secrets),
 		DataDir:     t.TempDir(),
 	})
 	defer reloadedStore.Close()
+	if cold := reloadedStore.RoomOrganization(); !config.IsDefaultRoomSidebarOrganization(cold) {
+		t.Fatalf("cold-start before ConnectHost exposed host RoomOrganization: %+v", cold)
+	}
+	if err := reloadedStore.ConnectHost(context.Background(), "preview_host"); err != nil {
+		t.Fatalf("reloadedStore.ConnectHost: %v", err)
+	}
 	reloaded := reloadedStore.RoomOrganization()
 	if !config.RoomSidebarOrganizationsEqual(got, reloaded) {
 		t.Fatalf("reloaded local RoomOrganization = %+v, want %+v", reloaded, got)
@@ -581,14 +588,20 @@ func TestRoomOrgCloudSyncGracefulSilentDegradationOn404And501AndForbiddenPath(t 
 				t.Fatalf("expected cloud sync to stop spamming after %d %s (hits grew from %d to %d)", tc.status, tc.code, hitsAfterInit, hits.Load())
 			}
 
-			// Local persistence survives reload cleanly.
+			// Local persistence remains gated on cold-start and restores once reconnected.
 			reloaded := state.NewAppStore(state.Options{
 				ConfigStore: config.NewStore(prefs, secrets),
 				DataDir:     t.TempDir(),
 			})
 			defer reloaded.Close()
+			if !config.IsDefaultRoomSidebarOrganization(reloaded.RoomOrganization()) {
+				t.Fatalf("cold-start before ConnectHost exposed local layout: %+v", reloaded.RoomOrganization())
+			}
+			if err := reloaded.ConnectHost(context.Background(), "preview_host"); err != nil {
+				t.Fatalf("reloaded.ConnectHost: %v", err)
+			}
 			if reloaded.RoomOrganization().SortMode != config.RoomSortModeRunningFirst {
-				t.Fatalf("expected local layout persisted across reload, got %+v", reloaded.RoomOrganization())
+				t.Fatalf("expected local layout persisted across reload+connect, got %+v", reloaded.RoomOrganization())
 			}
 		})
 	}

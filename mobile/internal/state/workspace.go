@@ -24,6 +24,9 @@ func (s *AppStore) advanceWorkspaceLocked() {
 	s.presentation = nil
 	s.workspaceGen++
 	s.workspaceCtx, s.workspaceCancel = context.WithCancel(context.Background())
+	if s.pushMgr != nil {
+		s.pushMgr.FenceWorkspace(s.workspaceGen)
+	}
 }
 
 func (s *AppStore) resetWorkspaceLocked() {
@@ -334,6 +337,22 @@ func (v OutboxSession) Bind(ctx context.Context) (context.Context, context.Cance
 
 func (s *AppStore) SessionFor(ctx context.Context) OutboxSession {
 	return sessionFor(ctx, s.OutboxSession())
+}
+
+// isWorkspaceContextStale reports whether ctx is canceled or bound to a
+// superseded workspace session.
+func (s *AppStore) isWorkspaceContextStale(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	if ctx == nil {
+		return false
+	}
+	if v, ok := ctx.Value(workspaceContextKey{}).(OutboxSession); ok {
+		current := s.OutboxSession()
+		return v.Generation != current.Generation || v.Scope != current.Scope || v.connGen != current.connGen
+	}
+	return false
 }
 
 // sessionWithHostFor captures the active workspace session and its matching

@@ -323,7 +323,7 @@ func (r *Runtime) dispatchSettingsDepthAction(
 
 	// 6. Push Notifications & iOS Live Activity Grants
 	case "settings.push.get":
-		data, code, err := r.handleSettingsPushGet()
+		data, code, err := r.handleSettingsPushGet(ctx)
 		return data, code, true, err
 	case "push.configure":
 		data, code, err := r.handlePushConfigure(ctx, payload)

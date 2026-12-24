@@ -406,6 +406,7 @@ func NewAppStore(opts Options) *AppStore {
 		s.emitNavigate(TabMore, "/more/connect")
 	}
 	if s.pushMgr != nil {
+		s.pushMgr.SetLiveActivityAuthorizer(s.authorizeLiveActivity)
 		s.pushStatus = s.pushMgr.Status()
 	}
 	s.browser = discovery.NewBrowser(func(found []discovery.DiscoveredHost) {
@@ -903,6 +904,10 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 		if locked {
 			s.pauseRoomOrgLocked()
 			s.recheckIdentity = s.workspaceScope != ""
+			s.liveHandoff = nil
+			if s.pushMgr != nil {
+				s.pushMgr.ResetLiveActivityState()
+			}
 		}
 		s.invalidateRefreshLocked()
 		s.advanceWorkspaceLocked()
@@ -1617,9 +1622,12 @@ func (s *AppStore) disconnectLocked() {
 
 // RotateActiveToken calls POST /companion/v1/token/rotate and persists the new secret.
 func (s *AppStore) RotateActiveToken(ctx context.Context) error {
+	if s.isWorkspaceContextStale(ctx) {
+		return context.Canceled
+	}
 	session, ah, ok := s.sessionWithHostFor(ctx)
 	client := session.Client
-	if client == nil || !ok || ah.Mode != config.HostModeCompanion {
+	if client == nil || !ok || ah.Mode != config.HostModeCompanion || session.Scope == "" || session.Generation == 0 || !session.Verified {
 		return errors.New(i18n.T("state.err.token_rotation_companion"))
 	}
 	ctx, release := session.Bind(ctx)

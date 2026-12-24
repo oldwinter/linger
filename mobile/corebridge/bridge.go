@@ -369,8 +369,11 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 		defer release()
 	}
 	data, code, err := r.dispatchAction(ctx, req.Type, req.Payload)
-	if scoped && session.Generation != r.store.OutboxSession().Generation {
-		return r.encodeActionErr(req.ID, "WORKSPACE_CHANGED", "workspace changed"), context.Canceled
+	if scoped {
+		current := r.store.OutboxSession()
+		if session.Generation != current.Generation || session.Scope != current.Scope {
+			return r.encodeActionErr(req.ID, "WORKSPACE_CHANGED", "workspace changed"), context.Canceled
+		}
 	}
 	if err != nil {
 		if code == "" {
@@ -815,8 +818,18 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return r.handleTryLANUpgrade(ctx)
 
 	case "host.rotateToken":
+		session := r.store.SessionFor(ctx)
+		if ctx.Err() != nil {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
+		}
 		if err := r.store.RotateActiveToken(ctx); err != nil {
+			if errors.Is(err, context.Canceled) || r.store.SessionFor(ctx).Generation != session.Generation {
+				return nil, "WORKSPACE_CHANGED", context.Canceled
+			}
 			return nil, "", err
+		}
+		if r.store.SessionFor(ctx).Generation != session.Generation {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
 		}
 		r.coalescer.MarkDirty("core", "settings")
 		return map[string]any{"rotated": true}, "", nil
@@ -1463,6 +1476,10 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if r.store.IsBiometricLocked() {
 			return nil, "BIOMETRIC_LOCKED", errors.New("push registration blocked while app is biometric locked")
 		}
+		session := r.store.SessionFor(ctx)
+		if ctx.Err() != nil {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
+		}
 		var p struct {
 			Firebase *pushbridge.FirebaseConfig `json:"firebase,omitempty"`
 		}
@@ -1472,7 +1489,13 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			}
 		}
 		if err := r.store.RegisterOSPush(ctx, p.Firebase); err != nil {
+			if errors.Is(err, context.Canceled) || r.store.SessionFor(ctx).Generation != session.Generation {
+				return nil, "WORKSPACE_CHANGED", context.Canceled
+			}
 			return nil, "", err
+		}
+		if r.store.SessionFor(ctx).Generation != session.Generation {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
 		}
 		r.coalescer.MarkDirty("settings")
 		return map[string]any{"status": r.store.Snapshot().PushStatus}, "", nil
@@ -1502,9 +1525,19 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if r.store.IsBiometricLocked() {
 			return nil, "BIOMETRIC_LOCKED", errors.New("push grant sync blocked while app is biometric locked")
 		}
+		session := r.store.SessionFor(ctx)
+		if ctx.Err() != nil {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
+		}
 		st, err := r.store.SyncPushGrant(ctx)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || r.store.SessionFor(ctx).Generation != session.Generation {
+				return nil, "WORKSPACE_CHANGED", context.Canceled
+			}
 			return nil, "", err
+		}
+		if r.store.SessionFor(ctx).Generation != session.Generation {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
 		}
 		r.coalescer.MarkDirty("settings")
 		return map[string]any{"status": st}, "", nil

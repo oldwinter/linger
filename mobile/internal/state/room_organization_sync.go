@@ -285,8 +285,7 @@ func (s *AppStore) runRoomOrgPutWorker(
 			reconciled := fromAPISidebarOrganization(res.Organization)
 			curLocal := s.loadRoomOrganizationLocked()
 			if !config.RoomSidebarOrganizationsEqual(curLocal, reconciled) {
-				primary := s.roomOrgScopeKeyLocked()
-				if primary != "" {
+				if primary, authErr := s.authorizedRoomOrgScopeKeyLocked(); authErr == nil && primary != "" {
 					if saveErr := s.cfg.SetRoomSidebarOrganization(primary, reconciled); saveErr == nil {
 						shouldNotify = true
 					}
@@ -428,8 +427,7 @@ func (s *AppStore) runRoomOrgGetWorker(
 	if strings.TrimSpace(res.UpdatedAt) != "" {
 		remoteOrg := fromAPISidebarOrganization(res.Organization)
 		curLocal := s.loadRoomOrganizationLocked()
-		primary := s.roomOrgScopeKeyLocked()
-		if primary != "" && !config.RoomSidebarOrganizationsEqual(curLocal, remoteOrg) {
+		if primary, authErr := s.authorizedRoomOrgScopeKeyLocked(); authErr == nil && primary != "" && !config.RoomSidebarOrganizationsEqual(curLocal, remoteOrg) {
 			if saveErr := s.cfg.SetRoomSidebarOrganization(primary, remoteOrg); saveErr == nil {
 				shouldNotify = true
 			}

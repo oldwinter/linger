@@ -1012,6 +1012,10 @@ func (s *AppStore) StartPushBridge() {
 		},
 		func(_ pushbridge.PushHandle) {
 			s.mu.RLock()
+			if s.biometricLocked || s.phase == PhaseExpired {
+				s.mu.RUnlock()
+				return
+			}
 			sessCtx := s.connSessionCtx
 			gen := s.connGen
 			s.mu.RUnlock()
@@ -1122,13 +1126,32 @@ func (s *AppStore) RegisterOSPush(ctx context.Context, firebase *pushbridge.Fire
 	if s.IsBiometricLocked() {
 		return errors.New("state: workspace is biometric locked")
 	}
+	if s.isWorkspaceContextStale(ctx) {
+		return context.Canceled
+	}
+	session := s.SessionFor(ctx)
+	if session.Generation != 0 {
+		var release context.CancelFunc
+		ctx, release = session.Bind(ctx)
+		defer release()
+	}
 	if _, err := s.pushMgr.RegisterDevice(ctx, firebase); err != nil {
 		s.mu.Lock()
+		if !s.sameWorkspaceSessionLocked(session) {
+			s.mu.Unlock()
+			return context.Canceled
+		}
 		s.pushStatus = s.pushMgr.Status()
+		s.transientError = api.PresentError(err)
 		s.mu.Unlock()
-		s.SetTransientError(api.PresentError(err))
 		s.notify()
 		return err
+	}
+	s.mu.RLock()
+	stillSame := s.sameWorkspaceSessionLocked(session)
+	s.mu.RUnlock()
+	if !stillSame || ctx.Err() != nil {
+		return context.Canceled
 	}
 	_, err := s.SyncPushGrant(ctx)
 	return err
@@ -1141,26 +1164,53 @@ func (s *AppStore) ConfigureHostPush(ctx context.Context, hostID string, enabled
 	if s.IsBiometricLocked() {
 		return pushbridge.Status{}, errors.New("state: workspace is biometric locked")
 	}
+	if s.isWorkspaceContextStale(ctx) {
+		return pushbridge.Status{}, context.Canceled
+	}
+	session, ah, hasActive := s.sessionWithHostFor(ctx)
+	if session.Generation != 0 {
+		if !hasActive || session.Scope == "" || session.hostID != hostID {
+			return pushbridge.Status{}, context.Canceled
+		}
+		var release context.CancelFunc
+		ctx, release = session.Bind(ctx)
+		defer release()
+	}
 	if _, ok := s.cfg.Host(hostID); !ok {
 		return pushbridge.Status{}, errors.New(i18n.T("state.err.host_not_found"))
 	}
 	if err := api.ValidatePushServiceURL(serviceURL, false); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		s.setTransientErrorForSession(session, api.PresentError(err))
 		return pushbridge.Status{}, err
+	}
+	s.mu.RLock()
+	stillSame := s.sameWorkspaceSessionLocked(session) && !s.biometricLocked
+	s.mu.RUnlock()
+	if !stillSame || ctx.Err() != nil {
+		return pushbridge.Status{}, context.Canceled
 	}
 	if strings.TrimSpace(manualToken) != "" && s.pushMgr != nil {
 		if err := s.pushMgr.SaveToken(manualToken); err != nil {
-			s.SetTransientError(api.PresentError(err))
+			s.setTransientErrorForSession(session, api.PresentError(err))
 			return pushbridge.Status{}, err
 		}
 	}
+	s.mu.RLock()
+	stillSame = s.sameWorkspaceSessionLocked(session) && !s.biometricLocked
+	s.mu.RUnlock()
+	if !stillSame || ctx.Err() != nil {
+		return pushbridge.Status{}, context.Canceled
+	}
 	if _, err := s.cfg.UpdateHostPushSettings(hostID, enabled, replies, decisions, whenActive, serviceURL); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		s.setTransientErrorForSession(session, api.PresentError(err))
 		return pushbridge.Status{}, err
 	}
-	session, ah, hasActive := s.sessionWithHostFor(ctx)
 	if hasActive && ah.ID == hostID && session.Client != nil {
-		st, err := s.syncPushGrantForSession(ctx, session, ah)
+		updatedHost, ok := s.cfg.Host(hostID)
+		if !ok || !updatedHost.AddedAt.Equal(ah.AddedAt) {
+			return pushbridge.Status{}, context.Canceled
+		}
+		st, err := s.syncPushGrantForSession(ctx, session, updatedHost)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				s.setTransientErrorForSession(session, api.PresentError(err))
@@ -1178,8 +1228,9 @@ func (s *AppStore) ConfigureHostPush(ctx context.Context, hostID string, enabled
 		s.notify()
 		return st, nil
 	}
-	s.ClearTransientError()
-	s.notify()
+	if !s.clearTransientErrorForSession(session) {
+		return pushbridge.Status{}, context.Canceled
+	}
 	if s.pushMgr == nil {
 		return pushbridge.Status{}, nil
 	}
@@ -1191,6 +1242,9 @@ func (s *AppStore) ConfigureHostPush(ctx context.Context, hostID string, enabled
 func (s *AppStore) SyncPushGrant(ctx context.Context) (pushbridge.Status, error) {
 	if s.pushMgr == nil {
 		return pushbridge.Status{}, nil
+	}
+	if s.isWorkspaceContextStale(ctx) {
+		return pushbridge.Status{}, context.Canceled
 	}
 	session, ah, ok := s.sessionWithHostFor(ctx)
 	if !ok || session.Client == nil {
@@ -1222,7 +1276,7 @@ func (s *AppStore) syncPushGrantForSession(ctx context.Context, session OutboxSe
 	if session.Client == nil {
 		return pushbridge.Status{}, errors.New("state: not connected")
 	}
-	if session.Scope == "" {
+	if session.Scope == "" || session.Generation == 0 || !session.Verified {
 		return pushbridge.Status{}, errors.New("state: workspace identity is unavailable")
 	}
 	ctx, release := session.Bind(ctx)
