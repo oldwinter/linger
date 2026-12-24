@@ -28,6 +28,7 @@ import { cn } from "@/lib/cn";
 
 import { DiffViewer } from "./diff-viewer";
 import { RecoveryEmptyPane, RecoverySplitPane } from "./split-pane";
+import { mirrorFileRows } from "./vault-mirror-file-labels";
 import { vaultRecoveryMessages as m } from "./vault-recovery.messages";
 import { useVaultMirrorFile } from "./vault-recovery-queries";
 
@@ -98,51 +99,6 @@ function hasPendingDiskChange(status: VaultMirrorFileSyncStatus): boolean {
   );
 }
 
-function agentSubpath(relativePath: string): string {
-  if (!relativePath.startsWith("agents/")) return relativePath;
-  const rest = relativePath.slice("agents/".length);
-  const slashIdx = rest.indexOf("/");
-  return slashIdx >= 0 ? rest.slice(slashIdx + 1) : rest;
-}
-
-function agentDirFallbackName(relativePath: string): string {
-  if (!relativePath.startsWith("agents/")) return relativePath;
-  const rest = relativePath.slice("agents/".length);
-  const slashIdx = rest.indexOf("/");
-  const dir = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
-  const sep = dir.lastIndexOf("--");
-  return sep > 0 ? dir.slice(0, sep).replace(/-/g, " ") : dir;
-}
-
-function rowDisplayLabel(
-  entry: VaultMirrorTreeEntry,
-  isExpert: boolean,
-  t: ReturnType<typeof useT>,
-): string {
-  const subpath = entry.relative_path.startsWith("agents/")
-    ? agentSubpath(entry.relative_path)
-    : entry.relative_path;
-  if (isExpert) return subpath;
-  switch (entry.asset_kind) {
-    case "user_profile":
-      return t(m.simpleLabelProfile);
-    case "style_profile":
-      return t(m.simpleLabelStyleProfile);
-    case "rules":
-      return t(m.simpleLabelRules);
-    case "agent_soul":
-      return t(m.simpleLabelSoul);
-    case "agent_memory":
-      return t(m.simpleLabelMemory);
-    case "agent_journal": {
-      const period = subpath.replace(/^journal\//, "").replace(/\.md$/i, "");
-      return t(m.simpleLabelJournal, { period });
-    }
-    default:
-      return subpath;
-  }
-}
-
 export function VaultMirrorBrowser({
   applyPending,
   blockedSecrets,
@@ -201,76 +157,47 @@ export function VaultMirrorBrowser({
   const safeBlockedSecrets: readonly VaultMirrorRedactionFinding[] =
     Array.isArray(blockedSecrets) ? blockedSecrets : [];
 
-  const { hiddenAdvancedCount, visibleEntries } = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    let hidden = 0;
-    const out: VaultMirrorTreeEntry[] = [];
-    for (const entry of safeEntries) {
-      const matchesSearch =
-        !q ||
-        entry.relative_path.toLowerCase().includes(q) ||
-        (entry.agent_name?.toLowerCase().includes(q) ?? false);
-      if (!matchesSearch) continue;
-
-      const isAdvancedOnly =
-        !SIMPLE_CORE_KINDS.has(entry.asset_kind) &&
-        !hasPendingDiskChange(entry.sync_status);
-      if (!isExpert && !showAdvancedInSimple && isAdvancedOnly) {
-        hidden += 1;
-        continue;
-      }
-      out.push(entry);
-    }
-    return { hiddenAdvancedCount: hidden, visibleEntries: out };
-  }, [safeEntries, isExpert, search, showAdvancedInSimple]);
-
-  const profileEntries = useMemo(
-    () =>
-      visibleEntries.filter(
-        (e) =>
-          e.asset_kind === "user_profile" ||
-          e.asset_kind === "style_profile" ||
-          e.asset_kind === "rules" ||
-          e.asset_kind === "readme",
-      ),
-    [visibleEntries],
+  const rows = useMemo(
+    () => mirrorFileRows(safeEntries, isExpert, t),
+    [safeEntries, isExpert, t],
   );
+  const { hiddenAdvancedCount, visibleEntries, profileRows, agentGroups } =
+    useMemo(() => {
+      const q = search.trim().toLowerCase();
+      let hidden = 0;
+      const out: VaultMirrorTreeEntry[] = [];
+      const profileRows: typeof rows = [];
+      const groups = new Map<string, typeof rows>();
+      for (const row of rows) {
+        const { entry, key } = row;
+        const matchesSearch =
+          !q ||
+          entry.relative_path.toLowerCase().includes(q) ||
+          (entry.agent_name?.toLowerCase().includes(q) ?? false);
+        if (!matchesSearch) continue;
 
-  const agentGroups = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        readonly key: string;
-        readonly label: string;
-        readonly entries: VaultMirrorTreeEntry[];
+        const isAdvancedOnly =
+          !SIMPLE_CORE_KINDS.has(entry.asset_kind) &&
+          !hasPendingDiskChange(entry.sync_status);
+        if (!isExpert && !showAdvancedInSimple && isAdvancedOnly) {
+          hidden += 1;
+          continue;
+        }
+        out.push(entry);
+        if (!key) profileRows.push(row);
+        else {
+          const group = groups.get(key);
+          if (group) group.push(row);
+          else groups.set(key, [row]);
+        }
       }
-    >();
-    for (const entry of visibleEntries) {
-      if (
-        entry.asset_kind === "user_profile" ||
-        entry.asset_kind === "style_profile" ||
-        entry.asset_kind === "rules" ||
-        entry.asset_kind === "readme"
-      ) {
-        continue;
-      }
-      const key =
-        entry.agent_actor_id ||
-        entry.agent_name ||
-        agentDirFallbackName(entry.relative_path);
-      const existing = map.get(key);
-      if (existing) {
-        existing.entries.push(entry);
-      } else {
-        map.set(key, {
-          key,
-          label: entry.agent_name || agentDirFallbackName(entry.relative_path),
-          entries: [entry],
-        });
-      }
-    }
-    return [...map.values()];
-  }, [visibleEntries]);
+      return {
+        hiddenAdvancedCount: hidden,
+        visibleEntries: out,
+        profileRows,
+        agentGroups: [...groups.values()],
+      };
+    }, [rows, isExpert, search, showAdvancedInSimple]);
 
   const effectivePath =
     selectedPath && safeEntries.some((e) => e.relative_path === selectedPath)
@@ -355,18 +282,19 @@ export function VaultMirrorBrowser({
                 )
               ) : (
                 <div className="space-y-3">
-                  {profileEntries.length > 0 ? (
+                  {profileRows.length > 0 ? (
                     <div>
                       <div className="px-2 pb-1 text-[11px] font-medium text-app-muted">
                         {t(m.mirrorGroupProfile)}
                       </div>
                       <div className="space-y-0.5">
-                        {profileEntries.map((entry) => (
+                        {profileRows.map(({ entry, label, accessibleName }) => (
                           <FileTreeRow
+                            accessibleName={accessibleName}
                             entry={entry}
                             isExpert={isExpert}
                             key={entry.relative_path}
-                            label={rowDisplayLabel(entry, isExpert, t)}
+                            label={label}
                             onSelect={onSelectPath}
                             selected={entry.relative_path === effectivePath}
                           />
@@ -381,16 +309,17 @@ export function VaultMirrorBrowser({
                         {t(m.mirrorGroupAgents)}
                       </div>
                       {agentGroups.map((group) => (
-                        <div className="space-y-0.5" key={group.key}>
+                        <div className="space-y-0.5" key={group[0]!.key}>
                           <div className="truncate px-2 pb-0.5 text-[11px] font-medium text-app-ink">
-                            {group.label}
+                            {group[0]!.heading}
                           </div>
-                          {group.entries.map((entry) => (
+                          {group.map(({ entry, label, accessibleName }) => (
                             <FileTreeRow
+                              accessibleName={accessibleName}
                               entry={entry}
                               isExpert={isExpert}
                               key={entry.relative_path}
-                              label={rowDisplayLabel(entry, isExpert, t)}
+                              label={label}
                               onSelect={onSelectPath}
                               selected={entry.relative_path === effectivePath}
                             />
@@ -761,12 +690,14 @@ export function VaultMirrorBrowser({
 }
 
 function FileTreeRow({
+  accessibleName,
   entry,
   isExpert,
   label,
   onSelect,
   selected,
 }: {
+  readonly accessibleName: string;
   readonly entry: VaultMirrorTreeEntry;
   readonly isExpert: boolean;
   readonly label: string;
@@ -776,6 +707,8 @@ function FileTreeRow({
   const isChanged = hasPendingDiskChange(entry.sync_status);
   return (
     <button
+      aria-current={selected ? "true" : undefined}
+      aria-label={accessibleName}
       className={cn(
         "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
         selected
@@ -783,7 +716,6 @@ function FileTreeRow({
           : "text-app-ink hover:bg-app-hover",
       )}
       onClick={() => onSelect(entry.relative_path)}
-      title={entry.relative_path}
       type="button"
     >
       <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -794,6 +726,7 @@ function FileTreeRow({
         />
         <span
           className={cn("truncate", isExpert ? "font-mono text-[11.5px]" : "")}
+          title={label}
         >
           {label}
         </span>
