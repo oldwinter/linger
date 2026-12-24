@@ -1,0 +1,10 @@
+- listitem:
+  - 'button "Resume after quota reset: Review weekly inventory"'
+  - text: Event wait Paused Quiet Wait for Quota reset · workitem_0123456789abcdef1234567890ab34cd (by Dec 25, 9:05 AM) Wakes an Agent
+  - paragraph: Resume Task workitem_0123456789abcdef1234567890ab34cd automatically once subscription quota resets (Subscription quota resets at 2026-12-25T01:00:00Z).
+  - text: Next Not scheduled
+  - button "Show details"
+  - button "History"
+  - button "Run now"
+  - button "Delete automation"
+  - switch "Enable automation"
