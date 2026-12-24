@@ -180,7 +180,11 @@ exec "$LINGER_TEST_SWEEP_BINARY" -test.run=^TestCodexSweepSeatbeltChild$ -- "$@"
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer peer.Close()
+	defer func() {
+		if err := peer.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	scopeFile := filepath.Join(scope, "installation_id")
 	peerFile := filepath.Join(peer.Path, "installation_id")
 	if err := os.MkdirAll(scope, 0o700); err != nil {

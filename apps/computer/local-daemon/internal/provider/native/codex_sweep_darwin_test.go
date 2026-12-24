@@ -5,6 +5,7 @@ package native
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -14,6 +15,13 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
+
+func closeSweepResource(t *testing.T, resource io.Closer) {
+	t.Helper()
+	if err := resource.Close(); err != nil {
+		t.Error(err)
+	}
+}
 
 func TestP0CodexSweepOperationLifetime(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -44,7 +52,7 @@ func TestP0CodexSweepOperationLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer home.Close()
+	defer closeSweepResource(t, home)
 	for _, sweep := range []bool{false, true} {
 		if second, err := prepare(identity, sweep); !errors.Is(err, workspace.ErrRuntimeHomeInUse) {
 			_ = second.Close()
@@ -57,7 +65,7 @@ func TestP0CodexSweepOperationLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer other.Close()
+	defer closeSweepResource(t, other)
 	if home.Path == normal.Path || home.Path == other.Path {
 		t.Fatal("sweep reused a projection")
 	}
@@ -71,7 +79,7 @@ func TestP0CodexSweepOperationLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer temp.Close()
+	defer closeSweepResource(t, temp)
 	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "NO_ACTION", nil)}}}, nil)
 	fake.home = home.Path
 	fake.log = filepath.Join(temp.Path, "requests")
@@ -144,7 +152,7 @@ func TestP0CodexSweepOperationLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer failedTemp.Close()
+	defer closeSweepResource(t, failedTemp)
 	// Even an alias to the original, valid scoped location cannot be
 	// adopted. Refuse it before spawning and release both leases on error.
 	if err := os.Symlink(filepath.Join(normal.Path, "installation_id"), filepath.Join(retry.Path, "installation_id")); err != nil {
@@ -171,7 +179,7 @@ func TestP0CodexSweepOperationLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer closeSweepResource(t, reopened)
 	if reopened.Path != normal.Path {
 		t.Fatal("normal session changed homes")
 	}

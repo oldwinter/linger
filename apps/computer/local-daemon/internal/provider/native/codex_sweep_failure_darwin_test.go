@@ -37,13 +37,13 @@ func TestP0CodexSweepStartFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer home.Close()
+			defer closeSweepResource(t, home)
 			base := filepath.Join(root, "temp")
 			temp, err := workspace.PrepareOperationTemp(base)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer temp.Close()
+			defer closeSweepResource(t, temp)
 			fake.launches = filepath.Join(temp.Path, "launches")
 			fake.env["FAKE_LAUNCHES"] = fake.launches
 			fake.env["FAKE_LOG"] = filepath.Join(temp.Path, "requests")

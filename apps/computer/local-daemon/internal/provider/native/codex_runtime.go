@@ -60,7 +60,7 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 	if darwinSweep {
 		profile, err := codexSweepProfile(r.profile, spec)
 		if err != nil {
-			return codexSettledRun(codexSweepStartFailure("Codex could not verify private storage for the read-only sweep. Check the local state directory and its permissions.")), nil
+			return codexRejectedSweep("Codex could not verify private storage for the read-only sweep. Check the local state directory and its permissions.")
 		}
 		r = &codexRuntime{profile: profile}
 	}
@@ -80,7 +80,7 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 		prepare.finish(false, time.Now())
 		cancel()
 		if darwinSweep {
-			return codexSettledRun(codexSweepStartFailure("Codex could not start the read-only sweep. Check the Codex installation and local sandbox settings.")), nil
+			return codexRejectedSweep("Codex could not start the read-only sweep. Check the Codex installation and local sandbox settings.")
 		}
 		return nil, err
 	}
@@ -263,8 +263,12 @@ func codexSweepStartFailure(detail string) Outcome {
 	return Outcome{Status: statusFailed, Error: detail, PublicDetail: detail}
 }
 
-// A settled run delivers its terminal result without emitting a turn event.
-// This preserves PublicDetail even when no child could be launched.
+// Return an ordinary failed outcome, so the executor forwards the safe
+// reason even when the sweep was rejected before a child was launched.
+func codexRejectedSweep(detail string) (*Run, error) {
+	return codexSettledRun(codexSweepStartFailure(detail)), nil
+}
+
 func codexSettledRun(out Outcome) *Run {
 	events := make(chan Event)
 	close(events)
