@@ -32,6 +32,9 @@ func TestAntigravityLoginQuotaAcrossRefresh(t *testing.T) {
 	if _, _, applied := q.RecordIfGeneration(key, event, event.Runtime, generation); !applied {
 		t.Fatal("catalog refresh discarded an in-flight key limit")
 	}
+	if q.ClearIfGeneration(key, event.Runtime, generation) {
+		t.Fatal("a stale concurrent success erased the key limit")
+	}
 	q.ClearRuntimeExceptAccount(event.Runtime, "other")
 	q.ClearRuntimeForCredentialSwitch(event.Runtime, "old", "new")
 	if _, active := q.Active(key); !active {
@@ -40,6 +43,20 @@ func TestAntigravityLoginQuotaAcrossRefresh(t *testing.T) {
 	q.ClearRuntime(event.Runtime)
 	if _, _, applied := q.RecordIfGeneration(key, event, event.Runtime, generation); applied {
 		t.Fatal("a stale completion undid an explicit runtime clear")
+	}
+}
+
+func TestAntigravityLoginQuotaSurvivesConcurrentSuccess(t *testing.T) {
+	now := time.Now()
+	q := NewQuotaCooldownTracker(func() time.Time { return now })
+	spec := OperationSpec{Provider: "antigravity", OperationKind: "run.start", Model: "gemini-flash",
+		AntigravityLoginSource: ws.AntigravityStorageAPIKey, Environment: map[string]string{"GEMINI_API_KEY": "fixture"}}
+	pin := pinnedOperationIdentity{quotaGeneration: q.Generation(spec.Provider)}
+	key := quotaCooldownScopeKeyWithIdentity(spec, "", "", "gemini")
+	q.Record(key, QuotaLimitEvent{Runtime: spec.Provider, ModelBucket: "gemini", ResetsAt: now.Add(time.Hour)})
+	applyCompletedOperationIdentityAndCooldown(Executor{QuotaCooldown: q}, spec, "", pin, &Result{Status: "completed"})
+	if _, active := q.Active(key); !active {
+		t.Fatal("an already running turn cleared a concurrent 429")
 	}
 }
 

@@ -1083,7 +1083,8 @@ func run(args []string) (resultErr error) {
 				installed, ok, err := providerCatalog.Lookup(ctx, runtimeType)
 				return provider.ModelInvokeRuntime{
 					ExecutablePath: installed.ExecutablePath, Environment: installed.Environment, Version: installed.Version,
-					DefaultModel: installed.DefaultModel, Models: installed.Models,
+					AntigravityFileWrapper: installed.AntigravityLoginSource.UsesFileWrapper(installed.AntigravityFileRetry, installed.ExecutablePath, installed.ExecutableOverride),
+					DefaultModel:           installed.DefaultModel, Models: installed.Models,
 				}, ok, err
 			},
 		},
@@ -1091,6 +1092,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	localDaemon.ReconcileAntigravityDiscoveryBeforeCatalog(discovered.Diagnostics)
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
 	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
 		localMediaSvc.SetEngineTelemetryScraper(dynamicEngineScraper)

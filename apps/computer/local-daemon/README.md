@@ -1119,7 +1119,7 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
   and `settings.json` from `~/.gemini/antigravity-cli`. Preparation keeps
   in-home access token refreshes when the grant is unchanged. Signing in
   again with the same account replaces a copy of the previous host grant
-  after retiring that home's parked process. A wrapper can keep an
+  after retiring that home's parked process. A wrapper can keep a
   separate legacy grant for its adopted account across host login changes.
   Replacing the script with a native CLI using Keychain at the same path
   ends that file-based selection.

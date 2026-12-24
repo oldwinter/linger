@@ -47,6 +47,13 @@ const (
 	AntigravityStorageIsolatedHome  AntigravityCredentialStorageMode = "isolated_home"
 )
 
+// UsesFileWrapper reports whether discovery selected a file-backed wrapper
+// before any API-key fallback. A native replacement must not get its files.
+func (source AntigravityCredentialStorageMode) UsesFileWrapper(fileRetry bool, path, override string) bool {
+	return (source == AntigravityStorageFileStore || source == AntigravityStorageAPIKey && fileRetry) &&
+		IsCustomAntigravityWrapperPath(path, override)
+}
+
 // AntigravityKeychainProbeStatus classifies the outcome of a zero-prompt macOS
 // Keychain metadata lookup.
 type AntigravityKeychainProbeStatus string

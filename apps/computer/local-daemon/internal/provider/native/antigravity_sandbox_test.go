@@ -433,6 +433,38 @@ func TestBuildAntigravityReadOnlySweepPolicyDarwinAndLinux(t *testing.T) {
 	}
 }
 
+func TestAntigravitySweepWithoutHomeUsesActiveStore(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS metadata lookup")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	env := map[string]string{"HOME": t.TempDir(), "ORCA_CLI_COMMAND": filepath.Join(bin, "missing-orca")}
+	source := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const login = "antigravity-oauth-token-unified"
+	if err := os.WriteFile(filepath.Join(source, login), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status string
+		file   bool
+	}{{"0", false}, {"44", true}} {
+		if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nexit "+tc.status+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dir, err := stageAntigravitySweepHome(t.TempDir(), "", env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, login)); (err == nil) != tc.file || err != nil && !os.IsNotExist(err) {
+			t.Fatalf("wrong file projection for metadata status %s", tc.status)
+		}
+	}
+}
+
 func TestAntigravitySweepStagingRejectsBootstrapSymlink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX symlink fixture")

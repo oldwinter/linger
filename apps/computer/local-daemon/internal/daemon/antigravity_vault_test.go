@@ -421,6 +421,40 @@ func TestHandleAntigravityVaultListSameSourceAndInFlightCoalescing(t *testing.T)
 	}
 }
 
+func TestAntigravityVaultUsesDiscoveredLogin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snap := provider.AntigravityStatusSnapshot{CurrentAccount: provider.AntigravityCurrentAccountInfo{Present: true, Email: "other@example.com"}}
+	file := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", Version: "1", ExecutablePath: path,
+		AccountKeyHash: "same-account", AntigravityLoginSource: localworkspace.AntigravityStorageFileStore}
+	keychain := file
+	keychain.ExecutableOverride = "agy-forward"
+	keychain.AntigravityLoginSource = localworkspace.AntigravityStorageKeychain
+	tracker := provider.NewQuotaCooldownTracker(time.Now)
+	d := &Daemon{executor: provider.Executor{QuotaCooldown: tracker}, antigravityRefresh: func() {}}
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{file})
+	payload, err := json.Marshal([]provider.RuntimeDiagnostic{file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRuntimeInventoryWithAntigravityIdentity(t.Context(), []string{"antigravity"}, payload, nil, file.AccountKeyHash); err != nil {
+		t.Fatal(err)
+	}
+	if d.maybeRequestAntigravityRefreshFromSnapshot(snap) {
+		t.Error("a PATH file wrapper requested a host refresh")
+	}
+	before := tracker.Generation("antigravity")
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{keychain})
+	if tracker.Generation("antigravity") != before+1 {
+		t.Error("same-account store switch failed to invalidate the previous resident")
+	}
+	if !d.maybeRequestAntigravityRefreshFromSnapshot(snap) {
+		t.Error("explicit Keychain forwarder suppressed a host account refresh")
+	}
+}
+
 func TestReconcileAntigravityDiscoverySkipsInconclusiveEmptyIdentity(t *testing.T) {
 	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
 	tracker := provider.NewQuotaCooldownTracker(func() time.Time { return now })

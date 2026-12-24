@@ -22,6 +22,12 @@ func antigravityLoginQuota(key string) bool {
 	return strings.HasPrefix(key, antigravityLoginScope+":")
 }
 
+// A late 429 can extend its own login's deadline without restoring the old
+// observation. A late success cannot revoke a newer limit.
+func (t *QuotaCooldownTracker) acceptsLoginLimitLocked(target, key string, generation uint64) bool {
+	return target == "antigravity" && antigravityLoginQuota(key) && generation >= t.lastAntigravityClear
+}
+
 // QuotaCooldown holds the active rate-limit / quota cooldown window for a
 // single-account subscription runtime scope (and model bucket for Antigravity).
 type QuotaCooldown struct {
@@ -174,8 +180,8 @@ func (t *QuotaCooldownTracker) recordWithGenerationCheck(scopeKey string, event 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if checkGeneration && expectedTarget != "" && t.generations[expectedTarget] != expectedGeneration {
-		identified := expectedTarget == "antigravity" && antigravityLoginQuota(key) && expectedGeneration >= t.lastAntigravityClear
-		if !identified && !t.matchesAdoptionLineageKeyLocked(expectedTarget, key, expectedGeneration) &&
+		if !t.acceptsLoginLimitLocked(expectedTarget, key, expectedGeneration) &&
+			!t.matchesAdoptionLineageKeyLocked(expectedTarget, key, expectedGeneration) &&
 			!t.matchesSwitchLineageKeyLocked(expectedTarget, key, expectedGeneration) {
 			return false, QuotaCooldown{}, false
 		}
@@ -728,7 +734,8 @@ func (t *QuotaCooldownTracker) adoptObservedAndRecordForExecutableWithWrapperIfG
 	defer t.mu.Unlock()
 	currGen := t.generations[target]
 	if currGen != expectedGeneration {
-		if t.matchesAdoptionLineageLocked(target, scope, acctHash, key, expectedGeneration) {
+		if t.acceptsLoginLimitLocked(target, key, expectedGeneration) ||
+			t.matchesAdoptionLineageLocked(target, scope, acctHash, key, expectedGeneration) {
 			entered, active = t.recordEntryLocked(key, event, now)
 			return entered, active, true
 		}

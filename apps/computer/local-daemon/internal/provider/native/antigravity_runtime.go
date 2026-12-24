@@ -1074,6 +1074,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	failed := func(code, message string) Outcome {
 		return Outcome{Status: statusFailed, FailureCode: code, Error: message, PublicDetail: message, ElapsedMs: time.Since(started).Milliseconds()}
 	}
+	quotaBlocked := func() bool {
+		return spec.AntigravityQuotaBlocked != nil && spec.AntigravityQuotaBlocked(conn.apiKeySelected.Load())
+	}
 	failedWithErr := func(fallbackPublic, internalMessage string, err error) Outcome {
 		code, diag := acpErrorFailure(err)
 		return Outcome{
@@ -1235,6 +1238,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			}
 		}
 		sessionID = session.SessionID
+		if quotaBlocked() {
+			return failed("rate_limited", "Antigravity cooldown is active")
+		}
 		if t.adopted {
 			t.proc.shape = t.parkShape
 		}
@@ -1391,6 +1397,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.sessionID = sessionID
 		t.mu.Unlock()
 
+		if quotaBlocked() {
+			return failed("rate_limited", "Antigravity cooldown is active")
+		}
 		modelRequested := spec.Model != "" && spec.Model != antigravityDefaultModel
 		targetModel := ""
 		if modelRequested {
@@ -1450,7 +1459,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 	}
 
-	if spec.AntigravityQuotaBlocked != nil && spec.AntigravityQuotaBlocked(conn.apiKeySelected.Load()) {
+	// A concurrent turn may have reached quota while configuration was in flight.
+	if quotaBlocked() {
 		return failed("rate_limited", "Antigravity cooldown is active")
 	}
 	if t.hookEP != nil {

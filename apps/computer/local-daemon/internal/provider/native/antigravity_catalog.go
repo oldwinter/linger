@@ -61,7 +61,16 @@ func PrepareAntigravityProtocolProbe(tempBase string) ([]string, func(), error) 
 	return args, release, err
 }
 
-func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seedCredentials bool) (string, string, error) {
+func antigravityBackgroundSeed(ctx context.Context, env map[string]string, fileWrapper, apiKeyFallback bool) *localworkspace.AntigravityRuntimeHomeOptions {
+	omitLogin := apiKeyFallback
+	if !apiKeyFallback && !fileWrapper {
+		_, state, active := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+		omitLogin = active || state == localworkspace.AntigravityIdentityInconclusive
+	}
+	return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: omitLogin}
+}
+
+func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seed *localworkspace.AntigravityRuntimeHomeOptions) (string, string, error) {
 	geminiDir := localworkspace.AntigravityGeminiDir(baseDir)
 	appDataDir := localworkspace.AntigravityAppDataDir(baseDir)
 	for _, dir := range []string{baseDir, geminiDir, appDataDir} {
@@ -69,8 +78,8 @@ func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seedCr
 			return "", "", err
 		}
 	}
-	if seedCredentials {
-		if err := localworkspace.SeedAntigravityAppDataDir(appDataDir, env); err != nil {
+	if seed != nil {
+		if err := localworkspace.SeedAntigravityAppDataDirWithOptions(appDataDir, env, *seed); err != nil {
 			return "", "", err
 		}
 	}
@@ -83,7 +92,7 @@ func prepareAntigravityProbeWithAppData(tempBase string) ([]string, string, stri
 		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	release := func() { _ = removeRoot() }
-	geminiDir, logFile, err := prepareAntigravityIsolatedDir(root, nil, false)
+	geminiDir, logFile, err := prepareAntigravityIsolatedDir(root, nil, nil)
 	if err != nil {
 		release()
 		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
@@ -287,6 +296,9 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 		}
 		if signal.CustomWrapper || signal.TokenModified || signal.KeyringUnavailableCreated {
 			identity, lookupState = localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)
+			// A file-backed handshake without a readable account must not
+			// be backfilled from a different host login during discovery.
+			result.AccountIdentityKnown = lookupState == localworkspace.AntigravityIdentityAbsent
 		}
 		switch lookupState {
 		case localworkspace.AntigravityIdentityKnown:

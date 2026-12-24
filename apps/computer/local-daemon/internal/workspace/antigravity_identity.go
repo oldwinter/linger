@@ -206,7 +206,13 @@ func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPu
 	if err != nil || len(data) == 0 {
 		return AntigravityPublicIdentity{}, false
 	}
-	return ParseAntigravityPublicIdentity(data)
+	if id, ok := ParseAntigravityPublicIdentity(data); ok {
+		return id, true
+	}
+	// An isolated grant can be opaque to the Daemon even though agy can
+	// use it. Keep its local scope distinct without inventing an email or
+	// treating the mere presence of a host file as proof of authentication.
+	return AntigravityPublicIdentity{AccountKeyHash: computeAntigravityIdentityHash("", "", "", data)}, true
 }
 
 // AntigravityAppDataTokenDigest returns a one-way SHA-256 hex digest of
@@ -319,24 +325,26 @@ func AntigravityConfirmedDifferentAccount(left, right AntigravityPublicIdentity)
 // account; a distinct wrapper account without an email preserves an empty
 // email rather than borrowing the host account's email.
 func ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir string, environment map[string]string) (AntigravityPublicIdentity, bool) {
-	if strings.TrimSpace(appDataDir) != "" {
-		if isolated, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
-			if strings.TrimSpace(isolated.Email) != "" {
-				return isolated, true
-			}
-			for _, host := range antigravityHostIdentityCandidates(environment) {
-				if strings.TrimSpace(host.Email) != "" && AntigravitySameAccount(isolated, host) {
-					isolated.Email = host.Email
-					if isolated.DisplayName == "" {
-						isolated.DisplayName = host.DisplayName
-					}
-					break
-				}
-			}
-			return isolated, true
-		}
+	if isolated, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
+		return antigravityIdentityWithMatchingEmail(isolated, environment), true
 	}
 	return ReadAntigravityHostActivePublicIdentity(environment)
+}
+
+func antigravityIdentityWithMatchingEmail(isolated AntigravityPublicIdentity, environment map[string]string) AntigravityPublicIdentity {
+	if isolated.Email != "" || isolated.AuthMethod == "" {
+		return isolated
+	}
+	for _, host := range antigravityHostIdentityCandidates(environment) {
+		if strings.TrimSpace(host.Email) != "" && AntigravitySameAccount(isolated, host) {
+			isolated.Email = host.Email
+			if isolated.DisplayName == "" {
+				isolated.DisplayName = host.DisplayName
+			}
+			break
+		}
+	}
+	return isolated
 }
 
 // ResolveAntigravityProbePublicIdentity resolves the effective public identity
@@ -369,18 +377,11 @@ func ResolveAntigravityProbePublicIdentityState(
 	signal AntigravityProbeIdentitySignal,
 	environment map[string]string,
 ) (AntigravityPublicIdentity, AntigravityIdentityLookupState) {
-	if signal.TokenModified || signal.KeyringUnavailableCreated {
-		if id, ok := ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, environment); ok {
-			return id, AntigravityIdentityKnown
+	if signal.TokenModified || signal.KeyringUnavailableCreated || signal.CustomWrapper {
+		if id, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
+			return antigravityIdentityWithMatchingEmail(id, environment), AntigravityIdentityKnown
 		}
 		return AntigravityPublicIdentity{}, AntigravityIdentityAbsent
-	}
-	if signal.CustomWrapper && strings.TrimSpace(appDataDir) != "" {
-		if _, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
-			if id, effOK := ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, environment); effOK {
-				return id, AntigravityIdentityKnown
-			}
-		}
 	}
 	hostID, hostState, keychainActive := ReadAntigravityHostActivePublicIdentityStateContext(ctx, environment)
 	if hostState == AntigravityIdentityInconclusive {

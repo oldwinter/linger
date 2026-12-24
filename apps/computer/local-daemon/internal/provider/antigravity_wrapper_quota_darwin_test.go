@@ -110,14 +110,26 @@ exec "$TEST_AGY_HELPER" "$@"
 		{"environment", agy, "env", token},
 		{"outside-path", outside, "config", token},
 		{"path-unified", "", "", unified},
+		{"opaque-unified", "", "", unified},
+		{"no-orca", "", "", token},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := maps.Clone(env)
+			expectEmail := fileEmail
+			if tc.name == "no-orca" {
+				env["ORCA_CLI_COMMAND"] = filepath.Join(bin, "missing-orca")
+				ws.InvalidateAntigravityOrcaIdentityCache()
+				t.Cleanup(ws.InvalidateAntigravityOrcaIdentityCache)
+			}
 			if tc.login == unified {
 				env["HOME"] = t.TempDir()
 				env["TEST_LOGIN_FILE"] = unified
 				dir := ws.AntigravityUserAppDataDir(env)
-				writeAntigravityTestFile(t, filepath.Join(dir, unified), testAntigravityOAuthPayload(t, fileEmail, "test", "file"))
+				payload := testAntigravityOAuthPayload(t, fileEmail, "test", "file")
+				if tc.name == "opaque-unified" {
+					payload, expectEmail = "opaque-unified-login", ""
+				}
+				writeAntigravityTestFile(t, filepath.Join(dir, unified), payload)
 				writeAntigravityTestFile(t, filepath.Join(dir, unified+"-session"), "")
 			}
 			result, err := Discover(t.Context(), DiscoveryOptions{
@@ -128,8 +140,9 @@ exec "$TEST_AGY_HELPER" "$@"
 				t.Fatalf("wrapper discovery failed: %v", err)
 			}
 			diag := result.Diagnostics[0]
-			if diag.AccountKeyHash != file.AccountKeyHash || diag.AccountEmail != fileEmail || diag.AntigravityLoginSource != ws.AntigravityStorageFileStore {
-				t.Error("discovery reported the wrong wrapper account")
+			if !diag.AccountIdentityKnown || diag.AccountKeyHash == "" || diag.AccountKeyHash == host.AccountKeyHash ||
+				(expectEmail != "" && diag.AccountKeyHash != file.AccountKeyHash) || diag.AccountEmail != expectEmail || diag.AntigravityLoginSource != ws.AntigravityStorageFileStore {
+				t.Fatal("discovery reported the wrong wrapper account")
 			}
 			spec := OperationSpec{
 				Provider: "antigravity", OperationKind: "run.start", Model: "gemini-pro", Environment: env,
@@ -146,6 +159,9 @@ exec "$TEST_AGY_HELPER" "$@"
 					return fakeFailoverRuntime{onStart: func(_ context.Context, prompt string, run native.RunSpec) (*native.Run, error) {
 						calls++
 						_, err := os.Stat(filepath.Join(ws.AntigravityAppDataDir(run.RuntimeHome), tc.login))
+						if prompt == "native-limit" && os.IsNotExist(err) {
+							return finishedRun(native.Outcome{Status: "failed", Error: "Individual quota reached. Resets in 1h."}), nil
+						}
 						if prompt == "native" {
 							if os.IsNotExist(err) {
 								return finishedRun(native.Outcome{Status: "completed", Output: "ok"}), nil
@@ -177,22 +193,34 @@ exec "$TEST_AGY_HELPER" "$@"
 			if res := start("available"); res.Status != "completed" {
 				t.Fatalf("ready wrapper lost its login: %s", res.FailureCode)
 			}
-			if res := start("exhausted"); res.FailureCode != "rate_limited" || res.AccountEmail != fileEmail || res.CooldownBlocked {
+			if res := start("exhausted"); res.FailureCode != "rate_limited" || res.AccountEmail != expectEmail || res.CooldownBlocked {
 				t.Fatal("wrong file limit attribution")
 			}
-			if res := start("retry"); !res.CooldownBlocked || calls != 2 || res.AccountEmail != fileEmail {
+			if res := start("retry"); !res.CooldownBlocked || calls != 2 || res.AccountEmail != expectEmail {
 				t.Fatal("file cooldown was not enforced")
 			}
 			if _, _, blocked := activeQuotaCooldownForSpecWithIdentity(executor.QuotaCooldown, spec, "probe", host.AccountKeyHash); blocked {
 				t.Fatal("wrapper quota blocked the Keychain account")
 			}
-			if tc.name == "path" {
+			if tc.name == "path" || tc.name == "no-orca" {
 				// Replace the script at the same path while discovery is still stale.
 				// Neither a wrapper cooldown nor its login can follow the native binary.
 				writeAntigravityTestFile(t, agy, "\xcf\xfa\xed\xfe")
 				t.Cleanup(func() { writeAntigravityTestFile(t, agy, wrapper) })
 				if res := start("native"); res.Status != "completed" || calls != 3 {
 					t.Errorf("switched native launch with old discovery: code=%s, blocked=%t", res.FailureCode, res.CooldownBlocked)
+				}
+				if tc.name == "no-orca" {
+					if res := start("native-limit"); res.FailureCode != "rate_limited" || res.AccountEmail != "" || !res.AccountIdentityKnown || res.CooldownBlocked {
+						t.Fatal("native Keychain failure inherited the file account")
+					}
+					if res := start("native"); !res.CooldownBlocked || res.AccountEmail != "" || calls != 4 {
+						t.Fatal("unknown native login failed to enforce its own cooldown")
+					}
+					if _, _, blocked := activeQuotaCooldownForSpecWithIdentity(executor.QuotaCooldown, spec, "probe", file.AccountKeyHash); !blocked {
+						t.Fatal("unknown native login erased the file cooldown")
+					}
+					return
 				}
 				spec.AccountKeyHash, spec.AccountEmail = host.AccountKeyHash, host.Email
 				if res := start("native"); res.Status != "completed" {
@@ -203,6 +231,63 @@ exec "$TEST_AGY_HELPER" "$@"
 				}
 			}
 		})
+	}
+}
+
+func TestAntigravityBackgroundLoginProjection(t *testing.T) {
+	fake := buildAntigravityFakeBinary(t)
+	bin := t.TempDir()
+	env := map[string]string{"HOME": t.TempDir(), "PATH": bin, "ORCA_CLI_COMMAND": mockAntigravityKeychain(t, bin),
+		"TEST_PRINT": fake, "GEMINI_API_KEY": "fixture", "NATIVE_AGY_FAKE": "model-invoke-json"}
+	dir := ws.AntigravityUserAppDataDir(env)
+	for _, suffix := range []string{"", "-unified", "-unified-session"} {
+		writeAntigravityTestFile(t, filepath.Join(dir, "antigravity-oauth-token"+suffix), "synthetic-grant")
+	}
+	agy := filepath.Join(bin, "agy")
+	writeAntigravityTestFile(t, agy, `#!/bin/sh
+for arg in "$@"; do
+    if [ "$prev" = "--gemini_dir" ]; then dir="$arg/antigravity-cli"; fi
+    prev=$arg
+done
+count=0
+for file in "$dir"/antigravity-oauth-token*; do
+    if [ -f "$file" ]; then count=$((count+1)); fi
+done
+echo "$count" >> "$TEST_COUNTS"
+exec "$TEST_PRINT" "$@"
+`)
+	for _, resident := range []bool{false, true} {
+		var fileWrapper bool
+		invoker := ModelInvoker{TempBase: t.TempDir(), StableWorkDir: t.TempDir(),
+			AntigravitySessions: &AntigravitySessions{Root: t.TempDir()},
+			Lookup: func(context.Context, string) (ModelInvokeRuntime, bool, error) {
+				return ModelInvokeRuntime{ExecutablePath: agy, Environment: env, AntigravityFileWrapper: fileWrapper}, true, nil
+			},
+		}
+		t.Cleanup(invoker.Close)
+		req := ModelInvokeRequest{RuntimeType: "antigravity", Mode: ModelInvokeText, Instructions: "Test", Input: "Hello", Timeout: 10 * time.Second}
+		if resident {
+			req.SessionKey, req.StreamDeltas = "background", true
+		}
+		for _, tc := range []struct {
+			mode, want string
+			file       bool
+		}{
+			{"model-invoke-json", "0\n", false}, {"model-invoke-json", "3\n", true},
+			{"signed-out", "0\n0\n", false}, {"signed-out", "3\n0\n", true},
+		} {
+			fileWrapper = tc.file
+			env["TEST_COUNTS"] = filepath.Join(t.TempDir(), "counts")
+			env["NATIVE_AGY_FAKE"] = tc.mode
+			if resident {
+				req.SessionKey = tc.mode
+			}
+			result := invoker.Invoke(t.Context(), req)
+			got, err := os.ReadFile(env["TEST_COUNTS"])
+			if err != nil || result.Outcome != ModelInvokeCompleted || string(got) != tc.want {
+				t.Errorf("resident=%t mode=%s: outcome=%s projected file counts %q, want %q", resident, tc.mode, result.Outcome, got, tc.want)
+			}
+		}
 	}
 }
 

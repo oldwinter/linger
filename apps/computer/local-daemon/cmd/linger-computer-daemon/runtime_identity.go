@@ -150,6 +150,10 @@ func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.Discover
 				diag.AccountKeyHash = prev.AccountKeyHash
 				diag.AccountIdentityKnown = prev.AccountIdentityKnown
 			}
+			if diag.AntigravityLoginSource == "" {
+				diag.AntigravityLoginSource = prev.AntigravityLoginSource
+				diag.AntigravityFileRetry = prev.AntigravityFileRetry
+			}
 		}
 	}
 	return provider.DiscoveryResult{

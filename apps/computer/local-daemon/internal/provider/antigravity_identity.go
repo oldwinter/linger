@@ -218,15 +218,14 @@ func resolveOperationFailureIdentity(
 
 func (p pinnedOperationIdentity) usesFileWrapper(spec OperationSpec) bool {
 	// A native executable may have replaced the probed script in place.
+	if p.hostKeychainActive && spec.AntigravityLoginSource != "" {
+		return spec.AntigravityLoginSource.UsesFileWrapper(spec.AntigravityFileRetry, spec.ExecutablePath, spec.ExecutableOverride)
+	}
 	if !ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
 		return false
 	}
 	if !p.hostKeychainActive {
 		return true
-	}
-	if spec.AntigravityLoginSource != "" {
-		return spec.AntigravityLoginSource == ws.AntigravityStorageFileStore ||
-			(spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey && spec.AntigravityFileRetry)
 	}
 	// Direct callers without a store can still pin the discovered file
 	// account, including a grant with the same subject as the Keychain.
@@ -248,6 +247,13 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
 		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
 		pinned.fileWrapper = pinned.usesFileWrapper(spec)
+		if pinned.hostKeychainActive && !pinned.fileWrapper && !pinned.hasHostActiveIdentity &&
+			spec.AntigravityLoginSource == ws.AntigravityStorageFileStore {
+			// The executable is now native. Without public Keychain metadata
+			// use its credential scope and suppress the old script's label.
+			pinned.accountKeyHash, pinned.adoptedEmail = "", ""
+			pinned.adoptedIdentity, pinned.adoptedIdentityKnown = false, true
+		}
 		if pinned.fileWrapper && pinned.hasHostIdentity && !pinned.adoptedIdentity && spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey {
 			pinned.accountKeyHash = pinned.hostIdentity.AccountKeyHash
 			pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostIdentity.Email)
@@ -305,6 +311,9 @@ func runtimeHomeIdentityMatchesUntouchedHostSeed(
 func (p pinnedOperationIdentity) connectionLogin(spec OperationSpec, apiKey bool) OperationSpec {
 	if apiKey {
 		spec.AntigravityLoginSource = ws.AntigravityStorageAPIKey
+	} else if p.hostKeychainActive && !p.fileWrapper && spec.AntigravityLoginSource == ws.AntigravityStorageFileStore {
+		spec.AntigravityLoginSource = ws.AntigravityStorageKeychain
+		spec.AccountKeyHash, spec.AccountEmail, spec.AccountIdentityKnown = p.accountKeyHash, p.hostActiveIdentity.Email, true
 	} else if spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey {
 		spec.AntigravityLoginSource = ws.AntigravityStorageFileStore
 		if p.hostKeychainActive && !p.fileWrapper {
@@ -454,7 +463,13 @@ func applyCompletedOperationIdentityAndCooldown(
 				return
 			}
 			bucket := quotaCooldownBucketForSpec(spec)
-			e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket), spec.Provider, pinned.quotaGeneration)
+			scopeKey := quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket)
+			// A blocked login never starts a prompt. Any active deadline now
+			// belongs to a concurrent request and must expire on its own.
+			if antigravityLoginQuota(scopeKey) {
+				return
+			}
+			e.QuotaCooldown.ClearIfGeneration(scopeKey, spec.Provider, pinned.quotaGeneration)
 			if isAntigravity && bucket != AntigravityQuotaBucketAll {
 				e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, AntigravityQuotaBucketAll), spec.Provider, pinned.quotaGeneration)
 			}
@@ -487,14 +502,19 @@ func applyCompletedOperationIdentityAndCooldown(
 	if strings.TrimSpace(result.PublicDetail) == "" {
 		result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
 	}
-	if useSingleAccountCooldown && !credChanged {
+	if useSingleAccountCooldown {
 		scopeKey := quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket)
+		// A credential rotation can race an isolated wrapper's 429. Retain
+		// confirmed login limits, but never adopt a stale observation.
+		if credChanged && !antigravityLoginQuota(scopeKey) {
+			return
+		}
 		var (
 			entered bool
 			active  QuotaCooldown
 			applied bool
 		)
-		if shouldAdoptObserved {
+		if shouldAdoptObserved && !credChanged {
 			entered, active, applied = e.QuotaCooldown.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
 				spec.Provider,
 				pinned.baseScope,

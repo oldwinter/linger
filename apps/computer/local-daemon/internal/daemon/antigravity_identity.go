@@ -6,7 +6,14 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
+
+type antigravityLogin struct {
+	source      localworkspace.AntigravityCredentialStorageMode
+	fileRetry   bool
+	fileWrapper bool
+}
 
 type antigravityIdentityState struct {
 	present            bool
@@ -16,8 +23,16 @@ type antigravityIdentityState struct {
 	accountEmail       string
 	accountKeyHash     string
 	executableOverride string
+	login              antigravityLogin
 	cached             bool
 	inconclusive       bool
+}
+
+func (s antigravityIdentityState) usesFileWrapper() bool {
+	if s.login.source != "" {
+		return s.login.fileWrapper
+	}
+	return provider.IsCustomAntigravityWrapperPath("", s.executableOverride)
 }
 
 func normalizeAntigravityIdentityState(present bool, status, version, accountEmail, accountKeyHash, executableOverride string) antigravityIdentityState {
@@ -49,6 +64,13 @@ func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagn
 			state := normalizeAntigravityIdentityState(true, diag.Status, diag.Version, diag.AccountEmail, diag.AccountKeyHash, diag.ExecutableOverride)
 			state.cached = diag.AccountObservationCached
 			state.inconclusive = diag.AccountIdentityInconclusive
+			if state.status == "ready" {
+				state.login = antigravityLogin{
+					source:      diag.AntigravityLoginSource,
+					fileRetry:   diag.AntigravityFileRetry,
+					fileWrapper: diag.AntigravityLoginSource.UsesFileWrapper(diag.AntigravityFileRetry, diag.ExecutablePath, diag.ExecutableOverride),
+				}
+			}
 			return state
 		}
 	}
@@ -57,6 +79,7 @@ func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagn
 
 type antigravityTransition struct {
 	changed            bool
+	loginChanged       bool
 	readyToReady       bool
 	versionChanged     bool
 	accountChanged     bool
@@ -92,8 +115,10 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 	versionChanged := prev.version != next.version
 	accountChanged := provider.AntigravityAccountIdentityChanged(prev.accountEmail, prev.accountKeyHash, next.accountEmail, next.accountKeyHash)
 	accountHashChanged := prev.accountKeyHash != next.accountKeyHash
+	loginChanged := prev.login.source != "" && next.login.source != "" && prev.login != next.login
 	return antigravityTransition{
-		changed:            versionChanged || accountChanged,
+		changed:            versionChanged || accountChanged || loginChanged,
+		loginChanged:       loginChanged,
 		readyToReady:       true,
 		versionChanged:     versionChanged,
 		accountChanged:     accountChanged,
@@ -136,6 +161,15 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	pendingGen := d.antigravityPendingCredGen
 	d.hasAntigravityPendingCredGen = false
 	d.antigravityPendingCredGen = 0
+
+	// Even matching public subjects cannot make a resident switch stores.
+	// A credential notification may already have retired the old process.
+	if tr.loginChanged {
+		if pendingCred && (tracker == nil || tracker.Generation("antigravity") == pendingGen) {
+			return antigravityReconcileAction{}
+		}
+		return antigravityReconcileAction{reason: "credentials_changed"}
+	}
 
 	pureVersionUpgrade := tr.readyToReady && tr.versionChanged && !tr.accountChanged && !tr.accountHashChanged
 	preserveHashForAccountSwitch := func() string {

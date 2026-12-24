@@ -117,6 +117,19 @@ exec "$TEST_AGY_ROUTING_ACP" "$@"
 			stale.Environment[key] = "second-fixture"
 			run(stale, "", true, false, 1)
 			run(stale, "", true, true, 1)
+			// The old catalog can include a model the fallback key cannot use.
+			// Its active limit takes precedence over rejecting that model.
+			stale.Model = "gemini-unavailable-tier"
+			stale.ThinkingLevel = "high"
+			configs, prompts := count("session/set_config_option"), count("session/prompt")
+			op, err := x.Start(t.Context(), stale, func(context.Context, protocol.Event) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := <-op.Result; !got.CooldownBlocked || got.ModelRejected || got.FailureCode != "rate_limited" ||
+				configs != count("session/set_config_option") || prompts != count("session/prompt") {
+				t.Fatalf("cooling fallback reached model selection: %s", got.FailureCode)
+			}
 			if err := os.Remove(login); err != nil {
 				t.Fatal(err)
 			}

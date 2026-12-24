@@ -117,9 +117,10 @@ const claudeWorkspaceTools = "Read,Write,Edit,Glob,Grep"
 
 // ModelInvokeRuntime is an installed Runtime a model call runs.
 type ModelInvokeRuntime struct {
-	ExecutablePath string
-	Environment    map[string]string
-	Version        string
+	AntigravityFileWrapper bool `json:"-"`
+	ExecutablePath         string
+	Environment            map[string]string
+	Version                string
 	// DefaultModel is the model the Runtime's own catalog marks as its
 	// default for the signed-in account; empty when it marks none.
 	DefaultModel string
