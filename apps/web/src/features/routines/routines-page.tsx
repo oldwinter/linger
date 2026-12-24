@@ -359,6 +359,7 @@ export function RoutinesPage() {
       filterRoutines({
         agentsByActorId,
         nowMs,
+        quotaTasks,
         roomFilter: effectiveRoomFilter,
         roomsById,
         routines,
@@ -369,6 +370,7 @@ export function RoutinesPage() {
       agentsByActorId,
       effectiveRoomFilter,
       nowMs,
+      quotaTasks,
       roomsById,
       routines,
       searchQuery,

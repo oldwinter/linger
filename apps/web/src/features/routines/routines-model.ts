@@ -271,8 +271,13 @@ export function matchesSearchQuery(
   routine: TeamHubRoutine,
   context: RoutineRoomContext,
   normalizedQuery: string,
+  quotaShortId?: string,
 ): boolean {
   if (!normalizedQuery) return true;
+  if (quotaShortId) {
+    const id = quotaShortId.toLowerCase();
+    if (normalizedQuery === `#${id}` || normalizedQuery === id) return true;
+  }
   const fields: Array<string | null | undefined> = [
     routine.name,
     routine.instruction,
@@ -313,6 +318,7 @@ export function matchesSearchQuery(
 export function filterRoutines({
   agentsByActorId,
   nowMs,
+  quotaTasks,
   roomFilter,
   roomsById,
   routines,
@@ -321,6 +327,7 @@ export function filterRoutines({
 }: {
   agentsByActorId: ReadonlyMap<string, TeamHubTenantAgent>;
   nowMs: number;
+  quotaTasks?: ReturnType<typeof quotaWaitTasks>;
   roomFilter: string;
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
   routines: readonly TeamHubRoutine[];
@@ -340,7 +347,12 @@ export function filterRoutines({
       roomsById,
       agentsByActorId,
     );
-    return matchesSearchQuery(routine, context, normalizedQuery);
+    return matchesSearchQuery(
+      routine,
+      context,
+      normalizedQuery,
+      quotaTasks?.get(routine.id)?.shortId,
+    );
   });
 }
 

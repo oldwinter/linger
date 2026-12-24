@@ -550,9 +550,22 @@ describe("RoutinesPage", () => {
     const second = screen.getByTestId("global-routine-row-b");
     const title = (row: HTMLElement) =>
       within(row).getByRole("button", { name: /^Inventory #/ }).textContent;
-    const activeName = title(second);
-    expect(title(first)).not.toBe(activeName);
+    expect(title(first)).toBe("Inventory #ab34cd");
+    const activeName = "Inventory #ab34cd-2";
+    expect(title(second)).toBe(activeName);
+    const search = screen.getByTestId("routines-search-input");
+    fireEvent.change(search, { target: { value: "#ab34cd" } });
+    expect(first).toBeVisible();
+    expect(screen.queryByTestId("global-routine-row-b")).toBeNull();
+    for (const value of ["#ab34cd-2", "ab34cd-2"]) {
+      fireEvent.change(search, { target: { value } });
+      expect(screen.queryByTestId("global-routine-row-a")).toBeNull();
+      expect(title(screen.getByTestId("global-routine-row-b"))).toBe(
+        activeName,
+      );
+    }
     fireEvent.click(screen.getByTestId("routines-filter-active"));
+    fireEvent.change(search, { target: { value: "" } });
     expect(screen.queryByTestId("global-routine-row-a")).toBeNull();
     expect(title(screen.getByTestId("global-routine-row-b"))).toBe(activeName);
   });
