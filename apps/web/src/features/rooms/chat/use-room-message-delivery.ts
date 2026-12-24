@@ -486,7 +486,13 @@ export function useRoomMessageDelivery({
       if (!validateQueuedSend) networkStartedRef.current.add(current.clientId);
       const result = await composition.createMessage({
         attachments: sending.attachmentInputs,
-        uploadAttempts: sending.uploadAttempts,
+        // An omitted suffix means attempt zero on replay. A failed re-upload
+        // must not advance the sender's in-memory counter past that attempt.
+        uploadAttempts:
+          sending.uploadAttempts ??
+          (uncertain && sending.attachmentInputs.length
+            ? sending.attachmentInputs.map(() => 0)
+            : undefined),
         saveUploadAttempts: async (attempts) => {
           // Navigation can cancel staged files. Never re-key a possible replay.
           if (controller.signal.aborted && uncertain) return;

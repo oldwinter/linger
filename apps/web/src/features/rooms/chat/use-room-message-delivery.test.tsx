@@ -150,6 +150,35 @@ describe("Room Message delivery identity", () => {
     ]);
   });
 
+  it("replays the original file after a transient upload failure on recovery", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const original = {
+      ...persistedIntent(testOutboxScope("room-1"), "one", "Shared"),
+      status: "unknown" as const,
+      attachmentInputs: [{ clientId: "file", file: new File(["a"], "a.txt") }],
+    };
+    await store.put(original);
+    const upload = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError())
+      .mockResolvedValue({ id: "original" });
+    const create = vi.fn<TestRouteHandler>(() => committedMessage());
+    const { client } = messageClient(create);
+    const tab = renderStoredDelivery(
+      store,
+      roomMessageSender({ ...client, uploadMessageAttachment: upload })
+        .createMessage,
+    );
+    await waitFor(() => expect(tab.result.current.outgoing).toHaveLength(1));
+    await act(async () => tab.result.current.retryMessage("one"));
+    expect(create).not.toHaveBeenCalled();
+    await act(async () => tab.result.current.retryMessage("one"));
+    const key = `${original.idempotencyKey}:attachment:file`;
+    expect(upload.mock.calls.map((call) => call[2])).toEqual([key, key]);
+    expect(create).toHaveBeenCalledOnce();
+    expect(await store.list(original.scope)).toEqual([]);
+  });
+
   it("cancels an interrupted send even if marking it interrupted failed", async () => {
     const store = createMemoryRoomMessageOutbox();
     const original = persistedIntent(
