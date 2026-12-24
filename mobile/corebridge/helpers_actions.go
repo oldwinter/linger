@@ -30,6 +30,9 @@ type pendingHelperCreateAttempt struct {
 }
 
 func helperCreateHostKey(snap state.Snapshot, client *api.Client) string {
+	if snap.WorkspaceScope != "" {
+		return snap.WorkspaceScope
+	}
 	var hostID, baseURL string
 	if snap.ActiveHost != nil {
 		hostID = strings.TrimSpace(snap.ActiveHost.ID)
@@ -274,7 +277,7 @@ func (r *Runtime) reconcileCreatedHelperMutation(ctx context.Context, rec helper
 			}
 		}
 
-		if sameHostTenant && agentID != "" && r.store.ReconcileHelperReceipt(rec.client, rec.tenantID, h) {
+		if sameHostTenant && agentID != "" && r.store.ReconcileWorkspaceReceipt(ctx, rec.client, rec.tenantID, h) {
 			snap = r.store.Snapshot()
 			if reconciled, ok := findHelperInSnapshot(snap, agentID); ok {
 				h = reconciled
@@ -455,7 +458,7 @@ func (r *Runtime) handleHelpersDetail(ctx context.Context, payload json.RawMessa
 	}
 
 	var recentHandoffs []api.HelperHandoff
-	if client, tenantID := r.optionalHelpersClient(snap); client != nil {
+	if client, tenantID := r.optionalHelpersClient(ctx, snap); client != nil {
 		if ov, err := client.GetHelperOverview(ctx, tenantID, h.AgentID); err == nil {
 			h = mergeOverviewIntoHelper(h, ov)
 			recentHandoffs = nonNilSlice(ov.RecentHandoffs)
@@ -553,7 +556,7 @@ func (r *Runtime) handleHelpersFromConversationPlan(ctx context.Context, payload
 	snap := r.store.Snapshot()
 	localRec := helpers.Recommend(intent, snap.Helpers, overridePtr)
 
-	if client, _ := r.optionalHelpersClient(snap); client != nil {
+	if client, _ := r.optionalHelpersClient(ctx, snap); client != nil {
 		req := api.HelperIntakePlanRequest{
 			Intent:           intent,
 			PreferredPurpose: wirePurpose,
@@ -638,7 +641,7 @@ func (r *Runtime) handleHelpersFromConversationCommit(ctx context.Context, paylo
 		return nil, "INVALID_PAYLOAD", fmt.Errorf("corebridge: invalid action %q", action)
 	}
 
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -800,7 +803,7 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 		validatedCadence = cad
 	}
 
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1139,7 +1142,7 @@ func (r *Runtime) handleHelpersUpdate(ctx context.Context, payload json.RawMessa
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: at least one helper field is required for update")
 	}
 
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}

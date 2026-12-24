@@ -82,7 +82,7 @@ func TestOfflineOutboxColdStart(t *testing.T) {
 	if !ok || profile.ID != "preview_host" || profile.TenantID != f.TenantID {
 		t.Fatalf("missing saved host or tenant")
 	}
-	if err := rt.cfgStore.SaveSecret(profile.ID, f.ValidToken); err != nil {
+	if err := rt.cfgStore.SaveSecret(profile.ID, "fixture"); err != nil {
 		t.Fatal(err)
 	}
 	rt.store.SetOnline(false)
@@ -257,6 +257,9 @@ func TestOfflineOutboxSkipsOtherTenants(t *testing.T) {
 	}
 	dispatchWorkTestAction[QuickTalkFlushResultDTO](t, rt, "quicktalk.flush", nil)
 	got := dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", map[string]bool{"reload_latest": true})
+	if stats, err := cs.Stats(ctx); err != nil || stats.Outbox != 0 {
+		t.Fatal("diagnostics counted outbox items from another tenant")
+	}
 	items, err := cs.ListOutbox(ctx)
 	if err != nil || len(items) != 2 || items[0].Attempts != 0 || items[1].Attempts != 0 || len(rt.store.PendingQuickAskItems(ctx)) != 0 || len(srv.SnapshotQuickAskRequests()) != 0 || got.TodayText == "other note" || got.OutboxPending != 0 {
 		t.Fatalf("cross-tenant read or replay: %+v %+v %v", items, got, err)

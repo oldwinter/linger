@@ -133,6 +133,7 @@ type pocketDraft struct {
 type workActionState struct {
 	mu             sync.Mutex
 	pocketMu       sync.Mutex
+	pocketScope    string
 	pocketCache    *cache.Store
 	pocketTenant   string
 	pocketToday    string
@@ -324,7 +325,7 @@ func (r *Runtime) handleWorkListFiltered(ctx context.Context, payload json.RawMe
 	}
 
 	snap := r.store.Snapshot()
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" || !snap.Online {
 		cached := r.loadCachedWorkItems(ctx, snap)
 		filtered := filterWorkItemsLocally(cached, opts, p.IncludeArchived, currentIdentityActorID(snap))
@@ -360,7 +361,7 @@ func (r *Runtime) handleWorkListFiltered(ctx context.Context, payload json.RawMe
 		}
 	}
 
-	if cs := r.store.Cache(); cs != nil && len(items) > 0 {
+	if cs := r.store.CacheFor(ctx); cs != nil && len(items) > 0 {
 		_ = cs.UpsertWorkItems(ctx, items)
 	}
 
@@ -452,7 +453,7 @@ func (r *Runtime) handleWorkCreate(ctx context.Context, payload json.RawMessage)
 		return map[string]any{"work_item": wi, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
@@ -468,7 +469,7 @@ func (r *Runtime) handleWorkCreate(ctx context.Context, payload json.RawMessage)
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
+	if cs := r.store.CacheFor(ctx); cs != nil {
 		_ = cs.UpsertWorkItems(ctx, []api.WorkItem{created})
 	}
 	r.coalescer.MarkDirty("work", "live")
@@ -539,7 +540,7 @@ func (r *Runtime) handleWorkUpdate(ctx context.Context, payload json.RawMessage)
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo work item %q not found", wiID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -553,7 +554,7 @@ func (r *Runtime) handleWorkUpdate(ctx context.Context, payload json.RawMessage)
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
+	if cs := r.store.CacheFor(ctx); cs != nil {
 		_ = cs.UpsertWorkItems(ctx, []api.WorkItem{updated})
 	}
 	r.coalescer.MarkDirty("work")
@@ -617,7 +618,7 @@ func (r *Runtime) handleWorkTransition(ctx context.Context, payload json.RawMess
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo work item %q not found", wiID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -626,7 +627,7 @@ func (r *Runtime) handleWorkTransition(ctx context.Context, payload json.RawMess
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
+	if cs := r.store.CacheFor(ctx); cs != nil {
 		_ = cs.UpsertWorkItems(ctx, []api.WorkItem{updated})
 	}
 	r.coalescer.MarkDirty("work", "live")
@@ -670,7 +671,7 @@ func (r *Runtime) handleWorkArchive(ctx context.Context, payload json.RawMessage
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo work item %q not found", wiID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -685,7 +686,7 @@ func (r *Runtime) handleWorkArchive(ctx context.Context, payload json.RawMessage
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
+	if cs := r.store.CacheFor(ctx); cs != nil {
 		_ = cs.UpsertWorkItems(ctx, []api.WorkItem{updated})
 	}
 	r.coalescer.MarkDirty("work", "live")
@@ -751,7 +752,7 @@ func (r *Runtime) handleWorkDetail(ctx context.Context, payload json.RawMessage)
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil {
 		// Graceful offline fallback: serve cached work item if available.
@@ -772,7 +773,7 @@ func (r *Runtime) handleWorkDetail(ctx context.Context, payload json.RawMessage)
 
 	dto := fetchWorkDetailConcurrently(ctx, client, snap, wiID, strings.TrimSpace(p.Kind))
 	if dto.Item != nil {
-		if cs := r.store.Cache(); cs != nil {
+		if cs := r.store.CacheFor(ctx); cs != nil {
 			_ = cs.UpsertWorkItems(ctx, []api.WorkItem{*dto.Item})
 		}
 	}
@@ -956,7 +957,7 @@ func (r *Runtime) handleWorkAssign(ctx context.Context, payload json.RawMessage)
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo work item %q not found", wiID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -967,7 +968,7 @@ func (r *Runtime) handleWorkAssign(ctx context.Context, payload json.RawMessage)
 	var latest *api.WorkItem
 	if wi, gErr := client.GetWorkItem(ctx, wiID); gErr == nil {
 		latest = &wi
-		if cs := r.store.Cache(); cs != nil {
+		if cs := r.store.CacheFor(ctx); cs != nil {
 			_ = cs.UpsertWorkItems(ctx, []api.WorkItem{wi})
 		}
 	}
@@ -1017,7 +1018,7 @@ func (r *Runtime) handleWorkUnassign(ctx context.Context, payload json.RawMessag
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo work item %q not found", wiID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -1027,7 +1028,7 @@ func (r *Runtime) handleWorkUnassign(ctx context.Context, payload json.RawMessag
 	var latest *api.WorkItem
 	if wi, gErr := client.GetWorkItem(ctx, wiID); gErr == nil {
 		latest = &wi
-		if cs := r.store.Cache(); cs != nil {
+		if cs := r.store.CacheFor(ctx); cs != nil {
 			_ = cs.UpsertWorkItems(ctx, []api.WorkItem{wi})
 		}
 	}
@@ -1080,7 +1081,7 @@ func (r *Runtime) handleWorkCommentCreate(ctx context.Context, payload json.RawM
 		return map[string]any{"comment": cm, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -1127,7 +1128,7 @@ func (r *Runtime) handleWorkCommentUpdate(ctx context.Context, payload json.RawM
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo comment %q not found", commentID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -1176,7 +1177,7 @@ func (r *Runtime) handleWorkCommentDelete(ctx context.Context, payload json.RawM
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo comment %q not found", commentID)
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -1236,7 +1237,7 @@ func (r *Runtime) handleWorkPocketList(ctx context.Context, payload json.RawMess
 	ws.pocketMu.Lock()
 	defer ws.pocketMu.Unlock()
 
-	session := r.store.OutboxSession()
+	session := r.store.ReplaySession(ctx)
 	ws.bindPocketSession(session)
 	drafts, err := loadPocketDrafts(ctx, session)
 	if err != nil {
@@ -1292,12 +1293,18 @@ func (r *Runtime) handleWorkPocketList(ctx context.Context, payload json.RawMess
 					// Even an explicit overwrite should only replace the version we just read.
 					revision = expected
 				}
+				if r.store.SessionFor(ctx) != session {
+					return nil, "WORKSPACE_CHANGED", context.Canceled
+				}
 				saved, putErr = session.Client.PutTodayPocketNoteWithExpected(ctx, session.TenantID, draft.Text, draft.Date, revision)
 				if putErr == nil {
 					page.Items = mergePocketRecord(page.Items, saved)
 					out.TodayText, out.ExpectedUpdatedAt = findTodayPocketMeta(page.Items, today)
 					out.ServerText = out.TodayText
 				}
+			}
+			if r.store.SessionFor(ctx) != session {
+				return nil, "WORKSPACE_CHANGED", context.Canceled
 			}
 			if putErr == nil {
 				if err := session.Cache.AckOutbox(ctx, draft.id); err != nil {
@@ -1393,7 +1400,7 @@ func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMess
 	ws.pocketMu.Lock()
 	defer ws.pocketMu.Unlock()
 
-	session := r.store.OutboxSession()
+	session := r.store.SessionFor(ctx)
 	ws.bindPocketSession(session)
 	tenantID, client := session.TenantID, session.Client
 	if tenantID == "" {
@@ -1527,7 +1534,7 @@ func (r *Runtime) handleWorkPocketDelete(ctx context.Context, payload json.RawMe
 		return map[string]any{"deleted": true, "date": noteDate, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
@@ -1535,7 +1542,7 @@ func (r *Runtime) handleWorkPocketDelete(ctx context.Context, payload json.RawMe
 	if err := client.DeletePocketNote(ctx, snap.TenantID, noteDate); err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
+	if cs := r.store.CacheFor(ctx); cs != nil {
 		_ = cs.UpsertPocketNotes(ctx, snap.TenantID, []api.PocketNote{{NoteDate: noteDate, Body: ""}})
 	}
 	r.coalescer.MarkDirty("work")
@@ -1590,7 +1597,7 @@ func (r *Runtime) handleWorkPocketSendToAnotherMe(ctx context.Context, payload j
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	tenantID := strings.TrimSpace(snap.TenantID)
 	if client == nil || tenantID == "" {
@@ -1639,7 +1646,9 @@ func (r *Runtime) syncPendingPocket(ctx context.Context) {
 		return
 	}
 	defer r.inflight.Done()
-	session := r.store.OutboxSession()
+	session := r.store.SessionFor(ctx)
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if !session.Online || session.Client == nil {
 		return
 	}
@@ -1657,7 +1666,8 @@ func (r *Runtime) syncPendingPocket(ctx context.Context) {
 // Call with pocketMu held. A previous host's server date or revision must
 // never be used for a different host, even when the tenant ID is the same.
 func (ws *workActionState) bindPocketSession(session state.OutboxSession) {
-	if ws.pocketCache != session.Cache || ws.pocketTenant != session.TenantID {
+	if ws.pocketScope != session.Scope || ws.pocketCache != session.Cache || ws.pocketTenant != session.TenantID {
+		ws.pocketScope = session.Scope
 		ws.pocketCache, ws.pocketTenant = session.Cache, session.TenantID
 		ws.pocketToday, ws.pocketExpected = "", nil
 	}
@@ -1723,7 +1733,7 @@ func (r *Runtime) fetchLatestServerPocketToday(ctx context.Context, client *api.
 // --- General Helpers ---
 
 func (r *Runtime) loadCachedWorkItems(ctx context.Context, snap state.Snapshot) []api.WorkItem {
-	if cs := r.store.Cache(); cs != nil && strings.TrimSpace(snap.TenantID) != "" {
+	if cs := r.store.CacheFor(ctx); cs != nil && strings.TrimSpace(snap.TenantID) != "" {
 		if cached, err := cs.ListWorkItems(ctx, snap.TenantID); err == nil && len(cached) > 0 {
 			return cached
 		}

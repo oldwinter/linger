@@ -11,7 +11,8 @@ import (
 
 // ResumeRun manually resumes an interrupted Agent run via POST /v1/rooms/:r/runs/:run/resume.
 func (s *AppStore) ResumeRun(ctx context.Context, roomID, runID, requestID string) (api.RoomRunResumeResult, error) {
-	client := s.Client()
+	session := s.SessionFor(ctx)
+	client := session.Client
 	if client == nil {
 		return api.RoomRunResumeResult{}, errors.New(i18n.T("state.err.not_connected"))
 	}
@@ -27,6 +28,10 @@ func (s *AppStore) ResumeRun(ctx context.Context, roomID, runID, requestID strin
 	isNonResumable := status != "resumed" && status != "already_resumed" && status != "already_active"
 	if runs, rsErr := client.ListRoomRunStatuses(ctx, roomID); rsErr == nil {
 		s.mu.Lock()
+		if s.workspaceGen != session.Generation {
+			s.mu.Unlock()
+			return api.RoomRunResumeResult{}, context.Canceled
+		}
 		s.mergeRoomRunsLocked(roomID, runs)
 		if !isNonResumable {
 			s.transientError = ""
@@ -49,7 +54,8 @@ func (s *AppStore) ResumeRun(ctx context.Context, roomID, runID, requestID strin
 
 func (s *AppStore) refreshRoomRunStatusesAsync(ctx context.Context, gen uint64, targetRoomID string) {
 	s.mu.RLock()
-	if s.connGen != gen || s.client == nil {
+	session := s.outboxSessionLocked()
+	if s.connGen != gen || session.Client == nil {
 		s.mu.RUnlock()
 		return
 	}
@@ -78,7 +84,7 @@ func (s *AppStore) refreshRoomRunStatusesAsync(ctx context.Context, gen uint64, 
 				continue
 			}
 			s.mu.Lock()
-			if s.connGen != gen || s.client != client {
+			if s.connGen != gen || s.client != client || s.workspaceGen != session.Generation {
 				s.mu.Unlock()
 				return
 			}

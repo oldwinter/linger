@@ -65,10 +65,12 @@ type StartOptions struct {
 
 // ActionRequest is the JSON envelope passed to Runtime.Dispatch.
 type ActionRequest struct {
-	V       int             `json:"v,omitempty"`
-	ID      string          `json:"id,omitempty"`
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload,omitempty"`
+	WorkspaceScope      string          `json:"workspace_scope,omitempty"`
+	WorkspaceGeneration uint64          `json:"workspace_generation,omitempty"`
+	V                   int             `json:"v,omitempty"`
+	ID                  string          `json:"id,omitempty"`
+	Type                string          `json:"type"`
+	Payload             json.RawMessage `json:"payload,omitempty"`
 }
 
 // ActionResponse is the JSON envelope returned by Runtime.Dispatch.
@@ -87,11 +89,13 @@ type ActionResponse struct {
 // with room_id), "run:<id>" (or "run" with run_id), "live", "work", "library",
 // "helpers", "settings", "diagnostics". An empty Scopes slice defaults to ["core"].
 type SnapshotRequest struct {
-	V        int      `json:"v,omitempty"`
-	Scopes   []string `json:"scopes,omitempty"`
-	RoomID   string   `json:"room_id,omitempty"`
-	RunID    string   `json:"run_id,omitempty"`
-	SinceRev uint64   `json:"since_rev,omitempty"`
+	WorkspaceScope      string   `json:"workspace_scope,omitempty"`
+	WorkspaceGeneration uint64   `json:"workspace_generation,omitempty"`
+	V                   int      `json:"v,omitempty"`
+	Scopes              []string `json:"scopes,omitempty"`
+	RoomID              string   `json:"room_id,omitempty"`
+	RunID               string   `json:"run_id,omitempty"`
+	SinceRev            uint64   `json:"since_rev,omitempty"`
 }
 
 // SnapshotResponse is the JSON envelope returned by Runtime.Snapshot.
@@ -132,6 +136,9 @@ type HostCallResponse struct {
 
 // CoreScopeDTO is the lightweight global status projection ("core" scope).
 type CoreScopeDTO struct {
+	WorkspaceScope        string                           `json:"workspace_scope,omitempty"`
+	WorkspaceGeneration   uint64                           `json:"workspace_generation,omitempty"`
+	WorkspaceVerified     bool                             `json:"workspace_verified"`
 	DemoMode              bool                             `json:"demo_mode"`
 	ActiveTab             int                              `json:"active_tab"`
 	ActiveHost            *config.HostProfile              `json:"active_host,omitempty"`

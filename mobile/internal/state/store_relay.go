@@ -62,6 +62,9 @@ func relayPendingErrorPhase(err error) ConnectionPhase {
 // in OS keychain/SecretsBackend, completes the Noise_XK pairing handshake, and
 // activates the host (waiting asynchronously if desktop confirmation is pending).
 func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.HostProfile, error) {
+	if ctx.Value(selectionKey{}) == nil {
+		ctx = s.beginSelection(ctx)
+	}
 	payload, err := discovery.ParseRelayPairingURI(rawURI)
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
@@ -105,11 +108,20 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	connCtx, connCancel := context.WithCancel(ctx)
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s.mu.Lock()
+	if !s.selectionCurrentLocked(ctx) {
+		s.mu.Unlock()
+		connCancel()
+		sessCancel()
+		return config.HostProfile{}, context.Canceled
+	}
 	s.connGen++
+	s.appliedRefreshSeq = 0
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
-	s.identity = nil
+	s.resetWorkspaceLocked()
+	s.workspaceKey = config.BindCredentials("", phoneKey.Private)
 	s.identityHostID = ""
+	s.profileAddedAt = profile.AddedAt
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
 	prevSessionCancel := s.connSessionCancel
@@ -118,16 +130,10 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	prevStreamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
-	s.roomBodies = roomBodySync{}
-	s.presentation = nil
 	prevClient := s.client
 	s.client = nil
 	prevCache := s.cacheStore
 	s.cacheStore = nil
-	s.routineSession = &routineSession{}
-	s.routines = nil
-	s.rooms = nil
-	s.tenantID = ""
 	s.pendingRoutines = nil
 	s.streamSeen = false
 	s.refreshRunning = false
@@ -235,30 +241,18 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		}
 	}
 
-	if err := s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+	s.mu.Lock()
+	if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) {
+		err = context.Canceled
+	} else if err = s.cfg.SavePairing(profile, func() error { return s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private) }); err == nil {
+		err = s.cfg.SetActiveHost(profile.ID)
+	}
+	s.mu.Unlock()
+	if err != nil {
 		_ = client.Close()
 		connCancel()
 		sessCancel()
-		s.SetTransientError(api.PresentError(err))
 		return config.HostProfile{}, err
-	}
-	if err := s.cfg.UpsertHost(profile); err != nil {
-		_ = client.Close()
-		connCancel()
-		sessCancel()
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-	_ = s.cfg.SetActiveHost(profile.ID)
-
-	if cacheStore, cacheErr := s.openHostCache(connCtx, profile.ID); cacheErr == nil {
-		s.mu.Lock()
-		if s.connGen == myGen {
-			s.cacheStore = cacheStore
-		} else {
-			_ = cacheStore.Close()
-		}
-		s.mu.Unlock()
 	}
 
 	pending := sess.Pending()
@@ -541,6 +535,7 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 		s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
 	}
 	s.mu.Unlock()
+	go s.drainOutboxes(sessCtx)
 	if profile.PushEnabled {
 		go func() {
 			_, _ = s.SyncPushGrant(sessCtx)
@@ -762,6 +757,8 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 	s.mu.RLock()
 	awaitingApproval := s.relayPendingCode != ""
+	// Transport selection must remain available for identity revalidation.
+	client := s.client
 	s.mu.RUnlock()
 	if awaitingApproval {
 		return false
@@ -770,8 +767,7 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 	if !ok || ah.EffectivePreferredRoute() != config.RoutePreferenceAuto {
 		return false
 	}
-	client := s.Client()
-	if client == nil {
+	if client == nil || ctx.Err() != nil {
 		return false
 	}
 	if client.ActiveRouteTier() == relaytransport.RouteLAN {

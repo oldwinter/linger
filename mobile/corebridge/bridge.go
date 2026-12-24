@@ -37,13 +37,14 @@ const (
 
 // Runtime owns one isolated AppStore and host-adapter lifecycle inside the process.
 type Runtime struct {
-	cfg       StartConfig
-	host      HostBridge
-	cfgStore  *config.Store
-	store     *state.AppStore
-	pushProv  *hostPushProvider
-	media     *mediaCache
-	coalescer *notifyCoalescer
+	cfg            StartConfig
+	host           HostBridge
+	cfgStore       *config.Store
+	store          *state.AppStore
+	pushProv       *hostPushProvider
+	media          *mediaCache
+	workspaceMedia map[string]*mediaCache
+	coalescer      *notifyCoalescer
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -108,13 +109,17 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 		updater.SetRuntimeVersionFunc(func() string { return appVersion })
 	}
 
+	mediaDir := cacheDir
+	if mediaDir == "" {
+		mediaDir = filepath.Join(os.TempDir(), "lingerx-corebridge")
+	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	rt := &Runtime{
 		cfg:        cfg,
 		host:       host,
 		cfgStore:   cfgStore,
 		pushProv:   newHostPushProvider(host),
-		media:      newMediaCache(cacheDir),
+		media:      newMediaCache(filepath.Join(mediaDir, "demo-v1")),
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
 		systemDark: cfg.IsDark,
@@ -235,7 +240,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 					if baseCtx.Err() != nil {
 						return
 					}
-					_ = rt.store.ConnectHost(baseCtx, hostID)
+					_ = rt.store.AutoConnectHost(baseCtx, hostID)
 				}(ah.ID)
 			}
 		}
@@ -303,6 +308,23 @@ func (r *Runtime) emitEvent(ev EventEnvelope) {
 	}
 }
 
+// Raw fields distinguish legacy requests from explicitly empty, null or
+// incomplete native stamps. Both actions and snapshots use the same check.
+type workspaceStamp struct {
+	Scope      json.RawMessage `json:"workspace_scope"`
+	Generation json.RawMessage `json:"workspace_generation"`
+}
+
+func (w workspaceStamp) matches(scope string, generation uint64) bool {
+	if w.Scope == nil && w.Generation == nil {
+		return true
+	}
+	var expected string
+	var epoch uint64
+	return scope != "" && generation != 0 && json.Unmarshal(w.Scope, &expected) == nil &&
+		json.Unmarshal(w.Generation, &epoch) == nil && scope == expected && generation == epoch
+}
+
 // Dispatch executes one JSON ActionRequest against the core runtime and always
 // returns a valid JSON ActionResponse envelope.
 func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
@@ -314,10 +336,15 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 	}
 	defer r.inflight.Done()
 
-	var req ActionRequest
-	if err := json.Unmarshal(actionJSON, &req); err != nil {
+	var wire struct {
+		ActionRequest
+		Scope      json.RawMessage `json:"workspace_scope"`
+		Generation json.RawMessage `json:"workspace_generation"`
+	}
+	if err := json.Unmarshal(actionJSON, &wire); err != nil {
 		return r.encodeActionErr("", "INVALID_JSON", err.Error()), err
 	}
+	req := wire.ActionRequest
 	req.Type = strings.TrimSpace(req.Type)
 	if req.Type == "" {
 		err := errors.New("corebridge: action type is required")
@@ -327,7 +354,24 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(r.baseCtx, dispatchTimeout(req.Type))
 	defer cancel()
 
+	session := r.store.OutboxSession()
+	scoped := workspaceAction(req.Type) && !r.hasDemo()
+	stamp := workspaceStamp{wire.Scope, wire.Generation}
+	if !stamp.matches(session.Scope, session.Generation) {
+		return r.encodeActionErr(req.ID, "WORKSPACE_CHANGED", "workspace changed"), context.Canceled
+	}
+	if scoped {
+		if r.store.IsBiometricLocked() {
+			return r.encodeActionErr(req.ID, "BIOMETRIC_LOCKED", "workspace locked"), context.Canceled
+		}
+		var release context.CancelFunc
+		ctx, release = session.Bind(ctx)
+		defer release()
+	}
 	data, code, err := r.dispatchAction(ctx, req.Type, req.Payload)
+	if scoped && session.Generation != r.store.OutboxSession().Generation {
+		return r.encodeActionErr(req.ID, "WORKSPACE_CHANGED", "workspace changed"), context.Canceled
+	}
 	if err != nil {
 		if code == "" {
 			code = classifyErrorCode(err)
@@ -792,9 +836,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			r.httpClient = nil
 			r.mu.Unlock()
 		}
-		if r.media != nil {
-			_ = r.media.clear()
-		}
+
 		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"unpaired": true}, "", nil
 
@@ -867,7 +909,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.store.SetDraft(p.RoomID, p.Text)
+		r.store.SetDraftFor(ctx, p.RoomID, p.Text)
 		if d := r.demoRef(); d != nil {
 			d.setDraft(p.RoomID, p.Text)
 		}
@@ -1184,10 +1226,23 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		client := r.authenticatedHTTPClient()
-		snap := r.store.Snapshot()
-		baseEndpoint := r.mediaBaseEndpoint(snap.ActiveEndpoint)
-		res, err := r.media.fetch(ctx, client, baseEndpoint, p.URL, p.ForceRefresh)
+		session := r.store.ReplaySession(ctx)
+		m := r.scopedMedia(session.Scope)
+		if m == nil {
+			return nil, "NOT_CONNECTED", errors.New("corebridge: media requires a workspace")
+		}
+		var client *http.Client
+		baseEndpoint := session.MediaBase
+		if session.Verified && session.Client != nil {
+			baseEndpoint = mediaEndpoint(session.Client.ActiveEndpoint(), session.Client.BaseURL())
+			if session.Online {
+				client = session.Client.AuthenticatedHTTPClient()
+			}
+		}
+		res, err := m.fetch(ctx, client, baseEndpoint, p.URL, p.ForceRefresh)
+		if session.Generation != r.store.OutboxSession().Generation {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
+		}
 		if err != nil {
 			return nil, "", err
 		}
@@ -1395,8 +1450,8 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := r.store.ClearCache(ctx); err != nil {
 			return nil, "", err
 		}
-		if r.media != nil {
-			if err := r.media.clear(); err != nil {
+		if m := r.mediaFor(ctx); m != nil {
+			if err := m.clear(); err != nil {
 				return nil, "", err
 			}
 		}
@@ -1538,11 +1593,21 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 		return r.encodeSnapshotErr("STOPPED", "corebridge runtime is stopped"), errors.New("corebridge: runtime is stopped")
 	}
 	defer r.inflight.Done()
-	var req SnapshotRequest
+	var wire struct {
+		SnapshotRequest
+		Scope      json.RawMessage `json:"workspace_scope"`
+		Generation json.RawMessage `json:"workspace_generation"`
+	}
 	if len(strings.TrimSpace(string(scopeJSON))) > 0 {
-		if err := json.Unmarshal(scopeJSON, &req); err != nil {
+		if err := json.Unmarshal(scopeJSON, &wire); err != nil {
 			return r.encodeSnapshotErr("INVALID_JSON", err.Error()), err
 		}
+	}
+	req := wire.SnapshotRequest
+	stamp := workspaceStamp{wire.Scope, wire.Generation}
+	initial := r.store.OutboxSession()
+	if !stamp.matches(initial.Scope, initial.Generation) {
+		return r.encodeSnapshotErr("WORKSPACE_CHANGED", "workspace changed"), context.Canceled
 	}
 	rev := r.coalescer.Rev()
 	if req.SinceRev > 0 && req.SinceRev >= rev {
@@ -1565,6 +1630,9 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 	r.mu.RUnlock()
 
 	snap := r.store.Snapshot()
+	if !stamp.matches(snap.WorkspaceScope, snap.WorkspaceGeneration) {
+		return r.encodeSnapshotErr("WORKSPACE_CHANGED", "workspace changed"), context.Canceled
+	}
 	data := make(map[string]any, len(scopes))
 
 	for _, rawScope := range scopes {
@@ -1644,6 +1712,9 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 		}
 	}
 
+	if current := r.store.OutboxSession(); snap.WorkspaceGeneration != current.Generation || snap.WorkspaceScope != current.Scope {
+		return r.encodeSnapshotErr("WORKSPACE_CHANGED", "workspace changed"), context.Canceled
+	}
 	out, err := json.Marshal(SnapshotResponse{
 		V:    SchemaVersion,
 		OK:   true,
@@ -1664,6 +1735,7 @@ func (r *Runtime) buildCoreScope(snap state.Snapshot, demo *demoState, sysDark b
 	}
 	routeDiagPtr := optionalRouteDiagnostics(snap.RouteDiagnostics)
 	dto := CoreScopeDTO{
+		WorkspaceScope: snap.WorkspaceScope, WorkspaceGeneration: snap.WorkspaceGeneration, WorkspaceVerified: snap.WorkspaceVerified,
 		DemoMode:              demo != nil,
 		ActiveTab:             snap.ActiveTab,
 		ActiveHost:            snap.ActiveHost,
@@ -1779,25 +1851,20 @@ func (r *Runtime) buildLiveScope(snap state.Snapshot, demo *demoState) LiveScope
 	}
 }
 
-func (r *Runtime) authenticatedHTTPClient() *http.Client {
-	r.mu.RLock()
-	c := r.httpClient
-	r.mu.RUnlock()
-	if c != nil {
-		return c
-	}
-	if apiClient := r.store.Client(); apiClient != nil {
-		return apiClient.AuthenticatedHTTPClient()
-	}
-	return nil
-}
-
 // mediaBaseEndpoint returns an HTTP(S) base URL suitable for resolving relative
 // TeamHub media paths (such as /v0/tenants/.../agents/.../avatar-image). When
 // connected over Noise_XK Relay or LAN Noise WS, snap.ActiveEndpoint is wss://
 // or ws:// while api.Client tunnels HTTP requests over the E2EE transport using
 // its synthetic https:// base URL.
 func (r *Runtime) mediaBaseEndpoint(activeEndpoint string) string {
+	base := ""
+	if client := r.store.Client(); client != nil {
+		base = client.BaseURL()
+	}
+	return mediaEndpoint(activeEndpoint, base)
+}
+
+func mediaEndpoint(activeEndpoint, base string) string {
 	trimmed := strings.TrimSpace(activeEndpoint)
 	if parsed, err := url.Parse(trimmed); err == nil && parsed.IsAbs() {
 		scheme := strings.ToLower(parsed.Scheme)
@@ -1805,10 +1872,8 @@ func (r *Runtime) mediaBaseEndpoint(activeEndpoint string) string {
 			return trimmed
 		}
 	}
-	if apiClient := r.store.Client(); apiClient != nil {
-		if base := strings.TrimSpace(apiClient.BaseURL()); base != "" {
-			return base
-		}
+	if strings.TrimSpace(base) != "" {
+		return base
 	}
 	return trimmed
 }

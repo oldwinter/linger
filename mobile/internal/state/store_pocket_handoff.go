@@ -234,6 +234,9 @@ func (s *AppStore) QueueQuickAsk(ctx context.Context, utterance, source string) 
 
 // QueueQuickAskRequest keeps the original request identity and parameters on ambiguous network failures.
 func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSession, req api.TenantQuickAskRequest) (int, error) {
+	if current := s.SessionFor(ctx); current.Generation != session.Generation || current.Cache != session.Cache || current.Scope != session.Scope {
+		return 0, context.Canceled
+	}
 	utt := strings.TrimSpace(req.Utterance)
 	ikey := req.IdempotencyKey
 	if utt == "" {
@@ -258,7 +261,7 @@ func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSessi
 		s.refreshQuickAskCount(ctx)
 	} else {
 		s.mu.Lock()
-		if s.dataDir != "" {
+		if s.dataDir != "" || s.connGen != 0 || s.biometricLocked || session != s.outboxSessionLocked() {
 			s.mu.Unlock()
 			return 0, errors.New("state: offline storage unavailable")
 		}
@@ -282,7 +285,7 @@ func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSessi
 // PendingQuickAskItems returns a snapshot of queued Quick-Talk prompts waiting for Mac wake.
 func (s *AppStore) PendingQuickAskItems(ctx context.Context) []QuickAskQueuedItem {
 	var out []QuickAskQueuedItem
-	session := s.OutboxSession()
+	session := s.SessionFor(ctx)
 	if cs := session.Cache; cs != nil {
 		if rows, err := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk); err == nil {
 			for _, row := range rows {
@@ -300,6 +303,10 @@ func (s *AppStore) PendingQuickAskItems(ctx context.Context) []QuickAskQueuedIte
 		}
 	}
 	s.mu.RLock()
+	if session.Generation != s.workspaceGen || s.biometricLocked {
+		s.mu.RUnlock()
+		return nil
+	}
 	for _, job := range s.memQuickAsks {
 		out = append(out, QuickAskQueuedItem{
 			IdempotencyKey: job.IdempotencyKey,
@@ -318,13 +325,18 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 	s.quickAskDrainMu.Lock()
 	defer s.quickAskDrainMu.Unlock()
 
-	session := s.OutboxSession()
+	session := s.ReplaySession(ctx)
 	client := session.Client
 	if client == nil || !session.Online || session.TenantID == "" {
 		return 0, nil
 	}
 
+	ctx, release := session.Bind(ctx)
+	defer release()
 	sendOne := func(dCtx context.Context, ikey string, pl quickAskOutboxPayload) error {
+		if s.OutboxSession() != session {
+			return cache.ErrStopOutboxDrain
+		}
 		tid := strings.TrimSpace(pl.TenantID)
 		if tid == "" {
 			tid = session.TenantID
@@ -339,6 +351,9 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 			TimeoutMs:      pl.TimeoutMs,
 			IdempotencyKey: ikey,
 		})
+		if !s.acceptReplayResult(session, err) {
+			return cache.ErrStopOutboxDrain
+		}
 		return classifyOutboxSendError(err)
 	}
 
@@ -351,7 +366,7 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 				return cache.PermanentOutboxError(uErr)
 			}
 			if pl.TenantID != session.TenantID {
-				return cache.PermanentOutboxError(errors.New("state: invalid quick-ask tenant"))
+				return cache.ErrSkipOutboxItem
 			}
 			return sendOne(dCtx, item.IdempotencyKey, pl)
 		})
@@ -408,6 +423,10 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 
 	if totalSent > 0 {
 		s.mu.Lock()
+		if s.workspaceGen != session.Generation {
+			s.mu.Unlock()
+			return totalSent, lastErr
+		}
 		onFlushed := s.onQuickAskFlushed
 		s.statusMessage = i18n.Tf("quicktalk.toast_flushed", map[string]any{"count": totalSent})
 		s.mu.Unlock()
@@ -422,7 +441,7 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 }
 
 func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
-	cs := s.Cache()
+	cs := s.CacheFor(ctx)
 	if cs == nil {
 		return
 	}
@@ -446,7 +465,8 @@ func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
 func countQuickAsks(items []cache.OutboxItem, tenantID string) int {
 	n := 0
 	for _, item := range items {
-		if item.TargetID == tenantID {
+		var pl quickAskOutboxPayload
+		if tenantID != "" && item.TargetID == tenantID && json.Unmarshal([]byte(item.PayloadJSON), &pl) == nil && pl.TenantID == tenantID {
 			n++
 		}
 	}

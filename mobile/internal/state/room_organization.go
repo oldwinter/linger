@@ -792,6 +792,9 @@ func (s *AppStore) roomOrgScopeKeysLocked() (primaryKey, fallbackHostKey string)
 }
 
 func (s *AppStore) loadRoomOrganizationLocked() config.RoomSidebarOrganization {
+	if s.workspaceGen != 0 && s.outboxSessionLocked().Scope == "" {
+		return config.DefaultRoomSidebarOrganization()
+	}
 	primary, fallback := s.roomOrgScopeKeysLocked()
 	if org, ok := s.cfg.RoomSidebarOrganization(primary); ok {
 		return org
@@ -813,6 +816,10 @@ func (s *AppStore) RoomOrganization() config.RoomSidebarOrganization {
 
 func (s *AppStore) mutateRoomOrganization(fn func(cur config.RoomSidebarOrganization) (config.RoomSidebarOrganization, error)) error {
 	s.mu.Lock()
+	if s.workspaceGen != 0 && s.outboxSessionLocked().Scope == "" {
+		s.mu.Unlock()
+		return errors.New("state: room organization requires a workspace")
+	}
 	primary, fallback := s.roomOrgScopeKeysLocked()
 	cur := s.loadRoomOrganizationLocked()
 	next, err := fn(cur)

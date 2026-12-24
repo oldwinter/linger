@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
 const maxMediaFetchBytes = 16 * 1024 * 1024
@@ -88,9 +90,6 @@ func (m *mediaCache) clear() error {
 }
 
 func (m *mediaCache) fetch(ctx context.Context, client *http.Client, baseEndpoint, rawURL string, forceRefresh bool) (MediaFetchResult, error) {
-	if client == nil {
-		return MediaFetchResult{}, errors.New("corebridge: not connected to a host")
-	}
 	resolved, baseURL, err := resolveMediaURL(baseEndpoint, rawURL)
 	if err != nil {
 		return MediaFetchResult{}, err
@@ -108,7 +107,7 @@ func (m *mediaCache) fetch(ctx context.Context, client *http.Client, baseEndpoin
 	startGen := m.gen
 	var prevPath string
 	if existing, ok := m.findCachedLocked(key, metaPath); ok {
-		if !forceRefresh {
+		if !forceRefresh || client == nil {
 			m.clearMu.RUnlock()
 			return existing, nil
 		}
@@ -116,6 +115,10 @@ func (m *mediaCache) fetch(ctx context.Context, client *http.Client, baseEndpoin
 	}
 	m.clearMu.RUnlock()
 
+	// With a trusted offline binding only local cache hits are available.
+	if client == nil {
+		return MediaFetchResult{}, errors.New("corebridge: media not available offline")
+	}
 	fetchClient := *client
 	origRedirect := client.CheckRedirect
 	fetchClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -155,7 +158,7 @@ func (m *mediaCache) fetch(ctx context.Context, client *http.Client, baseEndpoin
 	dstPath := filepath.Join(m.dir, key+ext)
 
 	m.clearMu.RLock()
-	if m.gen != startGen {
+	if ctx.Err() != nil || m.gen != startGen {
 		m.clearMu.RUnlock()
 		return MediaFetchResult{}, errors.New("corebridge: media cache cleared during fetch")
 	}
@@ -188,7 +191,7 @@ func (m *mediaCache) fetch(ctx context.Context, client *http.Client, baseEndpoin
 
 	m.clearMu.RLock()
 	defer m.clearMu.RUnlock()
-	if m.gen != startGen {
+	if ctx.Err() != nil || m.gen != startGen {
 		_ = os.Remove(tmpPath)
 		return MediaFetchResult{}, errors.New("corebridge: media cache cleared during fetch")
 	}
@@ -346,4 +349,84 @@ func mediaExtension(contentType, rawURL string) string {
 		}
 	}
 	return ".bin"
+}
+
+// Workspace actions keep the initiating session through all network,
+// storage and response stages. Connection and lifecycle actions themselves
+// necessarily change sessions.
+func workspaceAction(action string) bool {
+	switch strings.SplitN(action, ".", 2)[0] {
+	case "host", "lifecycle", "pair", "auth", "prefs", "discovery", "qr", "demo", "updater", "push", "settings", "diagnostics":
+		return false
+	}
+	return true
+}
+
+func (r *Runtime) mediaFor(ctx context.Context) *mediaCache {
+	if r.hasDemo() {
+		return r.media
+	}
+	return r.scopedMedia(r.store.SessionFor(ctx).Scope)
+}
+
+func (r *Runtime) scopedMedia(scope string) *mediaCache {
+	if scope == "" || r.media == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.workspaceMedia == nil {
+		r.workspaceMedia = make(map[string]*mediaCache)
+	}
+	if m := r.workspaceMedia[scope]; m != nil {
+		return m
+	}
+	m := newMediaCache(filepath.Join(filepath.Dir(filepath.Dir(r.media.dir)), "media", "workspaces-v1", scope))
+	r.workspaceMedia[scope] = m
+	return m
+}
+
+type workspaceAsset struct {
+	data             []byte
+	contentType, ext string
+}
+
+// The directory identifies the workspace. Resource keys are independent of
+// transport and can therefore be used after a trusted offline restart.
+func (r *Runtime) fetchWorkspaceAsset(ctx context.Context, resource string, force bool, download func(*api.Client) (workspaceAsset, string, error)) (MediaFetchResult, string, error) {
+	session := r.store.ReplaySession(ctx)
+	m := r.scopedMedia(session.Scope)
+	if m == nil {
+		return MediaFetchResult{}, "NOT_CONNECTED", errors.New("corebridge: media requires a workspace")
+	}
+	sum := sha256.Sum256([]byte(resource))
+	key := hex.EncodeToString(sum[:])
+	unlock := m.acquireKeyLock(key)
+	defer unlock()
+	if session.Generation != r.store.SessionFor(ctx).Generation {
+		return MediaFetchResult{}, "WORKSPACE_CHANGED", context.Canceled
+	}
+
+	metaDir := filepath.Join(m.dir, "meta")
+	metaPath := filepath.Join(metaDir, key+".meta")
+	m.clearMu.RLock()
+	startGen := m.gen
+	existing, hit := m.findCachedLocked(key, metaPath)
+	m.clearMu.RUnlock()
+
+	online := session.Online && session.Verified && session.Client != nil
+	if hit && (!force || !online) {
+		return existing, "", nil
+	}
+	if !online {
+		return MediaFetchResult{}, "NOT_CONNECTED", errors.New("corebridge: asset unavailable offline")
+	}
+	asset, code, err := download(session.Client)
+	if err != nil {
+		return MediaFetchResult{}, code, err
+	}
+	if session.Generation != r.store.SessionFor(ctx).Generation {
+		return MediaFetchResult{}, "WORKSPACE_CHANGED", context.Canceled
+	}
+	return writeCachedBytes(m, key, asset.ext, asset.contentType, asset.data, startGen, existing.Path, metaDir, metaPath)
 }

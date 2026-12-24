@@ -3,15 +3,12 @@ package corebridge
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -147,7 +144,7 @@ func (r *Runtime) dispatchDecisionAction(ctx context.Context, actionType string,
 		if docID == "" {
 			return nil, "INVALID_PAYLOAD", true, errors.New("corebridge: mail.get requires document_id")
 		}
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		if client == nil {
 			return nil, "NOT_CONNECTED", true, errors.New("corebridge: not connected to a host")
 		}
@@ -176,7 +173,7 @@ func (r *Runtime) dispatchDecisionAction(ctx context.Context, actionType string,
 		if reqID == "" {
 			reqID = randomPrefixedHex("mail_", 8)
 		}
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		if client == nil {
 			return nil, "NOT_CONNECTED", true, errors.New("corebridge: not connected to a host")
 		}
@@ -201,7 +198,7 @@ func (r *Runtime) dispatchDecisionAction(ctx context.Context, actionType string,
 		if docID == "" {
 			return nil, "INVALID_PAYLOAD", true, errors.New("corebridge: mail.decline requires document_id")
 		}
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		if client == nil {
 			return nil, "NOT_CONNECTED", true, errors.New("corebridge: not connected to a host")
 		}
@@ -212,7 +209,7 @@ func (r *Runtime) dispatchDecisionAction(ctx context.Context, actionType string,
 		return MailCanvasResultDTO{DocumentID: docID, Mail: updated}, "", true, nil
 
 	case "rooms.juryGuard":
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		if client == nil {
 			return nil, "NOT_CONNECTED", true, errors.New("corebridge: not connected to a host")
 		}
@@ -237,7 +234,7 @@ func (r *Runtime) dispatchDecisionAction(ctx context.Context, actionType string,
 		if len(req.Personas) < api.MinJuryJurors || len(req.Personas) > api.MaxJuryJurors {
 			return nil, "INVALID_PAYLOAD", true, fmt.Errorf("corebridge: personas must contain %d to %d entries", api.MinJuryJurors, api.MaxJuryJurors)
 		}
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		if client == nil {
 			return nil, "NOT_CONNECTED", true, errors.New("corebridge: not connected to a host")
 		}
@@ -276,7 +273,7 @@ func (r *Runtime) dispatchDecisionAction(ctx context.Context, actionType string,
 		if idemKey == "" {
 			idemKey = randomPrefixedHex("mob-jury-", 12)
 		}
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		if client == nil {
 			return nil, "NOT_CONNECTED", true, errors.New("corebridge: not connected to a host")
 		}
@@ -297,115 +294,28 @@ func (r *Runtime) dispatchDecisionAction(ctx context.Context, actionType string,
 }
 
 func (r *Runtime) fetchDecisionScreenshot(ctx context.Context, decisionID string, forceRefresh bool) (MediaFetchResult, string, error) {
-	client := r.store.Client()
-	if client == nil {
-		return MediaFetchResult{}, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
-	}
-	snap := r.store.Snapshot()
-	scopeKey := strings.TrimRight(strings.TrimSpace(snap.ActiveEndpoint), "/")
-	if scopeKey == "" {
-		scopeKey = strings.TrimRight(strings.TrimSpace(client.BaseURL()), "/")
-	}
-	sum := sha256.Sum256([]byte("decision-screenshot\x00" + scopeKey + "\x00" + decisionID))
-	key := hex.EncodeToString(sum[:])
-
-	m := r.media
-	if m == nil {
-		return MediaFetchResult{}, "ACTION_FAILED", errors.New("corebridge: media cache unavailable")
-	}
-	unlock := m.acquireKeyLock(key)
-	defer unlock()
-
-	metaDir := filepath.Join(m.dir, "meta")
-	metaPath := filepath.Join(metaDir, key+".meta")
-
-	m.clearMu.RLock()
-	startGen := m.gen
-	var prevPath string
-	if existing, ok := m.findCachedLocked(key, metaPath); ok {
-		if !forceRefresh {
-			m.clearMu.RUnlock()
-			return existing, "", nil
+	return r.fetchWorkspaceAsset(ctx, "decision-screenshot\x00"+decisionID, forceRefresh, func(client *api.Client) (workspaceAsset, string, error) {
+		raw, contentType, err := client.GetDecisionScreenshot(ctx, decisionID)
+		if err != nil {
+			return workspaceAsset{}, "", err
 		}
-		prevPath = existing.Path
-	}
-	m.clearMu.RUnlock()
+		if len(raw) == 0 {
+			return workspaceAsset{}, "ACTION_FAILED", errors.New("corebridge: empty decision screenshot response")
+		}
+		if len(raw) > maxMediaFetchBytes {
+			return workspaceAsset{}, "ACTION_FAILED", fmt.Errorf("corebridge: decision screenshot exceeds %d bytes", maxMediaFetchBytes)
+		}
 
-	raw, contentType, err := client.GetDecisionScreenshot(ctx, decisionID)
-	if err != nil {
-		return MediaFetchResult{}, "", err
-	}
-	if len(raw) == 0 {
-		return MediaFetchResult{}, "ACTION_FAILED", errors.New("corebridge: empty decision screenshot response")
-	}
-	if len(raw) > maxMediaFetchBytes {
-		return MediaFetchResult{}, "ACTION_FAILED", fmt.Errorf("corebridge: decision screenshot exceeds %d bytes", maxMediaFetchBytes)
-	}
-
-	contentType = strings.TrimSpace(contentType)
-	if mediaType, _, pErr := mime.ParseMediaType(contentType); pErr == nil && mediaType != "" {
-		contentType = mediaType
-	}
-	if contentType == "" {
-		contentType = "image/png"
-	}
-	ext := mediaExtension(contentType, "/v0/decisions/"+url.PathEscape(decisionID)+"/screenshot")
-	dstPath := filepath.Join(m.dir, key+ext)
-
-	m.clearMu.RLock()
-	if m.gen != startGen {
-		m.clearMu.RUnlock()
-		return MediaFetchResult{}, "ACTION_FAILED", errors.New("corebridge: media cache cleared during fetch")
-	}
-	if err := os.MkdirAll(m.dir, 0o700); err != nil {
-		m.clearMu.RUnlock()
-		return MediaFetchResult{}, "ACTION_FAILED", fmt.Errorf("corebridge: create media cache dir: %w", err)
-	}
-	tmpFile, err := os.CreateTemp(m.dir, ".tmp-"+key+"-*")
-	m.clearMu.RUnlock()
-	if err != nil {
-		return MediaFetchResult{}, "ACTION_FAILED", err
-	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Chmod(0o600)
-	_, writeErr := tmpFile.Write(raw)
-	closeErr := tmpFile.Close()
-	if writeErr != nil {
-		_ = os.Remove(tmpPath)
-		return MediaFetchResult{}, "ACTION_FAILED", writeErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmpPath)
-		return MediaFetchResult{}, "ACTION_FAILED", closeErr
-	}
-
-	m.clearMu.RLock()
-	defer m.clearMu.RUnlock()
-	if m.gen != startGen {
-		_ = os.Remove(tmpPath)
-		return MediaFetchResult{}, "ACTION_FAILED", errors.New("corebridge: media cache cleared during fetch")
-	}
-	if err := os.MkdirAll(metaDir, 0o700); err != nil {
-		_ = os.Remove(tmpPath)
-		return MediaFetchResult{}, "ACTION_FAILED", fmt.Errorf("corebridge: create media meta dir: %w", err)
-	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return MediaFetchResult{}, "ACTION_FAILED", err
-	}
-	if prevPath != "" && prevPath != dstPath {
-		_ = os.Remove(prevPath)
-	}
-	metaTmp := metaPath + ".tmp"
-	if wErr := os.WriteFile(metaTmp, []byte(contentType+"\n"+ext), 0o600); wErr == nil {
-		_ = os.Rename(metaTmp, metaPath)
-	}
-	return MediaFetchResult{
-		Path:   dstPath,
-		Mime:   contentType,
-		Bytes:  int64(len(raw)),
-		Cached: false,
-	}, "", nil
+		contentType = strings.TrimSpace(contentType)
+		if mediaType, _, pErr := mime.ParseMediaType(contentType); pErr == nil && mediaType != "" {
+			contentType = mediaType
+		}
+		if contentType == "" {
+			contentType = "image/png"
+		}
+		ext := mediaExtension(contentType, "/v0/decisions/"+url.PathEscape(decisionID)+"/screenshot")
+		return workspaceAsset{raw, contentType, ext}, "", nil
+	})
 }
 
 func randomPrefixedHex(prefix string, numBytes int) string {

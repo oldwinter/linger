@@ -58,7 +58,7 @@ func (s *AppStore) SetEdgeAIEnabled(enabled bool) error {
 // ProbeEdgeBridge probes the configured loopback local model bridge and refreshes UI state.
 func (s *AppStore) ProbeEdgeBridge(ctx context.Context) edgemodel.EngineStatus {
 	st := s.edgeModel.ProbeBridge(ctx)
-	if cs := s.Cache(); cs != nil {
+	if cs := s.CacheFor(ctx); cs != nil {
 		s.attachCacheEmbedder(cs)
 	}
 	s.notify()
@@ -82,7 +82,7 @@ func (s *AppStore) UnloadEdgeModel(id edgemodel.ModelID) error {
 // ReindexCacheEmbeddings computes/refreshes compact quantized vectors for every
 // cached entity in SQLite and updates CacheStats.
 func (s *AppStore) ReindexCacheEmbeddings(ctx context.Context) (int, error) {
-	cs := s.Cache()
+	cs := s.CacheFor(ctx)
 	if cs == nil {
 		return 0, nil
 	}
@@ -93,7 +93,9 @@ func (s *AppStore) ReindexCacheEmbeddings(ctx context.Context) (int, error) {
 	}
 	if st, sErr := cs.Stats(ctx); sErr == nil {
 		s.mu.Lock()
-		s.cacheStats = st
+		if s.cacheStore == cs {
+			s.cacheStats = st
+		}
 		s.mu.Unlock()
 	}
 	s.notify()
@@ -143,7 +145,7 @@ func (s *AppStore) gatherLocalGrounding(ctx context.Context, query, sourceHint s
 		out = append(out, item)
 	}
 
-	cs := s.Cache()
+	cs := s.CacheFor(ctx)
 	if cs != nil {
 		qVec, _ := s.edgeModel.EmbedText(ctx, query)
 		if hits, err := cs.HybridSearch(ctx, query, qVec, 10); err == nil {
@@ -274,22 +276,28 @@ func (s *AppStore) QueueEmergencyHandoff(ctx context.Context, question, handoffM
 	if body == "" {
 		return false, errors.New("state: handoff markdown is empty")
 	}
-	snap := s.Snapshot()
-	pl := edgeHandoffPayload{
-		TenantID: snap.TenantID,
+	session := s.SessionFor(ctx)
+	pl := edgeHandoffPayload{TenantID: session.TenantID,
 		Question: strings.TrimSpace(question),
 		Markdown: body,
 	}
 	ikey := fmt.Sprintf("handoff_%d", time.Now().UnixNano())
 
-	cs := s.Cache()
+	cs := session.Cache
 	if cs != nil {
-		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindEdgeHandoff, snap.TenantID, pl); err != nil {
+		if session.TenantID == "" {
+			return false, errors.New("state: handoff tenant unavailable")
+		}
+		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindEdgeHandoff, session.TenantID, pl); err != nil {
 			return false, err
 		}
 		s.refreshEdgeHandoffCount(ctx)
 	} else {
 		s.mu.Lock()
+		if s.dataDir != "" || s.connGen != 0 || s.biometricLocked || session != s.outboxSessionLocked() {
+			s.mu.Unlock()
+			return false, errors.New("state: offline storage unavailable")
+		}
 		if len(s.memHandoffs) >= maxMemOutboxItems {
 			s.memHandoffs = append([]edgeHandoffJob(nil), s.memHandoffs[len(s.memHandoffs)-maxMemOutboxItems+1:]...)
 		}
@@ -298,7 +306,7 @@ func (s *AppStore) QueueEmergencyHandoff(ctx context.Context, question, handoffM
 	}
 	s.notify()
 
-	if snap.Online && snap.Phase == PhaseConnected && s.Client() != nil {
+	if session.Online && session.Client != nil && session == s.OutboxSession() {
 		sent, drainErr := s.DrainEdgeHandoffOutbox(ctx)
 		if drainErr == nil && sent > 0 {
 			return true, nil
@@ -313,23 +321,21 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 	s.edgeHandoffDrainMu.Lock()
 	defer s.edgeHandoffDrainMu.Unlock()
 
-	client := s.Client()
-	if client == nil {
+	session := s.ReplaySession(ctx)
+	client := session.Client
+	if client == nil || !session.Online || session.TenantID == "" {
 		return 0, nil
 	}
-	snap := s.Snapshot()
-	if !snap.Online {
-		return 0, nil
-	}
-	sendOne := func(dCtx context.Context, tenantID, markdown, ikey string) error {
-		tid := strings.TrimSpace(tenantID)
-		if tid == "" {
-			tid = s.Snapshot().TenantID
-		}
-		if tid == "" {
-			return errors.New("state: missing tenant ID for Another Me handoff")
+	ctx, release := session.Bind(ctx)
+	defer release()
+	sendOne := func(dCtx context.Context, tid, markdown, ikey string) error {
+		if tid != session.TenantID || s.OutboxSession() != session {
+			return cache.ErrStopOutboxDrain
 		}
 		am, err := client.GetAnotherMe(dCtx, tid)
+		if !s.acceptReplayResult(session, err) || s.OutboxSession() != session {
+			return cache.ErrStopOutboxDrain
+		}
 		if err != nil {
 			return classifyOutboxSendError(err)
 		}
@@ -341,13 +347,20 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 			RawMessage: markdown,
 			Segments:   []api.MessageSegment{{Type: "text", Content: markdown}},
 		}, ikey)
+		if !s.acceptReplayResult(session, err) {
+			return cache.ErrStopOutboxDrain
+		}
 		if err != nil {
 			return classifyOutboxSendError(err)
 		}
 		s.mu.Lock()
+		if s.workspaceGen != session.Generation {
+			s.mu.Unlock()
+			return cache.ErrStopOutboxDrain
+		}
 		s.upsertRoomMessageLocked(targetRoomID, msg)
 		s.mu.Unlock()
-		if cs := s.Cache(); cs != nil {
+		if cs := session.Cache; cs != nil {
 			_ = cs.UpsertMessages(dCtx, []api.Message{msg})
 		}
 		return nil
@@ -355,8 +368,11 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 
 	totalSent := 0
 	var lastErr error
-	if cs := s.Cache(); cs != nil {
-		sent, err := cs.DrainOutboxByKind(ctx, OutboxKindEdgeHandoff, func(dCtx context.Context, item cache.OutboxItem) error {
+	if cs := session.Cache; cs != nil {
+		sent, err := cs.DrainOutboxFiltered(ctx, OutboxKindEdgeHandoff, func(item cache.OutboxItem) bool {
+			var pl edgeHandoffPayload
+			return item.TargetID == session.TenantID && (json.Unmarshal([]byte(item.PayloadJSON), &pl) != nil || pl.TenantID == session.TenantID)
+		}, func(dCtx context.Context, item cache.OutboxItem) error {
 			var pl edgeHandoffPayload
 			if uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl); uErr != nil {
 				return cache.PermanentOutboxError(uErr)
@@ -422,7 +438,7 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 }
 
 func (s *AppStore) refreshEdgeHandoffCount(ctx context.Context) {
-	cs := s.Cache()
+	cs := s.CacheFor(ctx)
 	if cs == nil {
 		return
 	}
@@ -432,9 +448,24 @@ func (s *AppStore) refreshEdgeHandoffCount(ctx context.Context) {
 	}
 	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
-	s.pendingHandoffs = len(items)
+	if s.cacheStore != cs {
+		s.mu.Unlock()
+		return
+	}
+	s.pendingHandoffs = countEdgeHandoffs(items, s.tenantID)
 	if stErr == nil {
 		s.cacheStats = st
 	}
 	s.mu.Unlock()
+}
+
+func countEdgeHandoffs(items []cache.OutboxItem, tenant string) int {
+	n := 0
+	for _, item := range items {
+		var pl edgeHandoffPayload
+		if tenant != "" && item.TargetID == tenant && json.Unmarshal([]byte(item.PayloadJSON), &pl) == nil && pl.TenantID == tenant {
+			n++
+		}
+	}
+	return n
 }

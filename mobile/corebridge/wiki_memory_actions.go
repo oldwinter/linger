@@ -186,7 +186,7 @@ func (r *Runtime) handleWikiLoad(ctx context.Context, refreshed bool) (any, stri
 	if d := r.demoRef(); d != nil {
 		return wikiMemoryDemoFor(d).loadWiki(refreshed), "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
@@ -202,7 +202,7 @@ func (r *Runtime) handleWikiRefresh(ctx context.Context) (any, string, error) {
 	if d := r.demoRef(); d != nil {
 		return wikiMemoryDemoFor(d).refreshWiki(), "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
@@ -328,7 +328,7 @@ func (r *Runtime) handleWikiPage(ctx context.Context, payload json.RawMessage) (
 		return page, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
@@ -444,7 +444,7 @@ func (r *Runtime) handleMemoryList(ctx context.Context, payload json.RawMessage)
 		return wikiMemoryDemoFor(d).listMemory(kind), "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
@@ -520,7 +520,7 @@ func (r *Runtime) handleMemoryEntry(ctx context.Context, payload json.RawMessage
 		return MemoryEntryResultDTO{Entry: entry, Demo: true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
@@ -553,7 +553,7 @@ func (r *Runtime) handleVoiceCaptureGet(ctx context.Context, payload json.RawMes
 		return detail, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
 	}
@@ -631,7 +631,7 @@ func (r *Runtime) handleVoiceCaptureTranscript(ctx context.Context, payload json
 		return wikiMemoryDemoFor(d).pollTranscript(sessionID, captureID, firstNonEmpty(afterID, afterEventID)), "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
 	}
@@ -706,7 +706,7 @@ func (r *Runtime) handleVoiceCaptureStop(ctx context.Context, payload json.RawMe
 		return VoiceCaptureMutationDTO{Capture: vc, Demo: true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
 	}
@@ -737,7 +737,7 @@ func (r *Runtime) handleVoiceCaptureRetry(ctx context.Context, payload json.RawM
 		return VoiceCaptureMutationDTO{Capture: vc, Demo: true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
 	}
@@ -767,7 +767,7 @@ func (r *Runtime) handleVoiceCaptureAsk(ctx context.Context, payload json.RawMes
 		return VoiceCaptureQuestionResultDTO{Question: q, Demo: true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
 	}
@@ -800,7 +800,7 @@ func (r *Runtime) handleVoiceCaptureSendQuestionTask(ctx context.Context, payloa
 		return VoiceCaptureQuestionResultDTO{Question: q, Demo: true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
 	}
@@ -837,61 +837,28 @@ func (r *Runtime) handleVoiceCaptureAudio(ctx context.Context, payload json.RawM
 }
 
 func (r *Runtime) fetchVoiceCaptureAudio(ctx context.Context, versionID string, forceRefresh bool) (MediaFetchResult, string, error) {
-	client := r.store.Client()
-	if client == nil {
-		return MediaFetchResult{}, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
-	}
-	m := r.media
-	if m == nil {
-		return MediaFetchResult{}, "ACTION_FAILED", errors.New("corebridge: media cache unavailable")
-	}
-
-	snap := r.store.Snapshot()
-	scopeKey := strings.TrimRight(strings.TrimSpace(snap.ActiveEndpoint), "/")
-	if scopeKey == "" {
-		scopeKey = strings.TrimRight(strings.TrimSpace(client.BaseURL()), "/")
-	}
-	sum := sha256.Sum256([]byte("voice-capture-audio\x00" + scopeKey + "\x00" + versionID))
-	key := hex.EncodeToString(sum[:])
-
-	unlock := m.acquireKeyLock(key)
-	defer unlock()
-
-	metaDir := filepath.Join(m.dir, "meta")
-	metaPath := filepath.Join(metaDir, key+".meta")
-
-	m.clearMu.RLock()
-	startGen := m.gen
-	var prevPath string
-	if existing, ok := m.findCachedLocked(key, metaPath); ok {
-		if !forceRefresh {
-			m.clearMu.RUnlock()
-			return existing, "", nil
+	return r.fetchWorkspaceAsset(ctx, "voice-capture-audio\x00"+versionID, forceRefresh, func(client *api.Client) (workspaceAsset, string, error) {
+		raw, contentType, err := client.DownloadDocumentVersion(ctx, versionID)
+		if err != nil {
+			return workspaceAsset{}, "", err
 		}
-		prevPath = existing.Path
-	}
-	m.clearMu.RUnlock()
+		if len(raw) == 0 {
+			return workspaceAsset{}, "ACTION_FAILED", errors.New("corebridge: empty audio version response")
+		}
+		if len(raw) > maxAudioFetchBytes {
+			return workspaceAsset{}, "ACTION_FAILED", fmt.Errorf("corebridge: audio asset exceeds %d bytes", maxAudioFetchBytes)
+		}
 
-	raw, contentType, err := client.DownloadDocumentVersion(ctx, versionID)
-	if err != nil {
-		return MediaFetchResult{}, "", err
-	}
-	if len(raw) == 0 {
-		return MediaFetchResult{}, "ACTION_FAILED", errors.New("corebridge: empty audio version response")
-	}
-	if len(raw) > maxAudioFetchBytes {
-		return MediaFetchResult{}, "ACTION_FAILED", fmt.Errorf("corebridge: audio asset exceeds %d bytes", maxAudioFetchBytes)
-	}
-
-	contentType = strings.TrimSpace(contentType)
-	if mediaType, _, pErr := mime.ParseMediaType(contentType); pErr == nil && mediaType != "" {
-		contentType = mediaType
-	}
-	if contentType == "" {
-		contentType = "audio/ogg"
-	}
-	ext := audioMediaExtension(contentType, "/v0/document-versions/"+url.PathEscape(versionID)+"/content")
-	return writeCachedBytes(m, key, ext, contentType, raw, startGen, prevPath, metaDir, metaPath)
+		contentType = strings.TrimSpace(contentType)
+		if mediaType, _, pErr := mime.ParseMediaType(contentType); pErr == nil && mediaType != "" {
+			contentType = mediaType
+		}
+		if contentType == "" {
+			contentType = "audio/ogg"
+		}
+		ext := audioMediaExtension(contentType, "/v0/document-versions/"+url.PathEscape(versionID)+"/content")
+		return workspaceAsset{raw, contentType, ext}, "", nil
+	})
 }
 
 func (r *Runtime) writeDemoAudioToCache(versionID string, forceRefresh bool) (MediaFetchResult, error) {

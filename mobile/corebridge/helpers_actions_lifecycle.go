@@ -89,7 +89,7 @@ func (r *Runtime) handleHelpersGoalCreate(ctx context.Context, payload json.RawM
 	if hid == "" || title == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id and title are required")
 	}
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -193,7 +193,7 @@ func (r *Runtime) buildGoalCompletionPreview(
 	preview := helpers.BuildCompletionHandoff(h, targetGoal, snap.Helpers, nil)
 	// Use the authoritative server handoff preview whenever supported by TeamHub,
 	// forcing Selected=false on every candidate to preserve strict opt-in semantics.
-	if client, tenantID := r.optionalHelpersClient(snap); client != nil {
+	if client, tenantID := r.optionalHelpersClient(ctx, snap); client != nil {
 		wiID := targetGoal.WorkItemID
 		if wiID == "" {
 			wiID = targetGoal.ID
@@ -247,7 +247,7 @@ func (r *Runtime) handleHelpersGoalComplete(ctx context.Context, payload json.Ra
 	if hid == "" || gid == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id and goal_id are required")
 	}
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -295,6 +295,7 @@ func (r *Runtime) handleHelpersGoalComplete(ctx context.Context, payload json.Ra
 	if baseKey == "" {
 		baseKey = newDocIdempotencyKey("hlpdone_")
 	}
+	attemptKey := r.store.SessionFor(ctx).Scope + "|" + baseKey
 	completeKey := baseKey + ":complete"
 	handoffKey := baseKey + ":handoff"
 
@@ -311,7 +312,7 @@ func (r *Runtime) handleHelpersGoalComplete(ctx context.Context, payload json.Ra
 		// (e.g., after CompleteHelperGoal succeeded and added a summary deliverable that shifts
 		// server candidate indices), reuse the exact validated preflight payload so retry never
 		// fails spuriously or delivers a shifted item.
-		if prevAtt := r.lookupHandoffAttempt(baseKey, h.ID, targetGoal.ID, strings.TrimSpace(p.HandoffTargetHelperID), wantedIDs); prevAtt != nil {
+		if prevAtt := r.lookupHandoffAttempt(attemptKey, h.ID, targetGoal.ID, strings.TrimSpace(p.HandoffTargetHelperID), wantedIDs); prevAtt != nil {
 			resumedAttempt = prevAtt
 			selectedItems = prevAtt.selectedItems
 			targetHelper = &helpers.HandoffTarget{HelperID: prevAtt.targetAgentID, Permitted: true}
@@ -435,7 +436,7 @@ func (r *Runtime) handleHelpersGoalComplete(ctx context.Context, payload json.Ra
 	// Persist validated preflight attempt keyed by baseKey once goal completion succeeds
 	// so partial-failure retries and duplicate replays reuse the exact confirmed payload.
 	if !intentionalNoHandoff && targetHelper != nil {
-		r.saveHandoffAttempt(baseKey, pendingGoalHandoffAttempt{
+		r.saveHandoffAttempt(attemptKey, pendingGoalHandoffAttempt{
 			helperID:         h.ID,
 			goalID:           targetGoal.ID,
 			workItemID:       workItemID,
@@ -572,7 +573,7 @@ func (r *Runtime) handleHelpersReminderConfigure(ctx context.Context, payload js
 	if hid == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id is required")
 	}
-	client, _, err := r.requireHelpersClient()
+	client, _, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -708,7 +709,7 @@ func (r *Runtime) handleHelpersSourceAdd(ctx context.Context, payload json.RawMe
 	if hid == "" || (sourceKind == "note" && content == "") {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id and content are required")
 	}
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -798,7 +799,7 @@ func (r *Runtime) handleHelpersSourceDelete(ctx context.Context, payload json.Ra
 	if hid == "" || sid == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id and source_id are required")
 	}
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -835,7 +836,7 @@ func (r *Runtime) handleHelpersArchivePreview(ctx context.Context, payload json.
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: helper %q not found", hid)
 	}
 
-	if client, tenantID := r.optionalHelpersClient(snap); client != nil {
+	if client, tenantID := r.optionalHelpersClient(ctx, snap); client != nil {
 		if prev, err := client.PreviewTenantAgentArchive(ctx, tenantID, h.AgentID); err == nil {
 			return mapServerArchivePreviewToImpact(h, prev), "", nil
 		}
@@ -858,7 +859,7 @@ func (r *Runtime) handleHelpersArchive(ctx context.Context, payload json.RawMess
 	if hid == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id is required")
 	}
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -985,7 +986,7 @@ func (r *Runtime) handleHelpersRestore(ctx context.Context, payload json.RawMess
 	}
 	defer r.store.EndHelperRestore(hid)
 
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1059,7 +1060,7 @@ func (r *Runtime) handleHelpersRemoveFromCollaboration(ctx context.Context, payl
 	if hid == "" || rid == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id and room_id are required")
 	}
-	client, _, err := r.requireHelpersClient()
+	client, _, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1096,7 +1097,7 @@ func (r *Runtime) handleHelpersDelete(ctx context.Context, payload json.RawMessa
 	if hid == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id is required")
 	}
-	client, tenantID, err := r.requireHelpersClient()
+	client, tenantID, err := r.requireHelpersClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1144,7 +1145,7 @@ func (r *Runtime) handleHelpersSearch(ctx context.Context, payload json.RawMessa
 
 	ftsMatchIDs := map[string]bool{}
 	if query != "" {
-		if cs := r.store.Cache(); cs != nil {
+		if cs := r.store.CacheFor(ctx); cs != nil {
 			if hits, err := cs.Search(ctx, query, 50); err == nil {
 				for _, hit := range hits {
 					if hit.EntityType == "helper" {
@@ -1199,8 +1200,15 @@ func (r *Runtime) handleHelpersSendMessage(ctx context.Context, payload json.Raw
 		return nil, "HELPER_ARCHIVED", helpers.ErrHelperArchived
 	}
 	roomID := h.RoomID
+	if roomID == "" && !r.store.SessionFor(ctx).Online {
+		if err := r.store.QueueHelperMessage(ctx, hid, h.AgentID, text); err != nil {
+			return nil, "NOT_CONNECTED", err
+		}
+		r.coalescer.MarkDirty("helpers", "rooms")
+		return map[string]any{"message": api.Message{}, "room_id": "", "queued_offline": true}, "", nil
+	}
 	if roomID == "" {
-		client, tenantID, err := r.requireHelpersClient()
+		client, tenantID, err := r.requireHelpersClient(ctx)
 		if err != nil {
 			return nil, "NOT_CONNECTED", err
 		}

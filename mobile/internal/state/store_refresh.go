@@ -9,18 +9,34 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/helpers"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
-func (s *AppStore) beginRefreshAttempt() (*api.Client, uint64, uint64) {
+func (s *AppStore) beginRefreshAttempt(recheck chan struct{}) (*api.Client, uint64, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.client == nil {
+	if s.client == nil || s.biometricLocked || recheck != nil && (s.rechecking != recheck || !s.online) {
 		return nil, s.connGen, 0
 	}
 	s.refreshSeq++
 	return s.client, s.connGen, s.refreshSeq
+}
+
+func identityDenied(err error) bool {
+	var response *api.APIError
+	return errors.Is(err, api.ErrUnauthorized) || errors.As(err, &response) && response.StatusCode == 403
+}
+
+func (s *AppStore) revokeRefresh(client *api.Client, gen, seq uint64) {
+	s.mu.Lock()
+	if s.client == client && s.connGen == gen && seq >= s.appliedRefreshSeq {
+		s.appliedRefreshSeq = seq
+		s.expireWorkspaceLocked()
+	}
+	s.mu.Unlock()
+	s.notify()
 }
 
 func (s *AppStore) isRefreshSuperseded(connGen uint64, client *api.Client, seq uint64) bool {
@@ -54,17 +70,60 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 }
 
 func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) error {
-	client, connGen, myRefreshSeq := s.beginRefreshAttempt()
+	return s.refreshHost(ctx, targets, nil)
+}
+
+// A reachability check needs only the identity leg. The stream already
+// schedules a full catch-up, including the per-room routine refreshes.
+func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, recheck chan struct{}) error {
+	client, connGen, myRefreshSeq := s.beginRefreshAttempt(recheck)
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
 
 	me, err := client.GetMe(ctx)
-	if err != nil {
+	if err != nil || strings.TrimSpace(me.Account.ID) == "" {
+		if err == nil {
+			err = api.ErrUnauthorized
+		}
+		if identityDenied(err) {
+			s.revokeRefresh(client, connGen, myRefreshSeq)
+		}
 		return err
 	}
 
+	// Revoke a previous binding as soon as the authenticated account
+	// changes, including when the following tenant request fails or stalls.
+	s.mu.Lock()
+	if s.connGen != connGen || s.client != client || myRefreshSeq < s.appliedRefreshSeq || ctx.Err() != nil {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if h, ok := s.cfg.ActiveHost(); ok && h.AccountID != "" && h.AccountID != me.Account.ID {
+		s.appliedRefreshSeq = myRefreshSeq
+		s.expireWorkspaceLocked()
+	}
+	s.mu.Unlock()
+
 	tenants, tenantErr := client.ListTenants(ctx)
+	if identityDenied(tenantErr) {
+		// Loss of tenant access is an authoritative directory update for
+		// a previously verified session. It is not proof of a tenantless
+		// workspace. Hide its data and leave the original database intact.
+		s.mu.Lock()
+		if s.connGen != connGen || s.client != client || myRefreshSeq < s.appliedRefreshSeq {
+			s.mu.Unlock()
+			return context.Canceled
+		}
+		if !errors.Is(tenantErr, api.ErrUnauthorized) && s.workspaceScope != "" {
+			_, tenantErr = s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, "")
+		}
+		s.appliedRefreshSeq = myRefreshSeq
+		s.expireWorkspaceLocked()
+		s.mu.Unlock()
+		s.notify()
+		return tenantErr
+	}
 	tenantID := ""
 	if len(tenants) > 0 {
 		tenantID = tenants[0].ID
@@ -79,11 +138,40 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 
 	var compStatus *api.CompanionStatus
 	if client.Mode() == api.AuthModeCompanion {
-		if st, stErr := client.GetCompanionStatus(ctx); stErr == nil {
+		st, stErr := client.GetCompanionStatus(ctx)
+		if identityDenied(stErr) {
+			s.revokeRefresh(client, connGen, myRefreshSeq)
+			return stErr
+		}
+		if stErr == nil {
 			compStatus = &st
+			s.mu.Lock()
+			h, ok := s.cfg.ActiveHost()
+			if ok && h.DeviceID != "" && st.HostID != "" && h.Mode == config.HostModeCompanion && st.HostID != h.ID && s.connGen == connGen && s.client == client && myRefreshSeq >= s.appliedRefreshSeq {
+				s.appliedRefreshSeq = myRefreshSeq
+				s.expireWorkspaceLocked()
+				s.mu.Unlock()
+				s.notify()
+				return api.ErrUnauthorized
+			}
+			s.mu.Unlock()
 		}
 	}
-
+	if s.isRefreshSuperseded(connGen, client, myRefreshSeq) {
+		return nil
+	}
+	if err := s.bindWorkspace(ctx, client, connGen, myRefreshSeq, &me, tenantID); err != nil {
+		return err
+	}
+	session := s.OutboxSession()
+	if !session.Verified || session.Client != client {
+		return context.Canceled
+	}
+	if recheck != nil {
+		return nil
+	}
+	ctx, cancel := session.Bind(ctx)
+	defer cancel()
 	var rooms []api.RoomListItem
 	var activeRuns []api.RoomRunStatus
 	var runningTasks []api.TenantRunningTask
@@ -297,6 +385,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	}
 
 	// Reconcile membership even on directory or unrelated invalidations.
+
 	if err := s.refreshRoutines(ctx, client, tenantID, rooms, targets, directoryComplete); err != nil {
 		return err
 	}
@@ -324,19 +413,10 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		s.mu.Unlock()
 		return nil
 	}
-	// Pairing may select another profile before it replaces this client.
-	// Only persist the identity for the host bound to this generation.
-	current, err := s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, tenantID)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	if !current {
+	if s.outboxSessionLocked().Generation != session.Generation || ctx.Err() != nil {
 		s.mu.Unlock()
 		return context.Canceled
 	}
-	s.appliedRefreshSeq = myRefreshSeq
-	s.identity = &me
 	s.tenants = tenants
 	if !roomsLoaded && tenantID == s.tenantID {
 		rooms = append([]api.RoomListItem(nil), s.rooms...)
@@ -462,7 +542,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		}
 		if st, err := cs.Stats(ctx); err == nil {
 			s.mu.Lock()
-			if s.connGen == connGen && s.client == client {
+			if s.connGen == connGen && s.client == client && s.cacheStore == cs {
 				s.cacheStats = st
 			}
 			s.mu.Unlock()

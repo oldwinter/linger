@@ -310,7 +310,7 @@ func (r *Runtime) handleBriefingLatest(ctx context.Context) (any, string, error)
 	if d := r.demoRef(); d != nil {
 		return companionDemoFor(d).latestBriefing(), "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	tenantID := strings.TrimSpace(snap.TenantID)
 	if client == nil || tenantID == "" {
@@ -392,7 +392,7 @@ func (r *Runtime) handleBriefingGenerate(ctx context.Context, payload json.RawMe
 		return companionDemoFor(d).generateBriefing(style, targetDur, synth), "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	tenantID := strings.TrimSpace(snap.TenantID)
 	if client == nil || tenantID == "" {
@@ -444,11 +444,6 @@ func (r *Runtime) handleBriefingChapterAudio(ctx context.Context, payload json.R
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: chapter_index must be non-negative")
 	}
 
-	m := r.media
-	if m == nil {
-		return nil, "ACTION_FAILED", errors.New("corebridge: media cache unavailable")
-	}
-
 	if d := r.demoRef(); d != nil {
 		res, code, err := r.writeDemoBriefingChapterAudio(briefingID, p.ChapterIndex, p.ForceRefresh)
 		if err != nil {
@@ -465,58 +460,23 @@ func (r *Runtime) handleBriefingChapterAudio(ctx context.Context, payload json.R
 		}, "", nil
 	}
 
-	client := r.store.Client()
-	if client == nil {
-		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
-	}
-
-	snap := r.store.Snapshot()
-	scopeKey := strings.TrimRight(strings.TrimSpace(snap.ActiveEndpoint), "/")
-	if scopeKey == "" {
-		scopeKey = strings.TrimRight(strings.TrimSpace(client.BaseURL()), "/")
-	}
-	sum := sha256.Sum256([]byte("briefing-chapter-audio\x00" + scopeKey + "\x00" + briefingID + "\x00" + strconv.Itoa(p.ChapterIndex)))
-	key := hex.EncodeToString(sum[:])
-
-	unlock := m.acquireKeyLock(key)
-	defer unlock()
-
-	metaDir := filepath.Join(m.dir, "meta")
-	metaPath := filepath.Join(metaDir, key+".meta")
-
-	m.clearMu.RLock()
-	startGen := m.gen
-	var prevPath string
-	if existing, ok := m.findCachedLocked(key, metaPath); ok {
-		if !p.ForceRefresh {
-			m.clearMu.RUnlock()
-			return BriefingChapterAudioDTO{
-				BriefingID:   briefingID,
-				ChapterIndex: p.ChapterIndex,
-				Path:         existing.Path,
-				Mime:         existing.Mime,
-				Bytes:        existing.Bytes,
-				Cached:       true,
-			}, "", nil
+	resource := "briefing-chapter-audio\x00" + briefingID + "\x00" + strconv.Itoa(p.ChapterIndex)
+	res, code, err := r.fetchWorkspaceAsset(ctx, resource, p.ForceRefresh, func(client *api.Client) (workspaceAsset, string, error) {
+		raw, contentType, err := client.GetBriefingChapterAudio(ctx, briefingID, p.ChapterIndex, "")
+		if err != nil {
+			return workspaceAsset{}, classifyCompanionErrorCode(err), errors.New(api.PresentError(err))
 		}
-		prevPath = existing.Path
-	}
-	m.clearMu.RUnlock()
+		if len(raw) == 0 {
+			return workspaceAsset{}, "ACTION_FAILED", errors.New("corebridge: empty chapter audio response")
+		}
+		if int64(len(raw)) > api.MaxBriefingChapterAudioBytes {
+			return workspaceAsset{}, "PAYLOAD_TOO_LARGE", fmt.Errorf("corebridge: chapter audio exceeds %d bytes", api.MaxBriefingChapterAudioBytes)
+		}
 
-	raw, contentType, err := client.GetBriefingChapterAudio(ctx, briefingID, p.ChapterIndex, "")
-	if err != nil {
-		return nil, classifyCompanionErrorCode(err), errors.New(api.PresentError(err))
-	}
-	if len(raw) == 0 {
-		return nil, "ACTION_FAILED", errors.New("corebridge: empty chapter audio response")
-	}
-	if int64(len(raw)) > api.MaxBriefingChapterAudioBytes {
-		return nil, "PAYLOAD_TOO_LARGE", fmt.Errorf("corebridge: chapter audio exceeds %d bytes", api.MaxBriefingChapterAudioBytes)
-	}
-
-	contentType = normalizeAudioContentType(contentType, api.BriefingAudioFormatWAV)
-	ext := audioMediaExtension(contentType, "/chapter.wav")
-	res, code, err := writeCachedBytes(m, key, ext, contentType, raw, startGen, prevPath, metaDir, metaPath)
+		contentType = normalizeAudioContentType(contentType, api.BriefingAudioFormatWAV)
+		ext := audioMediaExtension(contentType, "/chapter.wav")
+		return workspaceAsset{raw, contentType, ext}, "", nil
+	})
 	if err != nil {
 		return nil, code, err
 	}
@@ -526,7 +486,7 @@ func (r *Runtime) handleBriefingChapterAudio(ctx context.Context, payload json.R
 		Path:         res.Path,
 		Mime:         res.Mime,
 		Bytes:        res.Bytes,
-		Cached:       false,
+		Cached:       res.Cached,
 	}, "", nil
 }
 
@@ -599,7 +559,7 @@ func (r *Runtime) handleBriefingControl(ctx context.Context, payload json.RawMes
 		return companionDemoFor(d).controlPlayback(briefingID, cmd), "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
 	}
@@ -634,7 +594,7 @@ func (r *Runtime) handleBriefingBargeIn(ctx context.Context, payload json.RawMes
 	if d := r.demoRef(); d != nil {
 		res := companionDemoFor(d).bargeIn(briefingID, chapterTitle, utterance)
 		if p.IncludeAudio && r.media != nil {
-			if cached, err := r.cacheInlineAudioBytes("demo-bargein-"+res.MessageID, api.BriefingAudioFormatWAV, synthesizeDemoToneWAV(16000, 750)); err == nil {
+			if cached, err := r.cacheInlineAudioBytes(ctx, "demo-bargein-"+res.MessageID, api.BriefingAudioFormatWAV, synthesizeDemoToneWAV(16000, 750)); err == nil {
 				res.AudioPath = cached.Path
 				res.ContentType = cached.Mime
 			}
@@ -642,7 +602,7 @@ func (r *Runtime) handleBriefingBargeIn(ctx context.Context, payload json.RawMes
 		return res, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	tenantID := strings.TrimSpace(snap.TenantID)
 	if client == nil || tenantID == "" {
@@ -669,7 +629,7 @@ func (r *Runtime) handleBriefingBargeIn(ctx context.Context, payload json.RawMes
 		ChapterTitle:        chapterTitle,
 		ContentType:         strings.TrimSpace(resp.ContentType),
 	}
-	if audioPath, audioMime := r.cacheBase64AudioIfPresent("briefing-bargein-"+out.MessageID, resp.AcknowledgementAudioB64, resp.ContentType); audioPath != "" {
+	if audioPath, audioMime := r.cacheBase64AudioIfPresent(ctx, "briefing-bargein-"+out.MessageID, resp.AcknowledgementAudioB64, resp.ContentType); audioPath != "" {
 		out.AudioPath = audioPath
 		out.ContentType = audioMime
 	}
@@ -689,7 +649,7 @@ func (r *Runtime) handleQuickTalkTranscribe(ctx context.Context, payload json.Ra
 	}
 
 	// Confine staged audio files to app cache_dir / data_dir with symlink, regular-file, and size checks.
-	resolvedPath, code, err := resolveConfinedFilePath(p.Path, r.allowedUploadRoots())
+	resolvedPath, code, err := r.resolveUpload(ctx, p.Path)
 	if err != nil {
 		return nil, code, err
 	}
@@ -710,7 +670,7 @@ func (r *Runtime) handleQuickTalkTranscribe(ctx context.Context, payload json.Ra
 		return companionDemoFor(d).transcribeQuickTalk(data, lang), "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || !snap.Online {
 		return nil, "HOST_OFFLINE", errors.New("corebridge: desktop host is offline for audio transcription")
@@ -755,7 +715,7 @@ func (r *Runtime) handleQuickTalkSubmit(ctx context.Context, payload json.RawMes
 	if d := r.demoRef(); d != nil {
 		res := companionDemoFor(d).submitQuickAsk(utterance, source)
 		if p.IncludeAudio && r.media != nil {
-			if cached, err := r.cacheInlineAudioBytes("demo-quicktalk-"+res.MessageID, api.BriefingAudioFormatWAV, synthesizeDemoToneWAV(16000, 900)); err == nil {
+			if cached, err := r.cacheInlineAudioBytes(ctx, "demo-quicktalk-"+res.MessageID, api.BriefingAudioFormatWAV, synthesizeDemoToneWAV(16000, 900)); err == nil {
 				res.AudioPath = cached.Path
 				res.ContentType = cached.Mime
 			}
@@ -763,7 +723,7 @@ func (r *Runtime) handleQuickTalkSubmit(ctx context.Context, payload json.RawMes
 		return res, "", nil
 	}
 
-	session := r.store.OutboxSession()
+	session := r.store.SessionFor(ctx)
 	req := api.TenantQuickAskRequest{
 		IdempotencyKey: newWorkOutboxKey(),
 		Utterance:      utterance,
@@ -807,7 +767,7 @@ func (r *Runtime) handleQuickTalkSubmit(ctx context.Context, payload json.RawMes
 		ContentType:           strings.TrimSpace(resp.ContentType),
 		PendingCount:          r.store.Snapshot().PendingQuickAsks,
 	}
-	if audioPath, audioMime := r.cacheBase64AudioIfPresent("quicktalk-reply-"+out.MessageID, resp.ReplyAudioBase64, resp.ContentType); audioPath != "" {
+	if audioPath, audioMime := r.cacheBase64AudioIfPresent(ctx, "quicktalk-reply-"+out.MessageID, resp.ReplyAudioBase64, resp.ContentType); audioPath != "" {
 		out.AudioPath = audioPath
 		out.ContentType = audioMime
 	}
@@ -820,7 +780,7 @@ func (r *Runtime) handleQuickTalkPending(ctx context.Context) (any, string, erro
 	}
 	items := r.store.PendingQuickAskItems(ctx)
 	snap := r.store.Snapshot()
-	canFlush := snap.Online && r.store.Client() != nil
+	canFlush := snap.Online && r.store.SessionFor(ctx).Client != nil
 	dtos := make([]QuickTalkPendingItemDTO, 0, len(items))
 	for _, it := range items {
 		queuedAt := ""
@@ -1050,7 +1010,7 @@ func normalizeAudioContentType(raw, fallback string) string {
 	return ct
 }
 
-func (r *Runtime) cacheBase64AudioIfPresent(cacheSeed, b64, contentType string) (string, string) {
+func (r *Runtime) cacheBase64AudioIfPresent(ctx context.Context, cacheSeed, b64, contentType string) (string, string) {
 	trimmed := strings.TrimSpace(b64)
 	if trimmed == "" || r.media == nil {
 		return "", ""
@@ -1063,15 +1023,15 @@ func (r *Runtime) cacheBase64AudioIfPresent(cacheSeed, b64, contentType string) 
 		return "", ""
 	}
 	ct := normalizeAudioContentType(contentType, api.BriefingAudioFormatWAV)
-	cached, err := r.cacheInlineAudioBytes(cacheSeed, ct, raw)
+	cached, err := r.cacheInlineAudioBytes(ctx, cacheSeed, ct, raw)
 	if err != nil {
 		return "", ""
 	}
 	return cached.Path, cached.Mime
 }
 
-func (r *Runtime) cacheInlineAudioBytes(cacheSeed, contentType string, raw []byte) (MediaFetchResult, error) {
-	m := r.media
+func (r *Runtime) cacheInlineAudioBytes(ctx context.Context, cacheSeed, contentType string, raw []byte) (MediaFetchResult, error) {
+	m := r.mediaFor(ctx)
 	if m == nil {
 		return MediaFetchResult{}, errors.New("corebridge: media cache unavailable")
 	}

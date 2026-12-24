@@ -113,6 +113,32 @@ func (r *Runtime) allowedUploadRoots() []string {
 	return roots
 }
 
+// Native staging areas share the app sandbox with internal data.
+// A cached path handed back by the shell must still belong to this session.
+func (r *Runtime) resolveUpload(ctx context.Context, raw string) (string, string, error) {
+	path, code, err := resolveConfinedFilePath(raw, r.allowedUploadRoots())
+	if err != nil {
+		return "", code, err
+	}
+	denied := func() (string, string, error) {
+		return "", "INVALID_PATH", errors.New("corebridge: private cache path")
+	}
+	if strings.Contains(strings.ToLower(filepath.Base(path)), ".sqlite") {
+		return denied()
+	}
+	if r.media != nil {
+		base := filepath.Dir(filepath.Dir(r.media.dir))
+		if _, _, err := resolveConfinedFilePath(path, []string{filepath.Join(base, "media"), filepath.Join(base, "demo-v1")}); err == nil {
+			m := r.mediaFor(ctx)
+			if m == nil {
+				return denied()
+			}
+			return resolveConfinedFilePath(path, []string{m.dir})
+		}
+	}
+	return path, "", nil
+}
+
 func resolveConfinedFilePath(rawPath string, allowedRoots []string) (string, string, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
@@ -263,7 +289,7 @@ func (r *Runtime) handleUploadAttachment(ctx context.Context, payload json.RawMe
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: rooms.uploadAttachment requires room_id")
 	}
 
-	resolvedPath, code, err := resolveConfinedFilePath(p.Path, r.allowedUploadRoots())
+	resolvedPath, code, err := r.resolveUpload(ctx, p.Path)
 	if err != nil {
 		return nil, code, err
 	}
@@ -303,7 +329,7 @@ func (r *Runtime) handleUploadAttachment(ctx context.Context, payload json.RawMe
 		return map[string]any{"upload": up, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before uploading attachments")
 	}
@@ -330,7 +356,7 @@ func (r *Runtime) handleCancelUpload(ctx context.Context, payload json.RawMessag
 	if r.hasDemo() {
 		return map[string]any{"canceled": true, "upload_id": uploadID, "demo": true}, "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -371,7 +397,7 @@ func (r *Runtime) handleMessageReaction(ctx context.Context, payload json.RawMes
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -418,7 +444,7 @@ func (r *Runtime) handleMessagePin(ctx context.Context, payload json.RawMessage,
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -463,7 +489,7 @@ func (r *Runtime) handleListMessagePins(ctx context.Context, payload json.RawMes
 		return map[string]any{"room_id": roomID, "messages": out, "demo": true}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -508,7 +534,7 @@ func (r *Runtime) handleForwardMessage(ctx context.Context, payload json.RawMess
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
@@ -547,7 +573,7 @@ func (r *Runtime) handleOpenThread(ctx context.Context, payload json.RawMessage)
 		}, "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
