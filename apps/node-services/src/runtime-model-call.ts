@@ -759,8 +759,8 @@ interface Entry {
   readonly controller: AbortController;
   result: Promise<ModelCallAnswer>;
   waiters: number;
-  /** Where the latest attempt ran; absent when it never reached the
-   * Runtime, such as while the background backoff holds it back. */
+  /** Where the latest attempt ran or found an actionable readiness block.
+   * Absent for background backoff without a fresh check. */
   placement?: ModelPlacement;
   /** True when this call used an owner-configured per-workload override rather
    * than Another Me's own Runtime. */
@@ -1153,70 +1153,96 @@ function pickHeterogeneousModel(
   return eligible.find(({ isDefault }) => isDefault) ?? eligible[0];
 }
 
-/** Check the final route after authorized standby selection, before taking a
- * queue slot. A catalog alone cannot distinguish missing support from a
- * temporary readiness failure. Older adapters provide only a boolean. */
-function assertModelInvokeAvailable(
-  state: ModelCallState,
-  computerId: string,
-  runtimeType: LocalRuntimeType,
-  cacheKey: string | undefined,
-  blocked?: boolean,
-): void {
-  const availability = state.options.gateway.modelInvokeAvailability?.(
-    computerId,
-    runtimeType,
-  ) ?? { status: blocked ? "unknown" : "ready" };
-  const runtime = runtimeType === "pi" ? "Pi" : `Runtime "${runtimeType}"`;
-  const unavailable = (
+/** A readiness check blocked the entire route, before a model ran.
+ * A single failed invocation with runtime_unavailable is not such a check. */
+export class ModelInvokeBlockedError extends ModelCallError {
+  constructor(
     message: string,
     runtimeOutcome: ModelCallRuntimeOutcome = "runtime_unavailable",
-  ) => new ModelCallError("runtime_unavailable", message, { runtimeOutcome });
+  ) {
+    super("runtime_unavailable", message, { runtimeOutcome });
+  }
+}
+
+/** Use the same safe guidance at preflight and when readiness changes in the queue. */
+export function modelInvokeFailure(
+  runtimeType: LocalRuntimeType,
+  availability: ModelInvokeAvailability,
+): ModelCallError | undefined {
+  const runtime = runtimeType === "pi" ? "Pi" : `Runtime "${runtimeType}"`;
   switch (availability.status) {
     case "ready":
       return;
     case "offline":
     case "reconciling":
-      if (cacheKey !== undefined) state.placementCache.delete(cacheKey);
-      throw new ModelCallError(
+      return new ModelCallError(
         "computer_offline",
         availability.status === "offline"
           ? COMPUTER_OFFLINE_MESSAGE
-          : "The Local Computer is reconnecting. Retry when it is ready.",
+          : `${COMPUTER_OFFLINE_MESSAGE}: reconnecting. Retry when it is ready.`,
       );
     case "upgrade_required":
-      throw unavailable(
+      return new ModelInvokeBlockedError(
         `Update the Local Computer to ${availability.minimumVersion} or later for background calls on ${runtime}, or select a compatible Runtime.`,
         "unsupported",
       );
     case "unsupported":
-      throw unavailable(
+      return new ModelInvokeBlockedError(
         `${runtime} does not support background model calls. Select a compatible Runtime.`,
         "unsupported",
       );
     case "authentication_required":
-      throw unavailable(
+      return new ModelInvokeBlockedError(
         `Sign in to ${runtime} on the Local Computer to enable background calls.`,
         "auth_required",
       );
     case "incompatible":
-      throw unavailable(
+      return new ModelInvokeBlockedError(
         `Update ${runtime} on the Local Computer or select a compatible Runtime.`,
         "runtime_incompatible",
       );
     case "not_installed":
-      throw unavailable(
+      return new ModelInvokeBlockedError(
         `Install ${runtime} on the Local Computer or select another Runtime.`,
       );
     case "error":
-      throw unavailable(
+      return new ModelInvokeBlockedError(
         `Check ${runtime} diagnostics on the Local Computer before retrying background calls.`,
       );
     case "unknown":
-      throw unavailable(
+      return new ModelInvokeBlockedError(
         `${runtime} readiness is unknown. Check the Local Computer or select a ready Runtime.`,
       );
   }
+}
+
+function routeFailure(
+  state: ModelCallState,
+  computerId: string,
+  runtimeType: LocalRuntimeType,
+  cacheKey: string | undefined,
+  resolved: ResolvedModelTarget,
+  overridden: boolean,
+): ModelCallError | undefined {
+  const gateway = state.options.gateway;
+  const availability = gateway.modelInvokeAvailability?.(
+    computerId,
+    runtimeType,
+  );
+  // Legacy gateways use the boolean as a routing hint for implicit chains.
+  // A rebound override must check its own target, never the previous Pi route.
+  const blocked =
+    !availability &&
+    (runtimeType === resolved.runtimeType
+      ? resolved.invocationBlocked
+      : overridden && !gateway.supportsModelInvoke(computerId, runtimeType));
+  const failure = modelInvokeFailure(
+    runtimeType,
+    availability ?? { status: blocked ? "unknown" : "ready" },
+  );
+  if (failure?.kind === "computer_offline" && cacheKey !== undefined)
+    state.placementCache.delete(cacheKey);
+  return failure;
 }
 
 export interface ResolvedModelTarget {
@@ -1722,12 +1748,13 @@ async function invokeAttempt(
         { runtimeOutcome: "runtime_unavailable" },
       );
     }
-    assertModelInvokeAvailable(
+    const blocked = routeFailure(
       state,
       placement.computerId,
       runtimeType,
       key,
-      resolved.invocationBlocked,
+      resolved,
+      overridden,
     );
     const breakerKey = backgroundBreakerKey(placement.computerId, runtimeType);
     const modelsFingerprint = buildBackgroundBreakerFingerprint(
@@ -1737,7 +1764,7 @@ async function invokeAttempt(
       runtimeModels,
     );
     let claimedProbe = false;
-    if (!policy.interactive) {
+    if (!blocked && !policy.interactive) {
       const admission = admitBackgroundCall(
         state.backgroundBreakers,
         state.now(),
@@ -1761,6 +1788,7 @@ async function invokeAttempt(
     }
     entry.placement = placement;
     entry.overridden = overridden || (fallbackApplied && !loadedLocalFallback);
+    if (blocked) throw blocked;
     const startedAt = state.now();
     callLog?.started({
       kind: call.kind,
@@ -1957,7 +1985,8 @@ async function invokeAttempt(
           ? caughtError
           : undefined;
       const breakerKind =
-        caughtError instanceof ModelCallError
+        caughtError instanceof ModelCallError &&
+        !(caughtError instanceof ModelInvokeBlockedError)
           ? backgroundBreakerFailureKind(caughtError)
           : undefined;
       if (breakerKind) {
@@ -2419,13 +2448,13 @@ function startCall(
   return entry;
 }
 
-/** Reports a background call that ran on an Another Me's Computer and
- * completed, or failed for a cause its Human may need to act on. A call that
- * never ran, was stopped, or found the Computer offline says nothing about the
- * Runtime, and interactive calls fail in front of the Human already. */
+/** Include actionable readiness failures on Another Me's own Runtime.
+ * An offline Computer, a stopped call or backoff alone says nothing about it. */
 function reportBackgroundOutcome(
   state: ModelCallState,
-  entry: Entry,
+  entry: Pick<Entry, "placement" | "overridden" | "controller"> & {
+    readonly call: Pick<Call, "kind">;
+  },
   outcome: { readonly result: ModelCallAnswer } | { readonly error: unknown },
 ): void {
   const report = state.options.onBackgroundOutcome;
@@ -2781,16 +2810,26 @@ async function runModelChain<T>(
         { runtimeOutcome: "runtime_unavailable" },
       );
     }
-    assertModelInvokeAvailable(
+    const effectiveOverridden =
+      overridden ||
+      Boolean(standbyFallback && !standbyFallback.loadedLocalFallback);
+    const blocked = routeFailure(
       state,
       placement.computerId,
       resolved.runtimeType,
       placementCacheKey,
-      resolved.invocationBlocked,
+      resolved,
+      effectiveOverridden,
     );
-    const effectiveOverridden =
-      overridden ||
-      Boolean(standbyFallback && !standbyFallback.loadedLocalFallback);
+    if (blocked) {
+      // Admission failed before startCall could report a settled step.
+      reportBackgroundOutcome(
+        state,
+        { call: spec, placement, overridden: effectiveOverridden, controller },
+        { error: blocked },
+      );
+      throw blocked;
+    }
     let activeRuntimeType = resolved.runtimeType;
     let activeWireModel = resolved.wireModel;
     const policy = modelCallPolicies[spec.kind];

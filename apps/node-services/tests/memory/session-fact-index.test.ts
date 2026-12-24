@@ -1,7 +1,10 @@
 import { createJsonLogger } from "@linger/service-kit/node";
 import type postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
-import { ModelCallError } from "../../src/runtime-model-call.js";
+import {
+  createRuntimeModelCall,
+  ModelCallError,
+} from "../../src/runtime-model-call.js";
 import {
   memoryLogger,
   setMemoryLogger,
@@ -33,12 +36,16 @@ function syncHarness(concurrency?: number) {
     extract,
     ...(concurrency !== undefined ? { concurrency } : {}),
   });
-  function sync(agentId: string, contents = ["A private source sentence."]) {
+  function sync(
+    agentId: string,
+    contents = ["A private source sentence."],
+    ownerAt = (_ordinal: number) => "owner_a",
+  ) {
     sql.mockResolvedValueOnce(
       contents.map((content, ordinal) => ({
         id: `${agentId}_${ordinal}`,
         tenant_id: "tenant_a",
-        owner_id: "owner_a",
+        owner_id: ownerAt(ordinal),
         agent_id: agentId,
         active_sha256: "a".repeat(64),
         content,
@@ -53,6 +60,23 @@ function syncHarness(concurrency?: number) {
   return { index, extract, sql, sync };
 }
 
+function recordFacts(sql: ReturnType<typeof syncHarness>["sql"]) {
+  const done: { source_id: string; window_sha256: string }[] = [];
+  const writes: string[] = [];
+  sql.mockImplementation(
+    async (query: TemplateStringsArray, ...values: string[]) => {
+      if (query[0]?.includes("SELECT source_id, window_sha256")) return done;
+      if (query[0]?.includes("INSERT INTO memory_index.session_facts("))
+        writes.push(values[0]!);
+      if (query[0]?.includes("INSERT INTO memory_index.session_fact_windows"))
+        done.push({ source_id: values[3]!, window_sha256: values[4]! });
+      return [];
+    },
+  );
+
+  return { done, writes };
+}
+
 describe("Session fact window queue", () => {
   it.each(["unsupported", "auth_required", "runtime_incompatible"] as const)(
     "defers remaining batches on %s and catches up once on recovery",
@@ -62,19 +86,7 @@ describe("Session fact window queue", () => {
         { length: FACT_BATCH_WINDOWS + 1 },
         (_, i) => `Sample ${i}`,
       );
-      const done: { source_id: string; window_sha256: string }[] = [];
-      sql.mockImplementation(
-        async (query: TemplateStringsArray, ...values: string[]) => {
-          if (query[0]?.includes("SELECT source_id, window_sha256"))
-            return done;
-          if (
-            query[0]?.includes("INSERT INTO memory_index.session_fact_windows")
-          ) {
-            done.push({ source_id: values[3]!, window_sha256: values[4]! });
-          }
-          return [];
-        },
-      );
+      const { done } = recordFacts(sql);
       extract.mockRejectedValueOnce(
         new ModelCallError("runtime_unavailable", "Unavailable", {
           runtimeOutcome,
@@ -99,16 +111,127 @@ describe("Session fact window queue", () => {
     },
   );
 
-  it("continues other batches after a transient timeout", async () => {
-    const { extract, sync } = syncHarness(1);
-    extract.mockRejectedValueOnce(new ModelCallError("timed_out", "Timed out"));
-    await expect(
-      sync(
-        "agent_a",
-        Array.from({ length: FACT_BATCH_WINDOWS + 1 }, (_, i) => `Sample ${i}`),
-      ),
-    ).resolves.toMatchObject({ failed: FACT_BATCH_WINDOWS, extracted: 1 });
-  });
+  it.each(["not_installed", "error", "unknown"] as const)(
+    "defers only the blocked owner on %s and writes each recovered fact once",
+    async (status) => {
+      const { index, extract, sql, sync } = syncHarness();
+      const blockedWindows = FACT_BATCH_WINDOWS * 2 + 1;
+      const contents = Array.from(
+        { length: blockedWindows + 1 },
+        (_, i) => "Sample " + i,
+      );
+      const run = () =>
+        sync("agent_a", contents, (i) =>
+          i === blockedWindows ? "owner_b" : "owner_a",
+        );
+      const { done, writes } = recordFacts(sql);
+      const model = createRuntimeModelCall({
+        placements: async () => [],
+        gateway: {
+          supportsModelInvoke: () => false,
+          runtimeModels: () => [],
+          modelInvokeAvailability: () => ({ status }),
+          acquireModelCall: vi.fn(),
+          invokeModel: vi.fn(),
+        },
+      });
+      let blocked = true;
+      extract.mockImplementation(async (batch, owner) => {
+        if (blocked && owner.ownerActorId === "owner_a") {
+          return model.chain(
+            {
+              kind: "memory",
+              key: batch[0]!.window.sha256,
+              placement: {
+                ...owner,
+                agentId: "agent_a",
+                computerId: "local",
+                runtimeType: "antigravity",
+              },
+            },
+            async () => {
+              throw new Error("Unexpected dispatch");
+            },
+          );
+        }
+        return new Map(
+          batch.map(({ window }) => [
+            window.sha256,
+            [
+              {
+                what: window.text,
+                when: "",
+                where: "",
+                who: "",
+                why: "",
+                entities: [],
+                fact_kind: "event" as const,
+                fact_type: "world" as const,
+              },
+            ],
+          ]),
+        );
+      });
+      try {
+        await expect(run()).resolves.toMatchObject({
+          failed: blockedWindows,
+          extracted: 1,
+          facts: 1,
+        });
+        // Both workers already started a batch. The third never starts for owner A.
+        expect(
+          extract.mock.calls.map(([, owner]) => owner.ownerActorId),
+        ).toEqual(["owner_a", "owner_a", "owner_b"]);
+        expect(done).toMatchObject([
+          { source_id: "agent_a_" + blockedWindows },
+        ]);
+        expect(writes).toHaveLength(1);
+        blocked = false;
+        const recovered = run();
+        await expect(recovered).resolves.toMatchObject({
+          failed: 0,
+          extracted: blockedWindows,
+          facts: blockedWindows,
+        });
+        await expect(run()).resolves.toMatchObject({
+          failed: 0,
+          extracted: 0,
+          facts: 0,
+        });
+        expect(new Set(writes).size).toBe(contents.length);
+        expect(writes).toHaveLength(contents.length);
+        expect(done).toHaveLength(contents.length);
+        expect(new Set(done.map((row) => row.source_id)).size).toBe(
+          contents.length,
+        );
+      } finally {
+        model.close();
+        await index.close();
+      }
+    },
+  );
+
+  it.each([
+    new ModelCallError("timed_out", "Timed out"),
+    new ModelCallError("runtime_unavailable", "Transient", {
+      runtimeOutcome: "runtime_unavailable",
+    }),
+  ])(
+    "continues after a transient failure of one batch ($kind)",
+    async (error) => {
+      const { extract, sync } = syncHarness(1);
+      extract.mockRejectedValueOnce(error);
+      await expect(
+        sync(
+          "agent_a",
+          Array.from(
+            { length: FACT_BATCH_WINDOWS + 1 },
+            (_, i) => `Sample ${i}`,
+          ),
+        ),
+      ).resolves.toMatchObject({ failed: FACT_BATCH_WINDOWS, extracted: 1 });
+    },
+  );
 
   it("extracts and stores a window that repeats within one source once", async () => {
     const { extract, sync } = syncHarness();

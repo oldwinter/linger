@@ -5,7 +5,10 @@ import type {
   OperationStart,
   RunnerHello,
 } from "@linger/wire-contracts/runner-gateway/types";
-import { createRuntimeModelCall } from "../../../src/runtime-model-call.js";
+import {
+  createRuntimeModelCall,
+  isComputerOffline,
+} from "../../../src/runtime-model-call.js";
 import { runtimeModelGateway } from "../../../src/agent/runner-gateway/runtime-model-gateway.js";
 import { describe, expect, it, vi } from "vitest";
 import { LocalComputerOfflineError } from "../../../src/agent/runner-gateway/local-computer-management.js";
@@ -190,6 +193,7 @@ describe("RunnerGateway model invocation", () => {
       const owner = { tenantId: "tenant-acme", ownerActorId: "human-alice" };
       const placement = {
         ...owner,
+        agentActorId: "actor-another-me",
         agentId: "agent-another-me",
         computerId: "runner-local",
         runtimeType: "codex",
@@ -199,7 +203,9 @@ describe("RunnerGateway model invocation", () => {
         runtimeType: "antigravity",
       } as const;
       const acquire = vi.spyOn(gateway, "acquireModelCall");
+      const report = vi.fn();
       const model = createRuntimeModelCall({
+        onBackgroundOutcome: report,
         gateway: runtimeModelGateway(gateway),
         placements: async () => [
           {
@@ -240,6 +246,7 @@ describe("RunnerGateway model invocation", () => {
             message: expect.stringContaining(guidance),
           });
         }
+        expect(report).not.toHaveBeenCalled();
         expect(acquire).not.toHaveBeenCalled();
         expect(sentInvocations(peer)).toEqual([]);
         if (status !== "ready") {
@@ -268,6 +275,234 @@ describe("RunnerGateway model invocation", () => {
       }
     },
   );
+
+  it("reports one actionable failure per blocked follow call or chain and recovers on the same Runtime", async () => {
+    const { gateway, peer, connection } = await connect({
+      ...invokingHello(),
+      runtimes: ["pi", "antigravity"],
+      runtime_diagnostics: runtimeDiagnostics({
+        ready: ["pi"],
+        authenticationRequired: ["antigravity"],
+      }),
+    });
+    const placement = {
+      tenantId: "tenant-acme",
+      ownerActorId: "human-alice",
+      agentActorId: "actor-another-me",
+      agentId: "agent-another-me",
+      computerId: "runner-local",
+      runtimeType: "antigravity",
+    } as const;
+    const report = vi.fn();
+    const model = createRuntimeModelCall({
+      gateway: runtimeModelGateway(gateway),
+      placements: async () => [placement],
+      onBackgroundOutcome: report,
+    });
+    const run = (key: string) =>
+      model.text({ kind: "memory", key, placement, input: "sample" });
+    try {
+      await expect(run("single")).rejects.toMatchObject({
+        runtimeOutcome: "auth_required",
+      });
+      await expect(
+        model.chain({ kind: "memory", key: "chain", placement }, (chain) =>
+          chain.text({ step: "extract", input: "sample" }),
+        ),
+      ).rejects.toMatchObject({ runtimeOutcome: "auth_required" });
+      await expect(run("third")).rejects.toMatchObject({
+        runtimeOutcome: "auth_required",
+      });
+      await expect(
+        model.text({
+          kind: "approval",
+          key: "ask",
+          placement,
+          input: "sample",
+        }),
+      ).rejects.toMatchObject({ runtimeOutcome: "auth_required" });
+      const failure = {
+        tenantId: placement.tenantId,
+        agentActorId: placement.agentActorId,
+        kind: "memory",
+        failure: "runtime_auth_required",
+      };
+      expect(report.mock.calls).toEqual([[failure], [failure], [failure]]);
+      expect(sentInvocations(peer)).toEqual([]);
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:20.000Z",
+        revision: 2,
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["antigravity", "codex"],
+        }),
+      });
+      const recovered = run("ready");
+      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(1));
+      const command = sentInvocations(peer)[0]!;
+      expect(command.runtime_type).toBe("antigravity");
+      await invoked(connection, command);
+      await recovered;
+      expect(report).toHaveBeenCalledTimes(4);
+      expect(report.mock.lastCall![0]).not.toHaveProperty("failure");
+      connection.disconnect();
+      await expect(run("offline")).rejects.toMatchObject({
+        kind: "computer_offline",
+      });
+      expect(report).toHaveBeenCalledTimes(4);
+    } finally {
+      model.close();
+      connection.disconnect();
+    }
+  });
+
+  it.each(["single", "second step", "retry"] as const)(
+    "preserves the live diagnostic when a queued %s becomes unavailable",
+    async (mode) => {
+      const { gateway, peer, connection } = await connect();
+      const report = vi.fn();
+      const placement = {
+        tenantId: "tenant-acme",
+        ownerActorId: "human-alice",
+        agentId: "agent-another-me",
+        agentActorId: "actor-another-me",
+        computerId: "runner-local",
+        runtimeType: "pi",
+      } as const;
+      const model = createRuntimeModelCall({
+        gateway: runtimeModelGateway(gateway),
+        placements: async () => [placement],
+        onBackgroundOutcome: report,
+      });
+      const hold = () =>
+        gateway.acquireModelCall(
+          { computerId: "runner-local", runtimeType: "pi" },
+          { priority: 10, kind: "chat", key: "hold" },
+          AbortSignal.timeout(10_000),
+        );
+      let holder: Awaited<ReturnType<typeof hold>> | undefined;
+      try {
+        const target = { kind: "memory", key: "queue", placement } as const;
+        if (mode === "single") holder = await hold();
+        const pending = (
+          mode === "second step"
+            ? model.chain(target, async (chain) => {
+                await chain.text({ step: "one", input: "first" });
+                holder = await hold();
+                return chain.text({ step: "two", input: "second" });
+              })
+            : model.text({ ...target, input: "sample" })
+        ).catch((error: unknown) => error);
+        if (mode !== "single") {
+          await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(1));
+          const first = sentInvocations(peer)[0]!;
+          if (mode === "retry") {
+            vi.useFakeTimers();
+            await connection.receive({
+              type: "executed",
+              kind: "model_invoke",
+              command_id: first.command_id,
+              runner_id: "runner-local",
+              invoke_id: first.invoke_id,
+              outcome: "timed_out",
+              duration_ms: 1,
+            });
+            holder = await hold();
+            await vi.advanceTimersByTimeAsync(5_000);
+            vi.useRealTimers();
+          } else await invoked(connection, first);
+        }
+        await vi.waitFor(() =>
+          expect(gateway.queueHealthSummary("runner-local").total_waiting).toBe(
+            1,
+          ),
+        );
+        const diagnostics = runtimeDiagnostics({
+          ready: ["codex"],
+          authenticationRequired: ["pi"],
+        });
+        diagnostics[2].error = {
+          code: "RUNTIME_AUTHENTICATION_REQUIRED",
+          message: "Private diagnostic detail",
+        };
+        if (mode === "second step") {
+          diagnostics[2].status = "incompatible";
+          diagnostics[2].error = {
+            code: "RUNTIME_INCOMPATIBLE",
+            message: "Private diagnostic detail",
+          };
+        }
+        await connection.receive({
+          type: "runner.runtime_diagnostics",
+          protocol_version: "2",
+          runner_id: "runner-local",
+          sent_at: "2026-07-29T00:00:20.000Z",
+          revision: 2,
+          runtime_diagnostics: diagnostics,
+        });
+        holder!.release({ outcome: "completed" });
+        holder = undefined;
+        const error = await pending;
+        expect(error).toMatchObject({
+          kind: "runtime_unavailable",
+          runtimeOutcome:
+            mode === "second step" ? "runtime_incompatible" : "auth_required",
+          message: expect.stringContaining(
+            mode === "second step" ? "Update" : "Sign in",
+          ),
+        });
+        expect(String(error)).not.toContain("Private diagnostic detail");
+        expect(sentInvocations(peer)).toHaveLength(mode === "single" ? 0 : 1);
+        expect(report.mock.calls.filter(([result]) => result.failure)).toEqual([
+          [
+            expect.objectContaining({
+              failure:
+                mode === "second step"
+                  ? "runtime_incompatible"
+                  : "runtime_auth_required",
+            }),
+          ],
+        ]);
+        const probe = await hold();
+        probe.release({ outcome: "completed" });
+      } finally {
+        if (mode === "retry") vi.useRealTimers();
+        holder?.release({ outcome: "completed" });
+        model.close();
+        connection.disconnect();
+      }
+    },
+  );
+
+  it("keeps the version floor when the invocation reaches an older Computer", async () => {
+    const { gateway, peer, connection } = await connect(
+      {
+        ...invokingHello(),
+        daemon_version: "0.66.0",
+        runtimes: ["codex", "antigravity"],
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex", "antigravity"],
+        }),
+      },
+      defaultAgentPlacement(),
+    );
+    try {
+      await expect(
+        runtimeModelGateway(gateway).invokeModel("runner-local", {
+          ...request({ runtimeType: "antigravity" }),
+          queue: queued("memory"),
+        }),
+      ).rejects.toMatchObject({
+        runtimeOutcome: "unsupported",
+        message: expect.stringContaining("0.67.0"),
+      });
+      expect(sentInvocations(peer)).toEqual([]);
+    } finally {
+      connection.disconnect();
+    }
+  });
 
   it("waits for reconciliation before queuing a follow route, then uses its own Runtime", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
@@ -300,10 +535,15 @@ describe("RunnerGateway model invocation", () => {
         (chain) => chain.text({ step: "extract", input: "Synthetic event" }),
       );
     try {
-      await expect(call()).rejects.toMatchObject({
+      const error = await call().catch((error: unknown) => error);
+      if (!(error instanceof Error))
+        throw new Error("Expected an offline error");
+      expect(error).toMatchObject({
         kind: "computer_offline",
         message: expect.stringContaining("reconnecting"),
       });
+      // Memory scheduler receives only the subject failure message.
+      expect(isComputerOffline(new Error(error.message))).toBe(true);
       expect(acquire).not.toHaveBeenCalled();
       peer.releaseWelcome.resolve(undefined);
       const connection = await accepting;

@@ -23,7 +23,11 @@ import {
   type FactBatchWindow,
   type FactWindow,
 } from "./session-fact-extraction.js";
-import { isComputerOffline, ModelCallError } from "../runtime-model-call.js";
+import {
+  isComputerOffline,
+  ModelCallError,
+  ModelInvokeBlockedError,
+} from "../runtime-model-call.js";
 import { memoryDatabase } from "./database.js";
 import { localDateWindow } from "./date.js";
 import { memoryLogger } from "./run-telemetry.js";
@@ -430,6 +434,7 @@ export class SessionFactIndex {
           error instanceof ModelCallError ? error.runtimeOutcome : undefined;
         if (
           isComputerOffline(error) ||
+          error instanceof ModelInvokeBlockedError ||
           outcome === "unsupported" ||
           outcome === "runtime_incompatible" ||
           outcome === "auth_required"

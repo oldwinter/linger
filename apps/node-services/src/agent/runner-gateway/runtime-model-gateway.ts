@@ -1,6 +1,7 @@
 import {
   COMPUTER_OFFLINE_MESSAGE,
   ModelCallError,
+  modelInvokeFailure,
   type RuntimeModelGateway,
 } from "../../runtime-model-call.js";
 import { LocalComputerOfflineError } from "./local-computer-management.js";
@@ -64,10 +65,18 @@ function modelCallFailure(error: unknown): unknown {
       `${COMPUTER_OFFLINE_MESSAGE}: ${error.message}`,
       { cause: error },
     );
-  if (error instanceof RunnerModelInvokeUnavailableError)
+  if (error instanceof RunnerModelInvokeUnavailableError) {
+    if (error.readiness) {
+      const failure = modelInvokeFailure(
+        error.readiness.runtimeType,
+        error.readiness.availability,
+      );
+      if (failure) return failure;
+    }
     return new ModelCallError("runtime_unavailable", error.message, {
       cause: error,
     });
+  }
   if (error instanceof RunnerModelInvokeYieldedError)
     return new ModelCallError("yielded", error.message, { cause: error });
   if (error instanceof RunnerModelInvokeTimeoutError)
