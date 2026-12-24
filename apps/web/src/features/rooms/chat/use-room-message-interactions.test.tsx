@@ -101,6 +101,38 @@ describe("Room Message interactions", () => {
     expect(result.current.selectedContextMessages).toEqual([next]);
   });
 
+  it("delivers early author and reply mentions once and discards them on Room changes", () => {
+    const message = fixtureAgentMessage();
+    const { result, rerender } = renderHook(
+      ({ roomId }) =>
+        useRoomMessageInteractions({
+          accountId: ACCOUNT_ID,
+          mentionOptions: [message.author],
+          roomId,
+          tenantId: message.tenant_id,
+        }),
+      { initialProps: { roomId: message.room_id } },
+    );
+    const insertMention = vi.fn();
+    const handle = { insertMention } as unknown as MessageComposerHandle;
+    act(() => result.current.mentionAuthor(message.author));
+    act(() => result.current.attachComposer(handle));
+    act(() => result.current.attachComposer(null));
+    act(() => result.current.attachComposer(handle));
+    expect(insertMention).toHaveBeenCalledExactlyOnceWith(message.author);
+
+    act(() => result.current.attachComposer(null));
+    act(() => result.current.replyToMessage(message));
+    act(() => result.current.attachComposer(handle));
+    expect(insertMention).toHaveBeenCalledTimes(2);
+
+    act(() => result.current.attachComposer(null));
+    act(() => result.current.mentionAuthor(message.author));
+    rerender({ roomId: "another-room" });
+    act(() => result.current.attachComposer(handle));
+    expect(insertMention).toHaveBeenCalledTimes(2);
+  });
+
   it("stages a quoted reply without selecting reply context", () => {
     const { result } = renderHook(() =>
       useRoomMessageInteractions({

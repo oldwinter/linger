@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type {
   TeamHubActorRef,
@@ -42,7 +42,14 @@ export function useRoomMessageInteractions(input: {
   threadId?: string;
 }) {
   const composerRef = useRef<MessageComposerHandle>(null);
+  const pendingMentions = useRef<TeamHubActorRef[]>([]);
   const scopeKey = `${input.accountId ?? ""}\u0000${input.tenantId}\u0000${input.roomId}\u0000${input.threadId ?? ""}`;
+  useLayoutEffect(() => {
+    const pending = pendingMentions.current;
+    return () => {
+      pending.length = 0;
+    };
+  }, [scopeKey]);
   const draftScope = useMemo<RoomDraftScope | undefined>(
     () =>
       input.accountId
@@ -107,13 +114,27 @@ export function useRoomMessageInteractions(input: {
       }
     }
 
+    // The timeline can be interactive before the lazy composer mounts.
+    function mentionAuthor(actor: TeamHubActorRef) {
+      if (composerRef.current) composerRef.current.insertMention(actor);
+      else pendingMentions.current.push(actor);
+    }
+
+    function attachComposer(handle: MessageComposerHandle | null) {
+      composerRef.current = handle;
+      if (!handle) return;
+      // Each insertion publishes a fresh handle with the updated draft and caret.
+      const next = pendingMentions.current.shift();
+      if (next) handle.insertMention(next);
+    }
+
     function replyToMessage(message: TeamHubMessage) {
       updateContextSelection(() => [message]);
       if (
         input.mentionOptions.some((actor) => actor.id === message.author.id) &&
         message.author.id !== input.currentActorId
       ) {
-        composerRef.current?.insertMention(message.author);
+        mentionAuthor(message.author);
       } else {
         composerRef.current?.focus();
       }
@@ -130,10 +151,10 @@ export function useRoomMessageInteractions(input: {
           const cleared = new Set(messageIds);
           return current.filter((message) => !cleared.has(message.id));
         }),
+      attachComposer,
       composerRef,
       holdReply,
-      mentionAuthor: (actor: TeamHubActorRef) =>
-        composerRef.current?.insertMention(actor),
+      mentionAuthor,
       removeContext: (messageId: string) =>
         updateContextSelection((current) =>
           current.filter((message) => message.id !== messageId),
