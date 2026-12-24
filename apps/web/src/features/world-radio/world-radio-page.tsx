@@ -1332,7 +1332,9 @@ export function WorldRadioPage({
                         ? stationCityLabel
                         : t(radioControls.brandName)}
                   </h1>
-                  {station && radio.sourceMode === "world-radio" ? (
+                  {station &&
+                  radio.sourceMode === "world-radio" &&
+                  localClock ? (
                     <span
                       className="wr-mono-meta"
                       style={{

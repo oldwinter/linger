@@ -345,8 +345,18 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
             expect(within(surface).getByText(label)).toBeInTheDocument();
         } else expect(surface).not.toHaveTextContent(/\d{2}:\d{2}/u);
       }
+      // The solar icon belongs to the reading. A missing location has neither.
+      for (const icon of [
+        stage.querySelector(".wr-masthead-city-row .wr-mono-meta svg"),
+        popover.querySelector(
+          ".wr-popover-body > .wr-popover-meta-row .wr-mono-meta svg",
+        ),
+      ]) {
+        expect(Boolean(icon)).toBe(Boolean(time));
+      }
       syncWorldRadioDesktopSnapshot(getWorldRadioState());
-      expect(synced.at(-1)?.localTime).toBe(label);
+      // The HUD pill has room for the compact reading, including the estimate sign.
+      expect(synced.at(-1)?.localTime).toBe(time);
       expect(getWorldRadioState().playbackStatus).toBe("off");
     },
   );

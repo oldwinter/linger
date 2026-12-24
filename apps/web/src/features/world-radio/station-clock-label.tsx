@@ -4,10 +4,9 @@ export function StationClockLabel({
   clock,
   id,
 }: {
-  clock: StationClock | null;
+  clock: StationClock;
   id?: string;
 }) {
-  if (!clock) return null;
   if (clock.kind === "civil") return <span id={id}>{clock.text}</span>;
   return (
     <span id={id} title={clock.label}>

@@ -329,17 +329,19 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
           {/* Local Clock + Solar Phase + Opt-in Weather Chip */}
           {station && radio.sourceMode === "world-radio" ? (
             <div className="wr-popover-meta-row">
-              <span
-                className="wr-mono-meta"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                }}
-              >
-                <Icon icon={solarPhaseIcon(solarPhase)} size={12} />
-                <StationClockLabel clock={localClock} />
-              </span>
+              {localClock ? (
+                <span
+                  className="wr-mono-meta"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  <Icon icon={solarPhaseIcon(solarPhase)} size={12} />
+                  <StationClockLabel clock={localClock} />
+                </span>
+              ) : null}
               {showSecondaryCountry ? (
                 <span className="wr-mono-meta">{stationCountryLabel}</span>
               ) : null}

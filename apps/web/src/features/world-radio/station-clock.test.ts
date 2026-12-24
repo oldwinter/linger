@@ -140,6 +140,7 @@ describe("World Radio civil clocks", () => {
     expect(clocks.every((clock) => clock && clock.label.length <= 32)).toBe(
       true,
     );
+    expect(clocks.every((clock) => clock && clock.text.length <= 6)).toBe(true);
     for (const httpsReady of [true, false]) {
       const group = stations.filter((s) => s.httpsReady === httpsReady);
       expect(
@@ -162,6 +163,35 @@ describe("World Radio civil clocks", () => {
       text: expect.stringMatching(/^≈\d{2}:\d{2}$/u),
       dateStamp: null,
     });
+  });
+
+  it("uses a known place on a custom station but never guesses a custom clock", () => {
+    const custom = {
+      custom: true,
+      countryCode: "AU",
+      lat: -35.28,
+      lon: 149.13,
+    };
+    expect(
+      stationClock({ ...custom, city: "Canberra ACT" }, december),
+    ).toMatchObject({
+      kind: "civil",
+      text: "11:32",
+    });
+    expect(
+      stationClock({ ...custom, city: "My station" }, december),
+    ).toBeNull();
+  });
+
+  it("keeps the equator and prime meridian distinct from the 0/0 placeholder", () => {
+    const place = { countryCode: "XX", city: "" };
+    expect(stationClock({ ...place, lat: 0, lon: 30 }, december)?.text).toBe(
+      "≈02:32",
+    );
+    expect(stationClock({ ...place, lat: 50, lon: 0 }, december)?.text).toBe(
+      "≈00:32",
+    );
+    expect(stationClock({ ...place, lat: 0, lon: 0 }, december)).toBeNull();
   });
 
   it("omits absent, placeholder or invalid coordinates even on a familiar name", () => {
