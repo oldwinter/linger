@@ -261,7 +261,10 @@ export function TaskSidebar({
   const tabsById = Object.fromEntries(tabs.map((tab) => [tab.id, tab]));
   const activeTab = activeTabId ? tabsById[activeTabId] : undefined;
   const launcherOpen = tabs.length === 0;
-  const isMacDesktop = desktopPlatform() === "darwin";
+  // In macOS Electron inactive document tabs expose a writable AXValue (#2069).
+  // Keep the whole strip consistent while Files or any document is open.
+  const asButtons =
+    desktopPlatform() === "darwin" && tabs.some((tab) => tab.kind === "file");
   const [parkedTerminal, setParkedTerminal] = useState<PanelTab>();
   if (activeTab?.kind === "terminals" && open && !parkedTerminal) {
     setParkedTerminal(activeTab);
@@ -481,6 +484,7 @@ export function TaskSidebar({
         className={`panel-sidebar-body flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden pb-1 ${profileTab ? "pr-1" : "px-1"}`}
       >
         <PanelTabStrip
+          asButtons={asButtons}
           includeAgentInfo={directPeer?.kind === "agent"}
           isDirectRoom={isDirectRoom}
           activeTabId={activeTabId}
@@ -552,7 +556,7 @@ export function TaskSidebar({
                 id={`panel-view-${tabId}`}
                 inert={hidden || undefined}
                 key={tabId}
-                role={isMacDesktop ? "region" : "tabpanel"}
+                role={asButtons ? "region" : "tabpanel"}
               >
                 {(
                   tab.kind === "terminals"

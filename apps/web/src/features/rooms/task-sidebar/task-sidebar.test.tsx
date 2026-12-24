@@ -149,39 +149,21 @@ describe("TaskSidebar", () => {
   });
 
   it("links the current macOS Desktop button to its document without exposing tabs", async () => {
-    defineGlobalProperty(window, "lingerDesktop", {
-      value: { platform: "darwin" },
-    });
     const runtime = threadTestRuntime();
     runtime.server.on(
       "POST",
       "/v0/documents/{documentId}/recent-open",
       () => new Response(null, { status: 204 }),
     );
-    const scope = {
-      accountId: "account-jenny",
-      roomId: "room-all",
-      tenantId: "tenant-northstar",
-    };
     const title = "quarterly-release-alpha.md";
     const file = await seedRoomUpload(runtime, "panel-alpha", {
       file: new File(["# Alpha"], title, { type: "text/markdown" }),
       representationFormat: "markdown",
     });
-    openPanelTab(scope, { kind: "file", documentId: file.id, title });
-    openPanelTab(scope, { kind: "file", title: "Files" });
-    render(
-      wrapSidebar(
-        <RoomTaskSidebarImpl
-          {...scope}
-          onCollapse={vi.fn()}
-          onOpenProfile={vi.fn()}
-          panelVisible
-          roomName="Product"
-        />,
-        runtime,
-      ),
-    );
+    renderMacSidebar(runtime, [
+      { kind: "file", documentId: file.id, title },
+      { kind: "file", title: "Files" },
+    ]);
 
     const group = within(
       await screen.findByRole("group", { name: "Panel tabs" }),
@@ -210,13 +192,61 @@ describe("TaskSidebar", () => {
     expect(group.getAllByRole("button", { current: "page" })).toEqual([files]);
     expect(region).not.toBeVisible();
     expect(screen.getByRole("region", { name: "Files" })).toBeVisible();
+    fireEvent.click(group.getByRole("button", { name: "Close Files" }));
+    expect(doc).toHaveFocus();
+    expect(group.getByRole("button", { name: title, current: "page" })).toBe(
+      doc,
+    );
+    expect(region).toBeVisible();
+  });
+
+  it("keeps macOS focus and order when the first Files view opens and the last closes", async () => {
+    renderMacSidebar(threadTestRuntime(), [
+      { kind: "roomInfo", title: "Room info" },
+    ]);
+    const info = await screen.findByRole("tab", { name: "Room info" });
+    fireEvent.click(screen.getByRole("button", { name: "Add panel view" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Files" }));
+    const group = within(
+      await screen.findByRole("group", { name: "Panel tabs" }),
+    );
+    const files = group.getByRole("button", { name: "Files", current: "page" });
+    await waitFor(() => expect(files).toHaveFocus());
+    fireEvent.keyDown(files, { key: "ArrowLeft" });
+    expect(info).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
+    expect(screen.getByRole("region", { name: "Room info" })).toHaveAttribute(
+      "aria-labelledby",
+      info.id,
+    );
+    fireEvent.keyDown(info, {
+      altKey: true,
+      key: "ArrowRight",
+      shiftKey: true,
+    });
+    expect(info).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
+    fireEvent.keyDown(info, { key: "Home" });
+    expect(files).toHaveFocus();
+    fireEvent.click(group.getByRole("button", { name: "Close Files" }));
+    await waitFor(() => expect(info).toHaveFocus());
+    expect(screen.getByRole("tab", { selected: true, name: "Room info" })).toBe(
+      info,
+    );
+    expect(screen.getByRole("tabpanel", { name: "Room info" })).toBeVisible();
+    expect(info).not.toHaveAttribute("aria-current");
   });
 
   it.each(["win32", "linux", undefined])(
-    "retains panel tabs on Desktop with platform %s",
+    "retains Files tabs on Desktop with platform %s",
     (platform) => {
       defineGlobalProperty(window, "lingerDesktop", { value: { platform } });
-      const tab = threadTab("msg-a", "Alpha task", 1);
+      const tab: PanelTab = {
+        kind: "file",
+        id: "file:library",
+        title: "Files",
+        lastActivatedAt: 0,
+      };
       renderSidebar({ activeTabId: tab.id, tabs: [tab] });
       const list = within(screen.getByRole("tablist", { name: "Panel tabs" }));
       const active = list.getByRole("tab", { name: tab.title, selected: true });
@@ -2203,6 +2233,33 @@ describe("TaskSidebar", () => {
     expect(document.body.contains(workbench)).toBe(true);
   });
 });
+
+function renderMacSidebar(
+  runtime: ReturnType<typeof threadTestRuntime>,
+  initialTabs: Parameters<typeof openPanelTab>[1][],
+) {
+  defineGlobalProperty(window, "lingerDesktop", {
+    value: { platform: "darwin" },
+  });
+  const scope = {
+    accountId: "account-jenny",
+    roomId: "room-all",
+    tenantId: "tenant-northstar",
+  };
+  for (const tab of initialTabs) openPanelTab(scope, tab);
+  render(
+    wrapSidebar(
+      <RoomTaskSidebarImpl
+        {...scope}
+        onCollapse={vi.fn()}
+        onOpenProfile={vi.fn()}
+        panelVisible
+        roomName="Product"
+      />,
+      runtime,
+    ),
+  );
+}
 
 function renderSidebar({
   activeTabId,

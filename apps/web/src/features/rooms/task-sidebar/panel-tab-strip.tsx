@@ -17,7 +17,6 @@ import {
   PlusSignIcon,
   SidebarRightIcon,
 } from "@hugeicons/core-free-icons";
-import { desktopPlatform } from "@/app/desktop-shell";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import type { Translate } from "@/i18n/language";
@@ -132,6 +131,7 @@ function usePanelTabLayout(
 
 export function PanelTabStrip({
   activeTabId,
+  asButtons = false,
   launcherOpen,
   includeAgentInfo = false,
   isDirectRoom = includeAgentInfo,
@@ -147,6 +147,7 @@ export function PanelTabStrip({
   tabs,
 }: {
   activeTabId: string | null;
+  asButtons?: boolean;
   launcherOpen: boolean;
   includeAgentInfo?: boolean;
   isDirectRoom?: boolean;
@@ -162,9 +163,6 @@ export function PanelTabStrip({
   tabs: PanelTab[];
 }) {
   const t = useT();
-  // Electron on macOS exposes a writable AXValue on inactive tabs (#2069).
-  // Ordinary buttons keep AXPress without advertising a value to set.
-  const isMacDesktop = desktopPlatform() === "darwin";
   const tooltipId = useId();
   const [tooltip, setTooltip] = useState<TabTooltipState | null>(null);
   const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(
@@ -330,7 +328,7 @@ export function PanelTabStrip({
           className={`panel-tab-scroll flex min-w-0 flex-1 flex-wrap items-center ${layout === "icon" ? "gap-0" : "gap-1"}`}
           data-layout={layout}
           ref={scrollRef}
-          role={isMacDesktop ? "group" : "tablist"}
+          role={asButtons ? "group" : "tablist"}
           onDragOver={onDragOver}
           onDrop={onDrop}
         >
@@ -352,7 +350,7 @@ export function PanelTabStrip({
                 }
                 index={index}
                 isGhost={preview?.source === index}
-                isMacDesktop={isMacDesktop}
+                asButtons={asButtons}
                 key={tab.id}
                 label={label}
                 offsetX={dragOffsets?.[index]}
@@ -453,7 +451,7 @@ function PanelTabStripItem({
   documentMark,
   index,
   isGhost,
-  isMacDesktop,
+  asButtons,
   label,
   offsetX,
   onActivate,
@@ -479,7 +477,7 @@ function PanelTabStripItem({
   documentMark?: string;
   index: number;
   isGhost: boolean;
-  isMacDesktop: boolean;
+  asButtons: boolean;
   label: string;
   offsetX: number | undefined;
   onActivate: (tabId: string) => void;
@@ -603,10 +601,10 @@ function PanelTabStripItem({
     >
       <button
         aria-controls={`panel-view-${tab.id}`}
-        aria-current={isMacDesktop && selected ? "page" : undefined}
+        aria-current={asButtons && selected ? "page" : undefined}
         aria-describedby={showingTooltip ? tooltipId : undefined}
         aria-label={label}
-        aria-selected={isMacDesktop ? undefined : selected}
+        aria-selected={asButtons ? undefined : selected}
         className={`${buttonPresentationClass} rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus`}
         data-active={selected ? "true" : undefined}
         draggable={canReorder}
@@ -655,7 +653,7 @@ function PanelTabStripItem({
           });
         }}
         onMouseLeave={() => onHideTooltip(tab.id)}
-        role={isMacDesktop ? undefined : "tab"}
+        role={asButtons ? undefined : "tab"}
         tabIndex={selected ? 0 : -1}
         title={showingTooltip ? undefined : titleText}
         type="button"
