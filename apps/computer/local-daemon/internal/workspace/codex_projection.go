@@ -667,7 +667,7 @@ func openExistingLocalProjectionDirectory(root *os.Root, path string) (*os.Root,
 	if err != nil {
 		return nil, err
 	}
-	if named.Mode()&os.ModeSymlink != 0 || !named.IsDir() {
+	if isDirectoryLinkMode(named.Mode()) || !named.IsDir() {
 		return nil, fmt.Errorf("Runtime home %s must be a real directory", path)
 	}
 	subRoot, err := root.OpenRoot(path)
@@ -676,7 +676,7 @@ func openExistingLocalProjectionDirectory(root *os.Root, path string) (*os.Root,
 	}
 	opened, e1 := subRoot.Stat(".")
 	rechecked, e2 := root.Lstat(path)
-	if e1 != nil || e2 != nil || rechecked.Mode()&os.ModeSymlink != 0 || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
+	if e1 != nil || e2 != nil || isDirectoryLinkMode(rechecked.Mode()) || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
 		_ = subRoot.Close()
 		return nil, fmt.Errorf("Runtime home %s must remain the same real directory", path)
 	}
@@ -691,6 +691,13 @@ func openProjectionRoot(path string) (*os.Root, error) {
 }
 
 func localProjectionDirectory(root *os.Root, path string) error {
+	if info, err := root.Lstat(path); err == nil {
+		if isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
+			return fmt.Errorf("Runtime home %s must be a real directory", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := root.MkdirAll(path, 0700); err != nil {
 		return err
 	}
@@ -698,7 +705,7 @@ func localProjectionDirectory(root *os.Root, path string) error {
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() {
+	if isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
 		return fmt.Errorf("Runtime home %s must be a real directory", path)
 	}
 	return nil

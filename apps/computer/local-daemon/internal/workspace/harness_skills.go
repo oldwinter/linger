@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -146,9 +145,9 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 				if isPermissionError(err) {
 					return ErrSkillDirectoryUnreadable
 				}
-				if isLink && !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
-					return fmt.Errorf("Harness Skill link could not be verified: %w", stripPathError(err))
-				}
+				// Per-entry fault tolerance (matching DiscoverClaudeSkills): reject
+				// individual ELOOP/invalid reparse entries without wiping valid sibling
+				// skills; root EACCES and scan limits still fail closed.
 				continue
 			}
 			canonicalDir = filepath.Clean(canonicalDir)
