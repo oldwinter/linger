@@ -44,7 +44,10 @@ import type {
 } from "./core-modules";
 import { CORE_MODULES } from "./core-modules-catalog";
 import { useCoreModules } from "./core-modules-context";
-import { coreModulesMessages as m } from "./core-modules.messages";
+import {
+  coreModuleLinkMessages,
+  coreModulesMessages as m,
+} from "./core-modules.messages";
 
 interface ModulePresentation {
   readonly icon: IconSvgElement;
@@ -496,6 +499,7 @@ function CoreModuleRow({
     >
       {openPath ? (
         <Link
+          aria-label={t(coreModuleLinkMessages.open, { module: title })}
           className={cn(
             "inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium",
             "text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",

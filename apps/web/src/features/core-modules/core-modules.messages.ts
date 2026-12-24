@@ -1,5 +1,9 @@
 import { defineMessages } from "@/i18n/messages";
 
+export const coreModuleLinkMessages = defineMessages("coreModuleLinks", {
+  open: "Open {module}",
+});
+
 export const coreModulesMessages = defineMessages("coreModules", {
   pageTitle: "Core Modules",
   introDescription:
