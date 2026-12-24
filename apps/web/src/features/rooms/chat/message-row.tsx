@@ -114,7 +114,8 @@ import {
   messageBodyRuns,
   type MessageTextBlock,
 } from "./message-body-blocks";
-import { ChatNoticeRetryButton } from "./chat-notice-bar";
+import { ChatNoticeRetryButton, ChatTimelineNotice } from "./chat-notice-bar";
+import { composerMessages } from "./composer.messages";
 import { messageQuoteText } from "./message-quote";
 import { messagePlainText } from "./message-plain-text";
 import { chatMessages } from "./chat.messages";
@@ -1918,6 +1919,19 @@ export function PendingMessageRow({
     const timer = setTimeout(() => setSlow(true), SENDING_NOTICE_DELAY_MS);
     return () => clearTimeout(timer);
   }, [message.status]);
+  if (message.failure?.reason === "outbox_cleanup_failed") {
+    return (
+      <ChatTimelineNotice
+        action={
+          <ChatNoticeRetryButton onClick={() => onRetry(message.clientId)} />
+        }
+        role="alert"
+        tone="warning"
+      >
+        {t(composerMessages.outboxCleanupFailed)}
+      </ChatTimelineNotice>
+    );
+  }
   return (
     <article
       className="room-message-card"
@@ -2023,11 +2037,21 @@ export function PendingMessageRow({
           >
             <span
               aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full bg-app-danger"
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                message.status === "unknown"
+                  ? "bg-app-warning"
+                  : "bg-app-danger",
+              )}
             />
-            <span className="text-app-muted">{t(chatMessages.notSent)}</span>
+            <span className="text-app-muted">
+              {message.status === "unknown"
+                ? t(composerMessages.deliveryUnconfirmed)
+                : t(chatMessages.notSent)}
+            </span>
             <ChatNoticeRetryButton onClick={() => onRetry(message.clientId)} />
-            {onRestoreToDraft &&
+            {message.status === "failed" &&
+            onRestoreToDraft &&
             (body.trim().length > 0 || contextMessages.length > 0) ? (
               <Button
                 aria-label={t(chatMessages.restoreToDraft)}

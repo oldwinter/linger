@@ -20,6 +20,7 @@ import {
 } from "./pending-message-failure";
 import {
   browserRoomMessageOutbox,
+  roomMessageReceipt,
   type PersistedRoomMessageIntent,
   type RoomMessageOutbox,
   type RoomMessageOutboxScope,
@@ -101,6 +102,20 @@ export function useRoomMessageDelivery({
   const outboxRoomId = outboxScope.roomId;
   const outboxTenantId = outboxScope.tenantId;
 
+  const clearReceipt = useCallback(
+    async (receipt: OutgoingMessage) => {
+      try {
+        await outbox.remove(receipt.scope, receipt.clientId);
+      } catch {
+        setOutgoing((items) => [
+          ...items.filter((item) => item.clientId !== receipt.clientId),
+          { ...receipt, ...clientFailure("outbox_cleanup_failed") },
+        ]);
+      }
+    },
+    [outbox],
+  );
+
   useEffect(() => {
     if (!outboxAccountId || !outboxRoomId || !outboxTenantId) return;
     const scope = {
@@ -114,10 +129,14 @@ export function useRoomMessageDelivery({
       try {
         // A different tab may still be waiting for permission to submit.
         // Such a draft belongs to the paused queue, never to automatic retry.
-        const restored = (await outbox.list(scope)).filter(
-          (intent) => !("awaitingQueueCheck" in intent),
-        );
+        const saved = await outbox.list(scope);
         if (canceled) return;
+        const restored = saved.filter((intent) => {
+          if ("awaitingQueueCheck" in intent) return false;
+          if (!intent.confirmedMessageId) return true;
+          void clearReceipt(intent);
+          return false;
+        });
         const normalized = restored.map(normalizeRestoredIntent);
         setOutgoing((current) => {
           const currentIds = new Set(current.map((item) => item.clientId));
@@ -154,7 +173,7 @@ export function useRoomMessageDelivery({
     return () => {
       canceled = true;
     };
-  }, [outbox, outboxAccountId, outboxRoomId, outboxTenantId]);
+  }, [clearReceipt, outbox, outboxAccountId, outboxRoomId, outboxTenantId]);
 
   useEffect(
     () => () => {
@@ -361,21 +380,13 @@ export function useRoomMessageDelivery({
         messageId: result.message.id,
         mentions: sending.mentions,
       });
-      try {
-        if (attemptedWrite) await attemptedWrite;
-        await cancelWritesRef.current.get(sending.clientId);
-        await outbox.remove(sending.scope, sending.clientId);
-      } catch (error) {
-        const cleanupFailed = outboxCleanupFailedIntent(sending, error);
-        setOutgoing((items) =>
-          items.some((item) => item.clientId === sending.clientId)
-            ? items.map((item) =>
-                item.clientId === sending.clientId ? cleanupFailed : item,
-              )
-            : [...items, cleanupFailed],
-        );
-        throw new RoomMessageOutboxPersistenceError(error);
-      }
+      if (attemptedWrite) await attemptedWrite;
+      await cancelWritesRef.current.get(sending.clientId);
+      const receipt = roomMessageReceipt(sending, result.message.id);
+      // Even if storage is full, deletion may still succeed. A local failure
+      // cannot change the server's acceptance into a failed send.
+      await outbox.put(receipt).catch(() => undefined);
+      await clearReceipt(receipt);
       return true;
       // The response is authoritative and already appended. Realtime gap and
       // reconnect recovery still refresh history when it is actually missing.
@@ -537,9 +548,15 @@ export function useRoomMessageDelivery({
 
   function retryMessage(clientId: string) {
     const current = outgoing.find((item) => item.clientId === clientId);
-    if (current) {
-      void commitOutgoing(current).catch(() => undefined);
+    if (!current) return;
+    if (current.confirmedMessageId) {
+      setOutgoing((items) =>
+        items.filter((item) => item.clientId !== clientId),
+      );
+      void clearReceipt(current);
+      return;
     }
+    void commitOutgoing(current).catch(() => undefined);
   }
 
   async function cancelMessage(clientId: string) {
@@ -660,17 +677,6 @@ function canceledAfterNetworkStartedIntent(
     ...intent,
     ...clientFailure("delivery_may_have_reached"),
     heldByPerson: true,
-    status: "unknown",
-  };
-}
-
-function outboxCleanupFailedIntent(
-  intent: OutgoingMessage,
-  error: unknown,
-): OutgoingMessage {
-  return {
-    ...intent,
-    ...clientFailure("outbox_cleanup_failed", storageFailureDetail(error)),
     status: "unknown",
   };
 }

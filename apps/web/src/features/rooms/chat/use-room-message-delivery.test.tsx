@@ -449,6 +449,29 @@ describe("Room Message delivery identity", () => {
 
     await waitFor(() => expect(outbox.remove).toHaveBeenCalledOnce());
     expect(result.current.outgoing).toEqual([]);
+    const [receipt] = await stored.list(testOutboxScope("room-1"));
+    expect(receipt).toMatchObject({
+      confirmedMessageId: "message-1",
+      body: "",
+      wireBody: "",
+      heldByPerson: true,
+    });
+    const restored = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: liveComposition(client),
+          messagesQueryKey,
+          outbox: stored,
+          roomId: "room-1",
+          outboxScope: testOutboxScope("room-1"),
+        }),
+      { wrapper },
+    );
+    await waitFor(async () =>
+      expect(await stored.list(testOutboxScope("room-1"))).toEqual([]),
+    );
+    expect(restored.result.current.outgoing).toEqual([]);
+    expect(createMessage).toHaveBeenCalledOnce();
     expect(
       queryClient
         .getQueryData<InfiniteData<TeamHubMessagePage>>(messagesQueryKey)
@@ -1317,12 +1340,18 @@ describe("Room Message delivery identity", () => {
       }),
     );
 
-    expect(outbox.put).toHaveBeenCalledOnce();
+    expect(outbox.put).toHaveBeenCalledTimes(2);
+    expect(outbox.put.mock.calls[0]?.[0].attachmentInputs).toHaveLength(1);
+    expect(outbox.put.mock.calls[1]?.[0]).toMatchObject({
+      confirmedMessageId: "message-1",
+      attachments: [],
+      attachmentInputs: [],
+    });
     expect(outbox.remove).toHaveBeenCalledOnce();
     await expect(outbox.list(scope)).resolves.toEqual([]);
   });
 
-  it("keeps a sent Message visible as unknown until its Outbox row is removed", async () => {
+  it("retries only local cleanup after a receipt, without another POST", async () => {
     const stored = createMemoryRoomMessageOutbox();
     const outbox = {
       clearAccount: (accountId: string) => stored.clearAccount(accountId),
@@ -1373,6 +1402,8 @@ describe("Room Message delivery identity", () => {
     );
     expect(result.current.outgoing[0]).toMatchObject({
       status: "unknown",
+      heldByPerson: true,
+      confirmedMessageId: "message-1",
       error: expect.stringContaining("Sent, but not cleared"),
     });
     expect(onMessageCommitted).toHaveBeenCalledOnce();
@@ -1385,10 +1416,11 @@ describe("Room Message delivery identity", () => {
       result.current.retryMessage(result.current.outgoing[0]!.clientId),
     );
     await waitFor(() => expect(result.current.outgoing).toEqual([]));
-    expect(createMessage).toHaveBeenCalledTimes(2);
-    expect(createMessage.mock.calls[1]?.[0].idempotencyKey).toBe(
-      createMessage.mock.calls[0]?.[0].idempotencyKey,
-    );
+    expect(createMessage).toHaveBeenCalledOnce();
+    expect(onMessageCommitted).toHaveBeenCalledOnce();
+    expect(outbox.remove).toHaveBeenCalledTimes(2);
+    expect(outbox.remove.mock.calls[1]).toEqual(outbox.remove.mock.calls[0]);
+    await expect(outbox.list(scope)).resolves.toEqual([]);
   });
 
   it("exposes Outbox restore failures instead of silently hiding saved Messages", async () => {

@@ -25,6 +25,8 @@ export interface RoomMessageOutboxScope {
 }
 
 export type PersistedRoomMessageIntent = PendingRoomMessage & {
+  /** After a successful POST, only local cleanup is allowed. */
+  confirmedMessageId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   attachmentInputs: TeamHubCompositionAttachmentInput[];
@@ -35,6 +37,33 @@ export type PersistedRoomMessageIntent = PendingRoomMessage & {
   skillReferences: TeamHubMessageSkillReference[];
   wireBody: string;
 };
+
+// Replace this exact intent before deletion. A reload between the two writes
+// can finish cleanup without retaining the text, reply context or files.
+export function roomMessageReceipt(
+  { clientId, createdAt, idempotencyKey, scope }: PersistedRoomMessageIntent,
+  confirmedMessageId: string,
+): PersistedRoomMessageIntent {
+  return {
+    clientId,
+    confirmedMessageId,
+    createdAt,
+    idempotencyKey,
+    scope,
+    // Older clients must not retry this record on visibility changes.
+    heldByPerson: true,
+    status: "unknown",
+    body: "",
+    wireBody: "",
+    attachments: [],
+    attachmentInputs: [],
+    contextDocumentVersionIds: [],
+    contextMessages: [],
+    documentReferences: [],
+    mentions: [],
+    skillReferences: [],
+  };
+}
 
 export interface RoomMessageOutbox {
   clearAccount(accountId: string): Promise<void>;
