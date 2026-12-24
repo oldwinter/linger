@@ -14,6 +14,12 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { StatusDot } from "@/features/local-computer/computer-row";
+import {
+  pairedPhoneLabel,
+  PairedPhoneName,
+  pairedPhoneRows,
+} from "@/features/settings/paired-phone-label";
+import { pairedPhoneMessages as labels } from "@/features/settings/paired-phone-label.messages";
 import { PhonePairingDialog } from "@/features/settings/phone-pairing-dialog";
 import {
   approvePairedPhone,
@@ -404,18 +410,21 @@ export function CompanionRemoteSection({
             {t(m.remoteDevicesEmpty)}
           </p>
         ) : (
-          <ul className="divide-y divide-border">
-            {phones.map((phone) => {
+          <ul
+            aria-label={t(m.remoteDevicesHeading)}
+            className="divide-y divide-border"
+          >
+            {pairedPhoneRows(phones).map(({ phone, code }) => {
               const confirming = confirmRevokeId === phone.id;
+              const { pairing, target } = pairedPhoneLabel(t, phone, code);
               return (
                 <li
+                  aria-label={target}
                   className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                   key={phone.id}
                 >
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium text-foreground">
-                      {phone.name}
-                    </p>
+                  <div className="min-w-0 flex-[1_1_9rem]">
+                    <PairedPhoneName name={phone.name} pairing={pairing} />
                     <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                       <StatusDot
                         tone={phone.connected ? "success" : "neutral"}
@@ -429,9 +438,10 @@ export function CompanionRemoteSection({
                           : t(m.remoteDeviceOffline)}
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                     {phone.status === "pending" ? (
                       <Button
+                        aria-label={t(labels.approve, { target })}
                         data-voice-risk="confirm"
                         loading={approvePhoneMutation.isPending}
                         onClick={() => {
@@ -447,43 +457,47 @@ export function CompanionRemoteSection({
                         {t(m.remoteDeviceApproveAction)}
                       </Button>
                     ) : null}
+                    <Button
+                      aria-label={
+                        confirming
+                          ? t(labels.cancelRevoke, { target })
+                          : t(labels.revoke, { target })
+                      }
+                      data-voice-risk={confirming ? undefined : "confirm"}
+                      disabled={confirming && revokePhoneMutation.isPending}
+                      onClick={() =>
+                        setConfirmRevokeId(confirming ? null : phone.id)
+                      }
+                      size="compact"
+                      tone="ghost"
+                    >
+                      {confirming ? (
+                        t(commonMessages.cancel)
+                      ) : (
+                        <>
+                          <Icon icon={Delete02Icon} size={13} />
+                          <span>{t(m.remoteDeviceRevokeAction)}</span>
+                        </>
+                      )}
+                    </Button>
                     {confirming ? (
-                      <>
-                        <Button
-                          disabled={revokePhoneMutation.isPending}
-                          onClick={() => setConfirmRevokeId(null)}
-                          size="compact"
-                          tone="ghost"
-                        >
-                          {t(commonMessages.cancel)}
-                        </Button>
-                        <Button
-                          data-voice-risk="confirm"
-                          loading={revokePhoneMutation.isPending}
-                          onClick={() => {
-                            if (revokingPhoneIdsRef.current.has(phone.id)) {
-                              return;
-                            }
-                            revokingPhoneIdsRef.current.add(phone.id);
-                            revokePhoneMutation.mutate(phone.id);
-                          }}
-                          size="compact"
-                          tone="danger"
-                        >
-                          {t(m.remoteDeviceRevokeConfirm)}
-                        </Button>
-                      </>
-                    ) : (
                       <Button
+                        aria-label={t(labels.confirmRevoke, { target })}
                         data-voice-risk="confirm"
-                        onClick={() => setConfirmRevokeId(phone.id)}
+                        loading={revokePhoneMutation.isPending}
+                        onClick={() => {
+                          if (revokingPhoneIdsRef.current.has(phone.id)) {
+                            return;
+                          }
+                          revokingPhoneIdsRef.current.add(phone.id);
+                          revokePhoneMutation.mutate(phone.id);
+                        }}
                         size="compact"
-                        tone="ghost"
+                        tone="danger"
                       >
-                        <Icon icon={Delete02Icon} size={13} />
-                        <span>{t(m.remoteDeviceRevokeAction)}</span>
+                        {t(m.remoteDeviceRevokeConfirm)}
                       </Button>
-                    )}
+                    ) : null}
                   </div>
                 </li>
               );

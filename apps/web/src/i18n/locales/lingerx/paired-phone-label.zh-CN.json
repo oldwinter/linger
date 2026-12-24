@@ -1,0 +1,13 @@
+{
+  "pairedPhoneLabel": {
+    "approve": "批准 {target}",
+    "cancelRemove": "取消移除 {target}",
+    "cancelRevoke": "取消撤销 {target}",
+    "confirmRevoke": "确认撤销 {target}",
+    "pairing": "配对记录 {code}",
+    "remove": "移除 {target}",
+    "revoke": "撤销 {target}",
+    "target": "{name} · {pairing}",
+    "unknownLastSeen": "上次在线时间未知"
+  }
+}
