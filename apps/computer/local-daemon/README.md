@@ -873,11 +873,10 @@ Computer user's own instruction files:
   neither the user's `SYSTEM.md` nor their `APPEND_SYSTEM.md`.
 - Antigravity runs each Context in an isolated Runtime home
   (`--gemini-dir <RuntimeHome>/gemini`, `--log-file <RuntimeHome>/acp.log`)
-  seeded from the user's OAuth token files (`antigravity-oauth-token`,
-  `antigravity-oauth-token-unified`, and `antigravity-oauth-token-unified-session`)
-  and `settings.json`, without
-  personal `~/.gemini/config/mcp_config.json`, rules, or global skills copied
-  into that home; workspace-level rules and skills still load normally.
+  seeded with sanitized settings and, for file-based logins, the user's
+  OAuth files. Native macOS Keychain runs omit those files. Personal
+  `~/.gemini/config/mcp_config.json`, rules, and global skills stay outside
+  that home. Workspace-level rules and skills still load normally.
 
 The user's own Claude Skills and the Skills of plugins they installed are still
 offered to Agents (`internal/workspace/claude_skills.go`).
@@ -1069,10 +1068,9 @@ automatic retry with `--settings '{"modelProvider":"gemini"}'` when Google
 sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
 
 - Discovery runs `agy --version`, then an ACP `initialize`, then an empty
-  `session/new` in an isolated temporary directory seeded with the user's
-  OAuth token files (`antigravity-oauth-token`,
-  `antigravity-oauth-token-unified`, and `antigravity-oauth-token-unified-session`)
-  and `settings.json`. The resident Daemon (and the
+  `session/new` in an isolated temporary directory. The probe uses the same
+  login source as execution. A script with a shebang is treated as a wrapper
+  even if it is named `agy` and found on `PATH`. The resident Daemon (and the
   control CLI when a validated private state directory exists) allocates each
   probe directory under `<state>/operation-tmp` (falling back to the OS
   temporary directory when no private temp base is configured), and reports
@@ -1103,11 +1101,14 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
 - Each Antigravity Context gets an owner- and scope-isolated Runtime home under
   `<RuntimeHomeRoot>/antigravity/<hash>` (`--gemini-dir <home>/gemini`,
   `--log-file <home>/acp.log`), plus per-Agent redacted
-  `runner-diagnostics.log`. `PrepareAntigravityRuntimeHome` seeds the user's
+  `runner-diagnostics.log`. When the native CLI uses macOS Keychain,
+  preparation keeps sanitized settings and removes old isolated OAuth files
+  after retiring the home's parked process. The user's files are untouched.
+  File-based runs and custom wrappers can still use the user's
   OAuth token files (`antigravity-oauth-token`,
   `antigravity-oauth-token-unified`, and `antigravity-oauth-token-unified-session`)
-  and `settings.json` from the user's
-  `~/.gemini/antigravity-cli`, preserves in-home OAuth token refreshes while
+  and `settings.json` from `~/.gemini/antigravity-cli`. Preparation
+  preserves in-home OAuth token refreshes while
   the user's source digest stays unchanged (recognizing the single-file marker
   digest of earlier releases, and keeping regular auth files that `agy` wrote
   in the home while at least one source file is present), and retires a parked

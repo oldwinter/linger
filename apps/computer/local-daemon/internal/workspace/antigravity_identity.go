@@ -78,16 +78,14 @@ type AntigravityProbeIdentitySignal struct {
 	CustomWrapper             bool
 }
 
-// IsCustomAntigravityWrapperPath reports whether an explicitly configured
-// Antigravity executable represents a custom wrapper rather than the official
-// `agy` binary. Explicit paths pointing to the official native `agy` binary
-// (for example `--antigravity-path /opt/homebrew/bin/agy`) return false so
-// macOS Keychain remains authoritative unless the child actually mutates the
-// isolated token or keyring-unavailable marker.
+// IsCustomAntigravityWrapperPath checks the executable itself even when
+// discovery omits an override for a path that matches PATH. A script named
+// agy may select its own login store before launching the native CLI.
 func IsCustomAntigravityWrapperPath(canonicalPath, overridePath string) bool {
 	trimmedOverride := strings.TrimSpace(overridePath)
 	if trimmedOverride == "" {
-		return false
+		path := strings.TrimSpace(canonicalPath)
+		return path != "" && isAntigravityScriptWrapperFile(path)
 	}
 	// Discovery normally provides a canonical path. Resolve it here too for
 	// consumers that only have the configured alias (including parked runs).
@@ -192,7 +190,7 @@ func ParseAntigravityPublicIdentity(raw []byte) (AntigravityPublicIdentity, bool
 
 // ReadAntigravityPublicIdentityInAppDataDir performs a symlink-safe,
 // zero-prompt read of strictly non-secret account metadata from
-// `<appDataDir>/antigravity-oauth-token` when present. Raw OAuth tokens are
+// the legacy or unified file login when present. Raw OAuth tokens are
 // never returned or retained, and OS Keychain is never accessed.
 func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPublicIdentity, bool) {
 	trimmed := strings.TrimSpace(appDataDir)
@@ -204,7 +202,7 @@ func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPu
 		return AntigravityPublicIdentity{}, false
 	}
 	defer root.Close()
-	data, err := readAntigravitySeedFileFromRoot(root, antigravityOAuthTokenFile)
+	data, _, err := readAntigravityLoginFromRoot(root)
 	if err != nil || len(data) == 0 {
 		return AntigravityPublicIdentity{}, false
 	}
@@ -212,7 +210,7 @@ func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPu
 }
 
 // AntigravityAppDataTokenDigest returns a one-way SHA-256 hex digest of
-// `<appDataDir>/antigravity-oauth-token` without returning raw token contents,
+// the active file login without returning raw token contents,
 // and ok=false when the file is absent or unreadable. Callers use pre/post
 // digests to detect whether a child `agy` process or wrapper actually created
 // or modified the isolated token file.
@@ -237,12 +235,12 @@ func ReadAntigravityAppDataTokenState(appDataDir string) AntigravityAppDataToken
 	if markerInfo, markerErr := root.Lstat(filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile)); markerErr == nil && markerInfo.Mode().IsRegular() {
 		state.KeyringUnavailable = true
 	}
-	info, statErr := root.Lstat(antigravityOAuthTokenFile)
-	if statErr != nil || !info.Mode().IsRegular() {
+	data, name, err := readAntigravityLoginFromRoot(root)
+	if err != nil || data == nil {
 		return state
 	}
-	data, err := readAntigravitySeedFileFromRoot(root, antigravityOAuthTokenFile)
-	if err != nil || data == nil {
+	info, statErr := root.Lstat(name)
+	if statErr != nil || !info.Mode().IsRegular() {
 		return state
 	}
 	sum := sha256.Sum256(data)
@@ -255,7 +253,7 @@ func ReadAntigravityAppDataTokenState(appDataDir string) AntigravityAppDataToken
 }
 
 // AntigravityRuntimeHomeTokenDigest returns a one-way SHA-256 hex digest of
-// `<runtimeHome>/gemini/antigravity-cli/antigravity-oauth-token` when present.
+// the Runtime home file login when present.
 func AntigravityRuntimeHomeTokenDigest(runtimeHome string) (string, bool) {
 	state := ReadAntigravityRuntimeHomeTokenState(runtimeHome)
 	return state.Digest, state.Exists

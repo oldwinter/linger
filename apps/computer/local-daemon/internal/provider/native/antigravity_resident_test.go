@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 func TestAntigravityResidentReusesAcrossTurnsWithMCPFront(t *testing.T) {
@@ -1250,5 +1252,46 @@ func TestAntigravityResidentHotUpdateRejectsUnknownModelWithoutRawACPCode(t *tes
 	}
 	if _, _, parked := residentEntryOf(antigravityResidents, h.profile.ContextKey); parked {
 		t.Fatal("failed unknown-model resident turn must not park")
+	}
+}
+
+func TestAntigravityPrestartDoesNotKeepUnifiedFileLoginAfterKeychainSwitch(t *testing.T) {
+	root := t.TempDir()
+	env := map[string]string{"HOME": t.TempDir()}
+	source := ws.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const login = "antigravity-oauth-token-unified"
+	if err := os.WriteFile(filepath.Join(source, login), []byte("file login"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := ws.RuntimeHomeIdentity{TenantID: "tenant", OwnerActorID: "owner", AgentID: "agent", ScopeID: "scope", ProviderType: "antigravity"}
+	prepare := func(keychain bool) string {
+		t.Helper()
+		home, err := ws.PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, id, StopParkedAntigravityResidentForHome, ws.AntigravityRuntimeHomeOptions{UseHostKeychain: keychain})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := home.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return home.Path
+	}
+	path := prepare(false)
+	h := newAgyResidentHarness(t, "turn", nil)
+	pre, err := h.runtime().Start(t.Context(), "", RunSpec{Dir: h.dir, PrepareOnly: true, RuntimeHome: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, out := drainAgy(t, pre); out.Status != statusCompleted || !out.Parked {
+		t.Fatal("file login did not prestart")
+	}
+	// A process can still hold the login in memory after consuming the file.
+	if err := os.Remove(filepath.Join(ws.AntigravityAppDataDir(path), login)); err != nil {
+		t.Fatal(err)
+	}
+	if prepare(true) != path || ContextHasParkedResident(h.profile.ContextKey) {
+		t.Fatal("Keychain inherited a resident holding the previous file login")
 	}
 }

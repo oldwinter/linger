@@ -255,20 +255,20 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 		}
 	}
 
-	var tokenSource []byte
+	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
 	if !options.UseHostKeychain {
 		tokenSource, err = readAntigravitySeedFileFromRoot(sourceRoot, antigravityOAuthTokenFile)
 		if err != nil {
 			return nil, err
 		}
-	}
-	unifiedTokenSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravityUnifiedOAuthTokenFile)
-	if err != nil {
-		return nil, err
-	}
-	unifiedSessionSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravityUnifiedOAuthSessionFile)
-	if err != nil {
-		return nil, err
+		unifiedTokenSource, err = readAntigravitySeedFileFromRoot(sourceRoot, antigravityUnifiedOAuthTokenFile)
+		if err != nil {
+			return nil, err
+		}
+		unifiedSessionSource, err = readAntigravitySeedFileFromRoot(sourceRoot, antigravityUnifiedOAuthSessionFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	settingsSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravitySettingsFile)
 	if err != nil {
@@ -295,10 +295,10 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	if err := reconcileAntigravityToken(homeRoot, appDataRel, tokenSource, options.ExpectedAccountKeyHash, options.AdoptedAccountKeyHash, retireOnce); err != nil {
 		return nil, err
 	}
-	if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthTokenFile, unifiedTokenSource, retireOnce); err != nil {
+	if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthTokenFile, unifiedTokenSource, options.UseHostKeychain, retireOnce); err != nil {
 		return nil, err
 	}
-	if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthSessionFile, unifiedSessionSource, retireOnce); err != nil {
+	if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthSessionFile, unifiedSessionSource, options.UseHostKeychain, retireOnce); err != nil {
 		return nil, err
 	}
 	if err := reconcileAntigravitySettings(homeRoot, appDataRel, settingsSource, retireOnce); err != nil {
@@ -377,6 +377,12 @@ func AntigravityIsIsolatedHome(environment map[string]string) bool {
 // cache/antigravity-keyring-unavailable so macOS does not read the shared host
 // Keychain.
 func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string) error {
+	return SeedAntigravityAppDataDirWithOptions(appDataDir, environment, AntigravityRuntimeHomeOptions{})
+}
+
+// SeedAntigravityAppDataDirWithOptions seeds a fresh probe directory using
+// the same credential store as the corresponding operation.
+func SeedAntigravityAppDataDirWithOptions(appDataDir string, environment map[string]string, options AntigravityRuntimeHomeOptions) error {
 	if err := privatefs.EnsureDir(appDataDir); err != nil {
 		return err
 	}
@@ -402,6 +408,9 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 		}
 	}
 	for _, name := range antigravitySeedFiles {
+		if options.UseHostKeychain && name != antigravitySettingsFile {
+			continue
+		}
 		data, err := readAntigravitySeedFileFromRoot(sourceRoot, name)
 		if err != nil {
 			return err
@@ -1098,7 +1107,24 @@ func openAntigravitySeedParentInRoot(root *os.Root, name string) (*os.Root, stri
 }
 
 func readAntigravityOAuthTokenSeed(environment map[string]string, sourceDir string) ([]byte, error) {
-	return readAntigravitySeedFile(environment, sourceDir, antigravityOAuthTokenFile)
+	root, err := openAntigravitySourceRoot(environment, sourceDir)
+	if err != nil || root == nil {
+		return nil, err
+	}
+	defer root.Close()
+	data, _, err := readAntigravityLoginFromRoot(root)
+	return data, err
+}
+
+// Keep legacy precedence when both formats exist. A unified-only file login
+// must not inherit the host Keychain identity. Never fall through a read error.
+func readAntigravityLoginFromRoot(root *os.Root) ([]byte, string, error) {
+	data, err := readAntigravitySeedFileFromRoot(root, antigravityOAuthTokenFile)
+	if err != nil || data != nil {
+		return data, antigravityOAuthTokenFile, err
+	}
+	data, err = readAntigravitySeedFileFromRoot(root, antigravityUnifiedOAuthTokenFile)
+	return data, antigravityUnifiedOAuthTokenFile, err
 }
 
 func readAntigravitySeedFile(environment map[string]string, sourceDir, name string) ([]byte, error) {
@@ -1258,23 +1284,7 @@ func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []by
 	}
 
 	if source == nil {
-		if !destExists && previousMarker == sourceDigest {
-			return nil
-		}
-		if destExists {
-			if err := retireOnce(); err != nil {
-				return err
-			}
-			if err := removeProjectionFile(homeRoot, tokenRel); err != nil {
-				return err
-			}
-		}
-		if previousMarker != sourceDigest {
-			if err := replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest)); err != nil {
-				return err
-			}
-		}
-		return nil
+		return reconcileAbsentAntigravityLogin(homeRoot, tokenRel, markerRel, previousMarker, sourceDigest, destExists, retireOnce)
 	}
 
 	// Keep the isolated token untouched when the user source digest matches so
@@ -1295,7 +1305,7 @@ func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []by
 	return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
 }
 
-func reconcileAntigravityAuxAuthFile(homeRoot *os.Root, appDataRel, name string, source []byte, retireOnce func() error) error {
+func reconcileAntigravityAuxAuthFile(homeRoot *os.Root, appDataRel, name string, source []byte, useHostKeychain bool, retireOnce func() error) error {
 	fileRel := filepath.Join(appDataRel, name)
 	markerRel := filepath.Join(appDataRel, antigravityAuthSourceFile+"."+name)
 	sourceDigest := antigravityAuthSourceDigest(source)
@@ -1314,23 +1324,13 @@ func reconcileAntigravityAuxAuthFile(homeRoot *os.Root, appDataRel, name string,
 	if destErr != nil && !errors.Is(destErr, os.ErrNotExist) {
 		return destErr
 	}
-	if previousMarker == sourceDigest && destExists && destInfo.Mode().IsRegular() {
+	// A child may have written a fallback login after an absent-source
+	// marker was recorded. Only file mode may preserve that refresh.
+	if !useHostKeychain && previousMarker == sourceDigest && destExists && destInfo.Mode().IsRegular() {
 		return nil
 	}
 	if source == nil {
-		if !destExists {
-			if previousMarker != sourceDigest {
-				return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
-			}
-			return nil
-		}
-		if err := retireOnce(); err != nil {
-			return err
-		}
-		if err := removeProjectionFile(homeRoot, fileRel); err != nil {
-			return err
-		}
-		return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
+		return reconcileAbsentAntigravityLogin(homeRoot, fileRel, markerRel, previousMarker, sourceDigest, destExists, retireOnce)
 	}
 	if err := retireOnce(); err != nil {
 		return err
@@ -1339,6 +1339,25 @@ func reconcileAntigravityAuxAuthFile(homeRoot *os.Root, appDataRel, name string,
 		return err
 	}
 	return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
+}
+
+func reconcileAbsentAntigravityLogin(homeRoot *os.Root, fileRel, markerRel, previousMarker, sourceDigest string, destExists bool, retireOnce func() error) error {
+	// A parked process can still hold the previous login after consuming
+	// the file. Retire it before changing the projection or its marker.
+	if destExists || (previousMarker != "" && previousMarker != sourceDigest) {
+		if err := retireOnce(); err != nil {
+			return err
+		}
+	}
+	if destExists {
+		if err := removeProjectionFile(homeRoot, fileRel); err != nil {
+			return err
+		}
+	}
+	if previousMarker != sourceDigest {
+		return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
+	}
+	return nil
 }
 
 func antigravityTokenMatchesAccountHash(homeRoot *os.Root, tokenRel, accountKeyHash string) bool {

@@ -18,10 +18,12 @@ func TestAntigravityKeychainRunDoesNotInheritFileAccountQuota(t *testing.T) {
 	if err := os.MkdirAll(source, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	const token = "antigravity-oauth-token"
+	tokens := []string{"antigravity-oauth-token", "antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session"}
 	stale := testAntigravityOAuthPayload(t, "old@example.com", "old-access", "old-refresh")
-	if err := os.WriteFile(filepath.Join(source, token), []byte(stale), 0o600); err != nil {
-		t.Fatal(err)
+	for _, token := range tokens {
+		if err := os.WriteFile(filepath.Join(source, token), []byte(stale), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	spec := OperationSpec{
 		Provider: "antigravity", OperationKind: "run.start", Model: "gemini-4-neon",
@@ -40,19 +42,20 @@ func TestAntigravityKeychainRunDoesNotInheritFileAccountQuota(t *testing.T) {
 			return fakeFailoverRuntime{onStart: func(_ context.Context, prompt string, run native.RunSpec) (*native.Run, error) {
 				calls++
 				// A sandboxed CLI can fall back to a file when Keychain access fails.
-				_, err := os.Stat(filepath.Join(ws.AntigravityAppDataDir(run.RuntimeHome), token))
-				result := native.Outcome{Status: "completed", Output: "ok"}
-				if err == nil || prompt == "exhausted" {
-					result = native.Outcome{Status: "failed", Error: "Individual quota reached. Resets in 49h."}
-				} else if !os.IsNotExist(err) {
-					return nil, err
+				for _, token := range tokens {
+					_, err := os.Stat(filepath.Join(ws.AntigravityAppDataDir(run.RuntimeHome), token))
+					if err == nil {
+						prompt = "exhausted"
+						break
+					}
+					if !os.IsNotExist(err) {
+						return nil, err
+					}
 				}
-				events := make(chan native.Event)
-				close(events)
-				outcome := make(chan native.Outcome, 1)
-				outcome <- result
-				close(outcome)
-				return &native.Run{Events: events, Outcome: outcome}, nil
+				if prompt == "exhausted" {
+					return finishedRun(native.Outcome{Status: "failed", Error: "Individual quota reached. Resets in 49h."}), nil
+				}
+				return finishedRun(native.Outcome{Status: "completed", Output: "ok"}), nil
 			}}, nil
 		},
 	}
@@ -101,7 +104,9 @@ func TestAntigravityKeychainRunDoesNotInheritFileAccountQuota(t *testing.T) {
 	if _, _, active := activeQuotaCooldownForSpecWithIdentity(executor.QuotaCooldown, spec, pinned.credFingerprint, pinned.hostIdentity.AccountKeyHash); active {
 		t.Fatal("Keychain cooldown leaked to the file account")
 	}
-	if got, err := os.ReadFile(filepath.Join(source, token)); err != nil || string(got) != stale {
-		t.Fatal("host file was modified")
+	for _, token := range tokens {
+		if got, err := os.ReadFile(filepath.Join(source, token)); err != nil || string(got) != stale {
+			t.Fatal("host file was modified")
+		}
 	}
 }

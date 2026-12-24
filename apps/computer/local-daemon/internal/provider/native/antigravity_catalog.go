@@ -55,7 +55,7 @@ type AntigravityProbe struct {
 // tempBase; when empty, it falls back to the hardened OS temporary directory.
 // Preparation failures wrap ErrAntigravityProbePrepare.
 func PrepareAntigravityProtocolProbe(tempBase string) ([]string, func(), error) {
-	args, _, release, err := prepareAntigravityProbe(tempBase, nil, false)
+	args, _, _, release, err := prepareAntigravityProbeWithAppData(tempBase)
 	return args, release, err
 }
 
@@ -75,18 +75,13 @@ func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seedCr
 	return geminiDir, localworkspace.AntigravityACPLogPath(baseDir), nil
 }
 
-func prepareAntigravityProbe(tempBase string, env map[string]string, seedCredentials bool) ([]string, string, func(), error) {
-	args, workDir, _, release, err := prepareAntigravityProbeWithAppData(tempBase, env, seedCredentials)
-	return args, workDir, release, err
-}
-
-func prepareAntigravityProbeWithAppData(tempBase string, env map[string]string, seedCredentials bool) ([]string, string, string, func(), error) {
+func prepareAntigravityProbeWithAppData(tempBase string) ([]string, string, string, func(), error) {
 	root, removeRoot, err := localworkspace.PrivateTempRoot(tempBase, "linger-antigravity-probe-")
 	if err != nil {
 		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	release := func() { _ = removeRoot() }
-	geminiDir, logFile, err := prepareAntigravityIsolatedDir(root, env, seedCredentials)
+	geminiDir, logFile, err := prepareAntigravityIsolatedDir(root, nil, false)
 	if err != nil {
 		release()
 		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
@@ -111,7 +106,7 @@ type AntigravityProbeOptions struct {
 	// SkipContextWindows lets steady-state authentication refreshes carry
 	// previously resolved windows forward.
 	SkipContextWindows bool
-	// CustomWrapper signals that the probe invoked an explicit custom wrapper
+	// CustomWrapper signals that the probe invoked a custom wrapper
 	// (for example an account-locking wrapper) rather than the official `agy`
 	// binary.
 	CustomWrapper bool
@@ -127,7 +122,10 @@ type AntigravityProbeOptions struct {
 // unchanged so OS keyring auth and GEMINI_API_KEY continue working alongside
 // the copied file-based OAuth token and settings.
 func ProbeAntigravity(ctx context.Context, inv Invocation, tempBase string) (AntigravityProbe, error) {
-	return ProbeAntigravityWithOptions(ctx, inv, AntigravityProbeOptions{TempBase: tempBase})
+	return ProbeAntigravityWithOptions(ctx, inv, AntigravityProbeOptions{
+		TempBase:      tempBase,
+		CustomWrapper: localworkspace.IsCustomAntigravityWrapperPath(inv.Program, ""),
+	})
 }
 
 // ProbeAntigravityWithOptions is ProbeAntigravity with explicit probe options.
@@ -140,11 +138,22 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 	if localworkspace.AntigravityUserAppDataDir(env) == "" {
 		return result, errors.New("Antigravity probe requires HOME")
 	}
-	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase, env, true)
+	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase)
 	if err != nil {
 		return result, err
 	}
 	defer release()
+	// Pin the native store before seeding the probe. Reuse that lookup for
+	// attribution unless the child supplies its own identity.
+	var identity localworkspace.AntigravityPublicIdentity
+	var lookupState localworkspace.AntigravityIdentityLookupState
+	var homeOptions localworkspace.AntigravityRuntimeHomeOptions
+	if !opts.CustomWrapper {
+		identity, lookupState, homeOptions.UseHostKeychain = localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	}
+	if err := localworkspace.SeedAntigravityAppDataDirWithOptions(appDataDir, env, homeOptions); err != nil {
+		return result, wrapAntigravityProbePrepareError(err)
+	}
 	preRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
 	result.Stage = "start"
 	if err := ctx.Err(); err != nil {
@@ -241,7 +250,9 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 			KeyringUnavailableCreated: preRunTokenState.KeyringMarkerCreatedComparedTo(postRunTokenState),
 			CustomWrapper:             opts.CustomWrapper,
 		}
-		identity, lookupState := localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)
+		if signal.CustomWrapper || signal.TokenModified || signal.KeyringUnavailableCreated {
+			identity, lookupState = localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)
+		}
 		switch lookupState {
 		case localworkspace.AntigravityIdentityKnown:
 			result.AccountIdentityKnown = true

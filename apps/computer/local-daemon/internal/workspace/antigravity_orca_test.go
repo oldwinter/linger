@@ -1337,6 +1337,9 @@ func TestIsCustomAntigravityWrapperPathDistinguishesOfficialBinaryFromWrapper(t 
 	if IsCustomAntigravityWrapperPath(officialAgy, officialAgy) {
 		t.Fatal("explicitly configured official native agy binary was misclassified as custom wrapper")
 	}
+	if !IsCustomAntigravityWrapperPath(scriptAgy, "") {
+		t.Fatal("PATH script was misclassified as a native binary")
+	}
 	if !IsCustomAntigravityWrapperPath(scriptAgy, scriptAgy) {
 		t.Fatal("shebang wrapper script named agy was not classified as custom wrapper")
 	}
