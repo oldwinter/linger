@@ -1281,3 +1281,78 @@ func TestRelayRevokedDuringInitialRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestSavedHostAccountSwitchRecoversAfterTenantOutage(t *testing.T) {
+	// B has no actor to fall back to. Keep the stream handshake pending until
+	// we have checked that A cannot resume and B has no workspace yet.
+	recoverTenants := make(chan struct{})
+	base := testTeamHubMux(0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/me":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"account":{"id":"account_b"},"actors":[]}`))
+			return
+		case "/v0/tenants":
+			select {
+			case <-recoverTenants:
+			default:
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		case "/v0/events":
+			select {
+			case <-recoverTenants:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		base.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	h := config.HostProfile{
+		ID: "saved", Mode: config.HostModeCompanion, AddedAt: time.Unix(1, 0),
+		PrimaryURL: srv.URL, AllowPlainHTTP: true, AccountID: "account_a", TenantID: "ten_1",
+	}
+	const token = "test-credential"
+	if err := cfg.SavePairing(h, func() error { return cfg.SaveSecret(h.ID, token) }); err != nil {
+		t.Fatal(err)
+	}
+	key := config.BindCredentials(token, nil)
+	if err := cfg.RememberWorkspace(h, key); err != nil || !cfg.CanResumeWorkspace(h, key) {
+		t.Fatalf("could not seed original owner: %v", err)
+	}
+	changed := make(chan struct{}, 1)
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir(), OnNotify: func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}})
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	if err := s.ConnectHost(ctx, h.ID); err == nil || identityDenied(err) {
+		t.Fatalf("want transient tenant error, got %v", err)
+	}
+	snap := s.Snapshot()
+	if snap.Phase != PhaseReconnecting || snap.TransientError == "" {
+		t.Fatalf("expected a retryable tenant failure, got phase %v", snap.Phase)
+	}
+	if cfg.CanResumeWorkspace(h, key) || snap.WorkspaceVerified || snap.WorkspaceScope != "" || s.OutboxSession().Client != nil {
+		t.Fatal("workspace or replay authority survived an unconfirmed account switch")
+	}
+	close(recoverTenants)
+	for {
+		select {
+		case <-changed:
+			snap = s.Snapshot()
+			if snap.Phase == PhaseConnected && snap.WorkspaceVerified && snap.WorkspaceScope == config.WorkspaceScope(h, "account_b", h.TenantID) {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("stream did not recover the new account")
+		}
+	}
+}

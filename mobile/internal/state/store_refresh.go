@@ -112,11 +112,16 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		s.mu.Unlock()
 		return context.Canceled
 	}
-	if h, ok := s.cfg.ActiveHost(); ok && h.AccountID != "" && h.AccountID != me.Account.ID {
+	h, ok := s.cfg.ActiveHost()
+	accountChanged := ok && h.AccountID != "" && h.AccountID != me.Account.ID
+	if accountChanged {
 		s.appliedRefreshSeq = myRefreshSeq
-		s.expireWorkspaceLocked()
+		s.clearWorkspaceLocked()
 	}
 	s.mu.Unlock()
+	if accountChanged {
+		s.notify()
+	}
 
 	tenants, tenantErr := client.ListTenants(ctx)
 	if identityDenied(tenantErr) {

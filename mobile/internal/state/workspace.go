@@ -441,6 +441,12 @@ func (s *AppStore) CacheFor(ctx context.Context) *cache.Store { return s.Session
 
 func (s *AppStore) expireWorkspaceLocked() {
 	s.phase = PhaseExpired
+	s.clearWorkspaceLocked()
+}
+
+// A change of account invalidates the old owner's data and offline proof,
+// even when the connection is still authorized for the new account.
+func (s *AppStore) clearWorkspaceLocked() {
 	invokeCancelFuncs(s.resetRoomOrgSyncLocked())
 	old := s.cacheStore
 	s.cacheStore = nil
