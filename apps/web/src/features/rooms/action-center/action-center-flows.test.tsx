@@ -436,7 +436,7 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
 
     fireEvent.click(
       within(waitingRegion).getByRole("button", {
-        name: "Resume #88 Audit Slack access grant",
+        name: "Resume #88 · Audit Slack access grant",
       }),
     );
     await waitFor(() =>

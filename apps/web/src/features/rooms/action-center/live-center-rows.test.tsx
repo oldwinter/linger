@@ -356,12 +356,12 @@ it("renders an opaque hover quick-action tray without translucent --app-hover bl
 
   fireEvent.click(
     within(actions).getByRole("button", {
-      name: `Mark completed #637 ${entry.item.title}`,
+      name: `Mark completed #637 · ${entry.item.title}`,
     }),
   );
   fireEvent.click(
     within(actions).getByRole("button", {
-      name: `Close as not planned #637 ${entry.item.title}`,
+      name: `Close as not planned #637 · ${entry.item.title}`,
     }),
   );
   fireEvent.click(within(actions).getByRole("button", { name: /Open chat/i }));
@@ -406,8 +406,9 @@ it.each(["en", "zh-CN"] as const)(
     try {
       await setLanguage(language);
       const view = render(rows([12, 13]));
+      expect(screen.getByRole("button", { name: /#13 Review/ })).toBeEnabled();
       const button = (action: string, number: number) =>
-        screen.getByRole("button", { name: `${action} #${number} Review` });
+        screen.getByRole("button", { name: `${action} #${number} · Review` });
       fireEvent.click(button(actions.rowActionDone, 13));
       view.rerender(rows([12]));
       fireEvent.click(button(actions.rowActionClose, 12));

@@ -281,8 +281,9 @@ export function LiveCenterWorkItemRow({
   const { t } = useTranslation();
   const { agentActor, decisions, group, item, roomId, roomName, snoozed } =
     entry;
+  // Keep "#number title" unique to the primary Open button in name searches.
   const actionLabel = (action: string) =>
-    t(lm.rowAction, { action, target: `#${item.number} ${item.title}` });
+    t(lm.rowAction, { action, target: `#${item.number} · ${item.title}` });
   const isClosed = group === "closed";
   const canResume =
     item.state === "waiting" && !item.task_execution && Boolean(onResume);

@@ -612,7 +612,7 @@ describe("ActionCenterDrawer", () => {
     ).toHaveAttribute("href", "https://github.com/oldwinter/linger/pull/402");
     fireEvent.click(
       within(waitingRegion).getByRole("button", {
-        name: "Resume #42 Wait for PR #402 CI",
+        name: "Resume #42 · Wait for PR #402 CI",
       }),
     );
     await waitFor(() =>
@@ -1110,7 +1110,7 @@ describe("ActionCenterDrawer", () => {
     ).toBeVisible();
     expect(
       within(waitingRegion).getByRole("button", {
-        name: "Resume #42 Wait for PR #402 CI",
+        name: "Resume #42 · Wait for PR #402 CI",
       }),
     ).toBeInTheDocument();
 
