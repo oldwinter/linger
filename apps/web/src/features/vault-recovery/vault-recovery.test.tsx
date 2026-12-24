@@ -649,11 +649,7 @@ describe("VaultRecoveryPage", () => {
   );
 
   it("renders external edit diff and applies local changes back to authority", async () => {
-    const desktopBridge: DesktopVaultMirrorBridge = {
-      openFolder: vi.fn(async () => ({ ok: true as const })),
-      revealPath: vi.fn(async () => ({ ok: true as const })),
-      openInObsidian: vi.fn(async () => ({ ok: true as const })),
-    };
+    const desktopBridge = makeDesktopBridge();
     const { client } = renderPage({ desktopBridge, isExpertOverride: true });
 
     await screen.findByText("External edits detected on disk");
@@ -680,12 +676,126 @@ describe("VaultRecoveryPage", () => {
     await screen.findByText("Local edits applied. Safety snapshot saved.");
   });
 
-  it("keeps the title readable when desktop header actions are present (#1843)", async () => {
-    const desktopBridge: DesktopVaultMirrorBridge = {
+  function makeDesktopBridge(): DesktopVaultMirrorBridge {
+    return {
       openFolder: vi.fn(async () => ({ ok: true as const })),
       revealPath: vi.fn(async () => ({ ok: true as const })),
       openInObsidian: vi.fn(async () => ({ ok: true as const })),
     };
+  }
+
+  function holdTree(client: VaultMirrorClient) {
+    let release!: (tree: VaultMirrorTreeResponse) => void;
+    vi.mocked(client.getTree).mockReturnValueOnce(
+      new Promise<VaultMirrorTreeResponse>((resolve) => {
+        release = resolve;
+      }),
+    );
+    return release;
+  }
+
+  it.each(["desktop", "web"])(
+    "keeps %s mirror commands and focus in place across loading and refresh (#2103)",
+    async (platform) => {
+      const desktopBridge =
+        platform === "desktop" ? makeDesktopBridge() : undefined;
+      const client = makeFakeClient();
+      const tree = await client.getTree("ten_demo");
+      const load = holdTree(client);
+      const refresh = holdTree(client);
+      const { queryClient } = renderPage({ client, desktopBridge });
+      const actions = within(
+        screen.getByTestId("vault-recovery-header-actions"),
+      );
+      const initial = actions.getAllByRole("button");
+      const names = [
+        ...(desktopBridge ? ["Open Local Folder", "Open in Obsidian"] : []),
+        "Download Mirror (.zip)",
+        "Sync Now",
+        "Save Backup Now",
+      ];
+      function checkCommands() {
+        const buttons = actions.getAllByRole("button");
+        expect(buttons).toHaveLength(names.length);
+        names.forEach((name, index) => {
+          expect(buttons[index]).toBe(initial[index]);
+          expect(buttons[index]).toHaveAccessibleName(name);
+        });
+      }
+      checkCommands();
+      if (desktopBridge) {
+        for (const button of initial.slice(0, 2)) {
+          expect(button).toBeDisabled();
+          fireEvent.click(button);
+        }
+        expect(desktopBridge.openFolder).not.toHaveBeenCalled();
+        expect(desktopBridge.openInObsidian).not.toHaveBeenCalled();
+      }
+      const backup = actions.getByRole("button", { name: "Save Backup Now" });
+      backup.focus();
+      load(tree);
+      await screen.findByRole("button", { name: "Copy Path" });
+      checkCommands();
+      expect(backup).toHaveFocus();
+      if (desktopBridge) {
+        fireEvent.click(initial[0]!);
+        expect(desktopBridge.openFolder).toHaveBeenCalledWith(
+          tree.status.local_mirror_path,
+        );
+      }
+      const refetch = queryClient.invalidateQueries({
+        queryKey: vaultMirrorTreeQueryKey("ten_demo"),
+      });
+      checkCommands();
+      expect(backup).toHaveFocus();
+      refresh({
+        entries: [],
+        status: makeStatus({ local_mirror_path: undefined, file_count: 0 }),
+      });
+      await refetch;
+      await screen.findByText(/No mirrored files yet/);
+      checkCommands();
+      expect(backup).toHaveFocus();
+      expect(screen.queryByRole("button", { name: "Copy Path" })).toBeNull();
+      if (desktopBridge) {
+        expect(initial[0]).toBeDisabled();
+        expect(initial[1]).toBeDisabled();
+      }
+      vi.mocked(client.downloadArchive).mockRejectedValueOnce(
+        new Error("offline"),
+      );
+      fireEvent.click(
+        actions.getByRole("button", { name: "Download Mirror (.zip)" }),
+      );
+      await screen.findByText("offline");
+      expect(client.downloadArchive).toHaveBeenCalledExactlyOnceWith(
+        "ten_demo",
+      );
+      expect(client.syncNow).not.toHaveBeenCalled();
+      expect(client.createSnapshot).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the ZIP fallback and retries a failed mirror load without exposing a path", async () => {
+    const client = makeFakeClient();
+    vi.mocked(client.getTree).mockRejectedValueOnce(new Error("offline"));
+    renderPage({ client, desktopBridge: makeDesktopBridge() });
+    const zip = screen.getByRole("button", { name: "Download Mirror (.zip)" });
+    const folder = screen.getByRole("button", { name: "Open Local Folder" });
+    await screen.findByRole("alert");
+    expect(folder).toBeDisabled();
+    expect(zip).toBeEnabled();
+    expect(screen.queryByText(/No mirrored files yet/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(folder).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Download Mirror (.zip)" })).toBe(
+      zip,
+    );
+    expect(client.getTree).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the title readable when desktop header actions are present (#1843)", async () => {
+    const desktopBridge = makeDesktopBridge();
     renderPage({ desktopBridge });
 
     await screen.findByRole("button", { name: "Open Local Folder" });
