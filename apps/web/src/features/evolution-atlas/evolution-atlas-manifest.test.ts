@@ -127,8 +127,8 @@ describe("evolution-atlas manifest invariants", () => {
     );
     expect(GENESIS_TELEMETRY.formalReleases).toBe(34);
     expect(GENESIS_TELEMETRY.evolutionDays).toBe(43);
-    expect(GENESIS_TELEMETRY.forkExclusiveCommits).toBe(2771);
-    expect(GENESIS_TELEMETRY.mergedPrs).toBe(1283);
+    expect(GENESIS_TELEMETRY.forkExclusiveCommits).toBe(2772);
+    expect(GENESIS_TELEMETRY.mergedPrs).toBe(1284);
     expect(GENESIS_TELEMETRY.upstreamSyncs).toBe(148);
     expect(resolveCurrentVersionTag(undefined)).toBe("v0.14.0");
     expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.14.0");

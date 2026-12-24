@@ -17,10 +17,7 @@ import { replaceLoadedRoomMessage } from "./room-projection";
 import { useFocusComposerOnEntry } from "./use-focus-composer-on-entry";
 import { createLocalMessageId } from "./use-room-message-delivery";
 import { usePrefetchPanelAfterPaint } from "./use-prefetch-panel-after-paint";
-import {
-  directPeerCanCompose,
-  projectDirectPeerState,
-} from "./room-composer-dock";
+import { directPeerCanCompose } from "./room-composer-dock";
 import { taskWaitingOnDecision } from "@/features/work-items/task-waiting-on-decision";
 import type { TaskWaitingOnDecision } from "@/features/work-items/task-waiting-on-decision";
 
@@ -60,9 +57,9 @@ export function useRoomChatTimelineActions(
     tenantId,
   }: RoomChatData,
   {
-    agentAvailability,
     agentDirectory,
     delivery,
+    directPeerState,
     interactionMessages,
     interactions,
     mentionOptions,
@@ -211,11 +208,6 @@ export function useRoomChatTimelineActions(
       },
     }),
     [client, getCardDecisionController, openPanelTab, tenantId],
-  );
-  const directPeerState = projectDirectPeerState(
-    room,
-    agentDirectory.data?.items,
-    agentAvailability.data?.items,
   );
   const focusComposerOnEntry = useFocusComposerOnEntry(
     directPeerCanCompose(directPeerState) && room.participation !== "left",

@@ -1,0 +1,128 @@
+import {
+  act,
+  cleanup,
+  configure,
+  fireEvent,
+  screen,
+  within,
+} from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+import { defineGlobalProperty } from "@/test/global-properties";
+import { writeRoomComposerDraft } from "../room-drafts";
+import { roomQueryKey } from "../room-queries";
+import {
+  createTestStorage,
+  createTestTeamHubRuntime,
+  renderRoomChat,
+  testQueryClient,
+} from "./room-chat.fixtures";
+
+// Keep the real lazy import pending until the timeline has handled both clicks.
+const gate = vi.hoisted(() => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((open) => {
+    resolve = open;
+  });
+  return { promise, resolve };
+});
+vi.mock("./room-chat-composer-section", async (load) => {
+  await gate.promise;
+  return load();
+});
+
+const scope = {
+  accountId: "account-jenny",
+  tenantId: "tenant-northstar",
+  roomId: "room-all",
+};
+beforeEach(() => {
+  defineGlobalProperty(window, "localStorage", {
+    configurable: true,
+    value: createTestStorage(),
+  });
+});
+afterEach(() => {
+  cleanup();
+  configure({ reactStrictMode: false });
+});
+
+it("replays cold mentions in order under StrictMode and keeps the saved draft and caret", async () => {
+  configure({ reactStrictMode: true });
+  writeRoomComposerDraft(scope, {
+    body: "Draft for review",
+    documentContexts: [],
+    documentReferences: [],
+    mentions: [],
+    skillReferences: [],
+  });
+  const runtime = createTestTeamHubRuntime();
+  await renderRoomChat(runtime, testQueryClient());
+  const maya = await screen.findByRole("button", { name: "Maya Chen" });
+  const article = screen
+    .getByText(/Reviewed the checklist/)
+    .closest("article")!;
+  const codex = within(article).getByRole("button", { name: "Codex" });
+  try {
+    expect(screen.queryByLabelText("Message Room")).toBeNull();
+    fireEvent.click(maya);
+    fireEvent.click(codex);
+    expect(screen.queryByLabelText("Message Room")).toBeNull();
+  } finally {
+    gate.resolve();
+  }
+  const editor =
+    await screen.findByLabelText<HTMLTextAreaElement>("Message Room");
+  expect(editor).toHaveValue("@Maya Chen @Codex Draft for review");
+  expect(editor.selectionStart).toBe("@Maya Chen @Codex ".length);
+  expect(editor.selectionEnd).toBe(editor.selectionStart);
+  fireEvent.click(maya);
+  expect(editor).toHaveValue("@Maya Chen @Codex @Maya Chen Draft for review");
+  const start = editor.value.indexOf("for review");
+  editor.setSelectionRange(start, editor.value.length);
+  fireEvent.click(codex);
+  expect(editor).toHaveValue("@Maya Chen @Codex @Maya Chen Draft @Codex ");
+  expect(editor.selectionStart).toBe(editor.value.length);
+  expect(editor.selectionEnd).toBe(editor.selectionStart);
+});
+
+it.each([
+  ["archived", { archived_at: "2026-12-24T00:00:00Z" }],
+  ["left", { participation: "left" }],
+  ["archived peer", { direct_peer_archived: true }],
+  ["deleted peer", { kind: "direct", direct_peer_active: false }],
+  [
+    "unavailable directory",
+    {
+      kind: "direct",
+      direct_peer: {
+        kind: "agent",
+        id: "absent-agent",
+        display_name: "Absent",
+      },
+    },
+  ],
+] as const)(
+  "does not replay mentions or replies after recovering a Room with %s state",
+  async (_label, overrides) => {
+    gate.resolve();
+    const runtime = createTestTeamHubRuntime();
+    const client = testQueryClient();
+    const room = runtime.seed.rooms.find((r) => r.id === scope.roomId)!;
+    runtime.server.on("GET", "/v0/rooms/{roomId}", () => ({
+      ...room,
+      ...overrides,
+    }));
+    await renderRoomChat(runtime, client);
+    const message = await screen.findByText(/I moved the launch notes/);
+    const row = within(message.closest("article")!);
+    expect(screen.queryByLabelText("Message Room")).toBeNull();
+    fireEvent.click(row.getByRole("button", { name: "Maya Chen" }));
+    fireEvent.click(row.getByRole("button", { name: "Reply to message" }));
+    act(() => {
+      client.setQueryData(roomQueryKey(scope.tenantId, scope.roomId), room);
+    });
+    expect(await screen.findByLabelText("Message Room")).toHaveValue("");
+    expect(screen.queryByLabelText("Selected reply context")).toBeNull();
+  },
+);

@@ -25,6 +25,7 @@ describe("Room Message interactions", () => {
     const { result } = renderHook(
       () =>
         useRoomMessageInteractions({
+          canCompose: true,
           accountId: ACCOUNT_ID,
           mentionOptions: [],
           roomId: "room",
@@ -52,6 +53,7 @@ describe("Room Message interactions", () => {
     const { result, rerender } = renderHook(
       ({ roomId }) =>
         useRoomMessageInteractions({
+          canCompose: true,
           accountId: ACCOUNT_ID,
           mentionOptions: [],
           roomId,
@@ -86,6 +88,7 @@ describe("Room Message interactions", () => {
 
     const { result } = renderHook(() =>
       useRoomMessageInteractions({
+        canCompose: true,
         accountId: ACCOUNT_ID,
         mentionOptions: [],
         roomId: first.room_id,
@@ -106,6 +109,7 @@ describe("Room Message interactions", () => {
     const { result, rerender } = renderHook(
       ({ roomId }) =>
         useRoomMessageInteractions({
+          canCompose: true,
           accountId: ACCOUNT_ID,
           mentionOptions: [message.author],
           roomId,
@@ -128,14 +132,51 @@ describe("Room Message interactions", () => {
 
     act(() => result.current.attachComposer(null));
     act(() => result.current.mentionAuthor(message.author));
+    const stale = result.current;
     rerender({ roomId: "another-room" });
     act(() => result.current.attachComposer(handle));
+    act(() => stale.mentionAuthor(message.author));
+    act(() => stale.replyToMessage(message));
     expect(insertMention).toHaveBeenCalledTimes(2);
+  });
+
+  it("drains every click on one attachment and drops pending clicks when access changes", () => {
+    const { author, room_id, tenant_id } = fixtureAgentMessage();
+    const other = { ...author, id: "other" };
+    const { result, rerender } = renderHook(
+      (canCompose) =>
+        useRoomMessageInteractions({
+          canCompose,
+          mentionOptions: [author, other],
+          roomId: room_id,
+          tenantId: tenant_id,
+        }),
+      { initialProps: true, reactStrictMode: true },
+    );
+    const insertMention = vi.fn();
+    const handle = { insertMention } as unknown as MessageComposerHandle;
+    act(() => {
+      result.current.mentionAuthor(author);
+      result.current.mentionAuthor(other);
+      result.current.mentionAuthor(other);
+      result.current.attachComposer(handle);
+    });
+    expect(insertMention.mock.calls).toEqual([[author], [other], [other]]);
+    act(() => {
+      result.current.attachComposer(null);
+      result.current.mentionAuthor(author);
+    });
+    rerender(false);
+    act(() => result.current.mentionAuthor(other));
+    rerender(true);
+    act(() => result.current.attachComposer(handle));
+    expect(insertMention).toHaveBeenCalledTimes(3);
   });
 
   it("stages a quoted reply without selecting reply context", () => {
     const { result } = renderHook(() =>
       useRoomMessageInteractions({
+        canCompose: true,
         accountId: ACCOUNT_ID,
         mentionOptions: [],
         roomId: "room",
@@ -164,6 +205,7 @@ describe("Room Message interactions", () => {
     const { rerender, result } = renderHook(
       ({ roomId }) =>
         useRoomMessageInteractions({
+          canCompose: true,
           accountId: ACCOUNT_ID,
           mentionOptions: [],
           roomId,
@@ -208,6 +250,7 @@ describe("Room Message interactions", () => {
     const { rerender, result } = renderHook(
       ({ roomId }) =>
         useRoomMessageInteractions({
+          canCompose: true,
           accountId: ACCOUNT_ID,
           mentionOptions: [],
           roomId,
