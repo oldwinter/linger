@@ -718,3 +718,42 @@ func TestAntigravityVaultWireDoesNotConfirmInconclusiveNativeEmail(t *testing.T)
 		t.Fatal("unverified native identity escaped onto the wire")
 	}
 }
+
+func TestAntigravityStoreAcrossTransientFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		switchStore, inconclusive bool
+		want                      uint64
+	}{
+		{"same", false, false, 0}, {"switch", true, false, 1}, {"switch-with-unknown-account", true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := provider.NewQuotaCooldownTracker(time.Now)
+			d := &Daemon{executor: provider.Executor{QuotaCooldown: q}}
+			ready := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", Version: "1", AccountKeyHash: "same", AntigravityLoginSource: localworkspace.AntigravityStorageFileStore}
+			send := func(diag provider.RuntimeDiagnostic) {
+				d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{diag})
+			}
+			send(ready)
+			before := q.Generation("antigravity")
+			failure := provider.RuntimeDiagnostic{Type: "antigravity", Status: "error", Version: ready.Version}
+			send(failure)
+			send(failure)
+			if q.Generation("antigravity") != before {
+				t.Fatal("transient errors retired a healthy resident")
+			}
+			if tc.switchStore {
+				ready.AntigravityLoginSource = localworkspace.AntigravityStorageKeychain
+			}
+			if tc.inconclusive {
+				ready.AccountIdentityInconclusive, ready.AccountObservationCached = true, true
+				ready.AccountKeyHash = ""
+			}
+			send(ready)
+			send(ready)
+			if got := q.Generation("antigravity") - before; got != tc.want {
+				t.Fatalf("resident invalidations = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

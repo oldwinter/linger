@@ -144,16 +144,8 @@ func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.Discover
 		if diag.Type == "antigravity" {
 			diag.AccountObservationCached = true
 		}
-		if prev, ok := previousByType[diag.Type]; ok && prev.Status == "ready" && prev.ExecutablePath == diag.ExecutablePath {
-			if diag.AccountEmail == "" && diag.AccountKeyHash == "" && !diag.AccountIdentityKnown {
-				diag.AccountEmail = prev.AccountEmail
-				diag.AccountKeyHash = prev.AccountKeyHash
-				diag.AccountIdentityKnown = prev.AccountIdentityKnown
-			}
-			if diag.AntigravityLoginSource == "" {
-				diag.AntigravityLoginSource = prev.AntigravityLoginSource
-				diag.AntigravityFileRetry = prev.AntigravityFileRetry
-			}
+		if prev, ok := previousByType[diag.Type]; ok {
+			diag.PreserveInconclusiveIdentity(prev)
 		}
 	}
 	return provider.DiscoveryResult{
@@ -163,7 +155,7 @@ func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.Discover
 }
 
 func (i *runtimeInventory) reconcileAntigravityBeforeCatalog(diagnostics []provider.RuntimeDiagnostic) {
-	if i == nil || antigravityObservationCached(diagnostics) {
+	if i == nil {
 		return
 	}
 	i.mu.Lock()

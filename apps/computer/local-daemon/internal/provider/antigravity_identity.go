@@ -65,7 +65,7 @@ func prepareAntigravityOperationHome(
 		ws.AntigravityRuntimeHomeOptions{
 			ExpectedAccountKeyHash: expected,
 			AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
-			UseHostKeychain:        pinned.hostKeychainActive && !pinned.fileWrapper,
+			UseHostKeychain:        pinned.hostStoreUnknown || pinned.hostKeychainActive && !pinned.fileWrapper,
 		},
 	)
 }
@@ -114,7 +114,35 @@ type pinnedOperationIdentity struct {
 	hostActiveIdentity      ws.AntigravityPublicIdentity
 	hasHostActiveIdentity   bool
 	hostKeychainActive      bool
+	hostStoreUnknown        bool
 	fileWrapper             bool
+	replacedFileWrapper     bool
+}
+
+// PreserveInconclusiveIdentity carries a previous ready observation only
+// within the same login store. A confirmed store can lack a public account.
+func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnostic) {
+	if !d.AccountIdentityInconclusive || previous.Status != "ready" || d.ExecutablePath != previous.ExecutablePath {
+		return
+	}
+	if d.AntigravityLoginSource == "" {
+		d.AntigravityLoginSource, d.AntigravityFileRetry = previous.AntigravityLoginSource, previous.AntigravityFileRetry
+	} else if d.AntigravityLoginSource != previous.AntigravityLoginSource {
+		return
+	}
+	if d.AccountEmail == "" && d.AccountKeyHash == "" && !d.AccountIdentityKnown {
+		d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = previous.AccountEmail, previous.AccountKeyHash, previous.AccountIdentityKnown
+	}
+}
+
+func (d *RuntimeDiagnostic) applyReadyIdentity(outcome runtimeProbeOutcome, environment map[string]string) {
+	d.AntigravityLoginSource, d.AntigravityFileRetry = outcome.antigravityLoginSource, outcome.antigravityFileRetry
+	d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = "", "", false
+	d.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
+	if !d.AccountIdentityInconclusive {
+		d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown, d.AccountIdentityInconclusive = resolveRuntimeAccountIdentityState(
+			d.Type, outcome.accountEmail, outcome.accountKeyHash, outcome.accountIdentityKnown, environment)
+	}
 }
 
 func resolveRuntimeAccountIdentityState(
@@ -240,21 +268,29 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		pinned.credFingerprint = strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment))
 		pinned.baseScope = quotaCooldownBaseScopeKey(spec, pinned.credFingerprint)
 		pinned.discoveryAccountKeyHash = strings.TrimSpace(spec.AccountKeyHash)
-		pinned.accountKeyHash, pinned.adoptedEmail, pinned.adoptedIdentityKnown, pinned.adoptedIdentity, pinned.quotaGeneration =
-			e.QuotaCooldown.resolveObservedIdentityForExecutable(spec.Provider, pinned.baseScope, spec.ExecutablePath, pinned.discoveryAccountKeyHash)
-		pinned.hostIdentity, pinned.hasHostIdentity = ws.ReadAntigravityLocalPublicIdentity(spec.Environment)
+		obs, adopted, generation := e.QuotaCooldown.resolveObservedIdentityForExecutable(spec.Provider, pinned.baseScope, spec.ExecutablePath, pinned.discoveryAccountKeyHash)
+		pinned.accountKeyHash, pinned.adoptedEmail, pinned.adoptedIdentityKnown = obs.accountKeyHash, obs.accountEmail, obs.accountIdentityKnown
+		pinned.adoptedIdentity, pinned.quotaGeneration = adopted, generation
+		fileCandidate := spec.AntigravityLoginSource == ws.AntigravityStorageFileStore || spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey
+		pinned.hostIdentity, pinned.hasHostIdentity = ws.ReadAntigravityFileIdentity(spec.Environment, fileCandidate)
 		var hostActiveState ws.AntigravityIdentityLookupState
 		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
 		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
-		pinned.fileWrapper = pinned.usesFileWrapper(spec)
-		if pinned.hostKeychainActive && !pinned.fileWrapper && !pinned.hasHostActiveIdentity &&
-			spec.AntigravityLoginSource == ws.AntigravityStorageFileStore {
+		pinned.hostStoreUnknown = ws.AntigravityHostLoginSource(hostActiveState, pinned.hostKeychainActive) == ""
+		pinned.fileWrapper = !pinned.hostStoreUnknown && pinned.usesFileWrapper(spec)
+		pinned.replacedFileWrapper = pinned.hostKeychainActive && !pinned.fileWrapper &&
+			(spec.AntigravityLoginSource == ws.AntigravityStorageFileStore || obs.wrapper ||
+				spec.AntigravityLoginSource == "" && pinned.hasHostIdentity && pinned.accountKeyHash == pinned.hostIdentity.AccountKeyHash)
+		if pinned.replacedFileWrapper && !pinned.hasHostActiveIdentity {
 			// The executable is now native. Without public Keychain metadata
 			// use its credential scope and suppress the old script's label.
 			pinned.accountKeyHash, pinned.adoptedEmail = "", ""
 			pinned.adoptedIdentity, pinned.adoptedIdentityKnown = false, true
 		}
-		if pinned.fileWrapper && pinned.hasHostIdentity && !pinned.adoptedIdentity && spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey {
+		// A refresh retires observations but keeps login limits. Check the
+		// projected grant even if discovery reported a key or no public ID.
+		if fileCandidate && !pinned.hostStoreUnknown && (pinned.fileWrapper || !pinned.hostKeychainActive) &&
+			pinned.hasHostIdentity && !pinned.adoptedIdentity && (spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey || pinned.accountKeyHash == "") {
 			pinned.accountKeyHash = pinned.hostIdentity.AccountKeyHash
 			pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostIdentity.Email)
 			pinned.adoptedIdentityKnown = true
@@ -311,7 +347,7 @@ func runtimeHomeIdentityMatchesUntouchedHostSeed(
 func (p pinnedOperationIdentity) connectionLogin(spec OperationSpec, apiKey bool) OperationSpec {
 	if apiKey {
 		spec.AntigravityLoginSource = ws.AntigravityStorageAPIKey
-	} else if p.hostKeychainActive && !p.fileWrapper && spec.AntigravityLoginSource == ws.AntigravityStorageFileStore {
+	} else if p.replacedFileWrapper {
 		spec.AntigravityLoginSource = ws.AntigravityStorageKeychain
 		spec.AccountKeyHash, spec.AccountEmail, spec.AccountIdentityKnown = p.accountKeyHash, p.hostActiveIdentity.Email, true
 	} else if spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey {

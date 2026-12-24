@@ -31,6 +31,7 @@ type antigravityShape struct {
 	cwd         string
 	env         string
 	auth        string
+	fileWrapper bool
 	skills      string
 	agentID     string
 	hookDir     string
@@ -72,6 +73,7 @@ func antigravityShapeFor(program string, profile Profile, spec RunSpec, hookDir,
 		cwd:         spec.Dir,
 		env:         strings.Join(antigravityShapeEnv(childEnvironment(profile.Env)), "\x00"),
 		auth:        localworkspace.AntigravityAuthFingerprint(profile.Env),
+		fileWrapper: profile.AntigravityFileWrapper,
 		skills:      profile.ResidentSkillDigest,
 		agentID:     profile.AgentID,
 		hookDir:     hookDir,
@@ -94,7 +96,7 @@ func (s *antigravityShape) differsBase(want *antigravityShape) []string {
 	add(s.execPath != want.execPath, "exec_path")
 	add(s.cwd != want.cwd, "cwd")
 	add(s.env != want.env, "env")
-	add(s.auth != want.auth, "auth")
+	add(s.auth != want.auth || s.fileWrapper != want.fileWrapper, "auth")
 	add(s.skills != want.skills, "skills")
 	add(s.agentID != want.agentID, "agent_id")
 	add(s.hookDir != want.hookDir, "hook_dir")

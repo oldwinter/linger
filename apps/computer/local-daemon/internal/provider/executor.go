@@ -1165,6 +1165,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	backend, err := newBackend(spec.Provider, native.Profile{
 		AntigravityCredential:  pinned.credFingerprint,
+		AntigravityFileWrapper: pinned.fileWrapper,
 		RuntimeVersion:         spec.CodexVersion,
 		Program:                spec.ExecutablePath,
 		ManagedMCPExtension:    e.PiMCPExtension,

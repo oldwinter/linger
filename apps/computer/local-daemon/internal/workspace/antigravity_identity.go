@@ -28,6 +28,18 @@ const (
 	AntigravityIdentityInconclusive
 )
 
+// AntigravityHostLoginSource distinguishes an unavailable store from an
+// active Keychain whose public account metadata is temporarily unavailable.
+func AntigravityHostLoginSource(state AntigravityIdentityLookupState, keychain bool) AntigravityCredentialStorageMode {
+	if keychain {
+		return AntigravityStorageKeychain
+	}
+	if state == AntigravityIdentityInconclusive {
+		return ""
+	}
+	return AntigravityStorageFileStore
+}
+
 // AntigravityAppDataTokenState captures strictly non-secret metadata about
 // `<appDataDir>/antigravity-oauth-token` and the isolated keyring-unavailable
 // marker so callers detect file writes or replacements even when the written
@@ -208,13 +220,17 @@ func readAntigravityPublicIdentityInAppDataDir(appDataDir string, allowOpaqueLeg
 	}
 	defer root.Close()
 	data, name, err := readAntigravityLoginFromRoot(root)
-	if err != nil || len(data) == 0 {
+	if err != nil {
 		return AntigravityPublicIdentity{}, false
 	}
 	// A rotating, unparseable legacy seed alone is a credential change.
 	// Only a unified login or independent evidence of file use warrants
 	// a payload scope in discovery. Runtime homes retain their local scope.
-	if id, ok := ParseAntigravityPublicIdentity(data); ok || (name == antigravityOAuthTokenFile && !allowOpaqueLegacy) {
+	return antigravityFileIdentity(data, name == antigravityUnifiedOAuthTokenFile || allowOpaqueLegacy)
+}
+
+func antigravityFileIdentity(data []byte, allowOpaque bool) (AntigravityPublicIdentity, bool) {
+	if id, ok := ParseAntigravityPublicIdentity(data); ok || !allowOpaque || len(data) == 0 {
 		return id, ok
 	}
 	return AntigravityPublicIdentity{AccountKeyHash: computeAntigravityIdentityHash("", "", "", data)}, true
@@ -498,6 +514,12 @@ func ReadAntigravityEffectivePublicIdentity(runtimeHome string, environment map[
 // account metadata from the user's local antigravity-oauth-token file when
 // present. It never accesses OS Keychain secrets and never retains tokens.
 func ReadAntigravityLocalPublicIdentity(environment map[string]string) (AntigravityPublicIdentity, bool) {
+	return ReadAntigravityFileIdentity(environment, false)
+}
+
+// ReadAntigravityFileIdentity can include opaque grants for local quota checks.
+// An opaque seed alone is insufficient evidence of a public account change.
+func ReadAntigravityFileIdentity(environment map[string]string, allowOpaque bool) (AntigravityPublicIdentity, bool) {
 	sourceDir := AntigravityUserAppDataDir(environment)
 	if sourceDir == "" {
 		return AntigravityPublicIdentity{}, false
@@ -506,7 +528,7 @@ func ReadAntigravityLocalPublicIdentity(environment map[string]string) (Antigrav
 	if err != nil || len(data) == 0 {
 		return AntigravityPublicIdentity{}, false
 	}
-	return ParseAntigravityPublicIdentity(data)
+	return antigravityFileIdentity(data, allowOpaque)
 }
 
 // antigravityTokenSessionDigest returns a one-way SHA-256 digest identifying

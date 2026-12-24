@@ -1370,3 +1370,54 @@ func TestAntigravityPrestartDoesNotKeepUnifiedFileLoginAfterKeychainSwitch(t *te
 		t.Fatal("Keychain inherited a resident holding the previous file login")
 	}
 }
+
+func TestAntigravityResidentChecksSelectedKeyBeforeResume(t *testing.T) {
+	h := newAgyResidentHarness(t, "signed-out", map[string]string{"GEMINI_API_KEY": "fixture"})
+	spec := RunSpec{Dir: h.dir}
+	start := func() Outcome {
+		t.Helper()
+		run, err := h.runtime().Start(t.Context(), "test", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out := drainAgy(t, run)
+		return out
+	}
+	first := start()
+	if first.Status != statusCompleted || !first.AntigravityAPIKey || !ContextHasParkedResident(h.profile.ContextKey) {
+		t.Fatal("expected a parked key session")
+	}
+	before := h.requests()
+	spec.ResumeID = first.SessionID
+	spec.SystemPrompt = "changed"
+	spec.AntigravityQuotaBlocked = func(key bool) bool { return key }
+	if out := start(); out.FailureCode != "rate_limited" {
+		t.Fatalf("unexpected result %s", out.FailureCode)
+	}
+	after := h.requests()
+	for _, m := range []string{"session/resume", "session/new", "session/set_config_option", "session/prompt"} {
+		if len(before[m]) != len(after[m]) {
+			t.Errorf("cooling key sent %s", m)
+		}
+	}
+}
+
+func TestAntigravityResidentRetiresFileWrapper(t *testing.T) {
+	h := newAgyResidentHarness(t, "signed-out", map[string]string{"GEMINI_API_KEY": "fixture"})
+	spec := RunSpec{Dir: h.dir}
+	for _, wrapper := range []bool{true, false} {
+		h.profile.AntigravityFileWrapper = wrapper
+		run, err := h.runtime().Start(t.Context(), "test", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out := drainAgy(t, run)
+		if out.Status != statusCompleted || !out.AntigravityAPIKey || !ContextHasParkedResident(h.profile.ContextKey) {
+			t.Fatalf("expected a parked key session, wrapper=%v", wrapper)
+		}
+		spec.ResumeID = out.SessionID
+	}
+	if len(h.pids()) != 2 {
+		t.Fatal("a native login reused the parked file wrapper")
+	}
+}

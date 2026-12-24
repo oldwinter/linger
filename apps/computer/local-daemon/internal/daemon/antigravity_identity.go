@@ -90,6 +90,7 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 	if !prev.present && !next.present {
 		return antigravityTransition{}
 	}
+	loginChanged := prev.login.source != "" && next.login.source != "" && prev.login != next.login
 	if prev.status != next.status {
 		// A transient diagnostic error is not proof that the account or parked
 		// runtime became unusable. Invalidate only when the failed probe reports
@@ -102,7 +103,8 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 		// change that required invalidation. An error without a version leaves the
 		// last verified version authoritative until recovery reveals a replacement.
 		if prev.status == "error" && next.status == "ready" {
-			return antigravityTransition{changed: prev.version == "" && prev.lastReadyVersion != "" && next.version != "" && prev.lastReadyVersion != next.version}
+			replaced := prev.version == "" && prev.lastReadyVersion != "" && next.version != "" && prev.lastReadyVersion != next.version
+			return antigravityTransition{changed: replaced || loginChanged, loginChanged: loginChanged}
 		}
 		return antigravityTransition{changed: true}
 	}
@@ -115,7 +117,6 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 	versionChanged := prev.version != next.version
 	accountChanged := provider.AntigravityAccountIdentityChanged(prev.accountEmail, prev.accountKeyHash, next.accountEmail, next.accountKeyHash)
 	accountHashChanged := prev.accountKeyHash != next.accountKeyHash
-	loginChanged := prev.login.source != "" && next.login.source != "" && prev.login != next.login
 	return antigravityTransition{
 		changed:            versionChanged || accountChanged || loginChanged,
 		loginChanged:       loginChanged,
@@ -132,11 +133,16 @@ type antigravityReconcileAction struct {
 }
 
 func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, finalizeConfirm bool) antigravityReconcileAction {
-	if next.cached || next.inconclusive {
-		return antigravityReconcileAction{}
-	}
 	prev := d.antigravityState
 	tr := antigravityIdentityTransition(prev, next)
+	if (next.cached || next.inconclusive) && !(next.inconclusive && tr.loginChanged) {
+		return antigravityReconcileAction{}
+	}
+	if next.status == "error" {
+		// Preserve the last verified store across transient errors. Recovery
+		// can reveal a replacement even at the same version and account.
+		next.login = prev.login
+	}
 	if prev.status == "ready" && prev.version != "" {
 		next.lastReadyVersion = prev.version
 	} else {

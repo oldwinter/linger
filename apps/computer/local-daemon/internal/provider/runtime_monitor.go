@@ -825,16 +825,8 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 				diagnostics[index].authProbeDegraded = false
 			}
 		}
-		// Preserve the previously confirmed ready account identity when a fresh
-		// probe succeeded but host identity resolution was transiently
-		// inconclusive (e.g. Keychain or Orca IPC timeout).
-		if !envChanged && sameExecutable && previous.Status == "ready" &&
-			diagnostics[index].Status == "ready" && diagnostics[index].AccountIdentityInconclusive {
-			diagnostics[index].AccountEmail = previous.AccountEmail
-			diagnostics[index].AccountKeyHash = previous.AccountKeyHash
-			diagnostics[index].AccountIdentityKnown = previous.AccountIdentityKnown
-			diagnostics[index].AntigravityLoginSource = previous.AntigravityLoginSource
-			diagnostics[index].AntigravityFileRetry = previous.AntigravityFileRetry
+		if !envChanged && sameExecutable && diagnostics[index].Status == "ready" {
+			diagnostics[index].PreserveInconclusiveIdentity(*previous)
 		}
 		// Keep the last known model list when a non-catalog error (such as an
 		// auth probe timeout during full discovery) fails for the same
@@ -1381,27 +1373,8 @@ func refreshRuntimeAuthenticationScheduled(
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
 			diagnostic.authProbeDegraded = false
-			if outcome.accountIdentityInconclusive {
-				// Transient Keychain or Orca IPC timeout: preserve the
-				// previously confirmed identity on this ready diagnostic.
-				diagnostic.AccountIdentityInconclusive = true
-			} else {
-				email, keyHash, known, inconclusive := resolveRuntimeAccountIdentityState(
-					diagnostic.Type,
-					outcome.accountEmail,
-					outcome.accountKeyHash,
-					outcome.accountIdentityKnown,
-					environment,
-				)
-				if inconclusive {
-					diagnostic.AccountIdentityInconclusive = true
-				} else {
-					diagnostic.AccountIdentityInconclusive = false
-					diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = email, keyHash, known
-					diagnostic.AntigravityLoginSource = outcome.antigravityLoginSource
-					diagnostic.AntigravityFileRetry = outcome.antigravityFileRetry
-				}
-			}
+			diagnostic.applyReadyIdentity(outcome, environment)
+			diagnostic.PreserveInconclusiveIdentity(current.Diagnostics[index])
 		} else {
 			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = "", "", false
 			diagnostic.AntigravityLoginSource = ""

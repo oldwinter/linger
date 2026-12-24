@@ -637,19 +637,18 @@ func (t *QuotaCooldownTracker) matchesAdoptionLineageLocked(target, baseScope, a
 func (t *QuotaCooldownTracker) resolveObservedIdentity(
 	runtime, baseScope, discoveryAccountKeyHash string,
 ) (accountKeyHash, accountEmail string, accountIdentityKnown, adopted bool, generation uint64) {
-	return t.resolveObservedIdentityForExecutable(runtime, baseScope, "", discoveryAccountKeyHash)
+	obs, adopted, generation := t.resolveObservedIdentityForExecutable(runtime, baseScope, "", discoveryAccountKeyHash)
+	return obs.accountKeyHash, obs.accountEmail, obs.accountIdentityKnown, adopted, generation
 }
 
 func (t *QuotaCooldownTracker) resolveObservedIdentityForExecutable(
 	runtime, baseScope, executablePath, discoveryAccountKeyHash string,
-) (accountKeyHash, accountEmail string, accountIdentityKnown, adopted bool, generation uint64) {
+) (observedAccountIdentity, bool, uint64) {
 	discHash := strings.TrimSpace(discoveryAccountKeyHash)
-	if t == nil {
-		return discHash, "", false, false, 0
-	}
+	discovered := observedAccountIdentity{accountKeyHash: discHash}
 	target := strings.ToLower(strings.TrimSpace(runtime))
-	if target == "" {
-		return discHash, "", false, false, 0
+	if t == nil || target == "" {
+		return discovered, false, 0
 	}
 	scope := strings.TrimSpace(baseScope)
 	execPath := strings.TrimSpace(executablePath)
@@ -660,11 +659,11 @@ func (t *QuotaCooldownTracker) resolveObservedIdentityForExecutable(
 		sameExecutable := obs.executablePath == "" || execPath == "" || obs.executablePath == execPath
 		if sameExecutable && (!obs.hasAdoptionLineage || gen == obs.adoptedToGen) {
 			if discHash == obs.supersededDiscoveryHash || discHash == obs.accountKeyHash {
-				return obs.accountKeyHash, obs.accountEmail, obs.accountIdentityKnown, true, gen
+				return obs, true, gen
 			}
 		}
 	}
-	return discHash, "", false, false, gen
+	return discovered, false, gen
 }
 
 func (t *QuotaCooldownTracker) adoptObservedIdentityForExecutableWithWrapperIfGeneration(

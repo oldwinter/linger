@@ -849,3 +849,13 @@ func TestAntigravityInconclusiveRefreshWithoutPublicAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityStoreChangeDoesNotRetainOtherAccount(t *testing.T) {
+	prev := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", ExecutablePath: "agy", AntigravityLoginSource: localworkspace.AntigravityStorageFileStore, AccountEmail: "file@example.com", AccountKeyHash: "file", AccountIdentityKnown: true}
+	inv := runtimeInventory{diagnostics: []provider.RuntimeDiagnostic{prev}}
+	next := provider.RuntimeDiagnostic{Type: prev.Type, Status: prev.Status, ExecutablePath: prev.ExecutablePath, AntigravityLoginSource: localworkspace.AntigravityStorageKeychain, AccountIdentityInconclusive: true}
+	got := inv.preserveInconclusiveIdentities(provider.DiscoveryResult{Diagnostics: []provider.RuntimeDiagnostic{next}}).Diagnostics[0]
+	if got.AntigravityLoginSource != next.AntigravityLoginSource || got.AccountEmail != "" || got.AccountKeyHash != "" || got.AccountIdentityKnown {
+		t.Fatal("a confirmed store inherited another store's account")
+	}
+}

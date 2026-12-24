@@ -1315,6 +1315,11 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		explicitEffortSet := t.proc.explicitEffortSet
 		t.proc.mu.Unlock()
 
+		// A parked key session already identified its login. Avoid a resume
+		// (or replacement session) for a key that cannot send a prompt.
+		if conn.apiKeySelected.Load() && quotaBlocked() {
+			return failed("rate_limited", "Antigravity cooldown is active")
+		}
 		wantPromptHash := antigravityPromptHash(spec.SystemPrompt)
 		if wantPromptHash != currentPromptHash {
 			// Passing an empty mcpServers list keeps the already-attached MCP

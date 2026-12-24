@@ -73,7 +73,8 @@ type Run struct {
 
 // Profile is resolved by trusted Computer composition, never from wire paths.
 type Profile struct {
-	AntigravityCredential string `json:"-"`
+	AntigravityCredential  string `json:"-"`
+	AntigravityFileWrapper bool   `json:"-"`
 	// DSHBridgeNonce holds the parent-side cryptographic handshake nonce embedded
 	// inside the declarative --patch for @lingerx/dsh-bridge. Kept exclusively in
 	// parent memory and never forwarded into subprocess environment variables.

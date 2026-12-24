@@ -682,24 +682,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	observation.authProbeFailureKind = outcome.failureKind
 	if outcome.Status == "ready" {
-		if outcome.accountIdentityInconclusive {
-			observation.AccountIdentityInconclusive = true
-		} else {
-			email, keyHash, known, inconclusive := resolveRuntimeAccountIdentityState(
-				kind,
-				outcome.accountEmail,
-				outcome.accountKeyHash,
-				outcome.accountIdentityKnown,
-				environment,
-			)
-			if inconclusive {
-				observation.AccountIdentityInconclusive = true
-			} else {
-				observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = email, keyHash, known
-				observation.AntigravityLoginSource = outcome.antigravityLoginSource
-				observation.AntigravityFileRetry = outcome.antigravityFileRetry
-			}
-		}
+		observation.applyReadyIdentity(outcome, environment)
 	} else {
 		observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = "", "", false
 		observation.AccountIdentityInconclusive = false

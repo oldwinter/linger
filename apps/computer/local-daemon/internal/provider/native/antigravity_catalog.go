@@ -65,7 +65,7 @@ func antigravityBackgroundSeed(ctx context.Context, env map[string]string, fileW
 	omitLogin := apiKeyFallback
 	if !apiKeyFallback && !fileWrapper {
 		_, state, active := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
-		omitLogin = active || state == localworkspace.AntigravityIdentityInconclusive
+		omitLogin = localworkspace.AntigravityHostLoginSource(state, active) != localworkspace.AntigravityStorageFileStore
 	}
 	return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: omitLogin}
 }
@@ -158,11 +158,12 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		tryFile = keychain && opts.CustomWrapper && localworkspace.ReadAntigravityAppDataTokenState(sourceDir).Exists
 		return tryFile
 	}
-	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, keychain, preferFile)
+	source := localworkspace.AntigravityHostLoginSource(state, keychain)
+	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, source, preferFile)
 	if err == nil && tryFile && ctx.Err() == nil {
 		// Only an explicit ACP authentication challenge warrants a second
 		// empty session in a fresh file-backed home. Never retry a prompt.
-		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, false, nil)
+		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, localworkspace.AntigravityStorageFileStore, nil)
 	}
 	// A key by itself cannot distinguish a file-only wrapper from a forwarder
 	// probed while the host was signed out. Remember which store was rejected.
@@ -171,7 +172,8 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 }
 
 func probeAntigravityLogin(ctx context.Context, inv Invocation, opts AntigravityProbeOptions, env map[string]string,
-	identity localworkspace.AntigravityPublicIdentity, lookupState localworkspace.AntigravityIdentityLookupState, useKeychain bool, preferFile func() bool,
+	identity localworkspace.AntigravityPublicIdentity, lookupState localworkspace.AntigravityIdentityLookupState,
+	source localworkspace.AntigravityCredentialStorageMode, preferFile func() bool,
 ) (AntigravityProbe, error) {
 	result := AntigravityProbe{Stage: "prepare"}
 	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase)
@@ -179,7 +181,7 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 		return result, err
 	}
 	defer release()
-	homeOptions := localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: useKeychain}
+	homeOptions := localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: source != localworkspace.AntigravityStorageFileStore}
 	if err := localworkspace.SeedAntigravityAppDataDirWithOptions(appDataDir, env, homeOptions); err != nil {
 		return result, wrapAntigravityProbePrepareError(err)
 	}
@@ -284,19 +286,22 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			result.AccountIdentityKnown = true
 			return result, nil
 		}
+		if source == "" {
+			// A successful session cannot tell us which store was available.
+			result.AccountIdentityInconclusive = true
+			return result, nil
+		}
 		postRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
 		signal := localworkspace.AntigravityProbeIdentitySignal{
 			TokenModified:             preRunTokenState.ModifiedComparedTo(postRunTokenState),
 			KeyringUnavailableCreated: preRunTokenState.KeyringMarkerCreatedComparedTo(postRunTokenState),
-			CustomWrapper:             opts.CustomWrapper && !useKeychain,
+			CustomWrapper:             opts.CustomWrapper && source == localworkspace.AntigravityStorageFileStore,
 			// Only the second, file-backed attempt runs without a fallback.
 			KeychainRejected: preferFile == nil,
 		}
-		result.LoginSource = localworkspace.AntigravityStorageFileStore
-		if useKeychain && !signal.TokenModified && !signal.KeyringUnavailableCreated {
-			result.LoginSource = localworkspace.AntigravityStorageKeychain
-		}
+		result.LoginSource = source
 		if signal.CustomWrapper || signal.TokenModified || signal.KeyringUnavailableCreated {
+			result.LoginSource = localworkspace.AntigravityStorageFileStore
 			identity, lookupState = localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)
 			// A file-backed handshake without a readable account must not
 			// be backfilled from a different host login during discovery.
