@@ -6,13 +6,15 @@ import {
   Globe02Icon,
   ShuffleIcon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useState } from "react";
 import { Link, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { useTranslation } from "@/i18n/use-translation";
 
-import { estimateLocalTime, formatWorldRadioCityLabel } from "./geo-math";
+import { formatWorldRadioCityLabel } from "./geo-math";
+import { stationClock } from "./station-clock";
+import { StationClockLabel } from "./station-clock-label";
 import {
   initWorldRadioSession,
   roamNextWorldRadioStation,
@@ -48,6 +50,8 @@ export function WorldRadioMiniBarEnhancement({
   const navigate = useNavigate();
   const radio = useWorldRadioState();
   const [clockTick, setClockTick] = useState(() => new Date());
+  const cityId = useId();
+  const clockId = useId();
 
   useEffect(() => {
     initWorldRadioSession({
@@ -78,7 +82,9 @@ export function WorldRadioMiniBarEnhancement({
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
-  const localClock = station ? estimateLocalTime(station.lon, clockTick) : null;
+  const localClock = station
+    ? stationClock(station, clockTick, language)
+    : null;
   const encodedTenant = encodeURIComponent(tenantId);
   const networkHref = `/t/${encodedTenant}/settings/system?tab=network`;
   const stageHref = `/t/${encodedTenant}/radio?break=5`;
@@ -99,6 +105,7 @@ export function WorldRadioMiniBarEnhancement({
 
       {station && radio.sourceMode === "world-radio" ? (
         <button
+          aria-describedby={localClock ? `${cityId} ${clockId}` : cityId}
           aria-expanded={radio.popoverOpen}
           aria-label={t(m.openPopoverLabel)}
           className="wr-minibar-station-btn"
@@ -107,13 +114,13 @@ export function WorldRadioMiniBarEnhancement({
           type="button"
         >
           <span className="wr-iso-keycap">{station.countryCode}</span>
-          <span className="wr-minibar-city">
+          <span className="wr-minibar-city" id={cityId}>
             {formatWorldRadioCityLabel(station, language)}
           </span>
           {localClock ? (
             <span className="wr-minibar-clock">
               {"\u00b7 "}
-              {localClock.hhmm}
+              <StationClockLabel clock={localClock} id={clockId} />
             </span>
           ) : null}
           <span className="wr-minibar-icy">

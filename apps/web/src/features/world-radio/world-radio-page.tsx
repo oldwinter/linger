@@ -58,11 +58,12 @@ import { formatAiTuneChipLabel } from "./ai-tuner-labels";
 import {
   classifyWmoWeatherCode,
   computeSolarPhase,
-  estimateLocalTime,
   formatCoordinates,
   formatCountryName,
   formatWorldRadioCityLabel,
 } from "./geo-math";
+import { stationClock } from "./station-clock";
+import { StationClockLabel } from "./station-clock-label";
 import {
   applyWorldRadioAiTunePrompt,
   clearWorldRadioAiTune,
@@ -687,7 +688,7 @@ export function WorldRadioPage({
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
   const localClock = station
-    ? estimateLocalTime(station.lon, minuteDate)
+    ? stationClock(station, minuteDate, language)
     : null;
   const solarPhase = station
     ? computeSolarPhase(station.lat, station.lon, minuteDate)
@@ -1343,7 +1344,7 @@ export function WorldRadioPage({
                       }}
                     >
                       <Icon icon={solarIcon(solarPhase)} size={12} />
-                      <span>{localClock.hhmm}</span>
+                      <StationClockLabel clock={localClock} />
                     </span>
                   ) : null}
                 </div>

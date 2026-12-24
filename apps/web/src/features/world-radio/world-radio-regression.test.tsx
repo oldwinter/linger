@@ -58,12 +58,56 @@ import {
   type WorldRadioAudioEngineStatus,
 } from "./world-radio-audio-engine";
 import { WorldRadioGlobe } from "./world-radio-globe";
+import { WorldRadioMiniBarEnhancement } from "./world-radio-mini-bar-strip";
 import { WorldRadioPage } from "./world-radio-page";
 import { WorldRadioPopover } from "./world-radio-popover";
 import {
   formatWorldRadioPostcardCopy,
   renderWorldRadioPostcard,
 } from "./world-radio-postcard";
+
+function capturePostcard() {
+  const draws: { text: string; y: number }[] = [];
+  const fakeCtx = {
+    save: vi.fn(),
+    restore: vi.fn(),
+    scale: vi.fn(),
+    translate: vi.fn(),
+    rotate: vi.fn(),
+    beginPath: vi.fn(),
+    closePath: vi.fn(),
+    arc: vi.fn(),
+    moveTo: vi.fn(),
+    lineTo: vi.fn(),
+    stroke: vi.fn(),
+    fill: vi.fn(),
+    clip: vi.fn(),
+    fillRect: vi.fn(),
+    strokeRect: vi.fn(),
+    createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+    createPattern: vi.fn(() => null),
+    createImageData: vi.fn((w: number, h: number) => ({
+      data: new Uint8ClampedArray(w * h * 4),
+    })),
+    putImageData: vi.fn(),
+    measureText: vi.fn((txt: string) => ({ width: txt.length * 8 })),
+    fillText: vi.fn((text: string, _x: number, y: number) => {
+      draws.push({ text, y });
+    }),
+    font: "",
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    textAlign: "left",
+    textBaseline: "alphabetic",
+  };
+
+  const canvas = document.createElement("canvas");
+  vi.spyOn(canvas, "getContext").mockReturnValue(
+    fakeCtx as unknown as CanvasRenderingContext2D,
+  );
+  return { canvas, draws };
+}
 
 function makeTestStation(
   id: string,
@@ -217,6 +261,105 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     setWorldRadioFetchForTest(null);
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   });
+
+  it.each([
+    ["zh-CN", true, "Canberra ACT", "11:32", "11:32"],
+    ["en", false, "Canberra ACT", "11:32", "11:32"],
+    ["en", true, "Australia", "≈10:32", "Estimated time 10:32"],
+    [
+      "zh-CN",
+      false,
+      "New South Wales",
+      "≈10:32",
+      "\u4f30\u7b97\u65f6\u95f4 10:32",
+    ],
+    ["en", true, "Custom", "", ""],
+  ] as const)(
+    "shares the station clock across %s surfaces (embedded=%s, %s)",
+    async (language, embedded, city, time, label) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-24T00:32:08Z"));
+      await setLanguage(language);
+      setWorldRadioFetchForTest(async (url) =>
+        url === "/world-radio/catalog.v1.json.gz"
+          ? new Response(null, { status: 404 })
+          : Response.json({
+              version: 1,
+              tables: {
+                countries: ["AU"],
+                cities: [city],
+                tags: [],
+                languages: [],
+                codecs: ["MP3"],
+              },
+              columns: {
+                id: ["test-act"],
+                name: ["TrustFM"],
+                url: ["https://example.invalid/radio"],
+                cc: [0],
+                city: [0],
+                lat: [city === "Custom" ? 0 : -35.28],
+                lon: [city === "Custom" ? 0 : 149.13],
+                langs: [[]],
+                tags: [[]],
+                codec: [0],
+                bitrate: [128],
+                httpsReady: [1],
+              },
+            }),
+      );
+      const synced: WorldRadioDesktopState[] = [];
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        worldRadio: {
+          syncState: (payload: WorldRadioDesktopState) => synced.push(payload),
+        },
+      };
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
+            <MemoryRouter>
+              <WorldRadioPage embedded={embedded} tenantId="demo" />
+              <WorldRadioMiniBarEnhancement tenantId="demo" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      const stage = screen.getByTestId("world-radio-stage");
+      expect(
+        await within(stage).findByRole("heading", { name: city }),
+      ).toBeVisible();
+      const bar = screen.getByTestId("world-radio-minibar-station");
+      expect(bar).toHaveAccessibleDescription(
+        label ? `${city} ${label}` : city,
+      );
+      fireEvent.click(bar);
+      const popover = await screen.findByTestId("world-radio-popover");
+      for (const surface of [stage, bar, popover]) {
+        if (time) {
+          expect(within(surface).getByText(time)).toBeVisible();
+          if (label !== time)
+            expect(within(surface).getByText(label)).toBeInTheDocument();
+        } else expect(surface).not.toHaveTextContent(/\d{2}:\d{2}/u);
+      }
+      // The solar icon belongs to the reading. A missing location has neither.
+      for (const icon of [
+        stage.querySelector(".wr-masthead-city-row .wr-mono-meta svg"),
+        popover.querySelector(
+          ".wr-popover-body > .wr-popover-meta-row .wr-mono-meta svg",
+        ),
+      ]) {
+        expect(Boolean(icon)).toBe(Boolean(time));
+      }
+      syncWorldRadioDesktopSnapshot(getWorldRadioState());
+      // The HUD pill has room for the compact reading, including the estimate sign.
+      expect(synced.at(-1)?.localTime).toBe(time);
+      expect(getWorldRadioState().playbackStatus).toBe("off");
+    },
+  );
 
   it("never calls engine.pause() from superseded tune generations during 90ms rapid switches (#1128)", async () => {
     vi.useFakeTimers();
@@ -790,6 +933,52 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     expect(screen.queryByTestId("world-radio-popover")).toBeNull();
   });
 
+  it.each(["landscape", "portrait"] as const)(
+    "keeps %s postcard times, dates and telemetry together",
+    async (format) => {
+      const { canvas, draws } = capturePostcard();
+      const station = {
+        ...makeTestStation("act", "Sample FM", "AU"),
+        city: "Canberra ACT",
+        lat: -35.28,
+        lon: 149.13,
+      };
+      for (const [place, time, stamp] of [
+        [station, "00:32", "2026.12.25"],
+        [{ ...station, city: "Australia" }, "≈23:32", null],
+        [
+          { ...station, city: "Custom", custom: true, lat: 0, lon: 0 },
+          null,
+          null,
+        ],
+      ] as const) {
+        draws.length = 0;
+        await renderWorldRadioPostcard(canvas, {
+          station: place,
+          format,
+          theme: "porcelain-ink",
+          locale: "en",
+          exploredCountriesCount: 1,
+          now: new Date("2026-12-24T13:32:00Z"),
+        });
+        const clock = draws.find(({ text }) =>
+          /^(?:≈)?\d{2}:\d{2}$/u.test(text),
+        );
+        expect(clock?.text ?? null).toBe(time);
+        const all = draws.map(({ text }) => text).join("");
+        if (stamp) expect(all).toContain(stamp);
+        else expect(all).not.toMatch(/\d{4}\.\d{2}\.\d{2}/u);
+        const telemetry = draws.find(({ text }) => text.includes("kbps"))!;
+        if (clock) expect(telemetry.y).toBeGreaterThan(clock.y);
+        else
+          expect(telemetry.y).toBeLessThan(format === "landscape" ? 386 : 1172);
+        expect(canvas.getAttribute("aria-description")).toBe(
+          time === "≈23:32" ? "Estimated time 23:32" : time,
+        );
+      }
+    },
+  );
+
   it("localizes travel postcard canvas text and Desktop HUD weather/recall/bitrate payloads (#1127)", async () => {
     // 1. Travel postcard copy & English singular/plural grammar
     const enSingle = formatWorldRadioPostcardCopy("en", 1, "2026.12.14");
@@ -810,46 +999,7 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
       "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2\u56fe\u96c6",
     );
 
-    // Capture Canvas2D fillText calls during zh-CN postcard rendering.
-    const drawnTexts: string[] = [];
-    const fakeCtx = {
-      save: vi.fn(),
-      restore: vi.fn(),
-      scale: vi.fn(),
-      translate: vi.fn(),
-      rotate: vi.fn(),
-      beginPath: vi.fn(),
-      closePath: vi.fn(),
-      arc: vi.fn(),
-      moveTo: vi.fn(),
-      lineTo: vi.fn(),
-      stroke: vi.fn(),
-      fill: vi.fn(),
-      clip: vi.fn(),
-      fillRect: vi.fn(),
-      strokeRect: vi.fn(),
-      createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
-      createPattern: vi.fn(() => null),
-      createImageData: vi.fn((w: number, h: number) => ({
-        data: new Uint8ClampedArray(w * h * 4),
-      })),
-      putImageData: vi.fn(),
-      measureText: vi.fn((txt: string) => ({ width: txt.length * 8 })),
-      fillText: vi.fn((txt: string) => {
-        drawnTexts.push(String(txt));
-      }),
-      font: "",
-      fillStyle: "",
-      strokeStyle: "",
-      lineWidth: 1,
-      textAlign: "left",
-      textBaseline: "alphabetic",
-    };
-
-    const canvas = document.createElement("canvas");
-    vi.spyOn(canvas, "getContext").mockReturnValue(
-      fakeCtx as unknown as CanvasRenderingContext2D,
-    );
+    const { canvas, draws } = capturePostcard();
 
     await renderWorldRadioPostcard(canvas, {
       station: FALLBACK_SEED_STATIONS[0]!,
@@ -861,7 +1011,9 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
       now: new Date("2026-12-14T12:00:00Z"),
     });
 
+    const drawnTexts = draws.map(({ text }) => text);
     const combined = drawnTexts.join("");
+    expect(drawnTexts).toContain("21:00");
     expect(combined).toContain("\u8fdc\u65b9\u7535\u6ce2\u90ae\u6233");
     expect(combined).toContain(
       "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2\u56fe\u96c6",

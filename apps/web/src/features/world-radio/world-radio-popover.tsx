@@ -35,11 +35,12 @@ import { useTranslation } from "@/i18n/use-translation";
 import {
   classifyWmoWeatherCode,
   computeSolarPhase,
-  estimateLocalTime,
   formatCountryName,
   formatLanguageName,
   formatWorldRadioCityLabel,
 } from "./geo-math";
+import { stationClock } from "./station-clock";
+import { StationClockLabel } from "./station-clock-label";
 import {
   applyWorldRadioAiTunePrompt,
   clearWorldRadioAiTune,
@@ -159,7 +160,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
-  const localClock = station ? estimateLocalTime(station.lon, nowTick) : null;
+  const localClock = station ? stationClock(station, nowTick, language) : null;
   const solarPhase = station
     ? computeSolarPhase(station.lat, station.lon, nowTick)
     : "day";
@@ -338,7 +339,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
                   }}
                 >
                   <Icon icon={solarPhaseIcon(solarPhase)} size={12} />
-                  <span>{localClock.hhmm}</span>
+                  <StationClockLabel clock={localClock} />
                 </span>
               ) : null}
               {showSecondaryCountry ? (
