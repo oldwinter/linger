@@ -1,22 +1,3 @@
-/* Only the initial entry owns this scan. Lazy sheets reference globals.css
-   for the same theme and utilities without inheriting these sources. */
-@import "./globals.css";
-@source "../**/*.{ts,tsx}";
-@source not "../features/world-radio";
-/* Keep shared TypeScript tokens (including the Atlas SVG stroke colors)
-   and Live Studio's raw palette references in the initial theme. */
-@source "./live-studio.css";
-@source not "../features/local-models/**/*.tsx";
-@source not "../features/evolution-atlas/**/*.tsx";
-@source not "../features/library/**/*.tsx";
-@source not "../features/memory/**/*.tsx";
-@source "../../index.html";
-@source not "../**/*.test.*";
-@source not "../**/*.spec.*";
-@source not "../**/*.tear.*";
-@source not "../**/*.messages.ts";
-@source not "../test";
-
 /* Town design system: semantic tokens are bare HSL triplets consumed as
    hsl(var(--town-x) / alpha); every --app-* role below derives from them. */
 :root {

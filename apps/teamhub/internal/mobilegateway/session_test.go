@@ -694,6 +694,14 @@ func TestPendingSessionApprovedBeforeDeadlineStaysOpen(t *testing.T) {
 	if phone.hello.Type != "pending" {
 		t.Fatalf("hello = %+v, want pending", phone.hello)
 	}
+	// The welcome can arrive before the gateway tracks the session. A pong
+	// proves its read loop and pending timer are running before approval.
+	phone.write(frameControl, controlStream, []byte(`{"type":"ping"}`))
+	pong := phone.next()
+	var reply controlMessage
+	if pong.kind != frameControl || json.Unmarshal(pong.payload, &reply) != nil || reply.Type != "pong" {
+		t.Fatalf("pending ping answered %v %s", pong.kind, pong.payload)
+	}
 	g.Approve("phone_1", []byte("digest-1"))
 	control := phone.next()
 	if control.kind != frameControl || !strings.Contains(string(control.payload), `"approved"`) {

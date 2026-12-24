@@ -1,13 +1,4 @@
 /* Lazy-loaded library, workspace file list, and meetings styles. */
-@import "tailwindcss/utilities.css" layer(utilities) source(none);
-@reference "./globals.css";
-@source "../features/library/**/*.tsx";
-@source "../features/memory/**/*.tsx";
-@source "../features/local-models/**/*.tsx";
-@source "../features/evolution-atlas/**/*.tsx";
-@source not "../**/*.test.*";
-@source not "../**/*.spec.*";
-@source not "../**/*.tear.*";
 
 .workspace-file-browser {
   /* Centered column with side gutters, like the Town Library. */

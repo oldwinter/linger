@@ -15,7 +15,7 @@ import { preloadFullPageRouteErrorView } from "@/app/route-error-content";
 // by Tailwind without rewriting the relative font URLs.
 import "@fontsource-variable/geist";
 import "@fontsource-variable/roboto-slab";
-import "@/app/visual-theme.css";
+import "@/app/globals.css";
 import { loadHanFont } from "@/app/han-font";
 import { installVitePreloadRecovery } from "@/app/vite-preload-recovery";
 import { DesktopConnectorReturn } from "@/features/apps/desktop-connector-return";

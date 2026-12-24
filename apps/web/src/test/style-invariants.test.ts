@@ -163,7 +163,7 @@ function findUnpaddedTitledModalDialogs(
 }
 
 describe("web style and bundle invariants", () => {
-  it("compiles the metrics popover and palette before lazy feature styles load", async () => {
+  it("keeps the metrics popover, palette and responsive utilities in the initial stylesheet", async () => {
     const config = await resolveConfig(
       { configFile: false, root: path.dirname(webSrcRoot) },
       "build",
@@ -174,8 +174,7 @@ describe("web style and bundle invariants", () => {
       return (await preprocessCSS(readFileSync(file, "utf8"), file, config))
         .code;
     };
-    const initial = await compile("visual-theme.css");
-    const lazy = await compile("library-surface.css");
+    const initial = await compile("globals.css");
     expect(initial).toContain("width: min(304px, calc(100vw - 24px))");
     for (const [property, token] of [
       ["border-radius", "radius"],
@@ -195,13 +194,20 @@ describe("web style and bundle invariants", () => {
     ]) {
       expect(initial).toContain(`--color-${color}-500:`);
     }
-    expect(lazy).not.toMatch(/:root\s*,\s*:host|@layer theme/u);
-    expect(lazy).toContain("@layer utilities {");
-    expect(lazy).toMatch(
+    expect(initial).toContain("@layer utilities {");
+    expect(initial).toMatch(
       /\.bg-app-surface\s*\{\s*background-color: var\(--app-surface\)/u,
     );
-    expect(lazy).toMatch(/\.rounded-lg\s*\{\s*border-radius: 8px/u);
-    expect(lazy).not.toContain("width: min(304px, calc(100vw - 24px))");
+    expect(initial).toMatch(/\.rounded-lg\s*\{\s*border-radius: 8px/u);
+    // A second copy of .fixed or .absolute can override these desktop
+    // breakpoints and put the navigation or details pane over the workspace.
+    expect(initial).toContain(".md\\:relative");
+    expect(initial).toContain(".lg\\:static");
+    for (const name of ["library-surface.css", "room-chat-surface.css"]) {
+      const lazy = await compile(name);
+      expect(lazy).not.toMatch(/:root\s*,\s*:host|@layer (theme|utilities)/u);
+      expect(lazy).not.toMatch(/\.(fixed|absolute)\s*\{/u);
+    }
   });
 
   const allFiles = walkFiles(webSrcRoot).sort();

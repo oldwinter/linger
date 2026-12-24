@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import {
   ArrowRight01Icon,
   ArrowUp01Icon,
