@@ -110,7 +110,7 @@ func antigravityObservationCached(diagnostics []provider.RuntimeDiagnostic) bool
 
 // preserveInconclusiveIdentities preserves the previously confirmed ready
 // account identity when a direct discovery call (such as model-source or
-// runtime-setup refresh) completes with Status="ready" but an inconclusive
+// runtime-setup refresh) completes with an inconclusive
 // host identity lookup, preventing empty identity fields from wiping Daemon
 // state, ProviderCatalog, or published Gateway diagnostics.
 func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.DiscoveryResult) provider.DiscoveryResult {
@@ -119,7 +119,7 @@ func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.Discover
 	}
 	hasInconclusive := false
 	for _, diagnostic := range next.Diagnostics {
-		if diagnostic.Status == "ready" && diagnostic.AccountIdentityInconclusive {
+		if diagnostic.AccountIdentityInconclusive {
 			hasInconclusive = true
 			break
 		}
@@ -138,7 +138,7 @@ func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.Discover
 	copy(diagnostics, next.Diagnostics)
 	for idx := range diagnostics {
 		diag := &diagnostics[idx]
-		if diag.Status != "ready" || !diag.AccountIdentityInconclusive {
+		if !diag.AccountIdentityInconclusive {
 			continue
 		}
 		if diag.Type == "antigravity" {

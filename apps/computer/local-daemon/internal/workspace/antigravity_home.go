@@ -123,9 +123,15 @@ func AntigravityACPLogPath(runtimeHome string) string {
 	return filepath.Join(runtimeHome, "acp.log")
 }
 
+// ErrAntigravityLoginUnavailable indicates a transient, unverified login store.
+var ErrAntigravityLoginUnavailable = errors.New("Antigravity login could not be verified")
+
 // AntigravityRuntimeHomeOptions configures Antigravity Runtime home token
 // reconciliation behavior.
 type AntigravityRuntimeHomeOptions struct {
+	// PreserveLogin protects existing authorization during a store outage.
+	// A fresh home can only be seeded from the previously confirmed account.
+	PreserveLogin bool
 	// UseHostKeychain pins the native CLI to the same credential store used
 	// for quota attribution. A leftover file can belong to a previous login.
 	UseHostKeychain bool
@@ -254,11 +260,24 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	}
 
 	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
+	retain := false
+	if options.PreserveLogin {
+		for _, name := range []string{antigravityOAuthTokenFile, antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthSessionFile} {
+			info, err := homeRoot.Lstat(filepath.Join(appDataRel, name))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil || !info.Mode().IsRegular() {
+				return nil, ErrAntigravityLoginUnavailable
+			}
+			retain = true
+		}
+	}
 	if options.UseHostKeychain {
 		// A native binary can replace a script at the same path. Its old
 		// wrapper identity must not keep an isolated file login alive.
 		options.AdoptedAccountKeyHash = ""
-	} else {
+	} else if !retain {
 		tokenSource, err = readAntigravitySeedFileFromRoot(sourceRoot, antigravityOAuthTokenFile)
 		if err != nil {
 			return nil, err
@@ -270,6 +289,9 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 		unifiedSessionSource, err = readAntigravitySeedFileFromRoot(sourceRoot, antigravityUnifiedOAuthSessionFile)
 		if err != nil {
 			return nil, err
+		}
+		if options.PreserveLogin && !options.matchesConfirmedLogin(tokenSource, unifiedTokenSource) {
+			return nil, ErrAntigravityLoginUnavailable
 		}
 	}
 	settingsSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravitySettingsFile)
@@ -294,20 +316,24 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 		return nil
 	}
 
-	if err := reconcileAntigravityToken(homeRoot, appDataRel, tokenSource, options.ExpectedAccountKeyHash, options.AdoptedAccountKeyHash, retireOnce); err != nil {
-		return nil, err
-	}
-	if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthTokenFile, unifiedTokenSource, options.UseHostKeychain, retireOnce); err != nil {
-		return nil, err
-	}
-	if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthSessionFile, unifiedSessionSource, options.UseHostKeychain, retireOnce); err != nil {
-		return nil, err
+	if !retain {
+		if err := reconcileAntigravityToken(homeRoot, appDataRel, tokenSource, options.ExpectedAccountKeyHash, options.AdoptedAccountKeyHash, retireOnce); err != nil {
+			return nil, err
+		}
+		if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthTokenFile, unifiedTokenSource, options.UseHostKeychain, retireOnce); err != nil {
+			return nil, err
+		}
+		if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthSessionFile, unifiedSessionSource, options.UseHostKeychain, retireOnce); err != nil {
+			return nil, err
+		}
 	}
 	if err := reconcileAntigravitySettings(homeRoot, appDataRel, settingsSource, retireOnce); err != nil {
 		return nil, err
 	}
-	if err := reconcileAntigravityKeyringUnavailable(homeRoot, appDataDir, appDataRel, keyringMarkerPresent, isolatedHome, retireOnce); err != nil {
-		return nil, err
+	if !retain {
+		if err := reconcileAntigravityKeyringUnavailable(homeRoot, appDataDir, appDataRel, keyringMarkerPresent, isolatedHome, retireOnce); err != nil {
+			return nil, err
+		}
 	}
 	if err := ensureAntigravityInstallationID(homeRoot, appDataRel); err != nil {
 		return nil, err
@@ -382,6 +408,14 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 	return SeedAntigravityAppDataDirWithOptions(appDataDir, environment, AntigravityRuntimeHomeOptions{})
 }
 
+func (options AntigravityRuntimeHomeOptions) matchesConfirmedLogin(legacy, unified []byte) bool {
+	if legacy == nil {
+		legacy = unified
+	}
+	id, ok := antigravityFileIdentity(legacy, true)
+	return ok && id.AccountKeyHash != "" && id.AccountKeyHash == options.ExpectedAccountKeyHash
+}
+
 // SeedAntigravityAppDataDirWithOptions seeds a fresh probe directory using
 // the same credential store as the corresponding operation.
 func SeedAntigravityAppDataDirWithOptions(appDataDir string, environment map[string]string, options AntigravityRuntimeHomeOptions) error {
@@ -390,6 +424,9 @@ func SeedAntigravityAppDataDirWithOptions(appDataDir string, environment map[str
 	}
 	sourceDir := AntigravityUserAppDataDir(environment)
 	if sourceDir == "" {
+		if options.PreserveLogin {
+			return ErrAntigravityLoginUnavailable
+		}
 		return nil
 	}
 	if sourceInfo, statErr := os.Stat(sourceDir); statErr == nil {
@@ -409,6 +446,8 @@ func SeedAntigravityAppDataDirWithOptions(appDataDir string, environment map[str
 			}
 		}
 	}
+	// The first present token is the effective login, as in readAntigravityLoginFromRoot.
+	verified := !options.PreserveLogin
 	for _, name := range antigravitySeedFiles {
 		if options.UseHostKeychain && name != antigravitySettingsFile {
 			continue
@@ -420,12 +459,21 @@ func SeedAntigravityAppDataDirWithOptions(appDataDir string, environment map[str
 		if data == nil {
 			continue
 		}
+		if !verified {
+			if (name != antigravityOAuthTokenFile && name != antigravityUnifiedOAuthTokenFile) || !options.matchesConfirmedLogin(data, nil) {
+				return ErrAntigravityLoginUnavailable
+			}
+			verified = true
+		}
 		if name == antigravitySettingsFile {
 			data = sanitizeAntigravitySettings(data)
 		}
 		if err := privatefs.WriteFile(filepath.Join(appDataDir, name), data, true); err != nil {
 			return wrapRuntimeHomeUnwritable("write Antigravity seed file "+name, err)
 		}
+	}
+	if !verified {
+		return ErrAntigravityLoginUnavailable
 	}
 	keyringMarkerPresent, err := checkAntigravityKeyringUnavailableMarkerInRoot(sourceRoot)
 	if err != nil {

@@ -757,3 +757,24 @@ func TestAntigravityStoreAcrossTransientFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityStoreRecovery(t *testing.T) {
+	for _, status := range []string{"ready", "authentication_required"} {
+		t.Run(status, func(t *testing.T) {
+			calls := 0
+			d := &Daemon{now: time.Now, antigravityRefresh: func() { calls++ }}
+			diag := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", Version: "1", ExecutableOverride: "~/.local/bin/forwarder", AntigravityLoginSource: localworkspace.AntigravityStorageKeychain, AccountIdentityInconclusive: true, AccountObservationCached: true}
+			d.antigravityState = normalizeAntigravityIdentityState(true, status, "1", "", "", diag.ExecutableOverride)
+			d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{diag})
+			if d.antigravityState.login.source != diag.AntigravityLoginSource || d.antigravityState.usesFileWrapper() {
+				t.Error("lost confirmed store")
+			}
+			snapshot := provider.AntigravityStatusSnapshot{CurrentAccount: provider.AntigravityCurrentAccountInfo{Present: true, Email: "recovered@example.com", Subject: "recovered"}}
+			first := d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
+			coalesced := d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
+			if !first || !coalesced || calls != 1 {
+				t.Errorf("refresh requests=%d, want 1", calls)
+			}
+		})
+	}
+}

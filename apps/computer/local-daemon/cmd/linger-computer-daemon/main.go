@@ -1081,8 +1081,13 @@ func run(args []string) (resultErr error) {
 			RuntimeHomeRoot:     filepath.Join(computer.StateDirectory, "runtime-homes"),
 			Lookup: func(ctx context.Context, runtimeType string) (provider.ModelInvokeRuntime, bool, error) {
 				installed, ok, err := providerCatalog.Lookup(ctx, runtimeType)
+				var fileAccount string
+				if installed.AntigravityLoginSource == localworkspace.AntigravityStorageFileStore {
+					fileAccount = installed.AccountKeyHash
+				}
 				return provider.ModelInvokeRuntime{
-					ExecutablePath: installed.ExecutablePath, Environment: installed.Environment, Version: installed.Version,
+					AntigravityFileAccount: fileAccount,
+					ExecutablePath:         installed.ExecutablePath, Environment: installed.Environment, Version: installed.Version,
 					AntigravityFileWrapper: installed.AntigravityLoginSource.UsesFileWrapper(installed.AntigravityFileRetry, installed.ExecutablePath, installed.ExecutableOverride),
 					DefaultModel:           installed.DefaultModel, Models: installed.Models,
 				}, ok, err

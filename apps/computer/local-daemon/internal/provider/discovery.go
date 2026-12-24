@@ -682,10 +682,10 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	observation.authProbeFailureKind = outcome.failureKind
 	if outcome.Status == "ready" {
-		observation.applyReadyIdentity(outcome, environment)
+		observation.applyReadyIdentity(outcome)
 	} else {
 		observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = "", "", false
-		observation.AccountIdentityInconclusive = false
+		observation.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}
 	// Catalogs use live protocol exchanges. Preserve a failed protocol/auth

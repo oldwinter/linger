@@ -61,13 +61,15 @@ func PrepareAntigravityProtocolProbe(tempBase string) ([]string, func(), error) 
 	return args, release, err
 }
 
-func antigravityBackgroundSeed(ctx context.Context, env map[string]string, fileWrapper, apiKeyFallback bool) *localworkspace.AntigravityRuntimeHomeOptions {
-	omitLogin := apiKeyFallback
-	if !apiKeyFallback && !fileWrapper {
-		_, state, active := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
-		omitLogin = localworkspace.AntigravityHostLoginSource(state, active) != localworkspace.AntigravityStorageFileStore
+func antigravityBackgroundSeed(ctx context.Context, env map[string]string, fileWrapper, apiKeyFallback bool, fileAccount string) *localworkspace.AntigravityRuntimeHomeOptions {
+	if apiKeyFallback {
+		return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: true}
 	}
-	return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: omitLogin}
+	_, state, active := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	if localworkspace.AntigravityHostLoginSource(state, active) == "" {
+		return &localworkspace.AntigravityRuntimeHomeOptions{PreserveLogin: true, ExpectedAccountKeyHash: fileAccount}
+	}
+	return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: active && !fileWrapper}
 }
 
 func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seed *localworkspace.AntigravityRuntimeHomeOptions) (string, string, error) {
@@ -153,21 +155,29 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 	// A script can simply forward to agy. First ask for an empty session
 	// without exposing a stale file login to a Keychain-capable process.
 	identity, state, keychain := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	source := localworkspace.AntigravityHostLoginSource(state, keychain)
+	if source == "" {
+		// The initial session, catalog retry and context-window sessions
+		// must all remain inconclusive rather than selecting another login.
+		for name := range env {
+			if slices.Contains(antigravityAPIKeyEnv, strings.ToUpper(name)) {
+				delete(env, name)
+			}
+		}
+		inv = inv.WithEnvironment(env)
+	}
 	tryFile := false
 	preferFile := func() bool {
 		tryFile = keychain && opts.CustomWrapper && localworkspace.ReadAntigravityAppDataTokenState(sourceDir).Exists
 		return tryFile
 	}
-	source := localworkspace.AntigravityHostLoginSource(state, keychain)
 	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, source, preferFile)
 	if err == nil && tryFile && ctx.Err() == nil {
 		// Only an explicit ACP authentication challenge warrants a second
 		// empty session in a fresh file-backed home. Never retry a prompt.
 		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, localworkspace.AntigravityStorageFileStore, nil)
+		result.FileRetry = result.LoginSource == localworkspace.AntigravityStorageAPIKey
 	}
-	// A key by itself cannot distinguish a file-only wrapper from a forwarder
-	// probed while the host was signed out. Remember which store was rejected.
-	result.FileRetry = keychain && opts.CustomWrapper && result.LoginSource == localworkspace.AntigravityStorageAPIKey
 	return result, err
 }
 
@@ -209,6 +219,12 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 				return conn.call(ctx, "session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
 			})
 			if acpNeedsAuth(err) {
+				// We deliberately withheld files when the Keychain lookup
+				// failed. A challenge in that empty home cannot prove logout.
+				if source == "" {
+					result.AccountIdentityInconclusive = true
+					return acpSession{}, false, localworkspace.ErrAntigravityLoginUnavailable
+				}
 				return acpSession{}, true, nil
 			}
 			if err != nil {

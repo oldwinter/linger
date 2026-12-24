@@ -117,7 +117,8 @@ const claudeWorkspaceTools = "Read,Write,Edit,Glob,Grep"
 
 // ModelInvokeRuntime is an installed Runtime a model call runs.
 type ModelInvokeRuntime struct {
-	AntigravityFileWrapper bool `json:"-"`
+	AntigravityFileWrapper bool   `json:"-"`
+	AntigravityFileAccount string `json:"-"`
 	ExecutablePath         string
 	Environment            map[string]string
 	Version                string

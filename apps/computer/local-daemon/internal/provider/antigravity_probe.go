@@ -64,10 +64,11 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 			message = "Antigravity authentication check timed out"
 		}
 		return runtimeProbeOutcome{
-			Status:   "error",
-			Code:     "RUNTIME_DIAGNOSTIC_FAILED",
-			Message:  message,
-			timedOut: timedOut,
+			Status:                      "error",
+			Code:                        "RUNTIME_DIAGNOSTIC_FAILED",
+			Message:                     message,
+			timedOut:                    timedOut,
+			accountIdentityInconclusive: probe.AccountIdentityInconclusive,
 		}
 	}
 	if skipModelCatalog {

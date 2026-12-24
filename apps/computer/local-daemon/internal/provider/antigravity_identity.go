@@ -50,6 +50,9 @@ func prepareAntigravityOperationHome(
 	if expected == "" {
 		expected = strings.TrimSpace(spec.AccountKeyHash)
 	}
+	if pinned.hostStoreUnknown && spec.AntigravityLoginSource != ws.AntigravityStorageFileStore {
+		return nil, ws.ErrAntigravityLoginUnavailable
+	}
 	return ws.PrepareAntigravityRuntimeHomeWithOptions(
 		ctx,
 		runtimeHomeRoot,
@@ -65,7 +68,8 @@ func prepareAntigravityOperationHome(
 		ws.AntigravityRuntimeHomeOptions{
 			ExpectedAccountKeyHash: expected,
 			AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
-			UseHostKeychain:        pinned.hostStoreUnknown || pinned.hostKeychainActive && !pinned.fileWrapper,
+			UseHostKeychain:        pinned.hostKeychainActive && !pinned.fileWrapper,
+			PreserveLogin:          pinned.hostStoreUnknown,
 		},
 	)
 }
@@ -115,6 +119,8 @@ type pinnedOperationIdentity struct {
 	hasHostActiveIdentity   bool
 	hostKeychainActive      bool
 	hostStoreUnknown        bool
+	checkProjectedLogin     bool
+	projectedAdoption       string
 	fileWrapper             bool
 	replacedFileWrapper     bool
 }
@@ -122,7 +128,13 @@ type pinnedOperationIdentity struct {
 // PreserveInconclusiveIdentity carries a previous ready observation only
 // within the same login store. A confirmed store can lack a public account.
 func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnostic) {
-	if !d.AccountIdentityInconclusive || previous.Status != "ready" || d.ExecutablePath != previous.ExecutablePath {
+	if !d.AccountIdentityInconclusive || previous.Status != "ready" || d.ExecutablePath != previous.ExecutablePath ||
+		d.Version != "" && previous.Version != "" && d.Version != previous.Version {
+		return
+	}
+	if d.Status == "error" {
+		*d = previous
+		d.authProbeDegraded, d.AccountIdentityInconclusive, d.AccountObservationCached = true, true, true
 		return
 	}
 	if d.AntigravityLoginSource == "" {
@@ -135,36 +147,18 @@ func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnos
 	}
 }
 
-func (d *RuntimeDiagnostic) applyReadyIdentity(outcome runtimeProbeOutcome, environment map[string]string) {
+func (d *RuntimeDiagnostic) applyReadyIdentity(outcome runtimeProbeOutcome) {
 	d.AntigravityLoginSource, d.AntigravityFileRetry = outcome.antigravityLoginSource, outcome.antigravityFileRetry
 	d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = "", "", false
 	d.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
-	if !d.AccountIdentityInconclusive {
-		d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown, d.AccountIdentityInconclusive = resolveRuntimeAccountIdentityState(
-			d.Type, outcome.accountEmail, outcome.accountKeyHash, outcome.accountIdentityKnown, environment)
+	if d.AccountIdentityInconclusive {
+		return
 	}
-}
-
-func resolveRuntimeAccountIdentityState(
-	runtimeType, probedEmail, probedKeyHash string,
-	probedIdentityKnown bool,
-	environment map[string]string,
-) (accountEmail, accountKeyHash string, identityKnown bool, inconclusive bool) {
-	accountEmail = SanitizePublicAccountEmail(probedEmail)
-	accountKeyHash = strings.TrimSpace(probedKeyHash)
-	if accountEmail != "" || accountKeyHash != "" || probedIdentityKnown {
-		return accountEmail, accountKeyHash, true, false
-	}
-	if runtimeType == "antigravity" {
-		identity, state, _ := ws.ReadAntigravityHostActivePublicIdentityState(environment)
-		switch state {
-		case ws.AntigravityIdentityKnown:
-			return SanitizePublicAccountEmail(identity.Email), strings.TrimSpace(identity.AccountKeyHash), true, false
-		case ws.AntigravityIdentityInconclusive:
-			return "", "", false, true
-		}
-	}
-	return "", "", false, false
+	// A probe's store and account are one observation. Looking up the
+	// host again could pair a Keychain session with a file identity.
+	d.AccountEmail = SanitizePublicAccountEmail(outcome.accountEmail)
+	d.AccountKeyHash = strings.TrimSpace(outcome.accountKeyHash)
+	d.AccountIdentityKnown = outcome.accountIdentityKnown || d.AccountEmail != "" || d.AccountKeyHash != ""
 }
 
 func resolveEffectiveOperationAccountEmail(spec OperationSpec, runtimeHomePath, cachedEmail string) string {
@@ -246,6 +240,10 @@ func resolveOperationFailureIdentity(
 
 func (p pinnedOperationIdentity) usesFileWrapper(spec OperationSpec) bool {
 	// A native executable may have replaced the probed script in place.
+	if p.hostStoreUnknown {
+		return spec.AntigravityLoginSource == ws.AntigravityStorageFileStore &&
+			ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride)
+	}
 	if p.hostKeychainActive && spec.AntigravityLoginSource != "" {
 		return spec.AntigravityLoginSource.UsesFileWrapper(spec.AntigravityFileRetry, spec.ExecutablePath, spec.ExecutableOverride)
 	}
@@ -277,7 +275,8 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
 		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
 		pinned.hostStoreUnknown = ws.AntigravityHostLoginSource(hostActiveState, pinned.hostKeychainActive) == ""
-		pinned.fileWrapper = !pinned.hostStoreUnknown && pinned.usesFileWrapper(spec)
+		pinned.fileWrapper = pinned.usesFileWrapper(spec)
+		pinned.checkProjectedLogin = e.RuntimeHomeRoot != "" && fileCandidate && (pinned.fileWrapper || !pinned.hostKeychainActive)
 		pinned.replacedFileWrapper = pinned.hostKeychainActive && !pinned.fileWrapper &&
 			(spec.AntigravityLoginSource == ws.AntigravityStorageFileStore || obs.wrapper ||
 				spec.AntigravityLoginSource == "" && pinned.hasHostIdentity && pinned.accountKeyHash == pinned.hostIdentity.AccountKeyHash)
@@ -370,6 +369,13 @@ func pinOperationRuntimeHomeIdentity(
 		pinned.preRunRuntimeHomeState = ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if preRun, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
 			pinned.preRunRuntimeHomeHash = strings.TrimSpace(preRun.AccountKeyHash)
+			// Reconciliation may have followed the new host grant or kept
+			// the wrapper's own grant across a host credential generation.
+			if pinned.checkProjectedLogin && pinned.preRunRuntimeHomeHash != "" &&
+				(pinned.preRunRuntimeHomeHash == pinned.projectedAdoption || pinned.preRunRuntimeHomeHash == pinned.hostIdentity.AccountKeyHash) {
+				pinned.accountKeyHash = pinned.preRunRuntimeHomeHash
+				pinned.adoptedEmail, pinned.adoptedIdentityKnown = SanitizePublicAccountEmail(preRun.Email), true
+			}
 			if runtimeHomeIdentityMatchesUntouchedHostSeed(preRun, pinned.preRunRuntimeHomeState, *pinned) {
 				effectiveHomePath = ""
 			}

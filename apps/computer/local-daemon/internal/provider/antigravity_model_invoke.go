@@ -158,6 +158,7 @@ func invokeAntigravityModel(
 		native.Profile{Program: installed.ExecutablePath, Env: environment, RetainProcessTemp: retainTemp},
 		native.AntigravityModelInvokeOptions{
 			FileWrapper:    installed.AntigravityFileWrapper,
+			FileAccount:    installed.AntigravityFileAccount,
 			WorkDir:        work,
 			ScratchDir:     scratch,
 			Instructions:   instructions,
@@ -233,6 +234,7 @@ func (m ModelInvoker) antigravitySessionInvoke(
 	answer, err := sessions.Run(invokeCtx, native.AntigravityModelRuntime{
 		Executable:            installed.ExecutablePath,
 		FileWrapper:           installed.AntigravityFileWrapper,
+		FileAccount:           installed.AntigravityFileAccount,
 		Version:               installed.Version,
 		Model:                 requestedModel,
 		OfferedModels:         offeredModels,

@@ -605,13 +605,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if spec.OnAntigravityCredentialPinned != nil {
 		spec.OnAntigravityCredentialPinned(pinned.credFingerprint)
 	}
-	// With a fallback key, either login could be active. Only the session
-	// handshake can resolve that ambiguity without sending a model prompt.
-	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) &&
-		(spec.Provider != "antigravity" || native.AntigravityAPIKeyScope(spec.Environment) == "") {
-		login := pinned.connectionLogin(spec, false)
-		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, login, pinned.credFingerprint, pinned.accountKeyHash); cooling {
-			return buildQuotaCooldownBlockedExecution(e, login, scopeKey, active), nil
+	if !pinned.checkProjectedLogin {
+		if blocked := e.checkQuotaCooldown(spec, pinned); blocked != nil {
+			return blocked, nil
 		}
 	}
 	exec, err := e.startSingle(ctx, spec, emit, pinned)
@@ -619,6 +615,19 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		started = true
 	}
 	return exec, err
+}
+
+func (e Executor) checkQuotaCooldown(spec OperationSpec, pinned pinnedOperationIdentity) *Execution {
+	// With a fallback key, either login could be active. Only the session
+	// handshake can resolve that ambiguity without sending a model prompt.
+	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) &&
+		(spec.Provider != "antigravity" || native.AntigravityAPIKeyScope(spec.Environment) == "") {
+		login := pinned.connectionLogin(spec, false)
+		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, login, pinned.credFingerprint, pinned.accountKeyHash); cooling {
+			return buildQuotaCooldownBlockedExecution(e, login, scopeKey, active)
+		}
+	}
+	return nil
 }
 
 func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc, pinned pinnedOperationIdentity) (*Execution, error) {
@@ -886,7 +895,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
-		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned, resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned), native.StopParkedAntigravityResidentForHome)
+		pinned.projectedAdoption = resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned)
+		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned, pinned.projectedAdoption, native.StopParkedAntigravityResidentForHome)
 		if antigravityErr != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
@@ -1107,6 +1117,26 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		runtimeHomePathForProfile = runtimeHome.Path
 	}
 	pinOperationRuntimeHomeIdentity(&pinned, spec, runtimeHomePathForProfile, environment)
+	if pinned.checkProjectedLogin {
+		// Retaining a file through a lookup failure does not authorize
+		// sending a turn on an unrecognized account.
+		var blocked *Execution
+		var loginErr error
+		if pinned.hostStoreUnknown && (pinned.preRunRuntimeHomeHash == "" ||
+			pinned.preRunRuntimeHomeHash != pinned.discoveryAccountKeyHash &&
+				(!pinned.fileWrapper || pinned.preRunRuntimeHomeHash != pinned.projectedAdoption)) {
+			loginErr = localworkspace.ErrAntigravityLoginUnavailable
+		} else {
+			blocked = e.checkQuotaCooldown(spec, pinned)
+		}
+		if loginErr != nil || blocked != nil {
+			_ = runtimeHome.Close()
+			if operationTemp != nil {
+				_ = operationTemp.Close()
+			}
+			return blocked, loginErr
+		}
+	}
 	var sandboxCleanupsMu sync.Mutex
 	var sandboxCleanups []func()
 	registerSandboxCleanup := func(fn func()) {

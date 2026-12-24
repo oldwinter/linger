@@ -455,7 +455,7 @@ func TestAntigravitySweepWithoutHomeUsesActiveStore(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nexit "+tc.status+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		dir, err := stageAntigravitySweepHome(t.TempDir(), "", env)
+		dir, err := stageAntigravitySweepHome(t.TempDir(), "", Profile{Env: env})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -483,7 +483,7 @@ func TestAntigravitySweepStagingRejectsBootstrapSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	sweepHome := filepath.Join(root, "sweep-home")
-	if _, err := stageAntigravitySweepHome(sweepHome, realHome, nil); err == nil {
+	if _, err := stageAntigravitySweepHome(sweepHome, realHome, Profile{}); err == nil {
 		t.Fatal("expected symlinked settings.json in real RuntimeHome to be rejected")
 	}
 }
@@ -750,5 +750,37 @@ func TestP0AntigravityToolStatusStructuredErrors(t *testing.T) {
 				t.Fatalf("antigravityToolStatus(%+v) = %q, want %q", tc.update, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAntigravityWrapperSweep(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS metadata lookup")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	env := map[string]string{"HOME": t.TempDir(), "ORCA_CLI_COMMAND": filepath.Join(bin, "missing")}
+	dir := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const login = "antigravity-oauth-token"
+	if err := os.WriteFile(filepath.Join(dir, login), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, wrapper := range []bool{false, true} {
+		launch, err := prepareAntigravityLaunchEnv(Profile{Env: env, TempBase: t.TempDir(), AntigravityFileWrapper: wrapper, SandboxPolicy: &sandbox.Policy{ReadOnlySweep: true}}, RunSpec{Dir: t.TempDir()}, t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if launch.cleanup != nil {
+			t.Cleanup(func() { _ = launch.cleanup() })
+		}
+		if _, err := os.Stat(filepath.Join(launch.storeRoot, login)); (err == nil) != wrapper || err != nil && !os.IsNotExist(err) {
+			t.Errorf("projection mismatch for wrapper=%t", wrapper)
+		}
 	}
 }

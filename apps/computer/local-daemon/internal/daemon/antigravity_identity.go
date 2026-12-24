@@ -136,6 +136,15 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	prev := d.antigravityState
 	tr := antigravityIdentityTransition(prev, next)
 	if (next.cached || next.inconclusive) && !(next.inconclusive && tr.loginChanged) {
+		// Startup JSON and a prior logout carry no store. Keep the locally
+		// verified route without confirming an account or settling a refresh.
+		if next.inconclusive && prev.login.source == "" && next.login.source != "" {
+			if prev.status != "ready" {
+				d.antigravityState = next
+			} else {
+				d.antigravityState.login = next.login
+			}
+		}
 		return antigravityReconcileAction{}
 	}
 	if next.status == "error" {

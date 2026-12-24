@@ -795,6 +795,11 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 			delete(failures, diagnostics[index].Type)
 			continue
 		}
+		if !envChanged && sameExecutable && diagnostics[index].Status == "error" && diagnostics[index].AccountIdentityInconclusive && previous.Status == "ready" {
+			diagnostics[index].PreserveInconclusiveIdentity(*previous)
+			delete(failures, diagnostics[index].Type)
+			continue
+		}
 		transient := false
 		if publishedReady(current, published, diagnostics[index].Type) {
 			switch diagnostics[index].Status {
@@ -821,7 +826,7 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 			delete(failures, diagnostics[index].Type)
 		} else {
 			delete(failures, diagnostics[index].Type)
-			if diagnostics[index].Status == "ready" {
+			if diagnostics[index].Status == "ready" && !diagnostics[index].AccountIdentityInconclusive {
 				diagnostics[index].authProbeDegraded = false
 			}
 		}
@@ -1366,6 +1371,7 @@ func refreshRuntimeAuthenticationScheduled(
 		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options, attempt, isUrgent)
 		probedTypes = append(probedTypes, diagnostic.Type)
 		diagnostic.Status = outcome.Status
+		diagnostic.AccountObservationCached = false
 		diagnostic.authProbeFailed = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
 		diagnostic.authProbeTimedOut = diagnostic.authProbeFailed && outcome.timedOut
 		diagnostic.authProbeFailureKind = outcome.failureKind
@@ -1373,14 +1379,17 @@ func refreshRuntimeAuthenticationScheduled(
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
 			diagnostic.authProbeDegraded = false
-			diagnostic.applyReadyIdentity(outcome, environment)
+			diagnostic.applyReadyIdentity(outcome)
 			diagnostic.PreserveInconclusiveIdentity(current.Diagnostics[index])
 		} else {
 			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = "", "", false
 			diagnostic.AntigravityLoginSource = ""
 			diagnostic.AntigravityFileRetry = false
-			diagnostic.AccountIdentityInconclusive = false
+			diagnostic.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
+			diagnostic.PreserveInconclusiveIdentity(current.Diagnostics[index])
+			diagnostics[index] = diagnostic
+			continue
 		}
 		if (diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "ready" {
 			previousModels := diagnostic.Models
