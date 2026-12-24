@@ -20,14 +20,14 @@ export const GENESIS_TELEMETRY: GenesisTelemetry = {
   firstForkPr: 4,
   firstForkCommit: "28df5e91",
   firstForkDate: "2026-11-13",
-  // Candidate snapshot at 84732b718. Recount and align dates at release freeze.
+  // Candidate snapshot at 7386f0ba5, excluding this PR. Recount and align dates at release freeze.
   latestReleaseTag: "v0.14.0",
   latestReleaseDate: "2026-12-25",
-  forkExclusiveCommits: 2769,
+  forkExclusiveCommits: 2771,
   formalReleases: 34,
   upstreamSyncs: 148,
   evolutionDays: 43,
-  mergedPrs: 1281,
+  mergedPrs: 1283,
 };
 
 export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
