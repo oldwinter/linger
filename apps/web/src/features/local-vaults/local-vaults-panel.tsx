@@ -12,7 +12,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -22,9 +22,9 @@ import { computeMeshMessages } from "@/features/local-computer/compute-mesh.mess
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
-import { formatDateTime } from "@/lib/date-format";
+import { dateTimeFormat } from "@/lib/date-format";
 
 import {
   filterLocalVaultStatuses,
@@ -48,34 +48,17 @@ import {
 export const localVaultsQueryKey = (tenantId: string, computerId?: string) =>
   ["local-vaults", tenantId, computerId ?? "desktop"] as const;
 
-function LastIndexed({ value }: { value: string | undefined }) {
-  const t = useT();
-  const locale = formatLocale();
-  if (typeof value !== "string" || !value) return null;
+function indexInstant(value: string | undefined) {
+  if (typeof value !== "string") return null;
+  const date =
+    /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.exec(
+      value,
+    )?.[1];
+  if (!date) return null;
   const instant = new Date(value);
   if (!Number.isFinite(instant.getTime())) return null;
-
-  const full = formatDateTime(
-    instant,
-    { dateStyle: "long", timeStyle: "long" },
-    locale,
-  );
-  return (
-    <time
-      aria-label={t(m.lastIndexed, { time: full })}
-      className="inline-flex max-w-max min-w-min flex-1 flex-wrap gap-x-1"
-      dateTime={value}
-    >
-      <span>
-        {t(m.lastIndexed, {
-          time: formatDateTime(instant, { timeStyle: "medium" }, locale),
-        })}
-      </span>
-      <span>
-        ({formatDateTime(instant, { timeZoneName: "shortOffset" }, locale)})
-      </span>
-    </time>
-  );
+  // Date silently rolls impossible days into the next month.
+  return new Date(date).toISOString().startsWith(date) ? instant : null;
 }
 
 export interface LocalVaultsPanelProps {
@@ -102,7 +85,23 @@ export function LocalVaultsPanel({
   showSearchBox = true,
   compact = false,
 }: LocalVaultsPanelProps) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const indexFormat = useMemo(
+    () =>
+      dateTimeFormat(
+        {
+          year: "numeric",
+          month: "numeric",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          timeZoneName: "shortOffset",
+        },
+        formatLocale(language),
+      ),
+    [language],
+  );
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const interfaceMode = useVaultInterfaceMode();
@@ -401,6 +400,7 @@ export function LocalVaultsPanel({
           {vaults.map((vault) => {
             const vaultName = vault.label || vault.vault_name;
             const isHighlighted = highlightedVaultId === vault.vault_id;
+            const indexedAt = indexInstant(vault.indexed_at);
             const isBusy = busyVaultId === vault.vault_id;
             const isAttached = attachedVaultIds?.has(vault.vault_id) ?? false;
             const deepLinkUri = agentRef
@@ -501,7 +501,16 @@ export function LocalVaultsPanel({
                       <span>
                         {t(m.tagCountLabel, { count: vault.tag_count })}
                       </span>
-                      <LastIndexed value={vault.indexed_at} />
+                      {indexedAt ? (
+                        <time
+                          className="max-w-full flex-none text-balance whitespace-normal"
+                          dateTime={indexedAt.toISOString()}
+                        >
+                          {t(m.lastIndexed, {
+                            time: indexFormat.format(indexedAt),
+                          })}
+                        </time>
+                      ) : null}
                       {isExpert ? (
                         <span className="font-mono text-[11px] wrap-anywhere whitespace-normal opacity-80">
                           {vault.vault_id}

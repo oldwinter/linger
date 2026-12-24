@@ -39,13 +39,91 @@ const vaults = names.map((name, i) => ({
   indexed_at: "2026-03-01T01:16:32Z",
 }));
 
+async function checkIndex(card, vault, language = "zh-CN", simple = false) {
+  const time = card.locator("time");
+  const expected =
+    language === "en"
+      ? "Last indexed 3/1/2026, 09:16:32 AM GMT+8"
+      : m.lastIndexed.replace("{time}", "2026/3/1 GMT+8 09:16:32");
+  await expect(time).toBeVisible();
+  expect(await time.textContent()).toBe(expected);
+  expect(await time.innerText()).toBe(expected);
+  expect(await time.getAttribute("aria-label")).toBeNull();
+  expect(await time.ariaSnapshot()).toContain(expected);
+  const geometry = await time.evaluate((el) => {
+    const row = el.parentElement;
+    const tags = el.previousElementSibling.getBoundingClientRect();
+    const bounds = row.getBoundingClientRect();
+    const gap = parseFloat(globalThis.getComputedStyle(row).columnGap);
+    const line = parseFloat(globalThis.getComputedStyle(el).lineHeight);
+    const range = el.ownerDocument.createRange();
+    range.selectNodeContents(el);
+    const rect = el.getBoundingClientRect();
+    const clipped = Array.from(range.getClientRects()).some(
+      (part) =>
+        part.left < rect.left ||
+        part.right > rect.right ||
+        part.top < rect.top ||
+        part.bottom > rect.bottom,
+    );
+    const selection = el.ownerDocument.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const copy = selection.toString();
+    selection.removeAllRanges();
+    const measure = el.cloneNode(true);
+    measure.style.cssText =
+      "position:absolute;visibility:hidden;width:max-content;max-width:none";
+    row.append(measure);
+    const width = measure.getBoundingClientRect().width;
+    measure.remove();
+    return {
+      rect: rect.toJSON(),
+      clipped,
+      copy,
+      width,
+      line,
+      left: bounds.left,
+      right: bounds.right,
+      top: tags.top,
+      start: tags.right + gap,
+    };
+  });
+  expect(geometry.copy).toBe(expected);
+  expect(geometry.clipped).toBe(false);
+  const { rect } = geometry;
+  const fits = geometry.start + geometry.width <= geometry.right;
+  expect(rect.x).toBeCloseTo(fits ? geometry.start : geometry.left, 0);
+  if (fits) expect(rect.y).toBeCloseTo(geometry.top, 0);
+  else expect(rect.y).toBeGreaterThan(geometry.top);
+  if (geometry.width <= geometry.right - geometry.left)
+    expect(rect.height).toBeCloseTo(geometry.line, 0);
+  expect(rect.x + rect.width).toBeLessThanOrEqual(geometry.right);
+  const id = card.getByText(vault.vault_id, { exact: true });
+  if (simple) await expect(id).toHaveCount(0);
+  else {
+    const next = await id.boundingBox();
+    expect(
+      next.y >= rect.bottom ||
+        (rect.height === geometry.line &&
+          next.x >= rect.right &&
+          next.y >= rect.y - 1),
+    ).toBe(true);
+  }
+  const first = await card.getByRole("button").first().boundingBox();
+  expect(first.y > rect.y + rect.height || first.x >= rect.x + rect.width).toBe(
+    true,
+  );
+  return rect;
+}
+
 async function checkCard(card, vault, layout) {
   const name = vault.vault_name;
   const helper = layout === "helper";
   const heading = card.getByRole("heading", { name, exact: true });
   const buttons = card.getByRole("button");
   await expect(buttons).toHaveCount(4);
-  if (helper) await card.scrollIntoViewIfNeeded();
+  await card.scrollIntoViewIfNeeded();
   const box = await card.boundingBox();
   const title = await heading.boundingBox();
   expect(
@@ -77,7 +155,6 @@ async function checkCard(card, vault, layout) {
     m.noteCountLabel.other.replace("{count}", "1,284"),
     m.wikilinkCountLabel.other.replace("{count}", "3,752"),
     m.tagCountLabel.other.replace("{count}", "86"),
-    m.lastIndexed.replace("{time}", "09:16:32"),
   ]) {
     const text = card.getByText(label, { exact: true });
     await expect(text).toBeVisible();
@@ -85,9 +162,10 @@ async function checkCard(card, vault, layout) {
     expect(rect.height, label).toBeLessThan(25);
     metrics.push(rect);
   }
-  const stats = metrics.slice(-4);
+  const stats = metrics.slice(-3);
   if (!helper)
     expect(stats.every((rect) => Math.abs(rect.y - stats[0].y) < 1)).toBe(true);
+  metrics.push(await checkIndex(card, vault));
   const badge = await access.boundingBox();
   if (path === longPath && helper) expect(badge.height).toBeGreaterThan(26);
   if (path !== longPath) expect(badge.height).toBeLessThan(26);
@@ -139,10 +217,10 @@ test("mounted vaults keep their identity and actions in Settings and Helper side
   await once(server, "listening");
   const origin = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch();
-  for (const theme of ["light", "dark"]) {
+  async function openPage(theme, language, simple) {
     const page = await browser.newPage({
       viewport: { width: 1156, height: 820 },
-      locale: "zh-CN",
+      locale: language === "en" ? "en-US" : language,
       timezoneId: "Asia/Shanghai",
       colorScheme: theme,
     });
@@ -171,17 +249,20 @@ test("mounted vaults keep their identity and actions in Settings and Helper side
         fulfill: (response) => route.fulfill(response),
       });
     });
-    await page.addInitScript(configureExpertBrowser);
-    await page.addInitScript((vaults) => {
-      localStorage.setItem("linger.language", "zh-CN");
-      globalThis.lingerDesktop = {
-        platform: "darwin",
-        localVaults: {
-          getCliStatus: async () => ({ installed: true, onPath: true }),
-          list: async () => vaults,
-        },
-      };
-    }, vaults);
+    if (!simple) await page.addInitScript(configureExpertBrowser);
+    await page.addInitScript(
+      ({ vaults, language }) => {
+        localStorage.setItem("linger.language", language);
+        globalThis.lingerDesktop = {
+          platform: "darwin",
+          localVaults: {
+            getCliStatus: async () => ({ installed: true, onPath: true }),
+            list: async () => vaults,
+          },
+        };
+      },
+      { vaults, language },
+    );
     await page.goto(
       `${origin}/t/${MOCK_TENANT_ID}/settings/tools/knowledge-vaults`,
     );
@@ -189,6 +270,10 @@ test("mounted vaults keep their identity and actions in Settings and Helper side
     await expect(cards).toHaveCount(names.length, { timeout: 30000 });
     await page.evaluate(() => globalThis.document.fonts.ready);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    return { page, cards, hub };
+  }
+  for (const theme of ["light", "dark"]) {
+    const { page, cards, hub } = await openPage(theme, "zh-CN", false);
     const width = async () => (await cards.first().boundingBox()).width;
     const initial = await width();
     for (const step of ["default", "narrow", "wide", "reopened"]) {
@@ -258,6 +343,44 @@ test("mounted vaults keep their identity and actions in Settings and Helper side
           "helper",
         );
     }
+    await page.close();
+  }
+  for (const [language, simple] of [
+    ["en", false],
+    ["en", true],
+    ["zh-CN", true],
+  ]) {
+    const { page, cards, hub } = await openPage(
+      simple ? "light" : "dark",
+      language,
+      simple,
+    );
+    const check = async () => {
+      await expect(cards).toHaveCount(vaults.length);
+      for (const [i, vault] of vaults.entries()) {
+        await cards.nth(i).scrollIntoViewIfNeeded();
+        await checkIndex(cards.nth(i), vault, language, simple);
+      }
+    };
+    await page
+      .getByRole("separator", {
+        name:
+          language === "en"
+            ? /resize.*navigation/i
+            : catalog.settings.resizeNavigation,
+      })
+      .press("End");
+    await check();
+    await page.setViewportSize({ width: 1573, height: 820 });
+    await check();
+    await page.goto(
+      `${origin}/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat?profile=${hub.researcher.id}`,
+    );
+    const handle = page.locator("[data-panel-resize-handle]");
+    const minimum = await handle.getAttribute("aria-valuemin");
+    for (let i = 0; i < 6; i++) await handle.press("Shift+ArrowRight");
+    await expect(handle).toHaveAttribute("aria-valuenow", minimum);
+    await check();
     await page.close();
   }
 });

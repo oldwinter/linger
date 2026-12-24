@@ -339,19 +339,26 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
       "zh-CN",
       shanghai,
       "2026-12-21T11:36:19.842211Z",
-      "2026/12/21",
-      "19:36:19",
+      "2026/12/21 GMT+8 19:36:19",
     ],
-    ["en", shanghai, "2026-12-24T04:01:02Z", "12/24/2026", "12:01:02 PM"],
-    ["zh-CN", shanghai, "2026-12-31T16:00:00Z", "2027/1/1", "00:00:00"],
-    ["en", pacific, "2026-12-31T16:00:00Z", "12/31/2026", "8:00:00 AM"],
-    ["en", pacific, "2026-03-08T09:59:59Z", "3/8/2026", "1:59:59 AM"],
-    ["en", pacific, "2026-03-08T10:00:00Z", "3/8/2026", "3:00:00 AM"],
-    ["en", pacific, "2026-11-01T08:30:00Z", "11/1/2026, GMT-7", "1:30:00 AM"],
-    ["en", pacific, "2026-11-01T09:30:00Z", "11/1/2026, GMT-8", "1:30:00 AM"],
+    ["en", shanghai, "2026-12-24T04:01:02Z", "12/24/2026, 12:01:02 PM GMT+8"],
+    [
+      "zh-CN",
+      shanghai,
+      "2026-12-23T23:59:59.987654321+08:00",
+      "2026/12/23 GMT+8 23:59:59",
+    ],
+    ["zh-CN", shanghai, "2026-12-31T16:00:00Z", "2027/1/1 GMT+8 00:00:00"],
+    ["en", pacific, "2026-12-31T16:00:00Z", "12/31/2026, 08:00:00 AM GMT-8"],
+    ["en", pacific, "2027-01-01T07:59:59Z", "12/31/2026, 11:59:59 PM GMT-8"],
+    ["en", pacific, "2027-01-01T08:00:00Z", "1/1/2027, 12:00:00 AM GMT-8"],
+    ["en", pacific, "2026-03-08T09:59:59Z", "3/8/2026, 01:59:59 AM GMT-8"],
+    ["en", pacific, "2026-03-08T10:00:00Z", "3/8/2026, 03:00:00 AM GMT-7"],
+    ["en", pacific, "2026-11-01T08:30:00Z", "11/1/2026, 01:30:00 AM GMT-7"],
+    ["en", pacific, "2026-11-01T09:30:00Z", "11/1/2026, 01:30:00 AM GMT-8"],
   ] as const)(
-    "shows and names the local index date and time in %s for %s at %s",
-    async (language, timeZone, indexedAt, date, clock) => {
+    "shows the full local index time in %s for %s at %s",
+    async (language, timeZone, indexedAt, expected) => {
       await setLanguage(language);
       const DateTimeFormat = Intl.DateTimeFormat;
       const local = vi
@@ -359,10 +366,6 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
         .mockImplementation(function (locales, options) {
           return new DateTimeFormat(locales, { timeZone, ...options });
         });
-      vi.useFakeTimers({
-        toFake: ["Date"],
-        now: new Date("2026-12-24T06:32:00Z"),
-      });
       try {
         (window as { lingerDesktop?: unknown }).lingerDesktop = {
           localVaults: {
@@ -374,34 +377,36 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
           name: SAMPLE_VAULT.label,
         });
         const time = within(card).getByRole("time");
-        expect(time).toHaveAttribute("datetime", indexedAt);
-        expect(time).toHaveTextContent(date);
-        expect(time).toHaveTextContent(clock);
-        const full = new DateTimeFormat(
-          language === "en" ? "en-US" : language,
-          {
-            dateStyle: "long",
-            timeStyle: "long",
-            timeZone,
-          },
-        ).format(new Date(indexedAt));
+        expect(time).toHaveAttribute(
+          "datetime",
+          new Date(indexedAt).toISOString(),
+        );
+        expect(time).not.toHaveAttribute("aria-label");
         const label =
           language === "en"
             ? "Last indexed {time}"
             : zhCN.localVaults.lastIndexed;
-        expect(time).toHaveAccessibleName(label.replace("{time}", full));
+        expect(time.textContent).toBe(label.replace("{time}", expected));
       } finally {
-        vi.useRealTimers();
         local.mockRestore();
       }
     },
   );
 
   it("omits missing or invalid index times without hiding the vault status", async () => {
+    const invalid = [
+      undefined,
+      null,
+      "",
+      "  ",
+      "not-a-date",
+      "0",
+      "2026-02-30T01:02:03Z",
+    ];
     (window as { lingerDesktop?: unknown }).lingerDesktop = {
       localVaults: {
         list: async () =>
-          [undefined, "", "not-a-date"].map((indexed_at, i) => ({
+          invalid.map((indexed_at, i) => ({
             ...SAMPLE_VAULT,
             vault_id: `lvlt_demo_${i}`,
             indexed_at,
@@ -409,7 +414,7 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
       },
     };
     renderWithProviders(<LocalVaultsPanel tenantId="ten_1" />);
-    expect(await screen.findAllByText("Indexed")).toHaveLength(3);
+    expect(await screen.findAllByText("Indexed")).toHaveLength(invalid.length);
     expect(screen.queryByRole("time")).toBeNull();
     expect(document.body).not.toHaveTextContent(/Last indexed|Invalid Date/);
   });
