@@ -42,6 +42,193 @@ describe("Room Message delivery identity", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([false, true])(
+    "rechecks queued text after the preceding delivery (withdrawn=%s)",
+    async (withdrawn) => {
+      let finishFirst!: (message: ReturnType<typeof committedMessage>) => void;
+      const first = new Promise<ReturnType<typeof committedMessage>>(
+        (resolve) => {
+          finishFirst = resolve;
+        },
+      );
+      const createMessage = vi
+        .fn<TestRouteHandler>()
+        .mockImplementationOnce(() => first)
+        .mockImplementation(() => committedMessage());
+      const { result } = renderLiveDelivery({ createMessage });
+      let allowed = true;
+      const validateQueuedSend = vi.fn(() => allowed);
+      await act(async () => {
+        await result.current.enqueueMessage({
+          body: "First",
+          files: [],
+          mentions: [],
+        });
+      });
+      const receipt = vi.fn();
+      await act(async () => {
+        const queued = result.current.sendMessage({
+          body: "Second",
+          files: [],
+          mentions: [],
+          messageIdempotencyKey: "queue-second",
+          onCommitted: receipt,
+          validateQueuedSend,
+        });
+        await Promise.resolve();
+        expect(validateQueuedSend).not.toHaveBeenCalled();
+        allowed = !withdrawn;
+        finishFirst(committedMessage());
+        expect((await queued).ok).toBe(!withdrawn);
+      });
+      expect(receipt).toHaveBeenCalledTimes(withdrawn ? 0 : 1);
+      expect(createMessage).toHaveBeenCalledTimes(withdrawn ? 1 : 2);
+      expect(result.current.outgoing).toEqual([]);
+    },
+  );
+
+  it("never restores a pre-POST queued intent for retry, even if cleanup fails", async () => {
+    const scope = testOutboxScope("room-1");
+    const storage = createMemoryRoomMessageOutbox();
+    let saved!: () => void;
+    const persisted = new Promise<void>((resolve) => {
+      saved = resolve;
+    });
+    let release!: () => void;
+    const outbox = {
+      ...storage,
+      async put(intent: PersistedRoomMessageIntent) {
+        await storage.put(intent);
+        saved();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      },
+      remove: vi.fn().mockRejectedValue(new Error("Read only")),
+    };
+    const create = vi.fn<TestRouteHandler>(() => committedMessage());
+    const { client } = messageClient(create);
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const mount = () =>
+      renderHook(
+        () =>
+          useRoomMessageDelivery({
+            composition: liveComposition(client),
+            messagesQueryKey: ["messages"],
+            roomId: scope.roomId,
+            outbox,
+            outboxScope: scope,
+          }),
+        { wrapper },
+      );
+    const a = mount();
+    let valid = true;
+    const send = () =>
+      a.result.current.sendMessage({
+        body: "Queued",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "queued-unposted",
+        onCommitted: vi.fn(),
+        validateQueuedSend: () => valid,
+      });
+    let pending!: ReturnType<typeof send>;
+    await act(async () => {
+      pending = send();
+      await persisted;
+    });
+    const stored = await storage.list(scope);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).not.toHaveProperty("validateQueuedSend");
+    const b = mount();
+    await act(async () => {
+      valid = false;
+      release();
+      expect((await pending).ok).toBe(false);
+    });
+    expect(outbox.remove).toHaveBeenCalledWith(scope, "queued-unposted");
+    expect(a.result.current.outgoing).toEqual([]);
+    expect(b.result.current.outgoing).toEqual([]);
+    const reloaded = mount();
+    await act(async () => {
+      await storage.list(scope);
+    });
+    expect(reloaded.result.current.outgoing).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("restores a queued POST that reached the network before navigation", async () => {
+    const outbox = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    const create = vi.fn<TestRouteHandler>(() => new Promise(() => {}));
+    const { client } = messageClient(create);
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const mount = () =>
+      renderHook(
+        () =>
+          useRoomMessageDelivery({
+            composition: liveComposition(client),
+            messagesQueryKey: ["messages"],
+            roomId: scope.roomId,
+            outbox,
+            outboxScope: scope,
+          }),
+        { wrapper },
+      );
+    const first = mount();
+    act(() => {
+      void first.result.current.sendMessage({
+        body: "Posted",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "posted",
+        onCommitted: vi.fn(),
+        validateQueuedSend: () => true,
+      });
+    });
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    first.unmount();
+    const restored = mount();
+    await waitFor(() =>
+      expect(restored.result.current.outgoing[0]).toMatchObject({
+        body: "Posted",
+        idempotencyKey: "posted",
+        status: "unknown",
+      }),
+    );
+    expect(restored.result.current.outgoing[0]?.heldByPerson).toBeFalsy();
+  });
+
+  it("keeps an already attempted queue POST retryable under its original key", async () => {
+    const create = vi
+      .fn<TestRouteHandler>()
+      .mockRejectedValueOnce(new TypeError("Lost response"))
+      .mockImplementationOnce(() => committedMessage());
+    const { result, server } = renderLiveDelivery({ createMessage: create });
+    const validateQueuedSend = vi.fn(() => true);
+    await act(async () => {
+      await result.current.sendMessage({
+        body: "Sent",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "attempted",
+        onCommitted: vi.fn(),
+        validateQueuedSend,
+      });
+    });
+    expect(result.current.outgoing[0]?.status).toBe("unknown");
+    validateQueuedSend.mockReturnValue(false);
+    act(() => result.current.retryMessage("attempted"));
+    await waitFor(() => expect(result.current.outgoing).toEqual([]));
+    expect(idempotencyKeys(server)).toEqual(["attempted", "attempted"]);
+  });
+
   it("keeps confirmed history fresh after appending the authoritative response", async () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(["messages"], {

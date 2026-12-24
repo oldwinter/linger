@@ -20,6 +20,7 @@ import {
   LOCAL_QUEUE_STORAGE_PREFIX,
   type LocalQueueScope,
   localQueueStorageKey,
+  reconcileCommittedLocalQueueItem,
   reconcileLocalQueueOwner,
   removeLocalQueueItem,
   resetLocalQueueMemoryForReloadTest,
@@ -94,6 +95,106 @@ describe("local-queue-storage", () => {
     const restored = getLocalQueueSnapshot(SCOPE_MAIN);
     expect(restored.pauseReason).toBe("reply_failed");
     expect(restored.items).toHaveLength(1);
+  });
+
+  it("rebases writes on disk even when no storage event arrived", () => {
+    const key = localQueueStorageKey(SCOPE_MAIN);
+    const first = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Withdrawn" });
+    if (!first.ok) throw new Error("expected ok");
+    window.localStorage.removeItem(key);
+    expect(enqueueLocalQueueItem(SCOPE_MAIN, { body: "Next" }).ok).toBe(true);
+    const record = JSON.parse(window.localStorage.getItem(key)!);
+    expect(record.items).toEqual([expect.objectContaining({ body: "Next" })]);
+    const item = record.items[0];
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({
+        ...record,
+        items: [{ ...item, body: "Edited", idempotencyKey: "new" }],
+      }),
+    );
+    expect(
+      reconcileCommittedLocalQueueItem(SCOPE_MAIN, item.id, {
+        expectedIdempotencyKey: item.idempotencyKey,
+      }),
+    ).toEqual({ ok: false, reason: "version_mismatch" });
+    setLocalQueuePauseReason(SCOPE_MAIN, "send_failed");
+    resetLocalQueueMemoryForReloadTest();
+    expect(getLocalQueueSnapshot(SCOPE_MAIN).items.map((i) => i.body)).toEqual([
+      "Edited",
+    ]);
+  });
+
+  it.each([{ accountId: "acct-b" }, { tenantId: "tenant-b" }])(
+    "an old tab cannot reclaim another tab's owner %j",
+    (change) => {
+      enqueueLocalQueueItem(SCOPE_MAIN, { body: "Old" });
+      const other = { ...SCOPE_MAIN, ...change };
+      const key = localQueueStorageKey(other);
+      const owner = JSON.stringify({
+        accountId: other.accountId,
+        schemaVersion: 1,
+        tenantId: other.tenantId,
+      });
+      const record = JSON.stringify({
+        ...other,
+        schemaVersion: 1,
+        items: [{ id: "other", body: "New" }],
+      });
+      window.localStorage.setItem(LOCAL_QUEUE_OWNER_KEY, owner);
+      window.localStorage.setItem(key, record);
+      expect(getLocalQueueSnapshot(SCOPE_MAIN).items).toEqual([]);
+      expect(enqueueLocalQueueItem(SCOPE_MAIN, { body: "Stale" }).ok).toBe(
+        false,
+      );
+      expect(window.localStorage.getItem(key)).toBe(record);
+      expect(window.localStorage.getItem(LOCAL_QUEUE_OWNER_KEY)).toBe(owner);
+
+      // When this tab follows the switch, only its old memory is stale.
+      const epoch = getLocalQueueAuthEpoch();
+      expect(reconcileLocalQueueOwner(other.accountId, other.tenantId)).toBe(
+        true,
+      );
+      expect(getLocalQueueAuthEpoch()).toBeGreaterThan(epoch);
+      expect(getLocalQueueSnapshot(other)).toMatchObject({
+        items: [{ body: "New" }],
+        pauseReason: "restored_after_reload",
+      });
+      expect(window.localStorage.getItem(key)).toBe(record);
+    },
+  );
+
+  it("never resurrects a cleared tail or drops a remote append on late settlement", () => {
+    const key = localQueueStorageKey(SCOPE_MAIN);
+    const first = enqueueLocalQueueItem(SCOPE_MAIN, { body: "First" });
+    if (!first.ok) throw new Error("expected ok");
+    enqueueLocalQueueItem(SCOPE_MAIN, { body: "Second" });
+    const record = JSON.parse(window.localStorage.getItem(key)!);
+    const commit = () =>
+      reconcileCommittedLocalQueueItem(SCOPE_MAIN, first.item.id, {
+        expectedIdempotencyKey: first.item.idempotencyKey,
+        expectedUpdatedAt: first.item.updatedAt,
+        expectedBody: first.item.body,
+      });
+    window.localStorage.removeItem(key);
+    expect(commit()).toEqual({ ok: false, reason: "not_found" });
+    setLocalQueuePauseReason(SCOPE_MAIN, "send_failed");
+    expect(window.localStorage.getItem(key)).toBeNull();
+
+    window.localStorage.setItem(key, JSON.stringify(record));
+    getLocalQueueSnapshot(SCOPE_MAIN);
+    record.items.push({
+      ...first.item,
+      id: "third",
+      body: "Third",
+      idempotencyKey: "third-key",
+    });
+    window.localStorage.setItem(key, JSON.stringify(record));
+    expect(commit().ok).toBe(true);
+    resetLocalQueueMemoryForReloadTest();
+    expect(
+      getLocalQueueSnapshot(SCOPE_MAIN).items.map((item) => item.body),
+    ).toEqual(["Second", "Third"]);
   });
 
   it("updates, removes, and cleans up storage key once empty", () => {

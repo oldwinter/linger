@@ -215,7 +215,9 @@ type LocalQueueListener = () => void;
 const listenersByKey = new Map<string, Set<LocalQueueListener>>();
 const memorySnapshots = new Map<string, LocalQueueSnapshot>();
 const runtimeStateByKey = new Map<string, LocalQueueRuntimeState>();
-const hydratedKeys = new Set<string>();
+// The exact record this tab last read or wrote. Only that version can stay
+// armed. A different record is restored paused, just like a page reload.
+const persistedValues = new Map<string, string | null>();
 let activeMemoryOwner: {
   readonly accountId: string;
   readonly tenantId: string;
@@ -400,6 +402,7 @@ function utf8ByteLength(value: string): number {
 function safeRemoveKey(storage: Storage, key: string): void {
   try {
     storage.removeItem(key);
+    persistedValues.set(key, null);
   } catch {
     // Ignore restricted storage cleanup errors.
   }
@@ -424,7 +427,7 @@ function scrubStorageKeys(storage: Storage): void {
 function clearMemoryStateOnly(shouldNotify: boolean): void {
   memorySnapshots.clear();
   runtimeStateByKey.clear();
-  hydratedKeys.clear();
+  persistedValues.clear();
   activeMemoryOwner = null;
   clearAllModelRecoveryTurnState();
   if (shouldNotify) {
@@ -444,92 +447,81 @@ function serializeOwner(accountId: string, tenantId: string): string {
   });
 }
 
+function ownerStatus(raw: string, accountId: string, tenantId: string) {
+  try {
+    const owner: unknown = JSON.parse(raw);
+    if (
+      isRecord(owner) &&
+      owner.schemaVersion === LOCAL_QUEUE_SCHEMA_VERSION &&
+      typeof owner.accountId === "string" &&
+      owner.accountId.trim() &&
+      typeof owner.tenantId === "string" &&
+      owner.tenantId.trim()
+    ) {
+      return owner.accountId === accountId && owner.tenantId === tenantId
+        ? "current"
+        : "foreign";
+    }
+  } catch {
+    // Treat malformed JSON like a malformed owner record.
+  }
+  return "corrupt";
+}
+
 function reconcileLocalQueueOwnerInternal(
   accountId: string,
   tenantId: string,
-  options: { readonly notify: boolean; readonly writeOwnerIfMissing: boolean },
+  options: { readonly notify: boolean; readonly passive?: boolean },
 ): boolean {
   const cleanAccount = accountId.trim();
   const cleanTenant = tenantId.trim();
   if (!cleanAccount || !cleanTenant) return false;
 
-  const access = getBrowserStorage();
-  if (access.status === "denied") {
-    // Storage getter threw (e.g. privacy-restricted SecurityError): never claim
-    // owner reconciliation succeeded or overwrite activeMemoryOwner against an
-    // unreadable disk, and never wipe hydrated memory of the active owner.
-    if (
-      activeMemoryOwner &&
-      (activeMemoryOwner.accountId !== cleanAccount ||
-        activeMemoryOwner.tenantId !== cleanTenant)
-    ) {
-      bumpLocalQueueAuthEpoch();
-      clearMemoryStateOnly(options.notify);
-      return true;
-    }
-    return false;
-  }
-  const storage = access.status === "available" ? access.storage : undefined;
-  let purged = false;
-
-  if (
+  const switching = Boolean(
     activeMemoryOwner &&
     (activeMemoryOwner.accountId !== cleanAccount ||
-      activeMemoryOwner.tenantId !== cleanTenant)
-  ) {
-    if (storage) scrubStorageKeys(storage);
+      activeMemoryOwner.tenantId !== cleanTenant),
+  );
+  const access = getBrowserStorage();
+  const storage = access.status === "available" ? access.storage : undefined;
+  let status: ReturnType<typeof ownerStatus> | "missing" | "unreadable" =
+    "unreadable";
+  if (storage) {
+    try {
+      const raw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
+      status =
+        raw === null ? "missing" : ownerStatus(raw, cleanAccount, cleanTenant);
+    } catch {
+      // A local switch must still invalidate memory if storage is restricted.
+    }
+  }
+
+  // A stale tab must not claim the other tab's owner. Conversely, when we
+  // follow its switch, the new owner's persisted queues are already correct.
+  const reset =
+    switching ||
+    status === "corrupt" ||
+    (status === "foreign" && !activeMemoryOwner && !options.passive);
+  if (reset) {
     bumpLocalQueueAuthEpoch();
-    clearMemoryStateOnly(options.notify);
-    purged = true;
-  }
-
-  if (!storage) {
-    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
-    return purged;
-  }
-
-  let raw: string | null;
-  try {
-    raw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
-  } catch {
-    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
-    return purged;
-  }
-
-  if (raw !== null) {
-    let sameOwner: boolean;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      sameOwner =
-        isRecord(parsed) &&
-        parsed.schemaVersion === LOCAL_QUEUE_SCHEMA_VERSION &&
-        parsed.accountId === cleanAccount &&
-        parsed.tenantId === cleanTenant;
-    } catch {
-      // Corrupt owner record MUST scrub all persisted queues immediately before
-      // any read or hydration can see leftover items.
-      sameOwner = false;
-    }
-    if (!sameOwner) {
+    clearMemoryStateOnly(false);
+    if (storage && status !== "current" && status !== "unreadable") {
       scrubStorageKeys(storage);
-      bumpLocalQueueAuthEpoch();
-      clearMemoryStateOnly(options.notify);
-      purged = true;
+      try {
+        storage.setItem(
+          LOCAL_QUEUE_OWNER_KEY,
+          serializeOwner(cleanAccount, cleanTenant),
+        );
+      } catch {
+        // Storage may have become read-only.
+      }
     }
   }
-
-  if (purged || (options.writeOwnerIfMissing && raw === null)) {
-    try {
-      storage.setItem(
-        LOCAL_QUEUE_OWNER_KEY,
-        serializeOwner(cleanAccount, cleanTenant),
-      );
-    } catch {
-      // Ignore write failure in privacy-restricted browser contexts.
-    }
+  if (status !== "unreadable") {
+    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
   }
-  activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
-  return purged;
+  if (reset && options.notify) notifyAllKeys();
+  return reset;
 }
 
 function readPersistedSnapshot(
@@ -537,19 +529,31 @@ function readPersistedSnapshot(
   key: string,
 ): PersistedSnapshotReadResult {
   const access = getBrowserStorage();
-  if (access.status === "denied") {
-    return { ok: false, reason: "denied" };
-  }
-  if (access.status === "unavailable") {
-    return { ok: true, snapshot: EMPTY_SNAPSHOT };
-  }
+  if (access.status !== "available") return { ok: false, reason: "denied" };
   const { storage } = access;
   let raw: string | null;
   try {
+    const owner = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
     raw = storage.getItem(key);
+    if (
+      owner !== null &&
+      ownerStatus(owner, scope.accountId, scope.tenantId) !== "current"
+    ) {
+      persistedValues.delete(key);
+      runtimeStateByKey.delete(key);
+      memorySnapshots.delete(key);
+      return { ok: false, reason: "storage_error" };
+    }
+    if (owner === null && raw !== null && persistedValues.has(key)) {
+      return { ok: false, reason: "storage_error" };
+    }
   } catch {
     return { ok: false, reason: "storage_error" };
   }
+  if (persistedValues.get(key) === raw) {
+    return { ok: true, snapshot: memorySnapshots.get(key) ?? EMPTY_SNAPSHOT };
+  }
+  persistedValues.set(key, raw);
   if (!raw) return { ok: true, snapshot: EMPTY_SNAPSHOT };
   // Enforce the exact same 64,000 UTF-8 byte ceiling on read and write.
   if (utf8ByteLength(raw) > LOCAL_QUEUE_MAX_TOTAL_BYTES) {
@@ -620,14 +624,6 @@ function persistSnapshot(
     return { ok: false, reason: "storage_error" };
   }
   const { storage } = access;
-  if (snapshot.items.length === 0) {
-    try {
-      storage.removeItem(key);
-      return { ok: true };
-    } catch {
-      return { ok: false, reason: "storage_error" };
-    }
-  }
   const record: PersistedLocalQueueRecord = {
     accountId: scope.accountId,
     items: snapshot.items.slice(0, LOCAL_QUEUE_MAX_ITEMS),
@@ -650,6 +646,24 @@ function persistSnapshot(
   try {
     previousKeyRaw = storage.getItem(key);
     previousOwnerRaw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
+    if (
+      previousKeyRaw !== persistedValues.get(key) ||
+      (previousOwnerRaw === null && previousKeyRaw !== null)
+    ) {
+      return { ok: false, reason: "storage_error" };
+    }
+    if (
+      previousOwnerRaw !== null &&
+      ownerStatus(previousOwnerRaw, scope.accountId, scope.tenantId) !==
+        "current"
+    ) {
+      return { ok: false, reason: "storage_error" };
+    }
+    if (snapshot.items.length === 0) {
+      storage.removeItem(key);
+      persistedValues.set(key, null);
+      return { ok: true };
+    }
   } catch {
     return { ok: false, reason: "storage_error" };
   }
@@ -659,21 +673,15 @@ function persistSnapshot(
       storage.setItem(LOCAL_QUEUE_OWNER_KEY, expectedOwner);
     }
     storage.setItem(key, serialized);
+    persistedValues.set(key, serialized);
     activeMemoryOwner = {
       accountId: scope.accountId,
       tenantId: scope.tenantId,
     };
     return { ok: true };
   } catch {
-    try {
-      if (previousKeyRaw === null) {
-        storage.removeItem(key);
-      } else {
-        storage.setItem(key, previousKeyRaw);
-      }
-    } catch {
-      // Best-effort rollback under quota exhaustion.
-    }
+    // setItem is atomic on failure. Rewriting the previous queue here could
+    // resurrect a withdrawal that landed while the owner write was pending.
     try {
       if (previousOwnerRaw === null) {
         storage.removeItem(LOCAL_QUEUE_OWNER_KEY);
@@ -693,38 +701,65 @@ function ensureHydratedResult(
   if (!isValidLocalQueueScope(scope)) {
     return { ok: true, snapshot: EMPTY_SNAPSHOT };
   }
-  // Always validate/scrub owner synchronously BEFORE hydrating or reading
-  // persisted items so a corrupt or mismatched owner never leaks stale items
-  // into the first render or gets silently overwritten.
-  reconcileLocalQueueOwnerInternal(scope.accountId, scope.tenantId, {
-    notify: false,
-    writeOwnerIfMissing: false,
-  });
+  if (!activeMemoryOwner) {
+    reconcileLocalQueueOwnerInternal(scope.accountId, scope.tenantId, {
+      notify: false,
+      passive: true,
+    });
+  }
   const key = localQueueStorageKey(scope);
-  if (hydratedKeys.has(key)) {
-    return { ok: true, snapshot: memorySnapshots.get(key) ?? EMPTY_SNAPSHOT };
-  }
+  const previous = memorySnapshots.get(key);
   const restored = readPersistedSnapshot(scope, key);
-  // CRITICAL (P2-1): never mark a cold key as hydrated-empty when storage is
-  // temporarily denied/unreadable; subsequent writes after storage recovers
-  // must re-read persisted items from disk instead of overwriting them!
-  if (!restored.ok) {
-    return restored;
+  if (restored.ok) {
+    memorySnapshots.set(key, restored.snapshot);
+  } else if (
+    previous?.items.length &&
+    previous.pauseReason === null &&
+    memorySnapshots.has(key)
+  ) {
+    // Preserve a recoverable draft, but never arm it on a transient read error.
+    memorySnapshots.set(key, { ...previous, pauseReason: "send_failed" });
   }
-  hydratedKeys.add(key);
-  memorySnapshots.set(key, restored.snapshot);
+  if (previous && previous !== memorySnapshots.get(key)) {
+    const runtime = runtimeStateByKey.get(key);
+    if (restored.ok && !restored.snapshot.items.length) {
+      runtimeStateByKey.delete(key);
+    } else if (restored.ok && runtime?.editingItemId) {
+      const before = previous.items.find(
+        (item) => item.id === runtime.editingItemId,
+      );
+      const after = restored.snapshot.items.find(
+        (item) => item.id === runtime.editingItemId,
+      );
+      if (
+        !after ||
+        after.idempotencyKey !== before?.idempotencyKey ||
+        after.body !== before.body
+      ) {
+        runtimeStateByKey.set(key, {
+          ...runtime,
+          editingDraft: "",
+          editingItemId: null,
+        });
+      }
+    }
+    // This read can also run inside React's getSnapshot.
+    queueMicrotask(() => notifyKey(key));
+  }
   return restored;
 }
 
 function ensureHydrated(scope: LocalQueueScope): LocalQueueSnapshot {
   const result = ensureHydratedResult(scope);
-  return result.ok ? result.snapshot : EMPTY_SNAPSHOT;
+  return result.ok
+    ? result.snapshot
+    : (memorySnapshots.get(localQueueStorageKey(scope)) ?? EMPTY_SNAPSHOT);
 }
 
 /**
  * Ensures both in-memory and persisted local queues belong strictly to the
- * active `(accountId, tenantId)`. Purges all state on account/tenant switches
- * (even when storage is unavailable) and self-heals corrupt owner entries.
+ * active `(accountId, tenantId)`. A switch invalidates the old memory even
+ * when storage is unavailable, while preserving a matching new owner.
  */
 export function reconcileLocalQueueOwner(
   accountId: string,
@@ -732,7 +767,6 @@ export function reconcileLocalQueueOwner(
 ): boolean {
   return reconcileLocalQueueOwnerInternal(accountId, tenantId, {
     notify: true,
-    writeOwnerIfMissing: false,
   });
 }
 
@@ -744,6 +778,21 @@ export function getLocalQueueSnapshot(
     return EMPTY_SNAPSHOT;
   }
   return ensureHydrated(scope);
+}
+
+export function isCurrentLocalQueueItem(
+  scope: LocalQueueScope,
+  item: LocalQueuedPromptItem,
+): boolean {
+  const current = ensureHydratedResult(scope);
+  // Edits and external replacements create new immutable items, including
+  // when the body and timestamp match but the idempotency key rotated.
+  return (
+    current.ok &&
+    current.snapshot.items.includes(item) &&
+    (current.snapshot.pauseReason === null ||
+      current.snapshot.pauseReason === "high_risk_blocked")
+  );
 }
 
 export function getLocalQueueRuntimeState(
@@ -770,6 +819,13 @@ export function updateLocalQueueRuntimeState(
   notifyKey(key);
 }
 
+function onQueueStorage(event: StorageEvent): void {
+  // Events can arrive out of order. Subscribers read the current value.
+  if (event.key === LOCAL_QUEUE_OWNER_KEY || event.key === null)
+    notifyAllKeys();
+  else notifyKey(event.key);
+}
+
 export function subscribeLocalQueue(
   scope: LocalQueueScope,
   listener: LocalQueueListener,
@@ -777,6 +833,9 @@ export function subscribeLocalQueue(
   const key = localQueueStorageKey(scope);
   let set = listenersByKey.get(key);
   if (!set) {
+    if (!listenersByKey.size && typeof window !== "undefined") {
+      window.addEventListener("storage", onQueueStorage);
+    }
     set = new Set();
     listenersByKey.set(key, set);
   }
@@ -785,6 +844,9 @@ export function subscribeLocalQueue(
     set?.delete(listener);
     if (set && set.size === 0) {
       listenersByKey.delete(key);
+      if (!listenersByKey.size && typeof window !== "undefined") {
+        window.removeEventListener("storage", onQueueStorage);
+      }
     }
   };
 }
@@ -824,7 +886,6 @@ export function enqueueLocalQueueItem(
   // previousOwnerRaw — keeps empty-store write failure 100% atomic (0 residual keys).
   reconcileLocalQueueOwnerInternal(scope.accountId, scope.tenantId, {
     notify: true,
-    writeOwnerIfMissing: false,
   });
   const normalizedBody = normalizeQueuedBody(input.body);
   if (!normalizedBody) {
@@ -1169,7 +1230,7 @@ export function clearLocalQueueScope(
       return false;
     }
   }
-  hydratedKeys.add(key);
+  persistedValues.set(key, null);
   memorySnapshots.set(key, EMPTY_SNAPSHOT);
   runtimeStateByKey.delete(key);
   notifyKey(key);

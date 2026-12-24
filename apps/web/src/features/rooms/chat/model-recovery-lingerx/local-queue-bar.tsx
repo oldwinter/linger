@@ -43,6 +43,7 @@ import {
   enqueueLocalQueueItem,
   getLocalQueueRuntimeState,
   getLocalQueueSnapshot,
+  isCurrentLocalQueueItem,
   type LocalQueueCompletionCausalGuard,
   type LocalQueueDispatchAttemptRecord,
   type LocalQueueDispatchPriorAttempt,
@@ -101,7 +102,9 @@ export interface LocalQueueBarProps {
   >;
   readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onSendMessage: (
-    composition: MessageComposition,
+    composition: MessageComposition & {
+      readonly validateQueuedSend: () => boolean;
+    },
     options?: LocalQueueSendOptions,
   ) => Promise<LocalQueueSendResult> | LocalQueueSendResult;
   readonly outgoingInFlightKeys?: ReadonlySet<string>;
@@ -1126,8 +1129,8 @@ export function LocalQueueBar({
   const scopeKey = localQueueStorageKey(scope);
   const effectiveRoomId = roomId ?? scope.sideChatId ?? scope.roomId;
 
-  // Belt-and-suspenders owner sync on prop changes (ensureHydrated already
-  // runs synchronous owner validation + corrupt-owner scrub before render read).
+  // An explicit identity switch can purge prior state. Passive reads must
+  // leave another tab's owner alone.
   useEffect(() => {
     reconcileLocalQueueOwner(scope.accountId, scope.tenantId);
   }, [scope.accountId, scope.tenantId]);
@@ -2228,7 +2231,7 @@ export function LocalQueueBar({
       const liveSnapshot = getLocalQueueSnapshot(scope);
       if (
         liveSnapshot.pauseReason !== null ||
-        !liveSnapshot.items.some((entry) => entry.id === item.id)
+        !liveSnapshot.items.includes(item)
       ) {
         return false;
       }
@@ -2255,7 +2258,7 @@ export function LocalQueueBar({
       if (guardVerdict !== "clear") {
         return false;
       }
-      if (getLocalQueueSnapshot(scope).pauseReason !== null) {
+      if (getLocalQueueSnapshot(scope) !== liveSnapshot) {
         return false;
       }
 
@@ -2321,14 +2324,7 @@ export function LocalQueueBar({
         if (!checkQueueTransportAllowed().ok) return false;
         const currentRuntime = getLocalQueueRuntimeState(scope);
         if (currentRuntime.editingItemId === capturedItemId) return false;
-        const liveItem = getLocalQueueSnapshot(scope).items.find(
-          (entry) => entry.id === capturedItemId,
-        );
-        return Boolean(
-          liveItem &&
-          liveItem.updatedAt === capturedUpdatedAt &&
-          liveItem.body === capturedBody,
-        );
+        return isCurrentLocalQueueItem(scope, item);
       };
 
       const commitRemovalAndTrack = (
@@ -2429,6 +2425,7 @@ export function LocalQueueBar({
               ? { mentionTokens: { ...item.mentionTokens } }
               : {}),
             messageIdempotencyKey: capturedIdempotencyKey,
+            validateQueuedSend: isItemVersionStillValid,
             onCommitted: (messageId, createdAt) => {
               commitRemovalAndTrack(messageId, createdAt);
             },
@@ -2531,6 +2528,9 @@ export function LocalQueueBar({
         if (confirmedByServer) {
           return true;
         }
+        // A withdrawn item is not a failed send. Do not attach its error
+        // or a retry pause to a replacement supplied by another tab.
+        if (!getLocalQueueSnapshot(scope).items.includes(item)) return false;
         setLocalQueuePauseReason(scope, "send_failed", capturedAuthEpoch);
         updateLocalQueueRuntimeState(
           scope,
@@ -2710,7 +2710,7 @@ export function LocalQueueBar({
   }
 
   function saveEditing() {
-    if (!editingItemId) return;
+    if (!editingItemId || getLocalQueueSnapshot(scope) !== snapshot) return;
     if (!editingDraft.trim()) return;
     const saved = updateLocalQueueItem(scope, editingItemId, editingDraft);
     if (saved.ok) {
@@ -2743,6 +2743,7 @@ export function LocalQueueBar({
 
   function handleResume() {
     if (
+      getLocalQueueSnapshot(scope) !== snapshot ||
       isEditing ||
       modelSwitchLocked ||
       sharedUpdateInFlightRef?.current ||
@@ -2829,6 +2830,7 @@ export function LocalQueueBar({
   }
 
   function handleClearAll() {
+    if (getLocalQueueSnapshot(scope) !== snapshot) return;
     if (dispatchInFlightRef.current || dispatchingItemId !== null) return;
     if (!clearLocalQueueScope(scope)) {
       setQueueError({ message: t(m.queueStorageError), scopeKey });
@@ -2838,6 +2840,7 @@ export function LocalQueueBar({
   }
 
   function handleRemoveItem(itemId: string) {
+    if (getLocalQueueSnapshot(scope) !== snapshot) return;
     if (dispatchingItemId === itemId) return;
     const removed = tryRemoveLocalQueueItem(scope, itemId);
     if (!removed.ok && removed.reason === "storage_error") {
