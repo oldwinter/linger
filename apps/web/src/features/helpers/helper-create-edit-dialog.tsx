@@ -273,9 +273,7 @@ export function HelperCreateEditDialog({
   const intent = draftIntent ?? editTarget?.description ?? "";
   const [draftPurpose, setPurpose] = useState<HelperPurpose>();
   const purpose = draftPurpose ?? editTarget?.purpose ?? "goal";
-  const [manualPurpose, setManualPurpose] = useState<boolean>(
-    isEdit || isReuse,
-  );
+  const [manualPurpose, setManualPurpose] = useState(isEdit);
   const [draftName, setName] = useState<string>();
   const name = draftName ?? editTarget?.name ?? "";
   const [nameManuallyEdited, setNameManuallyEdited] = useState<boolean>(isEdit);

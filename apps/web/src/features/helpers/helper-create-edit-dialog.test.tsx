@@ -568,6 +568,13 @@ describe("HelperCreateEditDialog", () => {
     expect(firstBox).not.toBeChecked();
     expect(secondBox).not.toBeChecked();
 
+    const goal = screen.getByRole("button", { name: "Get something done" });
+    expect(goal).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText("Selected manually")).not.toBeInTheDocument();
+    expect(screen.getByText("Changeable anytime")).toBeVisible();
+    fireEvent.click(goal);
+    expect(screen.getByText("Selected manually")).toBeVisible();
+
     fireEvent.click(firstBox);
     expect(firstBox).toBeChecked();
     expect(secondBox).not.toBeChecked();
@@ -1123,6 +1130,7 @@ describe("HelperCreateEditDialog", () => {
         `${zhCN.helpers.handoffSourceHelperRule}\uff1aSlice 03 verified`,
       );
       expect(ruleCheckbox).toBeVisible();
+      expect(screen.getByText(zhCN.helpers.changeableHint)).toBeVisible();
       expect(
         screen.getByLabelText(
           `${zhCN.helpers.handoffSourceMemorySummary}\uff1aTwo rounds completed`,
