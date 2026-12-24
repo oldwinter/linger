@@ -434,6 +434,103 @@ afterEach(() => {
 });
 
 describe("RoutinesPage", () => {
+  it("keeps indistinguishable rows stable across reversed input without promoting credentials or raw IDs to controls", async () => {
+    const daily = sampleRoutines()[0]!;
+    const rows = ["second", "first"].map((id) => ({
+      ...daily,
+      id,
+      room_id: "private-room-id",
+      mention_actor_id: undefined,
+      name: id === "first" ? "token=private_sample_value" : id,
+      instruction: "Private input",
+    }));
+    for (const routines of [rows, [...rows].reverse()]) {
+      const { unmount, runCalls } = renderRoutinesPage({ routines });
+      const run = await screen.findByRole("button", {
+        name: "Run now Untitled automation (2)",
+      });
+      fireEvent.click(run);
+      await waitFor(() => expect(runCalls).toEqual(["second"]));
+      expect(
+        screen.getByRole("button", { name: "History Untitled automation (1)" }),
+      ).toBeVisible();
+      unmount();
+    }
+  });
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps action targets stable across grouping, status filters and search (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const daily = sampleRoutines()[0]!;
+      const { runCalls, patchCalls, deleteCalls } = renderRoutinesPage({
+        routines: [
+          daily,
+          {
+            ...daily,
+            id: "second",
+            room_id: "room-ops",
+            mention_actor_id: undefined,
+            enabled: false,
+          },
+          {
+            ...daily,
+            id: "hidden",
+            room_id: "missing",
+            name: "",
+            instruction: "Private input",
+          },
+        ],
+      });
+      const target = "Morning Briefing · Release Ops";
+      const run = zh ? "\u7acb\u5373\u8fd0\u884c" : "Run now";
+      const enable = zh
+        ? "\u542f\u7528\u81ea\u52a8\u5316"
+        : "Enable automation";
+      const remove = zh
+        ? "\u5220\u9664\u81ea\u52a8\u5316"
+        : "Delete automation";
+      const confirm = zh
+        ? "\u786e\u8ba4\u5220\u9664\u81ea\u52a8\u5316"
+        : "Confirm delete automation";
+      const untitled = zh
+        ? "\u672a\u547d\u540d\u81ea\u52a8\u5316"
+        : "Untitled automation";
+      const button = (name: string) => screen.getByRole("button", { name });
+      await screen.findByTestId("global-routine-row-second");
+      expect(button(`${run} Morning Briefing · Another Me`)).toBeVisible();
+      expect(button(`${run} ${target}`)).toBeVisible();
+      expect(button(`${run} ${untitled}`)).toBeVisible();
+      fireEvent.click(screen.getByTestId("routines-view-upcoming"));
+      fireEvent.click(screen.getByTestId("routines-filter-paused"));
+      fireEvent.change(screen.getByTestId("routines-search-input"), {
+        target: { value: "Release Ops" },
+      });
+      fireEvent.click(button(`${run} ${target}`));
+      await waitFor(() => expect(runCalls).toEqual(["second"]));
+      const toggle = screen.getByRole("switch", {
+        name: `${enable} ${target}`,
+        checked: false,
+      });
+      fireEvent.click(toggle);
+      await waitFor(() =>
+        expect(patchCalls).toMatchObject([
+          { routineId: "second", body: { enabled: true } },
+        ]),
+      );
+      fireEvent.click(screen.getByTestId("routines-filter-active"));
+      fireEvent.click(
+        await screen.findByRole("button", { name: `${remove} ${target}` }),
+      );
+      expect(deleteCalls).toHaveLength(0);
+      fireEvent.click(button(`${confirm} ${target}`));
+      await waitFor(() =>
+        expect(deleteCalls).toMatchObject([{ routineId: "second" }]),
+      );
+    },
+  );
+
   it("renders grouped routines with model/precheck/PR-watch/archived metadata and switches to Next run view", async () => {
     renderRoutinesPage();
 
@@ -451,13 +548,13 @@ describe("RoutinesPage", () => {
     expect(within(archivedRow).getByText("Archived · Read-only")).toBeVisible();
     expect(within(archivedRow).getByRole("switch")).toBeDisabled();
     expect(
-      within(archivedRow).queryByRole("button", { name: "Run now" }),
+      within(archivedRow).queryByRole("button", { name: /^Run now/ }),
     ).toBeNull();
     expect(
-      within(archivedRow).queryByRole("button", { name: "Edit automation" }),
+      within(archivedRow).queryByRole("button", { name: /^Edit automation/ }),
     ).toBeNull();
     expect(
-      within(archivedRow).queryByRole("button", { name: "Delete automation" }),
+      within(archivedRow).queryByRole("button", { name: /^Delete automation/ }),
     ).toBeNull();
 
     // Switch to chronological Next run view and verify Bot/Room link navigates to room chat.
@@ -658,7 +755,11 @@ describe("RoutinesPage", () => {
     });
 
     // Run Now triggers POST /v0/routines/:id/run and shows confirmation toast.
-    fireEvent.click(within(dailyRow).getByRole("button", { name: "Run now" }));
+    fireEvent.click(
+      within(dailyRow).getByRole("button", {
+        name: "Run now Morning Briefing",
+      }),
+    );
     await waitFor(() => expect(runCalls).toEqual(["routine-daily"]));
     await waitFor(() =>
       expect(
@@ -670,12 +771,14 @@ describe("RoutinesPage", () => {
 
     // Two-step Delete requires explicit confirmation before firing DELETE.
     fireEvent.click(
-      within(dailyRow).getByRole("button", { name: "Delete automation" }),
+      within(dailyRow).getByRole("button", {
+        name: "Delete automation Morning Briefing",
+      }),
     );
     expect(deleteCalls).toHaveLength(0);
     fireEvent.click(
       within(dailyRow).getByRole("button", {
-        name: "Confirm delete automation",
+        name: "Confirm delete automation Morning Briefing",
       }),
     );
     await waitFor(() => expect(deleteCalls).toHaveLength(1));
@@ -695,7 +798,9 @@ describe("RoutinesPage", () => {
     );
 
     fireEvent.click(
-      within(dailyRow).getByRole("button", { name: "Edit automation" }),
+      within(dailyRow).getByRole("button", {
+        name: "Edit automation Morning Briefing",
+      }),
     );
     const editDialog = await screen.findByRole("dialog", {
       name: "Edit automation",
@@ -876,9 +981,11 @@ describe("RoutinesPage", () => {
 
     // Now test concurrent Run now locks across both rows.
     const dailyRunBtn = within(dailyRow).getByRole("button", {
-      name: "Run now",
+      name: "Run now Morning Briefing",
     });
-    const prRunBtn = within(prRow).getByRole("button", { name: "Run now" });
+    const prRunBtn = within(prRow).getByRole("button", {
+      name: "Run now PR #928 CI Watch",
+    });
 
     fireEvent.click(dailyRunBtn);
     await waitFor(() => expect(dailyRunBtn).toBeDisabled());
@@ -925,7 +1032,9 @@ describe("RoutinesPage", () => {
     );
     expect(toggleSwitch).not.toBeDisabled();
 
-    const runBtn = within(dailyRow).getByRole("button", { name: "Run now" });
+    const runBtn = within(dailyRow).getByRole("button", {
+      name: "Run now Morning Briefing",
+    });
     fireEvent.click(runBtn);
     await waitFor(() =>
       expect(
@@ -993,7 +1102,11 @@ describe("RoutinesPage", () => {
     expect(within(row).queryByText("()")).toBeNull();
 
     // Expand details and verify the Open <room> link constrains width and truncates cleanly.
-    fireEvent.click(within(row).getByRole("button", { name: "Show details" }));
+    fireEvent.click(
+      within(row).getByRole("button", {
+        name: "Show details Future Enum Check",
+      }),
+    );
     const openLink = within(row).getByRole("link", {
       name: `Open ${ultraLongRoomName}`,
     });
@@ -1193,7 +1306,11 @@ describe("RoutinesPage", () => {
     const dailyRow = await screen.findByTestId(
       "global-routine-row-routine-daily",
     );
-    fireEvent.click(within(dailyRow).getByRole("button", { name: "History" }));
+    fireEvent.click(
+      within(dailyRow).getByRole("button", {
+        name: "History Morning Briefing",
+      }),
+    );
 
     const historyDialog = await screen.findByRole("dialog", {
       name: "Run history",
@@ -1222,7 +1339,9 @@ describe("RoutinesPage", () => {
     fireEvent.change(focusTextarea, {
       target: { value: "Focus on P0 customer regressions" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Save focus" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save focus Another Me" }),
+    );
     await waitFor(() =>
       expect(lookAroundPatches).toEqual([
         { focus_prompt: "Focus on P0 customer regressions" },
@@ -1235,7 +1354,9 @@ describe("RoutinesPage", () => {
     const prRow = await screen.findByTestId("global-routine-row-routine-pr");
 
     fireEvent.click(
-      within(prRow).getByRole("button", { name: "Edit automation" }),
+      within(prRow).getByRole("button", {
+        name: "Edit automation PR #928 CI Watch",
+      }),
     );
     const editDialog = await screen.findByRole("dialog", {
       name: "Edit automation",
@@ -1444,10 +1565,10 @@ describe("RoutinesPage", () => {
       ),
     ).toBeDisabled();
     expect(
-      within(sharedCard).queryByRole("button", { name: "Save focus" }),
+      within(sharedCard).queryByRole("button", { name: /^Save focus/ }),
     ).toBeNull();
     expect(
-      within(sharedCard).queryByRole("button", { name: "Run sweep now" }),
+      within(sharedCard).queryByRole("button", { name: /^Run sweep now/ }),
     ).toBeNull();
     expect(runCalls).toHaveLength(0);
 
@@ -1461,7 +1582,7 @@ describe("RoutinesPage", () => {
     expect(ownedFocus).not.toHaveAttribute("maxlength");
     fireEvent.change(ownedFocus, { target: { value: "Draft A" } });
     fireEvent.click(
-      within(ownedCard).getByRole("button", { name: "Save focus" }),
+      within(ownedCard).getByRole("button", { name: "Save focus Owned Agent" }),
     );
     await waitFor(() => expect(patchCalls).toHaveLength(1));
 
@@ -1481,7 +1602,7 @@ describe("RoutinesPage", () => {
       ),
     ).toHaveTextContent("600 / 1000");
     const saveBtn = within(ownedCard).getByRole("button", {
-      name: "Save focus",
+      name: "Save focus Owned Agent",
     });
     expect(saveBtn).toBeEnabled();
     fireEvent.click(saveBtn);

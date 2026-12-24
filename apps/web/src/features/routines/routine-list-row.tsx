@@ -50,6 +50,8 @@ import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { routineTargetName } from "./automation-targets";
+import { automationTargetMessages } from "./automation-targets.messages";
 import { formatQuietCheckTime } from "./clarity-lingerx/quiet-trace-model";
 import { routinesClarityMessages as cm } from "./clarity-lingerx/routines-clarity.messages";
 import {
@@ -282,6 +284,7 @@ function instructionPreview(instruction: string): string {
 }
 
 export interface RoutineListRowProps {
+  readonly actionTarget?: string;
   readonly client?: TeamHubClient;
   readonly context: RoutineRoomContext;
   readonly deleting: boolean;
@@ -300,6 +303,7 @@ export interface RoutineListRowProps {
 }
 
 export function RoutineListRow({
+  actionTarget,
   client,
   context,
   deleting,
@@ -380,6 +384,9 @@ export function RoutineListRow({
   const displayName = quotaWait
     ? quotaWait.title || t(qm.untitledTask)
     : routineDisplayName(routine, t(m.untitledAutomation));
+  const target = actionTarget ?? routineTargetName(routine, quotaWait, t);
+  const actionLabel = (action: string) =>
+    t(automationTargetMessages.action, { action, target });
   const showInstructionPreview =
     scheduled &&
     instructionFirstLine.length > 0 &&
@@ -496,6 +503,7 @@ export function RoutineListRow({
               <button
                 aria-controls={detailsId}
                 aria-expanded={expanded}
+                aria-label={quotaWait ? undefined : target}
                 className={cn(
                   "min-w-0 max-w-full truncate rounded-sm text-left text-sm font-medium leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                   shortId && "inline-flex items-baseline gap-1.5",
@@ -797,7 +805,7 @@ export function RoutineListRow({
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 pl-5 lg:pl-0">
           {confirmingDelete && deletable ? (
             <div
-              aria-label={t(rm.confirmRoutineDeletion)}
+              aria-label={actionLabel(t(rm.confirmRoutineDeletion))}
               className="flex items-center gap-1.5 rounded-lg border border-destructive/30 bg-(--app-status-danger-surface) px-2 py-1"
               role="group"
             >
@@ -805,7 +813,7 @@ export function RoutineListRow({
                 {t(rm.deleteQuestion)}
               </span>
               <Button
-                aria-label={t(rm.confirmDeleteRoutine)}
+                aria-label={actionLabel(t(rm.confirmDeleteRoutine))}
                 data-voice-risk="never"
                 disabled={deleting}
                 loading={deleting}
@@ -817,6 +825,7 @@ export function RoutineListRow({
                 {deleting ? t(rm.deleting) : t(rm.confirmDelete)}
               </Button>
               <Button
+                aria-label={actionLabel(t(commonMessages.cancel))}
                 data-voice-close=""
                 disabled={deleting}
                 onClick={() => setConfirmingDelete(false)}
@@ -832,7 +841,9 @@ export function RoutineListRow({
               <button
                 aria-controls={detailsId}
                 aria-expanded={expanded}
-                aria-label={t(expanded ? m.collapseAction : m.inspectAction)}
+                aria-label={actionLabel(
+                  t(expanded ? m.collapseAction : m.inspectAction),
+                )}
                 className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                 data-voice-close={expanded || undefined}
                 onClick={() => setExpanded((current) => !current)}
@@ -846,7 +857,7 @@ export function RoutineListRow({
               </button>
 
               <button
-                aria-label={t(rm.historyAction)}
+                aria-label={actionLabel(t(rm.historyAction))}
                 className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                 data-testid={`global-routine-history-${routine.id}`}
                 onClick={() => onOpenHistory(routine)}
@@ -858,7 +869,7 @@ export function RoutineListRow({
 
               {runnable ? (
                 <button
-                  aria-label={t(m.runNowAction)}
+                  aria-label={actionLabel(t(m.runNowAction))}
                   className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none"
                   data-voice-risk="never"
                   disabled={running || deleting}
@@ -884,7 +895,7 @@ export function RoutineListRow({
 
               {editable ? (
                 <button
-                  aria-label={t(m.editAction)}
+                  aria-label={actionLabel(t(m.editAction))}
                   className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 motion-reduce:transition-none"
                   disabled={deleting}
                   onClick={() => onEdit(routine)}
@@ -897,7 +908,7 @@ export function RoutineListRow({
 
               {deletable ? (
                 <button
-                  aria-label={t(rm.deleteRoutine)}
+                  aria-label={actionLabel(t(rm.deleteRoutine))}
                   className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 motion-reduce:transition-none"
                   data-voice-risk="never"
                   disabled={deleting || running}
@@ -911,8 +922,8 @@ export function RoutineListRow({
 
               <button
                 aria-checked={routine.enabled}
-                aria-label={t(
-                  routine.enabled ? rm.pauseRoutine : rm.enableRoutine,
+                aria-label={actionLabel(
+                  t(routine.enabled ? rm.pauseRoutine : rm.enableRoutine),
                 )}
                 className="group relative inline-flex h-8 min-w-10 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                 data-voice-risk="never"

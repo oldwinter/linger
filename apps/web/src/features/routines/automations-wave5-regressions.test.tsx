@@ -23,6 +23,7 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { setLanguage } from "@/i18n/language";
 
 import AutomationsLookAroundTab from "./automations-look-around-tab";
 import { RoutineListRow } from "./routine-list-row";
@@ -80,6 +81,112 @@ afterEach(() => {
 });
 
 describe("Wave 5 Automations & Routines regressions (#1354, #1355, #1540, #1366)", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "targets the right Look Around helper by name even for duplicates and read-only cards (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const runtime = createTestTeamHubRuntime();
+      const sample = runtime.seed.tenantAgents[0]!;
+      const owner = {
+        ...sample.created_by,
+        id: OWNER_ID,
+        display_name: "Ada",
+        tenant_id: TENANT_ID,
+        kind: "human" as const,
+      };
+      const helpers = ["b", "a", "shared", "unnamed"].map((id) => ({
+        ...sample,
+        actor: {
+          ...sample.actor,
+          id,
+          display_name: id === "unnamed" ? "" : "Pilot",
+          tenant_id: TENANT_ID,
+        },
+        created_by:
+          id === "shared"
+            ? { ...owner, id: "peer", display_name: "Lee" }
+            : owner,
+      }));
+      const rooms = helpers.map(({ actor }) => ({
+        ...runtime.seed.rooms[0]!,
+        tenant_id: TENANT_ID,
+        id: "dm-" + actor.id,
+        kind: "direct" as const,
+        direct_peer: actor,
+      }));
+      const path = "/v0/tenants/{tenantId}/agents/{agentId}/look-around";
+      const calls: unknown[] = [];
+      const enabled = new Set(["b"]);
+      runtime.server
+        .on("GET", "/v0/me", () => ({
+          account: { id: ACCOUNT_ID },
+          actors: [owner],
+        }))
+        .on("GET", path, ({ params }) => ({
+          enabled: enabled.has(params.agentId!),
+          focus_prompt: "Private prompt",
+        }))
+        .on("POST", `${path}/run`, ({ params }) => {
+          calls.push(params.agentId);
+          return {};
+        })
+        .on("PATCH", path, ({ params, body }) => {
+          calls.push([params.agentId, body]);
+          enabled.delete(params.agentId!);
+          return { enabled: false };
+        });
+      wrap(
+        runtime,
+        <AutomationsLookAroundTab
+          agents={helpers}
+          rooms={rooms}
+          tenantId={TENANT_ID}
+        />,
+      );
+      const target = zh
+        ? "Pilot · \u7531 Ada \u521b\u5efa\uff082\uff09"
+        : "Pilot · by Ada (2)";
+      const pause = zh
+        ? "\u6682\u505c\u4e3b\u52a8\u5de1\u68c0"
+        : "Pause Look Around sweeps";
+      const enable = zh
+        ? "\u542f\u7528\u4e3b\u52a8\u5de1\u68c0"
+        : "Enable Look Around sweeps";
+      const run = zh ? "\u7acb\u5373\u5de1\u68c0" : "Run sweep now";
+      const settings = zh ? "\u5b8c\u6574\u8bbe\u7f6e" : "Full settings";
+      const focus = zh ? "\u5173\u6ce8\u65b9\u5411" : "Focus guidance";
+      const shared = zh ? "Pilot · \u7531 Lee \u521b\u5efa" : "Pilot · by Lee";
+      const unnamed = zh ? "\u672a\u547d\u540d\u52a9\u624b" : "Unnamed helper";
+      const toggle = await screen.findByRole("switch", {
+        name: `${pause} ${target}`,
+        checked: true,
+      });
+      expect(
+        screen.getByRole("textbox", { name: `${focus} ${target}` }),
+      ).toHaveValue("Private prompt");
+      expect(
+        screen.getByRole("textbox", { name: `${focus} ${shared}` }),
+      ).toBeDisabled();
+      expect(
+        screen.getByRole("textbox", { name: `${focus} ${unnamed}` }),
+      ).toBeEnabled();
+      expect(screen.getAllByRole("switch")).toHaveLength(3);
+      expect(
+        screen.getByRole("link", { name: `${settings} ${target}` }),
+      ).toHaveAttribute("href", `/t/${TENANT_ID}/rooms/dm-b/chat`);
+      fireEvent.click(screen.getByRole("button", { name: `${run} ${target}` }));
+      await waitFor(() => expect(calls).toEqual(["b"]));
+      fireEvent.click(toggle);
+      expect(
+        await screen.findByRole("switch", {
+          name: `${enable} ${target}`,
+          checked: false,
+        }),
+      ).toBe(toggle);
+      expect(calls).toEqual(["b", ["b", { enabled: false }]]);
+    },
+  );
   it("renders neutral fallback labels for unknown forward runs_in_mode and results_to_mode instead of mislabeling as current chat (#1355)", () => {
     const runtime = createTestTeamHubRuntime();
     const routine = makeRoutine({
@@ -304,14 +411,20 @@ describe("Wave 5 Automations & Routines regressions (#1354, #1355, #1540, #1366)
     );
 
     // #1354: Run sweep now double-click fires once
-    const runBtn = screen.getByRole("button", { name: "Run sweep now" });
+    const runBtn = screen.getByRole("button", {
+      name: "Run sweep now LingerX Self Evolution Ratchet Specialist",
+    });
     runBtn.click();
     runBtn.click();
     await waitFor(() => expect(runCount).toBe(1));
     resolveRun({});
 
     // #1540: Full settings triggers external reveal for agentInfo look-around sub-tab
-    fireEvent.click(screen.getByRole("link", { name: "Full settings" }));
+    fireEvent.click(
+      screen.getByRole("link", {
+        name: "Full settings LingerX Self Evolution Ratchet Specialist",
+      }),
+    );
     const pending = peekPendingExternalPanelOpen({
       accountId: ACCOUNT_ID,
       roomId: ROOM_ID,

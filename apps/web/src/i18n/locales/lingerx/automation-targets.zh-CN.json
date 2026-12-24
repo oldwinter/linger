@@ -1,0 +1,10 @@
+{
+  "automationTargets": {
+    "action": "{action} {target}",
+    "contextual": "{name} · {context}",
+    "numbered": "{name}（{number}）",
+    "creator": "由 {name} 创建",
+    "unnamedHelper": "未命名助手",
+    "pauseSweeps": "暂停主动巡检"
+  }
+}
