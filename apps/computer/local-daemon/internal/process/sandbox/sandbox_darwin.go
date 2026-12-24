@@ -131,6 +131,12 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 	for _, p := range expandDarwinPaths(policy.ReadOnlyPaths) {
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q) (literal %q))\n", sbplEscape(p), sbplEscape(p))
 	}
+	// Codex opens installation_id with O_RDWR|O_CREAT even for a valid ID.
+	// Grant data only on the validated canonical leaf. Do not expand aliases
+	// or override the credential and control-plane denies below.
+	if id := policy.installationID; id != nil {
+		fmt.Fprintf(&b, "(allow file-write-data (literal %q))\n", sbplEscape(id.path))
+	}
 
 	// Host sensitive credential paths: deny read, write, and Unix socket access.
 	for _, p := range expandDarwinPaths(policy.DeniedPaths) {

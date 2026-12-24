@@ -2567,9 +2567,10 @@ func TestResidentProcessesRemainReusableAcrossMonitorTicksWithFnmAndShellTimeout
 	if err != nil {
 		t.Fatal(err)
 	}
-	codexTurnLog := filepath.Join(root, "codex-turns.log")
-	claudeTurnLog := filepath.Join(root, "claude-turns.log")
-	piTurnLog := filepath.Join(root, "pi-turns.log")
+	// Keep the turn logs inside the sandboxed residents' writable workspace.
+	codexTurnLog := filepath.Join(workDir, "codex-turns.log")
+	claudeTurnLog := filepath.Join(workDir, "claude-turns.log")
+	piTurnLog := filepath.Join(workDir, "pi-turns.log")
 
 	codexScript := `#!/usr/bin/env fixture-node
 if [ "$1" = "--version" ]; then echo "codex-cli 0.171.0"; exit 0; fi
