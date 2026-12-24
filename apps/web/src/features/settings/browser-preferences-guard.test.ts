@@ -85,6 +85,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Recent post-call voice recap cards (`linger.voice-call-recaps.v1`), dismissible inline and cleared on logout.",
   "features/rooms/members/agent-avatar.ts":
     "Avatar choices cached for display, not a setting this section offers.",
+  "features/rooms/members/model-pin-order.ts":
+    "Local chat model favorites per account, tenant, computer, grant and runtime, managed and cleared inline in the picker.",
   "features/rooms/pocket-notes/pocket-note-draft.ts":
     "Unsynced local Pocket Note drafts and cross-tab sync signals, owned and deliberately discarded inside the Pocket Notes panel.",
   "features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-storage.ts":

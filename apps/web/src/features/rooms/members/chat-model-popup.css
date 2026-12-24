@@ -1,0 +1,103 @@
+.chat-model-popup .dropdown-options-list {
+  max-height: min(18rem, calc(100dvh - 104px));
+}
+
+.chat-model-popup .dropdown-option-label .text-muted-foreground {
+  opacity: 1;
+}
+
+.chat-model-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  flex-shrink: 0;
+  border-radius: 8px;
+}
+
+.chat-model-row .dropdown-option {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-model-row:focus-within,
+.chat-model-row:hover,
+.chat-model-row:has([aria-selected="true"]) {
+  background: hsl(var(--town-accent));
+}
+
+.chat-model-row [draggable="true"] {
+  cursor: grab;
+}
+
+.chat-model-row[data-drop="before"] {
+  box-shadow: inset 0 2px hsl(var(--town-foreground));
+}
+
+.chat-model-row[data-drop="after"] {
+  box-shadow: inset 0 -2px hsl(var(--town-foreground));
+}
+
+.chat-model-actions,
+.chat-model-moves {
+  display: flex;
+  gap: 2px;
+  padding-right: 4px;
+}
+
+.chat-model-actions button,
+.chat-model-moves button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 6px;
+  color: hsl(var(--town-foreground));
+}
+
+.chat-model-popup label:focus-within,
+.chat-model-row button:focus-visible {
+  outline: 2px solid hsl(var(--town-foreground) / 0.7);
+  outline-offset: -2px;
+}
+
+.chat-model-actions button:hover,
+.chat-model-moves button:enabled:hover {
+  background: hsl(var(--town-foreground) / 0.1);
+}
+
+.chat-model-moves {
+  flex-basis: 100%;
+  justify-content: flex-end;
+  padding-bottom: 4px;
+}
+
+.chat-model-moves button {
+  padding: 0 8px;
+  font-size: 0.8125rem;
+}
+
+.chat-model-moves button:disabled {
+  opacity: 0.45;
+}
+
+@media (hover: hover) and (pointer: fine) and (min-width: 521px) {
+  .chat-model-row:not(:hover, :focus-within) .chat-model-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (any-pointer: coarse), (max-width: 520px) {
+  .chat-model-row:not(:hover, :focus-within) .chat-model-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .chat-model-actions button,
+  .chat-model-moves button {
+    min-width: 40px;
+    min-height: 40px;
+  }
+}
