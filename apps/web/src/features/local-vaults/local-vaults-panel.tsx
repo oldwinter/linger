@@ -21,8 +21,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { computeMeshMessages } from "@/features/local-computer/compute-mesh.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
+import { formatDateTime } from "@/lib/date-format";
 
 import {
   filterLocalVaultStatuses,
@@ -45,6 +47,36 @@ import {
 
 export const localVaultsQueryKey = (tenantId: string, computerId?: string) =>
   ["local-vaults", tenantId, computerId ?? "desktop"] as const;
+
+function LastIndexed({ value }: { value: string | undefined }) {
+  const t = useT();
+  const locale = formatLocale();
+  if (typeof value !== "string" || !value) return null;
+  const instant = new Date(value);
+  if (!Number.isFinite(instant.getTime())) return null;
+
+  const full = formatDateTime(
+    instant,
+    { dateStyle: "long", timeStyle: "long" },
+    locale,
+  );
+  return (
+    <time
+      aria-label={t(m.lastIndexed, { time: full })}
+      className="inline-flex max-w-max min-w-min flex-1 flex-wrap gap-x-1"
+      dateTime={value}
+    >
+      <span>
+        {t(m.lastIndexed, {
+          time: formatDateTime(instant, { timeStyle: "medium" }, locale),
+        })}
+      </span>
+      <span>
+        ({formatDateTime(instant, { timeZoneName: "shortOffset" }, locale)})
+      </span>
+    </time>
+  );
+}
 
 export interface LocalVaultsPanelProps {
   readonly tenantId: string;
@@ -459,7 +491,7 @@ export function LocalVaultsPanel({
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs whitespace-nowrap text-muted-foreground">
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs whitespace-nowrap text-muted-foreground">
                       <span>
                         {t(m.noteCountLabel, { count: vault.note_count })}
                       </span>
@@ -469,15 +501,7 @@ export function LocalVaultsPanel({
                       <span>
                         {t(m.tagCountLabel, { count: vault.tag_count })}
                       </span>
-                      {vault.indexed_at ? (
-                        <span>
-                          {t(m.lastIndexed, {
-                            time: new Date(
-                              vault.indexed_at,
-                            ).toLocaleTimeString(),
-                          })}
-                        </span>
-                      ) : null}
+                      <LastIndexed value={vault.indexed_at} />
                       {isExpert ? (
                         <span className="font-mono text-[11px] wrap-anywhere whitespace-normal opacity-80">
                           {vault.vault_id}
