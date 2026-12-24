@@ -23,6 +23,7 @@ import (
 // No process environment is consulted to choose a source home.
 type CodexHomeOptions struct {
 	SharedHome, UserHome, CodexVersion string
+	WorkingDirectory                   string
 	CodexCustomArgs                    []string
 	// ReadOnlySweep selects sandbox_mode="read-only" for autonomous Look Around
 	// sweeps instead of workspace-write.
@@ -234,7 +235,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		// Compute skills and merged disable rules BEFORE publishing config.toml
 		// so no stripped intermediate config.toml is ever written to disk, and
 		// fail closed if scanning or stale-link cleanup fails.
-		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, config, logger)
+		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, opts.WorkingDirectory, config, logger)
 		if syncErr != nil {
 			sanitizedErr := sanitizeCodexSkillSyncError(syncErr)
 			if logger != nil {
@@ -645,7 +646,7 @@ func openExistingProjectionRoot(path string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	if named.Mode()&os.ModeSymlink != 0 || !named.IsDir() {
+	if isDirectoryLinkMode(named.Mode()) || !named.IsDir() {
 		return nil, errors.New("Runtime home must remain a real directory")
 	}
 	root, err := os.OpenRoot(path)
@@ -654,7 +655,7 @@ func openExistingProjectionRoot(path string) (*os.Root, error) {
 	}
 	opened, e1 := root.Stat(".")
 	rechecked, e2 := os.Lstat(path)
-	if e1 != nil || e2 != nil || rechecked.Mode()&os.ModeSymlink != 0 || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
+	if e1 != nil || e2 != nil || isDirectoryLinkMode(rechecked.Mode()) || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
 		_ = root.Close()
 		return nil, errors.New("Runtime home must remain the same real directory")
 	}

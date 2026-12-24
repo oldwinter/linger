@@ -869,3 +869,30 @@ func TestCatalogScanClassifiesAndSanitizesPermissionErrorsWithoutPathLeak(t *tes
 		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "cursor", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
 	})
 }
+
+func TestCatalogCodexScanApplies4096LimitPerRoot(t *testing.T) {
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	codexRoot := filepath.Join(home, ".codex", "skills")
+	writeSkillFile(t, filepath.Join(agentsRoot, "user-skill", "SKILL.md"),
+		"---\nname: user-skill\ndescription: User skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(codexRoot, "codex-skill", "SKILL.md"),
+		"---\nname: codex-skill\ndescription: Codex skill\n---\n", 0o600)
+	// 2500 hidden entries in each root (5000 total > 4096, each root <= 4096).
+	for _, root := range []string{agentsRoot, codexRoot} {
+		for i := range 2500 {
+			if err := os.WriteFile(filepath.Join(root, fmt.Sprintf(".hidden-%04d", i)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	scanned := handleOutcome[scannedOutcome](t, openTestCatalog(t, home, now), func() Command {
+		c := testCommand(now)
+		c.RuntimeType = "codex"
+		return c
+	}())
+	if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 2 {
+		t.Fatalf("per-root 4096 Codex scan failed: outcome=%q len=%d items=%+v", scanned.Outcome, len(scanned.Items), scanned.Items)
+	}
+}

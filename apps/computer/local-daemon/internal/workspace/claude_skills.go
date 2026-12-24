@@ -39,55 +39,57 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 	var result []ClaudeSkill
 	seen := map[string]bool{}
 	scannedEntries := 0
-	scan := func(root, source string) error {
+	scan := func(root, source, scopeLabel string) error {
 		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
 		if exceeded {
-			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+			return skillScanLimitError(scopeLabel)
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".") {
+			if strings.HasPrefix(entry.Name(), ".") || entry.Type().IsRegular() {
 				continue
 			}
-			entryType := entry.Type()
-			if entryType.IsRegular() || entryType&os.ModeIrregular != 0 {
+			entryPath := filepath.Join(root, entry.Name())
+			entryInfo, err := os.Lstat(entryPath)
+			if isPermissionError(err) {
+				return ErrSkillDirectoryUnreadable
+			}
+			isLink := err == nil && isDirectoryLinkMode(entryInfo.Mode())
+			if err != nil || entryInfo.Mode().IsRegular() || (!entryInfo.IsDir() && !isLink) {
 				continue
 			}
-			path := filepath.Join(root, entry.Name(), "SKILL.md")
-			info, err := os.Stat(path)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
+			canonicalDir, err := resolveDirectoryLinkPath(entryPath)
+			var dirInfo os.FileInfo
+			if err == nil {
+				dirInfo, err = os.Stat(canonicalDir)
+			}
+			if isPermissionError(err) {
+				return ErrSkillDirectoryUnreadable
 			}
 			if err != nil {
-				if isPermissionError(err) {
-					return ErrSkillDirectoryUnreadable
+				if isLink && !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
+					return fmt.Errorf("Claude Skill link could not be verified: %w", stripPathError(err))
 				}
-				return err
-			}
-			if !info.Mode().IsRegular() || info.Size() > 64*1024 {
 				continue
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				if isPermissionError(err) {
-					return ErrSkillDirectoryUnreadable
-				}
-				return err
+			if !dirInfo.IsDir() {
+				continue
+			}
+			raw, ok, permErr := readConfinedSkillManifestChecked(canonicalDir)
+			if permErr != nil {
+				return ErrSkillDirectoryUnreadable
+			}
+			if !ok {
+				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
 			if !ok {
 				continue
 			}
-			canonical, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				if isPermissionError(err) {
-					return ErrSkillDirectoryUnreadable
-				}
-				return err
-			}
+			canonical := filepath.Join(canonicalDir, "SKILL.md")
 			if seen[canonical] {
 				continue
 			}
@@ -102,11 +104,11 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 		}
 		return nil
 	}
-	if err := scan(filepath.Join(configHome, "skills"), "user"); err != nil {
+	if err := scan(filepath.Join(configHome, "skills"), "user", "~/.claude/skills"); err != nil {
 		return nil, err
 	}
 	for _, plugin := range installedClaudePlugins(configHome) {
-		if err := scan(filepath.Join(plugin.installPath, "skills"), plugin.name); err != nil {
+		if err := scan(filepath.Join(plugin.installPath, "skills"), plugin.name, "claude plugin skills"); err != nil {
 			return nil, err
 		}
 	}
@@ -255,8 +257,15 @@ func parseSkillFrontmatterName(raw []byte) string {
 // Returned names are exactly the Skills that were linked.
 func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]string, error) {
 	root := filepath.Join(configRoot, "skills")
+	if info, err := os.Lstat(root); err == nil {
+		if isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
+			return nil, errors.New("Claude skills directory must be a real directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
+		return nil, stripPathError(err)
+	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
-		return nil, err
+		return nil, stripPathError(err)
 	}
 	skills, err := DiscoverClaudeSkills(configHome)
 	if err != nil {
@@ -268,7 +277,7 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 	if platformSkillRoot != "" {
 		entries, exceeded, err := readBoundedDirEntries(platformSkillRoot, MaxCodexSkillScanEntries)
 		if exceeded {
-			return nil, fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+			return nil, skillScanLimitError("platform skills")
 		}
 		if err == nil {
 			for _, entry := range entries {
@@ -283,15 +292,21 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 		}
 		expected[skill.Name] = filepath.Dir(skill.Path)
 	}
-	skillsRoot, err := os.OpenRoot(root)
+	skillsRoot, err := openExistingProjectionRoot(root)
 	if err != nil {
-		return nil, err
+		return nil, stripPathError(err)
 	}
 	defer skillsRoot.Close()
 	if err := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
 		name := entry.Name()
 		linked, linkErr := skillsRoot.Readlink(name)
 		if linkErr != nil {
+			if info, lstatErr := skillsRoot.Lstat(name); lstatErr == nil && isDirectoryLinkMode(info.Mode()) {
+				if removeErr := skillsRoot.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					return stripPathError(removeErr)
+				}
+				return nil
+			}
 			// This directory is daemon-owned. Anything in it that is no longer a
 			// link is stale state to replace, not an Operation failure.
 			return os.RemoveAll(filepath.Join(root, name))

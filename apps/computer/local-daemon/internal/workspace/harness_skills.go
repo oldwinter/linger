@@ -104,7 +104,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	}
 	allowedCanonicalRoots := make([]string, 0, len(specs))
 	for _, spec := range specs {
-		resolved, err := filepath.EvalSymlinks(spec.dir)
+		resolved, err := resolveDirectoryLinkPath(spec.dir)
 		if err != nil {
 			if isPermissionError(err) {
 				return nil, ErrSkillDirectoryUnreadable
@@ -116,13 +116,13 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	var result []HarnessSkill
 	seen := map[string]bool{}
 	scannedEntries := 0
-	scan := func(root, source string) error {
+	scan := func(root, source, scopeLabel string) error {
 		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
 		if exceeded {
-			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+			return skillScanLimitError(scopeLabel)
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
@@ -137,13 +137,17 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 				}
 				continue
 			}
-			if entryInfo.Mode()&os.ModeIrregular != 0 {
+			isLink := isDirectoryLinkMode(entryInfo.Mode())
+			if entryInfo.Mode().IsRegular() || (!entryInfo.IsDir() && !isLink) {
 				continue
 			}
-			canonicalDir, err := filepath.EvalSymlinks(entryPath)
+			canonicalDir, err := resolveDirectoryLinkPath(entryPath)
 			if err != nil {
 				if isPermissionError(err) {
 					return ErrSkillDirectoryUnreadable
+				}
+				if isLink && !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
+					return fmt.Errorf("Harness Skill link could not be verified: %w", stripPathError(err))
 				}
 				continue
 			}
@@ -191,7 +195,11 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 		return nil
 	}
 	for _, spec := range specs {
-		if err := scan(spec.dir, spec.source); err != nil {
+		scopeLabel := spec.source + " skills"
+		if spec.source == "user" {
+			scopeLabel = "~/.agents/skills"
+		}
+		if err := scan(spec.dir, spec.source, scopeLabel); err != nil {
 			return nil, err
 		}
 	}

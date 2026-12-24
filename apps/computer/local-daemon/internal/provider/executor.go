@@ -760,10 +760,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			return nil, err
 		}
-		runtimeHome, err = localworkspace.PrepareCodexRuntimeHomeForMode(ctx, e.RuntimeHomeRoot, sharedHome, localworkspace.RuntimeHomeIdentity{
+		runtimeHome, err = localworkspace.PrepareCodexRuntimeHomeForWorkingDir(ctx, e.RuntimeHomeRoot, sharedHome, localworkspace.RuntimeHomeIdentity{
 			TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID,
 			ScopeID: spec.ScopeID, ProviderType: spec.Provider,
-		}, spec.CodexVersion, readOnlySweep, logger, environment["HOME"], e.CodexModelSessionHome)
+		}, spec.CodexVersion, readOnlySweep, spec.WorkingDirectory, logger, environment["HOME"], e.CodexModelSessionHome)
 		if err != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
