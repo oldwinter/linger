@@ -1,9 +1,11 @@
 # LingerX macOS migration tab check
 
 Run from the fork root in an unlocked local GUI session with an existing
-Accessibility grant and Swift installed. Use the normal frozen workspace
-install and `pnpm --filter @linger/desktop electron:install` for the pinned
-binary. The check itself performs no installs or permission requests.
+Accessibility grant, Swift and `/usr/bin/perl` installed. The Perl launcher
+creates a private process group so the check can verify cleanup after an
+Electron failure. Use the normal frozen workspace install and
+`pnpm --filter @linger/desktop electron:install` for the pinned binary. The
+check itself performs no installs or permission requests.
 
 ```sh
 swift scripts/acceptance/lingerx-mac-tabs/check.swift --self-test

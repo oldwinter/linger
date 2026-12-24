@@ -62,18 +62,26 @@ struct Probe {
         try checkSession()
         try ensureChildRunning("child identity")
         let app = NSRunningApplication(processIdentifier: child.processIdentifier)
-        try requireOwner(
-            pid: child.processIdentifier, actual: pid, running: child.isRunning,
-            executable: app?.executableURL?.resolvingSymlinksInPath() == binary)
+        do {
+            try requireOwner(
+                pid: child.processIdentifier, actual: pid, running: child.isRunning,
+                executable: app?.executableURL?.resolvingSymlinksInPath() == binary)
+        } catch {
+            try ensureChildRunning("child identity")
+            throw error
+        }
     }
 
     func validate(_ element: AXUIElement) throws {
         try checkSession()
         try ensureChildRunning("AX query")
+        AXUIElementSetMessagingTimeout(element, 0.5)
         var owner: pid_t = 0
-        guard AXUIElementGetPid(element, &owner) == .success,
-            owner == child.processIdentifier
-        else { throw Stop.unverified("foreign AX object") }
+        let result = AXUIElementGetPid(element, &owner)
+        guard result == .success, owner == child.processIdentifier else {
+            try ensureChildRunning("AX ownership")
+            throw Stop.unverified("foreign AX object")
+        }
     }
 
     func read(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
@@ -83,7 +91,11 @@ struct Probe {
             try validate(element)
             var value: CFTypeRef?
             let result = AXUIElementCopyAttributeValue(element, key as CFString, &value)
-            if result == .success { return value }
+            if result == .success {
+                try ensureChildRunning("AX \(key)")
+                return value
+            }
+            try ensureChildRunning("AX \(key)")
             if result == .apiDisabled {
                 throw Stop.unverified("Accessibility became unavailable")
             }
@@ -201,12 +213,19 @@ struct Probe {
                     throw RetryableAX.failed("\(step) control focus")
                 }
                 if step == "initial" || step == "restored" {
+                    guard interrupted == 0 else { throw Stop.unverified("interrupted") }
                     let target = step == "initial" ? controls[0] : tabs[1]
                     try validate(target)
                     guard try read(target, "AXEnabled") as? Bool == true,
-                        AXUIElementPerformAction(target, kAXPressAction as CFString) == .success
-                    else { throw Stop.failed("\(step) AXPress") }
+                        interrupted == 0
+                    else { throw Stop.unverified("interrupted or disabled AX target") }
+                    let action = AXUIElementPerformAction(target, kAXPressAction as CFString)
+                    guard action == .success else {
+                        try ensureChildRunning("\(step) AXPress")
+                        throw Stop.failed("\(step) AXPress")
+                    }
                 }
+                guard interrupted == 0 else { throw Stop.unverified("interrupted") }
                 try ensureChildRunning("\(step) acknowledgement")
                 try Data().write(to: receipt.appendingPathExtension("ack"), options: .atomic)
                 let focus = focused.map { names[$0] }
@@ -243,10 +262,10 @@ let files = FileManager.default
 let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let apps = source.appendingPathComponent("../../../apps").standardizedFileURL
 
-func descendants(of pid: pid_t) -> [pid_t] {
+func processGroupMembers(_ group: pid_t) -> [pid_t]? {
     let query = Process()
     query.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-    query.arguments = ["-P", "\(pid)"]
+    query.arguments = ["-g", "\(group)"]
     let output = Pipe()
     query.standardOutput = output
     query.standardError = FileHandle.nullDevice
@@ -254,33 +273,44 @@ func descendants(of pid: pid_t) -> [pid_t] {
         try query.run()
         query.waitUntilExit()
     } catch {
-        return []
+        return nil
     }
-    guard query.terminationStatus == 0,
-        let text = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
-    else { return [] }
-    let direct = text.split(whereSeparator: { $0.isWhitespace }).compactMap { pid_t($0) }
-    return direct + direct.flatMap { descendants(of: $0) }
+    guard query.terminationStatus == 0 || query.terminationStatus == 1 else { return nil }
+    guard let text = String(
+        data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8
+    ) else { return nil }
+    return text.split(whereSeparator: { $0.isWhitespace }).compactMap { pid_t($0) }
 }
 
-func terminateTree(_ child: Process) {
-    let rootPID = child.processIdentifier
-    var tree = descendants(of: rootPID)
-    guard child.isRunning || !tree.isEmpty else {
+func terminateProcessGroup(_ child: Process, owned: Bool) -> Bool {
+    let group = child.processIdentifier
+    guard owned else {
+        if child.isRunning { child.terminate() }
         child.waitUntilExit()
-        return
+        return false
     }
-    for pid in tree.reversed() { kill(pid, SIGTERM) }
-    if child.isRunning { child.terminate() }
+    guard var members = processGroupMembers(group) else { return false }
+    guard child.isRunning || !members.isEmpty else {
+        child.waitUntilExit()
+        return true
+    }
+    guard kill(-group, SIGTERM) == 0 || errno == ESRCH else { return false }
     for _ in 0..<40 {
-        tree = descendants(of: rootPID)
-        if !child.isRunning && tree.isEmpty { break }
+        guard let current = processGroupMembers(group) else { return false }
+        members = current
+        if !child.isRunning && members.isEmpty { break }
         Thread.sleep(forTimeInterval: 0.05)
     }
-    tree = descendants(of: rootPID)
-    if child.isRunning { kill(rootPID, SIGKILL) }
-    for pid in tree.reversed() { kill(pid, SIGKILL) }
+    guard !child.isRunning && members.isEmpty || kill(-group, SIGKILL) == 0 || errno == ESRCH
+    else { return false }
     child.waitUntilExit()
+    for _ in 0..<20 {
+        guard let current = processGroupMembers(group) else { return false }
+        members = current
+        if members.isEmpty { return !child.isRunning }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    return false
 }
 
 func run() throws {
@@ -291,11 +321,14 @@ func run() throws {
         (try JSONSerialization.jsonObject(with: manifest) as? [String: Any])?["devDependencies"]
         as? [String: String]
     let builder = apps.appendingPathComponent("web/node_modules/esbuild/bin/esbuild")
+    let launcher = URL(fileURLWithPath: "/usr/bin/perl")
     guard let bundle = Bundle(url: electron), bundle.bundleIdentifier == "com.github.Electron",
         let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String,
         version == deps?["electron"],
         let binary = bundle.executableURL?.resolvingSymlinksInPath(),
-        files.isExecutableFile(atPath: binary.path), files.isExecutableFile(atPath: builder.path)
+        files.isExecutableFile(atPath: binary.path), files.isExecutableFile(atPath: builder.path),
+        files.isExecutableFile(atPath: launcher.path),
+        files.isExecutableFile(atPath: "/usr/bin/pgrep")
     else {
         throw Stop.unverified("pinned local Electron or esbuild unavailable")
     }
@@ -303,11 +336,13 @@ func run() throws {
     build.executableURL = builder
     let root = URL(fileURLWithPath: "/private/tmp/lingerx-tabs-\(UUID().uuidString)")
     guard mkdir(root.path, 0o700) == 0 else { throw Stop.unverified("private directory unavailable") }
+    var cleanupFailed = false
     defer {
         do { try files.removeItem(at: root) } catch {
             print("FAIL  temporary cleanup")
-            exit(1)
+            cleanupFailed = true
         }
+        if cleanupFailed { exit(1) }
     }
     let profile = root.appendingPathComponent("profile")
     try files.createDirectory(at: profile, withIntermediateDirectories: false)
@@ -332,10 +367,11 @@ func run() throws {
     guard build.terminationStatus == 0 else { throw Stop.failed("fixture bundle") }
 
     let child = Process()
-    child.executableURL = binary
+    child.executableURL = launcher
     child.currentDirectoryURL = root
     child.environment = ["HOME": root.path, "CFFIXED_USER_HOME": root.path, "TMPDIR": root.path]
     child.arguments = [
+        "-MPOSIX", "-e", "POSIX::setsid() or die $!; exec @ARGV or die $!;", binary.path,
         "--user-data-dir=\(profile.path)", "--enable-sandbox",
         "--force-renderer-accessibility=complete", "--disable-background-networking",
         source.appendingPathComponent("electron.mjs").path,
@@ -345,9 +381,14 @@ func run() throws {
     try checkSession()
     print("Local GUI + AX trusted  |  Electron \(version)  |  temporary profile")
     try child.run()
+    let processGroupOwned = getpgid(child.processIdentifier) == child.processIdentifier
     defer {
-        terminateTree(child)
+        if !terminateProcessGroup(child, owned: processGroupOwned) {
+            cleanupFailed = true
+            print("FAIL  owned process-group cleanup")
+        }
     }
+    guard processGroupOwned else { throw Stop.unverified("owned process group unavailable") }
     let probe = Probe(child: child, binary: binary, root: root)
     try probe.check("initial", selected: 0)
     print("Renderer sandbox + child ownership verified  |  DOM + native AX")

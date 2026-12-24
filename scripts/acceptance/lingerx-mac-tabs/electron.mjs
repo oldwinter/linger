@@ -9,6 +9,7 @@ const root = process.cwd();
 const profile = join(root, "profile");
 const marker = (name) => join(root, name);
 let exiting = false;
+let intentionalClose = false;
 const fail = () => {
   if (!exiting) {
     exiting = true;
@@ -24,10 +25,10 @@ const unverified = () => {
 process.on("uncaughtException", fail);
 process.on("unhandledRejection", fail);
 app.on("render-process-gone", (_event, _webContents, details) => {
-  if (details?.reason !== "clean-exit") fail();
+  if (!(intentionalClose && details?.reason === "clean-exit")) fail();
 });
 app.on("child-process-gone", (_event, details) => {
-  if (details?.reason !== "clean-exit") fail();
+  if (!(intentionalClose && details?.reason === "clean-exit")) fail();
 });
 setTimeout(unverified, 35000).unref();
 
@@ -39,7 +40,7 @@ async function run() {
     !app.commandLine.hasSwitch("enable-sandbox") ||
     app.commandLine.hasSwitch("no-sandbox")
   )
-    return app.exit(2);
+    return unverified();
   app.enableSandbox();
   app.setPath("appData", profile);
   app.setPath("userData", profile);
@@ -75,27 +76,39 @@ async function run() {
   web.on("will-navigate", (event) => event.preventDefault());
   await win.loadFile(marker("index.html"));
   const renderer = web.getOSProcessId();
+  function destroyed() {
+    return win.isDestroyed() || web.isDestroyed();
+  }
   function isolated() {
-    return (
-      app.getPath("userData") === profile &&
-      app.getPath("sessionData") === profile &&
-      !web.session.isPersistent() &&
-      web.getURL() === allowed[0] &&
-      web.getOSProcessId() === renderer &&
-      BrowserWindow.getAllWindows().length === 1 &&
-      app
-        .getAppMetrics()
-        .some(
-          (p) => p.pid === renderer && p.type === "Tab" && p.sandboxed === true,
-        )
-    );
+    if (destroyed()) return false;
+    try {
+      return (
+        app.getPath("userData") === profile &&
+        app.getPath("sessionData") === profile &&
+        !web.session.isPersistent() &&
+        web.getURL() === allowed[0] &&
+        web.getOSProcessId() === renderer &&
+        BrowserWindow.getAllWindows().length === 1 &&
+        app
+          .getAppMetrics()
+          .some(
+            (p) =>
+              p.pid === renderer && p.type === "Tab" && p.sandboxed === true,
+          )
+      );
+    } catch {
+      return false;
+    }
+  }
+  function focusedIsolation() {
+    return !destroyed() && isolated() && win.isFocused();
   }
   win.show();
   win.focus();
 
   async function waitForFocusedIsolation() {
     for (let i = 0; i < 80; i++) {
-      if (isolated() && win.isFocused()) return true;
+      if (focusedIsolation()) return true;
       await pause(25);
     }
     return false;
@@ -104,47 +117,72 @@ async function run() {
 
   async function verify(step, active, focus, presses = 1, filtered = false) {
     const args = JSON.stringify([active, focus, presses, filtered]);
-    if (!isolated() || !win.isFocused()) return unverified();
+    if (!focusedIsolation()) return unverified();
+    let matched = false;
     for (let i = 0; i < 100; i++) {
-      if (await web.executeJavaScript(`window.matchesPage(...${args})`)) break;
-      if (i === 99) return fail();
+      if (!focusedIsolation()) return unverified();
+      try {
+        matched = await web.executeJavaScript(`window.matchesPage(...${args})`);
+      } catch (error) {
+        if (destroyed()) return unverified();
+        throw error;
+      }
+      if (matched) break;
+      if (i === 99) {
+        if (!focusedIsolation()) return unverified();
+        return fail();
+      }
       await pause(40);
     }
-    if (!isolated() || !win.isFocused()) return unverified();
+    if (!matched || !focusedIsolation()) return unverified();
     const receipt = marker(step);
     const temporary = marker(`${step}.${process.pid}.tmp`);
     writeFileSync(temporary, String(process.pid), { flag: "wx" });
     renameSync(temporary, receipt);
     for (let i = 0; i < 480; i++) {
       if (existsSync(marker(step + ".ack"))) break;
-      if (!isolated() || !win.isFocused()) return unverified();
+      if (!focusedIsolation()) return unverified();
       await pause(25);
     }
     if (!existsSync(marker(step + ".ack"))) return fail();
-    if (!isolated() || !win.isFocused()) return unverified();
+    if (!focusedIsolation()) return unverified();
   }
 
   // Input is delivered solely to this WebContents. Never post OS-wide keys.
   function key(keyCode, modifiers = []) {
-    web.sendInputEvent({ type: "keyDown", keyCode, modifiers });
-    if (keyCode === "Enter" || keyCode === "Space") {
-      web.sendInputEvent({
-        type: "char",
-        keyCode: keyCode === "Enter" ? "\r" : " ",
-      });
+    if (!focusedIsolation()) return unverified();
+    try {
+      web.sendInputEvent({ type: "keyDown", keyCode, modifiers });
+      if (keyCode === "Enter" || keyCode === "Space") {
+        web.sendInputEvent({
+          type: "char",
+          keyCode: keyCode === "Enter" ? "\r" : " ",
+        });
+      }
+      web.sendInputEvent({ type: "keyUp", keyCode, modifiers });
+    } catch (error) {
+      if (destroyed()) return unverified();
+      throw error;
     }
-    web.sendInputEvent({ type: "keyUp", keyCode, modifiers });
   }
   async function clickTab(id) {
-    const point = await web.executeJavaScript(`(() => {
-      const tab = document.querySelector('button[role=tab][data-testid=data-migration-tab-${id}]');
-      const rect = tab.getBoundingClientRect();
-      const x = Math.floor(rect.x + rect.width / 2);
-      const y = Math.floor(rect.y + rect.height / 2);
-      return tab.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
-    })()`);
+    if (!focusedIsolation()) return unverified();
+    let point;
+    try {
+      point = await web.executeJavaScript(`(() => {
+        const tab = document.querySelector('button[role=tab][data-testid=data-migration-tab-${id}]');
+        const rect = tab.getBoundingClientRect();
+        const x = Math.floor(rect.x + rect.width / 2);
+        const y = Math.floor(rect.y + rect.height / 2);
+        return tab.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
+      })()`);
+    } catch (error) {
+      if (destroyed()) return unverified();
+      throw error;
+    }
     if (!point) throw new Error("Tab not hit-testable");
     for (const type of ["mouseDown", "mouseUp"]) {
+      if (!focusedIsolation()) return unverified();
       web.sendInputEvent({ type, ...point, button: "left", clickCount: 1 });
     }
   }
@@ -160,10 +198,15 @@ async function run() {
   key("Space");
   await verify("Space", "export", "export");
 
-  await web.executeJavaScript(
-    'document.querySelector("[data-testid=export-agent-search]").focus()',
-  );
-  await web.insertText("zz-no-match");
+  try {
+    await web.executeJavaScript(
+      'document.querySelector("[data-testid=export-agent-search]").focus()',
+    );
+    await web.insertText("zz-no-match");
+  } catch (error) {
+    if (destroyed()) return unverified();
+    throw error;
+  }
   await verify("filtered", "export", "search", 1, true);
   key("Escape");
   await verify("restored", "export", "search");
@@ -172,7 +215,7 @@ async function run() {
   await verify("click-Export", "export", "export");
   await clickTab("import");
   await verify("click-Import", "import", "import");
-  exiting = true;
+  intentionalClose = true;
   win.close();
   app.quit();
 }
