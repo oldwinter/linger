@@ -97,8 +97,14 @@ internal class WorkspaceSnapshot(
     // This may be retried by StateFlow. Do not mutate caches or controllers here.
     fun merge(prev: LingerUiState): LingerUiState? {
         if (!resp.ok || resp.unchanged || resp.rev < prev.lastRev) return null
-        if (prev.identityKey() != requested || incoming == null && ("core" in resp.data ||
-                requested.workspaceVerified != null)) return null
+        // A legacy reconnect may deliberately clear the active host before the
+        // new pairing snapshot arrives. A scoped owner that is still live must
+        // reject a response captured by another visit, while an unowned state
+        // is allowed to adopt the current pairing result.
+        val staleScopedOwner = prev.identityKey() != requested &&
+            requested.workspaceVerified != null && prev.core.hasWorkspaceOwner()
+        if (staleScopedOwner || incoming == null && ("core" in resp.data ||
+                prev.identityKey() != requested || requested.workspaceVerified != null)) return null
         var next = prev.copy(lastRev = resp.rev)
         incoming?.let { raw ->
             val previous = prev.identityKey()
