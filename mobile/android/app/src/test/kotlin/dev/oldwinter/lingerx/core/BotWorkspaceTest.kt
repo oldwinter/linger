@@ -454,6 +454,30 @@ class BotWorkspaceTest {
         assertEquals(listOf(same, different), saved.switchableHosts(includeOtherAccounts = true))
         assertTrue(saved.copy(core = core.copy(demoMode = true)).switchableHosts(true).isEmpty())
         assertTrue(saved.copy(core = core.copy(biometricLocked = true)).switchableHosts(true).isEmpty())
+        val idle = saved.copy(core = CoreScopeDto())
+        assertTrue(idle.switchableHosts().isEmpty())
+        assertTrue(idle.switchableHosts(true).contains(different))
+        assertTrue(idle.copy(workspaceBlocked = true).switchableHosts(true).isEmpty())
+        assertTrue(idle.copy(core = CoreScopeDto(suspended = true)).switchableHosts(true).isEmpty())
+    }
+
+    @Test fun stopAndMarkAllRequireTheCurrentForegroundVisitAndStopRequiresTheSameActiveRun() {
+        val run = RoomRunStatusDto(roomId = group.id, runId = "running", status = RunStatus.ACTIVE)
+        val detail = RoomDetailScopeDto(group.id, room = group, runStatuses = listOf(run))
+        val current = state.copy(route = AppRoute.RoomChat(group.id), activeRoomDetail = detail)
+        assertTrue(current.canActOn(current))
+        assertTrue(current.canStopRun(current, group.id, run.runId))
+        for (next in listOf(current.copy(route = AppRoute.RoomChat(group.id)), current.copy(workspaceBlocked = true),
+            current.copy(core = core.copy(biometricLocked = true)), current.copy(core = core.copy(suspended = true)),
+            current.copy(core = core.copy(online = false)), current.copy(core = core.copy(identity = null)),
+            current.copy(core = core.copy(activeHost = host.copy(id = "other"))))) {
+            assertFalse(next.canActOn(current))
+            assertFalse(next.canStopRun(current, group.id, run.runId))
+        }
+        val left = group.copy(participation = RoomParticipation.LEFT)
+        assertFalse(current.copy(roomsScope = RoomsScopeDto(rooms = listOf(left))).canStopRun(current, group.id, run.runId))
+        assertFalse(current.copy(activeRoomDetail = null).canStopRun(current, group.id, run.runId))
+        assertFalse(current.canStopRun(current, group.id, "another"))
     }
 
     @Test fun hostChoiceRemainsIdentifiableWhenTelemetryChanges() {
@@ -577,6 +601,10 @@ class BotWorkspaceTest {
         val session = VoicePreparedSessionDto(sessionId = "old", roomId = group.id)
         val previous = state.copy(activeVoiceSession = session)
         assertTrue(state.canReleaseVoice(previous))
+        val reconnecting = state.withWorkspaceCore(core.copy(identity = null, phase = "reconnecting"))
+        assertTrue(reconnecting.canReleaseVoice(previous))
+        assertFalse(reconnecting.copy(cachedActorId = "other").canReleaseVoice(previous))
+        assertFalse(reconnecting.copy(workspaceBlocked = true).canReleaseVoice(previous))
         assertFalse(state.copy(core = core.copy(activeHost = host.copy(id = "new"))).canReleaseVoice(previous))
         assertFalse(state.copy(core = core.copy(identity = null, activeHost = host.copy(accountId = "other"))).canReleaseVoice(previous))
         assertFalse(state.copy(core = core.copy(demoMode = true)).canReleaseVoice(previous))

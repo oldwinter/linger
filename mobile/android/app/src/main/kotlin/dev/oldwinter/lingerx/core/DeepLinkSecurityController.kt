@@ -502,6 +502,7 @@ class DeepLinkSecurityController(
     private val strings: (Int) -> String,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val onPairSettled: () -> Unit = {},
 ) {
     private data class Pending(val uri: String, val host: HostProfileDto?)
     private val pending = java.util.concurrent.atomic.AtomicReference<Pending?>()
@@ -700,6 +701,7 @@ class DeepLinkSecurityController(
             } finally {
                 dispatching.set(false)
                 if (pending.get() != null) flushPendingIfReady()
+                if (localPairPreview != null) onPairSettled()
             }
         }
     }
@@ -707,22 +709,33 @@ class DeepLinkSecurityController(
     private fun consumeCorePendingPairUri() {
         val state = currentState()
         val ticket = generation.get()
+        fun valid(): Boolean {
+            val now = currentState()
+            return ticket == generation.get() && now.nativeCoreActive && !now.restricted && !now.busy &&
+                !now.core.suspended && !now.core.biometricLocked && now.pendingPairConfirmation == null &&
+                (state.identityKey() == now.identityKey() || state.sameVisitAfterHydration(now))
+        }
         if (!state.nativeCoreActive || isBiometricLockActive(state) || !dispatching.compareAndSet(false, true)) {
             return
         }
         scope.launch(ioDispatcher) {
             try {
-                if (!current(ticket, state, state.core.pendingPairUri)) return@launch
+                if (!valid()) return@launch
                 val consumed = dispatch("lifecycle.consumePendingPairUri", null)
                 val uri = (consumed.data as? JsonObject)?.get("uri")
                     ?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (!uri.isNullOrBlank()) {
-                    withContext(mainDispatcher) {
-                        if (current(ticket, state, uri)) requestPairConfirmation(uri)
+                withContext(mainDispatcher) {
+                    if (!valid()) return@withContext
+                    updateState {
+                        if (it.core.pendingPairUri != state.core.pendingPairUri) it
+                        else it.copy(core = it.core.copy(pendingPairUri = ""))
                     }
+                    if (consumed.ok && !uri.isNullOrBlank() && uri == state.core.pendingPairUri) requestPairConfirmation(uri)
+                    else onBannerError(strings(R.string.connect_pair_link_invalid))
                 }
             } finally {
                 dispatching.set(false)
+                onPairSettled()
             }
         }
     }

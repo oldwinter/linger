@@ -24,6 +24,16 @@ class UnlistedRoomTest {
         return checkNotNull(WorkspaceSnapshot(snapshot, s.identityKey()).merge(s))
     }
 
+    @Test fun inspectedEmptyLeftRoomKeepsItsHeaderButCannotSend() {
+        val left = room.copy(participation = RoomParticipation.LEFT)
+        val visit = state.copy(roomAccess = state.inspectAccess(chat, RoomInspectDto(room.id, left)))
+        val loaded = merge(visit, RoomDetailScopeDto(room.id))
+        assertEquals(left, loaded.activeRoomDetail?.room)
+        assertEquals(left, loaded.participationRoom(room.id))
+        assertFalse(loaded.canWriteRoom(room.id))
+        assertNull(merge(visit, RoomDetailScopeDto(room.id, left.copy(tenantId = "other"))).roomAccess)
+    }
+
     @Test fun aRoomOutsideTheFirstPageAndAWorkConversationNeedCurrentAccountEvidence() {
         for (kind in listOf("group", "work")) {
             val verified = room.copy(kind = kind)

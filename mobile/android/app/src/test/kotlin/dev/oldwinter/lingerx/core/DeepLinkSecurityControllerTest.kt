@@ -174,7 +174,38 @@ class DeepLinkSecurityControllerTest {
         return "lingerx://pair?d=$encoded"
     }
 
-    private class Harness(initialState: LingerUiState) {
+    @Test fun failedPairReleasesStartupButSuccessfulPreviewAndLockHoldIt() {
+        val idle = LingerUiState(nativeCoreActive = true,
+            settingsScope = SettingsScopeDto(activeHost = existingHost, hosts = listOf(existingHost)))
+        val failure = Harness(idle, failOpen = true)
+        failure.controller.handleDeepLink(lanPairUri())
+        assertTrue(failure.bannerErrors.isNotEmpty())
+        assertEquals(1, failure.idleCallbacks)
+        val preview = Harness(idle)
+        preview.controller.handleDeepLink(lanPairUri())
+        assertTrue(preview.controller.holdsStartup(preview.state))
+        assertEquals(0, preview.idleCallbacks)
+        assertFalse(preview.state.canStartHost(existingHost))
+        preview.controller.cancelPendingPair()
+        assertTrue(preview.state.canStartHost(existingHost))
+        val locked = Harness(idle.copy(core = CoreScopeDto(biometricLocked = true)), failOpen = true)
+        locked.controller.handleDeepLink(lanPairUri())
+        assertEquals(0, locked.idleCallbacks)
+        assertTrue(locked.dispatched.isEmpty())
+        val invalid = Harness(idle.copy(core = CoreScopeDto(pendingPairUri = "lingerx://pair?invalid")))
+        invalid.controller.flushPendingIfReady()
+        assertFalse(invalid.controller.holdsStartup(invalid.state))
+        assertEquals(1, invalid.idleCallbacks)
+        assertTrue(invalid.confirmedPairs.isEmpty())
+        val malformed = Harness(idle.copy(core = CoreScopeDto(pendingPairUri = "invalid")))
+        malformed.controller.flushPendingIfReady()
+        assertFalse(malformed.controller.holdsStartup(malformed.state))
+        assertEquals(1, malformed.idleCallbacks)
+        assertTrue(malformed.confirmedPairs.isEmpty())
+    }
+
+    private class Harness(initialState: LingerUiState, failOpen: Boolean = false) {
+        var idleCallbacks = 0
         var state: LingerUiState = initialState
         val dispatched = mutableListOf<Pair<String, JsonElement?>>()
         val routedLinks = mutableListOf<String>()
@@ -195,7 +226,7 @@ class DeepLinkSecurityControllerTest {
             updateState = { transform -> state = transform(state) },
             dispatch = { type, payload ->
                 dispatched += type to payload
-                when (type) {
+                if (failOpen && type == "lifecycle.openUrl") ActionResponseDto(ok = false) else when (type) {
                     "lifecycle.openUrl" -> {
                         val url = ((payload as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull.orEmpty()
                         when (DeepLinkRoutes.resolve(url)) {
@@ -262,6 +293,7 @@ class DeepLinkSecurityControllerTest {
             },
             ioDispatcher = Dispatchers.Unconfined,
             mainDispatcher = Dispatchers.Unconfined,
+            onPairSettled = { if (state.pendingPairConfirmation == null) idleCallbacks++ },
         )
 
         val settings = SettingsController(

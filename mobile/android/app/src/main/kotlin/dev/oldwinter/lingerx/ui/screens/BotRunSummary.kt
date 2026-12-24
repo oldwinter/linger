@@ -8,7 +8,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.*
-import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import java.time.Duration
 
@@ -36,30 +35,23 @@ internal fun BotRunSummary(runs: List<RoomRunStatusDto>, open: (String) -> Unit)
 
 @Composable
 internal fun rememberRunStop(
-    detail: RoomDetailScopeDto, native: Boolean, toast: (String) -> Unit,
+    detail: RoomDetailScopeDto, state: LingerUiState, vm: LingerAppViewModel,
 ): (() -> Unit)? {
-    val core = LocalModes.current?.core ?: return null
     val run = detail.runStatuses.singleOrNull { it.isActive && it.roomId == detail.roomId && it.runId.isNotBlank() }
         ?: return null
-    if (!native || !core.online || !core.isConnected || core.biometricLocked) return null
-    val scope = rememberCoroutineScope()
-    val controller = remember(scope) { LiveOpsController(scope, runCoreGateway(native)) }
-    var confirm by remember(run.runId) { mutableStateOf(false) }
-    var busy by remember(run.runId) { mutableStateOf(false) }
-    val success = stringResource(R.string.runwatch_stop_requested_toast)
-    val failed = stringResource(R.string.bot_failed)
-    if (confirm) RunStopConfirmSheet(
+    if (!state.canStopRun(state, detail.roomId, run.runId)) return null
+    var confirm by remember(state.identityKey(), detail.roomId, run.runId) { mutableStateOf<LingerUiState?>(null) }
+    var busy by remember(state.identityKey(), detail.roomId, run.runId) { mutableStateOf(false) }
+    val origin = confirm
+    if (origin != null && state.canStopRun(origin, detail.roomId, run.runId)) RunStopConfirmSheet(
         body = stringResource(R.string.runwatch_stop_body_named, run.agent.displayName, detail.room?.title().orEmpty()),
-        onDismiss = { confirm = false }, onConfirm = {
-            confirm = false
-            if (!busy) {
+        onDismiss = { confirm = null }, onConfirm = {
+            if (!busy && confirm === origin) {
+                confirm = null
                 busy = true
-                controller.cancelRun(detail.roomId, run.runId) {
-                    busy = false
-                    toast(if (it.ok) success else failed)
-                }
+                vm.stopRoomRun(origin, detail.roomId, run.runId) { busy = false }
             }
         },
     )
-    return if (busy) null else ({ confirm = true })
+    return if (busy) null else ({ confirm = state })
 }

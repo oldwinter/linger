@@ -75,7 +75,7 @@ fun RenderRoomsWithHelpers(
         onTogglePin = { id, pinned -> viewModel.toggleRoomPin(id, pinned) },
         onToggleUnread = { viewModel.toggleRoomUnread(it) },
         onRestoreUnread = { id, prev -> viewModel.restoreRoomUnread(id, prev) },
-        onMarkAllRead = { viewModel.markAllRoomsRead() },
+        onMarkAllRead = { viewModel.markAllRoomsRead(state) },
         onRestoreAllUnread = { prevMap -> viewModel.restoreAllRoomsUnread(prevMap) },
         onCreateRoom = { name, desc -> viewModel.createRoom(name, desc) },
         onSetParticipation = { id, status -> viewModel.setRoomParticipation(id, status) },

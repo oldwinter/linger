@@ -13,6 +13,8 @@
     <string name="bot_online">在线</string>
     <string name="bot_preview">离线演示</string>
     <string name="bot_disconnected">未连接</string>
+    <string name="bot_saved_devices">已保存的设备</string>
+    <string name="bot_choose_saved_device">请选择已保存的设备，或配对新设备。</string>
     <string name="bot_this_phone">本机</string>
     <string name="bot_local">端侧模型与本机 Pi</string>
     <string name="bot_new_session">新建会话</string>

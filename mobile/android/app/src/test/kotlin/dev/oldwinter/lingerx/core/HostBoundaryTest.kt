@@ -23,6 +23,73 @@ class HostBoundaryTest {
         ActionResponseDto(ok = connected)
     }, { calls += "reset" }, { allowed }, { locked })
 
+    @Test fun stoppedBootMustNotResumeFromTheFirstNativeSnapshot() {
+        val stopped = LingerUiState(core = CoreScopeDto(suspended = true))
+        val snapshot = SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+            "core" to CoreBridgeJson.encodeToJsonElement(CoreScopeDto.serializer(), CoreScopeDto()),
+            "settings" to CoreBridgeJson.encodeToJsonElement(SettingsScopeDto.serializer(), state.settingsScope),
+        ))
+        val loaded = checkNotNull(WorkspaceSnapshot(snapshot, stopped.identityKey()).merge(stopped))
+        assertTrue(loaded.core.suspended)
+        assertEquals(a, loaded.settingsScope.activeHost)
+        assertNull(loaded.core.activeHost)
+        assertFalse(loaded.allowsNativeAction("host.connect"))
+        val active = loaded.copy(nativeCoreActive = true)
+        assertFalse(active.canStartHost(a))
+        val resumed = active.copy(core = active.core.copy(suspended = false))
+        assertTrue(resumed.canStartHost(a))
+        assertFalse(resumed.canStartHost(b))
+        for (changed in listOf(resumed.copy(busy = true), resumed.copy(workspaceBlocked = true),
+            resumed.copy(route = AppRoute.Connect), resumed.copy(core = CoreScopeDto(phase = "expired")),
+            resumed.copy(core = CoreScopeDto(biometricLocked = true)), resumed.copy(core = core(a)),
+            resumed.copy(settingsScope = SettingsScopeDto(activeHost = b, hosts = listOf(a, b))),
+            resumed.copy(settingsScope = SettingsScopeDto(activeHost = a, hosts = listOf(a.copy(accountId = "new")))))) {
+            assertFalse(changed.canStartHost(a))
+        }
+    }
+
+    @Test fun cancelledInFlightStartupClosesTheClientButRetainsTheExplicitChooser() {
+        var screen = state.copy(core = CoreScopeDto())
+        var ticket = 1
+        val client = HostConnection({ type, _ ->
+            calls += type
+            if (type == "host.connect") {
+                ticket++
+                screen = screen.copy(core = screen.core.copy(suspended = true))
+            }
+            ActionResponseDto(ok = true)
+        }, { screen = screen.afterNativeDisconnect() }, { true }, { screen.core.suspended })
+        assertTrue(screen.canStartHost(a))
+        assertFalse(client.connect(a, replace = false) { ticket == 1 }.ok)
+        assertTrue(screen.core.suspended)
+        assertTrue(screen.switchableHosts(true).isEmpty())
+        screen = screen.copy(core = CoreScopeDto(), settingsScope = state.settingsScope)
+        assertNull(screen.core.activeHost)
+        assertTrue(screen.switchableHosts(true).contains(a))
+        assertEquals(listOf("host.connect", "host.disconnect"), calls)
+    }
+
+    @Test fun warmTapRechecksBothAccountsAndMappingAndIsRevokedAcrossLockOrVisitChanges() {
+        val json = """{"host_id":"${b.relayHostId}","room_id":"same"}"""
+        val stopped = state.copy(core = core(a).copy(suspended = true))
+        val tap = checkNotNull(PendingPush.defer(json, stopped, 7))
+        assertNull(tap.resolve(stopped, 7))
+        assertEquals(PushDestination(b, "same"), tap.resolve(state, 7))
+        assertNull(tap.resolve(state, 8))
+        assertNull(PendingPush.defer(json, stopped.copy(core = CoreScopeDto(suspended = true)), 7))
+        assertNull(PendingPush.defer(json, stopped.copy(core = stopped.core.copy(biometricLocked = true)), 7))
+        for (changed in listOf(state.copy(route = AppRoute.Main()), state.copy(busy = true), state.copy(workspaceBlocked = true),
+            state.copy(core = core(a.copy(accountId = "other"))), state.copy(core = core(a).copy(biometricLocked = true)),
+            state.copy(core = core(a).copy(identity = null)), state.copy(verifyingHost = b),
+            state.copy(core = core(a).copy(phase = "expired")))) {
+            assertNull(tap.resolve(changed, 7))
+        }
+        for (other in listOf(listOf(a), listOf(a, b.copy(accountId = "new")), listOf(a, b.copy(tenantId = "new")),
+            listOf(a, b.copy(id = "new")), listOf(a, b, b.copy(id = "third")))) {
+            assertNull(tap.resolve(state.copy(settingsScope = state.settingsScope.copy(hosts = other)), 7))
+        }
+    }
+
     @Test fun relayRejectionOrUnauthorizedMeMustLeaveApprovalAndKeepTheReason() {
         val relay = a.copy(mode = "relay", tenantId = "", accountId = null)
         val pending = CoreScopeDto(phase = "connecting", activeHost = relay, relayPendingCode = "123456")

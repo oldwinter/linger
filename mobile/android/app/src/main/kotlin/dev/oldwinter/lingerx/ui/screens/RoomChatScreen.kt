@@ -247,6 +247,7 @@ fun RoomChatScreen(
     topBanner: (@Composable () -> Unit)? = null,
     desktopModelUnavailableOverride: Boolean? = null,
     header: (@Composable (options: () -> Unit) -> Unit)? = null,
+    onStopRun: (() -> Unit)? = null,
 ) {
     val modes = LocalModes.current
     val simple = modes?.session?.simple == true
@@ -881,7 +882,7 @@ fun RoomChatScreen(
                     }
                 }
                 DesktopMinimalComposer(
-                    onStop = rememberRunStop(detail, nativeCoreActive) { onShowToast(it, null, null) },
+                    onStop = onStopRun,
                     draft = draft,
                     canSend = canSendNow,
                     returnKeySends = returnKeySends,

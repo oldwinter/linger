@@ -64,12 +64,15 @@ internal data class BotWorkspace(
 // The dashboard only lists this account. The explicit chooser can reveal other
 // saved profiles, except while the demo or the app lock is active.
 internal fun LingerUiState.switchableHosts(includeOtherAccounts: Boolean = false): List<HostProfileDto> {
-    if (!nativeCoreActive || core.demoMode || core.biometricLocked) return emptyList()
+    if (!nativeCoreActive || core.demoMode || core.biometricLocked || core.suspended || restricted ||
+        busy || pendingPairConfirmation != null) return emptyList()
     val account = identityKey().accountId
     return settingsScope.hosts.filter {
         it.id.isNotBlank() && it.id != core.activeHost?.id &&
             (includeOtherAccounts || !account.isNullOrBlank() && it.accountId == account)
-    }.distinctBy { it.id }
+    }.distinctBy { it.id }.filter { host ->
+        settingsScope.hosts.none { it.id == host.id && !host.sameProfile(it) }
+    }
 }
 
 internal fun List<RoomListItemDto>.eligibleVoiceResumeRoom(roomId: String): RoomListItemDto? =
@@ -122,6 +125,16 @@ internal fun CoreScopeDto.hasWorkspaceOwner(): Boolean {
 internal fun LingerUiState.canUseBotOperations(): Boolean =
     nativeCoreActive && !busy && !restricted && !core.biometricLocked && (core.demoMode ||
         core.identity != null && core.hasWorkspaceOwner() && core.isConnected && core.online)
+
+internal fun LingerUiState.canActOn(origin: LingerUiState): Boolean =
+    origin.canUseBotOperations() && !origin.core.suspended && origin.pendingPairConfirmation == null &&
+        route === origin.route && identityKey() == origin.identityKey() && !core.suspended &&
+        pendingPairConfirmation == null && canUseBotOperations()
+
+internal fun LingerUiState.canStopRun(origin: LingerUiState, roomId: String, runId: String): Boolean =
+    canActOn(origin) && canWriteRoom(roomId) && activeRoomDetail?.roomId == roomId &&
+        activeRoomDetail.runStatuses.singleOrNull { it.roomId == roomId && it.isActive }?.runId == runId &&
+        runId.isNotBlank()
 
 internal fun LingerUiState.canWriteRoom(id: String): Boolean {
     if (busy || restricted || core.biometricLocked) return false

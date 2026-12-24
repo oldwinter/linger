@@ -57,7 +57,8 @@ internal class WorkspaceSnapshot(
                     it.parentRoomId != null && it.parentRoomId != room.parentRoomId } == true ||
                 detail.messages.any { it.roomId != room.id || it.tenantId.isNotBlank() && it.tenantId != scope.tenantId }
             ) return@mapNotNull null
-            if ((room.isLeft || next.core.identity == null && !next.core.demoMode) && detail.messages.isEmpty()) {
+            val inspectedLeft = room.isLeft && next.roomAccess?.room === room && next.canUseBotOperations()
+            if (detail.messages.isEmpty() && (room.isLeft && !inspectedLeft || next.core.identity == null && !next.core.demoMode)) {
                 return@mapNotNull null
             }
             room.id to detail.copy(room = room, actorAvatars = next.roomsScope.actorAvatars + detail.actorAvatars,
@@ -134,7 +135,7 @@ internal class WorkspaceSnapshot(
             // A late response predating suspension must not expose the workspace.
             // Only the explicit unlock handler releases a locally held lock.
             next = next.withWorkspaceCore(core.copy(biometricLocked = prev.core.biometricLocked || core.biometricLocked,
-                suspended = if (prev.nativeCoreActive) prev.core.suspended else core.suspended))
+                suspended = prev.core.suspended))
             next = next.copy(
                 workspaceBlocked = blocked,
                 unverifiedStore = blocked && (prev.unverifiedStore || host?.let { cacheOwners?.unknown(it.id) } == true),

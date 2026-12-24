@@ -26,6 +26,49 @@ internal fun HostProfileDto.hydratesTo(other: HostProfileDto?) = other != null &
 
 internal val LingerUiState.restricted get() = workspaceBlocked || verifyingHost != null
 
+// Only the initial selection is eligible for automatic connection. A later
+// settings snapshot can promote a different computer after unpairing.
+internal fun LingerUiState.canStartHost(original: HostProfileDto): Boolean =
+    nativeCoreActive && !busy && !restricted && !core.biometricLocked && !core.suspended &&
+        !core.demoMode && core.activeHost == null && core.phase == "disconnected" &&
+        route is AppRoute.Main && !awaitingRelayApproval && pendingPairConfirmation == null &&
+        original.sameProfile(settingsScope.activeHost) &&
+        original.sameProfile(settingsScope.hosts.singleOrNull { it.id == original.id })
+
+// A warm notification can arrive between onStop and onStart. Keep only the
+// target and visit metadata needed to revalidate it, never a workspace snapshot.
+internal class PendingPush private constructor(
+    private val payload: String,
+    private val ticket: Long,
+    private val target: PushDestination?,
+    private val owner: WorkIdentityScopeKey?,
+    private val route: AppRoute?,
+    private val selected: HostProfileDto?,
+) {
+    fun resolve(state: LingerUiState, current: Long): PushDestination? {
+        if (ticket != current || state.core.suspended || state.pendingPairConfirmation != null) return null
+        val destination = PushDestination.resolve(payload, state) ?: return null
+        if (target != null && (!canResume(state) || route !== state.route || owner != state.identityKey() ||
+                selected?.sameProfile(state.settingsScope.activeHost) != true || !target.host.sameProfile(destination.host) ||
+                target.roomId != destination.roomId)) return null
+        return destination
+    }
+
+    companion object {
+        private fun canResume(state: LingerUiState) = state.core.hasWorkspaceOwner() &&
+            state.settingsScope.activeHost?.sameProfile(state.core.activeHost) == true &&
+            state.core.phase in setOf("connected", "connecting", "reconnecting")
+
+        fun defer(payload: String, state: LingerUiState, ticket: Long): PendingPush? {
+            if (state.core.biometricLocked || state.restricted || state.busy || state.pendingPairConfirmation != null) return null
+            if (!state.nativeCoreActive) return PendingPush(payload, ticket, null, null, null, null)
+            if (!canResume(state)) return null
+            val target = PushDestination.resolve(payload, state) ?: return null
+            return PendingPush(payload, ticket, target, state.identityKey(), state.route, state.settingsScope.activeHost)
+        }
+    }
+}
+
 internal fun LingerUiState.sameVisitAfterHydration(next: LingerUiState): Boolean {
     if (next.route !== route || next.restricted || next.core.biometricLocked) return false
     val before = identityKey()

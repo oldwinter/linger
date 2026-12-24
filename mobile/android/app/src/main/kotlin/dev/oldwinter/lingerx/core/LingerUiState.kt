@@ -166,8 +166,13 @@ internal fun LingerUiState.canResumeVoice(origin: LingerUiState, roomId: String)
 
 internal fun LingerUiState.canReleaseVoice(previous: LingerUiState): Boolean {
     val ended = previous.activeVoiceSession ?: return false
-    return nativeCoreActive && !core.demoMode && !ended.demo && !ended.sessionId.isNullOrBlank() &&
-        identityKey() == previous.identityKey() && activeVoiceSession?.sessionId != ended.sessionId
+    if (!nativeCoreActive || restricted || core.demoMode || ended.demo || ended.sessionId.isNullOrBlank() ||
+        activeVoiceSession?.sessionId == ended.sessionId) return false
+    if (identityKey() == previous.identityKey()) return true
+    // VoiceClient drains the lease under the same client mutex. Only a
+    // temporary loss of Me with the original actor retained can use it.
+    return core.identity == null && cachedActorId != null && cachedActorId == previous.identityKey().actorId &&
+        previous.sharesHistoryWith(this)
 }
 
 internal fun LingerUiState.ownsVoiceSession(expected: VoicePreparedSessionDto) = activeVoiceSession === expected

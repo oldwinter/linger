@@ -115,6 +115,7 @@ class BotRoutesInstrumentation : Instrumentation() {
                 "thread", "unknown" -> checkUnlistedRoom()
                 "blockedDemo", "original" -> checkReturnFromBlocked()
                 "declined", "expired", "background", "legacy", "offlineActivity", "readyPack", "pairPreview" -> checkReview()
+                "warmTap", "savedDevices", "emptyLeft", "withdrawTap" -> checkReview()
                 "sse", "darkSse", "install", "offlineNew", "rejoin", "switch", "darkSwitch", "waiting", "relay" -> checkReview()
                 "blocked" -> checkBlockedCall()
                 "lockedVoice" -> checkLockedVoice()
@@ -354,6 +355,76 @@ class BotRoutesInstrumentation : Instrumentation() {
             SystemClock.sleep(2000L)
         }
         when (scenario) {
+            "warmTap", "withdrawTap" -> {
+                val feed = online.copy(route = AppRoute.Main(), activeRoomDetail = null,
+                    settingsScope = SettingsScopeDto(activeHost = host, hosts = listOf(host)))
+                publish(feed)
+                visible("Feed")
+                shot("beforeTap")
+                fun tapWhileStopped() {
+                    val source = Intent().putExtra(PushBridgeHost.EXTRA_PUSH_PAYLOAD,
+                        """{"kind":"decision","host_id":"studio"}""")
+                    val intent = checkNotNull(PushBridgeHost.buildAuthenticatedMainActivityIntent(targetContext, source))
+                    runOnMainSync {
+                        vm.setSuspended(true)
+                        callActivityOnNewIntent(activity, intent)
+                        check(vm.uiState.value.route == feed.route)
+                    }
+                }
+                tapWhileStopped()
+                if (scenario == "withdrawTap") {
+                    val changed = host.copy(accountId = "another")
+                    publish(vm.uiState.value.copy(settingsScope = SettingsScopeDto(activeHost = changed, hosts = listOf(changed))))
+                    runOnMainSync { vm.setSuspended(false) }
+                    uiAutomation.waitForIdle(600L, 5000L)
+                    check(vm.uiState.value.route == feed.route)
+                    publish(feed)
+                    tapWhileStopped()
+                    runOnMainSync { vm.settings.reportBiometricLocked(true) }
+                    runOnMainSync { vm.setSuspended(false) }
+                    runOnMainSync { vm.settings.reportBiometricLocked(false) }
+                    await("unlock") { !vm.uiState.value.core.biometricLocked }
+                    check(vm.uiState.value.route == feed.route)
+                    return
+                }
+                runOnMainSync { vm.setSuspended(false) }
+                uiAutomation.waitForIdle(600L, 5000L)
+                shot("afterTap")
+                check(vm.uiState.value.route == AppRoute.Main(RootTab.LIVE))
+                runOnMainSync { vm.selectTab(RootTab.FEED); vm.setSuspended(false) }
+                visible("Feed")
+                check(vm.uiState.value.route == feed.route)
+                shot("tapReturned")
+            }
+            "savedDevices" -> {
+                val remaining = host.copy(id = "cabin", name = "Cabin PC", accountId = "other")
+                publish(online.afterNativeDisconnect().copy(route = AppRoute.Main(),
+                    settingsScope = SettingsScopeDto(activeHost = remaining, hosts = listOf(remaining))))
+                visible("Feed")
+                shot("noHost")
+                check(node("Cabin PC") == null)
+                check(node("Saved devices") != null)
+                tap("Saved devices")
+                visible("Cabin PC")
+                shot("choose")
+                tap("Cabin PC")
+                visible("Switch to Cabin PC?")
+                shot("confirm")
+                back()
+                check(vm.uiState.value.core.activeHost == null)
+            }
+            "emptyLeft" -> {
+                val left = room.copy(participation = RoomParticipation.LEFT)
+                val visit = online.copy(roomsScope = RoomsScopeDto(), activeRoomDetail = null)
+                val inspected = visit.copy(roomAccess = visit.inspectAccess(chat, RoomInspectDto(room.id, left)))
+                val response = SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+                    "room:${room.id}" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(room.id))))
+                publish(checkNotNull(WorkspaceSnapshot(response, inspected.identityKey()).merge(inspected)))
+                shot("emptyLeft")
+                check(vm.uiState.value.roomAccess != null && !vm.uiState.value.canWriteRoom(room.id))
+                visible("Rejoin")
+                check(editable(uiAutomation.rootInActiveWindow) == null)
+            }
             "pairPreview" -> {
                 // Stage a local link only. Never confirm or call a host.
                 val boot = LingerUiState(settingsScope = SettingsScopeDto(activeHost = host, hosts = listOf(host)))

@@ -89,6 +89,8 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     val opsUi by ops.state.collectAsState()
     val online = state.core.demoMode || state.canUseBotOperations()
     val offline = stringResource(when {
+        state.core.activeHost == null && state.switchableHosts(includeOtherAccounts = true).isNotEmpty() ->
+            R.string.bot_choose_saved_device
         state.core.identity == null && state.core.hasWorkspaceOwner() ->
             if (state.core.isConnected && state.core.online) R.string.bot_checking_account else R.string.bot_cached_history
         else -> R.string.graphite_offline
@@ -240,6 +242,10 @@ private fun ColumnScope.BotFeed(
         }
         if (disconnected) items(others) { other -> BotRow(other.name, click = devices) }
         item {
+            if (state.core.activeHost == null && state.switchableHosts(includeOtherAccounts = true).isNotEmpty()) {
+                BotRow(stringResource(R.string.bot_saved_devices),
+                    leading = { TownIcon(R.drawable.ic_town_cpu, null, 24.dp, colors.inkSecondary) }, click = devices)
+            }
             BotRow(stringResource(R.string.bot_pair), leading = { TownIcon(R.drawable.ic_town_plus, null, 22.dp, colors.info) }) {
                 vm.openConnect(state.route)
             }
@@ -258,12 +264,14 @@ private fun ColumnScope.BotFeed(
 
 @Composable
 private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: () -> Unit) {
-    var target by remember { mutableStateOf<HostProfileDto?>(null) }
+    var target by remember(state.identityKey(), state.settingsScope.activeHost, state.core.suspended) {
+        mutableStateOf<HostProfileDto?>(null)
+    }
     val host = target
     var leavingDemo by remember { mutableStateOf(false) }
     var showOtherAccounts by remember { mutableStateOf(false) }
     val saved = state.switchableHosts(includeOtherAccounts = true)
-    val own = state.switchableHosts()
+    val own = if (state.core.activeHost == null) saved else state.switchableHosts()
     if (leavingDemo) {
         TownConfirmSheet(stringResource(R.string.bot_leave_demo), stringResource(R.string.bot_leave_demo_hint),
             stringResource(R.string.bot_confirm), { leavingDemo = false }, {
@@ -298,10 +306,11 @@ private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: (
             stringResource(R.string.bot_confirm), { target = null }, {
                 close()
                 val current = vm.uiState.value
-                if (state.identityKey() == current.identityKey()) {
+                if (state.identityKey() == current.identityKey() && state.route === current.route &&
+                    state.settingsScope.activeHost == current.settingsScope.activeHost) {
                     current.switchableHosts(includeOtherAccounts = true)
-                    .firstOrNull { it.id == host.id }
-                    ?.let(vm.settings::switchHost)
+                        .singleOrNull { host.sameProfile(it) }
+                        ?.let(vm.settings::switchHost)
                 }
             })
     }

@@ -134,6 +134,7 @@ import dev.oldwinter.lingerx.ui.screens.MoreScreen
 import dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen
 import dev.oldwinter.lingerx.ui.screens.QuickTalkSheet
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
+import dev.oldwinter.lingerx.ui.screens.rememberRunStop
 import dev.oldwinter.lingerx.ui.screens.RoomInspectorScreen
 import dev.oldwinter.lingerx.ui.screens.RunWatchScreen
 import dev.oldwinter.lingerx.ui.screens.SearchScreen
@@ -1469,6 +1470,7 @@ private fun RenderRoomChatDestination(
         }
         RoomChatScreen(
             detail = detail,
+            onStopRun = if (writable) rememberRunStop(detail, state, viewModel) else null,
             header = { options -> BotChatHeader(state, viewModel, detail, showBackButton, options) },
             onDraftRoutine = if (writable && state.nativeCoreActive) {
                 { routineSource = it }

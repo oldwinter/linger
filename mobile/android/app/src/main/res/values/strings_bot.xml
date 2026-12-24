@@ -13,6 +13,8 @@
     <string name="bot_online">Online</string>
     <string name="bot_preview">Offline demo</string>
     <string name="bot_disconnected">Not connected</string>
+    <string name="bot_saved_devices">Saved devices</string>
+    <string name="bot_choose_saved_device">Choose a saved device or pair a new one.</string>
     <string name="bot_this_phone">This phone</string>
     <string name="bot_local">On-device models &amp; Phone Pi</string>
     <string name="bot_new_session">New session</string>
