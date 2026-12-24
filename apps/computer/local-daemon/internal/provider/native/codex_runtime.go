@@ -339,10 +339,8 @@ func (op *codexOperation) finish(ctx context.Context, failure codexFailure) Outc
 		out.Error = withStderr(out.Error, "codex", proc.stderr.Tail())
 		if diagnostics := proc.exitDiagnostics(); !diagnostics.empty() {
 			out.Diagnostics.ExitCode, out.Diagnostics.Signal = diagnostics.ExitCode, diagnostics.Signal
-			// execute sets the binding fingerprint immediately after initialize
-			// succeeds, before even the first config/read or thread request.
-			if proc.readOnlySweep && op.fresh && fingerprint == "" && !failure.initTimeout && confirmed && ctx.Err() == nil {
-				out.PublicDetail = "Codex exited while initializing the read-only sweep. Retry the sweep. If it fails again, check the Codex version and available disk space on the Local Computer."
+			if proc.readOnlySweep && failure.initExit && confirmed && ctx.Err() == nil {
+				out.PublicDetail = "Codex exited while initializing the read-only sweep. Check Local Computer diagnostics and whether this Codex version supports read-only sweeps."
 			}
 		}
 	}

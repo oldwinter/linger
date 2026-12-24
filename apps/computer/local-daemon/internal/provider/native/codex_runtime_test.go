@@ -243,30 +243,124 @@ func TestCodexInitializeExitIsProcessFailure(t *testing.T) {
 	}
 }
 
+func (f *codexFake) sweepSpec() RunSpec {
+	spec := f.spec()
+	spec.CodexPermissionHook = &permission.CodexHook{ReadOnlySweep: true, ReviewPermissions: true}
+	return spec
+}
+
 func TestCodexReadOnlySweepExitDetail(t *testing.T) {
 	for _, tc := range []struct {
-		mode, resumeID, wantDetail string
+		name, mode, resumeID, wantDetail string
+		unconfirmed                      bool
 	}{
-		{"init_exit17", "", "Codex exited while initializing the read-only sweep. Retry the sweep. If it fails again, check the Codex version and available disk space on the Local Computer."},
-		{"exit_on_resume", "original", "codex thread/resume failed: codex process exited"},
+		{"initialize", "init_exit17", "", "Codex exited while initializing the read-only sweep. Check Local Computer diagnostics and whether this Codex version supports read-only sweeps.", false},
+		{"unconfirmed", "init_exit17", "", "codex initialize failed: codex process exited", true},
+		{"resume", "exit_on_resume", "original", "codex thread/resume failed: codex process exited", false},
 	} {
-		t.Run(tc.mode, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, nil, map[string]string{
 				"FAKE_MODES":  tc.mode,
 				"FAKE_STDERR": "private diagnostic /Users/test/private operation-123",
 			})
-			spec := fake.spec()
-			spec.CodexPermissionHook = &permission.CodexHook{ReadOnlySweep: true, ReviewPermissions: true}
+			if tc.unconfirmed {
+				var force atomic.Bool
+				force.Store(true)
+				codexForceUnconfirmed(&force)
+			}
+			var log codexTestLog
+			spec := fake.sweepSpec()
 			spec.ResumeID = tc.resumeID
-			out, _ := codexDrain(t, fake.runtime(nil), "go", spec)
-			if out.Status != statusFailed || out.FailureCode != "" || !out.ExitConfirmed || out.Diagnostics.ExitCode == nil || *out.Diagnostics.ExitCode != 17 {
+			out, _ := codexDrain(t, fake.runtime(log.logger()), "go", spec)
+			if out.Status != statusFailed || out.FailureCode != "" || out.ExitConfirmed == tc.unconfirmed || out.ExitUnconfirmed != tc.unconfirmed || out.Diagnostics.ExitCode == nil || *out.Diagnostics.ExitCode != 17 {
 				t.Fatalf("status = %s, code = %q, confirmed = %t, diagnostics = %+v", out.Status, out.FailureCode, out.ExitConfirmed, out.Diagnostics)
 			}
-			if !strings.Contains(out.Error, "private diagnostic") {
-				t.Fatal("lost local stderr")
+			if !strings.Contains(out.Error, "private diagnostic") || strings.Contains(out.Error, "sk-live-1234567890abcdef1234567890") {
+				t.Fatal("local stderr missing or unredacted")
+			}
+			for _, private := range []string{"private diagnostic", "/Users/test/private", "operation-123", "sk-live-1234567890abcdef1234567890"} {
+				if strings.Contains(log.String(), private) {
+					t.Fatal("private stderr reached lifecycle logs")
+				}
 			}
 			if out.PublicDetail != tc.wantDetail {
 				t.Fatalf("public detail = %q, want %q", out.PublicDetail, tc.wantDetail)
+			}
+		})
+	}
+}
+
+func TestCodexReadOnlySweepExitAfterReply(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, wantDetail string
+	}{
+		{"RPC refusal", `echo '{"id":1,"error":{"code":-32600,"message":"unsupported capability","data":{"private":"operation-123"}}}'`, "codex initialize failed: Codex RPC -32600: unsupported capability"},
+		{"config/read", `echo '{"id":1,"result":{}}'
+read -r initialized
+read -r config`, "verify Codex native memory policy: codex process exited"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, nil, nil)
+			program := writeExecutable(t, fake.root, "codex", "#!/bin/sh\nread -r request\n"+tc.script+"\nexit 17\n")
+			var log codexTestLog
+			profile := Profile{Program: program, Env: fake.env, Logger: log.logger()}
+			spec := fake.sweepSpec()
+			proc, err := codexLaunch(profile, spec, program, fake.home, fake.home, 1, nil, profile.Logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer proc.stop()
+			op := newCodexOperation(proc, profile, spec, "go", 1, true, false, profile.Logger)
+			failure := op.execute(t.Context())
+			// Reap before cleanup so the exit is always external, even when
+			// the RPC rejection reached the reader first.
+			select {
+			case <-proc.waitDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("child did not exit")
+			}
+			out := op.finish(t.Context(), failure)
+			if strings.Contains(log.String(), "operation-123") || strings.Contains(out.Error, "operation-123") {
+				t.Fatal("private RPC data escaped")
+			}
+			if out.Status != statusFailed || !out.ExitConfirmed || out.Diagnostics.ExitCode == nil || *out.Diagnostics.ExitCode != 17 || out.PublicDetail != tc.wantDetail {
+				t.Fatalf("status = %s, confirmed = %t, diagnostics = %+v, detail = %q", out.Status, out.ExitConfirmed, out.Diagnostics, out.PublicDetail)
+			}
+		})
+	}
+}
+
+func TestCodexReadOnlySweepInitializeInterrupted(t *testing.T) {
+	for _, mode := range []string{"timeout", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			fake := newCodexFake(t, nil, map[string]string{"FAKE_STALL": "initialize"})
+			codexStopGrace.set(150 * time.Millisecond)
+			spec := fake.sweepSpec()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "timeout" {
+				spec.StartupBudget = 100 * time.Millisecond
+			}
+			var log codexTestLog
+			run, err := fake.runtime(log.logger()).Start(ctx, "go", spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, retries := "codex initialize failed: "+CodexHandshakeTimeoutMarker+": initialize exceeded 100ms", 1
+			if mode == "cancel" {
+				deadline := time.Now().Add(5 * time.Second)
+				for fake.count("initialize") == 0 && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if fake.count("initialize") != 1 {
+					t.Fatal("initialize was not sent")
+				}
+				cancel()
+				want, retries = "codex initialize failed: context canceled", 0
+			}
+			out, _ := codexCollect(t, run)
+			if out.Status != statusFailed || !out.ExitConfirmed || out.PublicDetail != want || fake.launchCount() != retries+1 || strings.Count(log.String(), "codex retry scheduled") != retries {
+				t.Fatalf("status = %s, confirmed = %t, detail = %q, launches = %d", out.Status, out.ExitConfirmed, out.PublicDetail, fake.launchCount())
 			}
 		})
 	}

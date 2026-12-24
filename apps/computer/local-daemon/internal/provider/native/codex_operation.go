@@ -362,6 +362,8 @@ type codexFailure struct {
 	status  string
 	err     string
 	process bool
+	// initExit distinguishes transport loss from an explicit RPC refusal.
+	initExit bool
 	// initTimeout: initialize failed on its own startup budget.
 	initTimeout bool
 	// setup: a thread setup request failed after it was sent.
@@ -424,6 +426,7 @@ func (op *codexOperation) initialize(ctx context.Context) (codexFailure, bool) {
 		status:        statusFailed,
 		err:           "codex initialize failed: " + err.Error(),
 		process:       !interrupted,
+		initExit:      errors.Is(err, errCodexChildGone),
 		initTimeout:   codexIsHandshakeTimeout(err) && ctx.Err() == nil,
 		budgetTimeout: codexIsHandshakeTimeout(err),
 	}, true
