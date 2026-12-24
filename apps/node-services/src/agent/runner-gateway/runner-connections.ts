@@ -10,6 +10,7 @@ import {
   parseDaemonToAgentEnvelope,
 } from "@linger/wire-contracts/runner-gateway/validator";
 import { logAgentEvent } from "../observability/agent-log.js";
+import type { ModelInvokeAvailability } from "../../runtime-model-call.js";
 import { TeamHubRuntimeStateError } from "../executor/teamhub-runtime-state-client.js";
 import { isAgentRunnerOutcome } from "./agent-runner-reconciliation.js";
 import {
@@ -1457,45 +1458,48 @@ export class RunnerConnections {
     );
   }
 
-  /** Whether the Computer can run a model invocation on this Runtime now. */
   supportsModelInvoke(
     runnerId: string,
-    runtimeType:
-      | "codex"
-      | "claude"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh",
+    runtimeType: LocalRuntimeType,
   ): boolean {
+    return (
+      this.modelInvokeAvailability(runnerId, runtimeType).status === "ready"
+    );
+  }
+
+  /** A connected Computer may still be reconciling or waiting for a Runtime.
+   * Only capability and version gates establish lack of invocation support. */
+  modelInvokeAvailability(
+    runnerId: string,
+    runtimeType: LocalRuntimeType,
+  ): ModelInvokeAvailability {
+    const connection = this.#connections.get(runnerId);
+    if (!connection?.connected) return { status: "offline" };
+    if (!isServingConnection(connection)) return { status: "reconciling" };
     if (
       runtimeType !== "codex" &&
       runtimeType !== "claude" &&
       runtimeType !== "pi" &&
       runtimeType !== "antigravity"
     ) {
-      return false;
+      return { status: "unsupported" };
     }
-    const connection = this.#connections.get(runnerId);
-    return (
-      isServingConnection(connection) &&
-      (runtimeType !== "pi" ||
-        isComputerVersionAtLeast(
-          connection.hello.daemon_version,
-          FIRST_PI_MODEL_INVOKE_COMPUTER_VERSION,
-        )) &&
-      (runtimeType !== "antigravity" ||
-        isComputerVersionAtLeast(
-          connection.hello.daemon_version,
-          FIRST_ANTIGRAVITY_MODEL_INVOKE_COMPUTER_VERSION,
-        )) &&
-      connection.hello.runtime_diagnostics.some(
-        ({ type, status }) => type === runtimeType && status === "ready",
-      )
+    const minimumVersion =
+      runtimeType === "antigravity"
+        ? FIRST_ANTIGRAVITY_MODEL_INVOKE_COMPUTER_VERSION
+        : runtimeType === "pi"
+          ? FIRST_PI_MODEL_INVOKE_COMPUTER_VERSION
+          : undefined;
+    if (
+      minimumVersion &&
+      !isComputerVersionAtLeast(connection.hello.daemon_version, minimumVersion)
+    ) {
+      return { status: "upgrade_required", minimumVersion };
+    }
+    const diagnostic = connection.hello.runtime_diagnostics.find(
+      ({ type }) => type === runtimeType,
     );
+    return { status: diagnostic?.status ?? "unknown" };
   }
 
   /** Whether the Computer negotiates post-load local-model concurrency probing. */

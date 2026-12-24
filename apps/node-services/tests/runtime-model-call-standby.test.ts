@@ -190,6 +190,7 @@ function createHarness(options: {
     modelCall,
     invokeModel,
     acquiredEndpoints,
+    ready,
     logs,
     backgroundOutcomes,
     advance: (ms: number) => {
@@ -481,6 +482,90 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
           model: "localmodels-byok-openai/gpt-5.4",
         }),
       );
+    } finally {
+      h.modelCall.close();
+    }
+  });
+
+  it("does not carry a blocked Pi route onto a rebound Claude chain with a legacy gateway", async () => {
+    const h = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: piPlacement.model!,
+            runtimeModel: piPlacement.model!,
+            isDefault: true,
+          },
+        ],
+        claude: [
+          {
+            id: "claude-default",
+            runtimeModel: "claude-default",
+            isDefault: true,
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({}),
+      outcomes: [
+        {
+          outcome: "unavailable",
+          failure_code: "local_model_standby",
+          duration_ms: 1,
+        },
+      ],
+    });
+    try {
+      await h.modelCall.chain(
+        { kind: "memory", key: "rebound", placement: piPlacement },
+        async (chain) => {
+          await chain.text({ step: "first", input: "first" });
+          h.ready.delete("pi");
+          await chain.text({ step: "next", input: "next" });
+          h.ready.delete("claude");
+          await expect(
+            chain.text({ step: "blocked", input: "last" }),
+          ).rejects.toMatchObject({ kind: "runtime_unavailable" });
+        },
+      );
+      expect(
+        h.invokeModel.mock.calls.map(([, request]) => request.runtimeType),
+      ).toEqual(["pi", "claude", "claude"]);
+      expect(h.backgroundOutcomes).toEqual([]);
+    } finally {
+      h.modelCall.close();
+    }
+  });
+
+  it("skips unavailable standby candidates and uses a recovered Antigravity", async () => {
+    const h = createHarness({
+      readyRuntimes: ["pi"],
+      snapshot: () => makeSnapshot({}),
+      outcomes: [
+        {
+          outcome: "unavailable",
+          failure_code: "local_model_standby",
+          duration_ms: 1,
+        },
+      ],
+    });
+    try {
+      const run = (key: string) =>
+        h.modelCall.text({
+          kind: "triage",
+          key,
+          placement: piPlacement,
+          input: "Event",
+        });
+      await expect(run("idle")).rejects.toMatchObject({
+        kind: "local_model_standby",
+      });
+      h.ready.add("antigravity");
+      await expect(run("ready")).resolves.toMatchObject({ output: "done" });
+      expect(
+        h.invokeModel.mock.calls.map(([, req]) => req.runtimeType),
+      ).toEqual(["pi", "antigravity"]);
+      expect(h.backgroundOutcomes).toEqual([]);
     } finally {
       h.modelCall.close();
     }

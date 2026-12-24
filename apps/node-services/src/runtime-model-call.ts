@@ -17,6 +17,7 @@ import type {
   ModelInvoke,
   ModelInvoked,
   ModelInvokeFile,
+  RuntimeDiagnostic,
 } from "@linger/wire-contracts/runner-gateway/types";
 import {
   createModelCallResults,
@@ -441,6 +442,18 @@ export interface RuntimeModelInfo {
   readonly link?: "api" | "subscription";
 }
 
+/** Internal readiness snapshot. Do not propagate diagnostic text or credentials. */
+export type ModelInvokeAvailability =
+  | {
+      readonly status:
+        | RuntimeDiagnostic["status"]
+        | "offline"
+        | "reconciling"
+        | "unsupported"
+        | "unknown";
+    }
+  | { readonly status: "upgrade_required"; readonly minimumVersion: string };
+
 /** The model invocation of the agent role, with its failures already mapped
  * to ModelCallError. */
 export interface RuntimeModelGateway {
@@ -479,6 +492,10 @@ export interface RuntimeModelGateway {
       "type" | "kind" | "command_id" | "runner_id" | "invoke_id"
     >
   >;
+  modelInvokeAvailability?(
+    computerId: string,
+    runtimeType: LocalRuntimeType,
+  ): ModelInvokeAvailability;
   supportsModelInvoke(
     computerId: string,
     runtimeType: LocalRuntimeType,
@@ -742,8 +759,8 @@ interface Entry {
   readonly controller: AbortController;
   result: Promise<ModelCallAnswer>;
   waiters: number;
-  /** Where the latest attempt ran; absent when it never reached the
-   * Runtime, such as while the background backoff holds it back. */
+  /** Where the latest attempt ran or found an actionable readiness block.
+   * Absent for background backoff without a fresh check. */
   placement?: ModelPlacement;
   /** True when this call used an owner-configured per-workload override rather
    * than Another Me's own Runtime. */
@@ -965,7 +982,7 @@ export function createRuntimeModelCall(
         if (cacheKey !== undefined) state.placementCache.delete(cacheKey);
         throw new ModelCallError("computer_offline", COMPUTER_OFFLINE_MESSAGE);
       }
-      if (resolved.unsupportedRuntime) {
+      if (resolved.invocationBlocked) {
         return undefined;
       }
       const fallback = overridden
@@ -1136,6 +1153,98 @@ function pickHeterogeneousModel(
   return eligible.find(({ isDefault }) => isDefault) ?? eligible[0];
 }
 
+/** A readiness check blocked the entire route, before a model ran.
+ * A single failed invocation with runtime_unavailable is not such a check. */
+export class ModelInvokeBlockedError extends ModelCallError {
+  constructor(
+    message: string,
+    runtimeOutcome: ModelCallRuntimeOutcome = "runtime_unavailable",
+  ) {
+    super("runtime_unavailable", message, { runtimeOutcome });
+  }
+}
+
+/** Use the same safe guidance at preflight and when readiness changes in the queue. */
+export function modelInvokeFailure(
+  runtimeType: LocalRuntimeType,
+  availability: ModelInvokeAvailability,
+): ModelCallError | undefined {
+  const runtime = runtimeType === "pi" ? "Pi" : `Runtime "${runtimeType}"`;
+  switch (availability.status) {
+    case "ready":
+      return;
+    case "offline":
+    case "reconciling":
+      return new ModelCallError(
+        "computer_offline",
+        availability.status === "offline"
+          ? COMPUTER_OFFLINE_MESSAGE
+          : `${COMPUTER_OFFLINE_MESSAGE}: reconnecting. Retry when it is ready.`,
+      );
+    case "upgrade_required":
+      return new ModelInvokeBlockedError(
+        `Update the Local Computer to ${availability.minimumVersion} or later for background calls on ${runtime}, or select a compatible Runtime.`,
+        "unsupported",
+      );
+    case "unsupported":
+      return new ModelInvokeBlockedError(
+        `${runtime} does not support background model calls. Select a compatible Runtime.`,
+        "unsupported",
+      );
+    case "authentication_required":
+      return new ModelInvokeBlockedError(
+        `Sign in to ${runtime} on the Local Computer to enable background calls.`,
+        "auth_required",
+      );
+    case "incompatible":
+      return new ModelInvokeBlockedError(
+        `Update ${runtime} on the Local Computer or select a compatible Runtime.`,
+        "runtime_incompatible",
+      );
+    case "not_installed":
+      return new ModelInvokeBlockedError(
+        `Install ${runtime} on the Local Computer or select another Runtime.`,
+      );
+    case "error":
+      return new ModelInvokeBlockedError(
+        `Check ${runtime} diagnostics on the Local Computer before retrying background calls.`,
+      );
+    case "unknown":
+      return new ModelInvokeBlockedError(
+        `${runtime} readiness is unknown. Check the Local Computer or select a ready Runtime.`,
+      );
+  }
+}
+
+function routeFailure(
+  state: ModelCallState,
+  computerId: string,
+  runtimeType: LocalRuntimeType,
+  cacheKey: string | undefined,
+  resolved: ResolvedModelTarget,
+  overridden: boolean,
+): ModelCallError | undefined {
+  const gateway = state.options.gateway;
+  const availability = gateway.modelInvokeAvailability?.(
+    computerId,
+    runtimeType,
+  );
+  // Legacy gateways use the boolean as a routing hint for implicit chains.
+  // A rebound override must check its own target, never the previous Pi route.
+  const blocked =
+    !availability &&
+    (runtimeType === resolved.runtimeType
+      ? resolved.invocationBlocked
+      : overridden && !gateway.supportsModelInvoke(computerId, runtimeType));
+  const failure = modelInvokeFailure(
+    runtimeType,
+    availability ?? { status: blocked ? "unknown" : "ready" },
+  );
+  if (failure?.kind === "computer_offline" && cacheKey !== undefined)
+    state.placementCache.delete(cacheKey);
+  return failure;
+}
+
 export interface ResolvedModelTarget {
   readonly runtimeType: ModelInvoke["runtime_type"];
   readonly offline: boolean;
@@ -1145,8 +1254,8 @@ export interface ResolvedModelTarget {
   readonly heterogeneous?: boolean;
   /** True when `localOnly` was requested and no ready local Pi runtime/model exists. */
   readonly localOnlyBlocked?: boolean;
-  /** True when the target runtime does not support `model_invoke` and must not silently fall back to another runtime. */
-  readonly unsupportedRuntime?: boolean;
+  /** The selected route is unavailable and must not silently fall back. */
+  readonly invocationBlocked?: boolean;
 }
 
 export interface ResolveTargetOptions {
@@ -1183,7 +1292,7 @@ export function resolveTarget(
       return {
         runtimeType: placement.runtimeType,
         offline: models === undefined,
-        unsupportedRuntime: models !== undefined,
+        invocationBlocked: models !== undefined,
         ...(strictLocalOnly ? { localOnlyBlocked: true } : {}),
       };
     }
@@ -1542,13 +1651,6 @@ async function invokeAttempt(
       ...(localOnlyConstraint ? { enforceLocalOnlyConstraint: true } : {}),
     },
   );
-  if (resolved.unsupportedRuntime) {
-    throw new ModelCallError(
-      "runtime_unavailable",
-      `Runtime "${resolved.runtimeType}" does not support model invocation`,
-      { runtimeOutcome: "runtime_unavailable" },
-    );
-  }
   if (resolved.localOnlyBlocked && !entry.chain) {
     throw new ModelCallError(
       "runtime_unavailable",
@@ -1646,6 +1748,14 @@ async function invokeAttempt(
         { runtimeOutcome: "runtime_unavailable" },
       );
     }
+    const blocked = routeFailure(
+      state,
+      placement.computerId,
+      runtimeType,
+      key,
+      resolved,
+      overridden,
+    );
     const breakerKey = backgroundBreakerKey(placement.computerId, runtimeType);
     const modelsFingerprint = buildBackgroundBreakerFingerprint(
       state.options.gateway.localModelsSnapshot?.(placement.computerId),
@@ -1654,7 +1764,7 @@ async function invokeAttempt(
       runtimeModels,
     );
     let claimedProbe = false;
-    if (!policy.interactive) {
+    if (!blocked && !policy.interactive) {
       const admission = admitBackgroundCall(
         state.backgroundBreakers,
         state.now(),
@@ -1678,6 +1788,7 @@ async function invokeAttempt(
     }
     entry.placement = placement;
     entry.overridden = overridden || (fallbackApplied && !loadedLocalFallback);
+    if (blocked) throw blocked;
     const startedAt = state.now();
     callLog?.started({
       kind: call.kind,
@@ -1874,7 +1985,8 @@ async function invokeAttempt(
           ? caughtError
           : undefined;
       const breakerKind =
-        caughtError instanceof ModelCallError
+        caughtError instanceof ModelCallError &&
+        !(caughtError instanceof ModelInvokeBlockedError)
           ? backgroundBreakerFailureKind(caughtError)
           : undefined;
       if (breakerKind) {
@@ -2336,13 +2448,13 @@ function startCall(
   return entry;
 }
 
-/** Reports a background call that ran on an Another Me's Computer and
- * completed, or failed for a cause its Human may need to act on. A call that
- * never ran, was stopped, or found the Computer offline says nothing about the
- * Runtime, and interactive calls fail in front of the Human already. */
+/** Include actionable readiness failures on Another Me's own Runtime.
+ * An offline Computer, a stopped call or backoff alone says nothing about it. */
 function reportBackgroundOutcome(
   state: ModelCallState,
-  entry: Entry,
+  entry: Pick<Entry, "placement" | "overridden" | "controller"> & {
+    readonly call: Pick<Call, "kind">;
+  },
   outcome: { readonly result: ModelCallAnswer } | { readonly error: unknown },
 ): void {
   const report = state.options.onBackgroundOutcome;
@@ -2611,13 +2723,6 @@ async function runModelChain<T>(
         ...(chainLocalOnly ? { enforceLocalOnlyConstraint: true } : {}),
       },
     );
-    if (baseResolved.unsupportedRuntime) {
-      throw new ModelCallError(
-        "runtime_unavailable",
-        `Runtime "${baseResolved.runtimeType}" does not support model invocation`,
-        { runtimeOutcome: "runtime_unavailable" },
-      );
-    }
     if (
       chainLocalOnly &&
       !supportsExplicitModelSelection(
@@ -2708,6 +2813,23 @@ async function runModelChain<T>(
     const effectiveOverridden =
       overridden ||
       Boolean(standbyFallback && !standbyFallback.loadedLocalFallback);
+    const blocked = routeFailure(
+      state,
+      placement.computerId,
+      resolved.runtimeType,
+      placementCacheKey,
+      resolved,
+      effectiveOverridden,
+    );
+    if (blocked) {
+      // Admission failed before startCall could report a settled step.
+      reportBackgroundOutcome(
+        state,
+        { call: spec, placement, overridden: effectiveOverridden, controller },
+        { error: blocked },
+      );
+      throw blocked;
+    }
     let activeRuntimeType = resolved.runtimeType;
     let activeWireModel = resolved.wireModel;
     const policy = modelCallPolicies[spec.kind];
