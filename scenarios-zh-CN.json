@@ -1,5 +1,5 @@
 {
-  "head": "67a1fffb591320d733962a5860633068020ee6ae",
+  "head": "cb515d6f18f38fb32415f78dec6bd138f1b3a55d",
   "browser": "Chromium 149.0.7827.55",
   "locale": "zh-CN",
   "mode": "Expert, unless marked simple",
@@ -675,7 +675,7 @@
       },
       {
         "name": "重试 FLUX.2 Klein 4B",
-        "description": "上次下载因磁盘空间不足而失败。重试前请检查目标磁盘。 Previous destination check.",
+        "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。 上次下载因磁盘空间不足而失败。重试前请检查目标磁盘。 Previous destination check.",
         "disabled": false
       },
       {
@@ -702,7 +702,9 @@
           "name": "下载 FLUX.2 Klein 4B",
           "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 0 GB。",
           "disabled": false
-        }
+        },
+        "needsPrompt": true,
+        "firstEnter": []
       },
       {
         "free": "2147483648",
@@ -712,7 +714,9 @@
           "name": "下载 FLUX.2 Klein 4B",
           "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
           "disabled": false
-        }
+        },
+        "needsPrompt": true,
+        "firstEnter": []
       },
       {
         "free": "4831838208",
@@ -722,7 +726,9 @@
           "name": "下载 FLUX.2 Klein 4B",
           "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 4.5 GB。",
           "disabled": false
-        }
+        },
+        "needsPrompt": true,
+        "firstEnter": []
       },
       {
         "free": "5153960754",
@@ -732,7 +738,9 @@
           "name": "下载 FLUX.2 Klein 4B",
           "description": "预计需 5,153,960,755 字节（含 512 MiB 预留），上报可用 5,153,960,754 字节。",
           "disabled": false
-        }
+        },
+        "needsPrompt": true,
+        "firstEnter": []
       },
       {
         "free": "5153960755",
@@ -741,7 +749,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "5153960756",
@@ -750,7 +766,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "8589934592",
@@ -759,7 +783,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "undefined",
@@ -768,7 +800,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "null",
@@ -777,7 +817,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "NaN",
@@ -786,7 +834,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "-1",
@@ -795,7 +851,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "Infinity",
@@ -804,7 +868,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "0.5",
@@ -813,7 +885,15 @@
         "flux": {
           "name": "下载 FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       }
     ],
     "fallback": [
@@ -824,6 +904,340 @@
       {
         "name": "下载 本地模型（重排）",
         "disabled": false
+      }
+    ],
+    "identity": [
+      {
+        "state": "start",
+        "free": 2147483648,
+        "meters": [
+          "audio",
+          "onnx"
+        ],
+        "warnings": 3,
+        "buttons": 8,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
+          "disabled": false
+        },
+        "calls": [
+          {
+            "request": {
+              "action": "download",
+              "target_id": "flux2-klein-4b",
+              "target_type": "model"
+            },
+            "selected": "first"
+          }
+        ]
+      },
+      {
+        "state": "switch",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "missing",
+        "free": 2147483648,
+        "meters": [
+          "audio",
+          "onnx"
+        ],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "missing-live",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "missing-both",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "empty",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "whitespace",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "blank-live",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "blank-view",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "ready",
+        "free": 8589934592,
+        "meters": [
+          "audio",
+          "onnx"
+        ],
+        "warnings": 0,
+        "buttons": 8,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        },
+        "calls": [
+          {
+            "request": {
+              "action": "download",
+              "target_id": "flux2-klein-4b",
+              "target_type": "model"
+            },
+            "selected": "second"
+          }
+        ]
+      },
+      {
+        "state": "switch",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "ready",
+        "free": 8589934592,
+        "meters": [
+          "audio",
+          "onnx"
+        ],
+        "warnings": 0,
+        "buttons": 8,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        },
+        "calls": [
+          {
+            "request": {
+              "action": "download",
+              "target_id": "flux2-klein-4b",
+              "target_type": "model"
+            },
+            "selected": "second"
+          }
+        ]
+      }
+    ],
+    "confirmation": [
+      {
+        "width": 1573,
+        "modalAX": "- dialog \"仍要下载 FLUX.2 Klein 4B 吗？\":\n  - banner:\n    - heading \"仍要下载 FLUX.2 Klein 4B 吗？\" [level=2]\n    - button \"关闭\"\n    - paragraph: 预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。下载位置可能在另一块磁盘上。若目标盘空间不足，下载将在传输模型文件前停止。\n  - contentinfo:\n    - button \"取消\"\n    - button \"继续下载\"",
+        "escape": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "cancel": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "firstClickCalls": 0,
+        "submitted": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ],
+        "focusRestored": true
+      },
+      {
+        "width": 390,
+        "modalAX": "- dialog \"仍要下载 FLUX.2 Klein 4B 吗？\":\n  - banner:\n    - heading \"仍要下载 FLUX.2 Klein 4B 吗？\" [level=2]\n    - button \"关闭\"\n    - paragraph: 预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。下载位置可能在另一块磁盘上。若目标盘空间不足，下载将在传输模型文件前停止。\n  - contentinfo:\n    - button \"取消\"\n    - button \"继续下载\"",
+        "escape": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "cancel": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "firstClickCalls": 0,
+        "submitted": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ],
+        "focusRestored": true
+      },
+      {
+        "width": 768,
+        "modalAX": "- dialog \"仍要下载 FLUX.2 Klein 4B 吗？\":\n  - banner:\n    - heading \"仍要下载 FLUX.2 Klein 4B 吗？\" [level=2]\n    - button \"关闭\"\n    - paragraph: 预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。下载位置可能在另一块磁盘上。若目标盘空间不足，下载将在传输模型文件前停止。\n  - contentinfo:\n    - button \"取消\"\n    - button \"继续下载\"",
+        "escape": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "cancel": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "firstClickCalls": 0,
+        "submitted": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ],
+        "focusRestored": true
+      },
+      {
+        "changedWhileOpen": "offline",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "mismatch",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "host-offline",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "id-ready",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "pending",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "external",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "progress",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "installed",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "no-handler",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "readonly",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "disconnected",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "non-owner",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "unavailable",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "previous",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "size-unknown",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "host-missing",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "freed",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "simpleRetry": true,
+        "freeGiB": 2,
+        "button": {
+          "name": "重试 FLUX.2 Klein 4B",
+          "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。 上次下载因磁盘空间不足而失败。重试前请检查目标磁盘。",
+          "disabled": false
+        },
+        "confirmationRequired": true,
+        "calls": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
+      },
+      {
+        "simpleRetry": true,
+        "freeGiB": 8,
+        "button": {
+          "name": "重试 FLUX.2 Klein 4B",
+          "description": "上次下载因磁盘空间不足而失败。重试前请检查目标磁盘。",
+          "disabled": false
+        },
+        "confirmationRequired": false,
+        "calls": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       }
     ]
   }

@@ -1,5 +1,5 @@
 {
-  "head": "67a1fffb591320d733962a5860633068020ee6ae",
+  "head": "cb515d6f18f38fb32415f78dec6bd138f1b3a55d",
   "browser": "Chromium 149.0.7827.55",
   "locale": "en",
   "mode": "Expert, unless marked simple",
@@ -675,7 +675,7 @@
       },
       {
         "name": "Retry FLUX.2 Klein 4B",
-        "description": "The last download failed due to low disk space. Check the destination before retrying. Previous destination check.",
+        "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB. The last download failed due to low disk space. Check the destination before retrying. Previous destination check.",
         "disabled": false
       },
       {
@@ -702,7 +702,9 @@
           "name": "Download FLUX.2 Klein 4B",
           "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 0 GB.",
           "disabled": false
-        }
+        },
+        "needsPrompt": true,
+        "firstEnter": []
       },
       {
         "free": "2147483648",
@@ -712,7 +714,9 @@
           "name": "Download FLUX.2 Klein 4B",
           "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
           "disabled": false
-        }
+        },
+        "needsPrompt": true,
+        "firstEnter": []
       },
       {
         "free": "4831838208",
@@ -722,7 +726,9 @@
           "name": "Download FLUX.2 Klein 4B",
           "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 4.5 GB.",
           "disabled": false
-        }
+        },
+        "needsPrompt": true,
+        "firstEnter": []
       },
       {
         "free": "5153960754",
@@ -732,7 +738,9 @@
           "name": "Download FLUX.2 Klein 4B",
           "description": "About 5,153,960,755 bytes needed with a 512 MiB reserve. Reported free space is 5,153,960,754 bytes.",
           "disabled": false
-        }
+        },
+        "needsPrompt": true,
+        "firstEnter": []
       },
       {
         "free": "5153960755",
@@ -741,7 +749,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "5153960756",
@@ -750,7 +766,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "8589934592",
@@ -759,7 +783,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "undefined",
@@ -768,7 +800,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "null",
@@ -777,7 +817,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "NaN",
@@ -786,7 +834,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "-1",
@@ -795,7 +851,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "Infinity",
@@ -804,7 +868,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       },
       {
         "free": "0.5",
@@ -813,7 +885,15 @@
         "flux": {
           "name": "Download FLUX.2 Klein 4B",
           "disabled": false
-        }
+        },
+        "needsPrompt": false,
+        "firstEnter": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       }
     ],
     "fallback": [
@@ -824,6 +904,340 @@
       {
         "name": "Download Local model (Reranker)",
         "disabled": false
+      }
+    ],
+    "identity": [
+      {
+        "state": "start",
+        "free": 2147483648,
+        "meters": [
+          "audio",
+          "onnx"
+        ],
+        "warnings": 3,
+        "buttons": 8,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+          "disabled": false
+        },
+        "calls": [
+          {
+            "request": {
+              "action": "download",
+              "target_id": "flux2-klein-4b",
+              "target_type": "model"
+            },
+            "selected": "first"
+          }
+        ]
+      },
+      {
+        "state": "switch",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "missing",
+        "free": 2147483648,
+        "meters": [
+          "audio",
+          "onnx"
+        ],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "missing-live",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "missing-both",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "empty",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "whitespace",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "blank-live",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "blank-view",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "ready",
+        "free": 8589934592,
+        "meters": [
+          "audio",
+          "onnx"
+        ],
+        "warnings": 0,
+        "buttons": 8,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        },
+        "calls": [
+          {
+            "request": {
+              "action": "download",
+              "target_id": "flux2-klein-4b",
+              "target_type": "model"
+            },
+            "selected": "second"
+          }
+        ]
+      },
+      {
+        "state": "switch",
+        "free": 2147483648,
+        "meters": [],
+        "warnings": 0,
+        "buttons": 0,
+        "calls": []
+      },
+      {
+        "state": "ready",
+        "free": 8589934592,
+        "meters": [
+          "audio",
+          "onnx"
+        ],
+        "warnings": 0,
+        "buttons": 8,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        },
+        "calls": [
+          {
+            "request": {
+              "action": "download",
+              "target_id": "flux2-klein-4b",
+              "target_type": "model"
+            },
+            "selected": "second"
+          }
+        ]
+      }
+    ],
+    "confirmation": [
+      {
+        "width": 1573,
+        "modalAX": "- dialog \"Download FLUX.2 Klein 4B anyway?\":\n  - banner:\n    - heading \"Download FLUX.2 Klein 4B anyway?\" [level=2]\n    - button \"Close\"\n    - paragraph: About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB. The destination may be on a different drive. If it lacks space, the download will stop before any model files are transferred.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Continue download\"",
+        "escape": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "cancel": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "firstClickCalls": 0,
+        "submitted": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ],
+        "focusRestored": true
+      },
+      {
+        "width": 390,
+        "modalAX": "- dialog \"Download FLUX.2 Klein 4B anyway?\":\n  - banner:\n    - heading \"Download FLUX.2 Klein 4B anyway?\" [level=2]\n    - button \"Close\"\n    - paragraph: About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB. The destination may be on a different drive. If it lacks space, the download will stop before any model files are transferred.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Continue download\"",
+        "escape": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "cancel": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "firstClickCalls": 0,
+        "submitted": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ],
+        "focusRestored": true
+      },
+      {
+        "width": 768,
+        "modalAX": "- dialog \"Download FLUX.2 Klein 4B anyway?\":\n  - banner:\n    - heading \"Download FLUX.2 Klein 4B anyway?\" [level=2]\n    - button \"Close\"\n    - paragraph: About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB. The destination may be on a different drive. If it lacks space, the download will stop before any model files are transferred.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Continue download\"",
+        "escape": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "cancel": {
+          "calls": 0,
+          "focusRestored": true
+        },
+        "firstClickCalls": 0,
+        "submitted": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ],
+        "focusRestored": true
+      },
+      {
+        "changedWhileOpen": "offline",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "mismatch",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "host-offline",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "id-ready",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "pending",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "external",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "progress",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "installed",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "no-handler",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "readonly",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "disconnected",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "non-owner",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "unavailable",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "previous",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "size-unknown",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "host-missing",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "changedWhileOpen": "freed",
+        "callbacks": 0,
+        "promptReturned": false
+      },
+      {
+        "simpleRetry": true,
+        "freeGiB": 2,
+        "button": {
+          "name": "Retry FLUX.2 Klein 4B",
+          "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB. The last download failed due to low disk space. Check the destination before retrying.",
+          "disabled": false
+        },
+        "confirmationRequired": true,
+        "calls": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
+      },
+      {
+        "simpleRetry": true,
+        "freeGiB": 8,
+        "button": {
+          "name": "Retry FLUX.2 Klein 4B",
+          "description": "The last download failed due to low disk space. Check the destination before retrying.",
+          "disabled": false
+        },
+        "confirmationRequired": false,
+        "calls": [
+          {
+            "action": "download",
+            "target_id": "flux2-klein-4b",
+            "target_type": "model"
+          }
+        ]
       }
     ]
   }
