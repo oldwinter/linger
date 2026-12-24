@@ -16,6 +16,51 @@ func isSymlinkLoopError(err error) bool {
 	return errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME)
 }
 
+func isDirectoryLinkMode(mode os.FileMode) bool { return mode&(os.ModeSymlink|os.ModeIrregular) != 0 }
+
+// resolveDirectoryLinkPath resolves directory symlinks and NTFS junctions via
+// GetFinalPathNameByHandle without falling back to EvalSymlinks.
+func resolveDirectoryLinkPath(path string) (string, error) {
+	utf16Path, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	handle, err := windows.CreateFile(utf16Path, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(handle)
+	buf := make([]uint16, 32768)
+	n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0) // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+	if err != nil {
+		return "", err
+	}
+	if n == 0 || n >= uint32(len(buf)) {
+		return "", errors.New("resolved Windows final path is empty or too long")
+	}
+	normalized, err := normalizeWindowsFinalPath(windows.UTF16ToString(buf[:n]))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(normalized), nil
+}
+
+// OpenSkillDirectoryNonBlocking opens dir and verifies it is a directory.
+func OpenSkillDirectoryNonBlocking(dir string) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if info, statErr := f.Stat(); statErr != nil || !info.IsDir() {
+		_ = f.Close()
+		if statErr == nil {
+			statErr = ErrSkillDirectoryUnreadable
+		}
+		return nil, statErr
+	}
+	return f, nil
+}
+
 // createExclusiveDirectoryLinkInRoot preserves Windows directory symlink and
 // junction fallback semantics without ever removing a pre-existing entry.
 // os.Root.Symlink on Windows creates file symlinks for targets outside the
