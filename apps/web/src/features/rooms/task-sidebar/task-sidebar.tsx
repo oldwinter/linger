@@ -12,6 +12,7 @@ import {
 } from "react";
 import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 
+import { desktopPlatform } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import {
   markdownDirtyGuardRegistry,
@@ -260,6 +261,7 @@ export function TaskSidebar({
   const tabsById = Object.fromEntries(tabs.map((tab) => [tab.id, tab]));
   const activeTab = activeTabId ? tabsById[activeTabId] : undefined;
   const launcherOpen = tabs.length === 0;
+  const isMacDesktop = desktopPlatform() === "darwin";
   const [parkedTerminal, setParkedTerminal] = useState<PanelTab>();
   if (activeTab?.kind === "terminals" && open && !parkedTerminal) {
     setParkedTerminal(activeTab);
@@ -550,7 +552,7 @@ export function TaskSidebar({
                 id={`panel-view-${tabId}`}
                 inert={hidden || undefined}
                 key={tabId}
-                role="tabpanel"
+                role={isMacDesktop ? "region" : "tabpanel"}
               >
                 {(
                   tab.kind === "terminals"

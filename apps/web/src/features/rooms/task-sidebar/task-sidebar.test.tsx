@@ -148,6 +148,83 @@ describe("TaskSidebar", () => {
     ).toHaveAttribute("aria-selected", "true");
   });
 
+  it("links the current macOS Desktop button to its document without exposing tabs", async () => {
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: { platform: "darwin" },
+    });
+    const runtime = threadTestRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/recent-open",
+      () => new Response(null, { status: 204 }),
+    );
+    const scope = {
+      accountId: "account-jenny",
+      roomId: "room-all",
+      tenantId: "tenant-northstar",
+    };
+    const title = "quarterly-release-alpha.md";
+    const file = await seedRoomUpload(runtime, "panel-alpha", {
+      file: new File(["# Alpha"], title, { type: "text/markdown" }),
+      representationFormat: "markdown",
+    });
+    openPanelTab(scope, { kind: "file", documentId: file.id, title });
+    openPanelTab(scope, { kind: "file", title: "Files" });
+    render(
+      wrapSidebar(
+        <RoomTaskSidebarImpl
+          {...scope}
+          onCollapse={vi.fn()}
+          onOpenProfile={vi.fn()}
+          panelVisible
+          roomName="Product"
+        />,
+        runtime,
+      ),
+    );
+
+    const group = within(
+      await screen.findByRole("group", { name: "Panel tabs" }),
+    );
+    const files = group.getByRole("button", { name: "Files", current: "page" });
+    const doc = group.getByRole("button", { name: title, current: false });
+    expect(group.queryByRole("tab")).toBeNull();
+    for (const button of [doc, files]) {
+      expect(button).not.toHaveAttribute("aria-selected");
+      expect(button).not.toHaveAttribute("aria-pressed");
+    }
+    fireEvent.keyDown(files, { key: "Home" });
+    expect(doc).toHaveFocus();
+    expect(doc).toHaveAttribute("aria-current", "page");
+    fireEvent.click(doc);
+    expect(doc).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([doc]);
+    const region = screen.getByRole("region", { name: title });
+    expect(doc).toHaveAttribute("aria-controls", region.id);
+    expect(region).toHaveAttribute("aria-labelledby", doc.id);
+    expect(
+      await within(region).findByTestId(`panel-tab-file-${file.id}`),
+    ).toBeVisible();
+    fireEvent.keyDown(doc, { key: "End" });
+    expect(files).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([files]);
+    expect(region).not.toBeVisible();
+    expect(screen.getByRole("region", { name: "Files" })).toBeVisible();
+  });
+
+  it.each(["win32", "linux", undefined])(
+    "retains panel tabs on Desktop with platform %s",
+    (platform) => {
+      defineGlobalProperty(window, "lingerDesktop", { value: { platform } });
+      const tab = threadTab("msg-a", "Alpha task", 1);
+      renderSidebar({ activeTabId: tab.id, tabs: [tab] });
+      const list = within(screen.getByRole("tablist", { name: "Panel tabs" }));
+      const active = list.getByRole("tab", { name: tab.title, selected: true });
+      expect(active).not.toHaveAttribute("aria-current");
+      expect(screen.getByRole("tabpanel", { name: tab.title })).toBeVisible();
+    },
+  );
+
   it("keeps Thread body free of Room Files", () => {
     renderSidebar({
       activeTabId: panelTabKey("thread", { anchorMessageId: "msg-a" }),
