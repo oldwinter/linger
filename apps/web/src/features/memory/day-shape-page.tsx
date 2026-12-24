@@ -1,4 +1,3 @@
-import "./memory.css";
 import { SidebarLeftIcon } from "@hugeicons/core-free-icons";
 import { useEffect, useMemo, useRef } from "react";
 import {

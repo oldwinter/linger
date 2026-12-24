@@ -94,7 +94,6 @@ import { matchStaticMetricsForModel } from "./local-model-performance";
 import { localModelsStaticMetricsQueryOptions } from "./local-models-static-metrics-queries";
 import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
-import "./local-models.css";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
 import { HardwareAccelCard } from "./multi-angle/hardware-accel-card";
 import { localHardwareAccelQueryOptions } from "./multi-angle/hardware-accel-queries";

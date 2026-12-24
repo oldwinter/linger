@@ -447,9 +447,6 @@ describe("RoutineDialog P2 visual editors", () => {
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(patchedBody).toEqual({
       expected_revision: 7,
-      instruction: "Check status",
-      mention_actor_id: "actor_agent_1",
-      name: "Base automation",
       results_to_mode: "room",
       results_to_target: null,
     });
@@ -493,8 +490,6 @@ describe("RoutineDialog P2 visual editors", () => {
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(patchedBody).toEqual({
       expected_revision: 4,
-      instruction: "Check status",
-      mention_actor_id: "actor_agent_1",
       name: "Renamed watcher",
     });
     expect(JSON.stringify(patchedBody)).not.toContain("REDACTED");
@@ -572,8 +567,6 @@ describe("RoutineDialog P2 visual editors", () => {
       id: "rt_alpha",
       body: {
         expected_revision: 3,
-        instruction: "Alpha instructions",
-        mention_actor_id: "actor_agent_1",
         name: "Alpha renamed",
       },
     });
@@ -852,9 +845,6 @@ describe("RoutineDialog P2 visual editors", () => {
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(patchedBody).toEqual({
       expected_revision: 2,
-      instruction: "Check status",
-      mention_actor_id: "actor_agent_1",
-      name: "Omitted time rule",
       cadence: {
         kind: "rrule",
         timezone: "UTC",
@@ -955,8 +945,6 @@ describe("RoutineDialog P2 visual editors", () => {
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(patchedBody).toEqual({
       expected_revision: 6,
-      instruction: "Check status",
-      mention_actor_id: "actor_agent_1",
       name: "Build log watcher v2",
     });
     expect(patchedBody).not.toHaveProperty("cadence");

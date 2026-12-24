@@ -21,7 +21,6 @@ import {
   type AtlasVideosStatusResponse,
 } from "@/features/teamhub/atlas-videos-client";
 import { useT } from "@/i18n/use-translation";
-import "./evolution-atlas.css";
 import { cn } from "@/lib/cn";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 

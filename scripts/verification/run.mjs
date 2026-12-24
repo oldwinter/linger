@@ -13,7 +13,6 @@ import { tmpdir } from "node:os";
 import { checkReport, junit } from "./evidence.mjs";
 import { execute, redact } from "./process.mjs";
 import { plan, ports, stages } from "./plan.mjs";
-import { configureStageEnvironment } from "./stage-environment.mjs";
 
 const selected = plan(process.argv.slice(2));
 const output = resolve("test-results/verification");
@@ -74,7 +73,7 @@ async function runStage(name) {
   const startedAt = Date.now();
   write("\n[" + name + "] " + rerun);
   try {
-    const env = configureStageEnvironment(name, environment());
+    const env = environment();
     if (stage.database) Object.assign(env, await ports());
     if (stage.playwright || name === "real")
       env.E2E_REAL_CLEANUP_FILE = join(scratch, name + ".shutdown");

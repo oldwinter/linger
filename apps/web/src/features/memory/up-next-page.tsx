@@ -1,4 +1,3 @@
-import "./memory.css";
 import { SidebarLeftIcon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";

@@ -12,8 +12,6 @@ import { useT } from "@/i18n/use-translation";
 import { chatMessages } from "./chat.messages";
 import type { LocalModelMetricsTarget } from "./local-model-message-metrics";
 
-import "./local-model-request-metrics-popover.css";
-
 const POPOVER_MAX_WIDTH_PX = 304;
 const POPOVER_MARGIN_PX = 12;
 const POPOVER_GAP_PX = 8;

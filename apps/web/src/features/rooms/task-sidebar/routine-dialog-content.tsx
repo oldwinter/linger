@@ -524,11 +524,14 @@ function RoutineDialogForm({
         }
         const patchBody: TeamHubRoutineUpdateRequest = {
           expected_revision: baselineRoutine.revision,
-          ...(!agentScoped
-            ? { name: nextName, mention_actor_id: mention || null }
+          ...(nextName !== baselineRoutine.name ? { name: nextName } : {}),
+          ...(trimmedInstruction !== baselineRoutine.instruction.trim()
+            ? { instruction: trimmedInstruction }
             : {}),
-          instruction: trimmedInstruction,
           ...(nextCadence ? { cadence: nextCadence } : {}),
+          ...(mention !== (baselineRoutine.mention_actor_id ?? "")
+            ? { mention_actor_id: mention || null }
+            : {}),
           ...advancedPatch,
         };
         return teamHubData(

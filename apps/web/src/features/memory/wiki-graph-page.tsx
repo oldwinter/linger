@@ -1,4 +1,3 @@
-import "./memory.css";
 import { useQuery } from "@tanstack/react-query";
 import {
   HierarchySquare01Icon,

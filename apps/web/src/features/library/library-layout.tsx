@@ -1,5 +1,4 @@
 import "@/app/library-surface.css";
-import "./library.css";
 import { SidebarLeftIcon } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";

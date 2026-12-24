@@ -126,21 +126,6 @@
   --folder-rail-margin: -13px;
 }
 
-/* Adjacent actions keep their full hit areas on touch screens. */
-.ui-button-icon.card-icon-action {
-  margin: 0;
-  border-radius: 50%;
-  box-shadow: var(--chat-card-button-shadow);
-  background: var(--chat-card-button);
-}
-
-/* Only a real pointer hover should reveal the control's own feedback color. */
-@media (hover: hover) {
-  .ui-button-icon.card-icon-action:hover {
-    background: revert-layer;
-  }
-}
-
 /* Unified Hero Row: 38x38 r=10 icon tile + top title/badge row + full-width
    subtitle below so trailing badges never squeeze the subtitle column. */
 .card-hero {
@@ -1228,11 +1213,6 @@ button.question-choice:focus-visible {
 }
 @source "../**/*.{ts,tsx}";
 @source not "../features/world-radio";
-@source not "../features/local-models";
-@source not "../features/evolution-atlas";
-@source not "../features/library";
-@source not "../features/memory";
-@source not "../features/rooms/chat/local-model-request-metrics-popover.tsx";
 @source "../../index.html";
 @source not "../**/*.test.*";
 @source not "../**/*.spec.*";
@@ -2398,6 +2378,21 @@ a[href][aria-disabled="true"],
     width: 1.75rem;
     height: 1.75rem;
     border-radius: 8px;
+  }
+
+  /* Adjacent actions keep their full hit areas on touch screens. */
+  .ui-button-icon.card-icon-action {
+    margin: 0;
+    border-radius: 50%;
+    box-shadow: var(--chat-card-button-shadow);
+    background: var(--chat-card-button);
+  }
+
+  /* Only a real pointer hover should reveal the control's own feedback color. */
+  @media (hover: hover) {
+    .ui-button-icon.card-icon-action:hover {
+      background: revert-layer;
+    }
   }
 
   @media (pointer: coarse), (max-width: 47.999rem) {

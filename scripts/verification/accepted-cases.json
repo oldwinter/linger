@@ -32,8 +32,7 @@
     "scripts/verification/verification.test.ts › requires every Web, smoke and real identity including the separate login setup",
     "scripts/verification/verification.test.ts › requires one successful first attempt for each accepted Playwright identity",
     "scripts/verification/verification.test.ts › reviews assertion-only edits to planned tests, discovery and governance on either side of a move",
-    "scripts/verification/verification.test.ts › reviews both ends of moves, edits, deletions and discovery changes",
-    "scripts/verification/verification.test.ts › uses a bounded default static batch without overriding callers"
+    "scripts/verification/verification.test.ts › reviews both ends of moves, edits, deletions and discovery changes"
   ],
   "unit": [
     "apps/web/src/app/route-error-surfaces.test.tsx › FullPageRouteErrorSurface auto-recovery and v2 states › cancels pending timers and aborts in-flight probes on unmount",
