@@ -1,10 +1,8 @@
 {
   "multimodalActions": {
     "bytes": "{value} 字节",
-    "checkSpace": "预计需 {size}（含 {reserve} MiB 预留），上报可用 {free}。",
-    "confirmDetails": "{estimate}下载位置可能在另一块磁盘上。若目标盘空间不足，下载将在传输模型文件前停止。",
-    "confirmTitle": "仍要下载 {target} 吗？",
-    "continueDownload": "继续下载",
+    "diskInsufficient": "空间不足，无法下载。预计需 {size}（含 {reserve} MiB 预留），上报可用 {free}。",
+    "downloadUnavailable": "空间不足",
     "freeUnknown": "可用磁盘空间未知，请在下载前检查。",
     "numbered": "{detail} {number}",
     "qualified": "{name}（{detail}）",

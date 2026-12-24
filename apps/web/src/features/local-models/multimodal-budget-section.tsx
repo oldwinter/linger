@@ -1,7 +1,6 @@
-import { type ComponentProps, useId, useMemo, useState } from "react";
+import { type ComponentProps, useId, useMemo } from "react";
 
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -478,7 +477,8 @@ const DOWNLOAD_RESERVE_MIB = 512;
 
 // The catalog estimates full weights. Neither installed disk usage nor a
 // previous job's progress proves how many bytes the next download can reuse.
-// Only the downloader resolves files and checks the destination volume.
+// Only the downloader resolves files and checks the destination volume. A
+// reported shortfall is still enough to prevent a clearly futile action.
 function downloadSpaceHint(
   size: number,
   free: number | undefined,
@@ -494,7 +494,7 @@ function downloadSpaceHint(
     required - free < (1024 * MB) / 10
       ? t(actions.bytes, { value: bytes })
       : formatGigabytes(bytes, t);
-  return t(actions.checkSpace, {
+  return t(actions.diskInsufficient, {
     size: format(required),
     free: format(free),
     reserve: DOWNLOAD_RESERVE_MIB,
@@ -512,7 +512,6 @@ function offersDownload(model: LocalMultimodalModelView) {
 
 function ModelControlRow({
   canMutate,
-  computerId,
   diskFreeBytes,
   isSimpleMode = false,
   label: { name, target },
@@ -524,7 +523,6 @@ function ModelControlRow({
   t,
 }: {
   canMutate: boolean;
-  computerId: string;
   diskFreeBytes?: number;
   isSimpleMode?: boolean;
   label: ControlLabel;
@@ -549,26 +547,7 @@ function ModelControlRow({
     canMutate && showDownload
       ? downloadSpaceHint(model.estimated_disk_bytes, diskFreeBytes, t)
       : null;
-  const [confirmation, setConfirmation] = useState<{
-    key: string;
-    opener: HTMLButtonElement;
-  } | null>(null);
-  // Drop an open prompt as soon as the action or its target changes. A
-  // later refresh must not resurrect a stale approval on another computer.
-  const confirmationKey =
-    hint && !busy
-      ? JSON.stringify([
-          computerId,
-          model.engine,
-          model.id,
-          model.repo_id,
-          model.state,
-          target,
-        ])
-      : null;
-  if (confirmation && confirmation.key !== confirmationKey) {
-    setConfirmation(null);
-  }
+  const blockedByDisk = Boolean(hint);
   const download = () =>
     onManageAction?.({
       action: "download",
@@ -707,25 +686,17 @@ function ModelControlRow({
                     .filter(Boolean)
                     .join(" ") || undefined
                 }
-                aria-haspopup={hint ? "dialog" : undefined}
-                disabled={busy}
+                disabled={busy || blockedByDisk}
                 loading={pending}
-                onClick={(event) => {
-                  if (confirmationKey) {
-                    setConfirmation({
-                      key: confirmationKey,
-                      opener: event.currentTarget,
-                    });
-                  } else {
-                    download();
-                  }
-                }}
+                onClick={download}
                 size="compact"
                 tone="secondary"
               >
-                {model.state === "failed"
-                  ? t(m.multimodalActionRetry)
-                  : t(m.multimodalActionDownloadModel)}
+                {blockedByDisk
+                  ? t(actions.downloadUnavailable)
+                  : model.state === "failed"
+                    ? t(m.multimodalActionRetry)
+                    : t(m.multimodalActionDownloadModel)}
               </TargetButton>
             ) : null}
 
@@ -804,20 +775,6 @@ function ModelControlRow({
             ? ` ${model.error.message}`
             : null}
         </p>
-      ) : null}
-      {confirmation && hint && confirmation.key === confirmationKey ? (
-        <ConfirmDialog
-          title={t(actions.confirmTitle, { target })}
-          description={t(actions.confirmDetails, { estimate: hint })}
-          confirmLabel={t(actions.continueDownload)}
-          confirmTone="primary"
-          onCancel={() => setConfirmation(null)}
-          onConfirm={() => {
-            setConfirmation(null);
-            download();
-          }}
-          returnFocusTo={() => confirmation.opener}
-        />
       ) : null}
     </li>
   );
@@ -1297,7 +1254,6 @@ export function MultimodalBudgetSection({
                   {budget.retrievalModels.map((model) => (
                     <ModelControlRow
                       canMutate={canMutate}
-                      computerId={computerId}
                       diskFreeBytes={diskFreeBytes}
                       isSimpleMode={isSimpleMode}
                       key={model.id}
@@ -1402,7 +1358,6 @@ export function MultimodalBudgetSection({
                     return (
                       <ModelControlRow
                         canMutate={canMutate}
-                        computerId={computerId}
                         diskFreeBytes={diskFreeBytes}
                         isSimpleMode={isSimpleMode}
                         key={preset.id}
@@ -1512,7 +1467,6 @@ export function MultimodalBudgetSection({
                 <ul className="mt-2 space-y-1.5">
                   <ModelControlRow
                     canMutate={canMutate}
-                    computerId={computerId}
                     diskFreeBytes={diskFreeBytes}
                     isSimpleMode={isSimpleMode}
                     label={labels.get(videoModel)!}

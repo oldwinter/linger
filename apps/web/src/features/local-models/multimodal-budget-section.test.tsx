@@ -180,10 +180,15 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         language === "en"
           ? {
               multimodalActionDownloadModel: "Download",
+              downloadUnavailable: "Unavailable",
               multimodalActionUninstallEngine: "Uninstall engine",
               multimodalActionRetry: "Retry",
             }
-          : zhCN.localModels;
+          : {
+              ...zhCN.localModels,
+              downloadUnavailable:
+                actionZh.multimodalActions.downloadUnavailable,
+            };
       const view = mac24GbView();
       view.computer.host!.disk_free_bytes = gb(2);
       const liveStatus = downloadCatalog();
@@ -205,11 +210,16 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         });
       }
       for (const model of liveStatus.models!) {
+        const blocked = model.modality !== "retrieval";
         const button = screen.getByRole("button", {
-          name: `${copy.multimodalActionDownloadModel} ${model.name}`,
+          name: `${
+            blocked
+              ? copy.downloadUnavailable
+              : copy.multimodalActionDownloadModel
+          } ${model.name}`,
         });
-        expect(button).toBeEnabled();
         if (model.modality === "retrieval") {
+          expect(button).toBeEnabled();
           expect(button).not.toHaveAccessibleDescription();
         } else {
           const size = {
@@ -219,38 +229,27 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
           }[model.id]!;
           const hint =
             language === "en"
-              ? `About ${size} needed with a 512 MiB reserve. Reported free space is 2 GB.`
-              : actionZh.multimodalActions.checkSpace
+              ? `Download unavailable. About ${size} needed with a 512 MiB reserve. Reported free space is 2 GB.`
+              : actionZh.multimodalActions.diskInsufficient
                   .replace("{size}", size)
                   .replace("{reserve}", "512")
                   .replace("{free}", "2 GB");
+          expect(button).toBeDisabled();
           expect(screen.getByText(hint)).toBeVisible();
           expect(button).toHaveAccessibleDescription(hint);
         }
         const before = onManageAction.mock.calls.length;
         fireEvent.click(button);
-        if (model.modality !== "retrieval") {
-          expect(onManageAction).toHaveBeenCalledTimes(before);
-          const dialog = screen.getByRole("dialog", {
-            name: (title) => title.includes(model.name),
+        expect(onManageAction).toHaveBeenCalledTimes(
+          before + (blocked ? 0 : 1),
+        );
+        if (!blocked) {
+          expect(onManageAction).toHaveBeenLastCalledWith({
+            action: "download",
+            target_type: "model",
+            target_id: model.id,
           });
-          expect(dialog).toHaveTextContent("2 GB");
-          fireEvent.click(
-            within(dialog).getByRole("button", {
-              name:
-                language === "en"
-                  ? "Continue download"
-                  : actionZh.multimodalActions.continueDownload,
-            }),
-          );
         }
-        expect(screen.queryByRole("dialog")).toBeNull();
-        expect(onManageAction).toHaveBeenCalledTimes(before + 1);
-        expect(onManageAction).toHaveBeenLastCalledWith({
-          action: "download",
-          target_type: "model",
-          target_id: model.id,
-        });
       }
       const first = liveStatus.models![0]!;
       const focused = screen.getByRole("button", {
@@ -401,32 +400,44 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     const size = 420_000_000 + 512 * 1024 ** 2;
     const { rerender } = render(section(size - 1));
     const button = screen.getByRole("button", {
-      name: "Download Qwen3-Reranker-0.6B",
+      name: "Unavailable Qwen3-Reranker-0.6B",
     });
     button.focus();
     expect(button).toHaveAccessibleDescription(
-      /956,870,912 bytes.*512 MiB.*956,870,911 bytes/,
+      /Download unavailable.*956,870,912 bytes.*512 MiB.*956,870,911 bytes/,
     );
+    expect(button).toBeDisabled();
     for (const free of [size, size + 1, gb(24)]) {
       rerender(section(free));
-      expect(button).not.toHaveAccessibleDescription();
-      expect(button).toHaveFocus();
-      expect(button).toBeEnabled();
+      const available = screen.getByRole("button", {
+        name: "Download Qwen3-Reranker-0.6B",
+      });
+      expect(available).not.toHaveAccessibleDescription();
+      expect(available).toBeEnabled();
     }
     rerender(section(gb(4.5)));
     expect(
-      screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" }),
+      screen.getByRole("button", {
+        name: "Unavailable FLUX.2 Klein 4B",
+      }),
     ).toHaveAccessibleDescription(/4\.8 GB.*512 MiB.*4\.5 GB/);
     for (const free of [NaN, -1, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
       rerender(section(free));
       expect(screen.getByText(/Free disk space is unknown/)).toHaveClass(
         "text-muted-foreground",
       );
-      expect(button).not.toHaveAccessibleDescription();
-      expect(button).toBeEnabled();
+      const available = screen.getByRole("button", {
+        name: "Download Qwen3-Reranker-0.6B",
+      });
+      expect(available).not.toHaveAccessibleDescription();
+      expect(available).toBeEnabled();
     }
     rerender(section(0));
-    expect(button).toHaveAccessibleDescription(/free space is 0 GB/);
+    const blocked = screen.getByRole("button", {
+      name: "Unavailable Qwen3-Reranker-0.6B",
+    });
+    expect(blocked).toHaveAccessibleDescription(/free space is 0 GB/);
+    expect(blocked).toBeDisabled();
     expect(onManageAction).not.toHaveBeenCalled();
   });
 
@@ -486,8 +497,10 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       );
     };
     const { rerender } = render(section("first", "first"));
-    const download = () =>
-      screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" });
+    const download = (blocked = true) =>
+      screen.getByRole("button", {
+        name: `${blocked ? "Unavailable" : "Download"} FLUX.2 Klein 4B`,
+      });
     expect(download()).toHaveAccessibleDescription(/2 GB/);
     for (const [selected, reported] of [
       ["second", "first"],
@@ -502,8 +515,8 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       expect(screen.queryByText(/512 MiB reserve/)).toBeNull();
     }
     rerender(section("second", "second", gb(8)));
-    expect(download()).not.toHaveAccessibleDescription();
-    fireEvent.click(download());
+    expect(download(false)).not.toHaveAccessibleDescription();
+    fireEvent.click(download(false));
     expect(onManageAction).toHaveBeenCalledTimes(1);
     expect(onManageAction).toHaveBeenCalledWith({
       action: "download",
@@ -543,9 +556,11 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         },
       }),
     );
-    const retry = screen.getByRole("button", { name: "Retry FLUX.2 Klein 4B" });
+    const retry = screen.getByRole("button", {
+      name: "Unavailable FLUX.2 Klein 4B",
+    });
     expect(retry).toHaveAccessibleDescription(/4\.8 GB.*512 MiB.*2 GB/);
-    expect(retry).toBeEnabled();
+    expect(retry).toBeDisabled();
     rerender(
       section({
         state: "failed",
@@ -555,11 +570,7 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     expect(retry).toHaveAccessibleDescription(/last download.*Previous check/);
     expect(retry).toHaveAccessibleDescription(/4\.8 GB.*2 GB/);
     fireEvent.click(retry);
-    fireEvent.click(
-      within(screen.getByRole("dialog")).getByRole("button", {
-        name: "Cancel",
-      }),
-    );
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(onManageAction).not.toHaveBeenCalled();
     for (const size of [0, -1, NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER]) {
       rerender(section({ estimated_disk_bytes: size }));
@@ -590,48 +601,22 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     expect(onManageAction).not.toHaveBeenCalled();
   });
 
-  it("discards pending approvals when the target, host, permission, or risk changes", () => {
+  it("blocks a known disk shortfall without opening an approval dialog", () => {
     const view = mac24GbView();
     view.computer.host!.disk_free_bytes = gb(2);
     const liveStatus = downloadCatalog();
     const onManageAction = vi.fn();
     const props = { view, liveStatus, onManageAction };
-    const { rerender } = render(<MultimodalBudgetSection {...props} />);
-    const model = liveStatus.models![2]!;
-    for (const change of [
-      { offline: true },
-      { readOnly: true },
-      { pendingTargetKey: `model:${model.id}` },
-      {
-        liveStatus: {
-          ...liveStatus,
-          models: [{ ...model, can_download: false }],
-        },
-      },
-      {
-        liveStatus: {
-          ...liveStatus,
-          models: [{ ...model, repo_id: "another-repo" }],
-        },
-      },
-      { view: mac24GbView() },
-      {
-        view: {
-          ...view,
-          computer: { ...view.computer, computer_id: "second" },
-        },
-        liveStatus: { ...liveStatus, computer_id: "second" },
-      },
-    ]) {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" }),
-      );
-      expect(screen.getByRole("dialog")).toHaveTextContent(/different drive/);
-      rerender(<MultimodalBudgetSection {...props} {...change} />);
-      expect(screen.queryByRole("dialog")).toBeNull();
-      rerender(<MultimodalBudgetSection {...props} />);
-      expect(screen.queryByRole("dialog")).toBeNull();
-    }
+    render(<MultimodalBudgetSection {...props} />);
+    const button = screen.getByRole("button", {
+      name: "Unavailable FLUX.2 Klein 4B",
+    });
+    expect(button).toBeDisabled();
+    expect(
+      screen.getByText(/Download unavailable.*4\.8 GB.*2 GB/),
+    ).toBeVisible();
+    fireEvent.click(button);
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(onManageAction).not.toHaveBeenCalled();
   });
 

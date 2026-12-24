@@ -1,0 +1,2 @@
+No console errors, page errors, or horizontal overflow in baseline capture.
+No console errors, page errors, or horizontal overflow in changed capture.
