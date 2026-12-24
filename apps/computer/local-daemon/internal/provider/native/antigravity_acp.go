@@ -411,14 +411,14 @@ func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, o
 	return raw, err
 }
 
-func (conn *acpConn) selectAntigravityAPIKey(ctx context.Context, env map[string]string) bool {
+func (c *acpConn) selectAntigravityAPIKey(ctx context.Context, env map[string]string) bool {
 	if !antigravityHasAPIKey(env) {
 		return false
 	}
-	if _, err := conn.call(ctx, "authenticate", map[string]any{"methodId": "gemini-api-key"}); err != nil {
+	if _, err := c.call(ctx, "authenticate", map[string]any{"methodId": "gemini-api-key"}); err != nil {
 		return false
 	}
-	conn.apiKeySelected.Store(true)
+	c.apiKeySelected.Store(true)
 	return true
 }
 
