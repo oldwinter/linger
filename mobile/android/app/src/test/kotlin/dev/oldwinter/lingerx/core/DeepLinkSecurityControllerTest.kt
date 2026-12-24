@@ -242,7 +242,147 @@ class DeepLinkSecurityControllerTest {
         assertTrue(replacement.bannerErrors.isEmpty())
     }
 
+    @Test fun aStopAfterOpenRevokesBothNativeQueuesEvenWhenTheSnapshotArrivesLate() {
+        for (link in listOf(lanPairUri(), "lingerx://room/second_page")) {
+            for (locked in listOf(false, true)) for (late in listOf(false, true)) {
+                val h = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+                h.afterOpen = {
+                    if (!late) h.publishQueue()
+                    h.controller.revoke()
+                    h.state = h.state.copy(core = connected.copy(suspended = !locked, biometricLocked = locked))
+                }
+                h.controller.handleDeepLink(link)
+                assertEquals(1, h.dispatched.size)
+                h.state = h.state.copy(core = connected)
+                if (late) h.controller.flushPendingIfReady()
+                h.publishQueue()
+                repeat(2) { h.controller.flushPendingIfReady() }
+                assertNull(h.state.pendingPairConfirmation)
+                assertTrue(h.routedLinks.isEmpty() && h.confirmedPairs.isEmpty() && h.bannerErrors.isEmpty())
+                assertTrue(h.state.core.pendingPairUri.isEmpty() && h.state.core.pendingDeepLink.isEmpty())
+                h.afterOpen = null
+                h.controller.handleDeepLink(link)
+                if (link == lanPairUri()) {
+                    assertNotNull(h.state.pendingPairConfirmation)
+                    assertTrue(h.confirmedPairs.isEmpty())
+                    h.controller.confirmPendingPair()
+                    assertEquals(1, h.confirmedPairs.size)
+                } else assertEquals(listOf(link), h.routedLinks)
+            }
+        }
+    }
+
+    @Test fun aNewTapWhileTheRevokedOpenIsReturningIsNotLost() {
+        for (newer in listOf(lanPairUri(), relayPairUri(), "lingerx://room/second_page")) {
+            val h = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+            h.afterOpen = {
+                h.afterOpen = null
+                h.publishQueue()
+                h.controller.revoke()
+                h.state = h.state.copy(core = h.state.core.copy(biometricLocked = true))
+                h.controller.flushPendingIfReady()
+                h.state = h.state.copy(core = h.state.core.copy(biometricLocked = false))
+                h.controller.handleDeepLink(newer)
+            }
+            h.controller.handleDeepLink(lanPairUri())
+            h.publishQueue()
+            h.controller.flushPendingIfReady()
+            assertEquals(2, h.dispatched.count { it.first == "lifecycle.openUrl" })
+            if (newer.startsWith("lingerx://room")) {
+                assertEquals(listOf(newer), h.routedLinks)
+                assertNull(h.state.pendingPairConfirmation)
+            } else assertTrue(h.state.pendingPairConfirmation?.rawUri == newer)
+            assertTrue(h.confirmedPairs.isEmpty())
+            assertTrue(h.bannerErrors.isEmpty())
+        }
+    }
+
+    @Test fun aForegroundPocketOrApprovalOverwriteWinsOnlyInTheSameUnlockedVisit() {
+        val first = "lingerx://room/first"
+        val initial = LingerUiState(nativeCoreActive = true, core = connected)
+        val foreign = Harness(initial)
+        foreign.afterOpen = { foreign.replaceFromNative("lingerx://room/first?host_id=another") }
+        foreign.controller.handleDeepLink(first)
+        assertTrue(foreign.routedLinks.isEmpty())
+        for (replacement in listOf("lingerx://approval/d1?room_id=r", "lingerx://room/r?message=m&host_id=host_existing")) {
+            val h = Harness(initial)
+            h.afterOpen = { h.publishQueue(); h.replaceFromNative(replacement) }
+            h.controller.handleDeepLink(first)
+            h.controller.flushPendingIfReady()
+            assertEquals(listOf(replacement), h.routedLinks)
+
+            val onRead = Harness(initial.copy(core = connected.copy(pendingDeepLink = first)))
+            onRead.replaceFromNative(replacement)
+            onRead.controller.flushPendingIfReady()
+            assertEquals(listOf(replacement), onRead.routedLinks)
+
+            val other = Harness(initial)
+            other.afterOpen = {
+                other.replaceFromNative(replacement)
+                other.state = initial.copy(core = connected.copy(activeHost = existingHost.copy(id = "other")))
+            }
+            other.controller.handleDeepLink(first)
+            assertTrue(other.routedLinks.isEmpty())
+
+            val locked = Harness(initial)
+            locked.afterOpen = {
+                locked.controller.revoke()
+                locked.state = initial.copy(core = connected.copy(biometricLocked = true))
+                locked.replaceFromNative(first)
+                locked.publishQueue()
+            }
+            locked.controller.handleDeepLink(first)
+            assertEquals(1, locked.dispatched.size)
+            locked.state = initial
+            locked.controller.flushPendingIfReady()
+            assertTrue(locked.routedLinks.isEmpty())
+            locked.replaceFromNative(replacement)
+            locked.publishQueue()
+            locked.controller.flushPendingIfReady()
+            assertEquals(listOf(replacement), locked.routedLinks)
+        }
+    }
+
+    @Test fun aDelayedNativeConnectionEventDoesNotResetTheRouteAfterRevocation() {
+        val idle = LingerUiState(nativeCoreActive = true, route = AppRoute.Main(RootTab.MORE),
+            settingsScope = SettingsScopeDto(hosts = listOf(existingHost)))
+        for (origin in listOf(idle, idle.copy(core = connected), idle.copy(core = CoreScopeDto(demoMode = true)))) {
+            val h = Harness(origin)
+            h.controller.revoke()
+            assertEquals(origin, h.controller.connectionDestination(origin))
+        }
+        val fresh = idle.copy(settingsScope = SettingsScopeDto())
+        assertEquals(AppRoute.Connect, Harness(fresh).controller.connectionDestination(fresh).route)
+    }
+
+    @Test fun aRejectedConsumeCannotPresentOnRetryOrLoop() {
+        val h = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+        val link = relayPairUri()
+        // Go also accepts an otherwise valid d payload with a fragment.
+        assertNull(PairUriPreviewParser.parse(link + "#extra"))
+        h.deny = true
+        h.afterOpen = { h.publishQueue() }
+        h.controller.handleDeepLink(link)
+        assertEquals(2, h.dispatched.size)
+        assertNull(h.state.pendingPairConfirmation)
+        assertTrue(h.controller.holdsStartup(h.state))
+        h.deny = false
+        h.controller.flushPendingIfReady()
+        assertNull(h.state.pendingPairConfirmation)
+        assertFalse(h.controller.holdsStartup(h.state))
+        assertTrue(h.bannerErrors.isEmpty())
+        h.controller.handleDeepLink(link)
+        assertNotNull(h.state.pendingPairConfirmation)
+    }
+
     private class Harness(initialState: LingerUiState, failOpen: Boolean = false) {
+        var deny = false
+        fun replaceFromNative(link: String) { corePendingDeepLink = link }
+        var afterOpen: (() -> Unit)? = null
+        fun publishQueue() {
+            state = state.copy(core = state.core.copy(
+                pendingPairUri = corePendingPairUri, pendingDeepLink = corePendingDeepLink))
+        }
         var afterConsume: (() -> Unit)? = null
         var idleCallbacks = 0
         var state: LingerUiState = initialState
@@ -265,13 +405,15 @@ class DeepLinkSecurityControllerTest {
             updateState = { transform -> state = transform(state) },
             dispatch = { type, payload ->
                 dispatched += type to payload
-                if (failOpen && type == "lifecycle.openUrl") ActionResponseDto(ok = false) else when (type) {
+                if (failOpen && type == "lifecycle.openUrl" || deny && type.startsWith("lifecycle.consume"))
+                    ActionResponseDto(ok = false) else when (type) {
                     "lifecycle.openUrl" -> {
                         val url = ((payload as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull.orEmpty()
                         when (DeepLinkRoutes.resolve(url)) {
                             is DeepLinkDestination.Pair -> {
                                 corePendingPairUri = url
                                 nativeConnectRoute()
+                                afterOpen?.invoke()
                                 ActionResponseDto(
                                     ok = true,
                                     data = buildJsonObject {
@@ -289,6 +431,7 @@ class DeepLinkSecurityControllerTest {
 
                             else -> {
                                 corePendingDeepLink = url
+                                afterOpen?.invoke()
                                 ActionResponseDto(
                                     ok = true,
                                     data = buildJsonObject {

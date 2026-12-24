@@ -117,6 +117,8 @@ class BotRoutesInstrumentation : Instrumentation() {
                 "declined", "expired", "background", "legacy", "offlineActivity", "readyPack", "pairPreview" -> checkReview()
                 "warmTap", "savedDevices", "emptyLeft", "withdrawTap" -> checkReview()
                 "promoted", "lockChoice", "demoRead" -> checkReview()
+                "savedDeclined", "savedExpired", "savedCancel", "savedOriginal", "savedDemo", "revokedOpen",
+                "activeExpired" -> checkReview()
                 "sse", "darkSse", "install", "offlineNew", "rejoin", "switch", "darkSwitch", "waiting", "relay" -> checkReview()
                 "blocked" -> checkBlockedCall()
                 "lockedVoice" -> checkLockedVoice()
@@ -337,7 +339,7 @@ class BotRoutesInstrumentation : Instrumentation() {
             android.content.pm.PackageManager.PERMISSION_DENIED)
         val host = HostProfileDto("studio", "Studio Mac", tenantId = "local", accountId = "sample")
         val core = CoreScopeDto(activeHost = host, tenantId = "local", phase = "connected",
-            prefs = AppPreferencesDto(theme = if (scenario in listOf("darkSse", "darkSwitch", "relay", "expired", "readyPack")) "dark" else "light"),
+            prefs = AppPreferencesDto(theme = if (scenario in listOf("darkSse", "darkSwitch", "relay", "expired", "readyPack", "savedExpired")) "dark" else "light"),
             identity = CurrentIdentityDto(listOf(ActorDto("alex", "local", "human")), AccountRefDto("sample")))
         val peer = ActorRefDto("scout", "local", "agent", "Scout")
         val room = RoomListItemDto(id = "travel", tenantId = "local", kind = "direct",
@@ -355,7 +357,46 @@ class BotRoutesInstrumentation : Instrumentation() {
             sendStatus(1, Bundle().apply { putString(REPORT_KEY_STREAMRESULT, "frame=$label\n") })
             SystemClock.sleep(2000L)
         }
+        fun checkSavedReturn(screen: LingerUiState, systemBack: Boolean) {
+            val scene = requireNotNull(scenario)
+            val saved = host.copy(id = "cabin", name = "Cabin PC", accountId = "other")
+            val idle = screen.copy(settingsScope = SettingsScopeDto(activeHost = saved, hosts = listOf(saved)))
+            check(idle.route == AppRoute.Connect && idle.connectReturnRoute == null && !idle.restricted)
+            check(idle.core.activeHost == null && idle.roomsScope.rooms.isEmpty())
+            publish(idle)
+            val requests = vm.javaClass.getDeclaredField("hostRequest").apply { isAccessible = true }
+                .get(vm) as java.util.concurrent.atomic.AtomicLong
+            val original = requests.get()
+            uiAutomation.waitForIdle(600L, 5000L)
+            shot(scene)
+            val label = targetContext.getString(R.string.common_back)
+            // The saved-profile snapshot changes the toolbar without
+            // replacing the Connect window or its accessibility root.
+            await("saved computer return action") {
+                if (Build.VERSION.SDK_INT >= 33) uiAutomation.clearCache()
+                find(uiAutomation.rootInActiveWindow, label, actionable = true)?.isEnabled == true
+            }
+            check(node(label) != null) { "Missing saved computer return action" }
+            if (systemBack) back() else tap(label)
+            visible("Saved devices")
+            shot(scene + "Feed")
+            check(node(targetContext.getString(R.string.session_expired_reconnect_action)) == null)
+            tap("Saved devices")
+            tap("Cabin PC")
+            visible("Switch to Cabin PC?")
+            shot(scene + "Choice")
+            back()
+            check(vm.uiState.value.core.activeHost == null && requests.get() == original)
+            check(vm.uiState.value.activeRoomDetail == null && vm.uiState.value.roomsScope.rooms.isEmpty())
+        }
         when (scenario) {
+            "activeExpired" -> {
+                publish(online.copy(route = AppRoute.Main(), core = core.copy(phase = "expired"),
+                    activeRoomDetail = null, settingsScope = SettingsScopeDto(activeHost = host, hosts = listOf(host))))
+                visible(targetContext.getString(R.string.session_expired_repair_action))
+                visible(targetContext.getString(R.string.session_expired_reconnect_action))
+                shot("activeExpired")
+            }
             "warmTap", "withdrawTap" -> {
                 val feed = online.copy(route = AppRoute.Main(), activeRoomDetail = null,
                     settingsScope = SettingsScopeDto(activeHost = host, hosts = listOf(host)))
@@ -500,6 +541,55 @@ class BotRoutesInstrumentation : Instrumentation() {
                 visible("Rejoin")
                 check(editable(uiAutomation.rootInActiveWindow) == null)
             }
+            "revokedOpen" -> {
+                // Stop at the native write boundary using a separate controller.
+                // Only local lifecycle commands may reach the offline demo core.
+                var frame = online.copy(route = AppRoute.Main(), activeRoomDetail = null,
+                    settingsScope = SettingsScopeDto(activeHost = host, hosts = listOf(host)))
+                publish(frame)
+                visible("Feed")
+                val fp = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + 1).toByte() })
+                val uri = "lingerx://pair?v=1&host=192.0.2.20&port=48210&tls=1&fp=$fp&code=sample&name=Studio"
+                val title = targetContext.getString(R.string.pair_confirm_title)
+                runBlocking {
+                    lateinit var controller: DeepLinkSecurityController
+                    var stop = true
+                    controller = DeepLinkSecurityController(this, { frame }, { frame = it(frame) },
+                        dispatch = { action, payload ->
+                            check(!frame.core.suspended && action in listOf("lifecycle.openUrl", "lifecycle.consumePendingPairUri"))
+                            val result = CoreBridge.dispatch(action, payload)
+                            check(result.ok)
+                            if (action == "lifecycle.openUrl" && stop) {
+                                val data = checkNotNull(CoreBridge.snapshot(listOf("core")).data["core"])
+                                val queued = CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(data).pendingPairUri
+                                check(queued == uri)
+                                controller.revoke()
+                                frame = frame.copy(core = core.copy(suspended = true, pendingPairUri = queued))
+                            }
+                            result
+                        }, refreshScopes = {}, onRouteDeepLink = { error("unexpected navigation") },
+                        onConfirmPairUri = { _, _ -> error("unexpected pairing") }, onBannerError = { error("unexpected error") },
+                        strings = { targetContext.getString(it) }, ioDispatcher = Dispatchers.Unconfined,
+                        mainDispatcher = Dispatchers.Unconfined)
+                    controller.handleDeepLink(uri)
+                    check(frame.core.suspended && frame.pendingPairConfirmation == null)
+                    stop = false
+                    frame = frame.copy(core = frame.core.copy(suspended = false))
+                    controller.flushPendingIfReady()
+                    publish(frame)
+                    shot("resumed")
+                    check(frame.pendingPairConfirmation == null && frame.core.pendingPairUri.isEmpty() && node(title) == null)
+                    controller.handleDeepLink(uri)
+                    check(frame.pendingPairConfirmation?.rawUri == uri)
+                }
+                publish(frame)
+                visible(title)
+                shot("newTap")
+                tap(targetContext.getString(R.string.common_cancel))
+                await("cancel new preview") { vm.uiState.value.pendingPairConfirmation == null }
+                visible("Feed")
+                shot("stillHere")
+            }
             "pairPreview" -> {
                 // Stage a local link only. Never confirm or call a host.
                 val boot = LingerUiState(settingsScope = SettingsScopeDto(activeHost = host, hosts = listOf(host)))
@@ -622,7 +712,20 @@ class BotRoutesInstrumentation : Instrumentation() {
                 shot("offlineResult")
                 check(node("New room") == null && message?.message == targetContext.getString(R.string.bot_create_offline))
             }
-            "waiting", "relay", "declined", "expired", "background" -> {
+            "savedOriginal", "savedDemo" -> {
+                if (scenario == "savedOriginal") {
+                    val blocked = online.afterNativeDisconnect().copy(route = AppRoute.Main(),
+                        workspaceBlocked = true, conflictingHost = host)
+                    publish(blocked)
+                    tap(targetContext.getString(R.string.bot_original_account))
+                } else {
+                    val demo = vm.uiState.value
+                    runOnMainSync { vm.leaveDemo(demo) }
+                }
+                await("returned to pairing") { vm.uiState.value.route == AppRoute.Connect && !vm.uiState.value.restricted }
+                checkSavedReturn(vm.uiState.value, scenario == "savedDemo")
+            }
+            "waiting", "relay", "declined", "expired", "background", "savedDeclined", "savedExpired", "savedCancel" -> {
                 val relay = scenario != "waiting"
                 val ledger = mutableMapOf<String, String>()
                 val owners = HostCacheOwners(ledger::get) { key, value -> ledger[key] = value; true }
@@ -637,21 +740,28 @@ class BotRoutesInstrumentation : Instrumentation() {
                     previous.identityKey(), cacheOwners = owners).merge(previous))
                 val pending = merge(start, interim, 3)
                 publish(pending)
-                shot(if (relay) "relay" else "waiting")
+                if (scenario?.startsWith("saved") != true) shot(if (relay) "relay" else "waiting")
                 check(pending.verifyingHost != null && !pending.workspaceBlocked && pending.roomsScope.rooms.isEmpty())
                 check(!pending.canWriteRoom(room.id) && !pending.canUseBotOperations())
                 visible(targetContext.getString(if (relay) R.string.connect_relay_verify_title else R.string.bot_verifying_title))
-                if (scenario == "declined" || scenario == "expired") {
-                    val expired = scenario == "expired"
+                if (scenario == "savedCancel") {
+                    runOnMainSync { vm.cancelRelayPairing() }
+                    await("cancelled verification") { !vm.uiState.value.restricted && !vm.uiState.value.busy }
+                    checkSavedReturn(vm.uiState.value, true)
+                    return
+                }
+                if (scenario in listOf("declined", "expired", "savedDeclined", "savedExpired")) {
+                    val expired = scenario == "expired" || scenario == "savedExpired"
                     val reason = if (expired) "Your session expired." else "Pairing declined on your computer."
                     val prior = if (expired) merge(pending, interim.copy(phase = "connected", relayPendingCode = ""), 4) else pending
                     if (expired) { publish(prior); shot("me") }
                     val failure = merge(prior, interim.copy(phase = if (expired) "expired" else "disconnected",
                         relayPendingCode = "", transientError = reason), 5)
                     publish(failure)
-                    shot(if (expired) "expired" else "declined")
+                    if (scenario?.startsWith("saved") != true) shot(if (expired) "expired" else "declined")
                     check(!failure.restricted && failure.route == AppRoute.Connect && failure.bannerError == reason)
                     visible(reason)
+                    if (scenario?.startsWith("saved") == true) checkSavedReturn(failure, expired)
                     return
                 }
                 if (scenario == "background") {

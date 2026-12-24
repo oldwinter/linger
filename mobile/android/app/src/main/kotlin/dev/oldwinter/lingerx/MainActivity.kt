@@ -83,6 +83,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricLock
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
@@ -242,7 +243,7 @@ class MainActivity : FragmentActivity() {
 
             val interceptBack = when (val currentRoute = state.route) {
                 is AppRoute.Main -> currentRoute.tab != RootTab.FEED
-                is AppRoute.Connect -> state.connectReturnRoute != null || state.core.isConnected
+                is AppRoute.Connect -> state.connectBackDestination() != null
                 else -> true
             }
             BackHandler(enabled = (interceptBack || state.restricted) && !state.core.biometricLocked) {
@@ -343,6 +344,7 @@ class MainActivity : FragmentActivity() {
                     )
 
                     val showSessionExpiredBanner = !state.core.demoMode &&
+                        state.core.activeHost != null &&
                         state.core.phase == "expired" &&
                         state.route !is AppRoute.Connect &&
                         state.route !is AppRoute.Voice

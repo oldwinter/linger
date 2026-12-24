@@ -139,6 +139,36 @@ class HostBoundaryTest {
         }
     }
 
+    @Test fun terminalCleanupFollowsTheFailedAttemptAcrossBackButNeverAReplacement() {
+        val relay = a.copy(accountId = null, tenantId = null)
+        val expired = CoreScopeDto(activeHost = relay, phase = "expired")
+        val idle = state.copy(route = AppRoute.Connect, core = expired.copy(activeHost = null))
+        val returned = idle.copy(route = checkNotNull(idle.connectBackDestination()))
+        assertNull(returned.reconnectTarget())
+        val selected = state.copy(core = core(b), settingsScope = state.settingsScope.copy(activeHost = b))
+        val retry = returned.copy(route = AppRoute.Connect, busy = true)
+        fun release(screen: LingerUiState, native: CoreScopeDto?, request: Long = 5) {
+            connection.releaseEndedPair(relay, { native }, { screen }, { request == 5L })
+        }
+        release(returned, expired)
+        assertEquals(listOf("host.disconnect"), calls)
+        calls.clear()
+        release(selected, expired)
+        release(returned, expired.copy(activeHost = b))
+        release(returned, expired.copy(activeHost = a))
+        release(returned, expired.copy(phase = "connected"))
+        release(returned, expired.copy(relayPendingCode = "123456"))
+        release(returned, null)
+        release(retry, expired, request = 6)
+        release(returned, expired, request = 6)
+        var generation = 5L
+        connection.releaseEndedPair(relay, { generation++; expired }, { returned }, { generation == 5L })
+        val active = state.copy(core = core(a).copy(phase = "expired"))
+        assertEquals(a, active.reconnectTarget())
+        release(active, active.core)
+        assertTrue(calls.isEmpty())
+    }
+
     @Test fun existingRelayMustKeepItsPendingApprovalUntilMeReturns() {
         val pins = mutableMapOf<String, String>()
         val owners = HostCacheOwners(pins::get) { k, v -> pins[k] = v; true }
@@ -337,7 +367,8 @@ class HostBoundaryTest {
         val saved = a.copy(addedAt = "2026-01-03T13:00:00Z", lastConnectedAt = "2026-01-04T19:43:00Z")
         val idle = CoreScopeDto(activeHost = saved)
         fun attempt(expectedPending: Boolean, actual: CoreScopeDto?, original: HostProfileDto = saved,
-                    relay: Boolean = false, ok: Boolean = false, previouslyPending: Boolean = false) {
+                    relay: Boolean = false, ok: Boolean = false, previouslyPending: Boolean = false,
+                    fromUri: Boolean = false) {
             val pins = mutableMapOf<String, String>()
             val owners = HostCacheOwners(pins::get) { k, v -> pins[k] = v; true }
             assertTrue(owners.accepts(core(original)))
@@ -345,7 +376,7 @@ class HostBoundaryTest {
             val before = pins.toMap()
             val result = connection.authenticate(core(original), relay,
                 { ActionResponseDto(ok = ok, code = if (ok) null else "ACTION_FAILED") },
-                { actual }, { false }, owners::pending)
+                { actual }, { false }, owners::pending, fromUri = fromUri)
             if (!ok) assertFalse(result.ok)
             if (!expectedPending) assertEquals(before, pins)
             assertEquals(expectedPending, owners.awaitingMe(original))
@@ -366,7 +397,55 @@ class HostBoundaryTest {
         attempt(true, idle.copy(activeHost = a), original = a)
         val relay = saved.copy(id = "relay_0123456789ab")
         attempt(true, idle.copy(activeHost = relay), original = relay, relay = true)
+        attempt(true, idle.copy(activeHost = relay), original = relay, fromUri = true)
+        attempt(false, idle.copy(activeHost = relay), original = relay)
+        attempt(false, idle, fromUri = true)
+        attempt(true, idle.copy(activeHost = a), original = a, fromUri = true)
         attempt(true, null)
+    }
+
+    @Test fun returningFromPairingOnlyExposesThePickerForSavedComputers() {
+        val idle = state.afterNativeDisconnect().copy(route = AppRoute.Connect,
+            settingsScope = SettingsScopeDto(activeHost = b, hosts = listOf(b)))
+        val feed = AppRoute.Main(RootTab.FEED)
+        assertEquals(feed, idle.connectBackDestination())
+        assertNull(idle.copy(route = feed).reconnectTarget())
+        assertEquals(listOf(b), idle.copy(route = feed).switchableHosts(includeOtherAccounts = true))
+        val empty = idle.copy(settingsScope = SettingsScopeDto(activeHost = b))
+        assertNull(empty.connectBackDestination())
+        val settings = AppRoute.Main(RootTab.MORE)
+        assertEquals(settings, empty.copy(connectReturnRoute = settings).connectBackDestination())
+        assertEquals(feed, state.copy(route = AppRoute.Connect).connectBackDestination())
+        for (invalid in listOf(idle.copy(busy = true), idle.copy(workspaceBlocked = true),
+            idle.copy(verifyingHost = b), idle.copy(awaitingRelayApproval = true),
+            idle.copy(core = CoreScopeDto(relayPendingCode = "123456")),
+            idle.copy(core = CoreScopeDto(suspended = true)), idle.copy(core = CoreScopeDto(biometricLocked = true)),
+            idle.copy(settingsScope = SettingsScopeDto(hosts = listOf(b, b.copy(accountId = "other")))))) {
+            assertNull(invalid.connectBackDestination())
+        }
+    }
+
+    @Test fun refreshRequiresTheSameForegroundClientBeforeAndAfterNativeDispatch() {
+        val demo = state.copy(core = CoreScopeDto(demoMode = true))
+        for (origin in listOf(demo, state)) {
+            assertTrue(origin.canRefreshFrom(origin))
+            for (invalid in listOf(origin.copy(core = origin.core.copy(suspended = true)),
+                origin.copy(core = origin.core.copy(biometricLocked = true)), origin.copy(busy = true),
+                origin.copy(workspaceBlocked = true), origin.copy(verifyingHost = b),
+                origin.copy(core = core(b)), origin.copy(core = core(a.copy(accountId = "other"))),
+                origin.copy(core = CoreScopeDto()))) {
+                assertFalse(invalid.canRefreshFrom(origin))
+            }
+        }
+        assertFalse(state.canRefreshFrom(demo))
+        assertFalse(demo.canRefreshFrom(state))
+        assertNull(connection.refresh { false })
+        locked = true
+        assertNull(connection.refresh { true })
+        assertTrue(calls.isEmpty())
+        locked = false
+        assertNotNull(connection.refresh { true })
+        assertEquals(listOf("host.refresh"), calls)
     }
 
     @Test fun idleSettingsCannotAuthorizeReconnectButAUserCanConfirmTheRemainingProfile() {

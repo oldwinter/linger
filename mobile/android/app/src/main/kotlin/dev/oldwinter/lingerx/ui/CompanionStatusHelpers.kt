@@ -6,6 +6,7 @@ import dev.oldwinter.lingerx.core.HostProfileDto
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RouteDiagnosticsDto
+import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.openLocalChat
 import dev.oldwinter.lingerx.core.tryLanUpgrade
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
@@ -61,7 +62,7 @@ internal fun RenderCompanionConnectDestination(
         busy = state.busy,
         errorMessage = state.bannerError,
         relayPendingCode = state.core.relayPendingCode,
-        canNavigateBack = state.connectReturnRoute != null,
+        canNavigateBack = state.connectBackDestination() != null,
         pinProbe = state.pinProbe,
         pinProbeBusy = state.pinProbeBusy,
         cameraPermissionGranted = cameraGranted,

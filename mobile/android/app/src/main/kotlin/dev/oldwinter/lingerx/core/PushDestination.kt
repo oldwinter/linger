@@ -14,6 +14,9 @@ private fun HostProfileDto.notificationId(): String? {
     return MessageDigest.getInstance("SHA-256").digest(key).toHexString(0, 16)
 }
 
+internal fun HostProfileDto.matchesNotificationHost(value: String) =
+    value == id || notificationId() == value.lowercase()
+
 internal fun HostProfileDto.sameProfile(other: HostProfileDto?) = other != null &&
     id == other.id && tenantId == other.tenantId && accountId == other.accountId
 
@@ -25,6 +28,18 @@ internal fun HostProfileDto.hydratesTo(other: HostProfileDto?) = other != null &
     (accountId.isNullOrBlank() || accountId == other.accountId)
 
 internal val LingerUiState.restricted get() = workspaceBlocked || verifyingHost != null
+
+// A saved computer is a choice, never an instruction to connect. Returning
+// to the empty feed exposes the same picker used after an explicit disconnect.
+internal fun LingerUiState.connectBackDestination(): AppRoute? {
+    if (route !is AppRoute.Connect || restricted || core.biometricLocked || core.suspended ||
+        awaitingRelayApproval || core.relayPendingCode.isNotBlank() || pendingPairConfirmation != null) return null
+    connectReturnRoute?.let { return it }
+    if (core.isConnected || switchableHosts(includeOtherAccounts = true).isNotEmpty()) {
+        return AppRoute.Main(RootTab.FEED)
+    }
+    return null
+}
 
 // RemoveHost nominates another saved profile. Only the core projection,
 // after WorkspaceSnapshot has removed idle candidates, owns a visit.
@@ -116,7 +131,7 @@ internal data class PushDestination(val host: HostProfileDto, val roomId: String
             val hosts = state.settingsScope.hosts
             val host = if ("host_id" in data) {
                 val id = field("host_id")?.takeIf(pushId::matches) ?: return null
-                hosts.singleOrNull { it.id == id || it.notificationId() == id.lowercase() }
+                hosts.singleOrNull { it.matchesNotificationHost(id) }
             } else hosts.singleOrNull()?.takeIf { it.sameProfile(state.core.activeHost ?: state.settingsScope.activeHost) }
             if (host == null || !host.identified()) return null
             val kind = field("kind").orEmpty()

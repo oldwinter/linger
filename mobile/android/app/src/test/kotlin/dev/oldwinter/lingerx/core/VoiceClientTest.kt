@@ -24,6 +24,40 @@ class VoiceClientTest {
 
     private fun CountDownLatch.reached() = assertTrue("timed out at test barrier", await(5, TimeUnit.SECONDS))
 
+    @Test fun aLateRefreshCannotOverlapReplacementOrPublishAnOldFailure() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            for (switch in listOf(false, true)) {
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val changeStarted = CountDownLatch(1)
+                val epoch = java.util.concurrent.atomic.AtomicLong()
+                val events = Collections.synchronizedList(mutableListOf<String>())
+                val client = VoiceClient({ changeStarted.countDown() }, {}, main)
+                val bridge = HostConnection({ _, _ ->
+                    entered.countDown()
+                    release.reached()
+                    events.add("returned")
+                    ActionResponseDto(ok = false, message = "old error")
+                }, {}, { true }, { false })
+                val refresh = launch(Dispatchers.Default) {
+                    client.start {
+                        if (bridge.refresh { epoch.get() == 0L } != null) events.add("published")
+                    }
+                }
+                entered.reached()
+                epoch.incrementAndGet()
+                val next = if (switch) launch(Dispatchers.Default) { client.change { events.add("switched") } } else null
+                if (switch) changeStarted.reached()
+                assertTrue(events.isEmpty())
+                release.countDown()
+                refresh.join()
+                next?.join()
+                assertEquals(if (switch) listOf("returned", "switched") else listOf("returned"), events)
+                withContext(main) { client.close {} }.join()
+            }
+        }
+    }
+
     @Test fun missingCallUiAndSuspensionRevokeTheMicrophone() {
         val chat = AppRoute.RoomChat(session.roomId)
         val call = origin.copy(route = AppRoute.Voice(session.roomId, "Scout", "bot", chat))
