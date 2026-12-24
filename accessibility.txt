@@ -1,9 +1,9 @@
 Local Mirror / #2102 / synthetic data only / Chromium 149.0.7827.55
 Before e00e1c7c13d18886f4d11e8c530181220e1cc5aa
-After 50ec16e2349a6cdca5073cac6318e26877f3176f
+After 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Both runs used the same isolated in-memory client. Accessibility.getFullAXTree button nodes were matched to the file pane by backend DOM node ID. Focus and aria-current were checked after Tab and Enter. Preview text and paths are synthetic.
 The earlier tooltips exposed a synthetic relative path as an AX description. The revised buttons have no AX description. Only the active file has aria-current. The screenshots show the second selection.
-Filtered dark pairs match pixel for pixel. Both filtered light pairs differ by one RGB level on 16 panel-edge pixels (x 599–638, y 313–314). The unfiltered six-file views also show a changed heading for the unnamed helper.
+Filtered English dark and Chinese light pairs match pixel for pixel. The other two filtered pairs differ by one RGB level on 16 panel-edge pixels (x 599–638, y 313–314). The unfiltered six-file views also show a changed heading for the unnamed helper.
 These are browser measurements. VoiceOver and the packaged client still need verification.
 
 before
@@ -269,7 +269,7 @@ Clear and reverse · matching memory buttons
   button MEMORY.md
 
 after
-Chromium 149.0.7827.55 / en-light / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / en-light / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
 AX role=button / name=MEMORY.md · Travel List (1) / description=(none) / focused=true / DOM aria-current=true / preview=Spring trip · Garden tour
 AX role=button / name=MEMORY.md · Travel List (2) / description=(none) / focused=true / DOM aria-current=true / preview=Summer trip · Lakeside walk
@@ -793,7 +793,7 @@ Clear and reverse · matching memory buttons
   button MEMORY.md
 
 after
-Chromium 149.0.7827.55 / zh-light / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / zh-light / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
 AX role=button / name=MEMORY.md · 旅行清单 (1) / description=(none) / focused=true / DOM aria-current=true / preview=春日行程 · 赏花
 AX role=button / name=MEMORY.md · 旅行清单 (2) / description=(none) / focused=true / DOM aria-current=true / preview=夏日行程 · 湖畔散步
@@ -1317,7 +1317,7 @@ Clear and reverse · matching memory buttons
   button MEMORY.md
 
 after
-Chromium 149.0.7827.55 / en-dark / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / en-dark / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
 AX role=button / name=MEMORY.md · Travel List (1) / description=(none) / focused=true / DOM aria-current=true / preview=Spring trip · Garden tour
 AX role=button / name=MEMORY.md · Travel List (2) / description=(none) / focused=true / DOM aria-current=true / preview=Summer trip · Lakeside walk
@@ -1841,7 +1841,7 @@ Clear and reverse · matching memory buttons
   button MEMORY.md
 
 after
-Chromium 149.0.7827.55 / zh-dark / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / zh-dark / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
 AX role=button / name=MEMORY.md · 旅行清单 (1) / description=(none) / focused=true / DOM aria-current=true / preview=春日行程 · 赏花
 AX role=button / name=MEMORY.md · 旅行清单 (2) / description=(none) / focused=true / DOM aria-current=true / preview=夏日行程 · 湖畔散步
@@ -2234,7 +2234,7 @@ Clear and reverse · matching memory buttons
   button Working Memory
 
 after
-Chromium 149.0.7827.55 / en-simple / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / en-simple / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
 Simple mode · Enter to show advanced files · 198 distinct names from 198 buttons · Enter to collapse · initial list restored
 AX role=button / name=Working Memory · Travel List (1) / description=(none) / focused=true / DOM aria-current=true / preview=Spring trip · Garden tour
@@ -2496,7 +2496,7 @@ Clear and reverse · matching memory buttons
   button 工作记忆
 
 after
-Chromium 149.0.7827.55 / zh-simple / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / zh-simple / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
 Simple mode · Enter to show advanced files · 198 distinct names from 198 buttons · Enter to collapse · initial list restored
 AX role=button / name=工作记忆 · 旅行清单 (1) / description=(none) / focused=true / DOM aria-current=true / preview=春日行程 · 赏花
@@ -2637,7 +2637,7 @@ Unfiltered subset · Accessibility.getFullAXTree
   button SOUL.md
 
 after
-Chromium 149.0.7827.55 / en-overviewLight / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / en-overviewLight / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Unfiltered subset · Accessibility.getFullAXTree
   button README.md · Profile & Rules
   button profile/RULES.md · Profile & Rules
@@ -2657,7 +2657,7 @@ Unfiltered subset · Accessibility.getFullAXTree
   button SOUL.md
 
 after
-Chromium 149.0.7827.55 / zh-overviewLight / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / zh-overviewLight / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Unfiltered subset · Accessibility.getFullAXTree
   button README.md · 个人画像与规则
   button profile/RULES.md · 个人画像与规则
@@ -2677,7 +2677,7 @@ Unfiltered subset · Accessibility.getFullAXTree
   button SOUL.md
 
 after
-Chromium 149.0.7827.55 / en-overviewDark / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / en-overviewDark / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Unfiltered subset · Accessibility.getFullAXTree
   button README.md · Profile & Rules
   button profile/RULES.md · Profile & Rules
@@ -2697,7 +2697,7 @@ Unfiltered subset · Accessibility.getFullAXTree
   button SOUL.md
 
 after
-Chromium 149.0.7827.55 / zh-overviewDark / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / zh-overviewDark / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Unfiltered subset · Accessibility.getFullAXTree
   button README.md · 个人画像与规则
   button profile/RULES.md · 个人画像与规则
@@ -2707,7 +2707,7 @@ Unfiltered subset · Accessibility.getFullAXTree
   button SOUL.md · 助手与 Agent (1)
 
 After · separator and metadata check
-Chromium 149.0.7827.55 / en-edge / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / en-edge / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Synthetic edge cases · Accessibility.getFullAXTree · 15 distinct names from 15 buttons
 No private values in button names, text or tooltips. Ordinary filenames retained. Missing and literal owners separated.
 Original
@@ -2720,7 +2720,7 @@ SOUL.md · Team · Ops (2)
 SOUL.md · Team · Ops (1)
 
 After · separator and metadata check
-Chromium 149.0.7827.55 / zh-edge / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / zh-edge / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Synthetic edge cases · Accessibility.getFullAXTree · 15 distinct names from 15 buttons
 No private values in button names, text or tooltips. Ordinary filenames retained. Missing and literal owners separated.
 Original
@@ -2733,7 +2733,7 @@ SOUL.md · Team · Ops (2)
 SOUL.md · Team · Ops (1)
 
 After · separator and metadata check
-Chromium 149.0.7827.55 / en-simpleEdge / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / en-simpleEdge / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Synthetic edge cases · Accessibility.getFullAXTree · 16 distinct names from 16 buttons
 No private values in button names, text or tooltips. Ordinary filenames retained. Missing and literal owners separated.
 Original
@@ -2746,7 +2746,7 @@ Journal · 2026-12 · Ops (2)
 Journal · 2026-12 · Ops (1)
 
 After · separator and metadata check
-Chromium 149.0.7827.55 / zh-simpleEdge / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Chromium 149.0.7827.55 / zh-simpleEdge / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
 Synthetic edge cases · Accessibility.getFullAXTree · 16 distinct names from 16 buttons
 No private values in button names, text or tooltips. Ordinary filenames retained. Missing and literal owners separated.
 Original
@@ -2757,3 +2757,105 @@ Filter to one directory
 Reverse
 月度日志 · 2026-12 · Ops (2)
 月度日志 · 2026-12 · Ops (1)
+
+Before · skill package and ownership check
+Chromium 149.0.7827.55 / en-chars / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Synthetic package and directory examples · Accessibility.getFullAXTree. Sensitive test values omitted.
+Both safe file labels preserved = true
+AX button names for the two safe paths
+skills/ui-kit/docs/guide@v2.md
+skills/ui-kit/packages/@scope/README.md
+Private markers found in buttons, labels or titles = 6
+Unknown owner in a shared directory, original and reversed
+mcps.yaml
+mcps.yaml
+
+After · skill package and ownership check
+Chromium 149.0.7827.55 / en-chars / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
+Synthetic package and directory examples · Accessibility.getFullAXTree. Sensitive test values omitted.
+Both safe file labels preserved = true
+AX button names for the two safe paths
+skills/ui-kit/docs/guide@v2.md · Ops @ Tokyo
+skills/ui-kit/packages/@scope/README.md · A: Support
+Private markers found in buttons, labels or titles = 0
+Tab and Space selected skills/ui-kit/docs/guide@v2.md · title and preview matched · filtering it out left no visible file marked current and kept the preview · clearing the filter restored the current marker
+Unknown owner in a shared directory, original and reversed
+mcps.yaml · Helpers & Agents (4)
+mcps.yaml · Helpers & Agents (4)
+
+Before · skill package and ownership check
+Chromium 149.0.7827.55 / zh-chars / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Synthetic package and directory examples · Accessibility.getFullAXTree. Sensitive test values omitted.
+Both safe file labels preserved = true
+AX button names for the two safe paths
+skills/ui-kit/docs/guide@v2.md
+skills/ui-kit/packages/@scope/README.md
+Private markers found in buttons, labels or titles = 6
+Unknown owner in a shared directory, original and reversed
+mcps.yaml
+mcps.yaml
+
+After · skill package and ownership check
+Chromium 149.0.7827.55 / zh-chars / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
+Synthetic package and directory examples · Accessibility.getFullAXTree. Sensitive test values omitted.
+Both safe file labels preserved = true
+AX button names for the two safe paths
+skills/ui-kit/docs/guide@v2.md · Ops @ Tokyo
+skills/ui-kit/packages/@scope/README.md · A: Support
+Private markers found in buttons, labels or titles = 0
+Tab and Space selected skills/ui-kit/docs/guide@v2.md · title and preview matched · filtering it out left no visible file marked current and kept the preview · clearing the filter restored the current marker
+Unknown owner in a shared directory, original and reversed
+mcps.yaml · 助手与 Agent (4)
+mcps.yaml · 助手与 Agent (4)
+
+Before · skill package and ownership check
+Chromium 149.0.7827.55 / en-simpleChars / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Synthetic package and directory examples · Accessibility.getFullAXTree. Sensitive test values omitted.
+Both safe file labels preserved = true
+AX button names for the two safe paths
+skills/ui-kit/docs/guide@v2.md
+skills/ui-kit/packages/@scope/README.md
+Private markers found in buttons, labels or titles = 6
+Unknown owner in a shared directory, original and reversed
+mcps.yaml
+mcps.yaml
+
+After · skill package and ownership check
+Chromium 149.0.7827.55 / en-simpleChars / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
+Synthetic package and directory examples · Accessibility.getFullAXTree. Sensitive test values omitted.
+Both safe file labels preserved = true
+AX button names for the two safe paths
+skills/ui-kit/docs/guide@v2.md · Ops @ Tokyo
+skills/ui-kit/packages/@scope/README.md · A: Support
+Private markers found in buttons, labels or titles = 0
+Space to collapse the selected advanced file · no visible file marked current · same preview · Enter to expand restores the current marker
+Tab and Space selected skills/ui-kit/docs/guide@v2.md · title and preview matched · filtering it out left no visible file marked current and kept the preview · clearing the filter restored the current marker
+Unknown owner in a shared directory, original and reversed
+mcps.yaml · Helpers & Agents (4)
+mcps.yaml · Helpers & Agents (4)
+
+Before · skill package and ownership check
+Chromium 149.0.7827.55 / zh-simpleChars / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Synthetic package and directory examples · Accessibility.getFullAXTree. Sensitive test values omitted.
+Both safe file labels preserved = true
+AX button names for the two safe paths
+skills/ui-kit/docs/guide@v2.md
+skills/ui-kit/packages/@scope/README.md
+Private markers found in buttons, labels or titles = 6
+Unknown owner in a shared directory, original and reversed
+mcps.yaml
+mcps.yaml
+
+After · skill package and ownership check
+Chromium 149.0.7827.55 / zh-simpleChars / 16866e7c7d78c96fcde89bd49bffaa024a6770c9
+Synthetic package and directory examples · Accessibility.getFullAXTree. Sensitive test values omitted.
+Both safe file labels preserved = true
+AX button names for the two safe paths
+skills/ui-kit/docs/guide@v2.md · Ops @ Tokyo
+skills/ui-kit/packages/@scope/README.md · A: Support
+Private markers found in buttons, labels or titles = 0
+Space to collapse the selected advanced file · no visible file marked current · same preview · Enter to expand restores the current marker
+Tab and Space selected skills/ui-kit/docs/guide@v2.md · title and preview matched · filtering it out left no visible file marked current and kept the preview · clearing the filter restored the current marker
+Unknown owner in a shared directory, original and reversed
+mcps.yaml · 助手与 Agent (4)
+mcps.yaml · 助手与 Agent (4)
