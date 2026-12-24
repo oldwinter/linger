@@ -1,0 +1,8 @@
+- listitem:
+  - 'button "核对每周库存报告 #ab34cd"'
+  - text: 事件等待 已暂停 安静模式 配额重置后自动恢复（截止 12月25日 9:05） 唤醒一个 Agent 下次 未排期
+  - button "查看详情"
+  - button "执行历史"
+  - button "立即运行"
+  - button "删除自动化"
+  - switch "启用自动化"

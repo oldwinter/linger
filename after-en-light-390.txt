@@ -1,0 +1,8 @@
+- listitem:
+  - 'button "Review weekly inventory #ab34cd"'
+  - text: Event wait Paused Quiet Automatic resume on quota reset (deadline Dec 25, 9:05 AM) Wakes an Agent Next Not scheduled
+  - button "Show details"
+  - button "History"
+  - button "Run now"
+  - button "Delete automation"
+  - switch "Enable automation"

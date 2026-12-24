@@ -1,0 +1,10 @@
+- listitem:
+  - 'button "Resume after quota reset: 核对每周库存报告"'
+  - text: 事件等待 已暂停 安静模式 等待 配额重置 · workitem_0123456789abcdef1234567890ab34cd（截止 12月25日 9:05） 唤醒一个 Agent
+  - paragraph: Resume Task workitem_0123456789abcdef1234567890ab34cd automatically once subscription quota resets (Subscription quota resets at 2026-12-25T01:00:00Z).
+  - text: 下次 未排期
+  - button "查看详情"
+  - button "执行历史"
+  - button "立即运行"
+  - button "删除自动化"
+  - switch "启用自动化"
