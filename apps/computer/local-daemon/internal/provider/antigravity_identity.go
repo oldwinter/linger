@@ -31,7 +31,7 @@ func resolveAntigravityAdoptedAccountHash(tracker *QuotaCooldownTracker, spec Op
 		}
 	}
 	// Discovery may already have verified the wrapper before its first Run.
-	if spec.AccountIdentityKnown && ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+	if spec.AccountIdentityKnown && pinned.customWrapper {
 		return spec.AccountKeyHash
 	}
 	return ""
@@ -42,11 +42,11 @@ func prepareAntigravityOperationHome(
 	runtimeHomeRoot string,
 	environment map[string]string,
 	spec OperationSpec,
-	expectedAccountKeyHash string,
+	pinned pinnedOperationIdentity,
 	adoptedAccountKeyHash string,
 	retire func(string) error,
 ) (*ws.RuntimeHome, error) {
-	expected := strings.TrimSpace(expectedAccountKeyHash)
+	expected := strings.TrimSpace(pinned.accountKeyHash)
 	if expected == "" {
 		expected = strings.TrimSpace(spec.AccountKeyHash)
 	}
@@ -65,6 +65,7 @@ func prepareAntigravityOperationHome(
 		ws.AntigravityRuntimeHomeOptions{
 			ExpectedAccountKeyHash: expected,
 			AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
+			UseHostKeychain:        pinned.hostKeychainActive && !pinned.customWrapper,
 		},
 	)
 }
@@ -113,6 +114,7 @@ type pinnedOperationIdentity struct {
 	hostActiveIdentity      ws.AntigravityPublicIdentity
 	hasHostActiveIdentity   bool
 	hostKeychainActive      bool
+	customWrapper           bool
 }
 
 func resolveRuntimeAccountIdentityState(
@@ -223,9 +225,8 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		var hostActiveState ws.AntigravityIdentityLookupState
 		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
 		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
-		if !pinned.adoptedIdentity &&
-			pinned.hasHostActiveIdentity &&
-			!ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+		pinned.customWrapper = ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride)
+		if !pinned.adoptedIdentity && pinned.hasHostActiveIdentity && !pinned.customWrapper {
 			activeHash := strings.TrimSpace(pinned.hostActiveIdentity.AccountKeyHash)
 			if activeHash != "" && (pinned.discoveryAccountKeyHash == "" || pinned.discoveryAccountKeyHash != activeHash) {
 				pinned.accountKeyHash = activeHash
@@ -240,7 +241,6 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 }
 
 func runtimeHomeIdentityMatchesUntouchedHostSeed(
-	spec OperationSpec,
 	isolated ws.AntigravityPublicIdentity,
 	postState ws.AntigravityAppDataTokenState,
 	pinned pinnedOperationIdentity,
@@ -252,8 +252,7 @@ func runtimeHomeIdentityMatchesUntouchedHostSeed(
 		// treat it as authoritative.
 		return false
 	}
-	if pinned.hostKeychainActive &&
-		!ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) &&
+	if pinned.hostKeychainActive && !pinned.customWrapper &&
 		pinned.hasHostIdentity &&
 		ws.AntigravitySameAccount(isolated, pinned.hostIdentity) {
 		return true
@@ -282,7 +281,7 @@ func pinOperationRuntimeHomeIdentity(
 		pinned.preRunRuntimeHomeState = ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if preRun, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
 			pinned.preRunRuntimeHomeHash = strings.TrimSpace(preRun.AccountKeyHash)
-			if runtimeHomeIdentityMatchesUntouchedHostSeed(spec, preRun, pinned.preRunRuntimeHomeState, *pinned) {
+			if runtimeHomeIdentityMatchesUntouchedHostSeed(preRun, pinned.preRunRuntimeHomeState, *pinned) {
 				effectiveHomePath = ""
 			}
 		}
@@ -301,7 +300,7 @@ func resolveCompletedOperationFailureIdentity(
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
 		postState := ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
-			!runtimeHomeIdentityMatchesUntouchedHostSeed(spec, candidate, postState, pinned) {
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, postState, pinned) {
 			observed = candidate
 			hasObserved = true
 		}
@@ -349,7 +348,7 @@ func applyCompletedOperationIdentityAndCooldown(
 	if isAntigravity && runtimeHomePath != "" {
 		postState := ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
-			!runtimeHomeIdentityMatchesUntouchedHostSeed(spec, candidate, postState, pinned) {
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, postState, pinned) {
 			observed = candidate
 			hasObserved = true
 		}
@@ -383,7 +382,7 @@ func applyCompletedOperationIdentityAndCooldown(
 		}
 	}
 	isWrapperObserved := isAntigravity && hasObserved &&
-		(ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) ||
+		(pinned.customWrapper ||
 			(shouldAdoptObserved && (!pinned.hasHostIdentity || !ws.AntigravitySameAccount(observed, pinned.hostIdentity)) &&
 				(!pinned.hasHostActiveIdentity || !ws.AntigravitySameAccount(observed, pinned.hostActiveIdentity))))
 	if useSingleAccountCooldown && isWrapperObserved && !shouldAdoptObserved && !credChanged {

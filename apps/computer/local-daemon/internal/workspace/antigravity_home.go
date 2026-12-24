@@ -122,6 +122,9 @@ func AntigravityACPLogPath(runtimeHome string) string {
 // AntigravityRuntimeHomeOptions configures Antigravity Runtime home token
 // reconciliation behavior.
 type AntigravityRuntimeHomeOptions struct {
+	// UseHostKeychain pins the native CLI to the same credential store used
+	// for quota attribution. A leftover file can belong to a previous login.
+	UseHostKeychain bool
 	// ExpectedAccountKeyHash holds the effective Antigravity account hash last
 	// observed for the active executable (such as a locked wrapper account).
 	// When an isolated home's token holds a different parseable account from
@@ -248,9 +251,12 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 		}
 	}
 
-	tokenSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravityOAuthTokenFile)
-	if err != nil {
-		return nil, err
+	var tokenSource []byte
+	if !options.UseHostKeychain {
+		tokenSource, err = readAntigravitySeedFileFromRoot(sourceRoot, antigravityOAuthTokenFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	settingsSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravitySettingsFile)
 	if err != nil {

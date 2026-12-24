@@ -873,7 +873,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
-		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned.accountKeyHash, resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned), native.StopParkedAntigravityResidentForHome)
+		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned, resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned), native.StopParkedAntigravityResidentForHome)
 		if antigravityErr != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
