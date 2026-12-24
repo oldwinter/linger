@@ -1,0 +1,71 @@
+zh-CN before  /  Chromium Accessibility.getFullAXTree  /  list > listitem > button (intermediate nodes omitted)
+  listitem
+    button "用经验开新目标"
+    button "恢复助手"
+    button "查看"
+  listitem
+    button "用经验开新目标"
+    button "恢复助手"
+    button "查看"
+  listitem
+    button "用经验开新目标"
+    button "恢复助手"
+    button "查看"
+  listitem
+    button "用经验开新目标"
+    button "恢复助手"
+    button "查看"
+
+zh-CN after  /  Chromium Accessibility.getFullAXTree  /  list > listitem > button (intermediate nodes omitted)
+  listitem
+    button "用经验开新目标 发布计划"
+    button "恢复助手 发布计划"
+    button "查看 发布计划"
+  listitem
+    button "用经验开新目标 旅行清单"
+    button "恢复助手 旅行清单"
+    button "查看 旅行清单"
+  listitem
+    button "用经验开新目标 阅读笔记"
+    button "恢复助手 阅读笔记"
+    button "查看 阅读笔记"
+  listitem
+    button "用经验开新目标 报销整理"
+    button "恢复助手 报销整理"
+    button "查看 报销整理"
+
+en before  /  Chromium Accessibility.getFullAXTree  /  list > listitem > button (intermediate nodes omitted)
+  listitem
+    button "New goal from experience"
+    button "Restore helper"
+    button "View"
+  listitem
+    button "New goal from experience"
+    button "Restore helper"
+    button "View"
+  listitem
+    button "New goal from experience"
+    button "Restore helper"
+    button "View"
+  listitem
+    button "New goal from experience"
+    button "Restore helper"
+    button "View"
+
+en after  /  Chromium Accessibility.getFullAXTree  /  list > listitem > button (intermediate nodes omitted)
+  listitem
+    button "New goal from experience Release plan"
+    button "Restore helper Release plan"
+    button "View Release plan"
+  listitem
+    button "New goal from experience Trip list"
+    button "Restore helper Trip list"
+    button "View Trip list"
+  listitem
+    button "New goal from experience Reading notes"
+    button "Restore helper Reading notes"
+    button "View Reading notes"
+  listitem
+    button "New goal from experience Expenses"
+    button "Restore helper Expenses"
+    button "View Expenses"
