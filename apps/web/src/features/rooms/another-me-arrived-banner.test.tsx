@@ -25,17 +25,12 @@ describe("AnotherMeArrivedBanner", () => {
       name: "Another Me arrived",
     });
     expect(banner).toHaveTextContent("I finished the notes.");
-    expect(banner).toHaveClass(
-      "w-[min(20rem,calc(100vw-2rem))]",
-      "max-md:top-14",
-      "max-md:bottom-auto",
-      "max-md:right-3",
-      "max-md:left-3",
-      "max-md:w-auto",
-    );
+    expect(banner).toHaveClass("shrink-0", "min-w-0");
+    expect(banner).not.toHaveClass("fixed");
+    expect(banner).not.toHaveClass("absolute");
     expect(screen.getByRole("status")).toHaveAttribute("aria-live", "polite");
     const preview = screen.getByText("I finished the notes.");
-    expect(preview).toHaveClass("line-clamp-3");
+    expect(preview).toHaveClass("line-clamp-3", "wrap-anywhere");
     expect(preview).not.toHaveClass("block");
     fireEvent.click(screen.getByRole("button", { name: "Open" }));
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));

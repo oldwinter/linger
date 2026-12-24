@@ -513,19 +513,21 @@ function RoomShellReady({
               }
               anotherMeActorId={anotherMe?.agent_actor_id}
               anotherMeRoomId={anotherMe?.room_id}
+              arrivalBanner={
+                arrived.arrival && anotherMeRoomId ? (
+                  <Suspense fallback={null}>
+                    <AnotherMeArrivedBanner
+                      arrival={arrived.arrival}
+                      onDismiss={arrived.dismiss}
+                      onOpen={() =>
+                        openRoom(anotherMeRoomId, arrived.arrival?.messageId)
+                      }
+                    />
+                  </Suspense>
+                ) : null
+              }
               tenantId={tenantId}
             />
-            {arrived.arrival && anotherMeRoomId ? (
-              <Suspense fallback={null}>
-                <AnotherMeArrivedBanner
-                  arrival={arrived.arrival}
-                  onDismiss={arrived.dismiss}
-                  onOpen={() =>
-                    openRoom(anotherMeRoomId, arrived.arrival?.messageId)
-                  }
-                />
-              </Suspense>
-            ) : null}
           </VoiceModeSessionProvider>
         </VoiceControlProvider>
       </CoreModulesProvider>
@@ -546,6 +548,7 @@ function spaceOwnerNameFor(identity: TeamHubCurrentIdentity, tenantId: string) {
 function RoomShellContent({
   actionCenterOpen,
   actionCenterTabRequest,
+  arrivalBanner,
   inert,
   logout,
   needsYouCount,
@@ -561,6 +564,7 @@ function RoomShellContent({
 }: {
   actionCenterOpen: boolean;
   actionCenterTabRequest: ActionCenterShellTabRequest;
+  arrivalBanner: ReactNode;
   inert: boolean;
   logout: ReturnType<typeof useLogout>;
   needsYouCount: number;
@@ -1306,6 +1310,7 @@ function RoomShellContent({
                     )}
                   </DesktopBarSlot>
                 </div>
+                {arrivalBanner}
                 {carriedMeeting ? (
                   <Suspense fallback={null}>
                     <MeetingCarryBar key={carriedMeeting.meetingId} />
