@@ -32,15 +32,74 @@ extension LingerAppStore {
         roomAttachmentOwners.removeAll()
         roomRefreshSequenceByRoom.removeAll()
         runPresentationSequenceByRunId.removeAll()
+        liveScopeSequence &+= 1
+        isLoadingEarlierByRoom.removeAll()
         uploadsByRoom.removeAll()
         runWatchEventsByRunId.removeAll()
         runWatchSyncingByRunId.removeAll()
         runWatchErrorByRunId.removeAll()
         runWatchBusyByRunId.removeAll()
+        liveTerminalBusySessionIds.removeAll()
+        clearLiveSnoozeTarget()
+        clearLiveStopRunTarget()
+        clearLiveStopTaskTarget()
+        clearLiveDestructiveTerminalTarget()
+    }
+
+    func stageLiveSnoozeTarget(_ item: PendingDecisionDTO, workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearLiveSnoozeTarget()
+            return
+        }
+        liveSnoozeTargetWorkspace = workspace
+        liveSnoozeTargetDecision = item
+    }
+
+    func clearLiveSnoozeTarget() {
         liveSnoozeTargetDecision = nil
+        liveSnoozeTargetWorkspace = nil
+    }
+
+    func stageLiveStopRunTarget(_ run: RoomRunStatusDTO, workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearLiveStopRunTarget()
+            return
+        }
+        liveStopRunTargetWorkspace = workspace
+        liveStopRunTarget = run
+    }
+
+    func clearLiveStopRunTarget() {
         liveStopRunTarget = nil
+        liveStopRunTargetWorkspace = nil
+    }
+
+    func stageLiveStopTaskTarget(_ task: TenantRunningTaskDTO, workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearLiveStopTaskTarget()
+            return
+        }
+        liveStopTaskTargetWorkspace = workspace
+        liveStopTaskTarget = task
+    }
+
+    func clearLiveStopTaskTarget() {
         liveStopTaskTarget = nil
+        liveStopTaskTargetWorkspace = nil
+    }
+
+    func stageLiveDestructiveTerminalTarget(_ terminal: BlockedTerminalDTO, replyText: String, workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearLiveDestructiveTerminalTarget()
+            return
+        }
+        liveDestructiveTerminalTargetWorkspace = workspace
+        liveDestructiveTerminalTarget = (terminal, replyText)
+    }
+
+    func clearLiveDestructiveTerminalTarget() {
         liveDestructiveTerminalTarget = nil
+        liveDestructiveTerminalTargetWorkspace = nil
     }
 
     func nextRoomRefreshSequence(for roomId: String) -> UInt64 {
@@ -55,14 +114,33 @@ extension LingerAppStore {
         return next
     }
 
-    func isCurrentRoomRefresh(roomId: String, generation: UInt64, sequence: UInt64, workspace: WorkspaceLease) -> Bool {
+    func nextLiveScopeSequence() -> UInt64 {
+        liveScopeSequence &+= 1
+        return liveScopeSequence
+    }
+
+    func isCurrentRoomRefresh(
+        roomId: String,
+        generation: UInt64,
+        epoch: UInt64,
+        sequence: UInt64,
+        workspace: WorkspaceLease
+    ) -> Bool {
         generation == hubGeneration
+            && epoch == workspaceEpoch
             && roomRefreshSequenceByRoom[roomId] == sequence
             && workspace === currentWorkspace
     }
 
-    func isCurrentRunPresentation(runId: String, generation: UInt64, sequence: UInt64, workspace: WorkspaceLease) -> Bool {
+    func isCurrentRunPresentation(
+        runId: String,
+        generation: UInt64,
+        epoch: UInt64,
+        sequence: UInt64,
+        workspace: WorkspaceLease
+    ) -> Bool {
         generation == hubGeneration
+            && epoch == workspaceEpoch
             && runPresentationSequenceByRunId[runId] == sequence
             && workspace === currentWorkspace
     }
@@ -102,11 +180,19 @@ extension LingerAppStore {
     }
 
     func retireWorkspaceContent() {
+        for task in demoStreamTasksByRoom.values {
+            task.cancel()
+        }
+        demoStreamTasksByRoom.removeAll()
         invalidateWorkspace()
         roomsScope = RoomsScopeDTO()
         liveScope = LiveScopeDTO()
         libraryScope = LibraryScopeDTO()
         roomDetailsById.removeAll()
+        streamingMessageByRoom.removeAll()
+        draftReplies.removeAll()
+        demoResumedRunsByOldId.removeAll()
+        closeMailCanvas()
     }
 
     var currentWorkspace: WorkspaceLease? {

@@ -304,15 +304,28 @@ extension LingerAppStore {
     // MARK: - Live Inbox & Run Operations (Real Go CoreBridge Dispatches)
 
     public func refreshLiveCenter() async {
+        liveRefreshSequence &+= 1
+        let sequence = liveRefreshSequence
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            if liveRefreshSequence == sequence {
+                isRefreshing = false
+            }
+        }
 
-        if !core.demoMode {
-            guard let workspace = currentWorkspace else { return }
-            _ = await dispatchWorkspace(type: "inbox.refresh", payload: .object([:]), workspace: workspace)
-            guard workspace === currentWorkspace else { return }
+        guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return }
+
+        if !core.demoMode, let workspace = currentWorkspace, canUseWorkspaceNetwork {
+            let resp = await dispatchWorkspace(type: "inbox.refresh", payload: .object([:]), workspace: workspace)
+            guard liveRefreshSequence == sequence, !Task.isCancelled else { return }
+            guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return }
+            if workspace !== currentWorkspace && !(resp.code == "WORKSPACE_CHANGED" && currentWorkspace == nil) {
+                return
+            }
         }
         await refreshAllScopes(scopes: ["core", "rooms", "live", "library"])
+        guard liveRefreshSequence == sequence, !Task.isCancelled,
+              currentWorkspace != nil, canUseWorkspaceNetwork else { return }
         if liveSubTab == .agents {
             await opsController.refreshAgents()
         } else if liveSubTab == .compute {
@@ -322,8 +335,14 @@ extension LingerAppStore {
     }
 
     public func snoozeDecision(_ item: PendingDecisionDTO, preset: SnoozePreset) async {
+        guard let workspace = currentWorkspace else { return }
+        await snoozeDecision(item, preset: preset, workspace: workspace)
+    }
+
+    func snoozeDecision(_ item: PendingDecisionDTO, preset: SnoozePreset, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         let untilIso = preset.iso8601Until()
-        liveSnoozeTargetDecision = nil
+        clearLiveSnoozeTarget()
 
         if core.demoMode {
             demoSnoozedDecisionIds.insert(item.card.decisionId)
@@ -333,7 +352,7 @@ extension LingerAppStore {
             return
         }
 
-        guard let workspace = currentWorkspace else { return }
+        guard canUseWorkspaceNetwork else { return }
         let resp = await dispatchWorkspace(
             type: "inbox.snooze",
             payload: .object([
@@ -353,6 +372,12 @@ extension LingerAppStore {
     }
 
     public func unsnoozeDecision(_ item: PendingDecisionDTO) async {
+        guard let workspace = currentWorkspace else { return }
+        await unsnoozeDecision(item, workspace: workspace)
+    }
+
+    func unsnoozeDecision(_ item: PendingDecisionDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         if core.demoMode {
             demoSnoozedDecisionIds.remove(item.card.decisionId)
             demoUnsnoozedDecisionIds.insert(item.card.decisionId)
@@ -361,7 +386,7 @@ extension LingerAppStore {
             return
         }
 
-        guard let workspace = currentWorkspace else { return }
+        guard canUseWorkspaceNetwork else { return }
         let resp = await dispatchWorkspace(
             type: "inbox.unsnooze",
             payload: .object([
@@ -380,18 +405,37 @@ extension LingerAppStore {
     }
 
     public func sendTerminalReply(terminal: BlockedTerminalDTO, text: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await sendTerminalReply(terminal: terminal, text: text, workspace: workspace)
+    }
+
+    func sendTerminalReply(terminal: BlockedTerminalDTO, text: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         let key = terminal.address.isEmpty ? terminal.id : terminal.address
         guard !liveTerminalBusySessionIds.contains(key) else { return }
-        liveTerminalBusySessionIds.insert(key)
-        defer { liveTerminalBusySessionIds.remove(key) }
 
         if core.demoMode {
+            liveTerminalBusySessionIds.insert(key)
+            let epoch = workspaceEpoch
+            defer {
+                if epoch == workspaceEpoch && workspace === currentWorkspace {
+                    liveTerminalBusySessionIds.remove(key)
+                }
+            }
             demoResolvedTerminalSessionIds.insert(terminal.id)
             liveScope = enrichWave5LiveScope(liveScope)
             showToast(TownL10n.string("live_terminal_sent_toast", language: languagePreference))
             return
         }
-        guard let workspace = currentWorkspace else { return }
+
+        guard canUseWorkspaceNetwork else { return }
+        let epoch = workspaceEpoch
+        liveTerminalBusySessionIds.insert(key)
+        defer {
+            if epoch == workspaceEpoch && workspace === currentWorkspace {
+                liveTerminalBusySessionIds.remove(key)
+            }
+        }
         let resp = await dispatchWorkspace(
             type: "inbox.replyTerminal",
             payload: .object([
@@ -401,7 +445,7 @@ extension LingerAppStore {
             ]),
             workspace: workspace
         )
-        guard workspace === currentWorkspace else { return }
+        guard epoch == workspaceEpoch, workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("live_terminal_sent_toast", language: languagePreference))
             await refreshAllScopes(scopes: ["core", "live"])
@@ -416,24 +460,31 @@ extension LingerAppStore {
         guard let workspace = currentWorkspace else { return }
         Task {
             guard workspace === currentWorkspace else { return }
-            await syncRunPresentation(roomId: roomId, runId: runId)
+            await syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
         }
     }
 
     public func syncRunPresentation(roomId: String, runId: String) async {
-        guard !runId.isEmpty, let workspace = currentWorkspace, !Task.isCancelled else { return }
+        guard let workspace = currentWorkspace else { return }
+        await syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
+    }
+
+    func syncRunPresentation(roomId: String, runId: String, workspace: WorkspaceLease) async {
+        guard !runId.isEmpty, workspace === currentWorkspace, !Task.isCancelled else { return }
         let generation = hubGeneration
+        let epoch = workspaceEpoch
         let sequence = nextRunPresentationSequence(for: runId)
+        let liveSequence = nextLiveScopeSequence()
         runWatchSyncingByRunId[runId] = true
         runWatchErrorByRunId.removeValue(forKey: runId)
         defer {
-            if isCurrentRunPresentation(runId: runId, generation: generation, sequence: sequence, workspace: workspace) {
+            if isCurrentRunPresentation(runId: runId, generation: generation, epoch: epoch, sequence: sequence, workspace: workspace) {
                 runWatchSyncingByRunId[runId] = false
             }
         }
 
         if core.demoMode {
-            guard isCurrentRunPresentation(runId: runId, generation: generation, sequence: sequence, workspace: workspace) else { return }
+            guard isCurrentRunPresentation(runId: runId, generation: generation, epoch: epoch, sequence: sequence, workspace: workspace) else { return }
             runWatchEventsByRunId[runId] = Wave5DemoFixtures.makeDemoPresentationEvents(
                 for: runId,
                 language: languagePreference
@@ -450,7 +501,7 @@ extension LingerAppStore {
                 ]),
                 workspace: workspace
             )
-            guard isCurrentRunPresentation(runId: runId, generation: generation, sequence: sequence, workspace: workspace), !Task.isCancelled else { return }
+            guard isCurrentRunPresentation(runId: runId, generation: generation, epoch: epoch, sequence: sequence, workspace: workspace), !Task.isCancelled else { return }
             if !resp.ok, let msg = CoreErrorSanitizer.sanitize(resp.message) {
                 runWatchErrorByRunId[runId] = msg
             }
@@ -458,19 +509,29 @@ extension LingerAppStore {
 
         let key = "run:\(runId)"
         guard let snap = await readWorkspace([key, "live"], workspace: workspace),
-              isCurrentRunPresentation(runId: runId, generation: generation, sequence: sequence, workspace: workspace) else { return }
+              isCurrentRunPresentation(runId: runId, generation: generation, epoch: epoch, sequence: sequence, workspace: workspace),
+              snap.unchanged != true,
+              snap.rev >= lastSnapshotRev else { return }
+        lastSnapshotRev = snap.rev
         if let decoded = snap.decodeScope(RunScopeDTO.self, forKey: key), decoded.runId == runId {
             runWatchEventsByRunId[runId] = decoded.events
         }
-        if let decodedLive = snap.decodeScope(LiveScopeDTO.self, forKey: "live") {
+        if liveSequence == liveScopeSequence,
+           let decodedLive = snap.decodeScope(LiveScopeDTO.self, forKey: "live")
+        {
             liveScope = enrichedLiveScope(decodedLive)
         }
     }
 
     public func cancelRun(roomId: String, runId: String) async {
-        guard !runId.isEmpty, let workspace = currentWorkspace, canUseWorkspaceNetwork else { return }
+        guard let workspace = currentWorkspace else { return }
+        await cancelRun(roomId: roomId, runId: runId, workspace: workspace)
+    }
+
+    func cancelRun(roomId: String, runId: String, workspace: WorkspaceLease) async {
+        guard !runId.isEmpty, workspace === currentWorkspace, canUseWorkspaceNetwork else { return }
         runWatchBusyByRunId[runId] = true
-        liveStopRunTarget = nil
+        clearLiveStopRunTarget()
         defer {
             if workspace === currentWorkspace { runWatchBusyByRunId[runId] = false }
         }
@@ -493,7 +554,7 @@ extension LingerAppStore {
         guard workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
-            await syncRunPresentation(roomId: roomId, runId: runId)
+            await syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
             guard workspace === currentWorkspace else { return }
             await refreshAllScopes(scopes: ["core", "live", "rooms"])
         } else {
@@ -504,7 +565,12 @@ extension LingerAppStore {
     }
 
     public func redeliverRunInputs(roomId: String, runId: String) async {
-        guard !runId.isEmpty, let workspace = currentWorkspace, canUseWorkspaceNetwork else { return }
+        guard let workspace = currentWorkspace else { return }
+        await redeliverRunInputs(roomId: roomId, runId: runId, workspace: workspace)
+    }
+
+    func redeliverRunInputs(roomId: String, runId: String, workspace: WorkspaceLease) async {
+        guard !runId.isEmpty, workspace === currentWorkspace, canUseWorkspaceNetwork else { return }
         runWatchBusyByRunId[runId] = true
         defer {
             if workspace === currentWorkspace { runWatchBusyByRunId[runId] = false }
@@ -526,7 +592,7 @@ extension LingerAppStore {
         guard workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("runwatch_redelivered_toast", language: languagePreference))
-            await syncRunPresentation(roomId: roomId, runId: runId)
+            await syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
         } else {
             let msg = CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference)
             runWatchErrorByRunId[runId] = msg
@@ -538,7 +604,15 @@ extension LingerAppStore {
     /// `already_active`, `not_resumable`) plus transport failure, switching Run Watch to the resumed run ID.
     @discardableResult
     public func resumeInterruptedRun(roomId: String, runId: String) async -> RunResumeOutcome {
-        guard !runId.isEmpty, let workspace = currentWorkspace, canUseWorkspaceNetwork else {
+        guard let workspace = currentWorkspace else {
+            return RunResumeOutcome(kind: .failed)
+        }
+        return await resumeInterruptedRun(roomId: roomId, runId: runId, workspace: workspace)
+    }
+
+    @discardableResult
+    func resumeInterruptedRun(roomId: String, runId: String, workspace: WorkspaceLease) async -> RunResumeOutcome {
+        guard !runId.isEmpty, workspace === currentWorkspace, canUseWorkspaceNetwork else {
             return RunResumeOutcome(kind: .failed)
         }
         runWatchBusyByRunId[runId] = true
@@ -614,13 +688,19 @@ extension LingerAppStore {
         if outcome.shouldSwitchRun, let newId = outcome.resumedRunId {
             switchRunWatch(roomId: roomId, newRunId: newId)
         } else {
-            await syncRunPresentation(roomId: roomId, runId: runId)
+            await syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
         }
         return outcome
     }
 
     public func cancelBackgroundTask(_ task: TenantRunningTaskDTO) async {
-        liveStopTaskTarget = nil
+        guard let workspace = currentWorkspace else { return }
+        await cancelBackgroundTask(task, workspace: workspace)
+    }
+
+    func cancelBackgroundTask(_ task: TenantRunningTaskDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
+        clearLiveStopTaskTarget()
         if core.demoMode {
             demoCancelledTaskIds.insert(task.taskId)
             liveScope = enrichWave5LiveScope(liveScope)
@@ -628,7 +708,7 @@ extension LingerAppStore {
             return
         }
 
-        guard let workspace = currentWorkspace else { return }
+        guard canUseWorkspaceNetwork else { return }
         let resp = await dispatchWorkspace(
             type: "runs.cancelTask",
             payload: .object([

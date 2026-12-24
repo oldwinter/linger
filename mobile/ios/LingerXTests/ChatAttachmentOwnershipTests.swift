@@ -11,34 +11,54 @@ private actor AttachmentBridge: CoreBridgeClient {
     let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     var core = CoreScopeDTO()
     var revision: UInt64 = 0
+    var labelSuffix: String = ""
     var cached = false
     var paused = false
     var pauseSnapshot = false
     var rejectSnapshot = false
+    var rejectDispatch = false
     private(set) var snapshots: [SnapshotRequestDTO] = []
-    var held: CheckedContinuation<Void, Never>?
+    var held: [CheckedContinuation<Void, Never>] = []
     private(set) var requests: [ActionRequestDTO] = []
 
-    func select(_ next: CoreScopeDTO, cached: Bool = false) {
+    func select(_ next: CoreScopeDTO, cached: Bool = false, labelSuffix: String = "") {
         core = next
         self.cached = cached
+        self.labelSuffix = labelSuffix
         revision += 1
+    }
+
+    func bumpRevision(labelSuffix: String = "") {
+        self.labelSuffix = labelSuffix
+        revision += 1
+    }
+
+    func setLabelSuffix(_ labelSuffix: String) {
+        self.labelSuffix = labelSuffix
     }
 
     func pause() { paused = true }
     func holdSnapshot() { pauseSnapshot = true }
     func rejectNextSnapshot() { rejectSnapshot = true }
+    func rejectNextDispatch() { rejectDispatch = true }
     func resume() {
-        held?.resume()
-        held = nil
+        let pending = held
+        held.removeAll()
+        for cont in pending { cont.resume() }
     }
 
-    func waitForRequest() async throws {
+    func resumeFirst() {
+        guard !held.isEmpty else { return }
+        held.removeFirst().resume()
+    }
+
+    func waitForRequest(count: Int = 1) async throws {
         for _ in 0..<100 {
-            if held != nil { return }
+            if held.count >= count { return }
             try await Task.sleep(for: .milliseconds(10))
         }
         paused = false
+        pauseSnapshot = false
         XCTFail("The bridge did not receive the request")
     }
 
@@ -60,7 +80,7 @@ private actor AttachmentBridge: CoreBridgeClient {
         var data: [String: JSONValue] = [:]
         if scopes.contains("core") { data["core"] = try? .from(core) }
         if scopes.contains("room:r") { data["room:r"] = try? .from(room) }
-        let label = "\(core.workspaceScope ?? "legacy")/\(core.workspaceGeneration ?? 0)"
+        let label = "\(core.workspaceScope ?? "legacy")/\(core.workspaceGeneration ?? 0)\(labelSuffix)"
         if scopes.contains("live") {
             let run = RoomRunStatusDTO(runId: "same", roomId: "r", visibilityTitle: label)
             data["live"] = try? .from(LiveScopeDTO(activeRuns: [run]))
@@ -68,9 +88,10 @@ private actor AttachmentBridge: CoreBridgeClient {
         if scopes.contains("rooms") {
             data["rooms"] = try? .from(RoomsScopeDTO(rooms: [RoomListItemDTO(id: "r", name: label)]))
         }
-        if scopes.contains("run:same") {
+        for scope in scopes where scope.hasPrefix("run:") {
+            let runId = String(scope.dropFirst(4))
             let event = ParsedPresentationEventDTO(title: label)
-            data["run:same"] = try? .from(RunScopeDTO(runId: "same", events: [event]))
+            data[scope] = try? .from(RunScopeDTO(runId: runId, events: [event]))
         }
         return SnapshotResponseDTO(ok: true, rev: revision, data: data)
     }
@@ -85,7 +106,7 @@ private actor AttachmentBridge: CoreBridgeClient {
         let snap = response(for: scopes)
         if pauseSnapshot {
             pauseSnapshot = false
-            await withCheckedContinuation { held = $0 }
+            await withCheckedContinuation { held.append($0) }
         }
         return snap
     }
@@ -97,10 +118,14 @@ private actor AttachmentBridge: CoreBridgeClient {
 
     func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
         requests.append(ActionRequestDTO(type: type, payload: payload, workspace: workspace))
+        if rejectDispatch {
+            rejectDispatch = false
+            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
+        }
         let result = MediaFetchResultDTO(path: file.path, cached: cached)
         if paused {
             paused = false
-            await withCheckedContinuation { held = $0 }
+            await withCheckedContinuation { held.append($0) }
         }
         if type == "rooms.uploadAttachment" {
             let upload = MessageAttachmentUploadDTO(id: "remote", roomId: "r")
@@ -452,5 +477,237 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         XCTAssertTrue(reads.last?.scopes.contains("rooms") == true)
         XCTAssertTrue(reads.last?.scopes.contains("live") == true)
         XCTAssertTrue(reads.last?.scopes.contains("library") == true)
+    }
+
+    func testCapturedWorkspaceLeaseRejectsStaleWritesAndClearsRetiredTargets() async throws {
+        let store = makeStore()
+        await activate(snapshot(), in: store)
+        let first = try XCTUnwrap(store.currentWorkspace)
+        let run = RoomRunStatusDTO(runId: "same", roomId: "r")
+        let interrupted = RoomRunStatusDTO(runId: "same", roomId: "r", status: "aborted", resumeAvailable: true)
+        let task = TenantRunningTaskDTO(taskId: "task", originRoomId: "r")
+        let decision = PendingDecisionDTO(roomId: "r", roomName: "Room", card: DecisionCardDTO(decisionId: "decision"))
+        let terminal = BlockedTerminalDTO(id: "term1", computerId: "comp1", address: "term1")
+
+        store.roomDetailsById["r"] = RoomDetailScopeDTO(roomId: "r", runStatuses: [run, interrupted])
+        store.streamingMessageByRoom["r"] = MessageDTO(id: "stream", roomId: "r", rawMessage: "partial")
+        store.draftReplies["r"] = MessageDTO(id: "reply", roomId: "r", rawMessage: "hi")
+        store.mailCanvasDocumentId = "doc_1"
+        store.stageLiveStopRunTarget(run, workspace: first)
+        store.stageLiveStopTaskTarget(task, workspace: first)
+        store.stageLiveSnoozeTarget(decision, workspace: first)
+        store.stageLiveDestructiveTerminalTarget(terminal, replyText: "y\n", workspace: first)
+        XCTAssertTrue(store.liveStopRunTargetWorkspace === first)
+        XCTAssertTrue(store.liveStopTaskTargetWorkspace === first)
+        XCTAssertTrue(store.liveSnoozeTargetWorkspace === first)
+        XCTAssertTrue(store.liveDestructiveTerminalTargetWorkspace === first)
+
+        // Switching workspaces clears all staged targets and retires stale resume/confirmation state.
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        XCTAssertNil(store.liveStopRunTarget)
+        XCTAssertNil(store.liveStopRunTargetWorkspace)
+        XCTAssertNil(store.liveStopTaskTarget)
+        XCTAssertNil(store.liveStopTaskTargetWorkspace)
+        XCTAssertNil(store.liveSnoozeTargetDecision)
+        XCTAssertNil(store.liveSnoozeTargetWorkspace)
+        XCTAssertNil(store.liveDestructiveTerminalTarget)
+        XCTAssertNil(store.liveDestructiveTerminalTargetWorkspace)
+        XCTAssertNil(store.streamingMessageByRoom["r"])
+        XCTAssertNil(store.draftReplies["r"])
+        XCTAssertNil(store.mailCanvasDocumentId)
+
+        // Re-staging or writing with the stale captured lease must be dropped with zero requests.
+        store.roomDetailsById["r"] = RoomDetailScopeDTO(roomId: "r", runStatuses: [run])
+        let before = await bridge.requests.count
+        store.stageLiveStopRunTarget(run, workspace: first)
+        store.stageLiveStopTaskTarget(task, workspace: first)
+        store.stageLiveSnoozeTarget(decision, workspace: first)
+        store.stageLiveDestructiveTerminalTarget(terminal, replyText: "y\n", workspace: first)
+        XCTAssertNil(store.liveStopRunTarget)
+        XCTAssertNil(store.liveStopTaskTarget)
+        XCTAssertNil(store.liveSnoozeTargetDecision)
+        XCTAssertNil(store.liveDestructiveTerminalTarget)
+
+        await store.stopGenerating(roomId: "r", workspace: first)
+        await store.cancelRun(roomId: "r", runId: "same", workspace: first)
+        await store.cancelBackgroundTask(task, workspace: first)
+        await store.snoozeDecision(decision, preset: .oneHour, workspace: first)
+        await store.unsnoozeDecision(decision, workspace: first)
+        await store.sendTerminalReply(terminal: terminal, text: "y\n", workspace: first)
+        let resumeOutcome = await store.resumeInterruptedRun(roomId: "r", runId: "same", workspace: first)
+        XCTAssertEqual(resumeOutcome.kind, .failed)
+        await store.redeliverRunInputs(roomId: "r", runId: "same", workspace: first)
+        let loaded = await store.loadEarlierMessages(roomId: "r", workspace: first)
+        XCTAssertFalse(loaded)
+        let after = await bridge.requests.count
+        XCTAssertEqual(before, after)
+
+        // WORKSPACE_CHANGED retirement clears active targets and resume banners.
+        let second = try XCTUnwrap(store.currentWorkspace)
+        store.stageLiveStopRunTarget(run, workspace: second)
+        await bridge.rejectNextDispatch()
+        await store.cancelRun(roomId: "r", runId: "same", workspace: second)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertNil(store.liveStopRunTarget)
+        XCTAssertNil(store.chatBannerRun(forRoomId: "r"))
+    }
+
+    func testSamePhaseWorkspaceChangeRepopulatesScopesAndRefreshLiveCenterRecoversAfterRetirement() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        XCTAssertEqual(store.roomsScope.rooms.first?.name, "one/1")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1")
+
+        // Same phase ("connected"), same online (true), same biometricLocked (false), different workspace.
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        XCTAssertEqual(store.roomsScope.rooms.first?.name, "two/2")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "two/2")
+
+        // Force retirement via WORKSPACE_CHANGED during refreshLiveCenter; it must recover cleanly.
+        await bridge.select(snapshot("three", generation: 3, account: "c"))
+        await bridge.rejectNextDispatch()
+        await store.refreshLiveCenter()
+        XCTAssertFalse(store.isRefreshing)
+        XCTAssertEqual(store.currentWorkspace?.scope, "three")
+        XCTAssertEqual(store.currentWorkspace?.generation, 3)
+        XCTAssertEqual(store.roomsScope.rooms.first?.name, "three/3")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "three/3")
+
+        // Calling refreshLiveCenter when already retired (unlocked) safely rediscovers without inbox.refresh.
+        store.retireWorkspaceContent()
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.liveScope.activeRuns.isEmpty)
+        let requestsBefore = await bridge.requests.count
+        await bridge.select(snapshot("four", generation: 4, account: "d"))
+        await store.refreshLiveCenter()
+        let requestsAfter = await bridge.requests.count
+        XCTAssertEqual(requestsBefore, requestsAfter)
+        XCTAssertEqual(store.currentWorkspace?.scope, "four")
+        XCTAssertEqual(store.roomsScope.rooms.first?.name, "four/4")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "four/4")
+
+        // Calling refreshLiveCenter while locked must do nothing.
+        await store.triggerLockNow()
+        let snapsBeforeLock = await bridge.snapshots.count
+        let reqsBeforeLock = await bridge.requests.count
+        await store.refreshLiveCenter()
+        let snapsAfterLock = await bridge.snapshots.count
+        let reqsAfterLock = await bridge.requests.count
+        XCTAssertEqual(snapsBeforeLock, snapsAfterLock)
+        XCTAssertEqual(reqsBeforeLock, reqsAfterLock)
+    }
+
+    func testNetworkWriteGuardsOldBridgeCompatibilityAndBusyFlagIsolation() async throws {
+        let store = makeStore()
+        var unconfirmed = snapshot(generation: 2, verified: false)
+        unconfirmed.online = true
+        await activate(unconfirmed, in: store)
+
+        let run = RoomRunStatusDTO(runId: "same", roomId: "r")
+        let task = TenantRunningTaskDTO(taskId: "task", originRoomId: "r")
+        let decision = PendingDecisionDTO(roomId: "r", roomName: "Room", card: DecisionCardDTO(decisionId: "decision"))
+        let terminal = BlockedTerminalDTO(id: "term1", computerId: "comp1", address: "term1")
+        store.roomDetailsById["r"] = RoomDetailScopeDTO(roomId: "r", runStatuses: [run])
+
+        let beforeUnconfirmed = await bridge.requests.count
+        await store.stopGenerating(roomId: "r")
+        await store.cancelRun(roomId: "r", runId: "same")
+        await store.cancelBackgroundTask(task)
+        await store.snoozeDecision(decision, preset: .oneHour)
+        await store.unsnoozeDecision(decision)
+        await store.sendTerminalReply(terminal: terminal, text: "y\n")
+        await store.refreshLiveCenter()
+        let afterUnconfirmed = await bridge.requests.count
+        XCTAssertEqual(beforeUnconfirmed, afterUnconfirmed)
+
+        // Legacy bridge (no workspace_scope/generation/verified) keeps current-session compatibility.
+        await activate(snapshot(nil, generation: nil, verified: nil), in: store)
+        store.roomDetailsById["r"] = RoomDetailScopeDTO(roomId: "r", runStatuses: [run])
+        await store.stopGenerating(roomId: "r")
+        await store.cancelBackgroundTask(task)
+        await store.snoozeDecision(decision, preset: .oneHour)
+        await store.unsnoozeDecision(decision)
+        await store.sendTerminalReply(terminal: terminal, text: "y\n")
+        let legacyRequests = await bridge.requests.suffix(5)
+        XCTAssertEqual(
+            legacyRequests.map(\.type),
+            ["runs.cancel", "runs.cancelTask", "inbox.snooze", "inbox.unsnooze", "inbox.replyTerminal"]
+        )
+        XCTAssertTrue(legacyRequests.allSatisfy { $0.workspaceScope == nil && $0.workspaceGeneration == nil })
+
+        // Cross-workspace busy-flag isolation in sendTerminalReply.
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        await bridge.pause()
+        let firstReply = Task { await store.sendTerminalReply(terminal: terminal, text: "y\n") }
+        try await bridge.waitForRequest(count: 1)
+        XCTAssertTrue(store.liveTerminalBusySessionIds.contains("term1"))
+
+        await activate(snapshot("one", generation: 2, account: "a"), in: store)
+        XCTAssertFalse(store.liveTerminalBusySessionIds.contains("term1"))
+        await bridge.pause()
+        let secondReply = Task { await store.sendTerminalReply(terminal: terminal, text: "n\n") }
+        try await bridge.waitForRequest(count: 2)
+        XCTAssertTrue(store.liveTerminalBusySessionIds.contains("term1"))
+
+        await bridge.resumeFirst()
+        await firstReply.value
+        XCTAssertTrue(store.liveTerminalBusySessionIds.contains("term1"))
+        await bridge.resume()
+        await secondReply.value
+        XCTAssertFalse(store.liveTerminalBusySessionIds.contains("term1"))
+
+        // Cross-workspace busy-flag isolation in loadEarlierMessages (same-path generation bump).
+        await bridge.pause()
+        let firstLoad = Task { await store.loadEarlierMessages(roomId: "r") }
+        try await bridge.waitForRequest(count: 1)
+        XCTAssertEqual(store.isLoadingEarlierByRoom["r"], true)
+
+        await activate(snapshot("one", generation: 3, account: "a"), in: store)
+        XCTAssertNil(store.isLoadingEarlierByRoom["r"])
+        await bridge.pause()
+        let secondLoad = Task { await store.loadEarlierMessages(roomId: "r") }
+        try await bridge.waitForRequest(count: 2)
+        XCTAssertEqual(store.isLoadingEarlierByRoom["r"], true)
+
+        await bridge.resumeFirst()
+        _ = await firstLoad.value
+        XCTAssertEqual(store.isLoadingEarlierByRoom["r"], true)
+        await bridge.resume()
+        _ = await secondLoad.value
+        XCTAssertEqual(store.isLoadingEarlierByRoom["r"], false)
+    }
+
+    func testSyncRunPresentationFencesStaleRevisionAndOverlappingLiveScope() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+
+        // Hold an older-revision syncRunPresentation snapshot while live advances to a newer revision.
+        await bridge.holdSnapshot()
+        let staleSync = Task { await store.syncRunPresentation(roomId: "r", runId: "same") }
+        try await bridge.waitForRequest(count: 1)
+
+        await bridge.bumpRevision(labelSuffix: "@rev2")
+        await store.refreshAllScopes(scopes: ["live"])
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@rev2")
+
+        await bridge.resume()
+        await staleSync.value
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@rev2")
+        XCTAssertNil(store.runWatchEventsByRunId["same"])
+
+        // Same-revision overlapping syncRunPresentation across two runs must not let the earlier call clobber liveScope.
+        await bridge.holdSnapshot()
+        let earlierRun = Task { await store.syncRunPresentation(roomId: "r", runId: "runA") }
+        try await bridge.waitForRequest(count: 1)
+
+        await bridge.setLabelSuffix("@sameRevNewer")
+        await store.syncRunPresentation(roomId: "r", runId: "runB")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@sameRevNewer")
+        XCTAssertEqual(store.runWatchEventsByRunId["runB"]?.first?.title, "one/1@sameRevNewer")
+
+        await bridge.resume()
+        await earlierRun.value
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@sameRevNewer")
+        XCTAssertEqual(store.runWatchEventsByRunId["runA"]?.first?.title, "one/1@rev2")
     }
 }

@@ -184,6 +184,11 @@ extension LingerAppStore {
 
     public func updateDraft(roomId: String, text: String) {
         guard let workspace = currentWorkspace else { return }
+        updateDraft(roomId: roomId, text: text, workspace: workspace)
+    }
+
+    func updateDraft(roomId: String, text: String, workspace: WorkspaceLease) {
+        guard workspace === currentWorkspace else { return }
         let key = draftStorageKey(for: roomId)
         isolation.scopedDrafts.edit(key: key, text: text)
         draftRevision &+= 1
@@ -314,9 +319,10 @@ extension LingerAppStore {
     @discardableResult
     public func refreshRoomDetail(roomId: String, loadFromServer: Bool = false) async -> String? {
         let generation = hubGeneration
+        let epoch = workspaceEpoch
         let sequence = nextRoomRefreshSequence(for: roomId)
         func isCurrentRead() -> Bool {
-            generation == hubGeneration && roomRefreshSequenceByRoom[roomId] == sequence
+            generation == hubGeneration && epoch == workspaceEpoch && roomRefreshSequenceByRoom[roomId] == sequence
         }
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
             guard isCurrentRead() else { return nil }
@@ -377,7 +383,7 @@ extension LingerAppStore {
                 payload: .object(["room_id": .string(roomId), "older": .bool(false)]),
                 workspace: workspace
             )
-            guard isCurrentRead(), workspace === currentWorkspace else { return nil }
+            guard isCurrentRoomRefresh(roomId: roomId, generation: generation, epoch: epoch, sequence: sequence, workspace: workspace) else { return nil }
             if !response.ok {
                 loadError = CoreErrorSanitizer.sanitize(response.message)
                     ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
@@ -387,7 +393,7 @@ extension LingerAppStore {
         guard let snap = await readWorkspace([scopeKey], roomId: roomId, workspace: workspace) else {
             return loadError ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
         }
-        guard isCurrentRead(), workspace === currentWorkspace else { return nil }
+        guard isCurrentRoomRefresh(roomId: roomId, generation: generation, epoch: epoch, sequence: sequence, workspace: workspace) else { return nil }
         if var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey), detail.roomId == roomId {
             roomAttachmentOwners[roomId] = workspace
             // Preserve local failed messages so user can retry without them vanishing on refresh.
@@ -411,28 +417,42 @@ extension LingerAppStore {
 
     @discardableResult
     public func loadEarlierMessages(roomId: String) async -> Bool {
+        guard let workspace = currentWorkspace else { return false }
+        return await loadEarlierMessages(roomId: roomId, workspace: workspace)
+    }
+
+    @discardableResult
+    func loadEarlierMessages(roomId: String, workspace: WorkspaceLease) async -> Bool {
+        guard workspace === currentWorkspace else { return false }
         let generation = hubGeneration
+        let epoch = workspaceEpoch
         guard isLoadingEarlierByRoom[roomId] != true else { return false }
+        if !(core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId) {
+            guard workspace.scope == nil || canUseWorkspaceNetwork else { return false }
+        }
         isLoadingEarlierByRoom[roomId] = true
-        defer { if generation == hubGeneration { isLoadingEarlierByRoom[roomId] = false } }
+        defer {
+            if generation == hubGeneration && epoch == workspaceEpoch && workspace === currentWorkspace {
+                isLoadingEarlierByRoom[roomId] = false
+            }
+        }
 
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
             guard !demoWeeklyLoadedEarlier else { return true }
             demoWeeklyLoadedEarlier = true
             await refreshRoomDetail(roomId: roomId)
-            return generation == hubGeneration
+            return generation == hubGeneration && epoch == workspaceEpoch && workspace === currentWorkspace
         }
 
-        guard let workspace = currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return false }
         let resp = await dispatchWorkspace(
             type: "rooms.loadMessages",
             payload: .object(["room_id": .string(roomId), "older": .bool(true)]),
             workspace: workspace
         )
-        guard generation == hubGeneration, workspace === currentWorkspace else { return false }
+        guard generation == hubGeneration, epoch == workspaceEpoch, workspace === currentWorkspace else { return false }
         let error = resp.ok ? await refreshRoomDetail(roomId: roomId) :
             CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
-        guard generation == hubGeneration, workspace === currentWorkspace else { return false }
+        guard generation == hubGeneration, epoch == workspaceEpoch, workspace === currentWorkspace else { return false }
         if let error {
             showToast(error, isError: true)
             return false
@@ -459,6 +479,16 @@ extension LingerAppStore {
         replyToId: String? = nil
     ) async {
         guard let workspace = currentWorkspace else { return }
+        await sendMessage(roomId: roomId, text: text, replyToId: replyToId, workspace: workspace)
+    }
+
+    func sendMessage(
+        roomId: String,
+        text: String,
+        replyToId: String? = nil,
+        workspace: WorkspaceLease
+    ) async {
+        guard workspace === currentWorkspace else { return }
         let generation = hubGeneration
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentUploads = pendingUploads(for: roomId)
@@ -567,8 +597,14 @@ extension LingerAppStore {
     }
 
     public func retryFailedMessage(roomId: String, message: MessageDTO) async {
+        guard let workspace = currentWorkspace else { return }
+        await retryFailedMessage(roomId: roomId, message: message, workspace: workspace)
+    }
+
+    func retryFailedMessage(roomId: String, message: MessageDTO, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         removeLocalMessage(roomId: roomId, messageId: message.id)
-        await sendMessage(roomId: roomId, text: message.rawMessage, replyToId: message.replyToMessageId)
+        await sendMessage(roomId: roomId, text: message.rawMessage, replyToId: message.replyToMessageId, workspace: workspace)
     }
 
     public func removeLocalMessage(roomId: String, messageId: String) {
@@ -585,6 +621,12 @@ extension LingerAppStore {
     }
 
     public func stopGenerating(roomId: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await stopGenerating(roomId: roomId, workspace: workspace)
+    }
+
+    func stopGenerating(roomId: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace else { return }
         if let task = demoStreamTasksByRoom.removeValue(forKey: roomId) {
             task.cancel()
         }
@@ -593,9 +635,10 @@ extension LingerAppStore {
         {
             demoLocalSentMessagesByRoom[roomId, default: []].append(partial)
             await refreshRoomDetail(roomId: roomId)
+            guard workspace === currentWorkspace else { return }
         }
         let activeRuns = roomDetail(for: roomId).runStatuses.filter(\.isActive)
-        guard let workspace = currentWorkspace else { return }
+        guard !activeRuns.isEmpty, canUseWorkspaceNetwork else { return }
         for run in activeRuns {
             _ = await dispatchWorkspace(
                 type: "runs.cancel",

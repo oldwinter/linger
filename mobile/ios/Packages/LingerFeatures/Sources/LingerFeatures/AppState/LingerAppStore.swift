@@ -71,6 +71,8 @@ public final class LingerAppStore {
     var roomAttachmentOwners: [String: WorkspaceLease] = [:]
     var roomRefreshSequenceByRoom: [String: UInt64] = [:]
     var runPresentationSequenceByRunId: [String: UInt64] = [:]
+    var liveScopeSequence: UInt64 = 0
+    var liveRefreshSequence: UInt64 = 0
     public var hosts: [HostProfileDTO] = []
     public var coreDiscoveredHosts: [DiscoveredHostDTO] = []
     public var roomsScope: RoomsScopeDTO = RoomsScopeDTO()
@@ -167,10 +169,46 @@ public final class LingerAppStore {
     public var runWatchBusyByRunId: [String: Bool] = [:]
     public var runWatchErrorByRunId: [String: String] = [:]
     public var liveTerminalBusySessionIds: Set<String> = []
-    public var liveSnoozeTargetDecision: PendingDecisionDTO?
-    public var liveStopRunTarget: RoomRunStatusDTO?
-    public var liveStopTaskTarget: TenantRunningTaskDTO?
-    public var liveDestructiveTerminalTarget: (terminal: BlockedTerminalDTO, replyText: String)?
+    public var liveSnoozeTargetDecision: PendingDecisionDTO? {
+        didSet {
+            if liveSnoozeTargetDecision == nil {
+                liveSnoozeTargetWorkspace = nil
+            } else if liveSnoozeTargetWorkspace !== currentWorkspace {
+                liveSnoozeTargetWorkspace = currentWorkspace
+            }
+        }
+    }
+    var liveSnoozeTargetWorkspace: WorkspaceLease?
+    public var liveStopRunTarget: RoomRunStatusDTO? {
+        didSet {
+            if liveStopRunTarget == nil {
+                liveStopRunTargetWorkspace = nil
+            } else if liveStopRunTargetWorkspace !== currentWorkspace {
+                liveStopRunTargetWorkspace = currentWorkspace
+            }
+        }
+    }
+    var liveStopRunTargetWorkspace: WorkspaceLease?
+    public var liveStopTaskTarget: TenantRunningTaskDTO? {
+        didSet {
+            if liveStopTaskTarget == nil {
+                liveStopTaskTargetWorkspace = nil
+            } else if liveStopTaskTargetWorkspace !== currentWorkspace {
+                liveStopTaskTargetWorkspace = currentWorkspace
+            }
+        }
+    }
+    var liveStopTaskTargetWorkspace: WorkspaceLease?
+    public var liveDestructiveTerminalTarget: (terminal: BlockedTerminalDTO, replyText: String)? {
+        didSet {
+            if liveDestructiveTerminalTarget == nil {
+                liveDestructiveTerminalTargetWorkspace = nil
+            } else if liveDestructiveTerminalTargetWorkspace !== currentWorkspace {
+                liveDestructiveTerminalTargetWorkspace = currentWorkspace
+            }
+        }
+    }
+    var liveDestructiveTerminalTargetWorkspace: WorkspaceLease?
     public var debugScrollComputeToModelsOnLaunch: Bool = false
     public var debugScrollComputeToModelsTrigger: UInt64 = 0
     internal var demoStoppedRunIds: Set<String> = []
@@ -265,7 +303,7 @@ public final class LingerAppStore {
     internal var demoStreamTasksByRoom: [String: Task<Void, Never>] = [:]
     internal var lastResolvedSystemDark: Bool = false
     private var started = false
-    private var lastSnapshotRev: UInt64 = 0
+    var lastSnapshotRev: UInt64 = 0
     private var lastCoreTransientError: String?
     private var eventTask: Task<Void, Never>?
     internal var simulatedExtraHosts: [HostProfileDTO] = []
@@ -1038,6 +1076,8 @@ public final class LingerAppStore {
                 let connectionChanged = core.isConnected != decodedCore.isConnected || core.online != decodedCore.online
                 let phaseChanged = core.phase != decodedCore.phase
                 let lockChanged = core.biometricLocked != decodedCore.biometricLocked
+                let workspaceChanged = !decodedCore.sameWorkspace(as: core)
+                let hadWorkspaceLease = workspaceLease != nil
                 if connectionChanged || decodedCore.biometricLocked {
                     // A core-only snapshot can arrive before the native dirty notification.
                     reloadHelpers = connectionChanged && !willLoadHelpers && (helpersController.loaded || helpersController.loading)
@@ -1108,7 +1148,8 @@ public final class LingerAppStore {
                 {
                     workspaceLease = decodedCore.makeWorkspace()
                 }
-                if (connectionChanged || phaseChanged || lockChanged),
+                let workspaceBecameActive = !hadWorkspaceLease && workspaceLease != nil
+                if (connectionChanged || phaseChanged || lockChanged || workspaceChanged || workspaceBecameActive || purged),
                    !decodedCore.biometricLocked,
                    !lockController.isLocked
                 {
@@ -1137,18 +1178,23 @@ public final class LingerAppStore {
                 }
             }
         }
-        if !content.isEmpty, simulatedActiveHostOverride == nil, let workspace = currentWorkspace,
-           let resp = await readWorkspace(content, workspace: workspace),
-           workspace === currentWorkspace, resp.rev >= lastSnapshotRev {
-            lastSnapshotRev = resp.rev
-            if let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
-                roomsScope = enrichedRoomsScope(decodedRooms)
-            }
-            if let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
-                liveScope = enrichedLiveScope(decodedLive)
-            }
-            if let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
-                libraryScope = enrichedLibraryScope(decodedLibrary)
+        if !content.isEmpty, simulatedActiveHostOverride == nil, let workspace = currentWorkspace {
+            let liveSequence = content.contains("live") ? nextLiveScopeSequence() : nil
+            if let resp = await readWorkspace(content, workspace: workspace),
+               workspace === currentWorkspace, resp.rev >= lastSnapshotRev
+            {
+                lastSnapshotRev = resp.rev
+                if let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
+                    roomsScope = enrichedRoomsScope(decodedRooms)
+                }
+                if let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live"),
+                   liveSequence == nil || liveSequence == liveScopeSequence
+                {
+                    liveScope = enrichedLiveScope(decodedLive)
+                }
+                if let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
+                    libraryScope = enrichedLibraryScope(decodedLibrary)
+                }
             }
         }
         if reloadHelpers, generation == hubLoadGeneration {

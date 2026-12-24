@@ -115,7 +115,8 @@ public struct RunWatchView: View {
                         icon: .townRefresh,
                         accessibilityLabel: TownL10n.string("runwatch_sync_a11y", language: language)
                     ) {
-                        store.queueRunPresentation(roomId: roomId, runId: runId)
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace) }
                     }
                 }
             }
@@ -194,9 +195,9 @@ public struct RunWatchView: View {
                                 leadingIcon: .townPlay,
                                 loading: isBusy
                             ) {
+                                guard let workspace, workspace === store.currentWorkspace else { return }
                                 Task {
-                                    guard let workspace, workspace === store.currentWorkspace else { return }
-                                    await store.resumeInterruptedRun(roomId: roomId, runId: runId)
+                                    await store.resumeInterruptedRun(roomId: roomId, runId: runId, workspace: workspace)
                                 }
                             }
                         }
@@ -206,9 +207,9 @@ public struct RunWatchView: View {
                                 label: TownL10n.string("runwatch_redeliver", language: language),
                                 loading: isBusy
                             ) {
+                                guard let workspace, workspace === store.currentWorkspace else { return }
                                 Task {
-                                    guard let workspace, workspace === store.currentWorkspace else { return }
-                                    await store.redeliverRunInputs(roomId: roomId, runId: runId)
+                                    await store.redeliverRunInputs(roomId: roomId, runId: runId, workspace: workspace)
                                 }
                             }
                         }
@@ -296,7 +297,7 @@ public struct RunWatchView: View {
         .navigationBarHidden(true)
         .task(id: RunRead(runId: runId, workspace: workspace?.id)) {
             guard let workspace, workspace === store.currentWorkspace else { return }
-            await store.syncRunPresentation(roomId: roomId, runId: runId)
+            await store.syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
             while !Task.isCancelled && model.isLive {
                 now = Date()
                 try? await Task.sleep(for: .seconds(1))
@@ -313,9 +314,9 @@ public struct RunWatchView: View {
                 onCancel: { showStopConfirm = false },
                 onConfirm: {
                     showStopConfirm = false
+                    guard let workspace, workspace === store.currentWorkspace else { return }
                     Task {
-                        guard let workspace, workspace === store.currentWorkspace else { return }
-                        await store.cancelRun(roomId: roomId, runId: runId)
+                        await store.cancelRun(roomId: roomId, runId: runId, workspace: workspace)
                     }
                 }
             )

@@ -153,24 +153,25 @@ public struct RoomChatView: View {
                     botName: store.hub.bot(for: bannerRun, in: roomId)?.name,
                     busy: store.runWatchBusyByRunId[bannerRun.id] == true,
                     onOpenRunWatch: {
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         store.openRunWatchFromChat(roomId: roomId, runId: bannerRun.id)
                     },
                     onResume: {
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         Task {
-                            guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
-                            await store.resumeInterruptedRun(roomId: roomId, runId: bannerRun.id)
+                            await store.resumeInterruptedRun(roomId: roomId, runId: bannerRun.id, workspace: currentWorkspace)
                         }
                     }
                 )
             } else if store.isStreamingOrRunning(roomId: roomId) {
-                activeRunProgressBanner
+                activeRunProgressBanner(workspace: currentWorkspace)
             } else if let run = LiveRunsOrdering.roomSummary(detail.runStatuses, roomId: roomId) {
                 let name = store.hub.bot(for: run, in: roomId)?.name ?? run.agent.displayName
                 runSummary(run, agent: sanitizeCliActionSingleLine(name, maxScalars: 80))
                     .padding(.horizontal, 16).padding(.vertical, 6)
             }
 
-            timelineArea
+            timelineArea(workspace: currentWorkspace)
 
             if room?.isArchived == true {
                 readOnlyNoticeBanner(
@@ -199,7 +200,7 @@ public struct RoomChatView: View {
                     draft: $draftText,
                     onDraftChange: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
-                        store.updateDraft(roomId: roomId, text: $0)
+                        store.updateDraft(roomId: roomId, text: $0, workspace: currentWorkspace)
                     },
                     onClearReply: { replyTarget = nil },
                     onOpenAttach: {
@@ -231,13 +232,14 @@ public struct RoomChatView: View {
                         scrollState.jumpToLatest()
                         Task {
                             guard currentWorkspace === store.currentWorkspace else { return }
-                            await store.sendMessage(roomId: roomId, text: textToSend, replyToId: replyId)
+                            await store.sendMessage(roomId: roomId, text: textToSend, replyToId: replyId, workspace: currentWorkspace)
                             guard currentWorkspace === store.currentWorkspace else { return }
                             draftText = store.draftText(for: roomId)
                         }
                     },
                     onStopGenerating: {
-                        Task { await store.stopGenerating(roomId: roomId) }
+                        guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        Task { await store.stopGenerating(roomId: roomId, workspace: currentWorkspace) }
                     },
                     onStartVoice: {
                         Task { await store.startVoiceCall(roomId: roomId) }
@@ -275,6 +277,16 @@ public struct RoomChatView: View {
             await store.refreshPinnedMessages(roomId: roomId)
             guard currentWorkspace === store.currentWorkspace, !Task.isCancelled else { return }
             applyDebugChatLaunchHooks()
+        }
+        .onChange(of: currentWorkspace?.id) { _, _ in
+            showLeaveConfirm = false
+            replyTarget = nil
+            actionTarget = nil
+            excerptTarget = nil
+            forwardTarget = nil
+            routineTarget = nil
+            saveSnippetTarget = nil
+            htmlPreviewTarget = nil
         }
         .onChange(of: workspace?.id) { _, _ in
             lightboxItem = nil
@@ -702,7 +714,7 @@ public struct RoomChatView: View {
         .buttonStyle(.plain)
     }
 
-    private var activeRunProgressBanner: some View {
+    private func activeRunProgressBanner(workspace: WorkspaceLease?) -> some View {
         let hub = store.hub
         let activeName: String
         if let author = store.streamingMessageByRoom[roomId]?.author {
@@ -722,7 +734,8 @@ public struct RoomChatView: View {
                 .lineLimit(1)
             Spacer(minLength: 4)
             Button {
-                Task { await store.stopGenerating(roomId: roomId) }
+                guard let workspace, workspace === store.currentWorkspace else { return }
+                Task { await store.stopGenerating(roomId: roomId, workspace: workspace) }
             } label: {
                 Text(TownL10n.string("ios_chat_stop_label", language: language))
                     .font(TownTypography.badge.weight(.semibold))
@@ -770,7 +783,7 @@ public struct RoomChatView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var timelineArea: some View {
+    private func timelineArea(workspace: WorkspaceLease?) -> some View {
         let hub = store.hub
         let history = detail.runStatuses.filter {
             $0.roomId == roomId && !$0.isActive && $0.explicitMessageSource != nil
@@ -798,7 +811,7 @@ public struct RoomChatView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
                             if detail.hasMore {
-                                loadEarlierControl(firstMessageId: messages.first?.id, proxy: proxy)
+                                loadEarlierControl(firstMessageId: messages.first?.id, workspace: workspace, proxy: proxy)
                             }
 
                             ForEach(Array(messages.enumerated()), id: \.element.id) { index, msg in
@@ -875,6 +888,7 @@ public struct RoomChatView: View {
                                             quoted: quoted,
                                             showTimestamp: showOwnTimestamp,
                                             justNow: justNow,
+                                            workspace: workspace,
                                             proxy: proxy
                                         )
                                     } else {
@@ -984,16 +998,15 @@ public struct RoomChatView: View {
         }
     }
 
-    private func loadEarlierControl(firstMessageId: String?, proxy: ScrollViewProxy) -> some View {
+    private func loadEarlierControl(firstMessageId: String?, workspace: WorkspaceLease?, proxy: ScrollViewProxy) -> some View {
         let loading = store.isLoadingEarlierByRoom[roomId] == true
         return HStack {
             Spacer()
             Button {
                 let anchorId = firstMessageId
-                guard let workspace = store.currentWorkspace else { return }
+                guard let workspace, workspace === store.currentWorkspace else { return }
                 Task {
-                    guard workspace === store.currentWorkspace else { return }
-                    await store.loadEarlierMessages(roomId: roomId)
+                    await store.loadEarlierMessages(roomId: roomId, workspace: workspace)
                     guard workspace === store.currentWorkspace else { return }
                     if let anchorId {
                         // Keep viewport anchored at the previously topmost message after prepending older history.
@@ -1158,6 +1171,7 @@ public struct RoomChatView: View {
         quoted: MessageDTO?,
         showTimestamp: Bool,
         justNow: String,
+        workspace: WorkspaceLease?,
         proxy: ScrollViewProxy
     ) -> some View {
         let bubbleBg = colors.hubPanel
@@ -1203,10 +1217,9 @@ public struct RoomChatView: View {
 
                 if message.sendFailed {
                     Button {
-                        guard let workspace = store.currentWorkspace else { return }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
                         Task {
-                            guard workspace === store.currentWorkspace else { return }
-                            await store.retryFailedMessage(roomId: roomId, message: message)
+                            await store.retryFailedMessage(roomId: roomId, message: message, workspace: workspace)
                         }
                     } label: {
                         HStack(spacing: 4) {
