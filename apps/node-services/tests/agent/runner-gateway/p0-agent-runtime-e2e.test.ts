@@ -947,10 +947,11 @@ const openP0DaemonHarness = async (options: HarnessOptions) => {
     await rm(root, { recursive: true, force: true });
   });
 
+  // The recursive Pi home creation also creates its parents. Own state first.
+  await mkdir(state, { mode: 0o700 });
   await Promise.all([
     mkdir(path.dirname(binary), { recursive: true }),
     mkdir(path.join(root, "runtime", "bin"), { recursive: true }),
-    mkdir(state, { mode: 0o700 }),
     mkdir(workspace, { mode: 0o700 }),
     mkdir(managedPiDir, { recursive: true, mode: 0o700 }),
     mkdir(path.join(root, ".codex"), { recursive: true, mode: 0o700 }),

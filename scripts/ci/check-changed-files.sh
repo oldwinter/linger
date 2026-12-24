@@ -74,7 +74,9 @@ done < <(list_changed)
 
 # Keep large merge ranges within the Node heap budget by checking files in
 # bounded batches while preserving the same formatter and linter arguments.
-CHECK_FILES_BATCH_SIZE="${CHECK_FILES_BATCH_SIZE:-20}"
+# Reuse TypeScript projects within a batch. Larger batches spanning several
+# apps can exhaust the Node heap, while tiny ones keep rebuilding each project.
+CHECK_FILES_BATCH_SIZE="${CHECK_FILES_BATCH_SIZE:-64}"
 if [[ ! "$CHECK_FILES_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "CHECK_FILES_BATCH_SIZE must be a positive integer" >&2
   exit 2
@@ -89,6 +91,25 @@ if [[ ! "$CHECK_FILES_PRETTIER_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "CHECK_FILES_PRETTIER_BATCH_SIZE must be a positive integer" >&2
   exit 2
 fi
+
+stop_batches() {
+  trap '' INT TERM HUP
+  local pid
+  local -a groups=()
+  # Include a job interrupted between launch and recording $! in the queue.
+  for pid in $(jobs -p); do
+    groups+=("$pid")
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+  if ((${#groups[@]})); then
+    sleep 1
+    for pid in "${groups[@]}"; do
+      kill -KILL -- "-$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    done
+  fi
+  exit "$1"
+}
 
 run_batched_checks() {
   local batch_size=$1
@@ -108,18 +129,26 @@ run_batched_checks() {
   local -a pids=()
   local failed=0
   local offset=0
+  # Give each pnpm invocation its own process group so a signal sent only
+  # to this script reaches both the wrapper and its formatter/linter.
+  set -m
+  trap 'stop_batches 130' INT
+  trap 'stop_batches 143' TERM
+  trap 'stop_batches 129' HUP
   while ((offset < ${#files[@]})); do
     while ((${#pids[@]} >= max_parallel)); do
       if ! wait "${pids[0]}"; then failed=1; fi
       pids=("${pids[@]:1}")
     done
-    "${command[@]}" "${files[@]:offset:batch_size}" &
+    "${command[@]}" "${files[@]:offset:batch_size}" </dev/null &
     pids+=("$!")
     ((offset += batch_size))
   done
   for pid in "${pids[@]}"; do
     if ! wait "$pid"; then failed=1; fi
   done
+  trap - INT TERM HUP
+  set +m
   return "$failed"
 }
 

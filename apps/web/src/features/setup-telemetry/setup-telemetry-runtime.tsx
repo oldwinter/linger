@@ -1,3 +1,5 @@
+import "@/features/desktop-update/desktop-update.css";
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
