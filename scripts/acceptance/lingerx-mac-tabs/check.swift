@@ -7,6 +7,11 @@ enum Stop: Error {
     case failed(String)
 }
 
+enum RetryableAX: Error {
+    case unverified(String)
+    case failed(String)
+}
+
 var interrupted: sig_atomic_t = 0
 for signalNumber in [SIGINT, SIGTERM, SIGHUP] {
     signal(signalNumber) { _ in interrupted = 1 }
@@ -40,8 +45,27 @@ struct Probe {
     let binary: URL
     let root: URL
 
+    let retryableAttributes: Set<String> = [
+        "AXWindows", "AXChildren", "AXValue", "AXFocused",
+    ]
+
+    func ensureChildRunning(_ context: String) throws {
+        guard child.isRunning else {
+            guard child.terminationReason == .exit else {
+                throw Stop.failed(
+                    "\(context) child terminated by \(String(describing: child.terminationReason))"
+                )
+            }
+            guard child.terminationStatus == 2 else {
+                throw Stop.failed("\(context) child exited \(child.terminationStatus)")
+            }
+            throw Stop.unverified("\(context) child exited normally with status 2")
+        }
+    }
+
     func checkOwner(_ pid: pid_t) throws {
         try checkSession()
+        try ensureChildRunning("child identity")
         let app = NSRunningApplication(processIdentifier: child.processIdentifier)
         try requireOwner(
             pid: child.processIdentifier, actual: pid, running: child.isRunning,
@@ -49,19 +73,51 @@ struct Probe {
     }
 
     func validate(_ element: AXUIElement) throws {
+        try checkSession()
+        try ensureChildRunning("AX query")
         var owner: pid_t = 0
-        guard child.isRunning, AXUIElementGetPid(element, &owner) == .success,
+        guard AXUIElementGetPid(element, &owner) == .success,
             owner == child.processIdentifier
         else { throw Stop.unverified("foreign AX object") }
     }
 
     func read(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
-        try validate(element)
-        var value: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(element, key as CFString, &value)
-        guard result == .success || result == .attributeUnsupported || result == .noValue
-        else { throw Stop.unverified("AX read unavailable") }
-        return value
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        let emptyChildrenDeadline = ProcessInfo.processInfo.systemUptime + 0.3
+        while true {
+            try validate(element)
+            var value: CFTypeRef?
+            let result = AXUIElementCopyAttributeValue(element, key as CFString, &value)
+            if result == .success { return value }
+            if result == .apiDisabled {
+                throw Stop.unverified("Accessibility became unavailable")
+            }
+            let transient =
+                result == .cannotComplete || result == .invalidUIElement || result == .noValue
+            if result == .noValue && key == "AXChildren" {
+                if ProcessInfo.processInfo.systemUptime < emptyChildrenDeadline {
+                    Thread.sleep(forTimeInterval: 0.04)
+                    continue
+                }
+                return nil
+            }
+            if retryableAttributes.contains(key) && transient {
+                try checkSession()
+                try ensureChildRunning("AX \(key)")
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    if result == .invalidUIElement {
+                        throw RetryableAX.unverified("AX \(key) element changed")
+                    }
+                    throw Stop.unverified("AX \(key) did not converge")
+                }
+                Thread.sleep(forTimeInterval: 0.04)
+                continue
+            }
+            guard result == .attributeUnsupported || result == .noValue else {
+                throw Stop.unverified("AX \(key) read unavailable")
+            }
+            return value
+        }
     }
 
     func children(_ element: AXUIElement) throws -> [AXUIElement] {
@@ -79,83 +135,148 @@ struct Probe {
         let deadline = ProcessInfo.processInfo.systemUptime + 12
         while !FileManager.default.fileExists(atPath: receipt.path) {
             guard interrupted == 0 else { throw Stop.unverified("interrupted") }
-            guard child.isRunning else {
-                if child.terminationStatus == 2 { throw Stop.unverified("sandbox or focus unavailable") }
-                throw Stop.failed("\(step) child exited before DOM check")
-            }
+            try ensureChildRunning("\(step) receipt")
             guard ProcessInfo.processInfo.systemUptime < deadline else {
-                throw Stop.failed("\(step) timeout")
+                throw Stop.unverified("\(step) timeout waiting for child receipt")
             }
             Thread.sleep(forTimeInterval: 0.025)
         }
-        let pid = pid_t(try String(contentsOf: receipt, encoding: .utf8)) ?? 0
+        let markerValue = try String(contentsOf: receipt, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = pid_t(markerValue) ?? 0
         try checkOwner(pid)
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 1)
-        guard let windows = try read(app, "AXWindows") as? [AXUIElement], windows.count == 1,
-            try name(windows[0]) == root.lastPathComponent,
-            try read(windows[0], "AXMain") as? Bool == true
-        else {
-            throw Stop.unverified("window mismatch")
-        }
+        let axDeadline = ProcessInfo.processInfo.systemUptime + 4
+        while true {
+            do {
+                try checkOwner(pid)
+                let app = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(app, 0.5)
+                guard let windows = try read(app, "AXWindows"),
+                    let windowList = windows as? [AXUIElement], windowList.count == 1,
+                    try name(windowList[0]) == root.lastPathComponent,
+                    try read(windowList[0], "AXMain") as? Bool == true
+                else {
+                    throw RetryableAX.unverified("window mismatch")
+                }
 
-        // Reacquire from this window after each React transition. Reject ambiguity.
-        var queue = [windows[0]]
-        var groups: [AXUIElement] = []
-        var controls: [AXUIElement] = []
-        var visited = 0
-        while let node = queue.popLast() {
-            visited += 1
-            guard visited <= 500 else { throw Stop.unverified("unexpected tree size") }
-            let role = try read(node, "AXRole") as? String
-            if role == "AXTabGroup" {
-                groups.append(node)
-            } else if role == "AXButton", try read(node, "AXDOMIdentifier") as? String == "control" {
-                controls.append(node)
-            } else {
-                queue.append(contentsOf: try children(node))
+                // Reacquire from this window after each React transition. Reject ambiguity.
+                var queue = [windowList[0]]
+                var groups: [AXUIElement] = []
+                var controls: [AXUIElement] = []
+                var visited = 0
+                while let node = queue.popLast() {
+                    visited += 1
+                    guard visited <= 500 else { throw Stop.unverified("unexpected tree size") }
+                    let role = try read(node, "AXRole") as? String
+                    if role == "AXTabGroup" {
+                        groups.append(node)
+                    } else if role == "AXButton",
+                        try read(node, "AXDOMIdentifier") as? String == "control"
+                    {
+                        controls.append(node)
+                    } else {
+                        queue.append(contentsOf: try children(node))
+                    }
+                }
+                guard groups.count == 1, controls.count == 1,
+                    try name(controls[0]) == "Control",
+                    try name(groups[0]) == "Data & Migration"
+                else {
+                    throw RetryableAX.unverified("\(step) control or tab group mismatch")
+                }
+                let tabs = try children(groups[0])
+                guard tabs.count == 2 else {
+                    throw RetryableAX.unverified("expected two tabs")
+                }
+                let names = ["Export", "Import"]
+                for (index, tab) in tabs.enumerated() {
+                    guard try read(tab, "AXRole") as? String == "AXRadioButton",
+                        try name(tab) == names[index]
+                    else {
+                        throw RetryableAX.unverified("\(step) tab identity mismatch")
+                    }
+                    guard try read(tab, "AXValue") as? Int == (index == selected ? 1 : 0),
+                        try read(tab, "AXFocused") as? Bool == (index == focused)
+                    else {
+                        throw RetryableAX.failed("\(step) selection or focus")
+                    }
+                }
+                guard try read(controls[0], "AXFocused") as? Bool == (step == "AXPress-Control")
+                else {
+                    throw RetryableAX.failed("\(step) control focus")
+                }
+                if step == "initial" || step == "restored" {
+                    let target = step == "initial" ? controls[0] : tabs[1]
+                    try validate(target)
+                    guard try read(target, "AXEnabled") as? Bool == true,
+                        AXUIElementPerformAction(target, kAXPressAction as CFString) == .success
+                    else { throw Stop.failed("\(step) AXPress") }
+                }
+                try ensureChildRunning("\(step) acknowledgement")
+                try Data().write(to: receipt.appendingPathExtension("ack"), options: .atomic)
+                let focus = focused.map { names[$0] }
+                    ?? (step == "AXPress-Control" ? "Control" : "outside tabs")
+                print("OK  \(step)  selected=\(names[selected])  focus=\(focus)")
+                return
+            } catch let retry as RetryableAX {
+                try checkSession()
+                try ensureChildRunning("\(step) AX retry")
+                guard interrupted == 0 else { throw Stop.unverified("interrupted") }
+                guard ProcessInfo.processInfo.systemUptime < axDeadline else {
+                    switch retry {
+                    case .unverified(let reason): throw Stop.unverified(reason)
+                    case .failed(let reason): throw Stop.failed(reason)
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.05)
             }
         }
-        guard groups.count == 1, controls.count == 1, try name(controls[0]) == "Control",
-            try name(groups[0]) == "Data & Migration"
-        else {
-            throw Stop.unverified("\(step) control or tab group mismatch")
-        }
-        let tabs = try children(groups[0])
-        guard tabs.count == 2 else { throw Stop.unverified("expected two tabs") }
-        let names = ["Export", "Import"]
-        for (index, tab) in tabs.enumerated() {
-            guard try read(tab, "AXRole") as? String == "AXRadioButton",
-                try name(tab) == names[index]
-            else {
-                throw Stop.unverified("\(step) tab identity mismatch")
-            }
-            guard try read(tab, "AXValue") as? Int == (index == selected ? 1 : 0),
-                try read(tab, "AXFocused") as? Bool == (index == focused)
-            else {
-                throw Stop.failed("\(step) selection or focus")
-            }
-        }
-        guard try read(controls[0], "AXFocused") as? Bool == (step == "AXPress-Control") else {
-            throw Stop.failed("\(step) control focus")
-        }
-        if step == "initial" || step == "restored" {
-            let target = step == "initial" ? controls[0] : tabs[1]
-            try checkOwner(pid)
-            try validate(target)
-            guard try read(target, "AXEnabled") as? Bool == true,
-                AXUIElementPerformAction(target, kAXPressAction as CFString) == .success
-            else { throw Stop.failed("\(step) AXPress") }
-        }
-        try Data().write(to: receipt.appendingPathExtension("ack"))
-        let focus = focused.map { names[$0] } ?? (step == "AXPress-Control" ? "Control" : "outside tabs")
-        print("OK  \(step)  selected=\(names[selected])  focus=\(focus)")
     }
 }
 
 let files = FileManager.default
 let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let apps = source.appendingPathComponent("../../../apps").standardizedFileURL
+
+func descendants(of pid: pid_t) -> [pid_t] {
+    let query = Process()
+    query.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    query.arguments = ["-P", "\(pid)"]
+    let output = Pipe()
+    query.standardOutput = output
+    query.standardError = FileHandle.nullDevice
+    do {
+        try query.run()
+        query.waitUntilExit()
+    } catch {
+        return []
+    }
+    guard query.terminationStatus == 0,
+        let text = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+    else { return [] }
+    let direct = text.split(whereSeparator: { $0.isWhitespace }).compactMap { pid_t($0) }
+    return direct + direct.flatMap { descendants(of: $0) }
+}
+
+func terminateTree(_ child: Process) {
+    let rootPID = child.processIdentifier
+    var tree = descendants(of: rootPID)
+    guard child.isRunning || !tree.isEmpty else {
+        child.waitUntilExit()
+        return
+    }
+    for pid in tree.reversed() { kill(pid, SIGTERM) }
+    if child.isRunning { child.terminate() }
+    for _ in 0..<40 {
+        tree = descendants(of: rootPID)
+        if !child.isRunning && tree.isEmpty { break }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    tree = descendants(of: rootPID)
+    if child.isRunning { kill(rootPID, SIGKILL) }
+    for pid in tree.reversed() { kill(pid, SIGKILL) }
+    child.waitUntilExit()
+}
 
 func run() throws {
     try checkSession()
@@ -220,12 +341,7 @@ func run() throws {
     print("Local GUI + AX trusted  |  Electron \(version)  |  temporary profile")
     try child.run()
     defer {
-        if child.isRunning {
-            child.terminate()
-            for _ in 0..<40 where child.isRunning { Thread.sleep(forTimeInterval: 0.05) }
-            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-        }
-        child.waitUntilExit()
+        terminateTree(child)
     }
     let probe = Probe(child: child, binary: binary, root: root)
     try probe.check("initial", selected: 0)
