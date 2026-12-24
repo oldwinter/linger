@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -118,6 +118,76 @@ function renderMigrationPage(
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("Data & Migration view selection (#2069)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("uses named toggle buttons with a single pressed view on macOS Desktop", async () => {
+    vi.stubGlobal("lingerDesktop", { platform: "darwin" });
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [sampleReleaseAgent],
+    }));
+    const { queryClient } = renderMigrationPage(runtime);
+    expect(
+      await screen.findByTestId("agent-package-export-view"),
+    ).toBeVisible();
+    const group = within(
+      screen.getByRole("group", { name: "Data & Migration" }),
+    );
+    const showExport = group.getByRole("button", {
+      name: "Export",
+      pressed: true,
+    });
+    const showImport = group.getByRole("button", {
+      name: "Import",
+      pressed: false,
+    });
+    expect(screen.queryByRole("tab")).toBeNull();
+
+    showImport.focus();
+    expect(showExport).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(showImport);
+    expect(showImport).toHaveFocus();
+    expect(showImport).toHaveAttribute("aria-pressed", "true");
+    expect(showExport).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("agent-package-import-view")).toBeVisible();
+
+    fireEvent.click(showExport);
+    expect(showExport).toHaveAttribute("aria-pressed", "true");
+    expect(showImport).toHaveAttribute("aria-pressed", "false");
+    expect(
+      await screen.findByTestId("agent-package-export-view"),
+    ).toBeVisible();
+    expect(
+      runtime.server.requests.every((request) => request.method === "GET"),
+    ).toBe(true);
+    queryClient.clear();
+  });
+
+  it.each([undefined, "win32", "linux"])(
+    "keeps the Import deep link selected in the tab list on %s",
+    (platform) => {
+      if (platform) vi.stubGlobal("lingerDesktop", { platform });
+      const { queryClient } = renderMigrationPage(
+        createTestTeamHubRuntime(),
+        "/t/tenant-northstar/settings/data?tab=import",
+      );
+      const tabs = within(
+        screen.getByRole("tablist", { name: "Data & Migration" }),
+      );
+      expect(
+        tabs.getByRole("tab", { name: "Import", selected: true }),
+      ).toBeVisible();
+      expect(
+        tabs.getByRole("tab", { name: "Export", selected: false }),
+      ).toBeVisible();
+      queryClient.clear();
+    },
+  );
 });
 
 describe("AgentPackage cross-device migration regressions (#1074)", () => {

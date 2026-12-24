@@ -1,6 +1,7 @@
 import { Download01Icon, Upload01Icon } from "@hugeicons/core-free-icons";
 import { useParams, useSearchParams } from "react-router";
 
+import { desktopPlatform } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
 import { AgentPackageExportView } from "@/features/agents/package/agent-package-export-view";
 import { AgentPackageImportView } from "@/features/agents/package/agent-package-import-view";
@@ -28,6 +29,10 @@ export function DataMigrationSettingsPage() {
   const activeTab: DataMigrationTab =
     tabParam === "import" ? "import" : "export";
   const initialAgentId = searchParams.get("agentId")?.trim() || undefined;
+  // On macOS, Electron exposes an inactive tab's AXValue as writable and
+  // setting it can crash the main process (electron/electron#56395).
+  // Toggle buttons expose the current view as read-only and support AXPress.
+  const useToggleButtons = desktopPlatform() === "darwin";
 
   function selectTab(next: DataMigrationTab) {
     if (next === activeTab) return;
@@ -47,7 +52,7 @@ export function DataMigrationSettingsPage() {
       <div
         aria-label={t(m.pageTitle)}
         className="inline-flex w-fit items-center gap-0.5 rounded-lg bg-muted p-[3px]"
-        role="tablist"
+        role={useToggleButtons ? "group" : "tablist"}
       >
         {(
           [
@@ -58,7 +63,8 @@ export function DataMigrationSettingsPage() {
           const active = activeTab === id;
           return (
             <button
-              aria-selected={active}
+              aria-pressed={useToggleButtons ? active : undefined}
+              aria-selected={useToggleButtons ? undefined : active}
               className={cn(
                 "inline-flex min-h-8 items-center gap-1.5 whitespace-nowrap rounded-md px-3.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                 active
@@ -68,7 +74,7 @@ export function DataMigrationSettingsPage() {
               data-testid={`data-migration-tab-${id}`}
               key={id}
               onClick={() => selectTab(id)}
-              role="tab"
+              role={useToggleButtons ? undefined : "tab"}
               type="button"
             >
               <Icon icon={icon} size={14} />
