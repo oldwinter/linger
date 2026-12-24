@@ -7,11 +7,13 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 type localDiagnosticHandler struct {
@@ -27,6 +29,11 @@ var diagnosticBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;]+`)
 var diagnosticCredential = regexp.MustCompile(`(?i)((?:token|api[_-]?key|password|secret|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}]+`)
 
 func localDiagnosticLogger(directory string, spec OperationSpec, environment map[string]string) *slog.Logger {
+	if runtime.GOOS == "darwin" && spec.Provider == "codex" {
+		if scope := workspace.CodexSweepScopePath(directory, spec.AgentID, spec.ScopeID); scope != "" {
+			directory = scope
+		}
+	}
 	handler := &localDiagnosticHandler{path: filepath.Join(directory, "runner-diagnostics.log"), mu: &sync.Mutex{}}
 	for key, value := range environment {
 		if diagnosticSecretKey.MatchString(key) && len(value) >= 4 {

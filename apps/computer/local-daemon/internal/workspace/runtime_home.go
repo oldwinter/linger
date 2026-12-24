@@ -62,6 +62,7 @@ var (
 type runtimeHomeState struct {
 	evicting bool
 	done     chan struct{}
+	sweep    *codexSweepClaim
 }
 
 type residentHomeLease struct {
@@ -130,6 +131,12 @@ func PrepareCodexRuntimeHomeForWorkingDir(ctx context.Context, root, sharedHome 
 	home, err := claimRuntimeHome(root, identity)
 	if err != nil {
 		return nil, err
+	}
+	if runtime.GOOS == "darwin" && readOnlySweep {
+		if err := home.prepareCodexSweep(identity, logger); err != nil {
+			_ = home.Close()
+			return nil, fmt.Errorf("prepare Codex sweep home: %w", err)
+		}
 	}
 	projection, err := PrepareCodexHome(home.Path, CodexHomeOptions{
 		SharedHome: sharedHome, UserHome: userHome, CodexVersion: codexVersion,

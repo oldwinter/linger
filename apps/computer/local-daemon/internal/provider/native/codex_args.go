@@ -101,6 +101,10 @@ func codexExecutionArgs(profile Profile, spec RunSpec, home string, logger *slog
 		args = append(args, "--config", `web_search="disabled"`)
 	}
 	if spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep {
+		if profile.SandboxPolicy != nil && profile.SandboxPolicy.HasSweepInstallationID() {
+			// Keep SQLite in the existing process lease, after user overrides.
+			args = append(args, "--config", fmt.Sprintf("sqlite_home=%q", profile.Env["TMPDIR"]))
+		}
 		// Enforce read-only sandbox after every user override during Look Around sweeps.
 		args = append(args, "--config", `sandbox_mode="read-only"`)
 	}

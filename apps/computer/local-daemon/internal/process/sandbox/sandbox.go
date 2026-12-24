@@ -159,8 +159,8 @@ type Capabilities struct {
 
 // Policy defines filesystem boundaries enforced on a sandboxed child process.
 type Policy struct {
-	// ReadOnlySweep restricts all filesystem writes globally to WritablePaths
-	// (typically only OperationTemp), leaving Workspace and managed config read-only.
+	// ReadOnlySweep restricts filesystem writes to WritablePaths (normally
+	// OperationTemp) and any private installationID data grant on macOS.
 	ReadOnlySweep bool
 	// ReadOnlyPaths are directories or files the child may read (and execute)
 	// but must never modify, unlink, rename, or chmod (e.g., CODEX_HOME,
@@ -180,6 +180,9 @@ type Policy struct {
 	// Daemon desktop-bridge.sock) that sandboxed child processes must never
 	// connect to, bind, read, or write.
 	DeniedUnixSockets []string
+	// Only a daemon-created, operation-private Codex sweep file can opt in.
+	// Never deserialize a grant from a helper invocation.
+	installationID *sweepInstallationID
 	// AllowNetworkOutbound preserves the existing Runtime capability to reach
 	// model endpoints and local proxies. Unix socket paths remain denied below.
 	AllowNetworkOutbound bool
@@ -363,8 +366,8 @@ func StandardPolicy(hostHome, workspaceDir, operationTemp string, managedReadOnl
 }
 
 // ReadOnlySweepPolicy constructs a strict read_only_sweep sandbox Policy where
-// writes are permitted only inside operationTemp, workspaceDir and managed
-// config/hook directories are read-only, and host credential paths are denied.
+// only operationTemp is writable by default. The workspace and managed
+// config/hook directories are read-only, and host credentials are denied.
 func ReadOnlySweepPolicy(hostHome, workspaceDir, operationTemp string, managedReadOnlyDirs ...string) Policy {
 	readOnly := make([]string, 0, len(managedReadOnlyDirs)+1)
 	if strings.TrimSpace(workspaceDir) != "" {
@@ -415,6 +418,9 @@ func (p Policy) Validate() error {
 	}
 	if err := checkList("denied_unix_sockets", p.DeniedUnixSockets); err != nil {
 		return err
+	}
+	if p.installationID != nil {
+		return p.installationID.validate(p)
 	}
 	return nil
 }

@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 const (
@@ -24,6 +28,23 @@ type codexRuntime struct{ profile Profile }
 
 func newCodexRuntime(profile Profile) Runtime { return &codexRuntime{profile: profile} }
 
+func codexSweepProfile(profile Profile, spec RunSpec) (Profile, error) {
+	home, temp := profile.Env["CODEX_HOME"], profile.Env["TMPDIR"]
+	if profile.SandboxPolicy == nil || !profile.SandboxPolicy.ReadOnlySweep ||
+		spec.CodexPermissionHook == nil || !spec.CodexPermissionHook.ReadOnlySweep || spec.PrepareOnly || spec.ResumeID != "" ||
+		!profile.SandboxApplyOptions.RequireEnforcement || profile.RetainProcessTemp == nil ||
+		profile.ContextKey == "" || home != spec.RuntimeHome || !filepath.IsAbs(profile.TempBase) ||
+		!isTransientOperationTempPath(temp, profile.TempBase) || workspace.CodexSweepScopePath(home, profile.AgentID, profile.ContextKey) == "" {
+		return Profile{}, errors.New("Codex sweep requires a managed read-only home and Operation temp")
+	}
+	policy, err := profile.SandboxPolicy.WithCodexSweepInstallationID(home, temp)
+	if err != nil {
+		return Profile{}, err
+	}
+	profile.SandboxPolicy = &policy
+	return profile, nil
+}
+
 // codexAttempt is one attempt's event stream and outcome.
 type codexAttempt struct {
 	op      *codexOperation
@@ -33,6 +54,14 @@ type codexAttempt struct {
 // Start acquires a process synchronously and runs the Operation in the
 // background. At most one retry follows a retry-safe initialize timeout.
 func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Run, error) {
+	managedSweep := spec.RuntimeHome != "" && spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep
+	if runtime.GOOS == "darwin" && (managedSweep || r.profile.SandboxPolicy != nil && r.profile.SandboxPolicy.ReadOnlySweep) {
+		profile, err := codexSweepProfile(r.profile, spec)
+		if err != nil {
+			return nil, err
+		}
+		r = &codexRuntime{profile: profile}
+	}
 	spec.MCPServers = mcpNamespace(spec.MCPServers)
 	if spec.providerPrepare() {
 		if run, ok := r.compatiblePrepared(spec); ok {
@@ -290,7 +319,7 @@ func (op *codexOperation) finish(ctx context.Context, failure codexFailure) Outc
 			// Codex accepted a steer it never showed; another turn on this
 			// process could still apply it after the caller ran it again.
 			op.logger.Info("codex resident not parked", "reason", "steer_not_applied")
-		} else {
+		} else if !proc.readOnlySweep || runtime.GOOS != "darwin" {
 			parked = codexResidents.park(proc, op.fence, prestart, op.logger, op.spec.Readiness)
 		}
 		out.Parked = parked && prestart

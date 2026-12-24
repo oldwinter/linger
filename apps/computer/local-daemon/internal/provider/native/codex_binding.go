@@ -279,6 +279,7 @@ func (op *codexOperation) openThread(ctx context.Context, expectedProvider strin
 		method = "thread/resume"
 	}
 	baseInstructions, developerInstructions := codexEffectiveInstructions(spec)
+	ephemeral := runtime.GOOS == "darwin" && op.proc.readOnlySweep && method == "thread/start"
 	params := map[string]any{
 		"cwd":                   spec.Dir,
 		"baseInstructions":      codexOptional(baseInstructions),
@@ -296,7 +297,13 @@ func (op *codexOperation) openThread(ctx context.Context, expectedProvider strin
 			params["developerInstructions"] = codexJoinSections(guide, runToolInstructions)
 		}
 		params["experimentalRawEvents"] = false
-		params["persistExtendedHistory"] = true
+		if ephemeral {
+			// A one-shot sweep has no session to persist. The thread store
+			// otherwise tries to create a rollout in the sealed projection.
+			params["ephemeral"] = true
+		} else {
+			params["persistExtendedHistory"] = true
+		}
 		if spec.PrepareOnly {
 			params["historyMode"] = "legacy"
 		}
@@ -402,7 +409,8 @@ func (op *codexOperation) openThread(ctx context.Context, expectedProvider strin
 	op.proc.threadID, op.proc.threadModel = thread.Thread.ID, thread.Model
 	op.proc.preparedThread = method == "thread/start" && spec.PrepareOnly
 	op.proc.mu.Unlock()
-	if method != "thread/start" {
+	// Ephemeral threads reject metadata updates, including thread/name/set.
+	if method != "thread/start" || ephemeral {
 		return nil
 	}
 	op.mu.Lock()
