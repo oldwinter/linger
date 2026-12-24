@@ -1,521 +1,16 @@
-Chromium 149.0.7827.55 / zh-light / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
-Accessibility.getFullAXTree · Local Mirror list · synthetic data
-All buttons (11 distinct names from 197)
-  button README.md
-  button profile/RULES.md
-  button profile/USER_PROFILE.md
-  button profile/style-profile.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-Filter by helper
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-Filter to one helper folder
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-Clear and reverse · matching memory buttons
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-Chromium 149.0.7827.55 / zh-dark / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
-Accessibility.getFullAXTree · Local Mirror list · synthetic data
-All buttons (11 distinct names from 197)
-  button README.md
-  button profile/RULES.md
-  button profile/USER_PROFILE.md
-  button profile/style-profile.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button look_around.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-Filter by helper
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-Filter to one helper folder
-  button MEMORY.md
-  button SOUL.md
-  button mcps.yaml
-  button routines.yaml
-  button connectors.yaml
-  button look_around.yaml
-  button journal/2026-12.md
-Clear and reverse · matching memory buttons
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
-  button MEMORY.md
+Local Mirror / #2102 / synthetic data only / Chromium 149.0.7827.55
+Before e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+After 50ec16e2349a6cdca5073cac6318e26877f3176f
+Both runs used the same isolated in-memory client. Accessibility.getFullAXTree button nodes were matched to the file pane by backend DOM node ID. Focus and aria-current were checked after Tab and Enter. Preview text and paths are synthetic.
+The earlier tooltips exposed a synthetic relative path as an AX description. The revised buttons have no AX description. Only the active file has aria-current. The screenshots show the second selection.
+Filtered dark pairs match pixel for pixel. Both filtered light pairs differ by one RGB level on 16 panel-edge pixels (x 599–638, y 313–314). The unfiltered six-file views also show a changed heading for the unnamed helper.
+These are browser measurements. VoiceOver and the packaged client still need verification.
+
+before
 Chromium 149.0.7827.55 / en-light / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
+AX role=button / name=MEMORY.md / description=agents/spring/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=Spring trip · Garden tour
+AX role=button / name=MEMORY.md / description=agents/summer/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=Summer trip · Lakeside walk
 All buttons (11 distinct names from 197)
   button README.md
   button profile/RULES.md
@@ -772,8 +267,798 @@ Clear and reverse · matching memory buttons
   button MEMORY.md
   button MEMORY.md
   button MEMORY.md
+
+after
+Chromium 149.0.7827.55 / en-light / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Accessibility.getFullAXTree · Local Mirror list · synthetic data
+AX role=button / name=MEMORY.md · Travel List (1) / description=(none) / focused=true / DOM aria-current=true / preview=Spring trip · Garden tour
+AX role=button / name=MEMORY.md · Travel List (2) / description=(none) / focused=true / DOM aria-current=true / preview=Summer trip · Lakeside walk
+All buttons (197 distinct names from 197)
+  button README.md · Profile & Rules
+  button profile/RULES.md · Profile & Rules
+  button profile/USER_PROFILE.md · Profile & Rules
+  button profile/style-profile.md · Profile & Rules
+  button MEMORY.md · Garden Notes
+  button SOUL.md · Garden Notes
+  button mcps.yaml · Garden Notes
+  button routines.yaml · Garden Notes
+  button connectors.yaml · Garden Notes
+  button look_around.yaml · Garden Notes
+  button journal/2026-12.md · Garden Notes
+  button MEMORY.md · Travel List (1)
+  button SOUL.md · Travel List (1)
+  button mcps.yaml · Travel List (1)
+  button routines.yaml · Travel List (1)
+  button connectors.yaml · Travel List (1)
+  button look_around.yaml · Travel List (1)
+  button journal/2026-12.md · Travel List (1)
+  button MEMORY.md · Travel List (2)
+  button SOUL.md · Travel List (2)
+  button mcps.yaml · Travel List (2)
+  button routines.yaml · Travel List (2)
+  button connectors.yaml · Travel List (2)
+  button look_around.yaml · Travel List (2)
+  button journal/2026-12.md · Travel List (2)
+  button MEMORY.md · Helpers & Agents (1)
+  button SOUL.md · Helpers & Agents (1)
+  button mcps.yaml · Helpers & Agents (1)
+  button routines.yaml · Helpers & Agents (1)
+  button connectors.yaml · Helpers & Agents (1)
+  button look_around.yaml · Helpers & Agents (1)
+  button MEMORY.md · Sample 4
+  button SOUL.md · Sample 4
+  button mcps.yaml · Sample 4
+  button routines.yaml · Sample 4
+  button connectors.yaml · Sample 4
+  button look_around.yaml · Sample 4
+  button MEMORY.md · Sample 5
+  button SOUL.md · Sample 5
+  button mcps.yaml · Sample 5
+  button routines.yaml · Sample 5
+  button connectors.yaml · Sample 5
+  button look_around.yaml · Sample 5
+  button MEMORY.md · Sample 6
+  button SOUL.md · Sample 6
+  button mcps.yaml · Sample 6
+  button routines.yaml · Sample 6
+  button connectors.yaml · Sample 6
+  button look_around.yaml · Sample 6
+  button MEMORY.md · Sample 7
+  button SOUL.md · Sample 7
+  button mcps.yaml · Sample 7
+  button routines.yaml · Sample 7
+  button connectors.yaml · Sample 7
+  button look_around.yaml · Sample 7
+  button MEMORY.md · Sample 8
+  button SOUL.md · Sample 8
+  button mcps.yaml · Sample 8
+  button routines.yaml · Sample 8
+  button connectors.yaml · Sample 8
+  button look_around.yaml · Sample 8
+  button MEMORY.md · Sample 9
+  button SOUL.md · Sample 9
+  button mcps.yaml · Sample 9
+  button routines.yaml · Sample 9
+  button connectors.yaml · Sample 9
+  button look_around.yaml · Sample 9
+  button MEMORY.md · Sample 10
+  button SOUL.md · Sample 10
+  button mcps.yaml · Sample 10
+  button routines.yaml · Sample 10
+  button connectors.yaml · Sample 10
+  button look_around.yaml · Sample 10
+  button MEMORY.md · Sample 11
+  button SOUL.md · Sample 11
+  button mcps.yaml · Sample 11
+  button routines.yaml · Sample 11
+  button connectors.yaml · Sample 11
+  button look_around.yaml · Sample 11
+  button MEMORY.md · Sample 12
+  button SOUL.md · Sample 12
+  button mcps.yaml · Sample 12
+  button routines.yaml · Sample 12
+  button connectors.yaml · Sample 12
+  button look_around.yaml · Sample 12
+  button MEMORY.md · Sample 13
+  button SOUL.md · Sample 13
+  button mcps.yaml · Sample 13
+  button routines.yaml · Sample 13
+  button connectors.yaml · Sample 13
+  button look_around.yaml · Sample 13
+  button MEMORY.md · Sample 14
+  button SOUL.md · Sample 14
+  button mcps.yaml · Sample 14
+  button routines.yaml · Sample 14
+  button connectors.yaml · Sample 14
+  button look_around.yaml · Sample 14
+  button MEMORY.md · Sample 15
+  button SOUL.md · Sample 15
+  button mcps.yaml · Sample 15
+  button routines.yaml · Sample 15
+  button connectors.yaml · Sample 15
+  button look_around.yaml · Sample 15
+  button MEMORY.md · Sample 16
+  button SOUL.md · Sample 16
+  button mcps.yaml · Sample 16
+  button routines.yaml · Sample 16
+  button connectors.yaml · Sample 16
+  button look_around.yaml · Sample 16
+  button MEMORY.md · Sample 17
+  button SOUL.md · Sample 17
+  button mcps.yaml · Sample 17
+  button routines.yaml · Sample 17
+  button connectors.yaml · Sample 17
+  button look_around.yaml · Sample 17
+  button MEMORY.md · Sample 18
+  button SOUL.md · Sample 18
+  button mcps.yaml · Sample 18
+  button routines.yaml · Sample 18
+  button connectors.yaml · Sample 18
+  button look_around.yaml · Sample 18
+  button MEMORY.md · Sample 19
+  button SOUL.md · Sample 19
+  button mcps.yaml · Sample 19
+  button routines.yaml · Sample 19
+  button connectors.yaml · Sample 19
+  button look_around.yaml · Sample 19
+  button MEMORY.md · Sample 20
+  button SOUL.md · Sample 20
+  button mcps.yaml · Sample 20
+  button routines.yaml · Sample 20
+  button connectors.yaml · Sample 20
+  button look_around.yaml · Sample 20
+  button MEMORY.md · Sample 21
+  button SOUL.md · Sample 21
+  button mcps.yaml · Sample 21
+  button routines.yaml · Sample 21
+  button connectors.yaml · Sample 21
+  button look_around.yaml · Sample 21
+  button MEMORY.md · Sample 22
+  button SOUL.md · Sample 22
+  button mcps.yaml · Sample 22
+  button routines.yaml · Sample 22
+  button connectors.yaml · Sample 22
+  button look_around.yaml · Sample 22
+  button MEMORY.md · Sample 23
+  button SOUL.md · Sample 23
+  button mcps.yaml · Sample 23
+  button routines.yaml · Sample 23
+  button connectors.yaml · Sample 23
+  button look_around.yaml · Sample 23
+  button MEMORY.md · Sample 24
+  button SOUL.md · Sample 24
+  button mcps.yaml · Sample 24
+  button routines.yaml · Sample 24
+  button connectors.yaml · Sample 24
+  button look_around.yaml · Sample 24
+  button MEMORY.md · Sample 25
+  button SOUL.md · Sample 25
+  button mcps.yaml · Sample 25
+  button routines.yaml · Sample 25
+  button connectors.yaml · Sample 25
+  button look_around.yaml · Sample 25
+  button MEMORY.md · Sample 26
+  button SOUL.md · Sample 26
+  button mcps.yaml · Sample 26
+  button routines.yaml · Sample 26
+  button connectors.yaml · Sample 26
+  button look_around.yaml · Sample 26
+  button MEMORY.md · Sample 27
+  button SOUL.md · Sample 27
+  button mcps.yaml · Sample 27
+  button routines.yaml · Sample 27
+  button connectors.yaml · Sample 27
+  button look_around.yaml · Sample 27
+  button MEMORY.md · Sample 28
+  button SOUL.md · Sample 28
+  button mcps.yaml · Sample 28
+  button routines.yaml · Sample 28
+  button look_around.yaml · Sample 28
+  button MEMORY.md · Sample 29
+  button SOUL.md · Sample 29
+  button mcps.yaml · Sample 29
+  button routines.yaml · Sample 29
+  button look_around.yaml · Sample 29
+  button MEMORY.md · Sample 30
+  button SOUL.md · Sample 30
+  button mcps.yaml · Sample 30
+  button MEMORY.md · Sample 31
+  button SOUL.md · Sample 31
+  button mcps.yaml · Sample 31
+  button MEMORY.md · Sample 32
+  button SOUL.md · Sample 32
+  button mcps.yaml · Sample 32
+  button MEMORY.md · Sample 33
+  button SOUL.md · Sample 33
+  button mcps.yaml · Sample 33
+Filter by helper
+  button MEMORY.md · Travel List (1)
+  button SOUL.md · Travel List (1)
+  button mcps.yaml · Travel List (1)
+  button routines.yaml · Travel List (1)
+  button connectors.yaml · Travel List (1)
+  button look_around.yaml · Travel List (1)
+  button journal/2026-12.md · Travel List (1)
+  button MEMORY.md · Travel List (2)
+  button SOUL.md · Travel List (2)
+  button mcps.yaml · Travel List (2)
+  button routines.yaml · Travel List (2)
+  button connectors.yaml · Travel List (2)
+  button look_around.yaml · Travel List (2)
+  button journal/2026-12.md · Travel List (2)
+Filter to one helper folder
+  button MEMORY.md · Travel List (2)
+  button SOUL.md · Travel List (2)
+  button mcps.yaml · Travel List (2)
+  button routines.yaml · Travel List (2)
+  button connectors.yaml · Travel List (2)
+  button look_around.yaml · Travel List (2)
+  button journal/2026-12.md · Travel List (2)
+Clear and reverse · matching memory buttons
+  button MEMORY.md · Sample 33
+  button MEMORY.md · Sample 32
+  button MEMORY.md · Sample 31
+  button MEMORY.md · Sample 30
+  button MEMORY.md · Sample 29
+  button MEMORY.md · Sample 28
+  button MEMORY.md · Sample 27
+  button MEMORY.md · Sample 26
+  button MEMORY.md · Sample 25
+  button MEMORY.md · Sample 24
+  button MEMORY.md · Sample 23
+  button MEMORY.md · Sample 22
+  button MEMORY.md · Sample 21
+  button MEMORY.md · Sample 20
+  button MEMORY.md · Sample 19
+  button MEMORY.md · Sample 18
+  button MEMORY.md · Sample 17
+  button MEMORY.md · Sample 16
+  button MEMORY.md · Sample 15
+  button MEMORY.md · Sample 14
+  button MEMORY.md · Sample 13
+  button MEMORY.md · Sample 12
+  button MEMORY.md · Sample 11
+  button MEMORY.md · Sample 10
+  button MEMORY.md · Sample 9
+  button MEMORY.md · Sample 8
+  button MEMORY.md · Sample 7
+  button MEMORY.md · Sample 6
+  button MEMORY.md · Sample 5
+  button MEMORY.md · Sample 4
+  button MEMORY.md · Helpers & Agents (1)
+  button MEMORY.md · Travel List (2)
+  button MEMORY.md · Travel List (1)
+  button MEMORY.md · Garden Notes
+
+before
+Chromium 149.0.7827.55 / zh-light / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Accessibility.getFullAXTree · Local Mirror list · synthetic data
+AX role=button / name=MEMORY.md / description=agents/spring/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=春日行程 · 赏花
+AX role=button / name=MEMORY.md / description=agents/summer/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=夏日行程 · 湖畔散步
+All buttons (11 distinct names from 197)
+  button README.md
+  button profile/RULES.md
+  button profile/USER_PROFILE.md
+  button profile/style-profile.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+Filter by helper
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+Filter to one helper folder
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+Clear and reverse · matching memory buttons
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+
+after
+Chromium 149.0.7827.55 / zh-light / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Accessibility.getFullAXTree · Local Mirror list · synthetic data
+AX role=button / name=MEMORY.md · 旅行清单 (1) / description=(none) / focused=true / DOM aria-current=true / preview=春日行程 · 赏花
+AX role=button / name=MEMORY.md · 旅行清单 (2) / description=(none) / focused=true / DOM aria-current=true / preview=夏日行程 · 湖畔散步
+All buttons (197 distinct names from 197)
+  button README.md · 个人画像与规则
+  button profile/RULES.md · 个人画像与规则
+  button profile/USER_PROFILE.md · 个人画像与规则
+  button profile/style-profile.md · 个人画像与规则
+  button MEMORY.md · 花园笔记
+  button SOUL.md · 花园笔记
+  button mcps.yaml · 花园笔记
+  button routines.yaml · 花园笔记
+  button connectors.yaml · 花园笔记
+  button look_around.yaml · 花园笔记
+  button journal/2026-12.md · 花园笔记
+  button MEMORY.md · 旅行清单 (1)
+  button SOUL.md · 旅行清单 (1)
+  button mcps.yaml · 旅行清单 (1)
+  button routines.yaml · 旅行清单 (1)
+  button connectors.yaml · 旅行清单 (1)
+  button look_around.yaml · 旅行清单 (1)
+  button journal/2026-12.md · 旅行清单 (1)
+  button MEMORY.md · 旅行清单 (2)
+  button SOUL.md · 旅行清单 (2)
+  button mcps.yaml · 旅行清单 (2)
+  button routines.yaml · 旅行清单 (2)
+  button connectors.yaml · 旅行清单 (2)
+  button look_around.yaml · 旅行清单 (2)
+  button journal/2026-12.md · 旅行清单 (2)
+  button MEMORY.md · 助手与 Agent (1)
+  button SOUL.md · 助手与 Agent (1)
+  button mcps.yaml · 助手与 Agent (1)
+  button routines.yaml · 助手与 Agent (1)
+  button connectors.yaml · 助手与 Agent (1)
+  button look_around.yaml · 助手与 Agent (1)
+  button MEMORY.md · 样本 4
+  button SOUL.md · 样本 4
+  button mcps.yaml · 样本 4
+  button routines.yaml · 样本 4
+  button connectors.yaml · 样本 4
+  button look_around.yaml · 样本 4
+  button MEMORY.md · 样本 5
+  button SOUL.md · 样本 5
+  button mcps.yaml · 样本 5
+  button routines.yaml · 样本 5
+  button connectors.yaml · 样本 5
+  button look_around.yaml · 样本 5
+  button MEMORY.md · 样本 6
+  button SOUL.md · 样本 6
+  button mcps.yaml · 样本 6
+  button routines.yaml · 样本 6
+  button connectors.yaml · 样本 6
+  button look_around.yaml · 样本 6
+  button MEMORY.md · 样本 7
+  button SOUL.md · 样本 7
+  button mcps.yaml · 样本 7
+  button routines.yaml · 样本 7
+  button connectors.yaml · 样本 7
+  button look_around.yaml · 样本 7
+  button MEMORY.md · 样本 8
+  button SOUL.md · 样本 8
+  button mcps.yaml · 样本 8
+  button routines.yaml · 样本 8
+  button connectors.yaml · 样本 8
+  button look_around.yaml · 样本 8
+  button MEMORY.md · 样本 9
+  button SOUL.md · 样本 9
+  button mcps.yaml · 样本 9
+  button routines.yaml · 样本 9
+  button connectors.yaml · 样本 9
+  button look_around.yaml · 样本 9
+  button MEMORY.md · 样本 10
+  button SOUL.md · 样本 10
+  button mcps.yaml · 样本 10
+  button routines.yaml · 样本 10
+  button connectors.yaml · 样本 10
+  button look_around.yaml · 样本 10
+  button MEMORY.md · 样本 11
+  button SOUL.md · 样本 11
+  button mcps.yaml · 样本 11
+  button routines.yaml · 样本 11
+  button connectors.yaml · 样本 11
+  button look_around.yaml · 样本 11
+  button MEMORY.md · 样本 12
+  button SOUL.md · 样本 12
+  button mcps.yaml · 样本 12
+  button routines.yaml · 样本 12
+  button connectors.yaml · 样本 12
+  button look_around.yaml · 样本 12
+  button MEMORY.md · 样本 13
+  button SOUL.md · 样本 13
+  button mcps.yaml · 样本 13
+  button routines.yaml · 样本 13
+  button connectors.yaml · 样本 13
+  button look_around.yaml · 样本 13
+  button MEMORY.md · 样本 14
+  button SOUL.md · 样本 14
+  button mcps.yaml · 样本 14
+  button routines.yaml · 样本 14
+  button connectors.yaml · 样本 14
+  button look_around.yaml · 样本 14
+  button MEMORY.md · 样本 15
+  button SOUL.md · 样本 15
+  button mcps.yaml · 样本 15
+  button routines.yaml · 样本 15
+  button connectors.yaml · 样本 15
+  button look_around.yaml · 样本 15
+  button MEMORY.md · 样本 16
+  button SOUL.md · 样本 16
+  button mcps.yaml · 样本 16
+  button routines.yaml · 样本 16
+  button connectors.yaml · 样本 16
+  button look_around.yaml · 样本 16
+  button MEMORY.md · 样本 17
+  button SOUL.md · 样本 17
+  button mcps.yaml · 样本 17
+  button routines.yaml · 样本 17
+  button connectors.yaml · 样本 17
+  button look_around.yaml · 样本 17
+  button MEMORY.md · 样本 18
+  button SOUL.md · 样本 18
+  button mcps.yaml · 样本 18
+  button routines.yaml · 样本 18
+  button connectors.yaml · 样本 18
+  button look_around.yaml · 样本 18
+  button MEMORY.md · 样本 19
+  button SOUL.md · 样本 19
+  button mcps.yaml · 样本 19
+  button routines.yaml · 样本 19
+  button connectors.yaml · 样本 19
+  button look_around.yaml · 样本 19
+  button MEMORY.md · 样本 20
+  button SOUL.md · 样本 20
+  button mcps.yaml · 样本 20
+  button routines.yaml · 样本 20
+  button connectors.yaml · 样本 20
+  button look_around.yaml · 样本 20
+  button MEMORY.md · 样本 21
+  button SOUL.md · 样本 21
+  button mcps.yaml · 样本 21
+  button routines.yaml · 样本 21
+  button connectors.yaml · 样本 21
+  button look_around.yaml · 样本 21
+  button MEMORY.md · 样本 22
+  button SOUL.md · 样本 22
+  button mcps.yaml · 样本 22
+  button routines.yaml · 样本 22
+  button connectors.yaml · 样本 22
+  button look_around.yaml · 样本 22
+  button MEMORY.md · 样本 23
+  button SOUL.md · 样本 23
+  button mcps.yaml · 样本 23
+  button routines.yaml · 样本 23
+  button connectors.yaml · 样本 23
+  button look_around.yaml · 样本 23
+  button MEMORY.md · 样本 24
+  button SOUL.md · 样本 24
+  button mcps.yaml · 样本 24
+  button routines.yaml · 样本 24
+  button connectors.yaml · 样本 24
+  button look_around.yaml · 样本 24
+  button MEMORY.md · 样本 25
+  button SOUL.md · 样本 25
+  button mcps.yaml · 样本 25
+  button routines.yaml · 样本 25
+  button connectors.yaml · 样本 25
+  button look_around.yaml · 样本 25
+  button MEMORY.md · 样本 26
+  button SOUL.md · 样本 26
+  button mcps.yaml · 样本 26
+  button routines.yaml · 样本 26
+  button connectors.yaml · 样本 26
+  button look_around.yaml · 样本 26
+  button MEMORY.md · 样本 27
+  button SOUL.md · 样本 27
+  button mcps.yaml · 样本 27
+  button routines.yaml · 样本 27
+  button connectors.yaml · 样本 27
+  button look_around.yaml · 样本 27
+  button MEMORY.md · 样本 28
+  button SOUL.md · 样本 28
+  button mcps.yaml · 样本 28
+  button routines.yaml · 样本 28
+  button look_around.yaml · 样本 28
+  button MEMORY.md · 样本 29
+  button SOUL.md · 样本 29
+  button mcps.yaml · 样本 29
+  button routines.yaml · 样本 29
+  button look_around.yaml · 样本 29
+  button MEMORY.md · 样本 30
+  button SOUL.md · 样本 30
+  button mcps.yaml · 样本 30
+  button MEMORY.md · 样本 31
+  button SOUL.md · 样本 31
+  button mcps.yaml · 样本 31
+  button MEMORY.md · 样本 32
+  button SOUL.md · 样本 32
+  button mcps.yaml · 样本 32
+  button MEMORY.md · 样本 33
+  button SOUL.md · 样本 33
+  button mcps.yaml · 样本 33
+Filter by helper
+  button MEMORY.md · 旅行清单 (1)
+  button SOUL.md · 旅行清单 (1)
+  button mcps.yaml · 旅行清单 (1)
+  button routines.yaml · 旅行清单 (1)
+  button connectors.yaml · 旅行清单 (1)
+  button look_around.yaml · 旅行清单 (1)
+  button journal/2026-12.md · 旅行清单 (1)
+  button MEMORY.md · 旅行清单 (2)
+  button SOUL.md · 旅行清单 (2)
+  button mcps.yaml · 旅行清单 (2)
+  button routines.yaml · 旅行清单 (2)
+  button connectors.yaml · 旅行清单 (2)
+  button look_around.yaml · 旅行清单 (2)
+  button journal/2026-12.md · 旅行清单 (2)
+Filter to one helper folder
+  button MEMORY.md · 旅行清单 (2)
+  button SOUL.md · 旅行清单 (2)
+  button mcps.yaml · 旅行清单 (2)
+  button routines.yaml · 旅行清单 (2)
+  button connectors.yaml · 旅行清单 (2)
+  button look_around.yaml · 旅行清单 (2)
+  button journal/2026-12.md · 旅行清单 (2)
+Clear and reverse · matching memory buttons
+  button MEMORY.md · 样本 33
+  button MEMORY.md · 样本 32
+  button MEMORY.md · 样本 31
+  button MEMORY.md · 样本 30
+  button MEMORY.md · 样本 29
+  button MEMORY.md · 样本 28
+  button MEMORY.md · 样本 27
+  button MEMORY.md · 样本 26
+  button MEMORY.md · 样本 25
+  button MEMORY.md · 样本 24
+  button MEMORY.md · 样本 23
+  button MEMORY.md · 样本 22
+  button MEMORY.md · 样本 21
+  button MEMORY.md · 样本 20
+  button MEMORY.md · 样本 19
+  button MEMORY.md · 样本 18
+  button MEMORY.md · 样本 17
+  button MEMORY.md · 样本 16
+  button MEMORY.md · 样本 15
+  button MEMORY.md · 样本 14
+  button MEMORY.md · 样本 13
+  button MEMORY.md · 样本 12
+  button MEMORY.md · 样本 11
+  button MEMORY.md · 样本 10
+  button MEMORY.md · 样本 9
+  button MEMORY.md · 样本 8
+  button MEMORY.md · 样本 7
+  button MEMORY.md · 样本 6
+  button MEMORY.md · 样本 5
+  button MEMORY.md · 样本 4
+  button MEMORY.md · 助手与 Agent (1)
+  button MEMORY.md · 旅行清单 (2)
+  button MEMORY.md · 旅行清单 (1)
+  button MEMORY.md · 花园笔记
+
+before
 Chromium 149.0.7827.55 / en-dark / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
+AX role=button / name=MEMORY.md / description=agents/spring/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=Spring trip · Garden tour
+AX role=button / name=MEMORY.md / description=agents/summer/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=Summer trip · Lakeside walk
 All buttons (11 distinct names from 197)
   button README.md
   button profile/RULES.md
@@ -1030,134 +1315,799 @@ Clear and reverse · matching memory buttons
   button MEMORY.md
   button MEMORY.md
   button MEMORY.md
-Chromium 149.0.7827.55 / zh-simple / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+
+after
+Chromium 149.0.7827.55 / en-dark / 50ec16e2349a6cdca5073cac6318e26877f3176f
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
-All buttons (7 distinct names from 75)
-  button 我的规则
-  button 我的画像
-  button 个人文风档案 (style-profile.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 月度日志 · 2026-12
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 月度日志 · 2026-12
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 月度日志 · 2026-12
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 展开 123 个高级配置文件
+AX role=button / name=MEMORY.md · Travel List (1) / description=(none) / focused=true / DOM aria-current=true / preview=Spring trip · Garden tour
+AX role=button / name=MEMORY.md · Travel List (2) / description=(none) / focused=true / DOM aria-current=true / preview=Summer trip · Lakeside walk
+All buttons (197 distinct names from 197)
+  button README.md · Profile & Rules
+  button profile/RULES.md · Profile & Rules
+  button profile/USER_PROFILE.md · Profile & Rules
+  button profile/style-profile.md · Profile & Rules
+  button MEMORY.md · Garden Notes
+  button SOUL.md · Garden Notes
+  button mcps.yaml · Garden Notes
+  button routines.yaml · Garden Notes
+  button connectors.yaml · Garden Notes
+  button look_around.yaml · Garden Notes
+  button journal/2026-12.md · Garden Notes
+  button MEMORY.md · Travel List (1)
+  button SOUL.md · Travel List (1)
+  button mcps.yaml · Travel List (1)
+  button routines.yaml · Travel List (1)
+  button connectors.yaml · Travel List (1)
+  button look_around.yaml · Travel List (1)
+  button journal/2026-12.md · Travel List (1)
+  button MEMORY.md · Travel List (2)
+  button SOUL.md · Travel List (2)
+  button mcps.yaml · Travel List (2)
+  button routines.yaml · Travel List (2)
+  button connectors.yaml · Travel List (2)
+  button look_around.yaml · Travel List (2)
+  button journal/2026-12.md · Travel List (2)
+  button MEMORY.md · Helpers & Agents (1)
+  button SOUL.md · Helpers & Agents (1)
+  button mcps.yaml · Helpers & Agents (1)
+  button routines.yaml · Helpers & Agents (1)
+  button connectors.yaml · Helpers & Agents (1)
+  button look_around.yaml · Helpers & Agents (1)
+  button MEMORY.md · Sample 4
+  button SOUL.md · Sample 4
+  button mcps.yaml · Sample 4
+  button routines.yaml · Sample 4
+  button connectors.yaml · Sample 4
+  button look_around.yaml · Sample 4
+  button MEMORY.md · Sample 5
+  button SOUL.md · Sample 5
+  button mcps.yaml · Sample 5
+  button routines.yaml · Sample 5
+  button connectors.yaml · Sample 5
+  button look_around.yaml · Sample 5
+  button MEMORY.md · Sample 6
+  button SOUL.md · Sample 6
+  button mcps.yaml · Sample 6
+  button routines.yaml · Sample 6
+  button connectors.yaml · Sample 6
+  button look_around.yaml · Sample 6
+  button MEMORY.md · Sample 7
+  button SOUL.md · Sample 7
+  button mcps.yaml · Sample 7
+  button routines.yaml · Sample 7
+  button connectors.yaml · Sample 7
+  button look_around.yaml · Sample 7
+  button MEMORY.md · Sample 8
+  button SOUL.md · Sample 8
+  button mcps.yaml · Sample 8
+  button routines.yaml · Sample 8
+  button connectors.yaml · Sample 8
+  button look_around.yaml · Sample 8
+  button MEMORY.md · Sample 9
+  button SOUL.md · Sample 9
+  button mcps.yaml · Sample 9
+  button routines.yaml · Sample 9
+  button connectors.yaml · Sample 9
+  button look_around.yaml · Sample 9
+  button MEMORY.md · Sample 10
+  button SOUL.md · Sample 10
+  button mcps.yaml · Sample 10
+  button routines.yaml · Sample 10
+  button connectors.yaml · Sample 10
+  button look_around.yaml · Sample 10
+  button MEMORY.md · Sample 11
+  button SOUL.md · Sample 11
+  button mcps.yaml · Sample 11
+  button routines.yaml · Sample 11
+  button connectors.yaml · Sample 11
+  button look_around.yaml · Sample 11
+  button MEMORY.md · Sample 12
+  button SOUL.md · Sample 12
+  button mcps.yaml · Sample 12
+  button routines.yaml · Sample 12
+  button connectors.yaml · Sample 12
+  button look_around.yaml · Sample 12
+  button MEMORY.md · Sample 13
+  button SOUL.md · Sample 13
+  button mcps.yaml · Sample 13
+  button routines.yaml · Sample 13
+  button connectors.yaml · Sample 13
+  button look_around.yaml · Sample 13
+  button MEMORY.md · Sample 14
+  button SOUL.md · Sample 14
+  button mcps.yaml · Sample 14
+  button routines.yaml · Sample 14
+  button connectors.yaml · Sample 14
+  button look_around.yaml · Sample 14
+  button MEMORY.md · Sample 15
+  button SOUL.md · Sample 15
+  button mcps.yaml · Sample 15
+  button routines.yaml · Sample 15
+  button connectors.yaml · Sample 15
+  button look_around.yaml · Sample 15
+  button MEMORY.md · Sample 16
+  button SOUL.md · Sample 16
+  button mcps.yaml · Sample 16
+  button routines.yaml · Sample 16
+  button connectors.yaml · Sample 16
+  button look_around.yaml · Sample 16
+  button MEMORY.md · Sample 17
+  button SOUL.md · Sample 17
+  button mcps.yaml · Sample 17
+  button routines.yaml · Sample 17
+  button connectors.yaml · Sample 17
+  button look_around.yaml · Sample 17
+  button MEMORY.md · Sample 18
+  button SOUL.md · Sample 18
+  button mcps.yaml · Sample 18
+  button routines.yaml · Sample 18
+  button connectors.yaml · Sample 18
+  button look_around.yaml · Sample 18
+  button MEMORY.md · Sample 19
+  button SOUL.md · Sample 19
+  button mcps.yaml · Sample 19
+  button routines.yaml · Sample 19
+  button connectors.yaml · Sample 19
+  button look_around.yaml · Sample 19
+  button MEMORY.md · Sample 20
+  button SOUL.md · Sample 20
+  button mcps.yaml · Sample 20
+  button routines.yaml · Sample 20
+  button connectors.yaml · Sample 20
+  button look_around.yaml · Sample 20
+  button MEMORY.md · Sample 21
+  button SOUL.md · Sample 21
+  button mcps.yaml · Sample 21
+  button routines.yaml · Sample 21
+  button connectors.yaml · Sample 21
+  button look_around.yaml · Sample 21
+  button MEMORY.md · Sample 22
+  button SOUL.md · Sample 22
+  button mcps.yaml · Sample 22
+  button routines.yaml · Sample 22
+  button connectors.yaml · Sample 22
+  button look_around.yaml · Sample 22
+  button MEMORY.md · Sample 23
+  button SOUL.md · Sample 23
+  button mcps.yaml · Sample 23
+  button routines.yaml · Sample 23
+  button connectors.yaml · Sample 23
+  button look_around.yaml · Sample 23
+  button MEMORY.md · Sample 24
+  button SOUL.md · Sample 24
+  button mcps.yaml · Sample 24
+  button routines.yaml · Sample 24
+  button connectors.yaml · Sample 24
+  button look_around.yaml · Sample 24
+  button MEMORY.md · Sample 25
+  button SOUL.md · Sample 25
+  button mcps.yaml · Sample 25
+  button routines.yaml · Sample 25
+  button connectors.yaml · Sample 25
+  button look_around.yaml · Sample 25
+  button MEMORY.md · Sample 26
+  button SOUL.md · Sample 26
+  button mcps.yaml · Sample 26
+  button routines.yaml · Sample 26
+  button connectors.yaml · Sample 26
+  button look_around.yaml · Sample 26
+  button MEMORY.md · Sample 27
+  button SOUL.md · Sample 27
+  button mcps.yaml · Sample 27
+  button routines.yaml · Sample 27
+  button connectors.yaml · Sample 27
+  button look_around.yaml · Sample 27
+  button MEMORY.md · Sample 28
+  button SOUL.md · Sample 28
+  button mcps.yaml · Sample 28
+  button routines.yaml · Sample 28
+  button look_around.yaml · Sample 28
+  button MEMORY.md · Sample 29
+  button SOUL.md · Sample 29
+  button mcps.yaml · Sample 29
+  button routines.yaml · Sample 29
+  button look_around.yaml · Sample 29
+  button MEMORY.md · Sample 30
+  button SOUL.md · Sample 30
+  button mcps.yaml · Sample 30
+  button MEMORY.md · Sample 31
+  button SOUL.md · Sample 31
+  button mcps.yaml · Sample 31
+  button MEMORY.md · Sample 32
+  button SOUL.md · Sample 32
+  button mcps.yaml · Sample 32
+  button MEMORY.md · Sample 33
+  button SOUL.md · Sample 33
+  button mcps.yaml · Sample 33
 Filter by helper
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 月度日志 · 2026-12
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 月度日志 · 2026-12
-  button 展开 8 个高级配置文件
+  button MEMORY.md · Travel List (1)
+  button SOUL.md · Travel List (1)
+  button mcps.yaml · Travel List (1)
+  button routines.yaml · Travel List (1)
+  button connectors.yaml · Travel List (1)
+  button look_around.yaml · Travel List (1)
+  button journal/2026-12.md · Travel List (1)
+  button MEMORY.md · Travel List (2)
+  button SOUL.md · Travel List (2)
+  button mcps.yaml · Travel List (2)
+  button routines.yaml · Travel List (2)
+  button connectors.yaml · Travel List (2)
+  button look_around.yaml · Travel List (2)
+  button journal/2026-12.md · Travel List (2)
 Filter to one helper folder
-  button 工作记忆
-  button 角色设定 (SOUL.md)
-  button 月度日志 · 2026-12
-  button 展开 4 个高级配置文件
+  button MEMORY.md · Travel List (2)
+  button SOUL.md · Travel List (2)
+  button mcps.yaml · Travel List (2)
+  button routines.yaml · Travel List (2)
+  button connectors.yaml · Travel List (2)
+  button look_around.yaml · Travel List (2)
+  button journal/2026-12.md · Travel List (2)
 Clear and reverse · matching memory buttons
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
-  button 工作记忆
+  button MEMORY.md · Sample 33
+  button MEMORY.md · Sample 32
+  button MEMORY.md · Sample 31
+  button MEMORY.md · Sample 30
+  button MEMORY.md · Sample 29
+  button MEMORY.md · Sample 28
+  button MEMORY.md · Sample 27
+  button MEMORY.md · Sample 26
+  button MEMORY.md · Sample 25
+  button MEMORY.md · Sample 24
+  button MEMORY.md · Sample 23
+  button MEMORY.md · Sample 22
+  button MEMORY.md · Sample 21
+  button MEMORY.md · Sample 20
+  button MEMORY.md · Sample 19
+  button MEMORY.md · Sample 18
+  button MEMORY.md · Sample 17
+  button MEMORY.md · Sample 16
+  button MEMORY.md · Sample 15
+  button MEMORY.md · Sample 14
+  button MEMORY.md · Sample 13
+  button MEMORY.md · Sample 12
+  button MEMORY.md · Sample 11
+  button MEMORY.md · Sample 10
+  button MEMORY.md · Sample 9
+  button MEMORY.md · Sample 8
+  button MEMORY.md · Sample 7
+  button MEMORY.md · Sample 6
+  button MEMORY.md · Sample 5
+  button MEMORY.md · Sample 4
+  button MEMORY.md · Helpers & Agents (1)
+  button MEMORY.md · Travel List (2)
+  button MEMORY.md · Travel List (1)
+  button MEMORY.md · Garden Notes
+
+before
+Chromium 149.0.7827.55 / zh-dark / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Accessibility.getFullAXTree · Local Mirror list · synthetic data
+AX role=button / name=MEMORY.md / description=agents/spring/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=春日行程 · 赏花
+AX role=button / name=MEMORY.md / description=agents/summer/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=夏日行程 · 湖畔散步
+All buttons (11 distinct names from 197)
+  button README.md
+  button profile/RULES.md
+  button profile/USER_PROFILE.md
+  button profile/style-profile.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button look_around.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+Filter by helper
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+Filter to one helper folder
+  button MEMORY.md
+  button SOUL.md
+  button mcps.yaml
+  button routines.yaml
+  button connectors.yaml
+  button look_around.yaml
+  button journal/2026-12.md
+Clear and reverse · matching memory buttons
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+  button MEMORY.md
+
+after
+Chromium 149.0.7827.55 / zh-dark / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Accessibility.getFullAXTree · Local Mirror list · synthetic data
+AX role=button / name=MEMORY.md · 旅行清单 (1) / description=(none) / focused=true / DOM aria-current=true / preview=春日行程 · 赏花
+AX role=button / name=MEMORY.md · 旅行清单 (2) / description=(none) / focused=true / DOM aria-current=true / preview=夏日行程 · 湖畔散步
+All buttons (197 distinct names from 197)
+  button README.md · 个人画像与规则
+  button profile/RULES.md · 个人画像与规则
+  button profile/USER_PROFILE.md · 个人画像与规则
+  button profile/style-profile.md · 个人画像与规则
+  button MEMORY.md · 花园笔记
+  button SOUL.md · 花园笔记
+  button mcps.yaml · 花园笔记
+  button routines.yaml · 花园笔记
+  button connectors.yaml · 花园笔记
+  button look_around.yaml · 花园笔记
+  button journal/2026-12.md · 花园笔记
+  button MEMORY.md · 旅行清单 (1)
+  button SOUL.md · 旅行清单 (1)
+  button mcps.yaml · 旅行清单 (1)
+  button routines.yaml · 旅行清单 (1)
+  button connectors.yaml · 旅行清单 (1)
+  button look_around.yaml · 旅行清单 (1)
+  button journal/2026-12.md · 旅行清单 (1)
+  button MEMORY.md · 旅行清单 (2)
+  button SOUL.md · 旅行清单 (2)
+  button mcps.yaml · 旅行清单 (2)
+  button routines.yaml · 旅行清单 (2)
+  button connectors.yaml · 旅行清单 (2)
+  button look_around.yaml · 旅行清单 (2)
+  button journal/2026-12.md · 旅行清单 (2)
+  button MEMORY.md · 助手与 Agent (1)
+  button SOUL.md · 助手与 Agent (1)
+  button mcps.yaml · 助手与 Agent (1)
+  button routines.yaml · 助手与 Agent (1)
+  button connectors.yaml · 助手与 Agent (1)
+  button look_around.yaml · 助手与 Agent (1)
+  button MEMORY.md · 样本 4
+  button SOUL.md · 样本 4
+  button mcps.yaml · 样本 4
+  button routines.yaml · 样本 4
+  button connectors.yaml · 样本 4
+  button look_around.yaml · 样本 4
+  button MEMORY.md · 样本 5
+  button SOUL.md · 样本 5
+  button mcps.yaml · 样本 5
+  button routines.yaml · 样本 5
+  button connectors.yaml · 样本 5
+  button look_around.yaml · 样本 5
+  button MEMORY.md · 样本 6
+  button SOUL.md · 样本 6
+  button mcps.yaml · 样本 6
+  button routines.yaml · 样本 6
+  button connectors.yaml · 样本 6
+  button look_around.yaml · 样本 6
+  button MEMORY.md · 样本 7
+  button SOUL.md · 样本 7
+  button mcps.yaml · 样本 7
+  button routines.yaml · 样本 7
+  button connectors.yaml · 样本 7
+  button look_around.yaml · 样本 7
+  button MEMORY.md · 样本 8
+  button SOUL.md · 样本 8
+  button mcps.yaml · 样本 8
+  button routines.yaml · 样本 8
+  button connectors.yaml · 样本 8
+  button look_around.yaml · 样本 8
+  button MEMORY.md · 样本 9
+  button SOUL.md · 样本 9
+  button mcps.yaml · 样本 9
+  button routines.yaml · 样本 9
+  button connectors.yaml · 样本 9
+  button look_around.yaml · 样本 9
+  button MEMORY.md · 样本 10
+  button SOUL.md · 样本 10
+  button mcps.yaml · 样本 10
+  button routines.yaml · 样本 10
+  button connectors.yaml · 样本 10
+  button look_around.yaml · 样本 10
+  button MEMORY.md · 样本 11
+  button SOUL.md · 样本 11
+  button mcps.yaml · 样本 11
+  button routines.yaml · 样本 11
+  button connectors.yaml · 样本 11
+  button look_around.yaml · 样本 11
+  button MEMORY.md · 样本 12
+  button SOUL.md · 样本 12
+  button mcps.yaml · 样本 12
+  button routines.yaml · 样本 12
+  button connectors.yaml · 样本 12
+  button look_around.yaml · 样本 12
+  button MEMORY.md · 样本 13
+  button SOUL.md · 样本 13
+  button mcps.yaml · 样本 13
+  button routines.yaml · 样本 13
+  button connectors.yaml · 样本 13
+  button look_around.yaml · 样本 13
+  button MEMORY.md · 样本 14
+  button SOUL.md · 样本 14
+  button mcps.yaml · 样本 14
+  button routines.yaml · 样本 14
+  button connectors.yaml · 样本 14
+  button look_around.yaml · 样本 14
+  button MEMORY.md · 样本 15
+  button SOUL.md · 样本 15
+  button mcps.yaml · 样本 15
+  button routines.yaml · 样本 15
+  button connectors.yaml · 样本 15
+  button look_around.yaml · 样本 15
+  button MEMORY.md · 样本 16
+  button SOUL.md · 样本 16
+  button mcps.yaml · 样本 16
+  button routines.yaml · 样本 16
+  button connectors.yaml · 样本 16
+  button look_around.yaml · 样本 16
+  button MEMORY.md · 样本 17
+  button SOUL.md · 样本 17
+  button mcps.yaml · 样本 17
+  button routines.yaml · 样本 17
+  button connectors.yaml · 样本 17
+  button look_around.yaml · 样本 17
+  button MEMORY.md · 样本 18
+  button SOUL.md · 样本 18
+  button mcps.yaml · 样本 18
+  button routines.yaml · 样本 18
+  button connectors.yaml · 样本 18
+  button look_around.yaml · 样本 18
+  button MEMORY.md · 样本 19
+  button SOUL.md · 样本 19
+  button mcps.yaml · 样本 19
+  button routines.yaml · 样本 19
+  button connectors.yaml · 样本 19
+  button look_around.yaml · 样本 19
+  button MEMORY.md · 样本 20
+  button SOUL.md · 样本 20
+  button mcps.yaml · 样本 20
+  button routines.yaml · 样本 20
+  button connectors.yaml · 样本 20
+  button look_around.yaml · 样本 20
+  button MEMORY.md · 样本 21
+  button SOUL.md · 样本 21
+  button mcps.yaml · 样本 21
+  button routines.yaml · 样本 21
+  button connectors.yaml · 样本 21
+  button look_around.yaml · 样本 21
+  button MEMORY.md · 样本 22
+  button SOUL.md · 样本 22
+  button mcps.yaml · 样本 22
+  button routines.yaml · 样本 22
+  button connectors.yaml · 样本 22
+  button look_around.yaml · 样本 22
+  button MEMORY.md · 样本 23
+  button SOUL.md · 样本 23
+  button mcps.yaml · 样本 23
+  button routines.yaml · 样本 23
+  button connectors.yaml · 样本 23
+  button look_around.yaml · 样本 23
+  button MEMORY.md · 样本 24
+  button SOUL.md · 样本 24
+  button mcps.yaml · 样本 24
+  button routines.yaml · 样本 24
+  button connectors.yaml · 样本 24
+  button look_around.yaml · 样本 24
+  button MEMORY.md · 样本 25
+  button SOUL.md · 样本 25
+  button mcps.yaml · 样本 25
+  button routines.yaml · 样本 25
+  button connectors.yaml · 样本 25
+  button look_around.yaml · 样本 25
+  button MEMORY.md · 样本 26
+  button SOUL.md · 样本 26
+  button mcps.yaml · 样本 26
+  button routines.yaml · 样本 26
+  button connectors.yaml · 样本 26
+  button look_around.yaml · 样本 26
+  button MEMORY.md · 样本 27
+  button SOUL.md · 样本 27
+  button mcps.yaml · 样本 27
+  button routines.yaml · 样本 27
+  button connectors.yaml · 样本 27
+  button look_around.yaml · 样本 27
+  button MEMORY.md · 样本 28
+  button SOUL.md · 样本 28
+  button mcps.yaml · 样本 28
+  button routines.yaml · 样本 28
+  button look_around.yaml · 样本 28
+  button MEMORY.md · 样本 29
+  button SOUL.md · 样本 29
+  button mcps.yaml · 样本 29
+  button routines.yaml · 样本 29
+  button look_around.yaml · 样本 29
+  button MEMORY.md · 样本 30
+  button SOUL.md · 样本 30
+  button mcps.yaml · 样本 30
+  button MEMORY.md · 样本 31
+  button SOUL.md · 样本 31
+  button mcps.yaml · 样本 31
+  button MEMORY.md · 样本 32
+  button SOUL.md · 样本 32
+  button mcps.yaml · 样本 32
+  button MEMORY.md · 样本 33
+  button SOUL.md · 样本 33
+  button mcps.yaml · 样本 33
+Filter by helper
+  button MEMORY.md · 旅行清单 (1)
+  button SOUL.md · 旅行清单 (1)
+  button mcps.yaml · 旅行清单 (1)
+  button routines.yaml · 旅行清单 (1)
+  button connectors.yaml · 旅行清单 (1)
+  button look_around.yaml · 旅行清单 (1)
+  button journal/2026-12.md · 旅行清单 (1)
+  button MEMORY.md · 旅行清单 (2)
+  button SOUL.md · 旅行清单 (2)
+  button mcps.yaml · 旅行清单 (2)
+  button routines.yaml · 旅行清单 (2)
+  button connectors.yaml · 旅行清单 (2)
+  button look_around.yaml · 旅行清单 (2)
+  button journal/2026-12.md · 旅行清单 (2)
+Filter to one helper folder
+  button MEMORY.md · 旅行清单 (2)
+  button SOUL.md · 旅行清单 (2)
+  button mcps.yaml · 旅行清单 (2)
+  button routines.yaml · 旅行清单 (2)
+  button connectors.yaml · 旅行清单 (2)
+  button look_around.yaml · 旅行清单 (2)
+  button journal/2026-12.md · 旅行清单 (2)
+Clear and reverse · matching memory buttons
+  button MEMORY.md · 样本 33
+  button MEMORY.md · 样本 32
+  button MEMORY.md · 样本 31
+  button MEMORY.md · 样本 30
+  button MEMORY.md · 样本 29
+  button MEMORY.md · 样本 28
+  button MEMORY.md · 样本 27
+  button MEMORY.md · 样本 26
+  button MEMORY.md · 样本 25
+  button MEMORY.md · 样本 24
+  button MEMORY.md · 样本 23
+  button MEMORY.md · 样本 22
+  button MEMORY.md · 样本 21
+  button MEMORY.md · 样本 20
+  button MEMORY.md · 样本 19
+  button MEMORY.md · 样本 18
+  button MEMORY.md · 样本 17
+  button MEMORY.md · 样本 16
+  button MEMORY.md · 样本 15
+  button MEMORY.md · 样本 14
+  button MEMORY.md · 样本 13
+  button MEMORY.md · 样本 12
+  button MEMORY.md · 样本 11
+  button MEMORY.md · 样本 10
+  button MEMORY.md · 样本 9
+  button MEMORY.md · 样本 8
+  button MEMORY.md · 样本 7
+  button MEMORY.md · 样本 6
+  button MEMORY.md · 样本 5
+  button MEMORY.md · 样本 4
+  button MEMORY.md · 助手与 Agent (1)
+  button MEMORY.md · 旅行清单 (2)
+  button MEMORY.md · 旅行清单 (1)
+  button MEMORY.md · 花园笔记
+
+before
 Chromium 149.0.7827.55 / en-simple / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
+Simple mode · Enter to show advanced files · 12 distinct names from 198 buttons · Enter to collapse · initial list restored
+AX role=button / name=Working Memory / description=agents/spring/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=Spring trip · Garden tour
+AX role=button / name=Working Memory / description=agents/summer/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=Summer trip · Lakeside walk
 All buttons (7 distinct names from 75)
   button My Rules
   button My Profile
@@ -1282,1166 +2232,13 @@ Clear and reverse · matching memory buttons
   button Working Memory
   button Working Memory
   button Working Memory
-Chromium 149.0.7827.55 / zh-light / 17442769e40ae0fef4d4e804cabc33d425ea1ddb
+
+after
+Chromium 149.0.7827.55 / en-simple / 50ec16e2349a6cdca5073cac6318e26877f3176f
 Accessibility.getFullAXTree · Local Mirror list · synthetic data
-All buttons (197 distinct names from 197)
-  button README.md · 个人画像与规则
-  button profile/RULES.md · 个人画像与规则
-  button profile/USER_PROFILE.md · 个人画像与规则
-  button profile/style-profile.md · 个人画像与规则
-  button MEMORY.md · 花园笔记
-  button SOUL.md · 花园笔记
-  button mcps.yaml · 花园笔记
-  button routines.yaml · 花园笔记
-  button connectors.yaml · 花园笔记
-  button look_around.yaml · 花园笔记
-  button journal/2026-12.md · 花园笔记
-  button MEMORY.md · 旅行清单 (1)
-  button SOUL.md · 旅行清单 (1)
-  button mcps.yaml · 旅行清单 (1)
-  button routines.yaml · 旅行清单 (1)
-  button connectors.yaml · 旅行清单 (1)
-  button look_around.yaml · 旅行清单 (1)
-  button journal/2026-12.md · 旅行清单 (1)
-  button MEMORY.md · 旅行清单 (2)
-  button SOUL.md · 旅行清单 (2)
-  button mcps.yaml · 旅行清单 (2)
-  button routines.yaml · 旅行清单 (2)
-  button connectors.yaml · 旅行清单 (2)
-  button look_around.yaml · 旅行清单 (2)
-  button journal/2026-12.md · 旅行清单 (2)
-  button MEMORY.md · 助手与 Agent
-  button SOUL.md · 助手与 Agent
-  button mcps.yaml · 助手与 Agent
-  button routines.yaml · 助手与 Agent
-  button connectors.yaml · 助手与 Agent
-  button look_around.yaml · 助手与 Agent
-  button MEMORY.md · 样本 4
-  button SOUL.md · 样本 4
-  button mcps.yaml · 样本 4
-  button routines.yaml · 样本 4
-  button connectors.yaml · 样本 4
-  button look_around.yaml · 样本 4
-  button MEMORY.md · 样本 5
-  button SOUL.md · 样本 5
-  button mcps.yaml · 样本 5
-  button routines.yaml · 样本 5
-  button connectors.yaml · 样本 5
-  button look_around.yaml · 样本 5
-  button MEMORY.md · 样本 6
-  button SOUL.md · 样本 6
-  button mcps.yaml · 样本 6
-  button routines.yaml · 样本 6
-  button connectors.yaml · 样本 6
-  button look_around.yaml · 样本 6
-  button MEMORY.md · 样本 7
-  button SOUL.md · 样本 7
-  button mcps.yaml · 样本 7
-  button routines.yaml · 样本 7
-  button connectors.yaml · 样本 7
-  button look_around.yaml · 样本 7
-  button MEMORY.md · 样本 8
-  button SOUL.md · 样本 8
-  button mcps.yaml · 样本 8
-  button routines.yaml · 样本 8
-  button connectors.yaml · 样本 8
-  button look_around.yaml · 样本 8
-  button MEMORY.md · 样本 9
-  button SOUL.md · 样本 9
-  button mcps.yaml · 样本 9
-  button routines.yaml · 样本 9
-  button connectors.yaml · 样本 9
-  button look_around.yaml · 样本 9
-  button MEMORY.md · 样本 10
-  button SOUL.md · 样本 10
-  button mcps.yaml · 样本 10
-  button routines.yaml · 样本 10
-  button connectors.yaml · 样本 10
-  button look_around.yaml · 样本 10
-  button MEMORY.md · 样本 11
-  button SOUL.md · 样本 11
-  button mcps.yaml · 样本 11
-  button routines.yaml · 样本 11
-  button connectors.yaml · 样本 11
-  button look_around.yaml · 样本 11
-  button MEMORY.md · 样本 12
-  button SOUL.md · 样本 12
-  button mcps.yaml · 样本 12
-  button routines.yaml · 样本 12
-  button connectors.yaml · 样本 12
-  button look_around.yaml · 样本 12
-  button MEMORY.md · 样本 13
-  button SOUL.md · 样本 13
-  button mcps.yaml · 样本 13
-  button routines.yaml · 样本 13
-  button connectors.yaml · 样本 13
-  button look_around.yaml · 样本 13
-  button MEMORY.md · 样本 14
-  button SOUL.md · 样本 14
-  button mcps.yaml · 样本 14
-  button routines.yaml · 样本 14
-  button connectors.yaml · 样本 14
-  button look_around.yaml · 样本 14
-  button MEMORY.md · 样本 15
-  button SOUL.md · 样本 15
-  button mcps.yaml · 样本 15
-  button routines.yaml · 样本 15
-  button connectors.yaml · 样本 15
-  button look_around.yaml · 样本 15
-  button MEMORY.md · 样本 16
-  button SOUL.md · 样本 16
-  button mcps.yaml · 样本 16
-  button routines.yaml · 样本 16
-  button connectors.yaml · 样本 16
-  button look_around.yaml · 样本 16
-  button MEMORY.md · 样本 17
-  button SOUL.md · 样本 17
-  button mcps.yaml · 样本 17
-  button routines.yaml · 样本 17
-  button connectors.yaml · 样本 17
-  button look_around.yaml · 样本 17
-  button MEMORY.md · 样本 18
-  button SOUL.md · 样本 18
-  button mcps.yaml · 样本 18
-  button routines.yaml · 样本 18
-  button connectors.yaml · 样本 18
-  button look_around.yaml · 样本 18
-  button MEMORY.md · 样本 19
-  button SOUL.md · 样本 19
-  button mcps.yaml · 样本 19
-  button routines.yaml · 样本 19
-  button connectors.yaml · 样本 19
-  button look_around.yaml · 样本 19
-  button MEMORY.md · 样本 20
-  button SOUL.md · 样本 20
-  button mcps.yaml · 样本 20
-  button routines.yaml · 样本 20
-  button connectors.yaml · 样本 20
-  button look_around.yaml · 样本 20
-  button MEMORY.md · 样本 21
-  button SOUL.md · 样本 21
-  button mcps.yaml · 样本 21
-  button routines.yaml · 样本 21
-  button connectors.yaml · 样本 21
-  button look_around.yaml · 样本 21
-  button MEMORY.md · 样本 22
-  button SOUL.md · 样本 22
-  button mcps.yaml · 样本 22
-  button routines.yaml · 样本 22
-  button connectors.yaml · 样本 22
-  button look_around.yaml · 样本 22
-  button MEMORY.md · 样本 23
-  button SOUL.md · 样本 23
-  button mcps.yaml · 样本 23
-  button routines.yaml · 样本 23
-  button connectors.yaml · 样本 23
-  button look_around.yaml · 样本 23
-  button MEMORY.md · 样本 24
-  button SOUL.md · 样本 24
-  button mcps.yaml · 样本 24
-  button routines.yaml · 样本 24
-  button connectors.yaml · 样本 24
-  button look_around.yaml · 样本 24
-  button MEMORY.md · 样本 25
-  button SOUL.md · 样本 25
-  button mcps.yaml · 样本 25
-  button routines.yaml · 样本 25
-  button connectors.yaml · 样本 25
-  button look_around.yaml · 样本 25
-  button MEMORY.md · 样本 26
-  button SOUL.md · 样本 26
-  button mcps.yaml · 样本 26
-  button routines.yaml · 样本 26
-  button connectors.yaml · 样本 26
-  button look_around.yaml · 样本 26
-  button MEMORY.md · 样本 27
-  button SOUL.md · 样本 27
-  button mcps.yaml · 样本 27
-  button routines.yaml · 样本 27
-  button connectors.yaml · 样本 27
-  button look_around.yaml · 样本 27
-  button MEMORY.md · 样本 28
-  button SOUL.md · 样本 28
-  button mcps.yaml · 样本 28
-  button routines.yaml · 样本 28
-  button look_around.yaml · 样本 28
-  button MEMORY.md · 样本 29
-  button SOUL.md · 样本 29
-  button mcps.yaml · 样本 29
-  button routines.yaml · 样本 29
-  button look_around.yaml · 样本 29
-  button MEMORY.md · 样本 30
-  button SOUL.md · 样本 30
-  button mcps.yaml · 样本 30
-  button MEMORY.md · 样本 31
-  button SOUL.md · 样本 31
-  button mcps.yaml · 样本 31
-  button MEMORY.md · 样本 32
-  button SOUL.md · 样本 32
-  button mcps.yaml · 样本 32
-  button MEMORY.md · 样本 33
-  button SOUL.md · 样本 33
-  button mcps.yaml · 样本 33
-Filter by helper
-  button MEMORY.md · 旅行清单 (1)
-  button SOUL.md · 旅行清单 (1)
-  button mcps.yaml · 旅行清单 (1)
-  button routines.yaml · 旅行清单 (1)
-  button connectors.yaml · 旅行清单 (1)
-  button look_around.yaml · 旅行清单 (1)
-  button journal/2026-12.md · 旅行清单 (1)
-  button MEMORY.md · 旅行清单 (2)
-  button SOUL.md · 旅行清单 (2)
-  button mcps.yaml · 旅行清单 (2)
-  button routines.yaml · 旅行清单 (2)
-  button connectors.yaml · 旅行清单 (2)
-  button look_around.yaml · 旅行清单 (2)
-  button journal/2026-12.md · 旅行清单 (2)
-Filter to one helper folder
-  button MEMORY.md · 旅行清单 (2)
-  button SOUL.md · 旅行清单 (2)
-  button mcps.yaml · 旅行清单 (2)
-  button routines.yaml · 旅行清单 (2)
-  button connectors.yaml · 旅行清单 (2)
-  button look_around.yaml · 旅行清单 (2)
-  button journal/2026-12.md · 旅行清单 (2)
-Clear and reverse · matching memory buttons
-  button MEMORY.md · 样本 33
-  button MEMORY.md · 样本 32
-  button MEMORY.md · 样本 31
-  button MEMORY.md · 样本 30
-  button MEMORY.md · 样本 29
-  button MEMORY.md · 样本 28
-  button MEMORY.md · 样本 27
-  button MEMORY.md · 样本 26
-  button MEMORY.md · 样本 25
-  button MEMORY.md · 样本 24
-  button MEMORY.md · 样本 23
-  button MEMORY.md · 样本 22
-  button MEMORY.md · 样本 21
-  button MEMORY.md · 样本 20
-  button MEMORY.md · 样本 19
-  button MEMORY.md · 样本 18
-  button MEMORY.md · 样本 17
-  button MEMORY.md · 样本 16
-  button MEMORY.md · 样本 15
-  button MEMORY.md · 样本 14
-  button MEMORY.md · 样本 13
-  button MEMORY.md · 样本 12
-  button MEMORY.md · 样本 11
-  button MEMORY.md · 样本 10
-  button MEMORY.md · 样本 9
-  button MEMORY.md · 样本 8
-  button MEMORY.md · 样本 7
-  button MEMORY.md · 样本 6
-  button MEMORY.md · 样本 5
-  button MEMORY.md · 样本 4
-  button MEMORY.md · 助手与 Agent
-  button MEMORY.md · 旅行清单 (2)
-  button MEMORY.md · 旅行清单 (1)
-  button MEMORY.md · 花园笔记
-Chromium 149.0.7827.55 / zh-dark / 17442769e40ae0fef4d4e804cabc33d425ea1ddb
-Accessibility.getFullAXTree · Local Mirror list · synthetic data
-All buttons (197 distinct names from 197)
-  button README.md · 个人画像与规则
-  button profile/RULES.md · 个人画像与规则
-  button profile/USER_PROFILE.md · 个人画像与规则
-  button profile/style-profile.md · 个人画像与规则
-  button MEMORY.md · 花园笔记
-  button SOUL.md · 花园笔记
-  button mcps.yaml · 花园笔记
-  button routines.yaml · 花园笔记
-  button connectors.yaml · 花园笔记
-  button look_around.yaml · 花园笔记
-  button journal/2026-12.md · 花园笔记
-  button MEMORY.md · 旅行清单 (1)
-  button SOUL.md · 旅行清单 (1)
-  button mcps.yaml · 旅行清单 (1)
-  button routines.yaml · 旅行清单 (1)
-  button connectors.yaml · 旅行清单 (1)
-  button look_around.yaml · 旅行清单 (1)
-  button journal/2026-12.md · 旅行清单 (1)
-  button MEMORY.md · 旅行清单 (2)
-  button SOUL.md · 旅行清单 (2)
-  button mcps.yaml · 旅行清单 (2)
-  button routines.yaml · 旅行清单 (2)
-  button connectors.yaml · 旅行清单 (2)
-  button look_around.yaml · 旅行清单 (2)
-  button journal/2026-12.md · 旅行清单 (2)
-  button MEMORY.md · 助手与 Agent
-  button SOUL.md · 助手与 Agent
-  button mcps.yaml · 助手与 Agent
-  button routines.yaml · 助手与 Agent
-  button connectors.yaml · 助手与 Agent
-  button look_around.yaml · 助手与 Agent
-  button MEMORY.md · 样本 4
-  button SOUL.md · 样本 4
-  button mcps.yaml · 样本 4
-  button routines.yaml · 样本 4
-  button connectors.yaml · 样本 4
-  button look_around.yaml · 样本 4
-  button MEMORY.md · 样本 5
-  button SOUL.md · 样本 5
-  button mcps.yaml · 样本 5
-  button routines.yaml · 样本 5
-  button connectors.yaml · 样本 5
-  button look_around.yaml · 样本 5
-  button MEMORY.md · 样本 6
-  button SOUL.md · 样本 6
-  button mcps.yaml · 样本 6
-  button routines.yaml · 样本 6
-  button connectors.yaml · 样本 6
-  button look_around.yaml · 样本 6
-  button MEMORY.md · 样本 7
-  button SOUL.md · 样本 7
-  button mcps.yaml · 样本 7
-  button routines.yaml · 样本 7
-  button connectors.yaml · 样本 7
-  button look_around.yaml · 样本 7
-  button MEMORY.md · 样本 8
-  button SOUL.md · 样本 8
-  button mcps.yaml · 样本 8
-  button routines.yaml · 样本 8
-  button connectors.yaml · 样本 8
-  button look_around.yaml · 样本 8
-  button MEMORY.md · 样本 9
-  button SOUL.md · 样本 9
-  button mcps.yaml · 样本 9
-  button routines.yaml · 样本 9
-  button connectors.yaml · 样本 9
-  button look_around.yaml · 样本 9
-  button MEMORY.md · 样本 10
-  button SOUL.md · 样本 10
-  button mcps.yaml · 样本 10
-  button routines.yaml · 样本 10
-  button connectors.yaml · 样本 10
-  button look_around.yaml · 样本 10
-  button MEMORY.md · 样本 11
-  button SOUL.md · 样本 11
-  button mcps.yaml · 样本 11
-  button routines.yaml · 样本 11
-  button connectors.yaml · 样本 11
-  button look_around.yaml · 样本 11
-  button MEMORY.md · 样本 12
-  button SOUL.md · 样本 12
-  button mcps.yaml · 样本 12
-  button routines.yaml · 样本 12
-  button connectors.yaml · 样本 12
-  button look_around.yaml · 样本 12
-  button MEMORY.md · 样本 13
-  button SOUL.md · 样本 13
-  button mcps.yaml · 样本 13
-  button routines.yaml · 样本 13
-  button connectors.yaml · 样本 13
-  button look_around.yaml · 样本 13
-  button MEMORY.md · 样本 14
-  button SOUL.md · 样本 14
-  button mcps.yaml · 样本 14
-  button routines.yaml · 样本 14
-  button connectors.yaml · 样本 14
-  button look_around.yaml · 样本 14
-  button MEMORY.md · 样本 15
-  button SOUL.md · 样本 15
-  button mcps.yaml · 样本 15
-  button routines.yaml · 样本 15
-  button connectors.yaml · 样本 15
-  button look_around.yaml · 样本 15
-  button MEMORY.md · 样本 16
-  button SOUL.md · 样本 16
-  button mcps.yaml · 样本 16
-  button routines.yaml · 样本 16
-  button connectors.yaml · 样本 16
-  button look_around.yaml · 样本 16
-  button MEMORY.md · 样本 17
-  button SOUL.md · 样本 17
-  button mcps.yaml · 样本 17
-  button routines.yaml · 样本 17
-  button connectors.yaml · 样本 17
-  button look_around.yaml · 样本 17
-  button MEMORY.md · 样本 18
-  button SOUL.md · 样本 18
-  button mcps.yaml · 样本 18
-  button routines.yaml · 样本 18
-  button connectors.yaml · 样本 18
-  button look_around.yaml · 样本 18
-  button MEMORY.md · 样本 19
-  button SOUL.md · 样本 19
-  button mcps.yaml · 样本 19
-  button routines.yaml · 样本 19
-  button connectors.yaml · 样本 19
-  button look_around.yaml · 样本 19
-  button MEMORY.md · 样本 20
-  button SOUL.md · 样本 20
-  button mcps.yaml · 样本 20
-  button routines.yaml · 样本 20
-  button connectors.yaml · 样本 20
-  button look_around.yaml · 样本 20
-  button MEMORY.md · 样本 21
-  button SOUL.md · 样本 21
-  button mcps.yaml · 样本 21
-  button routines.yaml · 样本 21
-  button connectors.yaml · 样本 21
-  button look_around.yaml · 样本 21
-  button MEMORY.md · 样本 22
-  button SOUL.md · 样本 22
-  button mcps.yaml · 样本 22
-  button routines.yaml · 样本 22
-  button connectors.yaml · 样本 22
-  button look_around.yaml · 样本 22
-  button MEMORY.md · 样本 23
-  button SOUL.md · 样本 23
-  button mcps.yaml · 样本 23
-  button routines.yaml · 样本 23
-  button connectors.yaml · 样本 23
-  button look_around.yaml · 样本 23
-  button MEMORY.md · 样本 24
-  button SOUL.md · 样本 24
-  button mcps.yaml · 样本 24
-  button routines.yaml · 样本 24
-  button connectors.yaml · 样本 24
-  button look_around.yaml · 样本 24
-  button MEMORY.md · 样本 25
-  button SOUL.md · 样本 25
-  button mcps.yaml · 样本 25
-  button routines.yaml · 样本 25
-  button connectors.yaml · 样本 25
-  button look_around.yaml · 样本 25
-  button MEMORY.md · 样本 26
-  button SOUL.md · 样本 26
-  button mcps.yaml · 样本 26
-  button routines.yaml · 样本 26
-  button connectors.yaml · 样本 26
-  button look_around.yaml · 样本 26
-  button MEMORY.md · 样本 27
-  button SOUL.md · 样本 27
-  button mcps.yaml · 样本 27
-  button routines.yaml · 样本 27
-  button connectors.yaml · 样本 27
-  button look_around.yaml · 样本 27
-  button MEMORY.md · 样本 28
-  button SOUL.md · 样本 28
-  button mcps.yaml · 样本 28
-  button routines.yaml · 样本 28
-  button look_around.yaml · 样本 28
-  button MEMORY.md · 样本 29
-  button SOUL.md · 样本 29
-  button mcps.yaml · 样本 29
-  button routines.yaml · 样本 29
-  button look_around.yaml · 样本 29
-  button MEMORY.md · 样本 30
-  button SOUL.md · 样本 30
-  button mcps.yaml · 样本 30
-  button MEMORY.md · 样本 31
-  button SOUL.md · 样本 31
-  button mcps.yaml · 样本 31
-  button MEMORY.md · 样本 32
-  button SOUL.md · 样本 32
-  button mcps.yaml · 样本 32
-  button MEMORY.md · 样本 33
-  button SOUL.md · 样本 33
-  button mcps.yaml · 样本 33
-Filter by helper
-  button MEMORY.md · 旅行清单 (1)
-  button SOUL.md · 旅行清单 (1)
-  button mcps.yaml · 旅行清单 (1)
-  button routines.yaml · 旅行清单 (1)
-  button connectors.yaml · 旅行清单 (1)
-  button look_around.yaml · 旅行清单 (1)
-  button journal/2026-12.md · 旅行清单 (1)
-  button MEMORY.md · 旅行清单 (2)
-  button SOUL.md · 旅行清单 (2)
-  button mcps.yaml · 旅行清单 (2)
-  button routines.yaml · 旅行清单 (2)
-  button connectors.yaml · 旅行清单 (2)
-  button look_around.yaml · 旅行清单 (2)
-  button journal/2026-12.md · 旅行清单 (2)
-Filter to one helper folder
-  button MEMORY.md · 旅行清单 (2)
-  button SOUL.md · 旅行清单 (2)
-  button mcps.yaml · 旅行清单 (2)
-  button routines.yaml · 旅行清单 (2)
-  button connectors.yaml · 旅行清单 (2)
-  button look_around.yaml · 旅行清单 (2)
-  button journal/2026-12.md · 旅行清单 (2)
-Clear and reverse · matching memory buttons
-  button MEMORY.md · 样本 33
-  button MEMORY.md · 样本 32
-  button MEMORY.md · 样本 31
-  button MEMORY.md · 样本 30
-  button MEMORY.md · 样本 29
-  button MEMORY.md · 样本 28
-  button MEMORY.md · 样本 27
-  button MEMORY.md · 样本 26
-  button MEMORY.md · 样本 25
-  button MEMORY.md · 样本 24
-  button MEMORY.md · 样本 23
-  button MEMORY.md · 样本 22
-  button MEMORY.md · 样本 21
-  button MEMORY.md · 样本 20
-  button MEMORY.md · 样本 19
-  button MEMORY.md · 样本 18
-  button MEMORY.md · 样本 17
-  button MEMORY.md · 样本 16
-  button MEMORY.md · 样本 15
-  button MEMORY.md · 样本 14
-  button MEMORY.md · 样本 13
-  button MEMORY.md · 样本 12
-  button MEMORY.md · 样本 11
-  button MEMORY.md · 样本 10
-  button MEMORY.md · 样本 9
-  button MEMORY.md · 样本 8
-  button MEMORY.md · 样本 7
-  button MEMORY.md · 样本 6
-  button MEMORY.md · 样本 5
-  button MEMORY.md · 样本 4
-  button MEMORY.md · 助手与 Agent
-  button MEMORY.md · 旅行清单 (2)
-  button MEMORY.md · 旅行清单 (1)
-  button MEMORY.md · 花园笔记
-Chromium 149.0.7827.55 / en-light / 17442769e40ae0fef4d4e804cabc33d425ea1ddb
-Accessibility.getFullAXTree · Local Mirror list · synthetic data
-All buttons (197 distinct names from 197)
-  button README.md · Profile & Rules
-  button profile/RULES.md · Profile & Rules
-  button profile/USER_PROFILE.md · Profile & Rules
-  button profile/style-profile.md · Profile & Rules
-  button MEMORY.md · Garden Notes
-  button SOUL.md · Garden Notes
-  button mcps.yaml · Garden Notes
-  button routines.yaml · Garden Notes
-  button connectors.yaml · Garden Notes
-  button look_around.yaml · Garden Notes
-  button journal/2026-12.md · Garden Notes
-  button MEMORY.md · Travel List (1)
-  button SOUL.md · Travel List (1)
-  button mcps.yaml · Travel List (1)
-  button routines.yaml · Travel List (1)
-  button connectors.yaml · Travel List (1)
-  button look_around.yaml · Travel List (1)
-  button journal/2026-12.md · Travel List (1)
-  button MEMORY.md · Travel List (2)
-  button SOUL.md · Travel List (2)
-  button mcps.yaml · Travel List (2)
-  button routines.yaml · Travel List (2)
-  button connectors.yaml · Travel List (2)
-  button look_around.yaml · Travel List (2)
-  button journal/2026-12.md · Travel List (2)
-  button MEMORY.md · Helpers & Agents
-  button SOUL.md · Helpers & Agents
-  button mcps.yaml · Helpers & Agents
-  button routines.yaml · Helpers & Agents
-  button connectors.yaml · Helpers & Agents
-  button look_around.yaml · Helpers & Agents
-  button MEMORY.md · Sample 4
-  button SOUL.md · Sample 4
-  button mcps.yaml · Sample 4
-  button routines.yaml · Sample 4
-  button connectors.yaml · Sample 4
-  button look_around.yaml · Sample 4
-  button MEMORY.md · Sample 5
-  button SOUL.md · Sample 5
-  button mcps.yaml · Sample 5
-  button routines.yaml · Sample 5
-  button connectors.yaml · Sample 5
-  button look_around.yaml · Sample 5
-  button MEMORY.md · Sample 6
-  button SOUL.md · Sample 6
-  button mcps.yaml · Sample 6
-  button routines.yaml · Sample 6
-  button connectors.yaml · Sample 6
-  button look_around.yaml · Sample 6
-  button MEMORY.md · Sample 7
-  button SOUL.md · Sample 7
-  button mcps.yaml · Sample 7
-  button routines.yaml · Sample 7
-  button connectors.yaml · Sample 7
-  button look_around.yaml · Sample 7
-  button MEMORY.md · Sample 8
-  button SOUL.md · Sample 8
-  button mcps.yaml · Sample 8
-  button routines.yaml · Sample 8
-  button connectors.yaml · Sample 8
-  button look_around.yaml · Sample 8
-  button MEMORY.md · Sample 9
-  button SOUL.md · Sample 9
-  button mcps.yaml · Sample 9
-  button routines.yaml · Sample 9
-  button connectors.yaml · Sample 9
-  button look_around.yaml · Sample 9
-  button MEMORY.md · Sample 10
-  button SOUL.md · Sample 10
-  button mcps.yaml · Sample 10
-  button routines.yaml · Sample 10
-  button connectors.yaml · Sample 10
-  button look_around.yaml · Sample 10
-  button MEMORY.md · Sample 11
-  button SOUL.md · Sample 11
-  button mcps.yaml · Sample 11
-  button routines.yaml · Sample 11
-  button connectors.yaml · Sample 11
-  button look_around.yaml · Sample 11
-  button MEMORY.md · Sample 12
-  button SOUL.md · Sample 12
-  button mcps.yaml · Sample 12
-  button routines.yaml · Sample 12
-  button connectors.yaml · Sample 12
-  button look_around.yaml · Sample 12
-  button MEMORY.md · Sample 13
-  button SOUL.md · Sample 13
-  button mcps.yaml · Sample 13
-  button routines.yaml · Sample 13
-  button connectors.yaml · Sample 13
-  button look_around.yaml · Sample 13
-  button MEMORY.md · Sample 14
-  button SOUL.md · Sample 14
-  button mcps.yaml · Sample 14
-  button routines.yaml · Sample 14
-  button connectors.yaml · Sample 14
-  button look_around.yaml · Sample 14
-  button MEMORY.md · Sample 15
-  button SOUL.md · Sample 15
-  button mcps.yaml · Sample 15
-  button routines.yaml · Sample 15
-  button connectors.yaml · Sample 15
-  button look_around.yaml · Sample 15
-  button MEMORY.md · Sample 16
-  button SOUL.md · Sample 16
-  button mcps.yaml · Sample 16
-  button routines.yaml · Sample 16
-  button connectors.yaml · Sample 16
-  button look_around.yaml · Sample 16
-  button MEMORY.md · Sample 17
-  button SOUL.md · Sample 17
-  button mcps.yaml · Sample 17
-  button routines.yaml · Sample 17
-  button connectors.yaml · Sample 17
-  button look_around.yaml · Sample 17
-  button MEMORY.md · Sample 18
-  button SOUL.md · Sample 18
-  button mcps.yaml · Sample 18
-  button routines.yaml · Sample 18
-  button connectors.yaml · Sample 18
-  button look_around.yaml · Sample 18
-  button MEMORY.md · Sample 19
-  button SOUL.md · Sample 19
-  button mcps.yaml · Sample 19
-  button routines.yaml · Sample 19
-  button connectors.yaml · Sample 19
-  button look_around.yaml · Sample 19
-  button MEMORY.md · Sample 20
-  button SOUL.md · Sample 20
-  button mcps.yaml · Sample 20
-  button routines.yaml · Sample 20
-  button connectors.yaml · Sample 20
-  button look_around.yaml · Sample 20
-  button MEMORY.md · Sample 21
-  button SOUL.md · Sample 21
-  button mcps.yaml · Sample 21
-  button routines.yaml · Sample 21
-  button connectors.yaml · Sample 21
-  button look_around.yaml · Sample 21
-  button MEMORY.md · Sample 22
-  button SOUL.md · Sample 22
-  button mcps.yaml · Sample 22
-  button routines.yaml · Sample 22
-  button connectors.yaml · Sample 22
-  button look_around.yaml · Sample 22
-  button MEMORY.md · Sample 23
-  button SOUL.md · Sample 23
-  button mcps.yaml · Sample 23
-  button routines.yaml · Sample 23
-  button connectors.yaml · Sample 23
-  button look_around.yaml · Sample 23
-  button MEMORY.md · Sample 24
-  button SOUL.md · Sample 24
-  button mcps.yaml · Sample 24
-  button routines.yaml · Sample 24
-  button connectors.yaml · Sample 24
-  button look_around.yaml · Sample 24
-  button MEMORY.md · Sample 25
-  button SOUL.md · Sample 25
-  button mcps.yaml · Sample 25
-  button routines.yaml · Sample 25
-  button connectors.yaml · Sample 25
-  button look_around.yaml · Sample 25
-  button MEMORY.md · Sample 26
-  button SOUL.md · Sample 26
-  button mcps.yaml · Sample 26
-  button routines.yaml · Sample 26
-  button connectors.yaml · Sample 26
-  button look_around.yaml · Sample 26
-  button MEMORY.md · Sample 27
-  button SOUL.md · Sample 27
-  button mcps.yaml · Sample 27
-  button routines.yaml · Sample 27
-  button connectors.yaml · Sample 27
-  button look_around.yaml · Sample 27
-  button MEMORY.md · Sample 28
-  button SOUL.md · Sample 28
-  button mcps.yaml · Sample 28
-  button routines.yaml · Sample 28
-  button look_around.yaml · Sample 28
-  button MEMORY.md · Sample 29
-  button SOUL.md · Sample 29
-  button mcps.yaml · Sample 29
-  button routines.yaml · Sample 29
-  button look_around.yaml · Sample 29
-  button MEMORY.md · Sample 30
-  button SOUL.md · Sample 30
-  button mcps.yaml · Sample 30
-  button MEMORY.md · Sample 31
-  button SOUL.md · Sample 31
-  button mcps.yaml · Sample 31
-  button MEMORY.md · Sample 32
-  button SOUL.md · Sample 32
-  button mcps.yaml · Sample 32
-  button MEMORY.md · Sample 33
-  button SOUL.md · Sample 33
-  button mcps.yaml · Sample 33
-Filter by helper
-  button MEMORY.md · Travel List (1)
-  button SOUL.md · Travel List (1)
-  button mcps.yaml · Travel List (1)
-  button routines.yaml · Travel List (1)
-  button connectors.yaml · Travel List (1)
-  button look_around.yaml · Travel List (1)
-  button journal/2026-12.md · Travel List (1)
-  button MEMORY.md · Travel List (2)
-  button SOUL.md · Travel List (2)
-  button mcps.yaml · Travel List (2)
-  button routines.yaml · Travel List (2)
-  button connectors.yaml · Travel List (2)
-  button look_around.yaml · Travel List (2)
-  button journal/2026-12.md · Travel List (2)
-Filter to one helper folder
-  button MEMORY.md · Travel List (2)
-  button SOUL.md · Travel List (2)
-  button mcps.yaml · Travel List (2)
-  button routines.yaml · Travel List (2)
-  button connectors.yaml · Travel List (2)
-  button look_around.yaml · Travel List (2)
-  button journal/2026-12.md · Travel List (2)
-Clear and reverse · matching memory buttons
-  button MEMORY.md · Sample 33
-  button MEMORY.md · Sample 32
-  button MEMORY.md · Sample 31
-  button MEMORY.md · Sample 30
-  button MEMORY.md · Sample 29
-  button MEMORY.md · Sample 28
-  button MEMORY.md · Sample 27
-  button MEMORY.md · Sample 26
-  button MEMORY.md · Sample 25
-  button MEMORY.md · Sample 24
-  button MEMORY.md · Sample 23
-  button MEMORY.md · Sample 22
-  button MEMORY.md · Sample 21
-  button MEMORY.md · Sample 20
-  button MEMORY.md · Sample 19
-  button MEMORY.md · Sample 18
-  button MEMORY.md · Sample 17
-  button MEMORY.md · Sample 16
-  button MEMORY.md · Sample 15
-  button MEMORY.md · Sample 14
-  button MEMORY.md · Sample 13
-  button MEMORY.md · Sample 12
-  button MEMORY.md · Sample 11
-  button MEMORY.md · Sample 10
-  button MEMORY.md · Sample 9
-  button MEMORY.md · Sample 8
-  button MEMORY.md · Sample 7
-  button MEMORY.md · Sample 6
-  button MEMORY.md · Sample 5
-  button MEMORY.md · Sample 4
-  button MEMORY.md · Helpers & Agents
-  button MEMORY.md · Travel List (2)
-  button MEMORY.md · Travel List (1)
-  button MEMORY.md · Garden Notes
-Chromium 149.0.7827.55 / en-dark / 17442769e40ae0fef4d4e804cabc33d425ea1ddb
-Accessibility.getFullAXTree · Local Mirror list · synthetic data
-All buttons (197 distinct names from 197)
-  button README.md · Profile & Rules
-  button profile/RULES.md · Profile & Rules
-  button profile/USER_PROFILE.md · Profile & Rules
-  button profile/style-profile.md · Profile & Rules
-  button MEMORY.md · Garden Notes
-  button SOUL.md · Garden Notes
-  button mcps.yaml · Garden Notes
-  button routines.yaml · Garden Notes
-  button connectors.yaml · Garden Notes
-  button look_around.yaml · Garden Notes
-  button journal/2026-12.md · Garden Notes
-  button MEMORY.md · Travel List (1)
-  button SOUL.md · Travel List (1)
-  button mcps.yaml · Travel List (1)
-  button routines.yaml · Travel List (1)
-  button connectors.yaml · Travel List (1)
-  button look_around.yaml · Travel List (1)
-  button journal/2026-12.md · Travel List (1)
-  button MEMORY.md · Travel List (2)
-  button SOUL.md · Travel List (2)
-  button mcps.yaml · Travel List (2)
-  button routines.yaml · Travel List (2)
-  button connectors.yaml · Travel List (2)
-  button look_around.yaml · Travel List (2)
-  button journal/2026-12.md · Travel List (2)
-  button MEMORY.md · Helpers & Agents
-  button SOUL.md · Helpers & Agents
-  button mcps.yaml · Helpers & Agents
-  button routines.yaml · Helpers & Agents
-  button connectors.yaml · Helpers & Agents
-  button look_around.yaml · Helpers & Agents
-  button MEMORY.md · Sample 4
-  button SOUL.md · Sample 4
-  button mcps.yaml · Sample 4
-  button routines.yaml · Sample 4
-  button connectors.yaml · Sample 4
-  button look_around.yaml · Sample 4
-  button MEMORY.md · Sample 5
-  button SOUL.md · Sample 5
-  button mcps.yaml · Sample 5
-  button routines.yaml · Sample 5
-  button connectors.yaml · Sample 5
-  button look_around.yaml · Sample 5
-  button MEMORY.md · Sample 6
-  button SOUL.md · Sample 6
-  button mcps.yaml · Sample 6
-  button routines.yaml · Sample 6
-  button connectors.yaml · Sample 6
-  button look_around.yaml · Sample 6
-  button MEMORY.md · Sample 7
-  button SOUL.md · Sample 7
-  button mcps.yaml · Sample 7
-  button routines.yaml · Sample 7
-  button connectors.yaml · Sample 7
-  button look_around.yaml · Sample 7
-  button MEMORY.md · Sample 8
-  button SOUL.md · Sample 8
-  button mcps.yaml · Sample 8
-  button routines.yaml · Sample 8
-  button connectors.yaml · Sample 8
-  button look_around.yaml · Sample 8
-  button MEMORY.md · Sample 9
-  button SOUL.md · Sample 9
-  button mcps.yaml · Sample 9
-  button routines.yaml · Sample 9
-  button connectors.yaml · Sample 9
-  button look_around.yaml · Sample 9
-  button MEMORY.md · Sample 10
-  button SOUL.md · Sample 10
-  button mcps.yaml · Sample 10
-  button routines.yaml · Sample 10
-  button connectors.yaml · Sample 10
-  button look_around.yaml · Sample 10
-  button MEMORY.md · Sample 11
-  button SOUL.md · Sample 11
-  button mcps.yaml · Sample 11
-  button routines.yaml · Sample 11
-  button connectors.yaml · Sample 11
-  button look_around.yaml · Sample 11
-  button MEMORY.md · Sample 12
-  button SOUL.md · Sample 12
-  button mcps.yaml · Sample 12
-  button routines.yaml · Sample 12
-  button connectors.yaml · Sample 12
-  button look_around.yaml · Sample 12
-  button MEMORY.md · Sample 13
-  button SOUL.md · Sample 13
-  button mcps.yaml · Sample 13
-  button routines.yaml · Sample 13
-  button connectors.yaml · Sample 13
-  button look_around.yaml · Sample 13
-  button MEMORY.md · Sample 14
-  button SOUL.md · Sample 14
-  button mcps.yaml · Sample 14
-  button routines.yaml · Sample 14
-  button connectors.yaml · Sample 14
-  button look_around.yaml · Sample 14
-  button MEMORY.md · Sample 15
-  button SOUL.md · Sample 15
-  button mcps.yaml · Sample 15
-  button routines.yaml · Sample 15
-  button connectors.yaml · Sample 15
-  button look_around.yaml · Sample 15
-  button MEMORY.md · Sample 16
-  button SOUL.md · Sample 16
-  button mcps.yaml · Sample 16
-  button routines.yaml · Sample 16
-  button connectors.yaml · Sample 16
-  button look_around.yaml · Sample 16
-  button MEMORY.md · Sample 17
-  button SOUL.md · Sample 17
-  button mcps.yaml · Sample 17
-  button routines.yaml · Sample 17
-  button connectors.yaml · Sample 17
-  button look_around.yaml · Sample 17
-  button MEMORY.md · Sample 18
-  button SOUL.md · Sample 18
-  button mcps.yaml · Sample 18
-  button routines.yaml · Sample 18
-  button connectors.yaml · Sample 18
-  button look_around.yaml · Sample 18
-  button MEMORY.md · Sample 19
-  button SOUL.md · Sample 19
-  button mcps.yaml · Sample 19
-  button routines.yaml · Sample 19
-  button connectors.yaml · Sample 19
-  button look_around.yaml · Sample 19
-  button MEMORY.md · Sample 20
-  button SOUL.md · Sample 20
-  button mcps.yaml · Sample 20
-  button routines.yaml · Sample 20
-  button connectors.yaml · Sample 20
-  button look_around.yaml · Sample 20
-  button MEMORY.md · Sample 21
-  button SOUL.md · Sample 21
-  button mcps.yaml · Sample 21
-  button routines.yaml · Sample 21
-  button connectors.yaml · Sample 21
-  button look_around.yaml · Sample 21
-  button MEMORY.md · Sample 22
-  button SOUL.md · Sample 22
-  button mcps.yaml · Sample 22
-  button routines.yaml · Sample 22
-  button connectors.yaml · Sample 22
-  button look_around.yaml · Sample 22
-  button MEMORY.md · Sample 23
-  button SOUL.md · Sample 23
-  button mcps.yaml · Sample 23
-  button routines.yaml · Sample 23
-  button connectors.yaml · Sample 23
-  button look_around.yaml · Sample 23
-  button MEMORY.md · Sample 24
-  button SOUL.md · Sample 24
-  button mcps.yaml · Sample 24
-  button routines.yaml · Sample 24
-  button connectors.yaml · Sample 24
-  button look_around.yaml · Sample 24
-  button MEMORY.md · Sample 25
-  button SOUL.md · Sample 25
-  button mcps.yaml · Sample 25
-  button routines.yaml · Sample 25
-  button connectors.yaml · Sample 25
-  button look_around.yaml · Sample 25
-  button MEMORY.md · Sample 26
-  button SOUL.md · Sample 26
-  button mcps.yaml · Sample 26
-  button routines.yaml · Sample 26
-  button connectors.yaml · Sample 26
-  button look_around.yaml · Sample 26
-  button MEMORY.md · Sample 27
-  button SOUL.md · Sample 27
-  button mcps.yaml · Sample 27
-  button routines.yaml · Sample 27
-  button connectors.yaml · Sample 27
-  button look_around.yaml · Sample 27
-  button MEMORY.md · Sample 28
-  button SOUL.md · Sample 28
-  button mcps.yaml · Sample 28
-  button routines.yaml · Sample 28
-  button look_around.yaml · Sample 28
-  button MEMORY.md · Sample 29
-  button SOUL.md · Sample 29
-  button mcps.yaml · Sample 29
-  button routines.yaml · Sample 29
-  button look_around.yaml · Sample 29
-  button MEMORY.md · Sample 30
-  button SOUL.md · Sample 30
-  button mcps.yaml · Sample 30
-  button MEMORY.md · Sample 31
-  button SOUL.md · Sample 31
-  button mcps.yaml · Sample 31
-  button MEMORY.md · Sample 32
-  button SOUL.md · Sample 32
-  button mcps.yaml · Sample 32
-  button MEMORY.md · Sample 33
-  button SOUL.md · Sample 33
-  button mcps.yaml · Sample 33
-Filter by helper
-  button MEMORY.md · Travel List (1)
-  button SOUL.md · Travel List (1)
-  button mcps.yaml · Travel List (1)
-  button routines.yaml · Travel List (1)
-  button connectors.yaml · Travel List (1)
-  button look_around.yaml · Travel List (1)
-  button journal/2026-12.md · Travel List (1)
-  button MEMORY.md · Travel List (2)
-  button SOUL.md · Travel List (2)
-  button mcps.yaml · Travel List (2)
-  button routines.yaml · Travel List (2)
-  button connectors.yaml · Travel List (2)
-  button look_around.yaml · Travel List (2)
-  button journal/2026-12.md · Travel List (2)
-Filter to one helper folder
-  button MEMORY.md · Travel List (2)
-  button SOUL.md · Travel List (2)
-  button mcps.yaml · Travel List (2)
-  button routines.yaml · Travel List (2)
-  button connectors.yaml · Travel List (2)
-  button look_around.yaml · Travel List (2)
-  button journal/2026-12.md · Travel List (2)
-Clear and reverse · matching memory buttons
-  button MEMORY.md · Sample 33
-  button MEMORY.md · Sample 32
-  button MEMORY.md · Sample 31
-  button MEMORY.md · Sample 30
-  button MEMORY.md · Sample 29
-  button MEMORY.md · Sample 28
-  button MEMORY.md · Sample 27
-  button MEMORY.md · Sample 26
-  button MEMORY.md · Sample 25
-  button MEMORY.md · Sample 24
-  button MEMORY.md · Sample 23
-  button MEMORY.md · Sample 22
-  button MEMORY.md · Sample 21
-  button MEMORY.md · Sample 20
-  button MEMORY.md · Sample 19
-  button MEMORY.md · Sample 18
-  button MEMORY.md · Sample 17
-  button MEMORY.md · Sample 16
-  button MEMORY.md · Sample 15
-  button MEMORY.md · Sample 14
-  button MEMORY.md · Sample 13
-  button MEMORY.md · Sample 12
-  button MEMORY.md · Sample 11
-  button MEMORY.md · Sample 10
-  button MEMORY.md · Sample 9
-  button MEMORY.md · Sample 8
-  button MEMORY.md · Sample 7
-  button MEMORY.md · Sample 6
-  button MEMORY.md · Sample 5
-  button MEMORY.md · Sample 4
-  button MEMORY.md · Helpers & Agents
-  button MEMORY.md · Travel List (2)
-  button MEMORY.md · Travel List (1)
-  button MEMORY.md · Garden Notes
-Chromium 149.0.7827.55 / zh-simple / 17442769e40ae0fef4d4e804cabc33d425ea1ddb
-Accessibility.getFullAXTree · Local Mirror list · synthetic data
-All buttons (75 distinct names from 75)
-  button 我的规则 · 个人画像与规则
-  button 我的画像 · 个人画像与规则
-  button 个人文风档案 (style-profile.md) · 个人画像与规则
-  button 工作记忆 · 花园笔记
-  button 角色设定 (SOUL.md) · 花园笔记
-  button 月度日志 · 2026-12 · 花园笔记
-  button 工作记忆 · 旅行清单 (1)
-  button 角色设定 (SOUL.md) · 旅行清单 (1)
-  button 月度日志 · 2026-12 · 旅行清单 (1)
-  button 工作记忆 · 旅行清单 (2)
-  button 角色设定 (SOUL.md) · 旅行清单 (2)
-  button 月度日志 · 2026-12 · 旅行清单 (2)
-  button 工作记忆 · 助手与 Agent
-  button 角色设定 (SOUL.md) · 助手与 Agent
-  button 工作记忆 · 样本 4
-  button 角色设定 (SOUL.md) · 样本 4
-  button 工作记忆 · 样本 5
-  button 角色设定 (SOUL.md) · 样本 5
-  button 工作记忆 · 样本 6
-  button 角色设定 (SOUL.md) · 样本 6
-  button 工作记忆 · 样本 7
-  button 角色设定 (SOUL.md) · 样本 7
-  button 工作记忆 · 样本 8
-  button 角色设定 (SOUL.md) · 样本 8
-  button 工作记忆 · 样本 9
-  button 角色设定 (SOUL.md) · 样本 9
-  button 工作记忆 · 样本 10
-  button 角色设定 (SOUL.md) · 样本 10
-  button 工作记忆 · 样本 11
-  button 角色设定 (SOUL.md) · 样本 11
-  button 工作记忆 · 样本 12
-  button 角色设定 (SOUL.md) · 样本 12
-  button 工作记忆 · 样本 13
-  button 角色设定 (SOUL.md) · 样本 13
-  button 工作记忆 · 样本 14
-  button 角色设定 (SOUL.md) · 样本 14
-  button 工作记忆 · 样本 15
-  button 角色设定 (SOUL.md) · 样本 15
-  button 工作记忆 · 样本 16
-  button 角色设定 (SOUL.md) · 样本 16
-  button 工作记忆 · 样本 17
-  button 角色设定 (SOUL.md) · 样本 17
-  button 工作记忆 · 样本 18
-  button 角色设定 (SOUL.md) · 样本 18
-  button 工作记忆 · 样本 19
-  button 角色设定 (SOUL.md) · 样本 19
-  button 工作记忆 · 样本 20
-  button 角色设定 (SOUL.md) · 样本 20
-  button 工作记忆 · 样本 21
-  button 角色设定 (SOUL.md) · 样本 21
-  button 工作记忆 · 样本 22
-  button 角色设定 (SOUL.md) · 样本 22
-  button 工作记忆 · 样本 23
-  button 角色设定 (SOUL.md) · 样本 23
-  button 工作记忆 · 样本 24
-  button 角色设定 (SOUL.md) · 样本 24
-  button 工作记忆 · 样本 25
-  button 角色设定 (SOUL.md) · 样本 25
-  button 工作记忆 · 样本 26
-  button 角色设定 (SOUL.md) · 样本 26
-  button 工作记忆 · 样本 27
-  button 角色设定 (SOUL.md) · 样本 27
-  button 工作记忆 · 样本 28
-  button 角色设定 (SOUL.md) · 样本 28
-  button 工作记忆 · 样本 29
-  button 角色设定 (SOUL.md) · 样本 29
-  button 工作记忆 · 样本 30
-  button 角色设定 (SOUL.md) · 样本 30
-  button 工作记忆 · 样本 31
-  button 角色设定 (SOUL.md) · 样本 31
-  button 工作记忆 · 样本 32
-  button 角色设定 (SOUL.md) · 样本 32
-  button 工作记忆 · 样本 33
-  button 角色设定 (SOUL.md) · 样本 33
-  button 展开 123 个高级配置文件
-Filter by helper
-  button 工作记忆 · 旅行清单 (1)
-  button 角色设定 (SOUL.md) · 旅行清单 (1)
-  button 月度日志 · 2026-12 · 旅行清单 (1)
-  button 工作记忆 · 旅行清单 (2)
-  button 角色设定 (SOUL.md) · 旅行清单 (2)
-  button 月度日志 · 2026-12 · 旅行清单 (2)
-  button 展开 8 个高级配置文件
-Filter to one helper folder
-  button 工作记忆 · 旅行清单 (2)
-  button 角色设定 (SOUL.md) · 旅行清单 (2)
-  button 月度日志 · 2026-12 · 旅行清单 (2)
-  button 展开 4 个高级配置文件
-Clear and reverse · matching memory buttons
-  button 工作记忆 · 样本 33
-  button 工作记忆 · 样本 32
-  button 工作记忆 · 样本 31
-  button 工作记忆 · 样本 30
-  button 工作记忆 · 样本 29
-  button 工作记忆 · 样本 28
-  button 工作记忆 · 样本 27
-  button 工作记忆 · 样本 26
-  button 工作记忆 · 样本 25
-  button 工作记忆 · 样本 24
-  button 工作记忆 · 样本 23
-  button 工作记忆 · 样本 22
-  button 工作记忆 · 样本 21
-  button 工作记忆 · 样本 20
-  button 工作记忆 · 样本 19
-  button 工作记忆 · 样本 18
-  button 工作记忆 · 样本 17
-  button 工作记忆 · 样本 16
-  button 工作记忆 · 样本 15
-  button 工作记忆 · 样本 14
-  button 工作记忆 · 样本 13
-  button 工作记忆 · 样本 12
-  button 工作记忆 · 样本 11
-  button 工作记忆 · 样本 10
-  button 工作记忆 · 样本 9
-  button 工作记忆 · 样本 8
-  button 工作记忆 · 样本 7
-  button 工作记忆 · 样本 6
-  button 工作记忆 · 样本 5
-  button 工作记忆 · 样本 4
-  button 工作记忆 · 助手与 Agent
-  button 工作记忆 · 旅行清单 (2)
-  button 工作记忆 · 旅行清单 (1)
-  button 工作记忆 · 花园笔记
-Chromium 149.0.7827.55 / en-simple / 17442769e40ae0fef4d4e804cabc33d425ea1ddb
-Accessibility.getFullAXTree · Local Mirror list · synthetic data
+Simple mode · Enter to show advanced files · 198 distinct names from 198 buttons · Enter to collapse · initial list restored
+AX role=button / name=Working Memory · Travel List (1) / description=(none) / focused=true / DOM aria-current=true / preview=Spring trip · Garden tour
+AX role=button / name=Working Memory · Travel List (2) / description=(none) / focused=true / DOM aria-current=true / preview=Summer trip · Lakeside walk
 All buttons (75 distinct names from 75)
   button My Rules · Profile & Rules
   button My Profile · Profile & Rules
@@ -2455,8 +2252,8 @@ All buttons (75 distinct names from 75)
   button Working Memory · Travel List (2)
   button Instructions (SOUL.md) · Travel List (2)
   button Journal · 2026-12 · Travel List (2)
-  button Working Memory · Helpers & Agents
-  button Instructions (SOUL.md) · Helpers & Agents
+  button Working Memory · Helpers & Agents (1)
+  button Instructions (SOUL.md) · Helpers & Agents (1)
   button Working Memory · Sample 4
   button Instructions (SOUL.md) · Sample 4
   button Working Memory · Sample 5
@@ -2562,7 +2359,401 @@ Clear and reverse · matching memory buttons
   button Working Memory · Sample 6
   button Working Memory · Sample 5
   button Working Memory · Sample 4
-  button Working Memory · Helpers & Agents
+  button Working Memory · Helpers & Agents (1)
   button Working Memory · Travel List (2)
   button Working Memory · Travel List (1)
   button Working Memory · Garden Notes
+
+before
+Chromium 149.0.7827.55 / zh-simple / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Accessibility.getFullAXTree · Local Mirror list · synthetic data
+Simple mode · Enter to show advanced files · 12 distinct names from 198 buttons · Enter to collapse · initial list restored
+AX role=button / name=工作记忆 / description=agents/spring/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=春日行程 · 赏花
+AX role=button / name=工作记忆 / description=agents/summer/MEMORY.md / focused=true / DOM aria-current=(absent) / preview=夏日行程 · 湖畔散步
+All buttons (7 distinct names from 75)
+  button 我的规则
+  button 我的画像
+  button 个人文风档案 (style-profile.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 月度日志 · 2026-12
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 月度日志 · 2026-12
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 月度日志 · 2026-12
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 展开 123 个高级配置文件
+Filter by helper
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 月度日志 · 2026-12
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 月度日志 · 2026-12
+  button 展开 8 个高级配置文件
+Filter to one helper folder
+  button 工作记忆
+  button 角色设定 (SOUL.md)
+  button 月度日志 · 2026-12
+  button 展开 4 个高级配置文件
+Clear and reverse · matching memory buttons
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+  button 工作记忆
+
+after
+Chromium 149.0.7827.55 / zh-simple / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Accessibility.getFullAXTree · Local Mirror list · synthetic data
+Simple mode · Enter to show advanced files · 198 distinct names from 198 buttons · Enter to collapse · initial list restored
+AX role=button / name=工作记忆 · 旅行清单 (1) / description=(none) / focused=true / DOM aria-current=true / preview=春日行程 · 赏花
+AX role=button / name=工作记忆 · 旅行清单 (2) / description=(none) / focused=true / DOM aria-current=true / preview=夏日行程 · 湖畔散步
+All buttons (75 distinct names from 75)
+  button 我的规则 · 个人画像与规则
+  button 我的画像 · 个人画像与规则
+  button 个人文风档案 (style-profile.md) · 个人画像与规则
+  button 工作记忆 · 花园笔记
+  button 角色设定 (SOUL.md) · 花园笔记
+  button 月度日志 · 2026-12 · 花园笔记
+  button 工作记忆 · 旅行清单 (1)
+  button 角色设定 (SOUL.md) · 旅行清单 (1)
+  button 月度日志 · 2026-12 · 旅行清单 (1)
+  button 工作记忆 · 旅行清单 (2)
+  button 角色设定 (SOUL.md) · 旅行清单 (2)
+  button 月度日志 · 2026-12 · 旅行清单 (2)
+  button 工作记忆 · 助手与 Agent (1)
+  button 角色设定 (SOUL.md) · 助手与 Agent (1)
+  button 工作记忆 · 样本 4
+  button 角色设定 (SOUL.md) · 样本 4
+  button 工作记忆 · 样本 5
+  button 角色设定 (SOUL.md) · 样本 5
+  button 工作记忆 · 样本 6
+  button 角色设定 (SOUL.md) · 样本 6
+  button 工作记忆 · 样本 7
+  button 角色设定 (SOUL.md) · 样本 7
+  button 工作记忆 · 样本 8
+  button 角色设定 (SOUL.md) · 样本 8
+  button 工作记忆 · 样本 9
+  button 角色设定 (SOUL.md) · 样本 9
+  button 工作记忆 · 样本 10
+  button 角色设定 (SOUL.md) · 样本 10
+  button 工作记忆 · 样本 11
+  button 角色设定 (SOUL.md) · 样本 11
+  button 工作记忆 · 样本 12
+  button 角色设定 (SOUL.md) · 样本 12
+  button 工作记忆 · 样本 13
+  button 角色设定 (SOUL.md) · 样本 13
+  button 工作记忆 · 样本 14
+  button 角色设定 (SOUL.md) · 样本 14
+  button 工作记忆 · 样本 15
+  button 角色设定 (SOUL.md) · 样本 15
+  button 工作记忆 · 样本 16
+  button 角色设定 (SOUL.md) · 样本 16
+  button 工作记忆 · 样本 17
+  button 角色设定 (SOUL.md) · 样本 17
+  button 工作记忆 · 样本 18
+  button 角色设定 (SOUL.md) · 样本 18
+  button 工作记忆 · 样本 19
+  button 角色设定 (SOUL.md) · 样本 19
+  button 工作记忆 · 样本 20
+  button 角色设定 (SOUL.md) · 样本 20
+  button 工作记忆 · 样本 21
+  button 角色设定 (SOUL.md) · 样本 21
+  button 工作记忆 · 样本 22
+  button 角色设定 (SOUL.md) · 样本 22
+  button 工作记忆 · 样本 23
+  button 角色设定 (SOUL.md) · 样本 23
+  button 工作记忆 · 样本 24
+  button 角色设定 (SOUL.md) · 样本 24
+  button 工作记忆 · 样本 25
+  button 角色设定 (SOUL.md) · 样本 25
+  button 工作记忆 · 样本 26
+  button 角色设定 (SOUL.md) · 样本 26
+  button 工作记忆 · 样本 27
+  button 角色设定 (SOUL.md) · 样本 27
+  button 工作记忆 · 样本 28
+  button 角色设定 (SOUL.md) · 样本 28
+  button 工作记忆 · 样本 29
+  button 角色设定 (SOUL.md) · 样本 29
+  button 工作记忆 · 样本 30
+  button 角色设定 (SOUL.md) · 样本 30
+  button 工作记忆 · 样本 31
+  button 角色设定 (SOUL.md) · 样本 31
+  button 工作记忆 · 样本 32
+  button 角色设定 (SOUL.md) · 样本 32
+  button 工作记忆 · 样本 33
+  button 角色设定 (SOUL.md) · 样本 33
+  button 展开 123 个高级配置文件
+Filter by helper
+  button 工作记忆 · 旅行清单 (1)
+  button 角色设定 (SOUL.md) · 旅行清单 (1)
+  button 月度日志 · 2026-12 · 旅行清单 (1)
+  button 工作记忆 · 旅行清单 (2)
+  button 角色设定 (SOUL.md) · 旅行清单 (2)
+  button 月度日志 · 2026-12 · 旅行清单 (2)
+  button 展开 8 个高级配置文件
+Filter to one helper folder
+  button 工作记忆 · 旅行清单 (2)
+  button 角色设定 (SOUL.md) · 旅行清单 (2)
+  button 月度日志 · 2026-12 · 旅行清单 (2)
+  button 展开 4 个高级配置文件
+Clear and reverse · matching memory buttons
+  button 工作记忆 · 样本 33
+  button 工作记忆 · 样本 32
+  button 工作记忆 · 样本 31
+  button 工作记忆 · 样本 30
+  button 工作记忆 · 样本 29
+  button 工作记忆 · 样本 28
+  button 工作记忆 · 样本 27
+  button 工作记忆 · 样本 26
+  button 工作记忆 · 样本 25
+  button 工作记忆 · 样本 24
+  button 工作记忆 · 样本 23
+  button 工作记忆 · 样本 22
+  button 工作记忆 · 样本 21
+  button 工作记忆 · 样本 20
+  button 工作记忆 · 样本 19
+  button 工作记忆 · 样本 18
+  button 工作记忆 · 样本 17
+  button 工作记忆 · 样本 16
+  button 工作记忆 · 样本 15
+  button 工作记忆 · 样本 14
+  button 工作记忆 · 样本 13
+  button 工作记忆 · 样本 12
+  button 工作记忆 · 样本 11
+  button 工作记忆 · 样本 10
+  button 工作记忆 · 样本 9
+  button 工作记忆 · 样本 8
+  button 工作记忆 · 样本 7
+  button 工作记忆 · 样本 6
+  button 工作记忆 · 样本 5
+  button 工作记忆 · 样本 4
+  button 工作记忆 · 助手与 Agent (1)
+  button 工作记忆 · 旅行清单 (2)
+  button 工作记忆 · 旅行清单 (1)
+  button 工作记忆 · 花园笔记
+
+before
+Chromium 149.0.7827.55 / en-overviewLight / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Unfiltered subset · Accessibility.getFullAXTree
+  button README.md
+  button profile/RULES.md
+  button profile/USER_PROFILE.md
+  button profile/style-profile.md
+  button MEMORY.md
+  button SOUL.md
+
+after
+Chromium 149.0.7827.55 / en-overviewLight / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Unfiltered subset · Accessibility.getFullAXTree
+  button README.md · Profile & Rules
+  button profile/RULES.md · Profile & Rules
+  button profile/USER_PROFILE.md · Profile & Rules
+  button profile/style-profile.md · Profile & Rules
+  button MEMORY.md · Helpers & Agents (1)
+  button SOUL.md · Helpers & Agents (1)
+
+before
+Chromium 149.0.7827.55 / zh-overviewLight / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Unfiltered subset · Accessibility.getFullAXTree
+  button README.md
+  button profile/RULES.md
+  button profile/USER_PROFILE.md
+  button profile/style-profile.md
+  button MEMORY.md
+  button SOUL.md
+
+after
+Chromium 149.0.7827.55 / zh-overviewLight / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Unfiltered subset · Accessibility.getFullAXTree
+  button README.md · 个人画像与规则
+  button profile/RULES.md · 个人画像与规则
+  button profile/USER_PROFILE.md · 个人画像与规则
+  button profile/style-profile.md · 个人画像与规则
+  button MEMORY.md · 助手与 Agent (1)
+  button SOUL.md · 助手与 Agent (1)
+
+before
+Chromium 149.0.7827.55 / en-overviewDark / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Unfiltered subset · Accessibility.getFullAXTree
+  button README.md
+  button profile/RULES.md
+  button profile/USER_PROFILE.md
+  button profile/style-profile.md
+  button MEMORY.md
+  button SOUL.md
+
+after
+Chromium 149.0.7827.55 / en-overviewDark / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Unfiltered subset · Accessibility.getFullAXTree
+  button README.md · Profile & Rules
+  button profile/RULES.md · Profile & Rules
+  button profile/USER_PROFILE.md · Profile & Rules
+  button profile/style-profile.md · Profile & Rules
+  button MEMORY.md · Helpers & Agents (1)
+  button SOUL.md · Helpers & Agents (1)
+
+before
+Chromium 149.0.7827.55 / zh-overviewDark / e00e1c7c13d18886f4d11e8c530181220e1cc5aa
+Unfiltered subset · Accessibility.getFullAXTree
+  button README.md
+  button profile/RULES.md
+  button profile/USER_PROFILE.md
+  button profile/style-profile.md
+  button MEMORY.md
+  button SOUL.md
+
+after
+Chromium 149.0.7827.55 / zh-overviewDark / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Unfiltered subset · Accessibility.getFullAXTree
+  button README.md · 个人画像与规则
+  button profile/RULES.md · 个人画像与规则
+  button profile/USER_PROFILE.md · 个人画像与规则
+  button profile/style-profile.md · 个人画像与规则
+  button MEMORY.md · 助手与 Agent (1)
+  button SOUL.md · 助手与 Agent (1)
+
+After · separator and metadata check
+Chromium 149.0.7827.55 / en-edge / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Synthetic edge cases · Accessibility.getFullAXTree · 15 distinct names from 15 buttons
+No private values in button names, text or tooltips. Ordinary filenames retained. Missing and literal owners separated.
+Original
+SOUL.md · Team · Ops (1)
+SOUL.md · Team · Ops (2)
+Filter to one directory
+SOUL.md · Team · Ops (2)
+Reverse
+SOUL.md · Team · Ops (2)
+SOUL.md · Team · Ops (1)
+
+After · separator and metadata check
+Chromium 149.0.7827.55 / zh-edge / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Synthetic edge cases · Accessibility.getFullAXTree · 15 distinct names from 15 buttons
+No private values in button names, text or tooltips. Ordinary filenames retained. Missing and literal owners separated.
+Original
+SOUL.md · Team · Ops (1)
+SOUL.md · Team · Ops (2)
+Filter to one directory
+SOUL.md · Team · Ops (2)
+Reverse
+SOUL.md · Team · Ops (2)
+SOUL.md · Team · Ops (1)
+
+After · separator and metadata check
+Chromium 149.0.7827.55 / en-simpleEdge / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Synthetic edge cases · Accessibility.getFullAXTree · 16 distinct names from 16 buttons
+No private values in button names, text or tooltips. Ordinary filenames retained. Missing and literal owners separated.
+Original
+Journal · 2026-12 · Ops (1)
+Journal · 2026-12 · Ops (2)
+Filter to one directory
+Journal · 2026-12 · Ops (1)
+Reverse
+Journal · 2026-12 · Ops (2)
+Journal · 2026-12 · Ops (1)
+
+After · separator and metadata check
+Chromium 149.0.7827.55 / zh-simpleEdge / 50ec16e2349a6cdca5073cac6318e26877f3176f
+Synthetic edge cases · Accessibility.getFullAXTree · 16 distinct names from 16 buttons
+No private values in button names, text or tooltips. Ordinary filenames retained. Missing and literal owners separated.
+Original
+月度日志 · 2026-12 · Ops (1)
+月度日志 · 2026-12 · Ops (2)
+Filter to one directory
+月度日志 · 2026-12 · Ops (1)
+Reverse
+月度日志 · 2026-12 · Ops (2)
+月度日志 · 2026-12 · Ops (1)
