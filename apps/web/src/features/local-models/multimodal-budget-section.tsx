@@ -1,6 +1,7 @@
-import { useMemo } from "react";
+import { type ComponentProps, useId, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -9,6 +10,7 @@ import { cn } from "@/lib/cn";
 import { localModelsCustomHubMessages as ch } from "./multi-angle/custom-hub.messages";
 import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
 import { localModelsMessages as m } from "./local-models.messages";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 import { formatSimpleModelName } from "./locmodel-ux-lingerx/simple-mode-copy";
 import type {
   LocalModelsView,
@@ -18,10 +20,12 @@ import type {
   LocalMultimodalStatusView,
 } from "./local-models-queries";
 import { formatGigabytes } from "./local-models-rules";
+import { multimodalActionMessages as actions } from "./multimodal-actions.messages";
 import {
   computeUnifiedMultimodalBudget,
   type MultimodalRuntimeLiveState,
   type MultimodalSchedulingStrategy,
+  type UnifiedMultimodalBudget,
 } from "./multimodal-budget";
 
 const MB = 1024 * 1024;
@@ -203,10 +207,109 @@ function simpleEngineInstallPhaseText(
   }
 }
 
+type Control = LocalMultimodalEngineView | LocalMultimodalModelView;
+interface ControlLabel {
+  name: string;
+  target: string;
+}
+
+// Group the entire displayed catalog, including busy and non-actionable rows.
+// Use IDs only for stable ordering. Never announce a path or an opaque ID.
+function controlLabels(
+  budget: UnifiedMultimodalBudget,
+  simple: boolean,
+  t: Translate,
+) {
+  const presets = [...budget.imagePresets, budget.videoPreset];
+  const { omlx, mflux, "mlx-video": video } = budget.enginesById;
+  const rows = [
+    ...(omlx ? [omlx, ...budget.retrievalModels] : []),
+    ...(mflux
+      ? [
+          mflux,
+          ...budget.imagePresets.map((preset) => budget.modelsById[preset.id]),
+        ]
+      : []),
+    ...(video ? [video, budget.modelsById[budget.videoPreset.id]] : []),
+  ];
+  const groups = new Map<string, Control[]>();
+  const labels = new Map<Control, ControlLabel>();
+  for (const row of rows) {
+    if (!row) continue;
+    const fallback =
+      "engine" in row
+        ? t(ux.simpleFallbackModelName)
+        : simpleEngineLabel(row.id, t);
+    const name = simple
+      ? "engine" in row
+        ? formatSimpleModelName(
+            { id: row.id, name: row.name, quant: row.quantization },
+            fallback,
+          )
+        : fallback
+      : row.name.trim() || fallback;
+    labels.set(row, { name, target: name });
+    const key = name.replace(/\s+/gu, " ").toLowerCase();
+    const group = groups.get(key) ?? [];
+    group.push(row);
+    groups.set(key, group);
+  }
+  function detail(row: Control) {
+    if (!("engine" in row)) return simpleEngineLabel(row.id, t);
+    if (row.role === "embedding") return t(ch.hubModalityEmbedding);
+    if (row.role === "rerank") return t(ch.hubModalityReranker);
+    return (
+      presets.find((preset) => preset.id === row.id)?.name ??
+      t(m.multimodalGroupResidentTitle)
+    );
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const peers = new Map<string, Control[]>();
+    for (const row of group) {
+      const purpose = detail(row);
+      const samePurpose = peers.get(purpose) ?? [];
+      samePurpose.push(row);
+      peers.set(purpose, samePurpose);
+    }
+    for (const [purpose, matching] of peers) {
+      matching.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      matching.forEach((row, index) => {
+        const label = labels.get(row)!;
+        label.target = t(actions.qualified, {
+          name: label.name,
+          detail:
+            matching.length === 1
+              ? purpose
+              : t(actions.numbered, { detail: purpose, number: index + 1 }),
+        });
+      });
+    }
+  }
+  return labels;
+}
+
+function TargetButton({
+  children,
+  target,
+  ...props
+}: ComponentProps<typeof Button> & { children: string; target: string }) {
+  const t = useT();
+  return (
+    <Button
+      {...props}
+      aria-label={t(actions.target, { action: children, target })}
+    >
+      {children}
+    </Button>
+  );
+}
+
 function EngineControlBar({
   canMutate,
   engine,
   isSimpleMode = false,
+  label: { name, target },
   onManageAction,
   pendingTargetKey,
   t,
@@ -214,6 +317,7 @@ function EngineControlBar({
   canMutate: boolean;
   engine: LocalMultimodalEngineView;
   isSimpleMode?: boolean;
+  label: ControlLabel;
   onManageAction?: (request: LocalMultimodalActionRequest) => void;
   pendingTargetKey?: string | null;
   t: Translate;
@@ -232,9 +336,7 @@ function EngineControlBar({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="text-[11px] font-medium text-foreground/90">
-            {isSimpleMode
-              ? simpleEngineLabel(engine.id, t)
-              : t(m.multimodalEngineLabel, { name: engine.name })}
+            {isSimpleMode ? name : t(m.multimodalEngineLabel, { name })}
           </span>
           {!isSimpleMode && engine.version ? (
             <span className="text-[10px] tabular-nums text-muted-foreground">
@@ -247,7 +349,8 @@ function EngineControlBar({
         {canMutate && onManageAction ? (
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {engine.state === "installing" ? (
-              <Button
+              <TargetButton
+                target={target}
                 disabled={pending}
                 loading={pending}
                 onClick={() =>
@@ -261,13 +364,14 @@ function EngineControlBar({
                 tone="subtle"
               >
                 {t(m.multimodalActionCancel)}
-              </Button>
+              </TargetButton>
             ) : null}
 
             {!engine.installed &&
             engine.state !== "installing" &&
             engine.can_install ? (
-              <Button
+              <TargetButton
+                target={target}
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
@@ -283,13 +387,14 @@ function EngineControlBar({
                 {engine.state === "failed"
                   ? t(m.multimodalActionRetry)
                   : t(m.multimodalActionInstallEngine)}
-              </Button>
+              </TargetButton>
             ) : null}
 
             {engine.installed && engine.supports_service_control ? (
               engine.running ? (
                 engine.origin === "managed" ? (
-                  <Button
+                  <TargetButton
+                    target={target}
                     disabled={busy}
                     loading={pending}
                     onClick={() =>
@@ -303,10 +408,11 @@ function EngineControlBar({
                     tone="subtle"
                   >
                     {t(m.multimodalActionStopEngine)}
-                  </Button>
+                  </TargetButton>
                 ) : null
               ) : (
-                <Button
+                <TargetButton
+                  target={target}
                   disabled={busy}
                   loading={pending}
                   onClick={() =>
@@ -320,12 +426,13 @@ function EngineControlBar({
                   tone="secondary"
                 >
                   {t(m.multimodalActionStartEngine)}
-                </Button>
+                </TargetButton>
               )
             ) : null}
 
             {engine.installed && engine.can_uninstall ? (
-              <Button
+              <TargetButton
+                target={target}
                 data-voice-risk="confirm"
                 disabled={busy}
                 loading={pending}
@@ -340,7 +447,7 @@ function EngineControlBar({
                 tone="danger"
               >
                 {t(m.multimodalActionUninstallEngine)}
-              </Button>
+              </TargetButton>
             ) : null}
           </div>
         ) : null}
@@ -366,9 +473,49 @@ function EngineControlBar({
   );
 }
 
+// Mirror DISK_HEADROOM_BYTES in localmodels_multimodal/models.py for the hint.
+const DOWNLOAD_RESERVE_MIB = 512;
+
+// The catalog estimates full weights. Neither installed disk usage nor a
+// previous job's progress proves how many bytes the next download can reuse.
+// Only the downloader resolves files and checks the destination volume.
+function downloadSpaceHint(
+  size: number,
+  free: number | undefined,
+  t: Translate,
+) {
+  if (free === undefined || !Number.isSafeInteger(size) || size <= 0)
+    return null;
+  const required = size + DOWNLOAD_RESERVE_MIB * MB;
+  if (!Number.isSafeInteger(required) || free >= required) return null;
+  // The storage card rounds to tenths of a GiB. Show exact counts when
+  // that precision could make the estimate and free space look identical.
+  const format = (bytes: number) =>
+    required - free < (1024 * MB) / 10
+      ? t(actions.bytes, { value: bytes })
+      : formatGigabytes(bytes, t);
+  return t(actions.checkSpace, {
+    size: format(required),
+    free: format(free),
+    reserve: DOWNLOAD_RESERVE_MIB,
+  });
+}
+
+function offersDownload(model: LocalMultimodalModelView) {
+  return (
+    model.can_download &&
+    !model.installed &&
+    model.state !== "downloading" &&
+    model.state !== "removing"
+  );
+}
+
 function ModelControlRow({
   canMutate,
+  computerId,
+  diskFreeBytes,
   isSimpleMode = false,
+  label: { name, target },
   model,
   onManageAction,
   peakBytes,
@@ -377,7 +524,10 @@ function ModelControlRow({
   t,
 }: {
   canMutate: boolean;
+  computerId: string;
+  diskFreeBytes?: number;
   isSimpleMode?: boolean;
+  label: ControlLabel;
   model: LocalMultimodalModelView;
   onManageAction?: (request: LocalMultimodalActionRequest) => void;
   peakBytes?: number;
@@ -390,6 +540,41 @@ function ModelControlRow({
   const downloading = model.state === "downloading";
   const removing = model.state === "removing";
   const busy = pending || downloading || removing;
+  const showDownload = offersDownload(model);
+  const previousShortfall =
+    model.state === "failed" && model.error?.code === "DISK_INSUFFICIENT";
+  const hintId = useId();
+  const errorId = useId();
+  const hint =
+    canMutate && showDownload
+      ? downloadSpaceHint(model.estimated_disk_bytes, diskFreeBytes, t)
+      : null;
+  const [confirmation, setConfirmation] = useState<{
+    key: string;
+    opener: HTMLButtonElement;
+  } | null>(null);
+  // Drop an open prompt as soon as the action or its target changes. A
+  // later refresh must not resurrect a stale approval on another computer.
+  const confirmationKey =
+    hint && !busy
+      ? JSON.stringify([
+          computerId,
+          model.engine,
+          model.id,
+          model.repo_id,
+          model.state,
+          target,
+        ])
+      : null;
+  if (confirmation && confirmation.key !== confirmationKey) {
+    setConfirmation(null);
+  }
+  const download = () =>
+    onManageAction?.({
+      action: "download",
+      target_id: model.id,
+      target_type: "model",
+    });
 
   const doneBytes = model.job?.done_bytes ?? 0;
   const totalBytes = model.job?.total_bytes ?? model.estimated_disk_bytes;
@@ -453,13 +638,7 @@ function ModelControlRow({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className="truncate font-medium text-foreground/90">
-              {isSimpleMode
-                ? formatSimpleModelName({
-                    id: model.id,
-                    name: model.name,
-                    quant: model.quantization,
-                  })
-                : model.name}
+              {name}
             </span>
             <StrategyPill
               className={statusPill.className}
@@ -480,9 +659,11 @@ function ModelControlRow({
               </>
             ) : null}
             <span>
-              {t(m.multimodalDiskSize, {
-                size: formatGigabytes(displayDiskBytes, t),
-              })}
+              {Number.isSafeInteger(displayDiskBytes) && displayDiskBytes > 0
+                ? t(m.multimodalDiskSize, {
+                    size: formatGigabytes(displayDiskBytes, t),
+                  })
+                : t(m.hubSearchFitUnknown)}
             </span>
             {peakBytes ? (
               <>
@@ -500,7 +681,8 @@ function ModelControlRow({
         {canMutate && onManageAction ? (
           <div className="flex shrink-0 items-center gap-1.5">
             {downloading ? (
-              <Button
+              <TargetButton
+                target={target}
                 disabled={pending}
                 loading={pending}
                 onClick={() =>
@@ -514,31 +696,42 @@ function ModelControlRow({
                 tone="subtle"
               >
                 {t(m.multimodalActionCancel)}
-              </Button>
+              </TargetButton>
             ) : null}
 
-            {!model.installed && !downloading && model.can_download ? (
-              <Button
+            {showDownload ? (
+              <TargetButton
+                target={target}
+                aria-describedby={
+                  [hint && hintId, previousShortfall && errorId]
+                    .filter(Boolean)
+                    .join(" ") || undefined
+                }
+                aria-haspopup={hint ? "dialog" : undefined}
                 disabled={busy}
                 loading={pending}
-                onClick={() =>
-                  onManageAction({
-                    action: "download",
-                    target_id: model.id,
-                    target_type: "model",
-                  })
-                }
+                onClick={(event) => {
+                  if (confirmationKey) {
+                    setConfirmation({
+                      key: confirmationKey,
+                      opener: event.currentTarget,
+                    });
+                  } else {
+                    download();
+                  }
+                }}
                 size="compact"
                 tone="secondary"
               >
                 {model.state === "failed"
                   ? t(m.multimodalActionRetry)
                   : t(m.multimodalActionDownloadModel)}
-              </Button>
+              </TargetButton>
             ) : null}
 
             {model.installed && model.can_remove ? (
-              <Button
+              <TargetButton
+                target={target}
                 data-voice-risk="confirm"
                 disabled={busy}
                 loading={pending}
@@ -553,11 +746,20 @@ function ModelControlRow({
                 tone="danger"
               >
                 {t(m.multimodalActionRemoveModel)}
-              </Button>
+              </TargetButton>
             ) : null}
           </div>
         ) : null}
       </div>
+
+      {hint ? (
+        <p
+          className="mt-1 text-[11px] text-balance tabular-nums text-(--app-status-warning-text)"
+          id={hintId}
+        >
+          {hint}
+        </p>
+      ) : null}
 
       {downloading ? (
         <div className="mt-1.5">
@@ -588,12 +790,34 @@ function ModelControlRow({
       ) : null}
 
       {model.state === "failed" &&
-      (isSimpleMode || Boolean(model.error?.message)) ? (
-        <p className="mt-1 text-[11px] text-(--app-status-danger-text)">
-          {isSimpleMode
-            ? t(m.multimodalSimpleModelFailedNote)
-            : model.error?.message}
+      (previousShortfall || isSimpleMode || Boolean(model.error?.message)) ? (
+        <p
+          id={previousShortfall ? errorId : undefined}
+          className="mt-1 text-[11px] text-(--app-status-danger-text)"
+        >
+          {previousShortfall
+            ? t(actions.previousShortfall)
+            : isSimpleMode
+              ? t(m.multimodalSimpleModelFailedNote)
+              : model.error?.message}
+          {previousShortfall && !isSimpleMode && model.error?.message
+            ? ` ${model.error.message}`
+            : null}
         </p>
+      ) : null}
+      {confirmation && hint && confirmation.key === confirmationKey ? (
+        <ConfirmDialog
+          title={t(actions.confirmTitle, { target })}
+          description={t(actions.confirmDetails, { estimate: hint })}
+          confirmLabel={t(actions.continueDownload)}
+          confirmTone="primary"
+          onCancel={() => setConfirmation(null)}
+          onConfirm={() => {
+            setConfirmation(null);
+            download();
+          }}
+          returnFocusTo={() => confirmation.opener}
+        />
       ) : null}
     </li>
   );
@@ -625,10 +849,25 @@ export function MultimodalBudgetSection({
 }) {
   const t = useT();
   const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
-  const budget = useMemo(
-    () => computeUnifiedMultimodalBudget(view, liveStatus),
-    [liveStatus, view],
+  const computerId = view.computer?.computer_id;
+  const sameComputer = Boolean(
+    computerId?.trim() && computerId === liveStatus?.computer_id,
   );
+  const budget = useMemo(() => {
+    if (sameComputer) return computeUnifiedMultimodalBudget(view, liveStatus);
+    // The parent keys the runtime query by the selected computer even when
+    // older library snapshots omit its ID. Preserve only read-only telemetry.
+    if (computerId === undefined && liveStatus?.computer_id?.trim()) {
+      const { computer_id, online, available, arbiter } = liveStatus;
+      return computeUnifiedMultimodalBudget(view, {
+        computer_id,
+        online,
+        available,
+        arbiter,
+      });
+    }
+    return computeUnifiedMultimodalBudget(view);
+  }, [computerId, liveStatus, sameComputer, view]);
 
   if (!budget) return null;
 
@@ -738,9 +977,26 @@ export function MultimodalBudgetSection({
   const headroomText = formatGigabytes(budget.headroomBytes, t);
 
   const canMutate = Boolean(
-    budget.managementAvailable && !offline && !readOnly && onManageAction,
+    sameComputer &&
+    budget.managementAvailable &&
+    view.available &&
+    view.viewer_is_owner &&
+    view.computer?.status === "online" &&
+    !offline &&
+    !readOnly &&
+    onManageAction,
   );
+  const reportedFree = sameComputer
+    ? view.computer.host?.disk_free_bytes
+    : undefined;
+  const diskFreeBytes =
+    reportedFree !== undefined &&
+    Number.isSafeInteger(reportedFree) &&
+    reportedFree >= 0
+      ? reportedFree
+      : undefined;
   const omlxEngine = budget.enginesById.omlx;
+  const labels = controlLabels(budget, isSimpleMode, t);
   const mfluxEngine = budget.enginesById.mflux;
   const mlxVideoEngine = budget.enginesById["mlx-video"];
   const hasAnyInstalledImageModel = budget.imagePresets.some(
@@ -839,6 +1095,16 @@ export function MultimodalBudgetSection({
           {budget.platformSupported
             ? t(m.multimodalBudgetSubtitle)
             : t(m.multimodalPlatformUnsupportedNote)}
+        </p>
+      ) : null}
+
+      {canMutate &&
+      diskFreeBytes === undefined &&
+      Array.from(labels.keys()).some(
+        (row) => "engine" in row && offersDownload(row),
+      ) ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          {t(actions.freeUnknown)}
         </p>
       ) : null}
 
@@ -1021,6 +1287,7 @@ export function MultimodalBudgetSection({
                 canMutate={canMutate}
                 engine={omlxEngine}
                 isSimpleMode={isSimpleMode}
+                label={labels.get(omlxEngine)!}
                 onManageAction={onManageAction}
                 pendingTargetKey={pendingTargetKey}
                 t={t}
@@ -1030,8 +1297,11 @@ export function MultimodalBudgetSection({
                   {budget.retrievalModels.map((model) => (
                     <ModelControlRow
                       canMutate={canMutate}
+                      computerId={computerId}
+                      diskFreeBytes={diskFreeBytes}
                       isSimpleMode={isSimpleMode}
                       key={model.id}
+                      label={labels.get(model)!}
                       model={model}
                       onManageAction={onManageAction}
                       peakBytes={model.estimated_peak_bytes}
@@ -1120,6 +1390,7 @@ export function MultimodalBudgetSection({
                 canMutate={canMutate}
                 engine={mfluxEngine}
                 isSimpleMode={isSimpleMode}
+                label={labels.get(mfluxEngine)!}
                 onManageAction={onManageAction}
                 pendingTargetKey={pendingTargetKey}
                 t={t}
@@ -1131,8 +1402,11 @@ export function MultimodalBudgetSection({
                     return (
                       <ModelControlRow
                         canMutate={canMutate}
+                        computerId={computerId}
+                        diskFreeBytes={diskFreeBytes}
                         isSimpleMode={isSimpleMode}
                         key={preset.id}
+                        label={labels.get(managed)!}
                         model={managed}
                         onManageAction={onManageAction}
                         peakBytes={preset.peakBytes}
@@ -1229,6 +1503,7 @@ export function MultimodalBudgetSection({
                 canMutate={canMutate}
                 engine={mlxVideoEngine}
                 isSimpleMode={isSimpleMode}
+                label={labels.get(mlxVideoEngine)!}
                 onManageAction={onManageAction}
                 pendingTargetKey={pendingTargetKey}
                 t={t}
@@ -1237,7 +1512,10 @@ export function MultimodalBudgetSection({
                 <ul className="mt-2 space-y-1.5">
                   <ModelControlRow
                     canMutate={canMutate}
+                    computerId={computerId}
+                    diskFreeBytes={diskFreeBytes}
                     isSimpleMode={isSimpleMode}
+                    label={labels.get(videoModel)!}
                     model={videoModel}
                     onManageAction={onManageAction}
                     peakBytes={budget.videoPreset.peakBytes}
