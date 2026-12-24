@@ -1088,10 +1088,14 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
   refreshes run every 4 ticks (and probe immediately on the next tick when
   local credentials change, invalidating parked residents independently of
   public status changes).
-- When `session/new` needs authentication and the environment carries
-  `GEMINI_API_KEY` or `GOOGLE_API_KEY`, the adapter selects the
-  `gemini-api-key` method once and retries. A Google sign-in is never
-  replaced by a key.
+- Discovery checks the first `session/new` authentication challenge before
+  selecting a backup key. A wrapper with a file login gets its isolated
+  file attempt first. If no usable sign-in remains and the environment
+  carries `GEMINI_API_KEY` or `GOOGLE_API_KEY`, the adapter selects the
+  `gemini-api-key` method once and retries the empty session. A key has
+  its own local cooldown per model group and no Google account label.
+  If a grant expires after discovery, a turn using the fallback checks
+  that cooldown before sending a prompt.
 - The model catalog is the session's `model` config option: one model per
   family. A family's reasoning efforts are the levels its
   `<family>-<level>` entries in `availableModels` name, and each model's

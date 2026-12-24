@@ -1023,6 +1023,7 @@ func (t *antigravityTurn) park(outcome Outcome) bool {
 
 func (t *antigravityTurn) drive(prompt string, servers []any) {
 	outcome := t.exchange(prompt, servers)
+	outcome.AntigravityAPIKey = t.proc.conn.apiKeySelected.Load()
 	if status := interruptedStatus(t.runCtx); status != "" && outcome.Status != statusCompleted {
 		outcome.Status, outcome.FailureCode, outcome.Diagnostics = status, "", RuntimeFailureDiagnostics{}
 		if outcome.Error == "" {
@@ -1443,6 +1444,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 	}
 
+	if conn.apiKeySelected.Load() && spec.AntigravityAPIKeyBlocked != nil && spec.AntigravityAPIKeyBlocked() {
+		return failed("rate_limited", "Antigravity API key cooldown is active")
+	}
 	if t.hookEP != nil {
 		isolatedStoreRoot := ""
 		if t.proc.runtimeHome != "" {

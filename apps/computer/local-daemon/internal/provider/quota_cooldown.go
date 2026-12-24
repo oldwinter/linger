@@ -920,6 +920,9 @@ func quotaCooldownScopeKeyWithIdentity(
 	if runtime == "" {
 		return ""
 	}
+	if runtime == "antigravity" && spec.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey {
+		return runtime + ":api-key:" + native.AntigravityAPIKeyScope(spec.Environment) + ":bucket:" + normalizeQuotaBucket(runtime, bucket)
+	}
 	base := quotaCooldownBaseScopeKey(spec, credFingerprint)
 	if runtime != "antigravity" {
 		return base

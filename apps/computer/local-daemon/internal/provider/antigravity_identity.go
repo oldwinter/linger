@@ -150,6 +150,9 @@ func resolveEffectiveOperationAccountIdentity(
 	cachedIdentityKnown bool,
 ) (accountEmail string, identityKnown bool) {
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
+		if spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey {
+			return "", true
+		}
 		if runtimeHomePath != "" {
 			if isolated, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
 				if email := SanitizePublicAccountEmail(isolated.Email); email != "" {
@@ -364,9 +367,14 @@ func applyCompletedOperationIdentityAndCooldown(
 	result *Result,
 ) {
 	isAntigravity := strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity")
+	apiKey := isAntigravity && spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey
 	var observed ws.AntigravityPublicIdentity
 	hasObserved := false
-	if isAntigravity && runtimeHomePath != "" {
+	if apiKey {
+		// ACP may have rejected a previously discovered file grant. Never
+		// adopt that file or the host account on an API-key turn.
+		pinned.accountEmail, pinned.accountIdentityKnown = "", true
+	} else if isAntigravity && runtimeHomePath != "" {
 		postState := ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
 			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, postState, pinned) {
@@ -386,7 +394,7 @@ func applyCompletedOperationIdentityAndCooldown(
 		return
 	}
 	useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
-	credChanged := isAntigravity && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
+	credChanged := isAntigravity && !apiKey && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
 	effectiveAccountKeyHash := pinned.accountKeyHash
 	shouldAdoptObserved := false
 	if isAntigravity && hasObserved {
@@ -760,6 +768,15 @@ func cooldownRetryAfterSeconds(resetsAt, now time.Time) int64 {
 }
 
 func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey string, active QuotaCooldown) *Execution {
+	resultCh := make(chan Result, 1)
+	execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
+	execution.markReady()
+	resultCh <- quotaCooldownBlockedResult(e, spec, scopeKey, active)
+	close(resultCh)
+	return execution
+}
+
+func quotaCooldownBlockedResult(e Executor, spec OperationSpec, scopeKey string, active QuotaCooldown) Result {
 	accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveOperationFailureIdentity(spec, "", active.AccountEmail, active.AccountIdentityKnown, spec.Environment)
 	if blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey); shouldLog {
 		logger := e.Logger
@@ -773,10 +790,7 @@ func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey
 		}, accountEmail, overridePath)...)
 	}
 	reason := FormatQuotaWaitReason(spec.Provider, active.ResetsAt)
-	resultCh := make(chan Result, 1)
-	execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
-	execution.markReady()
-	resultCh <- Result{
+	return Result{
 		Status: "failed", FailureCode: "rate_limited", Error: reason, PublicDetail: reason, CooldownBlocked: true,
 		AccountEmail: accountEmail, AccountIdentityKnown: accountIdentityKnown,
 		ExecutableOverride: overridePath, ExecutableOverrideSource: overrideSource,
@@ -786,8 +800,6 @@ func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey
 			RawMessage: reason, FallbackAvailable: false,
 		},
 	}
-	close(resultCh)
-	return execution
 }
 
 // RefreshAndReadAntigravityHostActiveIdentity invalidates the cached Orca

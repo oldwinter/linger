@@ -41,6 +41,7 @@ type AntigravityCredentialStorageMode string
 const (
 	AntigravityStorageOrca          AntigravityCredentialStorageMode = "orca"
 	AntigravityStorageKeychain      AntigravityCredentialStorageMode = "keychain"
+	AntigravityStorageAPIKey        AntigravityCredentialStorageMode = "api_key"
 	AntigravityStorageSecretService AntigravityCredentialStorageMode = "secret_service"
 	AntigravityStorageFileStore     AntigravityCredentialStorageMode = "file_store"
 	AntigravityStorageIsolatedHome  AntigravityCredentialStorageMode = "isolated_home"

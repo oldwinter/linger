@@ -143,23 +143,22 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 	// A script can simply forward to agy. First ask for an empty session
 	// without exposing a stale file login to a Keychain-capable process.
 	identity, state, keychain := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
-	probe := func(useKeychain bool) (AntigravityProbe, error) {
-		return probeAntigravityLogin(ctx, inv, opts, env, identity, state, useKeychain)
+	tryFile := false
+	preferFile := func() bool {
+		tryFile = keychain && opts.CustomWrapper && localworkspace.ReadAntigravityAppDataTokenState(sourceDir).Exists
+		return tryFile
 	}
-	result, err := probe(keychain)
-	if err != nil || !keychain || !opts.CustomWrapper || !result.AuthenticationRequired || result.Stage != "session_new" || ctx.Err() != nil {
+	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, keychain, preferFile)
+	if err != nil || !tryFile || ctx.Err() != nil {
 		return result, err
 	}
 	// Only an explicit ACP authentication challenge warrants a second
 	// empty session in a fresh file-backed home. Never retry a prompt.
-	if !localworkspace.ReadAntigravityAppDataTokenState(sourceDir).Exists {
-		return result, nil
-	}
-	return probe(false)
+	return probeAntigravityLogin(ctx, inv, opts, env, identity, state, false, nil)
 }
 
 func probeAntigravityLogin(ctx context.Context, inv Invocation, opts AntigravityProbeOptions, env map[string]string,
-	identity localworkspace.AntigravityPublicIdentity, lookupState localworkspace.AntigravityIdentityLookupState, useKeychain bool,
+	identity localworkspace.AntigravityPublicIdentity, lookupState localworkspace.AntigravityIdentityLookupState, useKeychain bool, preferFile func() bool,
 ) (AntigravityProbe, error) {
 	result := AntigravityProbe{Stage: "prepare"}
 	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase)
@@ -187,9 +186,19 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			return err
 		}
 		openSession := func() (acpSession, bool, error) {
-			raw, err := acpOpenSession(ctx, conn, env, func() (json.RawMessage, error) {
+			open := func() (json.RawMessage, error) {
 				return conn.call(ctx, "session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-			})
+			}
+			raw, err := open()
+			if acpNeedsAuth(err) {
+				// Inspect the original challenge before a backup key can mask it.
+				if result.Stage == "session_new" && preferFile != nil && preferFile() {
+					return acpSession{}, true, nil
+				}
+				if conn.selectAntigravityAPIKey(ctx, env) {
+					raw, err = open()
+				}
+			}
 			if acpNeedsAuth(err) {
 				return acpSession{}, true, nil
 			}
@@ -261,6 +270,13 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 		err = errors.New("Antigravity probe process did not exit")
 	}
 	if err == nil && !result.AuthenticationRequired {
+		if proc.conn.apiKeySelected.Load() {
+			// A known, empty identity prevents discovery from filling in an
+			// unrelated Google account from the host or the rejected file.
+			result.LoginSource = localworkspace.AntigravityStorageAPIKey
+			result.AccountIdentityKnown = true
+			return result, nil
+		}
 		postRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
 		signal := localworkspace.AntigravityProbeIdentitySignal{
 			TokenModified:             preRunTokenState.ModifiedComparedTo(postRunTokenState),

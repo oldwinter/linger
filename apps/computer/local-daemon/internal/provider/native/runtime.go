@@ -145,6 +145,10 @@ type Profile struct {
 }
 
 type RunSpec struct {
+	// A stale OAuth observation can require a late switch to API-key auth.
+	// Check its cooldown after ACP authentication and before session/prompt.
+	AntigravityAPIKeyBlocked func() bool `json:"-"`
+
 	CodexVersion  string
 	Communication *runcommunication.Client `json:"-"`
 	Dir           string
@@ -256,6 +260,9 @@ type TokenCount struct {
 }
 
 type Outcome struct {
+	// True only after ACP accepted the API-key method on this connection.
+	AntigravityAPIKey bool `json:"-"`
+
 	Parked bool
 	Status string
 	Output string
