@@ -59,7 +59,9 @@ public final class LingerAppStore {
                     retireWorkspaceContent()
                 } else {
                     invalidateWorkspace()
-                    if !oldValue.biometricLocked { workspaceLease = core.makeWorkspace() }
+                    if !oldValue.biometricLocked, !core.biometricLocked, !lockController.isLocked {
+                        workspaceLease = core.makeWorkspace()
+                    }
                 }
             }
         }
@@ -67,6 +69,8 @@ public final class LingerAppStore {
     var workspaceEpoch: UInt64 = 0
     var workspaceLease: WorkspaceLease? = WorkspaceLease()
     var roomAttachmentOwners: [String: WorkspaceLease] = [:]
+    var roomRefreshSequenceByRoom: [String: UInt64] = [:]
+    var runPresentationSequenceByRunId: [String: UInt64] = [:]
     public var hosts: [HostProfileDTO] = []
     public var coreDiscoveredHosts: [DiscoveredHostDTO] = []
     public var roomsScope: RoomsScopeDTO = RoomsScopeDTO()
@@ -1015,7 +1019,7 @@ public final class LingerAppStore {
         let generation = hubGeneration
         let epoch = workspaceEpoch
         let control = scopes.filter { ["core", "hosts", "discovered", "settings", "diagnostics"].contains($0) }
-        let content = scopes.filter { !control.contains($0) }
+        var content = scopes.filter { !control.contains($0) }
         var reloadHelpers = false
         // Discover cold starts, switches and unlocks without pinning the control
         // read to the outgoing workspace. Never take business data from it.
@@ -1032,6 +1036,8 @@ public final class LingerAppStore {
                 let prevDemo = core.demoMode
                 let prevRelayPending = core.relayPendingCode
                 let connectionChanged = core.isConnected != decodedCore.isConnected || core.online != decodedCore.online
+                let phaseChanged = core.phase != decodedCore.phase
+                let lockChanged = core.biometricLocked != decodedCore.biometricLocked
                 if connectionChanged || decodedCore.biometricLocked {
                     // A core-only snapshot can arrive before the native dirty notification.
                     reloadHelpers = connectionChanged && !willLoadHelpers && (helpersController.loaded || helpersController.loading)
@@ -1096,7 +1102,20 @@ public final class LingerAppStore {
                     clearWave3TransientChatState()
                     clearWave8VoiceAndCompanionState()
                 }
-                if workspaceLease == nil { workspaceLease = decodedCore.makeWorkspace() }
+                if workspaceLease == nil,
+                   !decodedCore.biometricLocked,
+                   !lockController.isLocked
+                {
+                    workspaceLease = decodedCore.makeWorkspace()
+                }
+                if (connectionChanged || phaseChanged || lockChanged),
+                   !decodedCore.biometricLocked,
+                   !lockController.isLocked
+                {
+                    for projected in ["rooms", "live", "library"] where !content.contains(projected) {
+                        content.append(projected)
+                    }
+                }
                 workController.syncScope(scopeKey)
                 helpersController.syncScope(scopeKey)
                 syncWave7ControllersWithCurrentScope()
@@ -1947,7 +1966,7 @@ public final class LingerAppStore {
                 type: "lifecycle.setBiometricLocked",
                 payload: .object(["locked": .bool(false)])
             )
-            await refreshAllScopes(scopes: ["core"])
+            await refreshAllScopes(scopes: ["core", "rooms", "live", "library"])
             await flushDeepLinksIfReady()
             flushDeferredNotificationIfReady()
             drainPendingShareHandoffIfUnlocked()
@@ -1968,7 +1987,7 @@ public final class LingerAppStore {
             type: "lifecycle.setBiometricLocked",
             payload: .object(["locked": .bool(false)])
         )
-        await refreshAllScopes(scopes: ["core"])
+        await refreshAllScopes(scopes: ["core", "rooms", "live", "library"])
         await flushDeepLinksIfReady()
     }
 

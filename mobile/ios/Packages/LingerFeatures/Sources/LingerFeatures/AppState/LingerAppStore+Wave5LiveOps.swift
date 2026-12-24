@@ -308,7 +308,9 @@ extension LingerAppStore {
         defer { isRefreshing = false }
 
         if !core.demoMode {
-            _ = await bridge.dispatch(type: "inbox.refresh", payload: nil)
+            guard let workspace = currentWorkspace else { return }
+            _ = await dispatchWorkspace(type: "inbox.refresh", payload: .object([:]), workspace: workspace)
+            guard workspace === currentWorkspace else { return }
         }
         await refreshAllScopes(scopes: ["core", "rooms", "live", "library"])
         if liveSubTab == .agents {
@@ -331,14 +333,17 @@ extension LingerAppStore {
             return
         }
 
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        let resp = await dispatchWorkspace(
             type: "inbox.snooze",
             payload: .object([
                 "kind": .string(NeedsYouItemKind.decision),
                 "id": .string(item.card.decisionId),
                 "until": .string(untilIso),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("runwatch_snoozed_toast", language: languagePreference))
             await refreshAllScopes(scopes: ["core", "live", "rooms"])
@@ -356,13 +361,16 @@ extension LingerAppStore {
             return
         }
 
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        let resp = await dispatchWorkspace(
             type: "inbox.unsnooze",
             payload: .object([
                 "kind": .string(NeedsYouItemKind.decision),
                 "id": .string(item.card.decisionId),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("runwatch_unsnoozed_toast", language: languagePreference))
             await refreshAllScopes(scopes: ["core", "live", "rooms"])
@@ -377,20 +385,23 @@ extension LingerAppStore {
         liveTerminalBusySessionIds.insert(key)
         defer { liveTerminalBusySessionIds.remove(key) }
 
-        let resp = await bridge.dispatch(
-            type: "inbox.replyTerminal",
-            payload: .object([
-                "address": .string(terminal.address),
-                "computer_id": .string(terminal.computerId),
-                "text": .string(text),
-            ])
-        )
         if core.demoMode {
             demoResolvedTerminalSessionIds.insert(terminal.id)
             liveScope = enrichWave5LiveScope(liveScope)
             showToast(TownL10n.string("live_terminal_sent_toast", language: languagePreference))
             return
         }
+        guard let workspace = currentWorkspace else { return }
+        let resp = await dispatchWorkspace(
+            type: "inbox.replyTerminal",
+            payload: .object([
+                "address": .string(terminal.address),
+                "computer_id": .string(terminal.computerId),
+                "text": .string(text),
+            ]),
+            workspace: workspace
+        )
+        guard workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("live_terminal_sent_toast", language: languagePreference))
             await refreshAllScopes(scopes: ["core", "live"])
@@ -411,13 +422,18 @@ extension LingerAppStore {
 
     public func syncRunPresentation(roomId: String, runId: String) async {
         guard !runId.isEmpty, let workspace = currentWorkspace, !Task.isCancelled else { return }
+        let generation = hubGeneration
+        let sequence = nextRunPresentationSequence(for: runId)
         runWatchSyncingByRunId[runId] = true
         runWatchErrorByRunId.removeValue(forKey: runId)
         defer {
-            if workspace === currentWorkspace { runWatchSyncingByRunId[runId] = false }
+            if isCurrentRunPresentation(runId: runId, generation: generation, sequence: sequence, workspace: workspace) {
+                runWatchSyncingByRunId[runId] = false
+            }
         }
 
         if core.demoMode {
+            guard isCurrentRunPresentation(runId: runId, generation: generation, sequence: sequence, workspace: workspace) else { return }
             runWatchEventsByRunId[runId] = Wave5DemoFixtures.makeDemoPresentationEvents(
                 for: runId,
                 language: languagePreference
@@ -434,7 +450,7 @@ extension LingerAppStore {
                 ]),
                 workspace: workspace
             )
-            guard workspace === currentWorkspace, !Task.isCancelled else { return }
+            guard isCurrentRunPresentation(runId: runId, generation: generation, sequence: sequence, workspace: workspace), !Task.isCancelled else { return }
             if !resp.ok, let msg = CoreErrorSanitizer.sanitize(resp.message) {
                 runWatchErrorByRunId[runId] = msg
             }
@@ -442,7 +458,7 @@ extension LingerAppStore {
 
         let key = "run:\(runId)"
         guard let snap = await readWorkspace([key, "live"], workspace: workspace),
-              workspace === currentWorkspace else { return }
+              isCurrentRunPresentation(runId: runId, generation: generation, sequence: sequence, workspace: workspace) else { return }
         if let decoded = snap.decodeScope(RunScopeDTO.self, forKey: key), decoded.runId == runId {
             runWatchEventsByRunId[runId] = decoded.events
         }
@@ -612,13 +628,16 @@ extension LingerAppStore {
             return
         }
 
-        let resp = await bridge.dispatch(
+        guard let workspace = currentWorkspace else { return }
+        let resp = await dispatchWorkspace(
             type: "runs.cancelTask",
             payload: .object([
                 "room_id": .string(task.originRoomId),
                 "task_id": .string(task.taskId),
-            ])
+            ]),
+            workspace: workspace
         )
+        guard workspace === currentWorkspace else { return }
         if resp.ok {
             showToast(TownL10n.string("runwatch_live_task_stopped_toast", language: languagePreference))
             await refreshAllScopes(scopes: ["core", "live"])

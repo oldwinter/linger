@@ -30,11 +30,41 @@ extension LingerAppStore {
         workspaceLease?.invalidate()
         workspaceLease = nil
         roomAttachmentOwners.removeAll()
+        roomRefreshSequenceByRoom.removeAll()
+        runPresentationSequenceByRunId.removeAll()
         uploadsByRoom.removeAll()
         runWatchEventsByRunId.removeAll()
         runWatchSyncingByRunId.removeAll()
         runWatchErrorByRunId.removeAll()
         runWatchBusyByRunId.removeAll()
+        liveSnoozeTargetDecision = nil
+        liveStopRunTarget = nil
+        liveStopTaskTarget = nil
+        liveDestructiveTerminalTarget = nil
+    }
+
+    func nextRoomRefreshSequence(for roomId: String) -> UInt64 {
+        let next = roomRefreshSequenceByRoom[roomId, default: 0] &+ 1
+        roomRefreshSequenceByRoom[roomId] = next
+        return next
+    }
+
+    func nextRunPresentationSequence(for runId: String) -> UInt64 {
+        let next = runPresentationSequenceByRunId[runId, default: 0] &+ 1
+        runPresentationSequenceByRunId[runId] = next
+        return next
+    }
+
+    func isCurrentRoomRefresh(roomId: String, generation: UInt64, sequence: UInt64, workspace: WorkspaceLease) -> Bool {
+        generation == hubGeneration
+            && roomRefreshSequenceByRoom[roomId] == sequence
+            && workspace === currentWorkspace
+    }
+
+    func isCurrentRunPresentation(runId: String, generation: UInt64, sequence: UInt64, workspace: WorkspaceLease) -> Bool {
+        generation == hubGeneration
+            && runPresentationSequenceByRunId[runId] == sequence
+            && workspace === currentWorkspace
     }
 
     func dispatchWorkspace(type: String, payload: JSONValue, workspace: WorkspaceLease) async -> ActionResponseDTO {
@@ -129,7 +159,11 @@ extension LingerAppStore {
         let cacheOnly = !canUseWorkspaceNetwork
         let response = await dispatchWorkspace(
             type: type,
-            payload: .object([key: .string(value), "force_refresh": .bool(forceRefresh && !cacheOnly)]),
+            payload: .object([
+                key: .string(value),
+                "force_refresh": .bool(forceRefresh && !cacheOnly),
+                "cache_only": .bool(cacheOnly),
+            ]),
             workspace: workspace
         )
         guard workspace === attachmentWorkspace, !Task.isCancelled, response.ok,

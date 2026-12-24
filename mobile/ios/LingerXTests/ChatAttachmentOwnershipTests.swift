@@ -234,6 +234,7 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         XCTAssertEqual(hit, Data("cached".utf8))
         let last = await bridge.requests.last
         XCTAssertEqual(last?.payload?.objectValue?["force_refresh"], .bool(false))
+        XCTAssertEqual(last?.payload?.objectValue?["cache_only"], .bool(true))
         XCTAssertEqual(last?.workspaceScope, "one")
         let restarted = makeStore()
         offline.workspaceGeneration = 1
@@ -339,6 +340,7 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
     func testLockedAndUnconfirmedRunsDropLateSyncAndSkipNetworkOffline() async throws {
         let store = makeStore()
         await activate(snapshot(), in: store)
+        let baselineReadCount = await bridge.snapshots.count
         await bridge.pause()
         let late = Task { await store.syncRunPresentation(roomId: "r", runId: "same") }
         try await bridge.waitForRequest()
@@ -346,7 +348,7 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         await bridge.resume()
         await late.value
         let reads = await bridge.snapshots
-        XCTAssertEqual(reads.count, 1)
+        XCTAssertEqual(reads.count, baselineReadCount)
         XCTAssertTrue(store.runWatchEventsByRunId.isEmpty)
         await activate(snapshot(generation: 2, verified: false), in: store)
         let before = await bridge.requests.count
@@ -388,5 +390,67 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         await store.retryUpload(roomId: "r", localId: item.localId)
         XCTAssertEqual(store.pendingUploads(for: "r").first?.uploadId, "remote")
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: item.stagedPath)), Data("owned".utf8))
+    }
+
+    func testScopedWritesCarryLeaseAndRetirementClearsLiveTargets() async throws {
+        let store = makeStore()
+        await activate(snapshot(), in: store)
+        let run = RoomRunStatusDTO(runId: "same", roomId: "r")
+        store.roomDetailsById["r"] = RoomDetailScopeDTO(roomId: "r", runStatuses: [run])
+        store.liveStopRunTarget = run
+        store.liveStopTaskTarget = TenantRunningTaskDTO(taskId: "task", originRoomId: "r")
+        store.liveSnoozeTargetDecision = PendingDecisionDTO(
+            roomId: "r", roomName: "Room", card: DecisionCardDTO(decisionId: "decision")
+        )
+
+        await store.stopGenerating(roomId: "r")
+        await store.cancelBackgroundTask(TenantRunningTaskDTO(taskId: "task", originRoomId: "r"))
+        let requests = await bridge.requests
+        let scopedWrites = requests.filter { ["runs.cancel", "runs.cancelTask"].contains($0.type) }
+        XCTAssertEqual(scopedWrites.map(\.workspaceGeneration), [1, 1])
+        XCTAssertTrue(scopedWrites.allSatisfy { $0.workspaceScope == "one" })
+
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        XCTAssertNil(store.liveStopRunTarget)
+        XCTAssertNil(store.liveStopTaskTarget)
+        XCTAssertNil(store.liveSnoozeTargetDecision)
+    }
+
+    func testDecisionScreenshotUsesCacheOnlyForUnconfirmedOfflineWorkspace() async throws {
+        var offline = snapshot(generation: 8, verified: false)
+        offline.phase = "reconnecting"
+        offline.online = false
+        offline.identity = nil
+        let store = makeStore()
+        await activate(offline, in: store, cached: true)
+        let workspace = try XCTUnwrap(store.attachmentWorkspace)
+        try Data("cached-screenshot".utf8).write(to: bridge.file)
+
+        let bytes = await store.fetchDecisionScreenshot(decisionId: "decision", forceRefresh: true, workspace: workspace)
+        XCTAssertEqual(bytes, Data("cached-screenshot".utf8))
+        let last = await bridge.requests.last
+        XCTAssertEqual(last?.type, "decisions.screenshot")
+        XCTAssertEqual(last?.payload?.objectValue?["cache_only"], .bool(true))
+        XCTAssertEqual(last?.payload?.objectValue?["force_refresh"], .bool(false))
+    }
+
+    func testLockedCoreRefreshDoesNotCreateLeaseAndUnlockReloadsProjectedScopes() async throws {
+        let store = makeStore()
+        await activate(snapshot(), in: store)
+        await store.triggerLockNow()
+        XCTAssertNil(store.currentWorkspace)
+
+        var lockedCore = snapshot()
+        lockedCore.prefs.biometricLock = true
+        await bridge.select(lockedCore)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertNil(store.currentWorkspace)
+
+        await store.recoverUnlockByDisablingLock()
+        XCTAssertNotNil(store.currentWorkspace)
+        let reads = await bridge.snapshots
+        XCTAssertTrue(reads.last?.scopes.contains("rooms") == true)
+        XCTAssertTrue(reads.last?.scopes.contains("live") == true)
+        XCTAssertTrue(reads.last?.scopes.contains("library") == true)
     }
 }

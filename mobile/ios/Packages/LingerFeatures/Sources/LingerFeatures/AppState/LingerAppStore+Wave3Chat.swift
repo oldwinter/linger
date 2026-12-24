@@ -314,7 +314,12 @@ extension LingerAppStore {
     @discardableResult
     public func refreshRoomDetail(roomId: String, loadFromServer: Bool = false) async -> String? {
         let generation = hubGeneration
+        let sequence = nextRoomRefreshSequence(for: roomId)
+        func isCurrentRead() -> Bool {
+            generation == hubGeneration && roomRefreshSequenceByRoom[roomId] == sequence
+        }
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+            guard isCurrentRead() else { return nil }
             var detail = Wave3DemoFixtures.makeWeeklyRoomDetail(
                 language: languagePreference,
                 isDark: themePreference.isDark(systemColorScheme: lastResolvedSystemDark ? .dark : .light),
@@ -341,12 +346,14 @@ extension LingerAppStore {
                     }
                 }
             }
+            guard isCurrentRead() else { return nil }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
             return nil
         }
 
         if core.demoMode && roomId == Wave4DemoFixtures.galleryRoomId {
+            guard isCurrentRead() else { return nil }
             var detail = Wave4DemoFixtures.makeGalleryRoomDetail(
                 language: languagePreference,
                 actorAvatars: roomsScope.actorAvatars
@@ -356,6 +363,7 @@ extension LingerAppStore {
                     detail.messages[idx].card = resolved
                 }
             }
+            guard isCurrentRead() else { return nil }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
             return nil
@@ -369,7 +377,7 @@ extension LingerAppStore {
                 payload: .object(["room_id": .string(roomId), "older": .bool(false)]),
                 workspace: workspace
             )
-            guard generation == hubGeneration, workspace === currentWorkspace else { return nil }
+            guard isCurrentRead(), workspace === currentWorkspace else { return nil }
             if !response.ok {
                 loadError = CoreErrorSanitizer.sanitize(response.message)
                     ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
@@ -379,7 +387,7 @@ extension LingerAppStore {
         guard let snap = await readWorkspace([scopeKey], roomId: roomId, workspace: workspace) else {
             return loadError ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
         }
-        guard workspace === currentWorkspace else { return nil }
+        guard isCurrentRead(), workspace === currentWorkspace else { return nil }
         if var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey), detail.roomId == roomId {
             roomAttachmentOwners[roomId] = workspace
             // Preserve local failed messages so user can retry without them vanishing on refresh.
@@ -587,12 +595,16 @@ extension LingerAppStore {
             await refreshRoomDetail(roomId: roomId)
         }
         let activeRuns = roomDetail(for: roomId).runStatuses.filter(\.isActive)
+        guard let workspace = currentWorkspace else { return }
         for run in activeRuns {
-            _ = await bridge.dispatch(
+            _ = await dispatchWorkspace(
                 type: "runs.cancel",
-                payload: .object(["room_id": .string(roomId), "run_id": .string(run.runId)])
+                payload: .object(["room_id": .string(roomId), "run_id": .string(run.runId)]),
+                workspace: workspace
             )
+            guard workspace === currentWorkspace else { return }
         }
+        guard workspace === currentWorkspace else { return }
         await refreshRoomDetail(roomId: roomId)
     }
 
