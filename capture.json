@@ -1,0 +1,747 @@
+{
+  "issue": 2145,
+  "base": "a90f34534859355ccd25616486ac6b28c4d7a157",
+  "head": "cd1f036e704aaec4975cadd12d5ff5cfd3379e7c",
+  "date": "2026-12-25",
+  "setup": "Isolated Chromium, production Web, mock API, two synthetic read-only Markdown documents and an unsent composer draft. Expert mode, zh-CN, 1573x820. Narrow return at 1030x820. A zero width means the separator was absent. Final state is after any manual recovery click. Dark samples rechecked after eight more seconds.",
+  "before": [
+    {
+      "label": "direct-light-1",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "extraClicks": 1,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "direct-dark-2",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "extraClicks": 1,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "direct-light-3",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "extraClicks": 1,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "nested-light-1",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network",
+        "/t/tenant-e2e/settings/recovery",
+        "/t/tenant-e2e/settings/modules",
+        "/t/tenant-e2e/settings/tools/computer-use",
+        "/t/tenant-e2e/settings/tools/knowledge-vaults"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "extraClicks": 1,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "nested-dark-2",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network",
+        "/t/tenant-e2e/settings/recovery",
+        "/t/tenant-e2e/settings/modules",
+        "/t/tenant-e2e/settings/tools/computer-use",
+        "/t/tenant-e2e/settings/tools/knowledge-vaults"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "extraClicks": 1,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "nested-light-3",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network",
+        "/t/tenant-e2e/settings/recovery",
+        "/t/tenant-e2e/settings/modules",
+        "/t/tenant-e2e/settings/tools/computer-use",
+        "/t/tenant-e2e/settings/tools/knowledge-vaults"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "extraClicks": 1,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    }
+  ],
+  "after": [
+    {
+      "label": "direct-light-1",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "extraClicks": 0,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "direct-dark-2",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "extraClicks": 0,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "direct-light-3",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "extraClicks": 0,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "nested-light-1",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network",
+        "/t/tenant-e2e/settings/recovery",
+        "/t/tenant-e2e/settings/modules",
+        "/t/tenant-e2e/settings/tools/computer-use",
+        "/t/tenant-e2e/settings/tools/knowledge-vaults"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "extraClicks": 0,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "nested-dark-2",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network",
+        "/t/tenant-e2e/settings/recovery",
+        "/t/tenant-e2e/settings/modules",
+        "/t/tenant-e2e/settings/tools/computer-use",
+        "/t/tenant-e2e/settings/tools/knowledge-vaults"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "extraClicks": 0,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    },
+    {
+      "label": "nested-light-3",
+      "entry": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "history": [
+        "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "/t/tenant-e2e/settings/system?tab=network",
+        "/t/tenant-e2e/settings/recovery",
+        "/t/tenant-e2e/settings/modules",
+        "/t/tenant-e2e/settings/tools/computer-use",
+        "/t/tenant-e2e/settings/tools/knowledge-vaults"
+      ],
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "extraClicks": 0,
+      "final": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "postMessages": 0
+    }
+  ],
+  "beforeBoundaries": [
+    {
+      "scenario": "collapsed",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "sends": 0
+    },
+    {
+      "scenario": "closed",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "sends": 0
+    },
+    {
+      "scenario": "narrow",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "sends": 0
+    },
+    {
+      "scenario": "isolation",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "sends": 0
+    },
+    {
+      "scenario": "pin",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": false,
+        "tabs": [
+          "现场提纲",
+          "观测记录",
+          "任务 · 研究分析员"
+        ],
+        "body": false,
+        "draft": true
+      },
+      "sends": 0
+    }
+  ],
+  "afterBoundaries": [
+    {
+      "scenario": "collapsed",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "sends": 0
+    },
+    {
+      "scenario": "closed",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "sends": 0
+    },
+    {
+      "scenario": "narrow",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": false,
+        "width": 0,
+        "selected": false,
+        "tabs": [],
+        "body": false,
+        "draft": true
+      },
+      "sends": 0
+    },
+    {
+      "scenario": "isolation",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "sends": 0
+    },
+    {
+      "scenario": "pin",
+      "result": {
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "same": true,
+        "visible": true,
+        "width": 518,
+        "selected": true,
+        "tabs": [
+          "现场提纲",
+          "观测记录"
+        ],
+        "body": true,
+        "draft": true
+      },
+      "sends": 0
+    }
+  ]
+}
