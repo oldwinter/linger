@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type {
   AgentToDaemonEnvelope,
   DaemonToAgentEnvelope,
@@ -884,6 +885,17 @@ export class RunnerConnections {
         (connection.pendingDiagnosticsRefreshes ?? 0) + 1;
       const newlyReadyRuntimeTypes: LocalRuntimeType[] = [];
       try {
+        // A selection probe can change only the reason for a health check.
+        // Keep reporting it to TeamHub, but avoid issuing a registration
+        // barrier that would wait for every in-flight Context download.
+        // Always publish the first post-welcome refresh and overlapping updates.
+        const healthTriggerOnly =
+          connection.runtimeDiagnosticsRevision > 0 &&
+          connection.pendingDiagnosticsRefreshes === 1 &&
+          onlyHealthTriggerChanged(
+            connection.hello.runtime_diagnostics,
+            envelope.runtime_diagnostics,
+          );
         connection.runtimeDiagnosticsRevision = envelope.revision;
         if (typeof envelope.dsh_extensions_supported === "boolean") {
           connection.dshExtensionsSupported = envelope.dsh_extensions_supported;
@@ -1002,29 +1014,30 @@ export class RunnerConnections {
             runtimeType: diagnostic.type,
           });
         }
-        connection.hello.runtime_registrations =
-          mergeRuntimeRegistrationDiagnostics(
-            connection.hello,
-            envelope.runtime_diagnostics,
-            envelope.revision,
-            owner(connection),
+        if (!healthTriggerOnly) {
+          connection.hello.runtime_registrations =
+            mergeRuntimeRegistrationDiagnostics(
+              connection.hello,
+              envelope.runtime_diagnostics,
+              envelope.revision,
+              owner(connection),
+            );
+          const commandId = `registration-snapshot-${this.context.createId()}`;
+          (connection.pendingRegistrationSnapshots ??= new Set()).add(
+            commandId,
           );
-        const commandId = `registration-snapshot-${this.context.createId()}`;
-        (connection.pendingRegistrationSnapshots ??= new Set()).add(commandId);
-        await this.send(connection, {
-          type: "runtime.registration.snapshot",
-          protocol_version: connection.hello.protocol_version,
-          command_id: commandId,
-          runner_id: connection.runnerId,
-          connection_epoch: connection.connectionEpoch,
-          registrations: runtimeRegistrationSnapshot(
-            {
-              tenantId: owner(connection).tenantId,
-              ownerActorId: owner(connection).ownerActorId,
-            },
-            connection.hello,
-          ),
-        });
+          await this.send(connection, {
+            type: "runtime.registration.snapshot",
+            protocol_version: connection.hello.protocol_version,
+            command_id: commandId,
+            runner_id: connection.runnerId,
+            connection_epoch: connection.connectionEpoch,
+            registrations: runtimeRegistrationSnapshot(
+              owner(connection),
+              connection.hello,
+            ),
+          });
+        }
         await this.owners
           .lifecycle()
           .refreshComputerPlacements(
@@ -2027,6 +2040,22 @@ export const isRuntimeDiagnosticExecutionReady = (
 
 // TeamHub treats a connection observation as fresh for 60s.
 const LAST_SEEN_WRITE_INTERVAL_MS = 20_000;
+
+function onlyHealthTriggerChanged(
+  previous: RunnerHello["runtime_diagnostics"],
+  next: RunnerHello["runtime_diagnostics"],
+): boolean {
+  if (previous.length !== next.length) return false;
+  let changed = false;
+  const normalized = next.map((diagnostic, index) => {
+    const trigger = previous[index]?.health?.trigger;
+    if (!trigger || !diagnostic.health || trigger === diagnostic.health.trigger)
+      return diagnostic;
+    changed = true;
+    return { ...diagnostic, health: { ...diagnostic.health, trigger } };
+  });
+  return changed && isDeepStrictEqual(previous, normalized);
+}
 
 /**
  * The Computer's Runtimes as the Gateway names them: one Registration per
