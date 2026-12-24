@@ -3,6 +3,24 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
+struct RunWatchStopConfirmation: Identifiable {
+    let id = UUID()
+    let roomId: String
+    let runId: String
+    let workspace: WorkspaceLease
+
+    @MainActor
+    func isCurrent(in store: LingerAppStore) -> Bool {
+        workspace === store.currentWorkspace
+    }
+
+    @MainActor
+    func confirm(in store: LingerAppStore) async {
+        guard isCurrent(in: store) else { return }
+        await store.cancelRun(roomId: roomId, runId: runId, workspace: workspace)
+    }
+}
+
 /// Live Run Watch detail screen (1:1 parity with Android `RunWatchScreen.kt` + PR #1077 L2 Restart-Resume):
 /// - Real-time elapsed timer, status & recovery callout, Stop Run (with confirmation), L2 Restart-Resume,
 ///   Redeliver unconfirmed inputs, linked pending decision shortcut, and explicit Source Message jump.
@@ -20,7 +38,7 @@ public struct RunWatchView: View {
     @State private var activityFilter: RunActivityFilter = .all
     @State private var expandedActivityIds: Set<String> = []
     @State private var now: Date = Date()
-    @State private var showStopConfirm: Bool = false
+    @State private var stopConfirm: RunWatchStopConfirmation?
 
     public init(store: LingerAppStore, roomId: String, runId: String) {
         self.store = store
@@ -180,7 +198,12 @@ public struct RunWatchView: View {
                                 label: TownL10n.string("runwatch_stop_run", language: language),
                                 loading: isBusy
                             ) {
-                                showStopConfirm = true
+                                guard let workspace, workspace === store.currentWorkspace else { return }
+                                stopConfirm = RunWatchStopConfirmation(
+                                    roomId: roomId,
+                                    runId: runId,
+                                    workspace: workspace
+                                )
                             }
                         }
 
@@ -303,20 +326,28 @@ public struct RunWatchView: View {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        .onChange(of: workspace?.id) { _, _ in showStopConfirm = false }
-        .sheet(isPresented: $showStopConfirm) {
+        .onChange(of: workspace?.id) { _, _ in stopConfirm = nil }
+        .sheet(
+            item: Binding(
+                get: {
+                    guard let target = stopConfirm, target.isCurrent(in: store) else { return nil }
+                    return target
+                },
+                set: { stopConfirm = $0 }
+            )
+        ) { target in
             TownConfirmSheet(
                 title: TownL10n.string("runwatch_stop_title", language: language),
                 bodyText: TownL10n.string("runwatch_stop_body", language: language),
                 confirmLabel: TownL10n.string("runwatch_stop_now", language: language),
                 destructive: true,
                 loading: isBusy,
-                onCancel: { showStopConfirm = false },
+                onCancel: { stopConfirm = nil },
                 onConfirm: {
-                    showStopConfirm = false
-                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    stopConfirm = nil
+                    guard target.isCurrent(in: store) else { return }
                     Task {
-                        await store.cancelRun(roomId: roomId, runId: runId, workspace: workspace)
+                        await target.confirm(in: store)
                     }
                 }
             )

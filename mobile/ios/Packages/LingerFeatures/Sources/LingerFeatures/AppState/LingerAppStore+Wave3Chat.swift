@@ -318,11 +318,18 @@ extension LingerAppStore {
 
     @discardableResult
     public func refreshRoomDetail(roomId: String, loadFromServer: Bool = false) async -> String? {
+        guard let workspace = currentWorkspace else { return nil }
         let generation = hubGeneration
         let epoch = workspaceEpoch
         let sequence = nextRoomRefreshSequence(for: roomId)
         func isCurrentRead() -> Bool {
-            generation == hubGeneration && epoch == workspaceEpoch && roomRefreshSequenceByRoom[roomId] == sequence
+            isCurrentRoomRefresh(
+                roomId: roomId,
+                generation: generation,
+                epoch: epoch,
+                sequence: sequence,
+                workspace: workspace
+            )
         }
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
             guard isCurrentRead() else { return nil }
@@ -375,7 +382,6 @@ extension LingerAppStore {
             return nil
         }
 
-        guard let workspace = currentWorkspace else { return nil }
         var loadError: String?
         if loadFromServer && (workspace.scope == nil || canUseWorkspaceNetwork) {
             let response = await dispatchWorkspace(
@@ -383,17 +389,18 @@ extension LingerAppStore {
                 payload: .object(["room_id": .string(roomId), "older": .bool(false)]),
                 workspace: workspace
             )
-            guard isCurrentRoomRefresh(roomId: roomId, generation: generation, epoch: epoch, sequence: sequence, workspace: workspace) else { return nil }
+            guard isCurrentRead(), !Task.isCancelled else { return nil }
             if !response.ok {
                 loadError = CoreErrorSanitizer.sanitize(response.message)
                     ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
             }
         }
         let scopeKey = "room:\(roomId)"
-        guard let snap = await readWorkspace([scopeKey], roomId: roomId, workspace: workspace) else {
+        let snap = await readWorkspace([scopeKey], roomId: roomId, workspace: workspace)
+        guard isCurrentRead(), !Task.isCancelled else { return nil }
+        guard let snap else {
             return loadError ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
         }
-        guard isCurrentRoomRefresh(roomId: roomId, generation: generation, epoch: epoch, sequence: sequence, workspace: workspace) else { return nil }
         if var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey), detail.roomId == roomId {
             roomAttachmentOwners[roomId] = workspace
             // Preserve local failed messages so user can retry without them vanishing on refresh.
@@ -1167,12 +1174,19 @@ extension LingerAppStore {
     }
 
     public func setRoomParticipation(_ room: RoomListItemDTO, status: String) async {
+        guard let workspace = currentWorkspace else { return }
+        await setRoomParticipation(room, status: status, workspace: workspace)
+    }
+
+    func setRoomParticipation(_ room: RoomListItemDTO, status: String, workspace: WorkspaceLease) async {
+        guard workspace === currentWorkspace, workspace.scope == nil || canUseWorkspaceNetwork else { return }
         let generation = hubGeneration
-        _ = await bridge.dispatch(
+        _ = await dispatchWorkspace(
             type: "rooms.setParticipation",
-            payload: .object(["room_id": .string(room.id), "status": .string(status)])
+            payload: .object(["room_id": .string(room.id), "status": .string(status)]),
+            workspace: workspace
         )
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration, workspace === currentWorkspace else { return }
         if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
             roomsScope.rooms[idx].participation = status
         }
@@ -1181,8 +1195,8 @@ extension LingerAppStore {
                 TownL10n.format("participation_left_toast", language: languagePreference, room.name),
                 actionLabel: TownL10n.string("common_undo", language: languagePreference)
             ) { [weak self] in
-                guard let self, generation == self.hubGeneration else { return }
-                Task { await self.setRoomParticipation(room, status: "joined") }
+                guard let self, generation == self.hubGeneration, workspace === self.currentWorkspace else { return }
+                Task { await self.setRoomParticipation(room, status: "joined", workspace: workspace) }
             }
         } else {
             showToast(TownL10n.format("participation_rejoined_toast", language: languagePreference, room.name))

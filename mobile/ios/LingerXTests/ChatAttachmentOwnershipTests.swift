@@ -16,6 +16,7 @@ private actor AttachmentBridge: CoreBridgeClient {
     var paused = false
     var pauseSnapshot = false
     var rejectSnapshot = false
+    var failSnapshot = false
     var rejectDispatch = false
     private(set) var snapshots: [SnapshotRequestDTO] = []
     var held: [CheckedContinuation<Void, Never>] = []
@@ -40,6 +41,7 @@ private actor AttachmentBridge: CoreBridgeClient {
     func pause() { paused = true }
     func holdSnapshot() { pauseSnapshot = true }
     func rejectNextSnapshot() { rejectSnapshot = true }
+    func failNextSnapshot() { failSnapshot = true }
     func rejectNextDispatch() { rejectDispatch = true }
     func resume() {
         let pending = held
@@ -102,6 +104,10 @@ private actor AttachmentBridge: CoreBridgeClient {
         if rejectSnapshot {
             rejectSnapshot = false
             return SnapshotResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
+        }
+        if failSnapshot {
+            failSnapshot = false
+            return SnapshotResponseDTO(ok: false, code: "INTERNAL_ERROR")
         }
         let snap = response(for: scopes)
         if pauseSnapshot {
@@ -709,5 +715,210 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         await earlierRun.value
         XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@sameRevNewer")
         XCTAssertEqual(store.runWatchEventsByRunId["runA"]?.first?.title, "one/1@rev2")
+    }
+
+    func testRunWatchStopConfirmationCapturesImmutableLeaseAcrossSwitch() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let first = try XCTUnwrap(store.currentWorkspace)
+        let confirm = RunWatchStopConfirmation(roomId: "r", runId: "same", workspace: first)
+        XCTAssertTrue(confirm.isCurrent(in: store))
+
+        // Switch workspaces while the animated confirmation sheet is open or in the same turn.
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        XCTAssertFalse(confirm.isCurrent(in: store))
+
+        let requestsBefore = await bridge.requests.count
+        await confirm.confirm(in: store)
+        let requestsAfterStaleConfirm = await bridge.requests.count
+        XCTAssertEqual(requestsBefore, requestsAfterStaleConfirm)
+
+        // Retiring the workspace also invalidates a newly captured confirmation lease.
+        let second = try XCTUnwrap(store.currentWorkspace)
+        let retiredConfirm = RunWatchStopConfirmation(roomId: "r", runId: "same", workspace: second)
+        XCTAssertTrue(retiredConfirm.isCurrent(in: store))
+        store.retireWorkspaceContent()
+        XCTAssertFalse(retiredConfirm.isCurrent(in: store))
+        await retiredConfirm.confirm(in: store)
+        let requestsAfterRetirement = await bridge.requests.count
+        XCTAssertEqual(requestsBefore, requestsAfterRetirement)
+
+        // Confirming while still on the captured lease cancels only that workspace's run.
+        await activate(snapshot("three", generation: 3, account: "c"), in: store)
+        let third = try XCTUnwrap(store.currentWorkspace)
+        let validConfirm = RunWatchStopConfirmation(roomId: "r", runId: "same", workspace: third)
+        XCTAssertTrue(validConfirm.isCurrent(in: store))
+        await validConfirm.confirm(in: store)
+        let cancelRequests = await bridge.requests.filter { $0.type == "runs.cancel" }
+        XCTAssertEqual(cancelRequests.count, 1)
+        XCTAssertEqual(cancelRequests.first?.workspaceScope, "three")
+        XCTAssertEqual(cancelRequests.first?.workspaceGeneration, 3)
+    }
+
+    func testRoomLeaveConfirmationAndParticipationRespectWorkspaceLease() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let first = try XCTUnwrap(store.currentWorkspace)
+        let room = RoomListItemDTO(id: "r", name: "Shared Room")
+        let leaveConfirm = RoomLeaveConfirmation(room: room, workspace: first)
+        XCTAssertTrue(leaveConfirm.isCurrent(in: store))
+
+        // Workspace switch invalidates the captured leave confirmation before onConfirm executes.
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        XCTAssertFalse(leaveConfirm.isCurrent(in: store))
+        let before = await bridge.requests.count
+        await leaveConfirm.confirm(in: store)
+        let afterStale = await bridge.requests.count
+        XCTAssertEqual(before, afterStale)
+
+        // Unconfirmed workspace skips participation network writes.
+        var unconfirmed = snapshot("two", generation: 3, account: "b", verified: false)
+        unconfirmed.online = true
+        await activate(unconfirmed, in: store)
+        await store.setRoomParticipation(room, status: "left")
+        let afterUnconfirmed = await bridge.requests.count
+        XCTAssertEqual(before, afterUnconfirmed)
+
+        // Active stamped workspace sends rooms.setParticipation with the captured lease.
+        await activate(snapshot("two", generation: 4, account: "b"), in: store)
+        let active = try XCTUnwrap(store.currentWorkspace)
+        let activeLeave = RoomLeaveConfirmation(room: room, workspace: active)
+        await activeLeave.confirm(in: store)
+        let leaveRequests = await bridge.requests.filter { $0.type == "rooms.setParticipation" }
+        XCTAssertEqual(leaveRequests.count, 1)
+        XCTAssertEqual(leaveRequests.first?.workspaceScope, "two")
+        XCTAssertEqual(leaveRequests.first?.workspaceGeneration, 4)
+
+        // Legacy bridge keeps participation write compatibility without workspace stamp.
+        await activate(snapshot(nil, generation: nil, verified: nil), in: store)
+        await store.setRoomParticipation(room, status: "joined")
+        let lastLeave = await bridge.requests.last { $0.type == "rooms.setParticipation" }
+        XCTAssertNotNil(lastLeave)
+        XCTAssertNil(lastLeave?.workspaceScope)
+        XCTAssertNil(lastLeave?.workspaceGeneration)
+    }
+
+    func testRefreshRoomDetailAndRefreshLiveCenterReturnSafelyAfterRetirement() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let initialErr = await store.refreshRoomDetail(roomId: "r")
+        XCTAssertNil(initialErr)
+        XCTAssertNotNil(store.roomDetailsById["r"])
+
+        // Retirement during room snapshot read must return nil (no stale error or room state).
+        await bridge.rejectNextSnapshot()
+        let retiredSnapshotErr = await store.refreshRoomDetail(roomId: "r")
+        XCTAssertNil(retiredSnapshotErr)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertNil(store.roomDetailsById["r"])
+        XCTAssertNil(store.roomAttachmentOwners["r"])
+        XCTAssertNil(store.roomRefreshSequenceByRoom["r"])
+
+        // Calling refreshRoomDetail while already retired returns nil with zero requests or state mutation.
+        let snapsBeforeRetired = await bridge.snapshots.count
+        let reqsBeforeRetired = await bridge.requests.count
+        let alreadyRetiredErr = await store.refreshRoomDetail(roomId: "r", loadFromServer: true)
+        XCTAssertNil(alreadyRetiredErr)
+        let snapsAfterRetired = await bridge.snapshots.count
+        let reqsAfterRetired = await bridge.requests.count
+        XCTAssertEqual(snapsBeforeRetired, snapsAfterRetired)
+        XCTAssertEqual(reqsBeforeRetired, reqsAfterRetired)
+        XCTAssertNil(store.roomRefreshSequenceByRoom["r"])
+
+        // Retirement during rooms.loadMessages returns nil without leaving stale state.
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        await bridge.rejectNextDispatch()
+        let retiredDispatchErr = await store.refreshRoomDetail(roomId: "r", loadFromServer: true)
+        XCTAssertNil(retiredDispatchErr)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertNil(store.roomDetailsById["r"])
+        XCTAssertNil(store.roomRefreshSequenceByRoom["r"])
+
+        // Genuine non-retirement snapshot failure while still current still surfaces an error.
+        await activate(snapshot("two", generation: 3, account: "b"), in: store)
+        await bridge.failNextSnapshot()
+        let genuineErr = await store.refreshRoomDetail(roomId: "r")
+        XCTAssertNotNil(genuineErr)
+        XCTAssertNotNil(store.currentWorkspace)
+
+        // refreshLiveCenter retiring mid-flight clears isRefreshing immediately and does not clobber a newer workspace.
+        await bridge.pause()
+        let staleLiveRefresh = Task { await store.refreshLiveCenter() }
+        try await bridge.waitForRequest(count: 1)
+        XCTAssertTrue(store.isRefreshing)
+
+        store.retireWorkspaceContent()
+        XCTAssertFalse(store.isRefreshing)
+        XCTAssertTrue(store.liveScope.activeRuns.isEmpty)
+        XCTAssertTrue(store.opsController.state.agents.isEmpty)
+
+        await activate(snapshot("three", generation: 4, account: "c"), in: store)
+        store.isRefreshing = true
+        await bridge.resume()
+        await staleLiveRefresh.value
+        XCTAssertTrue(store.isRefreshing)
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "three/4")
+        store.isRefreshing = false
+
+        // refreshLiveCenter that hits WORKSPACE_CHANGED and stays retired (unverified core) leaves no stale state.
+        await bridge.select(snapshot(nil, generation: nil, verified: false))
+        await bridge.rejectNextDispatch()
+        await store.refreshLiveCenter()
+        XCTAssertFalse(store.isRefreshing)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.liveScope.activeRuns.isEmpty)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+        XCTAssertTrue(store.opsController.state.agents.isEmpty)
+    }
+
+    func testOverlappingSyncRunPresentationSameRunSameRevisionFencesStaleState() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let baselineRev = store.lastSnapshotRev
+
+        // Two overlapping syncRunPresentation calls for the SAME run at the SAME revision.
+        await bridge.holdSnapshot()
+        let earlier = Task { await store.syncRunPresentation(roomId: "r", runId: "same") }
+        try await bridge.waitForRequest(count: 1)
+
+        await bridge.setLabelSuffix("@sameRevNewer")
+        await bridge.holdSnapshot()
+        let later = Task { await store.syncRunPresentation(roomId: "r", runId: "same") }
+        try await bridge.waitForRequest(count: 2)
+        XCTAssertEqual(store.runWatchSyncingByRunId["same"], true)
+
+        // When the earlier call finishes first while the newer call is still active, it must not write events,
+        // clobber liveScope, or prematurely clear the syncing flag.
+        await bridge.resumeFirst()
+        await earlier.value
+        XCTAssertNil(store.runWatchEventsByRunId["same"])
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1")
+        XCTAssertEqual(store.runWatchSyncingByRunId["same"], true)
+
+        // The newer same-revision call commits both run events and liveScope and clears syncing.
+        await bridge.resume()
+        await later.value
+        XCTAssertEqual(store.lastSnapshotRev, baselineRev)
+        XCTAssertEqual(store.runWatchEventsByRunId["same"]?.first?.title, "one/1@sameRevNewer")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@sameRevNewer")
+        XCTAssertEqual(store.runWatchSyncingByRunId["same"], false)
+
+        // When the earlier same-run same-revision call returns AFTER a newer call already completed,
+        // it must not overwrite the newer events or liveScope.
+        await bridge.holdSnapshot()
+        let lateReturn = Task { await store.syncRunPresentation(roomId: "r", runId: "same") }
+        try await bridge.waitForRequest(count: 1)
+
+        await bridge.setLabelSuffix("@sameRevNewest")
+        await store.syncRunPresentation(roomId: "r", runId: "same")
+        XCTAssertEqual(store.runWatchEventsByRunId["same"]?.first?.title, "one/1@sameRevNewest")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@sameRevNewest")
+
+        await bridge.resume()
+        await lateReturn.value
+        XCTAssertEqual(store.lastSnapshotRev, baselineRev)
+        XCTAssertEqual(store.runWatchEventsByRunId["same"]?.first?.title, "one/1@sameRevNewest")
+        XCTAssertEqual(store.liveScope.activeRuns.first?.visibilityTitle, "one/1@sameRevNewest")
+        XCTAssertEqual(store.runWatchSyncingByRunId["same"], false)
     }
 }

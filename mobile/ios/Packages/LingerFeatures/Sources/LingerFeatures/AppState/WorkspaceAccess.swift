@@ -33,6 +33,7 @@ extension LingerAppStore {
         roomRefreshSequenceByRoom.removeAll()
         runPresentationSequenceByRunId.removeAll()
         liveScopeSequence &+= 1
+        isRefreshing = false
         isLoadingEarlierByRoom.removeAll()
         uploadsByRoom.removeAll()
         runWatchEventsByRunId.removeAll()
@@ -189,9 +190,12 @@ extension LingerAppStore {
         liveScope = LiveScopeDTO()
         libraryScope = LibraryScopeDTO()
         roomDetailsById.removeAll()
+        roomInspectById.removeAll()
+        pinnedMessageIdsByRoom.removeAll()
         streamingMessageByRoom.removeAll()
         draftReplies.removeAll()
         demoResumedRunsByOldId.removeAll()
+        opsController.resetAll()
         closeMailCanvas()
     }
 

@@ -304,34 +304,47 @@ extension LingerAppStore {
     // MARK: - Live Inbox & Run Operations (Real Go CoreBridge Dispatches)
 
     public func refreshLiveCenter() async {
+        guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return }
         liveRefreshSequence &+= 1
         let sequence = liveRefreshSequence
+        var ownedEpoch = workspaceEpoch
         isRefreshing = true
         defer {
-            if liveRefreshSequence == sequence {
+            if liveRefreshSequence == sequence && workspaceEpoch == ownedEpoch {
                 isRefreshing = false
             }
         }
 
-        guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return }
-
         if !core.demoMode, let workspace = currentWorkspace, canUseWorkspaceNetwork {
+            let epochBeforeDispatch = workspaceEpoch
             let resp = await dispatchWorkspace(type: "inbox.refresh", payload: .object([:]), workspace: workspace)
             guard liveRefreshSequence == sequence, !Task.isCancelled else { return }
             guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return }
-            if workspace !== currentWorkspace && !(resp.code == "WORKSPACE_CHANGED" && currentWorkspace == nil) {
+            if workspace === currentWorkspace {
+                guard workspaceEpoch == epochBeforeDispatch else { return }
+            } else if resp.code == "WORKSPACE_CHANGED",
+                      currentWorkspace == nil,
+                      workspaceEpoch == epochBeforeDispatch &+ 1
+            {
+                ownedEpoch = workspaceEpoch
+                isRefreshing = true
+            } else {
                 return
             }
         }
         await refreshAllScopes(scopes: ["core", "rooms", "live", "library"])
         guard liveRefreshSequence == sequence, !Task.isCancelled,
-              currentWorkspace != nil, canUseWorkspaceNetwork else { return }
+              !connectingHost, !core.biometricLocked, !lockController.isLocked,
+              let workspace = currentWorkspace, canUseWorkspaceNetwork else { return }
+        ownedEpoch = workspaceEpoch
+        isRefreshing = true
         if liveSubTab == .agents {
             await opsController.refreshAgents()
         } else if liveSubTab == .compute {
             let cid = opsController.state.selectedComputerId
             await opsController.refreshCompute(computerId: cid.isEmpty ? nil : cid)
         }
+        guard liveRefreshSequence == sequence, workspace === currentWorkspace else { return }
     }
 
     public func snoozeDecision(_ item: PendingDecisionDTO, preset: SnoozePreset) async {
