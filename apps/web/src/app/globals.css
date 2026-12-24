@@ -1213,6 +1213,11 @@ button.question-choice:focus-visible {
 }
 @source "../**/*.{ts,tsx}";
 @source not "../features/world-radio";
+@source not "../features/local-models";
+@source not "../features/evolution-atlas";
+@source not "../features/library";
+@source not "../features/memory";
+@source not "../features/rooms/chat/local-model-request-metrics-popover.tsx";
 @source "../../index.html";
 @source not "../**/*.test.*";
 @source not "../**/*.spec.*";

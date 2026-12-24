@@ -79,15 +79,55 @@ if [[ ! "$CHECK_FILES_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "CHECK_FILES_BATCH_SIZE must be a positive integer" >&2
   exit 2
 fi
-if ((${#prettier_files[@]} > 0)); then
-  for ((offset = 0; offset < ${#prettier_files[@]}; offset += CHECK_FILES_BATCH_SIZE)); do
-    pnpm exec prettier --check "${prettier_files[@]:offset:CHECK_FILES_BATCH_SIZE}"
+CHECK_FILES_MAX_PARALLEL="${CHECK_FILES_MAX_PARALLEL:-4}"
+if [[ ! "$CHECK_FILES_MAX_PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "CHECK_FILES_MAX_PARALLEL must be a positive integer" >&2
+  exit 2
+fi
+CHECK_FILES_PRETTIER_BATCH_SIZE="${CHECK_FILES_PRETTIER_BATCH_SIZE:-128}"
+if [[ ! "$CHECK_FILES_PRETTIER_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "CHECK_FILES_PRETTIER_BATCH_SIZE must be a positive integer" >&2
+  exit 2
+fi
+
+run_batched_checks() {
+  local batch_size=$1
+  local max_parallel=$2
+  shift 2
+  local -a files=()
+  while (($# > 0)) && [[ "$1" != "--" ]]; do
+    files+=("$1")
+    shift
   done
+  if (($# == 0)); then
+    echo "run_batched_checks requires a command after --" >&2
+    return 2
+  fi
+  shift
+  local -a command=("$@")
+  local -a pids=()
+  local failed=0
+  local offset=0
+  while ((offset < ${#files[@]})); do
+    while ((${#pids[@]} >= max_parallel)); do
+      if ! wait "${pids[0]}"; then failed=1; fi
+      pids=("${pids[@]:1}")
+    done
+    "${command[@]}" "${files[@]:offset:batch_size}" &
+    pids+=("$!")
+    ((offset += batch_size))
+  done
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then failed=1; fi
+  done
+  return "$failed"
+}
+
+if ((${#prettier_files[@]} > 0)); then
+  run_batched_checks "$CHECK_FILES_PRETTIER_BATCH_SIZE" "$CHECK_FILES_MAX_PARALLEL" "${prettier_files[@]}" -- pnpm exec prettier --check
 fi
 if ((${#eslint_files[@]} > 0)); then
-  for ((offset = 0; offset < ${#eslint_files[@]}; offset += CHECK_FILES_BATCH_SIZE)); do
-    pnpm exec eslint "${eslint_files[@]:offset:CHECK_FILES_BATCH_SIZE}"
-  done
+  run_batched_checks "$CHECK_FILES_BATCH_SIZE" "$CHECK_FILES_MAX_PARALLEL" "${eslint_files[@]}" -- pnpm exec eslint
 fi
 
 # The repository is English-only. Only CJK ideographs are rejected, so tests
