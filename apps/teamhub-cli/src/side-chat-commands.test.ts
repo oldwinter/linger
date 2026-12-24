@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "./cli.js";
+import { createInputReader, parseArguments } from "./command-input.js";
 import type { TeamHubConfig } from "./config.js";
+import { sideChatCommandDefinitions } from "./side-chat-commands.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
 import { maybeRespondSideChatEndpoint } from "./test-support/side-chat-openapi-mock.js";
 
@@ -45,6 +47,130 @@ async function invoke(
 }
 
 const current = { kind: "room", id: "room_ctx" } as const;
+
+describe.each([
+  ["list", "--include-archived", "include_archived", true],
+  ["create", "--ephemeral", "ephemeral", true],
+  ["update", "--archive", "archived", true],
+  ["update", "--restore", "archived", false],
+  ["update", "--promote", "promote", true],
+  [
+    "update",
+    "--clear-reasoning-effort",
+    "clear_reasoning_effort_override",
+    true,
+  ],
+  ["recap", "--archive", "archive", true],
+  ["recap", "--steer", "steer", true],
+  ["compare", "--unredacted", "unredacted", true],
+] as const)("side-chat %s %s", (command, flag, field, value) => {
+  const target = command === "list" || command === "create" ? [] : ["side_one"];
+  const write = command !== "list" && command !== "compare";
+  const args = [
+    command,
+    ...target,
+    ...(write ? ["--operation-id", "op_side_1"] : []),
+  ];
+
+  it("sends the requested change once", async () => {
+    const { code, stderr, requests } = await invoke([...args, flag], current);
+    expect(code, stderr).toBe(0);
+    expect(requests).toHaveLength(1);
+    const request = requests[0]!;
+    expect(request.headers.get("x-teamhub-operation-id")).toBe(
+      write ? "op_side_1" : null,
+    );
+    expect(await request.json()).toEqual({
+      ...(target.length ? { side_chat_id: "side_one" } : {}),
+      ...(write ? { operation_id: "op_side_1" } : {}),
+      [field]: value,
+    });
+  });
+
+  it("does not treat a false option as enabled", async () => {
+    const definition = sideChatCommandDefinitions.find(
+      (item) => item.command[1] === command,
+    )!;
+    const parsed = parseArguments(
+      [...target, ...(command === "update" ? ["--title", "Review"] : []), flag],
+      definition.options,
+    );
+    expect(parsed.options[flag]).toEqual(["true"]);
+    // CLI flags take no value. Exercise a false value at the normalizer boundary.
+    const { input } = await definition.normalize(
+      { ...parsed, options: { ...parsed.options, [flag]: ["false"] } },
+      createInputReader({ cwd: "." }),
+    );
+    expect(input).not.toHaveProperty(field);
+  });
+
+  it.each([
+    { flags: [flag, flag], issue: "conflict" },
+    { flags: [`${flag}=false`], issue: "invalid_value" },
+  ])("rejects $issue before dispatch", async ({ flags, issue }) => {
+    const result = await invoke([...args, ...flags], current);
+    expect(result.code).toBe(2);
+    expect(result.requests).toHaveLength(0);
+    expect(JSON.parse(result.stderr).error).toMatchObject({
+      code: "usage",
+      details: { issues: [{ path: flag, code: issue }] },
+    });
+  });
+});
+
+it("rejects archive and restore together even with a valid title", async () => {
+  const result = await invoke(
+    ["update", "side_one", "--title", "Review", "--archive", "--restore"],
+    current,
+  );
+  expect(result.code).toBe(2);
+  expect(result.requests).toHaveLength(0);
+  expect(JSON.parse(result.stderr).error.details.issues).toMatchObject([
+    { path: "--restore", code: "conflict" },
+  ]);
+});
+
+it("does not retry a denied unredacted comparison", async () => {
+  const result = await invoke(
+    ["compare", "side_one", "--unredacted"],
+    current,
+    Response.json({ error: { code: "forbidden" } }, { status: 403 }),
+  );
+  expect(result.code).toBe(4);
+  expect(result.requests).toHaveLength(1);
+  expect(await result.requests[0]!.json()).toEqual({
+    side_chat_id: "side_one",
+    unredacted: true,
+  });
+  expect(result.stdout).toBe("");
+});
+
+describe.each([
+  ["--target-agent", "target_agent_actor_id"],
+  ["--forked-from", "forked_from_message_id"],
+  ["--work-item-id", "work_item_id"],
+])("side-chat create %s", (flag, field) => {
+  it.each([[`${flag}=`], [flag, ""], [flag, "\u0085"]])(
+    "rejects an explicit empty ID locally (case %#)",
+    async (...selector) => {
+      const result = await invoke(["create", ...selector], current);
+      expect(result.code).toBe(2);
+      expect(result.requests).toHaveLength(0);
+      expect(JSON.parse(result.stderr).error).toMatchObject({
+        code: "invalid_input",
+        details: { issues: [{ path: field, code: "invalid_value" }] },
+      });
+    },
+  );
+
+  it("keeps a valid ID", async () => {
+    const result = await invoke(["create", flag, " id_one "], current);
+    expect(result.code, result.stderr).toBe(0);
+    expect(await result.requests[0]!.json()).toMatchObject({
+      [field]: "id_one",
+    });
+  });
+});
 
 describe.each(["list", "create"])("side-chat %s Room selection", (command) => {
   const write = command === "create";

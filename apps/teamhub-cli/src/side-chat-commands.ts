@@ -3,7 +3,7 @@ import type {
   CommandArguments,
   CommandDefinition,
 } from "./command-definition.js";
-import { assertPositionals, hasBareFlag, option } from "./command-input.js";
+import { assertPositionals, option } from "./command-input.js";
 import { pendingConfirmationOutputSchema } from "./confirmation-contract.js";
 import { displayText } from "./display-text.js";
 import { operationHeaders, teamHubData } from "./http-client.js";
@@ -130,6 +130,9 @@ function sideChatTarget(args: CommandArguments) {
     ...(roomId === undefined ? {} : { room_id: id(roomId, "room_id") }),
   };
 }
+function booleanFlag(args: CommandArguments, flag: string): boolean {
+  return option(args, flag) === "true";
+}
 function enumFlag(
   args: CommandArguments,
   flag: string,
@@ -240,7 +243,7 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
       return {
         input: {
           ...(roomId ? { room_id: roomId } : {}),
-          ...(hasBareFlag(args, "--include-archived")
+          ...(booleanFlag(args, "--include-archived")
             ? { include_archived: true }
             : {}),
           ...(ephemeral ? { ephemeral } : {}),
@@ -356,18 +359,20 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
         input: {
           ...(roomId ? { room_id: roomId } : {}),
           ...(kind ? { kind } : {}),
-          ...(target
+          ...(target !== undefined
             ? { target_agent_actor_id: id(target, "target_agent_actor_id") }
             : {}),
           ...(title ? { title } : {}),
-          ...(forked
+          ...(forked !== undefined
             ? { forked_from_message_id: id(forked, "forked_from_message_id") }
             : {}),
           ...(branch ? { branch_request_id: branch } : {}),
           ...(prompt ? { initial_prompt: prompt } : {}),
-          ...(hasBareFlag(args, "--ephemeral") ? { ephemeral: true } : {}),
+          ...(booleanFlag(args, "--ephemeral") ? { ephemeral: true } : {}),
           ...(effort ? { reasoning_effort_override: effort } : {}),
-          ...(workItem ? { work_item_id: id(workItem, "work_item_id") } : {}),
+          ...(workItem !== undefined
+            ? { work_item_id: id(workItem, "work_item_id") }
+            : {}),
         },
       };
     },
@@ -461,22 +466,17 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
         "high",
         "max",
       ]);
-      const archive = hasBareFlag(args, "--archive");
-      const restore = hasBareFlag(args, "--restore");
+      const archive = booleanFlag(args, "--archive");
+      const restore = booleanFlag(args, "--restore");
+      const promote = booleanFlag(args, "--promote");
+      const clearEffort = booleanFlag(args, "--clear-reasoning-effort");
       if (archive && restore)
         throw invalidFlag(
           "--restore",
           "conflict",
           "use either --archive or --restore.",
         );
-      if (
-        !title &&
-        !effort &&
-        !archive &&
-        !restore &&
-        !hasBareFlag(args, "--promote") &&
-        !hasBareFlag(args, "--clear-reasoning-effort")
-      )
+      if (!title && !effort && !archive && !restore && !promote && !clearEffort)
         throw invalidInput("Specify a Side Chat update.", [
           inputIssue("flags", "missing", "provide at least one update flag."),
         ]);
@@ -485,11 +485,9 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
           ...target,
           ...(title ? { title } : {}),
           ...(archive || restore ? { archived: archive } : {}),
-          ...(hasBareFlag(args, "--promote") ? { promote: true } : {}),
+          ...(promote ? { promote: true } : {}),
           ...(effort ? { reasoning_effort_override: effort } : {}),
-          ...(hasBareFlag(args, "--clear-reasoning-effort")
-            ? { clear_reasoning_effort_override: true }
-            : {}),
+          ...(clearEffort ? { clear_reasoning_effort_override: true } : {}),
         },
       };
     },
@@ -576,8 +574,8 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
         input: {
           ...target,
           ...(summary ? { summary } : {}),
-          ...(hasBareFlag(args, "--archive") ? { archive: true } : {}),
-          ...(hasBareFlag(args, "--steer") ? { steer: true } : {}),
+          ...(booleanFlag(args, "--archive") ? { archive: true } : {}),
+          ...(booleanFlag(args, "--steer") ? { steer: true } : {}),
         },
       };
     },
@@ -648,7 +646,7 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
       return {
         input: {
           ...target,
-          ...(hasBareFlag(args, "--unredacted") ? { unredacted: true } : {}),
+          ...(booleanFlag(args, "--unredacted") ? { unredacted: true } : {}),
         },
       };
     },
