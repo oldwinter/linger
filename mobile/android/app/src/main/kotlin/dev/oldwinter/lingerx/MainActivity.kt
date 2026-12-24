@@ -474,7 +474,7 @@ class MainActivity : FragmentActivity() {
                         if (pendingPair != null) {
                             DeepLinkPairConfirmSheet(
                                 pending = pendingPair,
-                                activeHost = state.core.activeHost ?: state.settingsScope.activeHost,
+                                activeHost = state.core.activeHost,
                                 busy = state.busy,
                                 onConfirm = { viewModel.confirmPendingPair() },
                                 onDismiss = { viewModel.cancelPendingPair() },

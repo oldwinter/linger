@@ -1313,6 +1313,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun openPush(target: PushDestination, current: LingerUiState) {
+        if (current.core.activeHost == null && startupHost.get()?.let(current::canStartHost) != true) return
         startupHost.set(null)
         val ticket = hostRequest.incrementAndGet()
         fun valid() = ticket == hostRequest.get() && !_uiState.value.core.biometricLocked &&
@@ -1632,7 +1633,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun markAllRoomsRead(origin: LingerUiState) {
         val ticket = hostRequest.get()
-        fun allowed(state: LingerUiState) = ticket == hostRequest.get() && state.canActOn(origin)
+        fun allowed(state: LingerUiState) = ticket == hostRequest.get() && state.canMarkAllRead(origin)
         if (!allowed(_uiState.value)) return
         demoUnreadOverrides.clear()
         localDemoRooms.keys.forEach { key ->
@@ -1653,6 +1654,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 roomsScope = st.roomsScope.copy(rooms = updated),
             )
         }
+        if (!origin.nativeCoreActive) return
         viewModelScope.launch(Dispatchers.IO) {
             voiceClient.start {
                 if (allowed(_uiState.value)) CoreBridge.dispatch("rooms.markAllRead", null) else null
@@ -2334,15 +2336,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val cache = File(getApplication<Application>().filesDir, "linger-core/cache")
                 val resp = try {
                     if (!sameOrigin(origin) || cancelled() || !cacheOwners.beginPairing(cache)) ActionResponseDto()
-                    else hosts.authenticate(origin.core, relay, request, snapshot = inspect@ {
+                    else hosts.authenticate(origin.core, relay, request, snapshot = {
                         val snapshot = CoreBridge.snapshot(scopes = listOf("core"))
                         snapshot.data["core"]?.takeIf { snapshot.ok }?.let {
                             runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(it) }.getOrNull()
-                        }?.also { core ->
-                            val host = core.activeHost
-                            if (host != null && !core.demoMode && !cacheOwners.pending(host)) return@inspect null
                         }
-                    }, cancelled = ::cancelled)
+                    }, cancelled = ::cancelled, markPending = cacheOwners::pending)
                 } finally {
                     synchronized(snapshotLock) { authenticating = false }
                 }
@@ -2620,24 +2619,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun reconnectActiveHost() {
         val st = _uiState.value
-        if (st.restricted || st.core.biometricLocked || st.busy) return
+        val host = st.reconnectTarget() ?: return
         startupHost.set(null)
         val ticket = hostRequest.incrementAndGet()
-        val hostId = (st.core.activeHost ?: st.settingsScope.activeHost)?.id?.trim().orEmpty()
-        if (!st.nativeCoreActive || hostId.isEmpty()) {
-            refreshAll()
-            return
-        }
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true, bannerError = null) }
             try {
                 voiceClient.change {
-                    val latest = _uiState.value
-                    if (ticket != hostRequest.get() || st.identityKey() != latest.identityKey() ||
-                        latest.core.biometricLocked || latest.restricted) return@change
-                    val host = st.core.activeHost ?: st.settingsScope.activeHost ?: return@change
-                    val resp = hosts.connect(host, replace = latest.core.activeHost?.id != hostId) { ticket == hostRequest.get() }
+                    fun current() = _uiState.value.let { latest ->
+                        ticket == hostRequest.get() && st.identityKey() == latest.identityKey() &&
+                            host.sameProfile(latest.reconnectTarget())
+                    }
+                    if (!current()) return@change
+                    val resp = hosts.connect(host, replace = false, current = ::current)
                     if (!resp.ok && !resp.message.isNullOrBlank()) {
                         _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
                     }
@@ -2651,13 +2646,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun refreshAll() {
         val current = _uiState.value
-        if (current.restricted || current.core.biometricLocked || current.busy) return
+        if (current.restricted || current.core.biometricLocked || current.core.suspended || current.busy ||
+            current.pendingPairConfirmation != null) return
+        if (!current.core.demoMode && current.reconnectTarget() == null) {
+            if (current.nativeCoreActive) refreshScopes(listOf("core", "settings", "discovered"))
+            return
+        }
         if (!current.core.demoMode && current.core.phase != "connected") {
-            val hostId = (current.core.activeHost ?: current.settingsScope.activeHost)?.id?.trim().orEmpty()
-            if (current.nativeCoreActive && hostId.isNotEmpty()) {
-                reconnectActiveHost()
-                return
-            }
+            reconnectActiveHost()
+            return
         }
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
@@ -2666,6 +2663,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 if (_uiState.value.nativeCoreActive) {
                     withContext(Dispatchers.IO) {
+                        val latest = _uiState.value
+                        if (current.identityKey() != latest.identityKey() ||
+                            !current.core.demoMode && current.core.activeHost?.sameProfile(latest.reconnectTarget()) != true) {
+                            return@withContext
+                        }
                         val resp = CoreBridge.dispatch("host.refresh", null)
                         if (!resp.ok && !resp.message.isNullOrBlank()) {
                             _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }

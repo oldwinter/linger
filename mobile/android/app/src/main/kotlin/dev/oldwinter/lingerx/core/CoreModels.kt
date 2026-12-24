@@ -189,6 +189,8 @@ data class HostProfileDto(
     @SerialName("tenant_id") val tenantId: String? = null,
     @SerialName("last_rtt_ms") val lastRttMs: Int = 0,
     @SerialName("relay_host_id") val relayHostId: String? = null,
+    @SerialName("added_at") val addedAt: String? = null,
+    @SerialName("last_connected_at") val lastConnectedAt: String? = null,
 )
 
 @Serializable

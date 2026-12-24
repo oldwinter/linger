@@ -264,7 +264,8 @@ private fun ColumnScope.BotFeed(
 
 @Composable
 private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: () -> Unit) {
-    var target by remember(state.identityKey(), state.settingsScope.activeHost, state.core.suspended) {
+    val selected = state.settingsScope.activeHost
+    var target by remember(state.identityKey(), selected?.id, selected?.tenantId, selected?.accountId, state.core.suspended) {
         mutableStateOf<HostProfileDto?>(null)
     }
     val host = target
@@ -307,10 +308,8 @@ private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: (
                 close()
                 val current = vm.uiState.value
                 if (state.identityKey() == current.identityKey() && state.route === current.route &&
-                    state.settingsScope.activeHost == current.settingsScope.activeHost) {
-                    current.switchableHosts(includeOtherAccounts = true)
-                        .singleOrNull { host.sameProfile(it) }
-                        ?.let(vm.settings::switchHost)
+                    (selected?.sameProfile(current.settingsScope.activeHost) ?: (current.settingsScope.activeHost == null))) {
+                    vm.settings.confirmSwitch(host)
                 }
             })
     }

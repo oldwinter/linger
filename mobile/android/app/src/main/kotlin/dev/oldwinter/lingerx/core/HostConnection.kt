@@ -40,6 +40,7 @@ internal class HostConnection(
         request: () -> ActionResponseDto,
         snapshot: () -> CoreScopeDto?,
         cancelled: () -> Boolean,
+        markPending: (HostProfileDto) -> Boolean,
     ): ActionResponseDto {
         if (locked() || cancelled()) return ActionResponseDto()
         val original = origin.activeHost?.takeUnless { origin.demoMode }
@@ -49,8 +50,22 @@ internal class HostConnection(
         // so a successful, possibly still hydrating client stays connected.
         val prepared = original != null
         if (prepared && !disconnect()) return ActionResponseDto()
-        val response = if (locked() || cancelled()) ActionResponseDto() else request()
+        if (locked() || cancelled()) return ActionResponseDto()
+        val response = request()
         val actual = snapshot()
+        // Disconnect leaves the configured profile selected. A failed
+        // request can therefore return the untouched original. Inspecting it
+        // must not force a previously verified cache to require a new Me.
+        val inspected = actual?.activeHost?.takeUnless { actual.demoMode }
+        val unchanged = !response.ok && original != null && actual != null &&
+            original == inspected && original.identified() && actual.phase == "disconnected" &&
+            actual.identity == null && actual.tenantId.isNullOrBlank() && !actual.offlineViewingCache &&
+            actual.relayPendingCode.isBlank() && original.unchangedAfterFailure(relay)
+        val candidate = inspected ?: original.takeIf { actual == null }
+        if (!unchanged && candidate != null && !markPending(candidate)) {
+            disconnect()
+            return ActionResponseDto()
+        }
         val failed = actual?.pairingEnded == true && !actual.transientError.isNullOrBlank()
         if (!response.ok || cancelled() || locked() || actual?.activeHost == null || failed) {
             if (!(origin.demoMode && actual?.demoMode == true) && disconnect() && !locked() && !cancelled()) {
@@ -66,5 +81,15 @@ internal class HostConnection(
             return ActionResponseDto()
         }
         return response
+    }
+
+    private fun HostProfileDto.unchangedAfterFailure(relay: Boolean): Boolean {
+        // Relay can change its key before UpsertHost. PIN, LAN and Direct
+        // replace added_at and reset last_connected_at before saving a
+        // secret. Compare the same profile on both sides of this operation
+        // only. Neither field establishes ownership or clears an earlier check.
+        if (relay) return !id.startsWith("relay_")
+        return !addedAt.isNullOrBlank() && !lastConnectedAt.isNullOrBlank() &&
+            lastConnectedAt != "0001-01-01T00:00:00Z"
     }
 }

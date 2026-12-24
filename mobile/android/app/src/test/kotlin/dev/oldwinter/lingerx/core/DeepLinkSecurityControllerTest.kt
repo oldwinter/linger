@@ -204,7 +204,46 @@ class DeepLinkSecurityControllerTest {
         assertTrue(malformed.confirmedPairs.isEmpty())
     }
 
+    @Test fun successfulConsumptionWinsOverAConcurrentStopWithoutReplayingAcrossTheLock() {
+        val uri = lanPairUri()
+        for (locked in listOf(false, true)) {
+            val h = Harness(LingerUiState(nativeCoreActive = true, core = CoreScopeDto(pendingPairUri = uri)))
+            h.afterConsume = {
+                h.controller.revoke()
+                h.state = h.state.copy(core = h.state.core.copy(suspended = true, biometricLocked = locked))
+            }
+            h.controller.flushPendingIfReady()
+            assertTrue(h.state.core.pendingPairUri.isBlank())
+            h.state = h.state.copy(core = h.state.core.copy(suspended = false, biometricLocked = false))
+            h.controller.flushPendingIfReady()
+            assertEquals(1, h.dispatched.count { it.first == "lifecycle.consumePendingPairUri" })
+            assertTrue(h.bannerErrors.isEmpty())
+            assertNull(h.state.pendingPairConfirmation)
+            assertTrue(h.confirmedPairs.isEmpty())
+        }
+    }
+
+    @Test fun emptyNativePairQueueDoesNotReportAnInvalidLinkOrEraseANewerRequest() {
+        val link = lanPairUri()
+        val h = Harness(LingerUiState(nativeCoreActive = true))
+        h.state = h.state.copy(core = h.state.core.copy(pendingPairUri = link))
+        h.afterConsume = {}
+        h.controller.flushPendingIfReady()
+        assertTrue(h.state.core.pendingPairUri.isEmpty())
+        assertTrue(h.bannerErrors.isEmpty())
+        val newer = relayPairUri()
+        val replacement = Harness(LingerUiState(nativeCoreActive = true, core = CoreScopeDto(pendingPairUri = link)))
+        replacement.afterConsume = {
+            replacement.state = replacement.state.copy(core = replacement.state.core.copy(pendingPairUri = newer))
+        }
+        replacement.controller.flushPendingIfReady()
+        assertEquals(newer, replacement.state.core.pendingPairUri)
+        assertNull(replacement.state.pendingPairConfirmation)
+        assertTrue(replacement.bannerErrors.isEmpty())
+    }
+
     private class Harness(initialState: LingerUiState, failOpen: Boolean = false) {
+        var afterConsume: (() -> Unit)? = null
         var idleCallbacks = 0
         var state: LingerUiState = initialState
         val dispatched = mutableListOf<Pair<String, JsonElement?>>()
@@ -264,7 +303,7 @@ class DeepLinkSecurityControllerTest {
                     "lifecycle.consumePendingPairUri" -> {
                         val uri = corePendingPairUri
                         corePendingPairUri = ""
-                        state = state.copy(core = state.core.copy(pendingPairUri = ""))
+                        afterConsume?.invoke() ?: run { state = state.copy(core = state.core.copy(pendingPairUri = "")) }
                         ActionResponseDto(ok = true, data = buildJsonObject { put("uri", uri) })
                     }
 

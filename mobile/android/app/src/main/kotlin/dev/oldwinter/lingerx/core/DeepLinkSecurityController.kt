@@ -673,10 +673,10 @@ class DeepLinkSecurityController(
                 val kind = (opened.data as? JsonObject)?.get("kind")
                     ?.let { (it as? JsonPrimitive)?.contentOrNull }
                 if (kind == "pair" || localPairPreview != null) {
-                    dispatch("lifecycle.consumePendingPairUri", null)
+                    val consumed = dispatch("lifecycle.consumePendingPairUri", null)
                     val preview = localPairPreview ?: PairUriPreviewParser.parse(link)
                     withContext(mainDispatcher) {
-                        if (!current(ticket, state, link)) return@withContext
+                        if (!acknowledgePair(link, consumed) || !current(ticket, state, link)) return@withContext
                         if (preview == null) {
                             onBannerError(strings(R.string.connect_pair_link_invalid))
                             return@withContext
@@ -706,6 +706,19 @@ class DeepLinkSecurityController(
         }
     }
 
+    // The native consume can finish during onStop. Retire only its own
+    // projection even if this visit can no longer present a confirmation.
+    private fun acknowledgePair(expected: String, response: ActionResponseDto): Boolean {
+        if (!response.ok) return false
+        val uri = ((response.data as? JsonObject)?.get("uri") as? JsonPrimitive)?.contentOrNull ?: return false
+        if (uri.isNotEmpty() && uri != expected) return false
+        updateState {
+            if (it.core.pendingPairUri != expected) it
+            else it.copy(core = it.core.copy(pendingPairUri = ""))
+        }
+        return uri == expected && currentState().core.pendingPairUri.isEmpty()
+    }
+
     private fun consumeCorePendingPairUri() {
         val state = currentState()
         val ticket = generation.get()
@@ -722,16 +735,11 @@ class DeepLinkSecurityController(
             try {
                 if (!valid()) return@launch
                 val consumed = dispatch("lifecycle.consumePendingPairUri", null)
-                val uri = (consumed.data as? JsonObject)?.get("uri")
-                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
                 withContext(mainDispatcher) {
+                    val ready = acknowledgePair(state.core.pendingPairUri, consumed)
                     if (!valid()) return@withContext
-                    updateState {
-                        if (it.core.pendingPairUri != state.core.pendingPairUri) it
-                        else it.copy(core = it.core.copy(pendingPairUri = ""))
-                    }
-                    if (consumed.ok && !uri.isNullOrBlank() && uri == state.core.pendingPairUri) requestPairConfirmation(uri)
-                    else onBannerError(strings(R.string.connect_pair_link_invalid))
+                    if (ready) requestPairConfirmation(state.core.pendingPairUri)
+                    else if (!consumed.ok) onBannerError(strings(R.string.connect_pair_link_invalid))
                 }
             } finally {
                 dispatching.set(false)

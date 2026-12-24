@@ -26,6 +26,19 @@ internal fun HostProfileDto.hydratesTo(other: HostProfileDto?) = other != null &
 
 internal val LingerUiState.restricted get() = workspaceBlocked || verifyingHost != null
 
+// RemoveHost nominates another saved profile. Only the core projection,
+// after WorkspaceSnapshot has removed idle candidates, owns a visit.
+internal fun LingerUiState.reconnectTarget(): HostProfileDto? {
+    if (!nativeCoreActive || busy || restricted || core.biometricLocked || core.suspended ||
+        core.demoMode || awaitingRelayApproval || pendingPairConfirmation != null) return null
+    val host = core.activeHost ?: return null
+    if (!host.identified() || !host.sameProfile(settingsScope.activeHost) ||
+        !host.sameProfile(settingsScope.hosts.singleOrNull { it.id == host.id }) ||
+        !core.tenantId.isNullOrBlank() && host.tenantId != core.tenantId ||
+        core.identity != null && !core.hasWorkspaceOwner()) return null
+    return host
+}
+
 // Only the initial selection is eligible for automatic connection. A later
 // settings snapshot can promote a different computer after unpairing.
 internal fun LingerUiState.canStartHost(original: HostProfileDto): Boolean =

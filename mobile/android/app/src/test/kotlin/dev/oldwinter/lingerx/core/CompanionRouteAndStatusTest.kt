@@ -13,6 +13,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CompanionRouteAndStatusTest {
+    @Test fun promotedComputerIsNotTheCurrentConnection() {
+        val candidate = HostProfileDto("cabin", "Cabin PC", accountId = "b", tenantId = "team")
+        val idle = LingerUiState(nativeCoreActive = true, settingsScope = SettingsScopeDto(
+            activeHost = candidate, hosts = listOf(candidate), routeDiagnostics = RouteDiagnosticsDto(activeTier = "relay")))
+        val status = buildCompanionConnectRouteStatus(idle)
+        assertEquals(null, status.activeHost)
+        assertEquals(null, status.routeDiagnostics)
+        assertEquals("disconnected", status.phase)
+    }
+
 
     @Test
     fun `resolveTransparentRoute distinguishes LAN Direct, Tailscale and E2EE Relay transparently`() {

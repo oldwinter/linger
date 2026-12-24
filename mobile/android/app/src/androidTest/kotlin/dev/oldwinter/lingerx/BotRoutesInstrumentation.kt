@@ -116,6 +116,7 @@ class BotRoutesInstrumentation : Instrumentation() {
                 "blockedDemo", "original" -> checkReturnFromBlocked()
                 "declined", "expired", "background", "legacy", "offlineActivity", "readyPack", "pairPreview" -> checkReview()
                 "warmTap", "savedDevices", "emptyLeft", "withdrawTap" -> checkReview()
+                "promoted", "lockChoice", "demoRead" -> checkReview()
                 "sse", "darkSse", "install", "offlineNew", "rejoin", "switch", "darkSwitch", "waiting", "relay" -> checkReview()
                 "blocked" -> checkBlockedCall()
                 "lockedVoice" -> checkLockedVoice()
@@ -395,6 +396,80 @@ class BotRoutesInstrumentation : Instrumentation() {
                 visible("Feed")
                 check(vm.uiState.value.route == feed.route)
                 shot("tapReturned")
+            }
+            "promoted", "lockChoice" -> {
+                val cabin = host.copy(id = "cabin", name = "Cabin PC", accountId = "other")
+                val saved = if (scenario == "promoted") cabin else host
+                val idle = online.afterNativeDisconnect().copy(route = AppRoute.Main(),
+                    settingsScope = SettingsScopeDto(activeHost = saved, hosts = listOf(saved)))
+                publish(idle)
+                if (scenario == "lockChoice") {
+                    val startup = vm.javaClass.getDeclaredField("startupHost").apply { isAccessible = true }
+                        .get(vm) as java.util.concurrent.atomic.AtomicReference<HostProfileDto?>
+                    runOnMainSync {
+                        vm.settings.reportBiometricLocked(true)
+                        // Native boot publishes the saved slot while already locked.
+                        startup.set(host)
+                        vm.setSuspended(true)
+                        check(startup.get() == null)
+                        vm.setSuspended(false)
+                    }
+                    await("locked") { vm.uiState.value.core.biometricLocked }
+                    shot("locked")
+                    runOnMainSync { vm.settings.reportBiometricLocked(false) }
+                    visible("Saved devices")
+                    shot("unlocked")
+                    tap("Saved devices")
+                    tap("Studio Mac")
+                    visible("Switch to Studio Mac?")
+                    shot("manual")
+                    back()
+                    check(vm.uiState.value.core.activeHost == null)
+                    return
+                }
+                visible("Feed")
+                val requests = vm.javaClass.getDeclaredField("hostRequest").apply { isAccessible = true }
+                    .get(vm) as java.util.concurrent.atomic.AtomicLong
+                val original = requests.get()
+                runOnMainSync {
+                    vm.refreshAll()
+                    vm.reconnectActiveHost()
+                    check(requests.get() == original)
+                }
+                tap("Settings")
+                tap("Connection")
+                visible("Cabin PC")
+                shot("candidate")
+                check(node("Reconnect") == null && node("Disconnect") == null && node("Active") == null)
+                tap("Switch")
+                visible("Switch to Cabin PC?")
+                shot("explicit")
+                back()
+                visible("Cabin PC")
+                shot("cancelled")
+                tap("Cabin PC")
+                tap("Switch")
+                visible("Switch to Cabin PC?")
+                back()
+                check(vm.uiState.value.core.activeHost == null)
+                check(requests.get() == original)
+            }
+            "demoRead" -> {
+                val preview = vm.uiState.value.let { it.copy(nativeCoreActive = false,
+                    route = AppRoute.Main(RootTab.ROOMS), core = it.core.copy(unreadRoomTotal = 3),
+                    roomsScope = RoomsScopeDto(rooms = listOf(room.copy(unreadMessageCount = 3, latestRoomSeq = 7)))) }
+                publish(preview)
+                visible("Weekend plans")
+                shot("unread")
+                runOnMainSync { vm.markAllRoomsRead(vm.uiState.value) }
+                uiAutomation.waitForIdle(450L, 5000L)
+                shot("marked")
+                val read = vm.uiState.value
+                check(!read.nativeCoreActive && read.core.demoMode && read.core.unreadRoomTotal == 0L)
+                check(read.roomsScope.rooms.single().let { it.unreadMessageCount == 0L && it.readThroughRoomSeq == 7L })
+                runOnMainSync { vm.restoreAllRoomsUnread(mapOf(room.id to 3L)) }
+                check(vm.uiState.value.roomsScope.rooms.single().unreadMessageCount == 3L)
+                shot("undo")
             }
             "savedDevices" -> {
                 val remaining = host.copy(id = "cabin", name = "Cabin PC", accountId = "other")

@@ -63,6 +63,30 @@ class SettingsModelsTest {
     }
 
 
+    @Test fun switchConfirmationRechecksTheSavedProfileAndRequiresAnUnlockedVisit() {
+        val target = HostProfileDto("cabin", "Cabin PC", accountId = "person", tenantId = "team")
+        val saved = SettingsScopeDto(activeHost = target, hosts = listOf(target))
+        val idle = LingerUiState(nativeCoreActive = true, settingsScope = saved)
+        var state = idle
+        val events = mutableListOf<String>()
+        val controller = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { state }, updateState = {}, refresh = {}, showMessage = { _, _ -> },
+            strings = { "%s" }, onHostSwitched = { events += "reset" }, onSignedOut = {},
+            dispatch = { type, _ -> events += type; ActionResponseDto(ok = true) })
+        for (changed in listOf(idle.copy(core = CoreScopeDto(suspended = true)),
+            idle.copy(core = CoreScopeDto(biometricLocked = true)), idle.copy(workspaceBlocked = true),
+            idle.copy(settingsScope = SettingsScopeDto()),
+            idle.copy(settingsScope = saved.copy(hosts = listOf(target.copy(accountId = "other")))))) {
+            state = changed
+            controller.confirmSwitch(target)
+            assertTrue(events.isEmpty())
+        }
+        state = idle.copy(settingsScope = saved.copy(hosts = listOf(target.copy(lastRttMs = 38))))
+        controller.confirmSwitch(target)
+        assertEquals(listOf("host.disconnect", "reset", "host.connect"), events)
+    }
+
     @Test fun disconnectFailureNeverConnectsOrAdoptsAnotherOwner() {
         val events = mutableListOf<String>()
         val controller = SettingsController(

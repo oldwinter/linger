@@ -131,6 +131,13 @@ internal fun LingerUiState.canActOn(origin: LingerUiState): Boolean =
         route === origin.route && identityKey() == origin.identityKey() && !core.suspended &&
         pendingPairConfirmation == null && canUseBotOperations()
 
+internal fun LingerUiState.canMarkAllRead(origin: LingerUiState): Boolean {
+    fun LingerUiState.localPreview() = !nativeCoreActive && core.demoMode && !busy && !restricted &&
+        !core.biometricLocked && !core.suspended && pendingPairConfirmation == null
+    return canActOn(origin) || localPreview() && origin.localPreview() &&
+        route === origin.route && identityKey() == origin.identityKey()
+}
+
 internal fun LingerUiState.canStopRun(origin: LingerUiState, roomId: String, runId: String): Boolean =
     canActOn(origin) && canWriteRoom(roomId) && activeRoomDetail?.roomId == roomId &&
         activeRoomDetail.runStatuses.singleOrNull { it.roomId == roomId && it.isActive }?.runId == runId &&

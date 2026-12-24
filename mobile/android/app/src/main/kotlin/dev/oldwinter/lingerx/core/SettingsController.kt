@@ -65,6 +65,11 @@ class SettingsController(
 
     private val nativeActive: Boolean get() = currentState().nativeCoreActive
 
+    internal fun confirmSwitch(host: HostProfileDto) {
+        currentState().switchableHosts(includeOtherAccounts = true)
+            .singleOrNull { host.sameProfile(it) }?.let(::switchHost)
+    }
+
     fun switchHost(host: HostProfileDto) {
         if (currentState().restricted || currentState().core.biometricLocked || currentState().core.suspended) return
         val generation = hostGeneration()
