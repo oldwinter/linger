@@ -79,6 +79,7 @@ import {
   filterRoutines,
   groupRoutinesByRoom,
   isRoutineTargetArchived,
+  quotaWaitTasks,
   resolveRoutineRoomContext,
   roomLabelFor,
   routineDisplayName,
@@ -273,6 +274,7 @@ export function RoutinesPage() {
         : [],
     [routinesQuery.data?.items],
   );
+  const quotaTasks = useMemo(() => quotaWaitTasks(routines), [routines]);
   const rooms = useMemo(
     () =>
       Array.isArray(roomsQuery.data?.items)
@@ -357,6 +359,7 @@ export function RoutinesPage() {
       filterRoutines({
         agentsByActorId,
         nowMs,
+        quotaTasks,
         roomFilter: effectiveRoomFilter,
         roomsById,
         routines,
@@ -367,6 +370,7 @@ export function RoutinesPage() {
       agentsByActorId,
       effectiveRoomFilter,
       nowMs,
+      quotaTasks,
       roomsById,
       routines,
       searchQuery,
@@ -635,6 +639,7 @@ export function RoutinesPage() {
         onOpenHistory={setHistoryRoutine}
         onRunNow={handleRunNow}
         onToggle={(target) => handleToggle(target)}
+        quotaWait={quotaTasks.get(routine.id) ?? null}
         routine={routine}
         running={runningIds.has(routine.id)}
         showRoomBadge={showRoomBadge}

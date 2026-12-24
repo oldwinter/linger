@@ -56,12 +56,14 @@ import {
   EventUpgradeAdvisorCard,
   EventUpgradeRollbackStrip,
 } from "./event-upgrade-advisor-card";
+import { quotaWaitMessages as qm } from "./quota-wait.messages";
 import {
   canRunRoutineNow,
   formatRelativeTimeDelta,
   formatTabularDateTime,
   isListenerRoutine,
   isRoutineDone,
+  quotaWaitTask,
   routineDisplayName,
   type RoutineRoomContext,
 } from "./routines-model";
@@ -289,6 +291,7 @@ export interface RoutineListRowProps {
   readonly onOpenHistory: (routine: TeamHubRoutine) => void;
   readonly onRunNow: (routine: TeamHubScheduledRoutine) => void;
   readonly onToggle: (routine: TeamHubRoutine) => void;
+  readonly quotaWait?: ReturnType<typeof quotaWaitTask>;
   readonly routine: TeamHubRoutine;
   readonly running: boolean;
   readonly showRoomBadge: boolean;
@@ -307,6 +310,7 @@ export function RoutineListRow({
   onRunNow,
   onToggle,
   routine,
+  quotaWait = quotaWaitTask(routine),
   running,
   showRoomBadge,
   tenantId,
@@ -345,14 +349,20 @@ export function RoutineListRow({
   const isOnce = scheduled && routine.cadence.kind === "once";
   const isListener = isListenerRoutine(routine);
   const watchPr = isEventListener ? undefined : routine.watch_pr;
+  const shortId = quotaWait?.shortId;
+  const deadline = routine.cadence?.run_at;
 
-  const scheduleSummary = scheduled
-    ? cadenceLabel(routine.cadence, t)
-    : isListener
-      ? t(routine.enabled ? rm.watchingApp : rm.notWatchingApp, {
-          app: connectedAppDisplayName(routine.listener?.app),
-        })
-      : t(m.nextRunNone);
+  const scheduleSummary = quotaWait
+    ? deadline && Number.isFinite(Date.parse(deadline))
+      ? t(qm.resumeBy, { when: formatWhen(deadline) })
+      : t(qm.resume)
+    : scheduled
+      ? cadenceLabel(routine.cadence, t)
+      : isListener
+        ? t(routine.enabled ? rm.watchingApp : rm.notWatchingApp, {
+            app: connectedAppDisplayName(routine.listener?.app),
+          })
+        : t(m.nextRunNone);
 
   const wakeSummary = !scheduled
     ? null
@@ -364,8 +374,12 @@ export function RoutineListRow({
 
   const rawInstruction =
     typeof routine.instruction === "string" ? routine.instruction : "";
-  const instructionFirstLine = instructionPreview(rawInstruction);
-  const displayName = routineDisplayName(routine, t(m.untitledAutomation));
+  const instructionFirstLine = quotaWait
+    ? ""
+    : instructionPreview(rawInstruction);
+  const displayName = quotaWait
+    ? quotaWait.title || t(qm.untitledTask)
+    : routineDisplayName(routine, t(m.untitledAutomation));
   const showInstructionPreview =
     scheduled &&
     instructionFirstLine.length > 0 &&
@@ -484,6 +498,7 @@ export function RoutineListRow({
                 aria-expanded={expanded}
                 className={cn(
                   "min-w-0 max-w-full truncate rounded-sm text-left text-sm font-medium leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                  shortId && "inline-flex items-baseline gap-1.5",
                   routine.enabled && !archived
                     ? "text-foreground hover:text-foreground/80"
                     : "text-muted-foreground hover:text-foreground",
@@ -492,11 +507,22 @@ export function RoutineListRow({
                 title={
                   isSimple && !expanded
                     ? t(cm.rowTechnicalDetailsHint)
-                    : undefined
+                    : quotaWait
+                      ? displayName
+                      : undefined
                 }
                 type="button"
               >
-                {displayName}
+                {shortId ? (
+                  <>
+                    <span className="truncate">{displayName}</span>{" "}
+                    <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                      #{shortId}
+                    </span>
+                  </>
+                ) : (
+                  displayName
+                )}
               </button>
 
               {watchPr ? (
@@ -597,7 +623,12 @@ export function RoutineListRow({
             </div>
 
             <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs leading-5 text-muted-foreground">
-              <span className="min-w-0 max-w-full truncate font-medium text-foreground/80">
+              <span
+                className={cn(
+                  "min-w-0 max-w-full font-medium text-foreground/80",
+                  !quotaWait && "truncate",
+                )}
+              >
                 {scheduleSummary}
               </span>
               {wakeSummary ? (
@@ -1066,6 +1097,17 @@ export function RoutineListRow({
 
             {isEventWait ? (
               <>
+                {quotaWait?.originalName &&
+                quotaWait.originalName !== displayName ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(qm.originalName)}
+                    </dt>
+                    <dd className="min-w-0 [overflow-wrap:anywhere]">
+                      {quotaWait.originalName}
+                    </dd>
+                  </>
+                ) : null}
                 <dt className="text-muted-foreground">
                   {t(rm.detailEventSource)}
                 </dt>
