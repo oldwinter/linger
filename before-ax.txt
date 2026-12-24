@@ -1,0 +1,43 @@
+a513934951da0a25027c4e1dc9696e29f1c83ec2
+Baseline page and settings-ui, isolated capture variant of #2119
+macOS 27.2.1 arm64
+Local GUI + AX trusted  |  Electron 44.7.2  |  temporary profile
+Desktop platform=darwin  AXTabGroup=Data & Migration
+  Export AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+OK  initial  selected=Export  focus=outside tabs
+Renderer sandbox + child ownership verified  |  DOM + native AX
+  Export AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+OK  AXPress-Control  selected=Export  focus=Control
+  Export AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=true press=true
+OK  Tab  selected=Export  focus=Import
+  Export AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+  Import AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=true press=true
+OK  Enter  selected=Import  focus=Import
+  Export AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=true press=true
+  Import AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=false press=true
+OK  Shift-Tab  selected=Import  focus=Export
+  Export AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=true press=true
+  Import AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+OK  Space  selected=Export  focus=Export
+  Export AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+OK  filtered  selected=Export  focus=outside tabs
+  Export AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+OK  restored  selected=Export  focus=outside tabs
+  Export AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+  Import AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=true press=true
+OK  AXPress-Import  selected=Import  focus=Import
+  Export AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=true press=true
+  Import AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+OK  AXPress-Export  selected=Export  focus=Export
+  Export AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+  Import AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=true press=true
+OK  click-Import  selected=Import  focus=Import
+  Export AXRadioButton/AXTabButton AXValue=1 writable=false err=0 AXFocused=true press=true
+  Import AXRadioButton/AXTabButton AXValue=0 writable=true err=0 AXFocused=false press=true
+OK  click-Export  selected=Export  focus=Export
+PASS  isolated Electron exited cleanly

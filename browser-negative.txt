@@ -1,0 +1,15 @@
+47cd92715025595aee2153774a1613a4d713a49c
+Negative control in a disposable copy of the acceptance fixture.
+Changed only the apps root path for the copy and omitted the Desktop platform property.
+@@ -9,7 +9,7 @@
+
+ // Only the platform field from Desktop's preload. No native capabilities.
+ Object.defineProperty(window, "lingerDesktop", {
+-  value: Object.freeze({ platform: "darwin" }),
++  value: Object.freeze({}),
+ });
+ const runtime = createTestTeamHubRuntime();
+ const sample = runtime.seed.tenantAgents[0]!;
+Local GUI + AX trusted  |  Electron 44.7.2  |  temporary profile
+FAIL  initial receipt child exited 1
+Observed exit code 1 as required.

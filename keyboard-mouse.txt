@@ -1,0 +1,12 @@
+47cd92715025595aee2153774a1613a4d713a49c
+Playwright headless Chromium 149.0.7827.55 Desktop platform=darwin fixture, keyboard and mouse recording only.
+OK control export control 0
+OK Tab export import 0
+OK Enter import import 1
+OK Shift-Tab import export 1
+OK Space export export 2
+OK filter export search 2 0/7 filtered
+OK clear export search 2
+OK mouse import import 3
+OK mouse export export 4
+Closed page, context and browser.

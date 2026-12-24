@@ -1,0 +1,54 @@
+3949f00863bdaa6d6dab050e1f88187534f1236c
+Temporary repeat-press diagnostic for the superseded macOS Desktop toggle implementation.
+FIRST rows show the first AXValue and AXFocused on the pressed element immediately after a repeated AXPress.
+Repeat and Stable report fresh reads after click delivery and a further 500 ms.
+Local GUI + AX trusted  |  Electron 44.7.2  |  temporary profile
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+OK  initial  selected=Export  focus=outside tabs
+Renderer sandbox + child ownership verified  |  DOM + native AX
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+OK  AXPress-Control  selected=Export  focus=Control
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=true press=true
+OK  Tab  selected=Export  focus=Import
+  Export AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+OK  Enter  selected=Import  focus=Import
+  Export AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=true press=true
+  Import AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=false press=true
+OK  Shift-Tab  selected=Import  focus=Export
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+OK  Space  selected=Export  focus=Export
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+OK  filtered  selected=Export  focus=outside tabs
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+OK  restored  selected=Export  focus=outside tabs
+  Export AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+FIRST AXPress-Import 0 true
+OK  AXPress-Import  selected=Import  focus=Import
+  Export AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+OK  Repeat-Import  selected=Import  focus=Import
+  Export AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+OK  Stable-Import  selected=Import  focus=Import
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+FIRST AXPress-Export 0 true
+OK  AXPress-Export  selected=Export  focus=Export
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+OK  Repeat-Export  selected=Export  focus=Export
+  Export AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+  Import AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+OK  Stable-Export  selected=Export  focus=Export
+  Export AXCheckBox/AXToggleButton AXValue=0 writable=false err=0 AXFocused=false press=true
+  Import AXCheckBox/AXToggleButton AXValue=1 writable=false err=0 AXFocused=true press=true
+OK  click-Import  selected=Import  focus=Import
+PASS  isolated Electron exited cleanly

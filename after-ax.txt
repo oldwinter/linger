@@ -1,0 +1,27 @@
+47cd92715025595aee2153774a1613a4d713a49c
+Tracked & untracked changes: 0
+macOS 27.2.1 arm64
+Guard tests passed (29). Native AX NOT RUN.
+Electron guard tests passed (25). Electron NOT launched.
+Local GUI + AX trusted  |  Electron 44.7.2  |  temporary profile
+Desktop platform=darwin  AXGroup=Data & Migration  AXButton=Export,Import
+OK  initial  AXARIACurrent=page on Export only  focus=outside buttons  AXValue writable=false/false
+Renderer sandbox + child ownership verified  |  DOM + native AX
+OK  AXPress-Control  AXARIACurrent=page on Export only  focus=Control  AXValue writable=false/false
+OK  Tab  AXARIACurrent=page on Export only  focus=Import  AXValue writable=false/false
+OK  Enter  AXARIACurrent=page on Import only  focus=Import  AXValue writable=false/false
+OK  Shift-Tab  AXARIACurrent=page on Import only  focus=Export  AXValue writable=false/false
+OK  Space  AXARIACurrent=page on Export only  focus=Export  AXValue writable=false/false
+OK  filtered  AXARIACurrent=page on Export only  focus=outside buttons  AXValue writable=false/false
+OK  restored  AXARIACurrent=page on Export only  focus=outside buttons  AXValue writable=false/false
+OK  AXPress-Import immediate repeat  AXARIACurrent=page  AXFocused=true  peer=inactive
+OK  AXPress-Import  AXARIACurrent=page on Import only  focus=Import  AXValue writable=false/false
+OK  repeat-Import  AXARIACurrent=page on Import only  focus=Import  AXValue writable=false/false
+OK  settled-Import  AXARIACurrent=page on Import only  focus=Import  AXValue writable=false/false
+OK  AXPress-Export immediate repeat  AXARIACurrent=page  AXFocused=true  peer=inactive
+OK  AXPress-Export  AXARIACurrent=page on Export only  focus=Export  AXValue writable=false/false
+OK  repeat-Export  AXARIACurrent=page on Export only  focus=Export  AXValue writable=false/false
+OK  settled-Export  AXARIACurrent=page on Export only  focus=Export  AXValue writable=false/false
+OK  click-Import  AXARIACurrent=page on Import only  focus=Import  AXValue writable=false/false
+OK  click-Export  AXARIACurrent=page on Export only  focus=Export  AXValue writable=false/false
+PASS  isolated Electron exited cleanly
