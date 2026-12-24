@@ -1,6 +1,13 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -58,6 +65,57 @@ printf '%s\\n' "$@" > ".git/$tool-$1"
           "utf8",
         );
         expect(batch.trimEnd().split("\n")).toEqual(files.slice(i, i + size));
+      }
+    }
+  } finally {
+    f.dispose();
+  }
+});
+
+it("keeps large ESLint workspaces separate and checks every mixed file exactly once", () => {
+  const f = fixture(`[[ $2 == eslint ]] || exit 0
+shift 2
+printf '%s\\n' "$@" > ".git/lint-$$"
+`);
+  try {
+    const files: string[] = [];
+    for (const [dir, count] of [
+      ["apps/a", 51],
+      ["apps/b", 161],
+      ["apps/c", 46],
+      ["packages/d", 64],
+    ] as const) {
+      mkdirSync(join(f.cwd, dir), { recursive: true });
+      for (let i = 0; i < count; i++) {
+        const file = dir + "/" + i + " file.ts";
+        writeFileSync(join(f.cwd, file), "export {};\n");
+        files.push(file);
+      }
+    }
+    const result = spawnSync("bash", [script, f.base, "--worktree"], {
+      cwd: f.cwd,
+      env: {
+        ...f.env,
+        CHECK_FILES_BATCH_SIZE: undefined,
+        CHECK_FILES_PRETTIER_BATCH_SIZE: "128",
+      },
+    });
+    expect(result.status).toBe(0);
+    const batches = readdirSync(join(f.cwd, ".git"))
+      .filter((name) => name.startsWith("lint-"))
+      .map((name) =>
+        readFileSync(join(f.cwd, ".git", name), "utf8")
+          .trimEnd()
+          .split("\n"),
+      );
+    expect(batches.flat().sort()).toEqual(files.sort());
+    expect(batches.map((batch) => batch.length).sort((a, b) => a - b)).toEqual([
+      1, 64, 80, 81, 96,
+    ]);
+    for (const dir of ["apps/b/", "packages/d/"]) {
+      for (const batch of batches) {
+        if (batch.some((file) => file.startsWith(dir)))
+          expect(batch.every((file) => file.startsWith(dir))).toBe(true);
       }
     }
   } finally {

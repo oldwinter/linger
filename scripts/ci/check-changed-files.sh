@@ -74,10 +74,7 @@ done < <(list_changed)
 
 # Keep large merge ranges within the Node heap budget by checking files in
 # bounded batches while preserving the same formatter and linter arguments.
-# Reuse TypeScript projects within a batch. Larger batches spanning several
-# apps can exhaust the Node heap, while tiny ones keep rebuilding each project.
-CHECK_FILES_BATCH_SIZE="${CHECK_FILES_BATCH_SIZE:-64}"
-if [[ ! "$CHECK_FILES_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+if [[ -n "${CHECK_FILES_BATCH_SIZE:-}" && ! "$CHECK_FILES_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "CHECK_FILES_BATCH_SIZE must be a positive integer" >&2
   exit 2
 fi
@@ -126,9 +123,42 @@ run_batched_checks() {
   fi
   shift
   local -a command=("$@")
+  local -a sizes=()
+  if [[ "$batch_size" == auto ]]; then
+    # Git lists files in path order. Keep large workspace runs together to
+    # avoid rebuilding the same TypeScript program in each ESLint process.
+    # Mixed batches need a smaller cap because they load multiple programs.
+    local -a grouped=() mixed=()
+    local start=0 end prefix count parts size
+    while ((start < ${#files[@]})); do
+      end=$((start + 1))
+      if [[ "${files[start]}" =~ ^(apps|packages)/[^/]+/ ]]; then
+        prefix=${BASH_REMATCH[0]}
+        while ((end < ${#files[@]})) && [[ "${files[end]}" == "$prefix"* ]]; do
+          ((end += 1))
+        done
+      fi
+      count=$((end - start))
+      if ((count >= 64)); then
+        grouped+=("${files[@]:start:count}")
+        parts=$(((count + 159) / 160))
+        while ((parts > 0)); do
+          size=$(((count + parts - 1) / parts))
+          sizes+=("$size")
+          count=$((count - size))
+          parts=$((parts - 1))
+        done
+      else
+        mixed+=("${files[@]:start:count}")
+      fi
+      start=$end
+    done
+    files=(${grouped[@]+"${grouped[@]}"} ${mixed[@]+"${mixed[@]}"})
+    batch_size=96
+  fi
   local -a pids=()
   local failed=0
-  local offset=0
+  local offset=0 batch=0 length
   # Give each pnpm invocation its own process group so a signal sent only
   # to this script reaches both the wrapper and its formatter/linter.
   set -m
@@ -140,9 +170,11 @@ run_batched_checks() {
       if ! wait "${pids[0]}"; then failed=1; fi
       pids=("${pids[@]:1}")
     done
-    "${command[@]}" "${files[@]:offset:batch_size}" </dev/null &
+    length=${sizes[batch]:-$batch_size}
+    "${command[@]}" "${files[@]:offset:length}" </dev/null &
     pids+=("$!")
-    ((offset += batch_size))
+    ((offset += length))
+    ((batch += 1))
   done
   for pid in "${pids[@]}"; do
     if ! wait "$pid"; then failed=1; fi
@@ -156,7 +188,7 @@ if ((${#prettier_files[@]} > 0)); then
   run_batched_checks "$CHECK_FILES_PRETTIER_BATCH_SIZE" "$CHECK_FILES_MAX_PARALLEL" "${prettier_files[@]}" -- pnpm exec prettier --check
 fi
 if ((${#eslint_files[@]} > 0)); then
-  run_batched_checks "$CHECK_FILES_BATCH_SIZE" "$CHECK_FILES_MAX_PARALLEL" "${eslint_files[@]}" -- pnpm exec eslint
+  run_batched_checks "${CHECK_FILES_BATCH_SIZE:-auto}" "$CHECK_FILES_MAX_PARALLEL" "${eslint_files[@]}" -- pnpm exec eslint
 fi
 
 # The repository is English-only. Only CJK ideographs are rejected, so tests
