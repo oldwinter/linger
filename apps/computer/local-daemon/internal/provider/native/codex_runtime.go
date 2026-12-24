@@ -6,9 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 const (
@@ -24,6 +29,23 @@ type codexRuntime struct{ profile Profile }
 
 func newCodexRuntime(profile Profile) Runtime { return &codexRuntime{profile: profile} }
 
+func codexSweepProfile(profile Profile, spec RunSpec) (Profile, error) {
+	home, temp := profile.Env["CODEX_HOME"], profile.Env["TMPDIR"]
+	if profile.SandboxPolicy == nil || !profile.SandboxPolicy.ReadOnlySweep ||
+		spec.CodexPermissionHook == nil || !spec.CodexPermissionHook.ReadOnlySweep || spec.PrepareOnly || spec.ResumeID != "" ||
+		!profile.SandboxApplyOptions.RequireEnforcement || profile.RetainProcessTemp == nil ||
+		profile.ContextKey == "" || home != spec.RuntimeHome || !filepath.IsAbs(profile.TempBase) ||
+		!isTransientOperationTempPath(temp, profile.TempBase) || workspace.CodexSweepScopePath(home, profile.AgentID, profile.ContextKey) == "" {
+		return Profile{}, errors.New("Codex sweep requires a managed read-only home and Operation temp")
+	}
+	policy, err := profile.SandboxPolicy.WithCodexSweepInstallationID(home, temp)
+	if err != nil {
+		return Profile{}, err
+	}
+	profile.SandboxPolicy = &policy
+	return profile, nil
+}
+
 // codexAttempt is one attempt's event stream and outcome.
 type codexAttempt struct {
 	op      *codexOperation
@@ -33,6 +55,15 @@ type codexAttempt struct {
 // Start acquires a process synchronously and runs the Operation in the
 // background. At most one retry follows a retry-safe initialize timeout.
 func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Run, error) {
+	managedSweep := spec.RuntimeHome != "" && spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep
+	darwinSweep := runtime.GOOS == "darwin" && (managedSweep || r.profile.SandboxPolicy != nil && r.profile.SandboxPolicy.ReadOnlySweep)
+	if darwinSweep {
+		profile, err := codexSweepProfile(r.profile, spec)
+		if err != nil {
+			return codexRejectedSweep("Codex could not verify private storage for the read-only sweep. Check the local state directory and its permissions.")
+		}
+		r = &codexRuntime{profile: profile}
+	}
 	spec.MCPServers = mcpNamespace(spec.MCPServers)
 	if spec.providerPrepare() {
 		if run, ok := r.compatiblePrepared(spec); ok {
@@ -48,6 +79,9 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 	if err != nil {
 		prepare.finish(false, time.Now())
 		cancel()
+		if darwinSweep {
+			return codexRejectedSweep("Codex could not start the read-only sweep. Check the Codex installation and local sandbox settings.")
+		}
 		return nil, err
 	}
 	events := make(chan Event)
@@ -76,6 +110,11 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 				r.profile.Logger.Warn("codex retry scheduled", "reason", "initialize", "attempt", number, "next_attempt", number+1)
 				next, err := r.startAttempt(overall, prompt, spec, number+1)
 				if err != nil {
+					if darwinSweep {
+						out := codexSweepStartFailure("Codex could not restart the read-only sweep after initialization timed out. Check the installation and private storage.")
+						out.ExitConfirmed = result.ExitConfirmed
+						return out
+					}
 					return Outcome{Status: statusFailed, Error: err.Error()}
 				}
 				mu.Lock()
@@ -215,12 +254,28 @@ func (r *codexRuntime) compatiblePrepared(spec RunSpec) (*Run, bool) {
 		return nil, false
 	}
 	codexResidents.touch(key)
+	return codexSettledRun(Outcome{Status: statusCompleted, SessionID: spec.ResumeID}), true
+}
+
+// Startup errors may contain raw paths and credentials. Only daemon-authored
+// reasons cross the diagnostic and public boundaries for a rejected sweep.
+func codexSweepStartFailure(detail string) Outcome {
+	return Outcome{Status: statusFailed, Error: detail, PublicDetail: detail}
+}
+
+// Return an ordinary failed outcome, so the executor forwards the safe
+// reason even when the sweep was rejected before a child was launched.
+func codexRejectedSweep(detail string) (*Run, error) {
+	return codexSettledRun(codexSweepStartFailure(detail)), nil
+}
+
+func codexSettledRun(out Outcome) *Run {
 	events := make(chan Event)
 	close(events)
 	outcomes := make(chan Outcome, 1)
-	outcomes <- Outcome{Status: statusCompleted, SessionID: spec.ResumeID}
+	outcomes <- out
 	close(outcomes)
-	return &Run{Events: events, Outcome: outcomes}, true
+	return &Run{Events: events, Outcome: outcomes}
 }
 
 // codexPrepareFront binds the process front to this Operation's targets
@@ -290,7 +345,7 @@ func (op *codexOperation) finish(ctx context.Context, failure codexFailure) Outc
 			// Codex accepted a steer it never showed; another turn on this
 			// process could still apply it after the caller ran it again.
 			op.logger.Info("codex resident not parked", "reason", "steer_not_applied")
-		} else {
+		} else if !proc.readOnlySweep || runtime.GOOS != "darwin" {
 			parked = codexResidents.park(proc, op.fence, prestart, op.logger, op.spec.Readiness)
 		}
 		out.Parked = parked && prestart
@@ -332,11 +387,19 @@ func (op *codexOperation) finish(ctx context.Context, failure codexFailure) Outc
 		op.mu.Unlock()
 	}
 	recordTiming(op.logger, time.Now(), timingCodexCleanupComplete, "thread_id", out.SessionID, "turn_id", out.TurnID, "code", code)
+	managedSweep := runtime.GOOS == "darwin" && proc.readOnlySweep && op.spec.RuntimeHome != ""
 	if out.Status != statusCompleted {
+		if managedSweep {
+			out.Error = redact.SweepFailureText(out.Error)
+		}
 		out.PublicDetail = out.Error
 	}
 	if failure.process {
-		out.Error = withStderr(out.Error, "codex", proc.stderr.Tail())
+		// Keep structured exit evidence, but never append arbitrary CLI stderr
+		// to a managed sweep's daemon log or persistent diagnostic.
+		if !managedSweep {
+			out.Error = withStderr(out.Error, "codex", proc.stderr.Tail())
+		}
 		if diagnostics := proc.exitDiagnostics(); !diagnostics.empty() {
 			out.Diagnostics.ExitCode, out.Diagnostics.Signal = diagnostics.ExitCode, diagnostics.Signal
 			if proc.readOnlySweep && failure.initExit && confirmed && ctx.Err() == nil {

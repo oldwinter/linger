@@ -96,20 +96,12 @@ func diagnosticFailureCode(diagnostics native.RuntimeFailureDiagnostics) string 
 	return "execution_failed"
 }
 
-var (
-	unixHomePathPattern        = regexp.MustCompile(`/(?:Users|home)/[^/\s'"<>)}\]]+/`)
-	windowsHomePathPattern     = regexp.MustCompile(`[A-Za-z]:\\Users\\[^\\\s'"<>)}\]]+\\`)
-	windowsUNCPathPattern      = regexp.MustCompile(`\\\\[^\\\s'"<>)}\]]+\\[^\s'"<>)}\]]+`)
-	windowsAbsolutePathPattern = regexp.MustCompile(`[A-Za-z]:\\[^\s'"<>)}\]]+`)
-	unixAbsolutePathPattern    = regexp.MustCompile(`(^|[\s('"={\[,;])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*`)
-)
-
 // FormatFailureDetail builds a redacted, single-line diagnostic summary from
 // a Runtime failure error and its structured diagnostics, bounded to the wire
 // limit. Credentials, OS home prefixes, and non-home absolute paths are
 // redacted before normalization.
 func FormatFailureDetail(rawError string, diagnostics native.RuntimeFailureDiagnostics) string {
-	text := normalizeFailureDetailText(redactAbsolutePaths(redact.Text(rawError)))
+	text := normalizeFailureDetailText(redact.FailureText(rawError))
 	sanitized := diagnostics.Sanitized()
 	var parts []string
 	if sanitized != nil {
@@ -145,17 +137,6 @@ func FormatFailureDetail(rawError string, diagnostics native.RuntimeFailureDiagn
 		return ""
 	}
 	return truncateFailureDetail(detail, maxFailureDetailRunes)
-}
-
-func redactAbsolutePaths(raw string) string {
-	redacted := windowsHomePathPattern.ReplaceAllString(
-		unixHomePathPattern.ReplaceAllString(raw, "~/"),
-		`~\`,
-	)
-	redacted = windowsUNCPathPattern.ReplaceAllString(redacted, "[redacted-path]")
-	redacted = windowsAbsolutePathPattern.ReplaceAllString(redacted, "[redacted-path]")
-	redacted = unixAbsolutePathPattern.ReplaceAllString(redacted, "${1}[redacted-path]")
-	return redacted
 }
 
 func normalizeFailureDetailText(raw string) string {

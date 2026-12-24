@@ -86,6 +86,12 @@ func RemoveTaskTempDir(dir string) error {
 	if !info.IsDir() {
 		return errors.New("operation temp root is not a directory")
 	}
+	return removeWithMarkerLast(dir, envRootLockFile)
+}
+
+// Keep the held marker visible to concurrent pruners while deleting sealed
+// contents. Callers verify the directory before handing it over.
+func removeWithMarkerLast(dir, markerName string) error {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -94,7 +100,7 @@ func RemoveTaskTempDir(dir string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.Name() == envRootLockFile {
+		if entry.Name() == markerName {
 			continue
 		}
 		// RemoveAll removes a symlink itself and never descends into its target.
@@ -109,7 +115,7 @@ func RemoveTaskTempDir(dir string) error {
 			}
 		}
 	}
-	marker := filepath.Join(dir, envRootLockFile)
+	marker := filepath.Join(dir, markerName)
 	if err := os.Remove(marker); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
