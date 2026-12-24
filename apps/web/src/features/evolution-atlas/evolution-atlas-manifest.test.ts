@@ -230,16 +230,31 @@ describe("evolution-atlas manifest invariants", () => {
       "chat-controls-v014",
       "offline-math-v014",
       "codex-follow-up-v014",
+      "prompt-history-v014",
+      "draft-templates-v014",
+      "favorite-models-v014",
+      "paused-follow-ups-v014",
+      "mobile-requests-v014",
+      "mobile-workspace-v014",
       "mobile-outbox-v014",
     ]);
     expect(NODE_BY_ID["model-storage-v014"]?.platforms).toEqual(["desktop"]);
     expect(NODE_BY_ID["mobile-outbox-v014"]?.platforms).toEqual(["android"]);
+    expect(NODE_BY_ID["mobile-requests-v014"]).toMatchObject({
+      platforms: ["android", "ios"],
+      prs: [2051, 2052],
+    });
+    expect(NODE_BY_ID["mobile-workspace-v014"]).toMatchObject({
+      platforms: ["android", "ios"],
+      prs: [2120, 2121, 2122],
+      commits: ["b0a50d12", "b16a283c", "a5139349"],
+    });
     for (const node of current) {
       expect(node.status).toBe("released");
       expect(node.date).toBe(GENESIS_TELEMETRY.latestReleaseDate);
     }
     const recent = EVOLUTION_NODES.filter((node) => node.recentDelta);
-    expect(recent).toHaveLength(11);
+    expect(recent).toHaveLength(17);
     expect(recent).toEqual(
       EVOLUTION_NODES.filter((node) => /^v0\.(?:13|14)\./u.test(node.version)),
     );
