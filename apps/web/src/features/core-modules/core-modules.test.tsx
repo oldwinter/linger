@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -96,6 +102,39 @@ describe("Core Modules Web feature", () => {
       "12 active · 0 off",
     );
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "identifies each compact link by its module and preserves its destination in %s",
+    async (language) => {
+      await setLanguage(language);
+      const view = renderSettingsPage();
+      try {
+        const action = language === "en" ? "Open" : zhCN.coreModules.openModule;
+        for (const { id, routeSuffix } of CORE_MODULES) {
+          const row = within(screen.getByTestId(`core-module-row-${id}`));
+          if (!routeSuffix) {
+            expect(row.queryByRole("link")).toBeNull();
+            continue;
+          }
+          const title = row.getByRole("switch").getAttribute("aria-label");
+          const name =
+            language === "en" ? `${action} ${title}` : `${action}${title}`;
+          const link = screen.getByRole("link", { name });
+          expect(link).toBe(row.getByRole("link"));
+          expect(link.textContent).toBe(action);
+          expect(link).toHaveAttribute("href", `/t/tenant_1${routeSuffix}`);
+        }
+        const dashboard = within(
+          screen.getByTestId("core-module-row-work-dashboard"),
+        );
+        fireEvent.click(dashboard.getByRole("switch"));
+        expect(dashboard.queryByRole("link")).toBeNull();
+      } finally {
+        view.unmount();
+        resetLanguageForTest();
+      }
+    },
+  );
 
   it("clears only the search inline and resets both filters from an empty result", () => {
     renderSettingsPage();
