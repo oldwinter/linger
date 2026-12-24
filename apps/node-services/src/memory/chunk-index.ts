@@ -147,6 +147,8 @@ interface IndexableChunkSource {
 }
 
 interface SourceVersionRow {
+  state: string;
+  row_version: string;
   active_sha256: string | null;
   index_profile: string;
   title: string;
@@ -335,26 +337,37 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     );
   }
 
+  /** Refresh only the renamed recording. A stale wake fails the manifest
+   * check in readRawSource and cannot replace a newer title or transcript. */
+  syncRecordingTitle(source: RawSource): Promise<boolean> {
+    const agentId = source.identity.agent_id;
+    return this.#runAgentOperation(
+      agentId,
+      `title:${source.id}:${source.anchorHash}`,
+      () =>
+        this.#indexSource(agentWorkspaceRoot(this.#dataRoot, agentId), source),
+    );
+  }
+
   async #syncRawSources(agentId: string): Promise<number> {
     const workspaceRoot = agentWorkspaceRoot(this.#dataRoot, agentId);
     const { sources } = await this.#localRawSources(agentId);
-    const results = await this.#coordinator.mapSources(
-      sources,
-      async (source) => {
-        const sourcePath = rawSourceContentPath(source);
-        if (!sourcePath) return false;
-        const projected = await readRawSource(workspaceRoot, source);
-        if (
-          projected === undefined ||
-          contentHash(projected) !== source.contentHash
-        ) {
-          throw new Error(`Raw source projection is invalid: ${source.id}`);
-        }
-        return this.#indexChunkSource(
-          rawChunkSource(source, sourcePath, projected),
-        );
-      },
+    if (!sources.length) return 0;
+    const results = await this.#coordinator.mapSources(sources, (source) =>
+      this.#indexSource(workspaceRoot, source, true),
     );
+    // A newer failure can win even when a read started on an active row.
+    // Wiki sync treats a resolved batch as permission to request a refresh.
+    const ids = sources.map(({ id, identity }) =>
+      databaseSourceId({ documentId: id, identity }),
+    );
+    const [failed] = await this.#sql<{ document_id: string }[]>`
+      SELECT document_id FROM memory_index.sources
+      WHERE id = ANY(${ids}::text[]) AND state = 'failed'
+      LIMIT 1
+    `;
+    if (failed)
+      throw new Error(`Raw source indexing failed: ${failed.document_id}`);
     return results.filter(Boolean).length;
   }
 
@@ -747,12 +760,25 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     );
     indexed += sourceResults.filter((result) => result.changed).length;
     skipped += sourceResults.filter((result) => !result.changed).length;
+    // Session facts follow indexed Raw without delaying chunk indexing. A
+    // source that failed keeps its last indexed version, so it must not hold
+    // back the facts of every source that did index.
+    if (this.afterAgentSync)
+      void this.afterAgentSync(agentId).catch((error: unknown) => {
+        memoryLogger().log("error", "memory.session_fact_sync_failed", {
+          agent_id: agentId,
+          error,
+        });
+      });
     if (failures.length) {
       throw new AggregateError(
         failures,
         `Chunk reconciliation failed for ${failures.length} source(s): ${failures[0]!.message}`,
       );
     }
+    // A missing local projection is not an authoritative deletion. Only the
+    // source owner's lifecycle deletes Raw: a TeamHub inventory without the
+    // document, a deleted Room, a revoked Another Me.
     // Low-priority bounded history chunk embedding backfill (stop on error or
     // breaker trip; yields immediately to interactive search/chat inference).
     if (
@@ -766,24 +792,6 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         batchSize: DEFAULT_WIKI_EMBEDDING_BACKFILL_BATCH_SIZE,
       });
     }
-    // Session facts follow indexed Raw without delaying chunk indexing.
-    if (this.afterAgentSync) {
-      const followUp = Promise.resolve()
-        .then(() => this.afterAgentSync!(agentId))
-        .catch((error: unknown) => {
-          memoryLogger().log("error", "memory.session_fact_sync_failed", {
-            agent_id: agentId,
-            error,
-          });
-        })
-        .finally(() => {
-          this.#pendingAfterSync.delete(followUp);
-        });
-      this.#pendingAfterSync.add(followUp);
-    }
-    // A missing local projection is not an authoritative deletion. Only the
-    // source owner's lifecycle deletes Raw: a TeamHub inventory without the
-    // document, a deleted Room, a revoked Another Me.
     return { indexed, retired, skipped };
   }
 
@@ -835,24 +843,61 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     };
   }
 
+  #sourceVersion(identity: SourceIdentity, documentId: string) {
+    return this.#sql<SourceVersionRow[]>`
+      SELECT source.active_sha256, source.index_profile, source.title,
+        source.state, source.xmin::text AS row_version,
+        version.manifest IS NOT NULL AS raw_present,
+        version.manifest->>'title' AS manifest_title,
+        version.manifest->>'anchorHash' AS manifest_anchor_hash,
+        (SELECT count(*)::int FROM memory_index.chunks chunk
+          WHERE chunk.source_id = source.id) AS chunk_count,
+        (SELECT count(*)::int FROM memory_index.chunks chunk
+          WHERE chunk.source_id = source.id
+            AND chunk.source_sha256 = source.active_sha256) AS indexed_chunk_count
+      FROM memory_index.sources source
+      LEFT JOIN memory_index.source_versions version
+        ON version.source_id = source.id
+        AND version.sha256 = source.active_sha256
+      WHERE source.tenant_id = ${identity.tenant_id}
+        AND source.owner_id = ${identity.user_artifact_owner_actor_id}
+        AND source.agent_id = ${identity.agent_id}
+        AND source.document_id = ${documentId}
+    `;
+  }
+
   async #indexSource(
     workspaceRoot: string,
     source: RawSource,
+    rejectInvalid = false,
   ): Promise<boolean> {
     const sourcePath = rawSourceContentPath(source);
     if (!sourcePath) return false;
+    // Observe the row before reading Raw: a failure recorded during that read
+    // belongs to a later attempt, even if the content and error are identical.
+    const observed = await this.#sourceVersion(source.identity, source.id);
     const projected = await readRawSource(workspaceRoot, source);
     if (
       projected === undefined ||
       contentHash(projected) !== source.contentHash
-    )
+    ) {
+      if (rejectInvalid)
+        throw new Error(`Raw source projection is invalid: ${source.id}`);
       return false;
+    }
     return this.#indexChunkSource(
       rawChunkSource(source, sourcePath, projected),
+      observed,
     );
   }
 
-  async #indexChunkSource(source: IndexableChunkSource): Promise<boolean> {
+  async #indexChunkSource(
+    source: IndexableChunkSource,
+    observed?: SourceVersionRow[],
+  ): Promise<boolean> {
+    const [current] =
+      observed ??
+      (await this.#sourceVersion(source.identity, source.documentId));
     const sourceId = databaseSourceId(source);
     const prepared = (
       source.searchable === false
@@ -867,25 +912,6 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
       typeof source.manifest.anchorHash === "string"
         ? source.manifest.anchorHash
         : null;
-    const [current] = await this.#sql<SourceVersionRow[]>`
-      SELECT source.active_sha256, source.index_profile, source.title,
-        version.manifest IS NOT NULL AS raw_present,
-        version.manifest->>'title' AS manifest_title,
-        version.manifest->>'anchorHash' AS manifest_anchor_hash,
-        (SELECT count(*)::int FROM memory_index.chunks chunk
-          WHERE chunk.source_id = source.id) AS chunk_count,
-        (SELECT count(*)::int FROM memory_index.chunks chunk
-          WHERE chunk.source_id = source.id
-            AND chunk.source_sha256 = source.active_sha256) AS indexed_chunk_count
-      FROM memory_index.sources source
-      LEFT JOIN memory_index.source_versions version
-        ON version.source_id = source.id
-        AND version.sha256 = source.active_sha256
-      WHERE source.tenant_id = ${source.identity.tenant_id}
-        AND source.owner_id = ${source.identity.user_artifact_owner_actor_id}
-        AND source.agent_id = ${source.identity.agent_id}
-        AND source.document_id = ${source.documentId}
-    `;
     if (
       current?.active_sha256 === source.contentHash &&
       current.index_profile === INDEX_PROFILE &&
@@ -895,8 +921,17 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
       current.manifest_anchor_hash === manifestAnchorHash &&
       current.chunk_count === prepared.length &&
       current.indexed_chunk_count === prepared.length
-    )
+    ) {
+      if (current.state === "failed") {
+        await this.#sql`
+          UPDATE memory_index.sources
+          SET state = 'active', last_index_error = NULL, updated_at = now()
+          WHERE id = ${sourceId} AND state = 'failed'
+            AND xmin::text = ${current.row_version}
+        `;
+      }
       return false;
+    }
 
     const committed = await this.#sql.begin(async (sql) => {
       await sql`
@@ -931,6 +966,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
             AND owner_id = ${source.identity.user_artifact_owner_actor_id}
             AND agent_id = ${source.identity.agent_id}
             AND active_sha256 IS NOT DISTINCT FROM ${current?.active_sha256 ?? null}
+            AND (state <> 'failed' OR xmin::text = ${current?.row_version ?? null})
           RETURNING id
         `;
       if (updated.length === 0) return false;

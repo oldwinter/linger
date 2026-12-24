@@ -1067,9 +1067,11 @@ func quoteAntigravityHookArgForOS(goos, value string) string {
 func AntigravityRunHook(stdin io.Reader, stdout io.Writer, endpointURL string, environment map[string]string) int {
 	if endpointURL == antigravityHookDenyToolsArg {
 		_, _ = io.Copy(io.Discard, io.LimitReader(stdin, maxAntigravityHookBytes))
-		_, _ = io.WriteString(stdout, `{"decision":"deny","reason":"Tools are disabled for this model invocation."}`+"\n")
+		_, _ = io.WriteString(stdout, `{"decision":"deny","reason":"Tools are disabled for this model invocation. Do not call any tools; reply directly with your final answer."}`+"\n")
 		return 0
 	}
+	// Preserve --deny-tools-allow-finish for in-place binary upgrade
+	// compatibility with hooks.json files written by an older Daemon.
 	if endpointURL == antigravityHookDenyToolsAllowFinishArg {
 		input, readErr := io.ReadAll(io.LimitReader(stdin, maxAntigravityHookBytes+1))
 		if readErr == nil && len(input) <= maxAntigravityHookBytes {

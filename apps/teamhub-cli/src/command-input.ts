@@ -91,6 +91,16 @@ function repeatedFlag(name: string): CliError {
     inputIssue(name, "conflict", "give only one value."),
   ]);
 }
+function isStdinPath(source: string): boolean {
+  return (
+    source === "-" ||
+    (process.platform !== "win32" &&
+      (source === "/dev/stdin" ||
+        source === "/dev/fd/0" ||
+        source === "/proc/self/fd/0" ||
+        source === "/proc/thread-self/fd/0"))
+  );
+}
 function stdinTwice(name: string): CliError {
   return usageError("Only one input may read stdin.", [
     inputIssue(name, "conflict", "give - to only one file flag."),
@@ -219,7 +229,7 @@ export function parseArguments(
           ),
         ],
       );
-    if (value === "-" && (name === "--file" || name.endsWith("-file"))) {
+    if (isStdinPath(value) && (name === "--file" || name.endsWith("-file"))) {
       if (stdin) throw stdinTwice(name);
       stdin = true;
     }
@@ -314,7 +324,8 @@ export function createInputReader(dependencies: {
   // `source` is the path as the caller wrote it; every failure names it and
   // the flag that gave it.
   const text = async (source: string, flag = "--file"): Promise<string> => {
-    const label = source === "-" ? "stdin" : source;
+    const stdin = isStdinPath(source);
+    const label = stdin ? "stdin" : source;
     const unreadable = (reason: string) =>
       invalidInput(`The ${flag} path could not be read.`, [
         inputIssue(flag, "unreadable", `${label}: ${reason}.`),
@@ -325,11 +336,11 @@ export function createInputReader(dependencies: {
         "invalid_value",
         `expected a file path or - for stdin; got ${echo(source)}.`,
       );
-    if (source === "-") {
+    if (stdin) {
       if (stdinRead) throw stdinTwice(flag);
       stdinRead = true;
     }
-    const filename = source === "-" ? "-" : localPath(source);
+    const filename = stdin ? "-" : localPath(source);
     const tooLarge = () => unreadable(`larger than ${mebibytes(byteLimit)}`);
     try {
       if (dependencies.readInput) {

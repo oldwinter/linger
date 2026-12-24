@@ -4251,6 +4251,8 @@ export interface components {
       source_message_id?: string;
       /** @description Conditionally commit a final reply to an initial source_message_id in the current Room. Requires the running first attempt with no cancellation, steers or existing reply. A prior visible reply yields duplicate_message even if the content differs. Part of the idempotent request identity. Omitted means false. */
       if_unanswered?: boolean;
+      /** @description Distinct open matters this Message actually reports in the owner's AnotherMe direct Room. The send and the append to each item's notified_message_ids commit together. A stale or unavailable item fails the entire send with tracking_item_conflict. */
+      tracking_items?: components["schemas"]["TrackingItemVersion"][];
       /** @description The Agent declares that more work in the same turn follows this message. Recorded on the linked presentation.output_created event and part of the idempotent request identity; omitted means false. */
       continues?: boolean;
       /** @description Presents the Message as a light card with this title (teamhub message card): a finished background Task's result or something the user should notice. One line without surrounding whitespace; part of the idempotent request identity. */
@@ -4384,6 +4386,11 @@ export interface components {
     AgentRunCommunicationResponse: {
       /** @enum {string} */
       state: "confirmed" | "unknown";
+    };
+    TrackingItemVersion: {
+      id: string;
+      /** Format: int64 */
+      expected_revision: number;
     };
     AgentMessageCommitMultipart: {
       /** @description Strict AgentMessageCommitMetadata JSON, at most 5 MiB, sent before file parts. Uploads identify immutable file parts by upload_id; file part filename is that ID. Local filesystem paths and binary/base64 data do not belong in metadata. Like every Agent command, it carries no execution fields: the CLI names its Local Run in the X-TeamHub-Run-Id header, which TeamHub records on the Message only for a running Run of the same Tenant and Agent whose status shows in the target's collaboration Room. */
@@ -5076,8 +5083,14 @@ export interface components {
       writing_style: components["schemas"]["PersonalProfileModule"];
     };
     AgentPersonalProfileResponse: {
+      /** @description The owner's language tag for Profile prose, including the first revision. */
+      output_language?: string;
       /** @description The current revision, or null when the owner has no Personal Profile yet. */
       current: {
+        /** @description Whether a substantive update must translate all prose. Absent when the revision has no language tag. */
+        translate_on_update?: boolean;
+        /** @description Language of this revision, absent when unknown. Compare with output_language on a substantive update. */
+        language?: string;
         revision_id: components["schemas"]["Id"];
         profile: components["schemas"]["PersonalProfileDocument"];
         /** @description The Markdown TeamHub rendered from profile; edit profile, not this. */
@@ -5101,6 +5114,11 @@ export interface components {
     };
     AgentPersonalProfileWriteRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
+      /**
+       * @description The output_language used to draft this revision. Older clients may omit it.
+       * @enum {string}
+       */
+      language?: "en" | "zh-CN";
       /** @description The current revision this write replaces. Omit only when the owner has no Personal Profile yet; a different current revision is a conflict. */
       base_revision_id?: components["schemas"]["Id"];
       /** @description The complete new Personal Profile document; it replaces the whole Profile. */
@@ -5196,6 +5214,8 @@ export interface components {
       updated_at: string;
       /** Format: int64 */
       revision: number;
+      /** @description Sent message IDs in append order. Empty until a send explicitly names this item. Read messages separately under current permissions. */
+      notified_message_ids?: string[];
       routines: {
         routine_id: string;
         purpose: string;
@@ -5207,11 +5227,6 @@ export interface components {
     };
     TrackingItemCreate: components["schemas"]["TrackingItemFields"] & {
       idempotency_key: string;
-    };
-    TrackingItemVersion: {
-      id: string;
-      /** Format: int64 */
-      expected_revision: number;
     };
     TrackingItemUpdate: components["schemas"]["TrackingItemFields"] &
       components["schemas"]["TrackingItemVersion"] & {

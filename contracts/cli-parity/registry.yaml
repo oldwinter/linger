@@ -305,6 +305,13 @@ operations:
     status: exempt
     exemption_reason: inbound_webhook_or_callback
     notes: External third-party webhook ingestion endpoint.
+  - method: PUT
+    path: /v0/account/generation-language
+    operation_id: setAccountGenerationLanguage
+    domain: account-profile
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Mirrors the language the signed-in user selects in General settings for future Profile and Wiki generations.
   - method: POST
     path: /v0/account/email
     operation_id: changeEmail
@@ -571,6 +578,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/documents/{documentId}/recent-open
+    operation_id: recordDocumentRecentOpen
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Records an interactive Document open for the personal Recent list.
   - method: POST
     path: /v0/documents/{documentId}/duplicates
     operation_id: duplicateDocument
@@ -2691,6 +2705,20 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Owner local model health checkup policy configuration in Settings > Models.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/static-metrics
+    operation_id: getLocalComputerModelsStaticMetrics
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: On-demand sparkline data for the owner’s local model details panel.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/request-metrics
+    operation_id: getLocalComputerModelRequestMetrics
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-message local generation timings for the contextual Chat details view.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hub-search
     operation_id: searchLocalModelsHub
     domain: models
@@ -3201,6 +3229,20 @@ operations:
     notes:
       Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
       bindings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/library/documents/move
+    operation_id: moveLibraryDocuments
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Atomic move for a signed-in user’s checked Library rows within their current placement tree.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/library/documents/trash
+    operation_id: trashLibraryDocuments
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Atomic trash for a signed-in user’s checked Library rows within their current placement tree.
   - method: POST
     path: /v0/tenants/{tenantId}/me/document-folders
     operation_id: createTenantMyDocumentFolder

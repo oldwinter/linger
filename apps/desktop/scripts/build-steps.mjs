@@ -10,7 +10,10 @@ import path from "node:path";
 import { buildChangelogFeed } from "../../../scripts/ci/changelog.mjs";
 import { buildTeamhubLauncher } from "./build-daemon.mjs";
 import { resolvePackageProfile } from "./build-native-runtime.mjs";
-import { hostedDiagnosticsUploadUrl } from "./diagnostics-upload-url.mjs";
+import {
+  hostedDiagnosticsUploadUrl,
+  hostedSetupTelemetryUrl,
+} from "./diagnostics-upload-url.mjs";
 import { stageBundledLocalmodelsKit } from "./stage-bundled-localmodels-kit.mjs";
 
 // Some bundled dependencies still call require().
@@ -50,6 +53,9 @@ export function desktopEsbuildConfigs({
   diagnosticsUploadUrl = hostedDiagnosticsUploadUrl(
     process.env.LINGER_DIAGNOSTICS_UPLOAD_URL,
   ),
+  setupTelemetryUrl = hostedSetupTelemetryUrl(
+    process.env.LINGER_SETUP_TELEMETRY_URL,
+  ),
 }) {
   const common = {
     absWorkingDir: desktopDir,
@@ -64,6 +70,7 @@ export function desktopEsbuildConfigs({
       __SOURCE_DEPENDENCIES__: JSON.stringify(sourceDependencies),
       __BUNDLED_CHANGELOG__: JSON.stringify(bundledChangelog),
       __HOSTED_DIAGNOSTICS_UPLOAD_URL__: JSON.stringify(diagnosticsUploadUrl),
+      __HOSTED_SETUP_TELEMETRY_URL__: JSON.stringify(setupTelemetryUrl),
     },
     logLevel: "warning",
   };

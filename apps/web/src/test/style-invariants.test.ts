@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { preprocessCSS, resolveConfig } from "vite";
 import { describe, expect, it } from "vitest";
 
 const webSrcRoot = path.resolve(import.meta.dirname, "..");
@@ -162,6 +163,53 @@ function findUnpaddedTitledModalDialogs(
 }
 
 describe("web style and bundle invariants", () => {
+  it("keeps the metrics popover, palette and responsive utilities in the initial stylesheet", async () => {
+    const config = await resolveConfig(
+      { configFile: false, root: path.dirname(webSrcRoot) },
+      "build",
+      "production",
+    );
+    const compile = async (name: string) => {
+      const file = path.join(webSrcRoot, "app", name);
+      return (await preprocessCSS(readFileSync(file, "utf8"), file, config))
+        .code;
+    };
+    const initial = await compile("globals.css");
+    expect(initial).toContain("width: min(304px, calc(100vw - 24px))");
+    for (const [property, token] of [
+      ["border-radius", "radius"],
+      ["border-color", "line"],
+      ["background-color", "bg"],
+    ]) {
+      expect(initial).toContain(`${property}: var(--chat-card-${token})`);
+    }
+    for (const color of [
+      "sun",
+      "rain",
+      "lake",
+      "bluebell",
+      "lavender",
+      "acorn",
+      "grass",
+    ]) {
+      expect(initial).toContain(`--color-${color}-500:`);
+    }
+    expect(initial).toContain("@layer utilities {");
+    expect(initial).toMatch(
+      /\.bg-app-surface\s*\{\s*background-color: var\(--app-surface\)/u,
+    );
+    expect(initial).toMatch(/\.rounded-lg\s*\{\s*border-radius: 8px/u);
+    // A second copy of .fixed or .absolute can override these desktop
+    // breakpoints and put the navigation or details pane over the workspace.
+    expect(initial).toContain(".md\\:relative");
+    expect(initial).toContain(".lg\\:static");
+    for (const name of ["library-surface.css", "room-chat-surface.css"]) {
+      const lazy = await compile(name);
+      expect(lazy).not.toMatch(/:root\s*,\s*:host|@layer (theme|utilities)/u);
+      expect(lazy).not.toMatch(/\.(fixed|absolute)\s*\{/u);
+    }
+  });
+
   const allFiles = walkFiles(webSrcRoot).sort();
 
   it("allows no new CSS files beyond the frozen allowlist", () => {

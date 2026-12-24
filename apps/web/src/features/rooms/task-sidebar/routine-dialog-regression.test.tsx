@@ -225,6 +225,9 @@ describe("RemindersPanel dialog and classification regressions", () => {
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
     expect(sentBody(updateRoutine, 0)).toEqual({
       expected_revision: 2,
+      instruction: "Diagnose failed workflow",
+      mention_actor_id: null,
+      name: "Watch CI failure",
       cadence: {
         kind: "once_wait",
         timezone: "UTC",
@@ -430,6 +433,8 @@ describe("RemindersPanel dialog and classification regressions", () => {
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
     expect(sentBody(updateRoutine, 0)).toEqual({
       expected_revision: 7,
+      instruction: "Check metrics",
+      mention_actor_id: null,
       name: "Renamed hourly",
     });
   });
@@ -539,6 +544,8 @@ describe("RemindersPanel dialog and classification regressions", () => {
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
     expect(sentBody(updateRoutine, 0)).toEqual({
       expected_revision: 9,
+      instruction: "Investigate failures immediately",
+      mention_actor_id: null,
       name: "Renamed Listener",
     });
   });
@@ -621,6 +628,8 @@ describe("RemindersPanel dialog and classification regressions", () => {
     const body = sentBody(updateRoutine, 0);
     expect(body).toEqual({
       expected_revision: 5,
+      instruction: "Inspect CI",
+      mention_actor_id: null,
       name: "Updated Listener",
     });
     expect(body).not.toHaveProperty("cadence");
@@ -681,6 +690,8 @@ describe("RemindersPanel dialog and classification regressions", () => {
     const body = sentBody(updateRoutine, 0);
     expect(body).toEqual({
       expected_revision: 9,
+      instruction: "Summarize key metrics",
+      mention_actor_id: "agent-1",
       name: "Renamed Monthly Digest",
     });
     expect(body).not.toHaveProperty("cadence");

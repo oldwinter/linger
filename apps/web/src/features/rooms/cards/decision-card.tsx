@@ -36,15 +36,16 @@ import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
+import { CardRow, DecisionActions } from "./guarded-approval-actions";
+import { CardRowDetails } from "./approval-card-parts";
+import { decisionCardHeading } from "./card-prompts";
 import {
   CardActions,
   CardError,
-  CardRow,
-  CardRowDetails,
-  DecisionActions,
-} from "./approval-card-parts";
-import { decisionCardHeading } from "./card-prompts";
-import { CardBox, CardDone, type ReceiptTone } from "./card-shell";
+  CardBox,
+  CardDone,
+  type ReceiptTone,
+} from "./card-shell";
 import { cardsMessages } from "./cards.messages";
 import {
   getCliActionConfirmationView,
@@ -335,21 +336,19 @@ function ApprovalDecision({
       write.app === "feishu_mail")
       ? write.message
       : undefined;
-  const canDecide =
-    state === "pending" &&
-    Boolean(currentActorId) &&
-    (isCliAction
-      ? Boolean(cliActionView) && currentActorId === card.decision_owner?.id
-      : currentActorId === card.decision_owner?.id ||
-        (roomCreation && Boolean(roomMemberDecisionAllowed)));
+  const ownerId = card.decision_owner?.id;
+  const owner = Boolean(ownerId && currentActorId === ownerId);
+  const authorized = isCliAction
+    ? owner && Boolean(cliActionView)
+    : owner ||
+      Boolean(
+        ownerId && currentActorId && roomCreation && roomMemberDecisionAllowed,
+      );
+  const canDecide = state === "pending" && authorized;
   const canRerequestExpired =
     state === "expired" &&
     typeof insertComposerDraft === "function" &&
-    Boolean(currentActorId) &&
-    (isCliAction
-      ? Boolean(cliActionView) && currentActorId === card.decision_owner?.id
-      : currentActorId === card.decision_owner?.id ||
-        (roomCreation && Boolean(roomMemberDecisionAllowed)));
+    authorized;
 
   const draftEditable =
     canDecide &&
@@ -488,7 +487,7 @@ function ApprovalDecision({
   const done = doneLine(state, card, words, translation);
   const screenshot = card.runtime_permission?.screenshot ? (
     <PermissionScreenshot
-      canSee={currentActorId === card.decision_owner?.id}
+      canSee={owner}
       ownerName={card.decision_owner?.display_name ?? ""}
       screenshot={card.runtime_permission.screenshot}
     />
@@ -518,6 +517,9 @@ function ApprovalDecision({
         ) : previewEmail ? (
           <EmailDecisionView
             account={write?.account ?? ""}
+            appKey={write?.app ?? ""}
+            open={open}
+            onOpenChange={setOpen}
             message={previewEmail}
           />
         ) : (
@@ -1263,6 +1265,20 @@ function doneLine(
       };
     }
     case "expired":
+      if (
+        card.outcome_code === "withdrawn_by_agent" ||
+        card.outcome_code === "stopped_by_user"
+      ) {
+        return {
+          icon: Cancel01Icon,
+          text: t(
+            card.outcome_code === "withdrawn_by_agent"
+              ? cardsMessages.withdrawn
+              : cardsMessages.stopped,
+          ),
+          tone: "muted",
+        };
+      }
       return {
         icon: Clock01Icon,
         text: isCliActionConfirmationCard(card)

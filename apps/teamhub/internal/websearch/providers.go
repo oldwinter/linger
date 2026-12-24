@@ -212,7 +212,7 @@ func classify(b Backend, command string, a answer) error {
 		if b == Brave && braveErrorCode(a.body) == "QUOTA_LIMITED" {
 			failure.Code = CodeQuotaExhausted
 		}
-		failure.RetryAfter = retryAfter(a.header)
+		failure.RetryAfter = retryAfter(a.header, time.Now())
 	case b == Brave && a.status == http.StatusUnprocessableEntity && braveErrorCode(a.body) == "SUBSCRIPTION_TOKEN_INVALID":
 		failure.Code = CodeKeyRejected
 	case command == CommandOpen && a.status >= 400 && a.status < 500:
@@ -232,14 +232,23 @@ func braveErrorCode(body []byte) string {
 	return envelope.Error.Code
 }
 
-func retryAfter(header http.Header) time.Duration {
-	value := header.Get("Retry-After")
+func retryAfter(header http.Header, now time.Time) time.Duration {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if deadline, err := http.ParseTime(value); err == nil {
+		if !deadline.After(now) {
+			return 0
+		}
+		// The API reports whole seconds. A fractional wait must not invite an early retry.
+		return min(deadline.Sub(now.Truncate(time.Second)), maxRetryAfterSeconds*time.Second)
+	}
 	if value == "" {
 		// Brave reports the reset of each window, the per-second one first.
 		value, _, _ = strings.Cut(header.Get("X-RateLimit-Reset"), ",")
 	}
-	seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-	if err != nil || seconds < 0 {
+	// Parse the entire signed range before clamping. Multiplication before
+	// clamping can wrap a long delay into a negative or immediate retry.
+	seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 63)
+	if err != nil {
 		return 0
 	}
 	if seconds > maxRetryAfterSeconds {
@@ -403,7 +412,8 @@ func (p *providers) braveSearch(ctx context.Context, key string, request Request
 // list the per-second window first and the monthly one last.
 func braveQuota(header http.Header, now time.Time) *Quota {
 	last := func(name string) (float64, bool) {
-		values := strings.Split(header.Get(name), ",")
+		// Repeated field lines and a single comma-separated list carry the same windows.
+		values := strings.Split(strings.Join(header.Values(name), ","), ",")
 		value, err := strconv.ParseFloat(strings.TrimSpace(values[len(values)-1]), 64)
 		return value, err == nil && value >= 0 && !math.IsNaN(value) && !math.IsInf(value, 0) && len(values) > 1
 	}

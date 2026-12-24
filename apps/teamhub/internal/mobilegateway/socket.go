@@ -3,7 +3,6 @@ package mobilegateway
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -22,11 +21,11 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 	defer st.finish()
 	var head socketHead
 	if err := json.Unmarshal(raw, &head); err != nil || head.Path != voiceBridgePath {
-		_ = s.emitJSON(st.ctx, frameReset, st.id, resetPayload{Code: "NOT_FOUND"})
+		_ = s.emitUrgentJSON(st.ctx, frameReset, st.id, resetPayload{Code: "NOT_FOUND"})
 		return
 	}
 	if s.gateway.voiceBridgeURL == "" {
-		_ = s.emitJSON(st.ctx, frameReset, st.id, resetPayload{Code: "VOICE_UNAVAILABLE"})
+		_ = s.emitUrgentJSON(st.ctx, frameReset, st.id, resetPayload{Code: "VOICE_UNAVAILABLE"})
 		return
 	}
 	header := http.Header{}
@@ -39,7 +38,7 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 	}
 	if err != nil {
 		s.logger.Warn("mobile.voice_bridge_unreachable", "error", err)
-		_ = s.emitJSON(st.ctx, frameReset, st.id, resetPayload{Code: "VOICE_UNAVAILABLE"})
+		_ = s.emitUrgentJSON(st.ctx, frameReset, st.id, resetPayload{Code: "VOICE_UNAVAILABLE"})
 		return
 	}
 	var closeOnce sync.Once
@@ -57,46 +56,46 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 	}
 
 	ctx, cancel := context.WithCancel(st.ctx)
-	var wg sync.WaitGroup
-	defer func() {
-		cancel()
-		closeConn()
-		wg.Wait()
-	}()
-	// Bridge to phone.
-	wg.Add(1)
+	defer cancel()
+
+	bridgeDone := make(chan struct{})
+	// Bridge to phone: forward every message until the bridge closes or the
+	// stream is explicitly reset/aborted. The single exit path below emits
+	// frameEnd once after this reader finishes.
 	go func() {
-		defer wg.Done()
+		defer close(bridgeDone)
 		defer cancel()
 		for {
 			kind, message, err := conn.ReadMessage()
 			if err != nil {
-				if !errors.Is(context.Cause(st.ctx), errStreamReset) {
-					_ = s.emitUrgent(s.ctx, frameEnd, st.id, nil)
-				}
 				return
 			}
 			frameKind := frameData
 			if kind == websocket.TextMessage {
 				frameKind = frameText
 			}
-			if err := s.emitUrgent(ctx, frameKind, st.id, message); err != nil {
+			if err := s.emitUrgent(st.ctx, frameKind, st.id, message); err != nil {
 				return
 			}
 		}
 	}()
-	// Phone to bridge closer: wakes st.next and unblocks conn I/O when ctx ends.
-	wg.Add(1)
+
+	// Stop the bridge and wake st.next() on normal exit without calling
+	// st.abort (which cancels st.ctx and purges queued outbound frames).
+	closeDone := make(chan struct{})
 	go func() {
-		defer wg.Done()
+		defer close(closeDone)
 		<-ctx.Done()
-		st.abort(context.Canceled)
-		closeConn()
+		st.stopInput(context.Canceled)
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline(writeTimeout))
+		_ = conn.Close()
 	}()
+
+	// Phone to bridge.
 	for {
 		item, err := st.next()
 		if err != nil {
-			return
+			break
 		}
 		kind := websocket.BinaryMessage
 		if item.kind == frameText {
@@ -104,7 +103,19 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 		}
 		_ = conn.SetWriteDeadline(deadline(writeTimeout))
 		if err := conn.WriteMessage(kind, item.data); err != nil {
-			return
+			break
 		}
+	}
+
+	cancel()
+	<-closeDone
+	<-bridgeDone
+
+	// Single exit path: emit exactly one frameEnd unless the stream was
+	// explicitly reset or the session shut down (st.ctx cancelled). Waiting on
+	// a full urgent queue observes st.ctx so a reset aborts immediately without
+	// enqueuing a stale End after purgeStream.
+	if st.ctx.Err() == nil {
+		_ = s.emitUrgent(st.ctx, frameEnd, st.id, nil)
 	}
 }

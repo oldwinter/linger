@@ -17,6 +17,9 @@ inputs:
   diagnostics-upload-url:
     description: Hosted diagnostics receiver URL built into the desktop app.
     default: ""
+  setup-telemetry-url:
+    description: Hosted anonymous setup telemetry receiver URL built into the desktop app.
+    default: ""
   macos-developer-id-p12-base64:
     description: Base64-encoded macOS Developer ID Application .p12 certificate.
     default: ""
@@ -164,7 +167,7 @@ runs:
           desktop-gobuild-${{ inputs.target }}-${{ runner.os }}-${{ steps.versions.outputs.go }}-
           desktop-gobuild-${{ inputs.target }}-${{ steps.versions.outputs.go }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
           desktop-gobuild-${{ inputs.target }}-${{ steps.versions.outputs.go }}-
-          go-desktop-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+          go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
     - name: Backdate Go build cache for post-build pruning
       shell: bash
       run: |
@@ -382,6 +385,9 @@ runs:
         # The hosted diagnostics receiver this build carries; a secret so
         # the address stays masked. Without it Send Diagnostics is hidden.
         LINGER_DIAGNOSTICS_UPLOAD_URL: ${{ inputs.diagnostics-upload-url }}
+        # The hosted anonymous setup telemetry receiver; a secret so the
+        # address stays masked. Without it the opt-in prompt stays hidden.
+        LINGER_SETUP_TELEMETRY_URL: ${{ inputs.setup-telemetry-url }}
         DESKTOP_REQUIRE_MACOS_SIGNING: ${{ inputs.require-macos-signing }}
         LINGER_MACOS_WINDOW_SHARE_BIN: ${{ inputs.macos-window-share-bin }}
         LINGER_MACOS_DMG_FORMAT: ${{ runner.os == 'macOS' && 'ulmo' || 'auto' }}

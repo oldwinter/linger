@@ -32,6 +32,7 @@ import { libraryMessages as m } from "./library.messages";
 import { removeRecentDocument } from "./recent-documents";
 import { useRecentDocumentsAccountId } from "./use-recent-documents";
 
+const selectionLimit = 500;
 const EMPTY_SELECTION: ReadonlySet<string> = new Set();
 
 export type LibrarySelectionKey = `folder:${string}` | `doc:${string}`;
@@ -47,7 +48,8 @@ interface LibraryBulkActionsInput {
   folders?: readonly LibraryFolder[];
   items: readonly TeamHubDocumentPlacementNode[];
   onChanged: () => Promise<unknown>;
-  /** Selection resets whenever this key changes (tab, folder, search, filters, sort). */
+  /** A sort only resets the range anchor, not the selected rows. */
+  sortBy?: string;
   resetKey: string;
   scope?: "owned" | "shared";
   tenantId: string;
@@ -56,11 +58,12 @@ interface LibraryBulkActionsInput {
 }
 
 type BulkTarget =
-  | { documents: TeamHubDocumentTreeSummary[]; kind: "move" }
+  | { documents: TeamHubDocumentTreeSummary[]; kind: "move"; source?: string }
   | {
       documents: TeamHubDocumentTreeSummary[];
       folders: LibraryFolder[];
       kind: "trash";
+      source?: string;
     };
 
 /**
@@ -75,6 +78,7 @@ export function useLibraryBulkActions({
   items,
   onChanged,
   resetKey,
+  sortBy,
   scope = "owned",
   tenantId,
   useBatchTrash = false,
@@ -112,7 +116,7 @@ export function useLibraryBulkActions({
   );
   useEffect(() => {
     anchorRef.current = null;
-  }, [resetKey]);
+  }, [resetKey, sortBy]);
   const [pending, setPending] = useState(false);
   const runningRef = useRef(false);
   const [outcome, setOutcome] = useState<LibraryBulkOutcome | null>(null);
@@ -122,7 +126,7 @@ export function useLibraryBulkActions({
       new Map(
         items.flatMap((item) =>
           item.node_kind === "document"
-            ? ([[item.document_id, item.id]] as const)
+            ? ([[item.document_id, item.parent_id]] as const)
             : [],
         ),
       ),
@@ -136,6 +140,54 @@ export function useLibraryBulkActions({
     () => folders.filter((folder) => selectedFolderIds.has(folder.id)),
     [folders, selectedFolderIds],
   );
+
+  // Prune hidden rows, but keep any dialog's original targets for stale checks.
+  if (
+    selected.length !== selectedIds.size ||
+    selectedFolders.length !== selectedFolderIds.size
+  ) {
+    setSelection({
+      documentIds: new Set(selected.map((doc) => doc.id)),
+      folderIds: new Set(selectedFolders.map((folder) => folder.id)),
+      key: resetKey,
+    });
+  }
+  const parents = new Set(selected.map((doc) => placements.get(doc.id)));
+  const source = parents.values().next().value;
+  const filesOnly = selectedFolders.length === 0 && selected.length > 0;
+  const locked = selected.filter((doc) => !doc.capabilities?.delete).length;
+  const selectionWarning = !filesOnly
+    ? undefined
+    : selected.length > selectionLimit
+      ? translate(m.selectionLimit, { limit: selectionLimit })
+      : parents.size > 1
+        ? translate(m.selectionFolder)
+        : undefined;
+  const ready =
+    filesOnly &&
+    !selectionWarning &&
+    selected.every(
+      (doc) =>
+        doc.capabilities?.read &&
+        (scope === "shared" || placements.has(doc.id)),
+    );
+  const canMove = ready;
+  const canTrash = selectedFolders.length > 0 || (ready && locked === 0);
+  const stale =
+    !!targets &&
+    (targets.kind === "move" || !targets.folders.length) &&
+    (!ready ||
+      targets.source !== source ||
+      targets.documents.length !== selected.length ||
+      targets.documents.some((doc) => !selectedIds.has(doc.id)) ||
+      (targets.kind === "trash" &&
+        (locked > 0 ||
+          targets.documents.some(
+            (doc) =>
+              doc.capabilities?.can_restore !==
+              selected.find((row) => row.id === doc.id)?.capabilities
+                ?.can_restore,
+          ))));
 
   const totalSelectedSizeBytes = useMemo(() => {
     const seenDocIds = new Set<string>();
@@ -254,99 +306,100 @@ export function useLibraryBulkActions({
   }, [resetKey]);
 
   function beginMove() {
-    if (selected.length === 0 || selectedFolders.length > 0) return;
+    if (!canMove) return;
+    setConflictError(null);
     setOutcome(null);
-    setTargets({ documents: selected, kind: "move" });
+    setTargets({ documents: selected, kind: "move", source });
   }
 
   function beginTrash() {
-    if (selected.length === 0 && selectedFolders.length === 0) return;
+    if (!canTrash) return;
     setOutcome(null);
     setConflictError(null);
     setTargets({
       documents: selected,
       folders: selectedFolders,
       kind: "trash",
+      source,
     });
   }
 
-  async function moveTo(parentId: string) {
-    const active = targets;
-    if (!active || active.kind !== "move" || runningRef.current) return;
-    const visibleDocIds = new Set(documents.map((doc) => doc.id));
-    const docsToMove = active.documents.filter((doc) =>
-      visibleDocIds.has(doc.id),
-    );
-    if (docsToMove.length === 0) {
-      setTargets(null);
-      return;
-    }
+  // File-only operations must be one atomic request. Never fall back to
+  // individual deletes, even when a mixed-version server returns a 404.
+  async function submitFiles(active: BulkTarget, parentId?: string) {
+    if (stale || runningRef.current) return;
     runningRef.current = true;
-    setTargets(null);
     setPending(true);
+    setConflictError(null);
+    const documentIds = active.documents.map((doc) => doc.id);
+    const params = { path: { tenantId } };
+    const body = {
+      view: scope,
+      source_folder_id: active.source,
+      document_ids: documentIds,
+    };
     try {
-      const moveBody =
-        parentId === "__root__"
-          ? ({ move_to_root: true } as const)
-          : { parent_id: parentId };
-      const results = await Promise.allSettled(
-        docsToMove.map(async (document) => {
-          if (scope === "shared") {
-            await teamHubData(
-              client.api.PUT(
-                "/v0/tenants/{tenantId}/me/shared-documents/{documentId}",
-                {
-                  params: { path: { documentId: document.id, tenantId } },
-                  body: moveBody,
-                },
-              ),
-            );
-            return document;
-          }
-          const placementId = placements.get(document.id);
-          if (!placementId) {
-            throw new Error(
-              `${document.title} has no personal folder placement`,
-            );
-          }
-          await teamHubData(
-            client.api.PATCH(
-              "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
-              {
-                params: { path: { tenantId, placementId } },
-                body: moveBody,
-              },
+      if (parentId !== undefined) {
+        const destination =
+          parentId === "__root__"
+            ? { move_to_root: true as const }
+            : { parent_id: parentId };
+        await teamHubDone(
+          client.api.POST("/v0/tenants/{tenantId}/me/library/documents/move", {
+            params,
+            body: { selection: body, destination },
+          }),
+        );
+      } else {
+        await teamHubDone(
+          client.api.POST("/v0/tenants/{tenantId}/me/library/documents/trash", {
+            params,
+            body,
+          }),
+        );
+        for (const id of documentIds)
+          removeRecentDocument(accountId, tenantId, id);
+      }
+      setTargets(null);
+      setSelection((current) =>
+        current.key === resetKey
+          ? {
+              documentIds: EMPTY_SELECTION,
+              folderIds: EMPTY_SELECTION,
+              key: resetKey,
+            }
+          : current,
+      );
+      setOutcome(describeOutcome(active.kind, documentIds.length, []));
+    } catch (cause) {
+      setConflictError(
+        cause instanceof Error
+          ? cause.message
+          : translate(
+              active.kind === "move" ? m.itemNotMoved : m.documentNotDeleted,
             ),
-          );
-          return document;
-        }),
       );
-      const failed = docsToMove.filter(
-        (_document, index) => results[index]?.status === "rejected",
-      );
-      const succeeded = new Set(
-        docsToMove.flatMap((document, index) =>
-          results[index]?.status === "fulfilled" ? [document.id] : [],
-        ),
-      );
-      setSelection((current) => ({
-        documentIds: new Set(
-          [
-            ...(current.key === resetKey
-              ? current.documentIds
-              : EMPTY_SELECTION),
-          ].filter((id) => !succeeded.has(id)),
-        ),
-        folderIds:
-          current.key === resetKey ? current.folderIds : EMPTY_SELECTION,
-        key: resetKey,
-      }));
-      setOutcome(describeOutcome("move", docsToMove.length, failed));
-      await onChanged();
     } finally {
-      runningRef.current = false;
-      setPending(false);
+      try {
+        const submitted = new Set(documentIds);
+        await Promise.all([
+          onChanged(),
+          active.kind === "trash" &&
+            queryClient?.invalidateQueries({
+              queryKey: ["teamhub", tenantId, "document"],
+              predicate: ({ queryKey }) =>
+                typeof queryKey[3] === "string" && submitted.has(queryKey[3]),
+            }),
+        ]);
+      } finally {
+        runningRef.current = false;
+        setPending(false);
+      }
     }
+  }
+
+  async function moveTo(parentId: string) {
+    if (targets?.kind === "move") await submitFiles(targets, parentId);
   }
 
   async function trashDocumentsSingle(
@@ -434,6 +487,7 @@ export function useLibraryBulkActions({
   }) {
     const active = targets;
     if (!active || active.kind !== "trash" || runningRef.current) return;
+    if (!active.folders.length) return submitFiles(active);
     // Intersection guard: never act on items hidden by active filters/search.
     const visibleDocIds = new Set(documents.map((doc) => doc.id));
     const visibleFolderIds = new Set(folders.map((folder) => folder.id));
@@ -727,15 +781,6 @@ export function useLibraryBulkActions({
   }
 
   const totalSelectedCount = selected.length + selectedFolders.length;
-  const canMove =
-    selectedFolders.length === 0 &&
-    (scope === "shared"
-      ? selected.length > 0
-      : selected.some((document) => placements.has(document.id)));
-  const canTrash =
-    selectedFolders.length > 0 ||
-    selected.some((document) => Boolean(document.capabilities?.delete));
-
   return {
     beginMove,
     beginTrash,
@@ -746,7 +791,16 @@ export function useLibraryBulkActions({
       setConflictError(null);
     },
     clear,
-    conflictError,
+    conflictError:
+      stale && !pending ? translate(m.selectionChanged) : conflictError,
+    stale,
+    selectionWarning,
+    locked: filesOnly ? locked : 0,
+    keepDeletable: () =>
+      selectAll(
+        [],
+        selected.filter((doc) => doc.capabilities?.delete).map((doc) => doc.id),
+      ),
     copyLinks,
     count: selected.length,
     folderCount: selectedFolders.length,

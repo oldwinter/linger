@@ -1,3 +1,4 @@
+import type { operations } from "@linger/wire-contracts/node-services-internal/types";
 import type { AnotherMeActor, ModelRunBudget } from "../runtime-model-call.js";
 
 export interface WikiInputSnapshot {
@@ -14,6 +15,8 @@ export interface WikiSessionRouting {
   date: string;
   /** Room messages, or a recording's transcript Document version. */
   citations: string[];
+  /** Validated Session for this exact recording, if Memory has already written it. */
+  summary?: string;
 }
 
 export interface WikiInput extends WikiInputSnapshot {
@@ -45,6 +48,10 @@ export interface LlmWikiGenerateRequest {
   changes: WikiChangeSet;
   /** Human-authored pinned facts, corrections, and archive exclusions. */
   annotations?: readonly WikiPageAnnotation[];
+  summaryOnly?: boolean;
+  outputLanguage?: NonNullable<
+    operations["generateWikiRefreshCandidates"]["parameters"]["header"]
+  >["X-Linger-Output-Language"];
   /** The Another Me whose Computer runs the generation. */
   generator: AnotherMeActor;
   existingOutputDirectory: string;

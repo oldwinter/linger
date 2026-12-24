@@ -16,7 +16,6 @@ import type * as Y from "yjs";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { documentLogicalTitle } from "@/features/library/document-display-name";
 import { useDirtyDocumentIds } from "@/features/library/markdown-preview-editor-lingerx/dirty-guard-registry";
@@ -38,6 +37,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { documentQueryKey } from "../room-queries";
 
+import { DocumentBodySkeleton } from "./document-body-skeleton";
 import { documentPageMessages as m } from "./document-page.messages";
 import { DocumentVersionPreview } from "./document-version-preview";
 import { EditableDocumentTitle } from "./editable-document-title";
@@ -49,6 +49,7 @@ import type {
 import type { RoomDocumentCollaborationSession } from "./room-document-collaboration";
 import { hasUnsavedRoomDocumentChanges } from "./room-document-local-copies";
 import type { UnifiedDocumentPageModel } from "./use-unified-document-page-model";
+import { MailCanvasSaveSync } from "./canvas/canvas-mail-sync";
 import { isMailCanvasTarget } from "./canvas/canvas-targets";
 
 interface UnifiedDocumentBodyProps {
@@ -156,7 +157,10 @@ export function UnifiedDocumentBody({
         exportError={exportError}
       />
       {wikiLinks.pending ? (
-        <p className="px-6 py-2 text-sm text-app-muted" role="status">
+        <p
+          className="route-loading-surface pointer-events-none absolute inset-x-0 top-0 z-10 bg-app-surface text-center text-xs leading-5 text-app-muted"
+          role="status"
+        >
           {t(m.openingWikiPage)}
         </p>
       ) : null}
@@ -346,6 +350,9 @@ function UnifiedDocumentEditorLayout({
           />
         ) : null}
       </div>
+      {mailCanvas && isEditing ? (
+        <MailCanvasSaveSync client={client} documentId={document.id} />
+      ) : null}
       <ActiveRoomDocumentEditor
         canComment={!isWikiPage && document.capabilities.comment}
         client={client}
@@ -395,26 +402,6 @@ function DocumentStatusBanner({
         </p>
       ) : null}
     </>
-  );
-}
-
-function DocumentBodySkeleton() {
-  const t = useT();
-  return (
-    <div
-      aria-label={t(m.openingDocument)}
-      className="workspace-content mx-auto min-h-full w-full px-5 py-12"
-      role="status"
-    >
-      <span className="sr-only">{t(m.openingDocumentStatus)}</span>
-      <Skeleton className="h-10 w-3/5" />
-      <Skeleton className="mt-4 h-4 w-2/5" />
-      <div className="mt-12 space-y-3">
-        {["100%", "94%", "86%", "98%", "72%"].map((width) => (
-          <Skeleton className="h-4" key={width} style={{ width }} />
-        ))}
-      </div>
-    </div>
   );
 }
 

@@ -4966,6 +4966,963 @@ describe("RunLoop restart", () => {
   );
 });
 
+describe("RunLoop background wake retry bounds", () => {
+  // Model prior claims directly in TeamHub state. A real shutdown is terminal
+  // and must never be used to simulate a provider yielding its model slot.
+  function seedEarlierClaims(
+    state: ContextRuntimeState,
+    runId: string,
+    count: number,
+  ) {
+    for (let attempt = 1; attempt <= count; attempt++) {
+      expect(state.claimLocalRun()).toMatchObject({
+        runId,
+        attemptCount: attempt,
+      });
+      state.requeueLocalRun(runId);
+    }
+  }
+
+  async function yieldThreeTimes(
+    harness: ReturnType<typeof createHarness>,
+    first: FakeRun,
+  ) {
+    const second = new FakeRun();
+    const third = new FakeRun();
+    const fourth = new FakeRun();
+    harness.provider.runs.push(second, third, fourth);
+    for (const [index, run] of [first, second, third].entries()) {
+      await vi.waitFor(() => expect(run.waitCalls).toBe(1));
+      run.fail(
+        new ProviderRunYieldedError({ threadId: `retry-bound-${index}` }),
+      );
+    }
+    return fourth;
+  }
+
+  async function expectYieldExemption(
+    harness: ReturnType<typeof createHarness>,
+    runId: string,
+    first: FakeRun,
+    attemptCount = 5,
+  ) {
+    const requeue = vi.spyOn(harness.state, "requeueLocalRun");
+    const fourth = await yieldThreeTimes(harness, first);
+    await vi.waitFor(() => expect(fourth.waitCalls).toBe(1));
+    fourth.complete("done");
+    await harness.execution.drain({ cancelActive: false });
+    expect(harness.state.getLocalRun(runId)).toMatchObject({
+      status: "succeeded",
+      attemptCount,
+    });
+    expect(requeue).not.toHaveBeenCalled();
+  }
+
+  it.each(["routine", "proactive", "chat"] as const)(
+    "reports %s shutdown to TeamHub immediately, independently of the claim count",
+    async (kind) => {
+      for (const attempt of [1, 2, 3, 4, 5, 6]) {
+        const harness = createHarness();
+        const wake =
+          kind === "routine"
+            ? routineMessage("routine-shutdown")
+            : kind === "proactive"
+              ? proactiveMessage("proactive-shutdown")
+              : chatMessage("chat-shutdown");
+        const runId = enqueue(harness.state, wake);
+        seedEarlierClaims(harness.state, runId, attempt - 1);
+        const requeue = vi.spyOn(harness.state, "requeueLocalRun");
+        const run = new FakeRun();
+        harness.provider.runs.push(run);
+        harness.execution.start();
+        await vi.waitFor(() => expect(run.waitCalls).toBe(1));
+        harness.execution.requestDrain({ cancelActive: true, resumable: true });
+        await harness.execution.drain({ cancelActive: true });
+        expect(requeue).not.toHaveBeenCalled();
+        expect(harness.state.getLocalRun(runId)).toMatchObject({
+          status: "failed",
+          attemptCount: attempt,
+          terminal: {
+            type: "failed",
+            error: "process_interrupted",
+            failure: { code: "interrupted", runtime_type: "pi" },
+          },
+        });
+        expect(harness.log).toHaveBeenCalledWith(
+          "info",
+          "local_run.interrupted_for_shutdown",
+          { runId, attemptCount: attempt },
+        );
+        harness.state.close();
+      }
+    },
+  );
+
+  it("keeps human chat at the same claim past attempt 5 despite repeated yields", async () => {
+    const harness = createHarness();
+    const runId = enqueue(harness.state, chatMessage("chat-yield-unlimited"));
+    seedEarlierClaims(harness.state, runId, 5);
+    const first = new FakeRun();
+    harness.provider.runs.push(first);
+    harness.execution.start();
+    await expectYieldExemption(harness, runId, first, 6);
+    harness.state.close();
+  });
+
+  it("exempts a routine Run from the 5-attempt yield cap after a live applied human chat steer", async () => {
+    const harness = createHarness();
+    const runId = enqueue(harness.state, routineMessage("routine-live-steer"));
+
+    seedEarlierClaims(harness.state, runId, 4);
+
+    const attempt5 = new FakeRun();
+    harness.provider.runs.push(attempt5);
+    harness.execution.start();
+    await vi.waitFor(() => expect(attempt5.waitCalls).toBe(1));
+
+    const steer = selectSteer(
+      harness.state,
+      chatMessage("live-chat-steer", "room:room-1", "steer"),
+    );
+    await harness.execution.steer(
+      steer.groupId,
+      steer.messages,
+      new AbortController().signal,
+      "room:room-1",
+    );
+    expect(harness.state.getSteerOutcome("live-chat-steer")).toBe("applied");
+
+    await expectYieldExemption(harness, runId, attempt5);
+    harness.state.close();
+  });
+
+  it("exempts a reclaimed routine Run with servesChat from the 5-attempt cap and preserves chat priority", async () => {
+    const harness = createHarness();
+    const runId = enqueue(
+      harness.state,
+      routineMessage("routine-reclaimed-serves-chat"),
+    );
+
+    seedEarlierClaims(harness.state, runId, 4);
+
+    const claim = harness.state.claimLocalRun.bind(harness.state);
+    vi.spyOn(harness.state, "claimLocalRun").mockImplementation(() => {
+      const claimed = claim();
+      return claimed ? { ...claimed, servesChat: true } : null;
+    });
+    const attempt5 = new FakeRun();
+    harness.provider.runs.push(attempt5);
+    harness.execution.start();
+    await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(1));
+    expect(harness.provider.starts[0]!.spec.runKind).toBe("chat");
+    expect(harness.provider.starts[0]!.spec.priority?.value).toBe(
+      runPriorities.chat,
+    );
+
+    await expectYieldExemption(harness, runId, attempt5);
+    harness.state.close();
+  });
+
+  it("exempts a routine Run from the yield cap on fresh and reclaimed attempts after a live applied agent_message steer", async () => {
+    // Yield cap lifted on attempt 5.
+    const restartHarness = createHarness();
+    const restartId = enqueue(
+      restartHarness.state,
+      routineMessage("routine-agent-steer-restart"),
+    );
+    seedEarlierClaims(restartHarness.state, restartId, 4);
+    const attempt5 = new FakeRun();
+    restartHarness.provider.runs.push(attempt5);
+    restartHarness.execution.start();
+    await vi.waitFor(() => expect(attempt5.waitCalls).toBe(1));
+    const restartSteer = selectSteer(
+      restartHarness.state,
+      agentInboxMessage("live-agent-steer-restart", "room:room-1"),
+    );
+    await restartHarness.execution.steer(
+      restartSteer.groupId,
+      restartSteer.messages,
+      new AbortController().signal,
+      "room:room-1",
+    );
+    expect(
+      restartHarness.state.getSteerOutcome("live-agent-steer-restart"),
+    ).toBe("applied");
+    await expectYieldExemption(restartHarness, restartId, attempt5);
+    restartHarness.state.close();
+
+    // Single-claim yield cap lifted on attempt 1.
+    const yieldHarness = createHarness();
+    const yieldId = enqueue(
+      yieldHarness.state,
+      routineMessage("routine-agent-steer-yield"),
+    );
+    const requeue = vi.spyOn(yieldHarness.state, "requeueLocalRun");
+    const s1 = new FakeRun();
+    const s2 = new FakeRun();
+    const s3 = new FakeRun();
+    const s4 = new FakeRun();
+    yieldHarness.provider.runs.push(s1, s2, s3, s4);
+    yieldHarness.execution.start();
+    await vi.waitFor(() => expect(s1.waitCalls).toBe(1));
+    const yieldSteer = selectSteer(
+      yieldHarness.state,
+      agentInboxMessage("live-agent-steer-yield", "room:room-1"),
+    );
+    await yieldHarness.execution.steer(
+      yieldSteer.groupId,
+      yieldSteer.messages,
+      new AbortController().signal,
+      "room:room-1",
+    );
+    expect(yieldHarness.state.getSteerOutcome("live-agent-steer-yield")).toBe(
+      "applied",
+    );
+    s1.fail(new ProviderRunYieldedError({ threadId: "a-1" }));
+    await vi.waitFor(() => expect(s2.waitCalls).toBe(1));
+    s2.fail(new ProviderRunYieldedError({ threadId: "a-2" }));
+    await vi.waitFor(() => expect(s3.waitCalls).toBe(1));
+    s3.fail(new ProviderRunYieldedError({ threadId: "a-3" }));
+    await vi.waitFor(() => expect(s4.waitCalls).toBe(1));
+    s4.complete("done");
+    await vi.waitFor(() =>
+      expect(yieldHarness.state.getLocalRun(yieldId)?.status).toBe("succeeded"),
+    );
+    expect(yieldHarness.state.getLocalRun(yieldId)?.attemptCount).toBe(1);
+    expect(requeue).not.toHaveBeenCalled();
+    await yieldHarness.execution.drain({ cancelActive: false });
+    yieldHarness.state.close();
+  });
+
+  it("exempts a reclaimed routine with servesChat=false and backgroundOnly=false from yield caps without stealing chat priority", async () => {
+    // The explicit claim flag prevents any extra prior-steer lookup.
+    const restartHarness = createHarness();
+    const restartId = enqueue(
+      restartHarness.state,
+      routineMessage("routine-reclaimed-non-background"),
+    );
+    const baseClaimRestart = restartHarness.state.claimLocalRun.bind(
+      restartHarness.state,
+    );
+    vi.spyOn(restartHarness.state, "claimLocalRun").mockImplementation(() => {
+      const claimed = baseClaimRestart();
+      if (!claimed) return null;
+      return {
+        ...claimed,
+        cancellationRequested: false,
+        ...(claimed.attemptCount > 1
+          ? { servesChat: false, backgroundOnly: false }
+          : {}),
+      };
+    });
+    const baseGetRestart = restartHarness.state.getLocalRun.bind(
+      restartHarness.state,
+    );
+    const getLocalRunRestart = vi.spyOn(restartHarness.state, "getLocalRun");
+
+    seedEarlierClaims(restartHarness.state, restartId, 4);
+    const last = new FakeRun();
+    restartHarness.provider.runs.push(last);
+    restartHarness.execution.start();
+    await expectYieldExemption(restartHarness, restartId, last);
+    expect(getLocalRunRestart).toHaveBeenCalledTimes(5); // Four segments and the assertion.
+    expect(baseGetRestart(restartId)).toMatchObject({
+      status: "succeeded",
+      attemptCount: 5,
+    });
+    expect(restartHarness.provider.starts).toHaveLength(4);
+    for (const { spec } of restartHarness.provider.starts) {
+      expect(spec.runKind).toBe("routine");
+      expect(spec.priority?.value).toBe(runPriorities.routine);
+    }
+    restartHarness.state.close();
+
+    // Single-claim yield cap lifted on reclaim with servesChat=false, backgroundOnly=false.
+    const yieldHarness = createHarness();
+    const yieldId = enqueue(
+      yieldHarness.state,
+      routineMessage("routine-reclaimed-non-background-yield"),
+    );
+    const baseClaimYield = yieldHarness.state.claimLocalRun.bind(
+      yieldHarness.state,
+    );
+    vi.spyOn(yieldHarness.state, "claimLocalRun").mockImplementation(() => {
+      const claimed = baseClaimYield();
+      if (!claimed) return null;
+      return {
+        ...claimed,
+        cancellationRequested: false,
+        ...(claimed.attemptCount > 1
+          ? { servesChat: false, backgroundOnly: false }
+          : {}),
+      };
+    });
+    // Advance to attempt 2 cleanly so TeamHub state and execution attemptCount agree.
+    seedEarlierClaims(yieldHarness.state, yieldId, 1);
+
+    const baseGetYield = yieldHarness.state.getLocalRun.bind(
+      yieldHarness.state,
+    );
+    const getLocalRunYield = vi.spyOn(yieldHarness.state, "getLocalRun");
+    const requeueYield = vi.spyOn(yieldHarness.state, "requeueLocalRun");
+    const y1 = new FakeRun();
+    const y2 = new FakeRun();
+    const y3 = new FakeRun();
+    const y4 = new FakeRun();
+    yieldHarness.provider.runs.push(y1, y2, y3, y4);
+    yieldHarness.execution.start();
+
+    await vi.waitFor(() => expect(y1.waitCalls).toBe(1));
+    expect(yieldHarness.provider.starts[0]!.spec.runKind).toBe("routine");
+    expect(yieldHarness.provider.starts[0]!.spec.priority?.value).toBe(
+      runPriorities.routine,
+    );
+    y1.fail(new ProviderRunYieldedError({ threadId: "nb-1" }));
+    await vi.waitFor(() => expect(y2.waitCalls).toBe(1));
+    y2.fail(new ProviderRunYieldedError({ threadId: "nb-2" }));
+    await vi.waitFor(() => expect(y3.waitCalls).toBe(1));
+    y3.fail(new ProviderRunYieldedError({ threadId: "nb-3" }));
+    await vi.waitFor(() => expect(y4.waitCalls).toBe(1));
+    y4.complete("done");
+    await vi.waitFor(() =>
+      expect(baseGetYield(yieldId)?.status).toBe("succeeded"),
+    );
+    expect(requeueYield).not.toHaveBeenCalled();
+    // 4 calls from #activateExecution (one per segment), zero from #execute fallback.
+    expect(getLocalRunYield).toHaveBeenCalledTimes(4);
+    await yieldHarness.execution.drain({ cancelActive: false });
+    yieldHarness.state.close();
+  });
+
+  it("conservatively exempts a reclaimed routine with prior steers when backgroundOnly is omitted, while bounding unsteered and explicit backgroundOnly=true runs", async () => {
+    const runFifthClaim = async (options: {
+      readonly servesChat?: boolean;
+      readonly backgroundOnly?: boolean;
+      readonly steerMessageIds?: readonly string[];
+    }) => {
+      const harness = createHarness();
+      const runId = enqueue(
+        harness.state,
+        routineMessage("routine-old-teamhub-compat"),
+      );
+      const baseClaim = harness.state.claimLocalRun.bind(harness.state);
+      vi.spyOn(harness.state, "claimLocalRun").mockImplementation(() => {
+        const claimed = baseClaim();
+        if (!claimed) return null;
+        return {
+          ...claimed,
+          cancellationRequested: false,
+          ...(claimed.attemptCount > 1 && options.servesChat !== undefined
+            ? { servesChat: options.servesChat }
+            : {}),
+          ...(claimed.attemptCount > 1 && options.backgroundOnly !== undefined
+            ? { backgroundOnly: options.backgroundOnly }
+            : {}),
+        };
+      });
+      const baseGet = harness.state.getLocalRun.bind(harness.state);
+      const getLocalRun = vi.spyOn(harness.state, "getLocalRun");
+      if (options.steerMessageIds) {
+        getLocalRun.mockImplementation((id) => {
+          const run = baseGet(id);
+          return run
+            ? { ...run, steerMessageIds: [...options.steerMessageIds!] }
+            : null;
+        });
+      }
+
+      seedEarlierClaims(harness.state, runId, 4);
+      const run = new FakeRun();
+      harness.provider.runs.push(run);
+      harness.execution.start();
+      const fourth = await yieldThreeTimes(harness, run);
+      if (
+        options.steerMessageIds?.length &&
+        options.backgroundOnly === undefined
+      ) {
+        await vi.waitFor(() => expect(fourth.waitCalls).toBe(1));
+        fourth.complete("done");
+      }
+      await harness.execution.drain({ cancelActive: false });
+      const getLocalRunCalls = getLocalRun.mock.calls.length;
+      const finalRun = baseGet(runId);
+      harness.state.close();
+      return { finalRun, getLocalRunCalls };
+    };
+
+    // Old TeamHub omits backgroundOnly (even if servesChat=false); recorded
+    // steers trigger the getLocalRun fallback and conservatively lift the cap.
+    const steeredOld = await runFifthClaim({
+      servesChat: false,
+      steerMessageIds: ["prior-steer-1"],
+    });
+    expect(steeredOld.finalRun).toMatchObject({
+      status: "succeeded",
+      attemptCount: 5,
+    });
+    // Four segments plus one fallback lookup on reclaim.
+    expect(steeredOld.getLocalRunCalls).toBe(5);
+
+    // Old TeamHub omits backgroundOnly; no recorded steers still hits the 5-attempt cap.
+    const unsteeredOld = await runFifthClaim({
+      steerMessageIds: [],
+    });
+    expect(unsteeredOld.finalRun).toMatchObject({
+      status: "failed",
+      attemptCount: 5,
+      terminal: {
+        type: "failed",
+        error: "process_interrupted",
+        failure: { code: "interrupted", runtime_type: "pi" },
+      },
+    });
+    expect(unsteeredOld.getLocalRunCalls).toBe(4);
+
+    // New TeamHub sends explicit servesChat: false and backgroundOnly: true on
+    // reclaim, skipping the fallback getLocalRun lookup (only one activation per segment).
+    const explicitBackgroundOnly = await runFifthClaim({
+      servesChat: false,
+      backgroundOnly: true,
+      steerMessageIds: [],
+    });
+    expect(explicitBackgroundOnly.finalRun).toMatchObject({
+      status: "failed",
+      attemptCount: 5,
+    });
+    expect(explicitBackgroundOnly.getLocalRunCalls).toBe(3);
+  });
+
+  it("handles transient errors in the prior-steer fallback lookup without leaking activeRunIntent or deadlocking chat steers", async () => {
+    const harness = createHarness();
+    const routineId = enqueue(
+      harness.state,
+      routineMessage("routine-prior-steer-lookup-error"),
+    );
+    const baseClaim = harness.state.claimLocalRun.bind(harness.state);
+    vi.spyOn(harness.state, "claimLocalRun").mockImplementation(() => {
+      const claimed = baseClaim();
+      return claimed ? { ...claimed, cancellationRequested: false } : null;
+    });
+    const baseGet = harness.state.getLocalRun.bind(harness.state);
+    const transientError = new Error("TeamHub temporary 503");
+    let failNextLookup = false;
+    vi.spyOn(harness.state, "getLocalRun").mockImplementation((id) => {
+      if (failNextLookup) {
+        failNextLookup = false;
+        throw transientError;
+      }
+      return baseGet(id);
+    });
+
+    seedEarlierClaims(harness.state, routineId, 4);
+
+    failNextLookup = true;
+    const attempt5 = new FakeRun();
+    harness.provider.runs.push(attempt5);
+    harness.execution.start();
+    await vi.waitFor(() => expect(attempt5.waitCalls).toBe(1));
+    expect(harness.log).toHaveBeenCalledWith(
+      "warn",
+      "local_run.prior_steer_lookup_failed",
+      {
+        runId: routineId,
+        attemptCount: 5,
+        error: transientError,
+      },
+    );
+
+    await expectYieldExemption(harness, routineId, attempt5);
+    expect(harness.execution.activeRunId()).toBeNull();
+
+    // A subsequent human chat steer must not deadlock and must run normally.
+    const chatRun = new FakeRun();
+    harness.provider.runs.push(chatRun);
+    const steer = selectSteer(
+      harness.state,
+      chatMessage("post-lookup-error-chat", "room:room-1"),
+    );
+    await harness.execution.steer(
+      steer.groupId,
+      steer.messages,
+      new AbortController().signal,
+      "room:room-1",
+    );
+    harness.execution.start();
+    await vi.waitFor(() => expect(chatRun.waitCalls).toBe(1));
+    const activeChatId = harness.execution.activeRunId();
+    expect(activeChatId).not.toBeNull();
+    expect(activeChatId).not.toBe(routineId);
+    harness.execution.requestDrain({ cancelActive: false });
+    chatRun.complete("chat answered");
+    await harness.execution.drain({ cancelActive: false });
+    expect(baseGet(activeChatId!)?.status).toBe("succeeded");
+    harness.state.close();
+  });
+
+  it("does not lift a routine Run's 5-attempt cap when a chat is queued separately", async () => {
+    const harness = createHarness();
+    const routineId = enqueue(
+      harness.state,
+      routineMessage("routine-separate-chat"),
+    );
+
+    seedEarlierClaims(harness.state, routineId, 4);
+
+    const chatId = enqueue(harness.state, chatMessage("separate-chat"));
+    const chatRun = new FakeRun();
+    const routineAttempt5 = new FakeRun();
+    harness.provider.runs.push(chatRun, routineAttempt5);
+    harness.execution.start();
+
+    await vi.waitFor(() => expect(chatRun.waitCalls).toBe(1));
+    chatRun.complete("chat answered");
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(chatId)?.status).toBe("succeeded"),
+    );
+    const fourth = await yieldThreeTimes(harness, routineAttempt5);
+    await harness.execution.drain({ cancelActive: false });
+    expect(fourth.waitCalls).toBe(0);
+    expect(harness.state.getLocalRun(routineId)).toMatchObject({
+      status: "failed",
+      attemptCount: 5,
+      terminal: {
+        type: "failed",
+        error: "process_interrupted",
+        failure: { code: "interrupted", runtime_type: "pi" },
+      },
+    });
+    harness.state.close();
+  });
+
+  it("fails a repeatedly preempted routine wake on attempt 5 even when unstarted requeues occur", async () => {
+    const harness = createHarness();
+    const routineId = enqueue(
+      harness.state,
+      routineMessage("preempted-routine"),
+    );
+    harness.provider.placeGate = deferred<void>();
+    harness.execution.start();
+
+    const chatRunIds: string[] = [];
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await vi.waitFor(() =>
+        expect(
+          harness.provider.starts.some(
+            (start) =>
+              start.spec.runContext?.executionRunRef === routineId &&
+              start.spec.runContext?.executionAttemptCount === attempt,
+          ),
+        ).toBe(true),
+      );
+      harness.provider.placeGate = undefined;
+      const chatRun = new FakeRun();
+      harness.provider.runs.push(chatRun);
+      const steer = selectSteer(
+        harness.state,
+        chatMessage(`preempt-chat-${attempt}`, "thread:thread-1", "steer"),
+      );
+      await harness.execution.steer(
+        steer.groupId,
+        steer.messages,
+        new AbortController().signal,
+        "thread:thread-1",
+      );
+
+      if (attempt < 5) {
+        await vi.waitFor(() => expect(chatRun.waitCalls).toBe(1));
+        expect(harness.state.getLocalRun(routineId)).toMatchObject({
+          status: "queued",
+          attemptCount: attempt,
+        });
+        expect(
+          harness.log.mock.calls.some(
+            (call) =>
+              call[1] === "local_run.preempted" &&
+              call[2]?.runId === routineId &&
+              call[2]?.attemptCount === attempt &&
+              call[2]?.yielded === false,
+          ),
+        ).toBe(true);
+        // Block the routine's next claim before letting the chat finish.
+        harness.provider.placeGate = deferred<void>();
+        const activeChatId = harness.execution.activeRunId();
+        if (activeChatId) chatRunIds.push(activeChatId);
+        chatRun.complete(`chat-${attempt}-done`);
+      } else {
+        await vi.waitFor(() =>
+          expect(harness.state.getLocalRun(routineId)?.status).toBe("failed"),
+        );
+        expect(harness.state.getLocalRun(routineId)).toMatchObject({
+          status: "failed",
+          attemptCount: 5,
+          terminal: {
+            type: "failed",
+            error: "process_interrupted",
+            failure: { code: "interrupted", runtime_type: "pi" },
+          },
+        });
+        expect(harness.log).toHaveBeenCalledWith(
+          "warn",
+          "local_run.preempt_retry_exhausted",
+          {
+            runId: routineId,
+            attemptCount: 5,
+            maxAttempts: 5,
+            runKind: "routine",
+          },
+        );
+        // The preempting chat still runs and succeeds after the routine fails.
+        await vi.waitFor(() => expect(chatRun.waitCalls).toBe(1));
+        const activeChatId = harness.execution.activeRunId();
+        if (activeChatId) chatRunIds.push(activeChatId);
+        chatRun.complete("chat-5-done");
+      }
+    }
+
+    await harness.execution.drain({ cancelActive: false });
+    expect(chatRunIds).toHaveLength(5);
+    for (const id of chatRunIds) {
+      expect(harness.state.getLocalRun(id)?.status).toBe("succeeded");
+    }
+    harness.state.close();
+  });
+
+  it("caps single-claim yields for a routine wake, persists session before requeuing, and fails on attempt 5", async () => {
+    const harness = createHarness();
+    const routineId = enqueue(
+      harness.state,
+      routineMessage("yielding-routine"),
+    );
+    const events: string[] = [];
+    const setSession = harness.state.setRuntimeSession.bind(harness.state);
+    vi.spyOn(harness.state, "setRuntimeSession").mockImplementation(
+      (session, resources) => {
+        events.push("setRuntimeSession");
+        return setSession(session, resources);
+      },
+    );
+    const requeue = harness.state.requeueLocalRun.bind(harness.state);
+    vi.spyOn(harness.state, "requeueLocalRun").mockImplementation((id) => {
+      events.push("requeueLocalRun");
+      return requeue(id);
+    });
+    const finish = harness.state.finishLocalRun.bind(harness.state);
+    vi.spyOn(harness.state, "finishLocalRun").mockImplementation(
+      (id, terminal, session) => {
+        events.push("finishLocalRun");
+        return finish(id, terminal, session);
+      },
+    );
+
+    const attemptRuns: Array<readonly [FakeRun, FakeRun, FakeRun]> = Array.from(
+      { length: 5 },
+      () => [new FakeRun(), new FakeRun(), new FakeRun()] as const,
+    );
+    harness.provider.runs.push(...attemptRuns.flat());
+    harness.execution.start();
+
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const [seg1, seg2, seg3] = attemptRuns[attempt - 1]!;
+
+      await vi.waitFor(() => expect(seg1.waitCalls).toBe(1));
+      if (attempt === 2) {
+        // Yield requeues already ran native work, so the next claim resumes
+        // with the interrupted-run reminder rather than as an unstarted run.
+        const attempt2Start = harness.provider.starts.find(
+          (start) =>
+            start.spec.runContext?.executionRunRef === routineId &&
+            start.spec.runContext?.executionAttemptCount === 2,
+        );
+        expect(attempt2Start?.input).toMatchObject({
+          type: "text",
+          text: expect.stringContaining("was interrupted"),
+        });
+      }
+      seg1.fail(new ProviderRunYieldedError({ threadId: `t-${attempt}-1` }));
+
+      await vi.waitFor(() => expect(seg2.waitCalls).toBe(1));
+      seg2.fail(new ProviderRunYieldedError({ threadId: `t-${attempt}-2` }));
+
+      await vi.waitFor(() => expect(seg3.waitCalls).toBe(1));
+      const eventsBeforeThirdYield = events.length;
+      seg3.fail(new ProviderRunYieldedError({ threadId: `t-${attempt}-3` }));
+
+      if (attempt < 5) {
+        await vi.waitFor(() =>
+          expect(
+            harness.log.mock.calls.some(
+              (call) =>
+                call[1] === "local_run.yield_requeued" &&
+                call[2]?.runId === routineId &&
+                call[2]?.attemptCount === attempt,
+            ),
+          ).toBe(true),
+        );
+        expect(events.slice(eventsBeforeThirdYield)).toEqual([
+          "setRuntimeSession",
+          "requeueLocalRun",
+        ]);
+      } else {
+        await vi.waitFor(() =>
+          expect(harness.state.getLocalRun(routineId)?.status).toBe("failed"),
+        );
+        expect(harness.state.getLocalRun(routineId)).toMatchObject({
+          status: "failed",
+          attemptCount: 5,
+          terminal: {
+            type: "failed",
+            error: "process_interrupted",
+            failure: { code: "interrupted", runtime_type: "pi" },
+          },
+        });
+        expect(harness.log).toHaveBeenCalledWith(
+          "warn",
+          "local_run.yield_retry_exhausted",
+          {
+            runId: routineId,
+            attemptCount: 5,
+            maxAttempts: 5,
+            yieldCount: 3,
+            runKind: "routine",
+          },
+        );
+        expect(events.slice(eventsBeforeThirdYield)).toEqual([
+          "setRuntimeSession",
+          "finishLocalRun",
+          "setRuntimeSession",
+        ]);
+      }
+    }
+
+    await harness.execution.drain({ cancelActive: false });
+    harness.state.close();
+  });
+
+  it("does not apply the background yield cap to human chat or a live-steered routine", async () => {
+    const chatHarness = createHarness();
+    const chatId = enqueue(chatHarness.state, chatMessage("yielding-chat"));
+    const chatRequeue = vi.spyOn(chatHarness.state, "requeueLocalRun");
+    const c1 = new FakeRun();
+    const c2 = new FakeRun();
+    const c3 = new FakeRun();
+    const c4 = new FakeRun();
+    chatHarness.provider.runs.push(c1, c2, c3, c4);
+    chatHarness.execution.start();
+
+    await vi.waitFor(() => expect(c1.waitCalls).toBe(1));
+    c1.fail(new ProviderRunYieldedError({ threadId: "c-1" }));
+    await vi.waitFor(() => expect(c2.waitCalls).toBe(1));
+    c2.fail(new ProviderRunYieldedError({ threadId: "c-2" }));
+    await vi.waitFor(() => expect(c3.waitCalls).toBe(1));
+    c3.fail(new ProviderRunYieldedError({ threadId: "c-3" }));
+    await vi.waitFor(() => expect(c4.waitCalls).toBe(1));
+    c4.complete("chat-finished");
+    await vi.waitFor(() =>
+      expect(chatHarness.state.getLocalRun(chatId)?.status).toBe("succeeded"),
+    );
+    expect(chatHarness.state.getLocalRun(chatId)?.attemptCount).toBe(1);
+    expect(chatRequeue).not.toHaveBeenCalled();
+    await chatHarness.execution.drain({ cancelActive: false });
+    chatHarness.state.close();
+
+    const steeredHarness = createHarness();
+    const routineId = enqueue(
+      steeredHarness.state,
+      routineMessage("steered-yielding-routine"),
+    );
+    const steeredRequeue = vi.spyOn(steeredHarness.state, "requeueLocalRun");
+    const s1 = new FakeRun();
+    const s2 = new FakeRun();
+    const s3 = new FakeRun();
+    const s4 = new FakeRun();
+    steeredHarness.provider.runs.push(s1, s2, s3, s4);
+    steeredHarness.execution.start();
+
+    await vi.waitFor(() => expect(s1.waitCalls).toBe(1));
+    const steer = selectSteer(
+      steeredHarness.state,
+      chatMessage("lift-yield-cap", "room:room-1", "steer"),
+    );
+    await steeredHarness.execution.steer(
+      steer.groupId,
+      steer.messages,
+      new AbortController().signal,
+      "room:room-1",
+    );
+    expect(steeredHarness.state.getSteerOutcome("lift-yield-cap")).toBe(
+      "applied",
+    );
+
+    s1.fail(new ProviderRunYieldedError({ threadId: "s-1" }));
+    await vi.waitFor(() => expect(s2.waitCalls).toBe(1));
+    s2.fail(new ProviderRunYieldedError({ threadId: "s-2" }));
+    await vi.waitFor(() => expect(s3.waitCalls).toBe(1));
+    s3.fail(new ProviderRunYieldedError({ threadId: "s-3" }));
+    await vi.waitFor(() => expect(s4.waitCalls).toBe(1));
+    s4.complete("steered-finished");
+    await vi.waitFor(() =>
+      expect(steeredHarness.state.getLocalRun(routineId)?.status).toBe(
+        "succeeded",
+      ),
+    );
+    expect(steeredHarness.state.getLocalRun(routineId)?.attemptCount).toBe(1);
+    expect(steeredRequeue).not.toHaveBeenCalled();
+    await steeredHarness.execution.drain({ cancelActive: false });
+    steeredHarness.state.close();
+  });
+
+  it("allows idle compaction while only a backed-off wake exists and lets a fresh chat interrupt it", async () => {
+    let workState = { has_pending_work: false, has_queued_runs: false };
+    let claimedOnce = false;
+    const chatInput = chatMessage("fresh-chat-during-backoff");
+    const ref: ExecutionContextRef = {
+      kind: "meta",
+      agentId: "agent-1",
+      roomId: "room-1",
+    };
+    const contextKey = encodeExecutionContextRef(ref);
+    let sessionRev = 1;
+    const client = createTeamHubRuntimeStateClientFake({
+      getContext: async (): Promise<RuntimeContext> => ({
+        context_key: contextKey,
+        ref: { kind: "meta", agent_id: "agent-1", room_id: "room-1" },
+        tenant_id: "tenant-1",
+        agent_actor_id: "actor-1",
+        target_residency: "active",
+        state_revision: "1",
+        next_input_sequence: "1",
+      }),
+      getWorkState: async () => workState,
+      getSession: async () => ({
+        available: true,
+        session: {
+          expected_revision: String(sessionRev - 1),
+          revision: String(sessionRev),
+          provider_kind: "pi",
+          schema_version: "1",
+          configuration_revision: "1",
+          thread_id: "thread-1",
+          session: { threadId: "thread-1" },
+          updated_at: "2026-10-14T00:00:00.000Z",
+        },
+      }),
+      checkpointSession: async ({ checkpoint }) => {
+        sessionRev += 1;
+        return {
+          ...checkpoint,
+          revision: String(sessionRev),
+          updated_at: "2026-10-14T00:00:00.000Z",
+        };
+      },
+      claimRun: async () => {
+        if (!workState.has_queued_runs || claimedOnce) {
+          return { claimed: false };
+        }
+        claimedOnce = true;
+        workState = { has_pending_work: true, has_queued_runs: false };
+        return {
+          claimed: true,
+          run: {
+            run_id: "run-fresh-chat",
+            attempt_count: 1,
+            cancellation_requested: false,
+            continues_context: true,
+            inputs: [
+              {
+                input_id: chatInput.messageId,
+                sequence: "2",
+                source_kind: "inbox",
+                status: "handled",
+                payload: chatInput as unknown as Record<string, unknown>,
+              },
+            ],
+          },
+        };
+      },
+      getRun: async () => ({
+        run_id: "run-fresh-chat",
+        context_key: contextKey,
+        status: "running",
+        attempt_count: 1,
+        cancellation_requested: false,
+        initial_input_ids: [chatInput.messageId],
+        steer_input_ids: [],
+      }),
+      finishRun: async () => {
+        workState = { has_pending_work: false, has_queued_runs: false };
+        return {
+          run: {
+            run_id: "run-fresh-chat",
+            context_key: contextKey,
+            status: "succeeded",
+            attempt_count: 1,
+            initial_input_ids: [chatInput.messageId],
+            steer_input_ids: [],
+          },
+        };
+      },
+    });
+    const state = await createTeamHubContextRuntimeState({
+      client,
+      ref,
+      configurationRevision: "1",
+      providerKind: "pi",
+    });
+    expect(state.hasPendingWork()).toBe(false);
+    expect(state.hasQueuedRuns()).toBe(false);
+
+    const provider = new FakeProvider();
+    const { ports } = createTestFeatureAssembly({ ref });
+    const execution = new RunLoop({
+      executionContextRef: ref,
+      logger: createAgentLogger({ component: "backoff-compaction-test" }),
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: ports.prepareInput,
+      onRunEvent: ports.onRunEvent,
+    });
+
+    // Compaction succeeds while only a backed-off wake is in TeamHub.
+    provider.compactSession = async () => ({
+      status: "compacted",
+      preTokens: 12_000,
+    });
+    await expect(
+      execution.compactSession({ signal: new AbortController().signal }),
+    ).resolves.toEqual({ status: "compacted", preTokens: 12_000 });
+
+    // A fresh chat interrupts in-flight compaction and runs immediately.
+    const compactStarted = deferred<void>();
+    provider.compactSession = async (_session, options) => {
+      compactStarted.resolve();
+      return await new Promise((_, reject) =>
+        options.signal.addEventListener(
+          "abort",
+          () => reject(new ProviderRunInterruptedError("aborted")),
+          { once: true },
+        ),
+      );
+    };
+    const chatRun = new FakeRun();
+    provider.runs.push(chatRun);
+    const compacting = execution.compactSession({
+      signal: new AbortController().signal,
+    });
+    await compactStarted.promise;
+
+    workState = { has_pending_work: true, has_queued_runs: true };
+    execution.notifyWorkAvailable();
+    await expect(compacting).resolves.toEqual({ status: "input_arrived" });
+    await vi.waitFor(() => expect(chatRun.waitCalls).toBe(1));
+    expect(provider.starts[0]!.spec.runKind).toBe("chat");
+    chatRun.complete("answered");
+    await execution.drain({ cancelActive: false });
+    await state.close();
+  });
+});
+
 describe("RunLoop session compaction", () => {
   const compactingHarness = () => {
     const harness = createHarness();
@@ -6316,6 +7273,74 @@ const chatMessage = (
           authorType: "user",
           messageKind: "conversation",
           ...(deliveryMode ? { deliveryMode } : {}),
+        },
+      ],
+    },
+  }) as Message;
+
+/** Another Agent's Room Message as its Inbox notification. */
+const agentInboxMessage = (
+  messageId: string,
+  inboxId = "room:room-1",
+): Message =>
+  ({
+    ...message(messageId, inboxId),
+    acceptedNotification: {
+      inboxId,
+      after: "0",
+      through: "1",
+      messages: [
+        {
+          id: `${messageId}-message`,
+          body: "peer update",
+          deliveryMode: "steer",
+          author: "Atlas",
+          authorType: "agent",
+          messageKind: "conversation",
+        },
+      ],
+    },
+  }) as Message;
+
+/** A Routine wake Message as its Inbox notification. */
+const routineMessage = (messageId: string, inboxId = "room:room-1"): Message =>
+  ({
+    ...message(messageId, inboxId),
+    acceptedNotification: {
+      inboxId,
+      after: "0",
+      through: "1",
+      messages: [
+        {
+          id: `${messageId}-message`,
+          body: "check the board",
+          author: "System",
+          authorType: "user",
+          messageKind: "agent_runtime",
+          firedRoutine: true,
+        },
+      ],
+    },
+  }) as Message;
+
+/** A proactive wake Message as its Inbox notification. */
+const proactiveMessage = (
+  messageId: string,
+  inboxId = "room:room-1",
+): Message =>
+  ({
+    ...message(messageId, inboxId),
+    acceptedNotification: {
+      inboxId,
+      after: "0",
+      through: "1",
+      messages: [
+        {
+          id: `${messageId}-message`,
+          body: "proactive check",
+          author: "System",
+          authorType: "user",
+          messageKind: "agent_runtime",
         },
       ],
     },

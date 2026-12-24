@@ -46,6 +46,7 @@ import {
   isOfflineBatchModelCall,
   isRealtimeStandbyFallbackCall,
   modelCallPolicies,
+  shouldReportBackgroundOutcome,
   type ModelCallKind,
 } from "./model-tasks.js";
 import {
@@ -215,6 +216,10 @@ export interface TextModelCallRequest extends ModelTarget, ModelPrompt {
   /** Requires the Daemon's resident session for sessionKey to match this live
    * instance ID; otherwise the call fails fast with `session_stale`. */
   readonly expectedSessionInstanceId?: string;
+  /** Marks a speculative warm-up call so busy single-slot endpoints skip it
+   * and supporting Daemons may retain a verified idle process after
+   * recoverable warm-up output failures. */
+  readonly warmup?: boolean;
 }
 
 export interface ModelCallRequest
@@ -239,6 +244,9 @@ export interface ModelChainTextRequest extends ModelPrompt {
 
 export interface ModelChainCallRequest
   extends ModelChainTextRequest, ModelOutputSpec {
+  /** Set false when the chain handles invalid answers itself. Transient
+   * failures still use the kind's retry policy. */
+  readonly retryInvalidOutput?: boolean;
   /** As on ModelCallRequest: the chain's calls that name one session
    * continue one Runtime thread, so each sends only what is new. */
   readonly sessionKey?: string;
@@ -287,6 +295,8 @@ export interface ModelCallResult<T> {
   readonly heterogeneous?: boolean;
   /** Present when `preferHeterogeneousFrom` was requested: the Runtime that ran the call. */
   readonly runtimeType?: ModelInvoke["runtime_type"];
+  /** Context length in tokens of the resolved serving model when known. */
+  readonly contextWindow?: number;
 }
 
 export interface ModelCall {
@@ -349,9 +359,12 @@ export type ModelCallErrorKind =
   /** The caller required an active resident session instance that is no longer
    * present on the Computer and must re-seed with full conversation history. */
   | "session_stale"
+  /** Speculative session warm-up skipped because a single-slot endpoint is busy or cooling down. */
+  | "warmup_skipped"
   | "failed";
 
 export type ModelCallRuntimeOutcome =
+  | "context_too_long"
   | "runtime_unavailable"
   | "auth_required"
   | "runtime_incompatible"
@@ -368,7 +381,7 @@ export class ModelCallError extends Error {
   readonly statefulSession?: boolean;
   /** Live retained resident session instance ID when statefulSession is true. */
   readonly sessionInstanceId?: string;
-  /** The Daemon's structured outcome when kind is runtime_unavailable. */
+  /** The Daemon's structured outcome when the error kind alone is ambiguous. */
   readonly runtimeOutcome?: ModelCallRuntimeOutcome;
   /** Structured Daemon failure classification (e.g. `local_model_standby`). */
   readonly failureCode?: ModelInvoked["failure_code"];
@@ -473,6 +486,7 @@ export interface RuntimeModelGateway {
       readonly workspaceFiles?: ModelInvoke["workspace_files"];
       readonly sessionKey?: string;
       readonly expectedSessionInstanceId?: string;
+      readonly warmup?: boolean;
       readonly timeoutMs: number;
       readonly maxOutputChars?: number;
       readonly temperature?: number;
@@ -658,6 +672,7 @@ interface CallRequest {
   readonly timeoutMs?: number;
   readonly maxOutputChars?: number;
   readonly schemaName?: string;
+  readonly retryInvalidOutput?: boolean;
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly normalize?: ModelOutputSpec["normalize"];
   readonly formatSchemaError?: ModelOutputSpec["formatSchemaError"];
@@ -665,6 +680,7 @@ interface CallRequest {
   readonly files?: readonly ModelInvokeFile[];
   readonly sessionKey?: string;
   readonly expectedSessionInstanceId?: string;
+  readonly warmup?: boolean;
   readonly runOperationId?: string;
   readonly onDelta?: (delta: string) => void;
 }
@@ -803,7 +819,9 @@ function decodeFiles(
  * coalesce or reuse cached answers so each caller receives its own live token
  * stream and session instance state. */
 function canCoalesceCall(call: CallRequest): boolean {
-  if (call.onDelta !== undefined) return false;
+  if (call.onDelta !== undefined || call.kind === "voice_live_summary") {
+    return false;
+  }
   if (
     modelCallPolicies[call.kind].interactive &&
     (call.sessionKey !== undefined ||
@@ -830,10 +848,12 @@ function callId(call: CallRequest): string {
       ...(call.expectedSessionInstanceId
         ? [call.expectedSessionInstanceId]
         : []),
+      ...(call.warmup ? [true] : []),
       (call.files ?? []).map((file) => [
         file.path,
         sha256Hex(file.content_base64),
       ]),
+      ...(call.retryInvalidOutput === false ? [false] : []),
     ]),
   );
   return sha256Hex(JSON.stringify([call.target, call.key, content]));
@@ -1610,6 +1630,7 @@ async function invokeAttempt(
   readonly sessionInstanceId?: string;
   readonly heterogeneous?: boolean;
   readonly runtimeType?: ModelInvoke["runtime_type"];
+  readonly contextWindow?: number;
 }> {
   const { call } = entry;
   const signal = entry.controller.signal;
@@ -1910,6 +1931,7 @@ async function invokeAttempt(
         agentId: placement.agentId,
         runtimeType,
         ...(wireModel ? { model: wireModel } : {}),
+        ...(call.warmup ? { warmup: true } : {}),
         mode: call.mode,
         reasoningEffort: resolvedReasoningEffort,
         ...(effectiveTemperature !== undefined
@@ -2080,7 +2102,7 @@ async function invokeAttempt(
       (outcome.outcome === "timed_out" || outcome.outcome === "failed") &&
       runtimeType === "pi" &&
       managedPiModelSource(targetModel?.id ?? wireModel) === "local";
-    const failure = outcomeFailure(outcome);
+    const failure = outcomeFailure(outcome, attempt === 1);
     const isAuthFailure =
       failure?.runtimeOutcome === "auth_required" ||
       failure?.failureCode === "auth_required";
@@ -2248,6 +2270,11 @@ async function invokeAttempt(
       text,
       model,
       files: outcome.workspace_files ?? [],
+      ...(targetModel?.contextWindow !== undefined &&
+      Number.isSafeInteger(targetModel.contextWindow) &&
+      targetModel.contextWindow > 0
+        ? { contextWindow: targetModel.contextWindow }
+        : {}),
       statefulSession,
       ...(sessionInstanceId ? { sessionInstanceId } : {}),
       ...(effectiveHeterogeneous !== undefined
@@ -2296,7 +2323,13 @@ async function executeCall(
     return cached;
   }
   const signal = entry.controller.signal;
-  const { attempts } = modelCallPolicies[call.kind];
+  const { attempts, chainOutputAttempts } = modelCallPolicies[call.kind];
+  const outputAttempts =
+    call.retryInvalidOutput === false
+      ? 1
+      : entry.chain && call.mode === "structured"
+        ? (chainOutputAttempts ?? attempts)
+        : attempts;
   let input = call.input;
   let emittedDelta = false;
   let yieldCount = 0;
@@ -2320,6 +2353,7 @@ async function executeCall(
         sessionInstanceId,
         heterogeneous,
         runtimeType,
+        contextWindow,
       } = await invokeAttempt(
         state,
         entry,
@@ -2339,9 +2373,16 @@ async function executeCall(
           ...(statefulSession ? { statefulSession: true } : {}),
           ...(sessionInstanceId ? { sessionInstanceId } : {}),
           ...routingMeta,
+          ...(contextWindow ? { contextWindow } : {}),
         };
       if (call.mode === "workspace")
-        return { model, output: files, ...routingMeta };
+        return {
+          model,
+          output: files,
+          ...routingMeta,
+          ...(contextWindow ? { contextWindow } : {}),
+        };
+
       const answer = unfence(text);
       const { problem, output } = await rejection(call, answer);
       if (problem === undefined)
@@ -2351,8 +2392,9 @@ async function executeCall(
           ...(statefulSession ? { statefulSession: true } : {}),
           ...(sessionInstanceId ? { sessionInstanceId } : {}),
           ...routingMeta,
+          ...(contextWindow ? { contextWindow } : {}),
         };
-      if (attempt >= attempts)
+      if (attempt >= outputAttempts)
         throw new ModelCallError(
           "invalid_output",
           `Model output for ${call.schemaName} was rejected: ${problem}`,
@@ -2378,7 +2420,7 @@ async function executeCall(
       if (
         error.rateLimited ||
         !retryableKinds.has(error.kind) ||
-        attempt >= attempts
+        attempt >= (error.kind === "invalid_output" ? outputAttempts : attempts)
       )
         throw error;
       attempt += 1;
@@ -2463,7 +2505,7 @@ function reportBackgroundOutcome(
     !report ||
     entry.overridden ||
     !placement?.agentActorId ||
-    modelCallPolicies[call.kind].interactive
+    !shouldReportBackgroundOutcome(call.kind)
   )
     return;
   let failure: BackgroundFailureReason | undefined;
@@ -2511,6 +2553,7 @@ function backgroundFailureReason(
     case "pending":
     case "yielded":
     case "session_stale":
+    case "warmup_skipped":
       return undefined;
   }
 }
@@ -2541,7 +2584,9 @@ async function requestCall(
     if (
       entry.waiters === 0 &&
       state.entries.get(id) === entry &&
-      (entry.chain || modelCallPolicies[entry.call.kind].interactive)
+      (entry.chain ||
+        !coalesce ||
+        modelCallPolicies[entry.call.kind].interactive)
     )
       entry.controller.abort(
         new ModelCallError("failed", "Nobody waits for the model call"),
@@ -2554,6 +2599,7 @@ function callRequest(
     ModelPrompt & {
       readonly kind: ModelCallKind;
       readonly runOperationId?: string;
+      readonly warmup?: boolean;
       readonly budget?: ModelRunBudget;
     },
   key: string,
@@ -2596,6 +2642,7 @@ function callRequest(
     ...(extra.expectedSessionInstanceId
       ? { expectedSessionInstanceId: extra.expectedSessionInstanceId }
       : {}),
+    ...(request.warmup ? { warmup: true } : {}),
     ...(request.runOperationId
       ? { runOperationId: request.runOperationId }
       : {}),
@@ -2625,6 +2672,7 @@ function withRoutingMetadata<T>(
 ): ModelCallResult<T> {
   return {
     ...base,
+    ...(settled.contextWindow ? { contextWindow: settled.contextWindow } : {}),
     ...(settled.heterogeneous !== undefined
       ? { heterogeneous: settled.heterogeneous }
       : {}),
@@ -2970,7 +3018,10 @@ async function runModelChain<T>(
       call: async ({ step: name, ...call }) =>
         answer.structured(
           await step(
-            (key) => structuredCall({ ...call, ...inChain, key }),
+            (key) => ({
+              ...structuredCall({ ...call, ...inChain, key }),
+              retryInvalidOutput: call.retryInvalidOutput,
+            }),
             name,
           ),
         ),
@@ -3020,12 +3071,28 @@ function closeModelCall(state: ModelCallState): void {
 function outcomeFailure(
   outcome: Pick<
     ModelInvoked,
-    "outcome" | "reason" | "text" | "session_mismatch" | "failure_code"
+    | "outcome"
+    | "reason"
+    | "text"
+    | "session_mismatch"
+    | "failure_code"
+    | "stateful_session"
+    | "session_instance_id"
   >,
+  preserveStatefulSession = false,
 ): ModelCallError | undefined {
   const classified = classifyModelInvokeFailure(outcome);
   if (!classified) return undefined;
+  const retained =
+    preserveStatefulSession &&
+    outcome.outcome === "failed" &&
+    classified.kind === "failed" &&
+    outcome.stateful_session === true;
   return new ModelCallError(classified.kind, classified.message, {
+    ...(retained ? { statefulSession: true } : {}),
+    ...(retained && outcome.session_instance_id
+      ? { sessionInstanceId: outcome.session_instance_id }
+      : {}),
     ...(classified.output !== undefined ? { output: classified.output } : {}),
     ...(classified.runtimeOutcome !== undefined
       ? { runtimeOutcome: classified.runtimeOutcome }

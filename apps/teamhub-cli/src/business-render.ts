@@ -336,15 +336,32 @@ export function renderBusinessResult(command: string, result: Json): string {
   if (command === "tracking-items list")
     return list(
       "tracking item",
-      result.items as Json[],
+      (result.items as Json[]).map((item) => ({
+        ...item,
+        due: item.due_at ?? item.due_text,
+        notified: (item.notified_message_ids as string[] | undefined)?.join(
+          ", ",
+        ),
+        routines:
+          ((item.routines ?? []) as Json[])
+            .map(
+              (routine) =>
+                `${String(routine.routine_id)} (${String(routine.purpose)})`,
+            )
+            .join(", ") || undefined,
+      })),
       [
         ["ID", "id"],
+        ["REVISION", "revision"],
+        ["STATUS", "status"],
         ["KIND", "kind"],
-        ["DUE", "due_at"],
+        ["DUE", "due"],
         ["CONTENT", "content"],
-        ["SESSION", "session_path"],
+        ["SOURCE", "source_ref"],
+        ["ROUTINES", "routines"],
+        ["NOTIFIED MESSAGE IDS", "notified"],
       ],
-      undefined,
+      result.next_cursor || undefined,
     );
   if (
     command === "tracking-items add" ||
@@ -601,11 +618,23 @@ export function renderBusinessResult(command: string, result: Json): string {
       )
       .join("\n")}`;
   if (command === "personal-profile show") {
+    const language = result.output_language
+      ? `Output language: ${singleLine(result.output_language)}\n`
+      : "";
     const current = result.current as Json | null;
     if (current === null)
-      return "No Personal Profile yet. Write one with teamhub personal-profile write (omit --base-revision).";
+      return (
+        language +
+        "No Personal Profile yet. Write one with teamhub personal-profile write (omit --base-revision)."
+      );
     return [
-      `Revision: ${singleLine(current.revision_id)}`,
+      `${language}Revision: ${singleLine(current.revision_id)}`,
+      ...(current.language
+        ? [`Revision language: ${singleLine(current.language)}`]
+        : []),
+      ...(current.translate_on_update === true
+        ? ["Translate the entire Profile on the next substantive update."]
+        : []),
       `Created at: ${singleLine(current.created_at)}`,
       `Source apps: ${Array.isArray(current.source_apps) ? current.source_apps.join(", ") || "none" : "unknown"}`,
       "Profile (edit this JSON and write the complete document back):",

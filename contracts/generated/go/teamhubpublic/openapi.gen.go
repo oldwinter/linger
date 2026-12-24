@@ -4883,6 +4883,24 @@ func (e GenerateLivePanelRequestTemplateKind) Valid() bool {
 	}
 }
 
+// Defines values for GenerationLanguageRequestLanguage.
+const (
+	En   GenerationLanguageRequestLanguage = "en"
+	ZhCN GenerationLanguageRequestLanguage = "zh-CN"
+)
+
+// Valid indicates whether the value is a known member of the GenerationLanguageRequestLanguage enum.
+func (e GenerationLanguageRequestLanguage) Valid() bool {
+	switch e {
+	case En:
+		return true
+	case ZhCN:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GoogleAuthMode.
 const (
 	GoogleAuthModeComposio    GoogleAuthMode = "composio"
@@ -5711,6 +5729,24 @@ func (e JuryVoteStance) Valid() bool {
 	case JuryVoteStanceOppose:
 		return true
 	case JuryVoteStanceSupport:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LibraryDocumentSelectionView.
+const (
+	LibraryDocumentSelectionViewOwned  LibraryDocumentSelectionView = "owned"
+	LibraryDocumentSelectionViewShared LibraryDocumentSelectionView = "shared"
+)
+
+// Valid indicates whether the value is a known member of the LibraryDocumentSelectionView enum.
+func (e LibraryDocumentSelectionView) Valid() bool {
+	switch e {
+	case LibraryDocumentSelectionViewOwned:
+		return true
+	case LibraryDocumentSelectionViewShared:
 		return true
 	default:
 		return false
@@ -8150,6 +8186,27 @@ func (e LocalModelStorageFileRole) Valid() bool {
 	case LocalModelStorageFileRoleOther:
 		return true
 	case LocalModelStorageFileRoleWeights:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalModelVramPoolKind.
+const (
+	LocalModelVramPoolKindGpu   LocalModelVramPoolKind = "gpu"
+	LocalModelVramPoolKindMetal LocalModelVramPoolKind = "metal"
+	LocalModelVramPoolKindUma   LocalModelVramPoolKind = "uma"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelVramPoolKind enum.
+func (e LocalModelVramPoolKind) Valid() bool {
+	switch e {
+	case LocalModelVramPoolKindGpu:
+		return true
+	case LocalModelVramPoolKindMetal:
+		return true
+	case LocalModelVramPoolKindUma:
 		return true
 	default:
 		return false
@@ -16942,25 +16999,25 @@ func (e WrappedPeriod) Valid() bool {
 
 // Defines values for ListLibraryDocumentsParamsView.
 const (
-	Owned     ListLibraryDocumentsParamsView = "owned"
-	Recent    ListLibraryDocumentsParamsView = "recent"
-	Shareable ListLibraryDocumentsParamsView = "shareable"
-	Shared    ListLibraryDocumentsParamsView = "shared"
-	Unfiled   ListLibraryDocumentsParamsView = "unfiled"
+	ListLibraryDocumentsParamsViewOwned     ListLibraryDocumentsParamsView = "owned"
+	ListLibraryDocumentsParamsViewRecent    ListLibraryDocumentsParamsView = "recent"
+	ListLibraryDocumentsParamsViewShareable ListLibraryDocumentsParamsView = "shareable"
+	ListLibraryDocumentsParamsViewShared    ListLibraryDocumentsParamsView = "shared"
+	ListLibraryDocumentsParamsViewUnfiled   ListLibraryDocumentsParamsView = "unfiled"
 )
 
 // Valid indicates whether the value is a known member of the ListLibraryDocumentsParamsView enum.
 func (e ListLibraryDocumentsParamsView) Valid() bool {
 	switch e {
-	case Owned:
+	case ListLibraryDocumentsParamsViewOwned:
 		return true
-	case Recent:
+	case ListLibraryDocumentsParamsViewRecent:
 		return true
-	case Shareable:
+	case ListLibraryDocumentsParamsViewShareable:
 		return true
-	case Shared:
+	case ListLibraryDocumentsParamsViewShared:
 		return true
-	case Unfiled:
+	case ListLibraryDocumentsParamsViewUnfiled:
 		return true
 	default:
 		return false
@@ -23766,6 +23823,17 @@ type GenerateLivePanelRequest struct {
 // GenerateLivePanelRequestTemplateKind defines model for GenerateLivePanelRequest.TemplateKind.
 type GenerateLivePanelRequestTemplateKind string
 
+// GenerationLanguageRequest defines model for GenerationLanguageRequest.
+type GenerationLanguageRequest struct {
+	Language GenerationLanguageRequestLanguage `json:"language"`
+
+	// OnlyIfUnset Restore a device's saved choice only if the Account has none.
+	OnlyIfUnset *bool `json:"only_if_unset,omitempty"`
+}
+
+// GenerationLanguageRequestLanguage defines model for GenerationLanguageRequest.Language.
+type GenerationLanguageRequestLanguage string
+
 // GitHubRepository defines model for GitHubRepository.
 type GitHubRepository struct {
 	DefaultBranch string `json:"default_branch"`
@@ -25211,6 +25279,24 @@ type LatestMessageSummary struct {
 	// RoomSeq Monotonically increasing sequence allocated within one Room.
 	RoomSeq RoomSeq `json:"room_seq"`
 }
+
+// LibraryDocumentMoveRequest defines model for LibraryDocumentMoveRequest.
+type LibraryDocumentMoveRequest struct {
+	Destination SharedDocumentMoveRequest `json:"destination"`
+	Selection   LibraryDocumentSelection  `json:"selection"`
+}
+
+// LibraryDocumentSelection defines model for LibraryDocumentSelection.
+type LibraryDocumentSelection struct {
+	DocumentIds []Id `json:"document_ids"`
+
+	// SourceFolderId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceFolderId *Id                          `json:"source_folder_id,omitempty"`
+	View           LibraryDocumentSelectionView `json:"view"`
+}
+
+// LibraryDocumentSelectionView defines model for LibraryDocumentSelection.View.
+type LibraryDocumentSelectionView string
 
 // LibraryTrashDocument defines model for LibraryTrashDocument.
 type LibraryTrashDocument struct {
@@ -27598,6 +27684,14 @@ type LocalModelId = string
 // LocalModelKvQuant Symmetric KV-cache quantization of a model posture; omitted when asymmetric or unknown.
 type LocalModelKvQuant string
 
+// LocalModelMetricPoint One point along a static sparkline. Attribution fields stay null/absent when a request came from system background work or cannot be uniquely bound to an Agent; TeamHub populates actor_id authoritatively from agent_id.
+type LocalModelMetricPoint struct {
+	ActorId   *string `json:"actor_id,omitempty"`
+	AgentId   *string `json:"agent_id,omitempty"`
+	AgentName *string `json:"agent_name,omitempty"`
+	Value     float32 `json:"value"`
+}
+
 // LocalModelNote defines model for LocalModelNote.
 type LocalModelNote struct {
 	Code LocalModelNoteCode `json:"code"`
@@ -27699,8 +27793,58 @@ type LocalModelQuantMethod string
 // LocalModelRecommendationReason One structured reason explaining a row's fit and strengths on this host.
 type LocalModelRecommendationReason string
 
+// LocalModelRequestMetrics Single-request static local inference metrics causally matched to one chat message. Strictly limited to the four core metrics plus token counts and model identity; never carries prompt, reply text, or TeamHub authority fields.
+type LocalModelRequestMetrics struct {
+	ContextFillPct    *int     `json:"context_fill_pct,omitempty"`
+	ContextUsedTokens *int64   `json:"context_used_tokens,omitempty"`
+	ContextWindow     *int64   `json:"context_window,omitempty"`
+	GenerationSpeed   *float32 `json:"generation_speed,omitempty"`
+	ModelId           string   `json:"model_id"`
+	ModelName         string   `json:"model_name"`
+	PrefillSpeed      *float32 `json:"prefill_speed,omitempty"`
+	PromptTokens      *int64   `json:"prompt_tokens,omitempty"`
+	ReadTokens        *int64   `json:"read_tokens,omitempty"`
+	TtftSeconds       *float32 `json:"ttft_seconds,omitempty"`
+}
+
+// LocalModelRequestMetricsView Public response for a chat message's on-demand single-request local model metrics popover.
+type LocalModelRequestMetricsView struct {
+	Available  bool      `json:"available"`
+	CapturedAt time.Time `json:"captured_at"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id `json:"computer_id"`
+
+	// Matched Single-request static local inference metrics causally matched to one chat message. Strictly limited to the four core metrics plus token counts and model identity; never carries prompt, reply text, or TeamHub authority fields.
+	Matched       *LocalModelRequestMetrics `json:"matched,omitempty"`
+	Online        bool                      `json:"online"`
+	ViewerIsOwner bool                      `json:"viewer_is_owner"`
+}
+
 // LocalModelState absent: not on disk. idle: on disk, holding no memory. loading reserves its memory before it finishes; loaded is registered with the local gateway and Pi.
 type LocalModelState string
+
+// LocalModelStaticMetrics Static recent-50-request performance summary and recent sparkline points for one installed local model.
+type LocalModelStaticMetrics struct {
+	AvgDecodeTokPerSec  *float32                `json:"avg_decode_tok_per_sec,omitempty"`
+	AvgPrefillTokPerSec *float32                `json:"avg_prefill_tok_per_sec,omitempty"`
+	AvgTtftSeconds      *float32                `json:"avg_ttft_seconds,omitempty"`
+	CatalogId           string                  `json:"catalog_id"`
+	DecodePoints        []LocalModelMetricPoint `json:"decode_points"`
+	DisplayName         string                  `json:"display_name"`
+	Id                  string                  `json:"id"`
+	PiModel             *string                 `json:"pi_model,omitempty"`
+	PrefillPoints       []LocalModelMetricPoint `json:"prefill_points"`
+	SampleCount         int                     `json:"sample_count"`
+	TotalRamGb          *float32                `json:"total_ram_gb,omitempty"`
+	TtftPoints          []LocalModelMetricPoint `json:"ttft_points"`
+	VramGb              *float32                `json:"vram_gb,omitempty"`
+	VramLimitGb         *float32                `json:"vram_limit_gb,omitempty"`
+	VramPct             *int                    `json:"vram_pct,omitempty"`
+
+	// VramPoolKind Which memory pool bounds static VRAM utilization on the Computer: dedicated GPU VRAM (gpu), Apple Silicon Metal working-set cap (metal), or system/unified RAM fallback (uma).
+	VramPoolKind *LocalModelVramPoolKind `json:"vram_pool_kind,omitempty"`
+}
 
 // LocalModelStorage On-disk storage location and files for a model on the Computer. Present only for non-absent models when reported by localmodels and service_features declares local_models_storage; omitted for non-owners in the public view.
 type LocalModelStorage struct {
@@ -27755,6 +27899,9 @@ type LocalModelView struct {
 	// UsedBy Active Agents placed on this Computer with runtime pi whose runtime model is this model's gateway model.
 	UsedBy []LocalModelUser `json:"used_by"`
 }
+
+// LocalModelVramPoolKind Which memory pool bounds static VRAM utilization on the Computer: dedicated GPU VRAM (gpu), Apple Silicon Metal working-set cap (metal), or system/unified RAM fallback (uma).
+type LocalModelVramPoolKind string
 
 // LocalModelsComputer defines model for LocalModelsComputer.
 type LocalModelsComputer struct {
@@ -27980,6 +28127,18 @@ type LocalModelsRefreshAccepted struct {
 
 // LocalModelsRefreshAcceptedAction defines model for LocalModelsRefreshAccepted.Action.
 type LocalModelsRefreshAcceptedAction string
+
+// LocalModelsStaticMetricsView Public response for Settings -> Models static per-model performance metrics. Strictly on-demand (0 Hz) and owner-scoped.
+type LocalModelsStaticMetricsView struct {
+	Available  bool      `json:"available"`
+	CapturedAt time.Time `json:"captured_at"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId    Id                        `json:"computer_id"`
+	Models        []LocalModelStaticMetrics `json:"models"`
+	Online        bool                      `json:"online"`
+	ViewerIsOwner bool                      `json:"viewer_is_owner"`
+}
 
 // LocalModelsView One Computer's model library as last reported. Only the Computer owner can act (viewer_is_owner); other Tenant members who can see the Computer read it.
 type LocalModelsView struct {
@@ -30529,6 +30688,9 @@ type PersonalProfileRevision struct {
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
+
+	// Language BCP 47 language of this revision's prose. Absent for untagged revisions.
+	Language *string `json:"language,omitempty"`
 
 	// Markdown The Markdown TeamHub rendered from profile.
 	Markdown string `json:"markdown"`
@@ -38234,6 +38396,12 @@ type ListDocumentHistoryParams struct {
 	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// OpenDocumentParams defines parameters for OpenDocument.
+type OpenDocumentParams struct {
+	// Background Skip Recent for session renewals and panels whose explicit opens are recorded separately.
+	Background *bool `form:"background,omitempty" json:"background,omitempty"`
+}
+
 // ListDocumentVersionsParams defines parameters for ListDocumentVersions.
 type ListDocumentVersionsParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -38780,6 +38948,16 @@ type SearchLocalModelsHubParamsFormat string
 // SearchLocalModelsHubParamsModality defines parameters for SearchLocalModelsHub.
 type SearchLocalModelsHubParamsModality string
 
+// GetLocalComputerModelRequestMetricsParams defines parameters for GetLocalComputerModelRequestMetrics.
+type GetLocalComputerModelRequestMetricsParams struct {
+	RoomId             string  `form:"room_id" json:"room_id"`
+	MessageCreatedAtMs int64   `form:"message_created_at_ms" json:"message_created_at_ms"`
+	AgentId            *string `form:"agent_id,omitempty" json:"agent_id,omitempty"`
+	AgentActorId       *string `form:"agent_actor_id,omitempty" json:"agent_actor_id,omitempty"`
+	AgentName          *string `form:"agent_name,omitempty" json:"agent_name,omitempty"`
+	ModelLabel         *string `form:"model_label,omitempty" json:"model_label,omitempty"`
+}
+
 // ImportLocalSkillParams defines parameters for ImportLocalSkill.
 type ImportLocalSkillParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -39283,6 +39461,9 @@ type ReceiveInboundWebhookJSONRequestBody ReceiveInboundWebhookJSONBody
 
 // ChangeEmailJSONRequestBody defines body for ChangeEmail for application/json ContentType.
 type ChangeEmailJSONRequestBody = EmailChangeRequest
+
+// SetAccountGenerationLanguageJSONRequestBody defines body for SetAccountGenerationLanguage for application/json ContentType.
+type SetAccountGenerationLanguageJSONRequestBody = GenerationLanguageRequest
 
 // ChangePasswordJSONRequestBody defines body for ChangePassword for application/json ContentType.
 type ChangePasswordJSONRequestBody = PasswordChangeRequest
@@ -39913,6 +40094,12 @@ type CreateTenantMyDocumentFolderJSONRequestBody = DocumentFolderCreateRequest
 
 // UpdateTenantMyDocumentPlacementJSONRequestBody defines body for UpdateTenantMyDocumentPlacement for application/json ContentType.
 type UpdateTenantMyDocumentPlacementJSONRequestBody = DocumentPlacementUpdateRequest
+
+// MoveLibraryDocumentsJSONRequestBody defines body for MoveLibraryDocuments for application/json ContentType.
+type MoveLibraryDocumentsJSONRequestBody = LibraryDocumentMoveRequest
+
+// TrashLibraryDocumentsJSONRequestBody defines body for TrashLibraryDocuments for application/json ContentType.
+type TrashLibraryDocumentsJSONRequestBody = LibraryDocumentSelection
 
 // PutTodayPocketNoteJSONRequestBody defines body for PutTodayPocketNote for application/json ContentType.
 type PutTodayPocketNoteJSONRequestBody = PocketNoteUpdateRequest

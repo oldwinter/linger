@@ -179,10 +179,10 @@ func TestOversizedResponsesFailClosed(t *testing.T) {
 }
 
 func TestRetryAfterAndBraveQuotaClampOverflow(t *testing.T) {
-	if got := retryAfter(http.Header{"Retry-After": {"9223372036854775807"}}); got != maxRetryAfterSeconds*time.Second {
+	if got := retryAfter(http.Header{"Retry-After": {"9223372036854775807"}}, time.Now()); got != maxRetryAfterSeconds*time.Second {
 		t.Fatalf("huge Retry-After = %v, want %v", got, maxRetryAfterSeconds*time.Second)
 	}
-	if got := retryAfter(http.Header{"Retry-After": {"-5"}}); got != 0 {
+	if got := retryAfter(http.Header{"Retry-After": {"-5"}}, time.Now()); got != 0 {
 		t.Fatalf("negative Retry-After = %v, want 0", got)
 	}
 

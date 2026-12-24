@@ -44,6 +44,7 @@ func makeTinyWav(sampleRate uint32, pcmBytes int) []byte {
 }
 
 func TestTtsLibraryGracefulUnsupportedWhenSubcommandMissing(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	oldStatus := status()
 	oldStatus["tool_version"] = "0.1.0.dev65"
@@ -91,6 +92,7 @@ func TestTtsLibraryGracefulUnsupportedWhenSubcommandMissing(t *testing.T) {
 }
 
 func TestTtsLibraryNewerKitFailureReportsToolFailed(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	newStatus := status()
 	newStatus["tool_version"] = "0.1.0.dev70"
@@ -116,6 +118,7 @@ func TestTtsLibraryNewerKitFailureReportsToolFailed(t *testing.T) {
 }
 
 func TestTtsLibraryStatusActionsAndSynthesize(t *testing.T) {
+	t.Parallel()
 	keyFile := filepath.Join(t.TempDir(), "tts.key")
 	if err := os.WriteFile(keyFile, []byte("secret-tts-token\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -339,6 +342,7 @@ func TestTtsLibraryStatusActionsAndSynthesize(t *testing.T) {
 }
 
 func TestTtsLibraryLoadCoalescingSupersedeUnloadAndConcurrentSynthesize(t *testing.T) {
+	t.Parallel()
 	keyFile := filepath.Join(t.TempDir(), "tts.key")
 	if err := os.WriteFile(keyFile, []byte("secret-tts-token\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -498,6 +502,7 @@ func TestTtsLibraryLoadCoalescingSupersedeUnloadAndConcurrentSynthesize(t *testi
 }
 
 func TestTtsLibraryPopulatesAndCachesCatalogVoicesWhenStatusOmitsVoices(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("tts-status.json", map[string]any{
 		"schema":       ttsStatusSchema,
@@ -570,6 +575,7 @@ func TestTtsLibraryPopulatesAndCachesCatalogVoicesWhenStatusOmitsVoices(t *testi
 }
 
 func TestTtsLibrarySynthesizeStreamChunksAlignmentAndCancel(t *testing.T) {
+	t.Parallel()
 	keyFile := filepath.Join(t.TempDir(), "tts.key")
 	if err := os.WriteFile(keyFile, []byte("stream-token\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -712,6 +718,7 @@ func TestTtsLibrarySynthesizeStreamChunksAlignmentAndCancel(t *testing.T) {
 }
 
 func TestTtsStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *testing.T) {
+	t.Parallel()
 	statusDoc := func(modelState, runtimeState, activeModel string) map[string]any {
 		var activePtr any
 		if activeModel != "" {
@@ -761,6 +768,7 @@ func TestTtsStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *tes
 	}
 
 	t.Run("download tails JSONL progress with zero mid-flight status polls", func(t *testing.T) {
+		t.Parallel()
 		fake := newFakeTool(t)
 		fake.write("tts-status.json", statusDoc("absent", "stopped", ""))
 
@@ -862,6 +870,7 @@ func TestTtsStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *tes
 	})
 
 	t.Run("load tails JSONL progress with zero mid-flight status polls", func(t *testing.T) {
+		t.Parallel()
 		fake := newFakeTool(t)
 		fake.write("tts-status.json", statusDoc("idle", "standby", ""))
 
@@ -936,6 +945,7 @@ func TestTtsStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *tes
 	})
 
 	t.Run("throttled download progress coalesces rapid updates and closes cleanly with pending timer", func(t *testing.T) {
+		t.Parallel()
 		fake := newFakeTool(t)
 		fake.write("tts-status.json", statusDoc("absent", "stopped", ""))
 
@@ -1088,6 +1098,7 @@ func TestTtsStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *tes
 }
 
 func TestApplyTtsProgressScopesByAction(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
 	snap := wire.LocalTtsSnapshot{
 		Available: true,
@@ -1381,6 +1392,7 @@ func TestTtsSynthesizeAndStreamNeverLogInputOrInstructions(t *testing.T) {
 }
 
 func TestTtsDownloadMonotonicAcrossVerifyAndRefreshRace(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	const total uint64 = 683_000_000
 	statusDoc := func(modelState string, download map[string]any) map[string]any {
@@ -1777,6 +1789,7 @@ func TestMapTtsStatusForwardCompatRowIsolationAndContractBounds(t *testing.T) {
 }
 
 func TestMapTtsStatusDeduplicatesAndCapsAt64Models(t *testing.T) {
+	t.Parallel()
 	models := make([]map[string]any, 0, 72)
 	models = append(models, map[string]any{
 		"id": "dup-tts", "name": "First TTS", "engine": "sherpa-onnx",
@@ -1830,6 +1843,7 @@ func TestMapTtsStatusDeduplicatesAndCapsAt64Models(t *testing.T) {
 // when LINGER_RUNNER_WIRE_DAEMON_FIXTURE is set, writes wire envelopes for
 // TypeScript Ajv validation in apps/computer/tests/runner-wire-contract.test.ts.
 func TestLocalModelsAndTtsWireContractFixtures(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 
 	libPayload, err := json.Marshal(map[string]any{
@@ -2022,9 +2036,11 @@ func TestLocalModelsAndTtsWireContractFixtures(t *testing.T) {
 }
 
 func TestMapTtsStatusRejectsTotalRowDropAndAllowsEmptyCatalog(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 
 	t.Run("all_raw_rows_invalid_returns_error", func(t *testing.T) {
+		t.Parallel()
 		raw := `{
 			"schema": "localmodels.tts-status/v1",
 			"tool_version": "0.2.1",
@@ -2040,6 +2056,7 @@ func TestMapTtsStatusRejectsTotalRowDropAndAllowsEmptyCatalog(t *testing.T) {
 	})
 
 	t.Run("empty_raw_models_array_succeeds", func(t *testing.T) {
+		t.Parallel()
 		raw := `{
 			"schema": "localmodels.tts-status/v1",
 			"tool_version": "0.2.1",
@@ -2056,6 +2073,7 @@ func TestMapTtsStatusRejectsTotalRowDropAndAllowsEmptyCatalog(t *testing.T) {
 	})
 
 	t.Run("mixed_valid_and_invalid_rows_keeps_valid", func(t *testing.T) {
+		t.Parallel()
 		raw := `{
 			"schema": "localmodels.tts-status/v1",
 			"tool_version": "0.2.1",
@@ -2076,6 +2094,7 @@ func TestMapTtsStatusRejectsTotalRowDropAndAllowsEmptyCatalog(t *testing.T) {
 }
 
 func TestTtsLibraryPrunesAndClearsDownloadTrackerAcrossRedownload(t *testing.T) {
+	t.Parallel()
 	const modelID = "kokoro-82m"
 	const total uint64 = 683_000_000
 	now := time.Date(2026, 12, 12, 3, 0, 0, 0, time.UTC)

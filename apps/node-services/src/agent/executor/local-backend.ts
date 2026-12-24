@@ -366,7 +366,9 @@ async function resolveLocalBackendInstructionTier(options: {
       );
     }
   }
-  return instructionTierForContextWindow(model.contextWindow);
+  return instructionTierForContextWindow(model.contextWindow, {
+    modelId: model.runtimeModel ?? model.id,
+  });
 }
 
 async function activateLocalContextRuntime(

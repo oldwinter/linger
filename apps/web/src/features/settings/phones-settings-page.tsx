@@ -7,7 +7,10 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
-import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
+import {
+  desktopPlatform,
+  useDesktopLocalWorkspaceState,
+} from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
@@ -59,39 +62,42 @@ export function PhonesSettingsPage() {
   );
   const t = useT();
   if (companion) {
+    // In Electron on macOS, inactive tabs expose a writable AXValue that
+    // can crash the main process (electron/electron#56395). Ordinary buttons
+    // keep the current page stable even on a repeated AXPress.
+    const isMacDesktop = desktopPlatform() === "darwin";
     return (
       <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-6 pb-6">
         <div
           aria-label={t(settingsMessages.phones)}
           className="inline-flex w-fit items-center gap-1 rounded-xl border border-border bg-muted/40 p-1"
-          role="tablist"
+          role={isMacDesktop ? "group" : "tablist"}
         >
-          <button
-            aria-selected={desktopTab === "companion"}
-            className={
-              desktopTab === "companion"
-                ? "rounded-lg bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-xs"
-                : "rounded-lg px-3 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
-            }
-            onClick={() => setDesktopTab("companion")}
-            role="tab"
-            type="button"
-          >
-            {t(m.desktopTabLocal)}
-          </button>
-          <button
-            aria-selected={desktopTab === "relay"}
-            className={
-              desktopTab === "relay"
-                ? "rounded-lg bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-xs"
-                : "rounded-lg px-3 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
-            }
-            onClick={() => setDesktopTab("relay")}
-            role="tab"
-            type="button"
-          >
-            {t(m.desktopTabRemote)}
-          </button>
+          {(
+            [
+              ["companion", m.desktopTabLocal],
+              ["relay", m.desktopTabRemote],
+            ] as const
+          ).map(([id, label]) => {
+            const active = desktopTab === id;
+            return (
+              <button
+                aria-current={isMacDesktop && active ? "page" : undefined}
+                aria-selected={isMacDesktop ? undefined : active}
+                className={
+                  active
+                    ? "rounded-lg bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-xs"
+                    : "rounded-lg px-3 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
+                }
+                key={id}
+                onClick={() => setDesktopTab(id)}
+                role={isMacDesktop ? undefined : "tab"}
+                type="button"
+              >
+                {t(label)}
+              </button>
+            );
+          })}
         </div>
         {desktopTab === "companion" ? (
           <DesktopMobileCompanionSection bridge={companion} />

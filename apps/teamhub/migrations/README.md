@@ -77,6 +77,20 @@ whitelist function that uses the resulting schema.
 | 00926            | 01019        | openai_live_key                            |
 | 00927            | 01020        | web_access_cleanup_and_settings            |
 | 00930            | 01027        | command_replays_completed_rate_limit_index |
+| 00931            | 01036        | account_generation_language                |
+| 00932            | 01037        | personal_profile_revision_language         |
+| 00933            | 01038        | meeting_summary_inputs                     |
+| 00934            | 01039        | tracking_follow_up                         |
+| 00935            | 01040        | tracking_notifications                     |
+| 00936            | 01041        | background_run_retry_backoff               |
+
+Migration `01042` combines the fork steering, external-trigger and Routine
+folding checks from `01016` with the retry isolation added by `01041`.
+Rolling back `01042` restores the upstream inbox function. Rolling back
+`01041` also removes retry isolation and does not restore the fork rules.
+Keep inbox writes and workers stopped during either rollback. Reapply the
+forward migrations through `01042` and verify the steering, trust and retry
+guards before resuming them.
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

@@ -35,6 +35,16 @@ schemas:
           Requires the running first attempt with no cancellation, steers or existing reply.
           A prior visible reply yields duplicate_message even if the content differs.
           Part of the idempotent request identity. Omitted means false.
+      tracking_items:
+        type: array
+        items:
+          {
+            $ref: "./tracking-items.yaml#/components/schemas/TrackingItemVersion",
+          }
+        description: >-
+          Distinct open matters this Message actually reports in the owner's AnotherMe direct Room.
+          The send and the append to each item's notified_message_ids commit together.
+          A stale or unavailable item fails the entire send with tracking_item_conflict.
       continues:
         type: boolean
         description: >-

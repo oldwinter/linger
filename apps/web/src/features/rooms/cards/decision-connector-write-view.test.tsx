@@ -5,6 +5,7 @@ import {
   render,
   screen,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { resetThemeForTest, setThemePreference } from "@/app/theme";
@@ -64,17 +65,24 @@ describe("decision-connector-write-view HTML email preview theming", () => {
 
   it("honors documentElement data-theme='dark' immediately when expanding an EmailDecisionView", () => {
     document.documentElement.dataset.theme = "dark";
-    render(
-      <EmailDecisionView
-        account="alex@example.com"
-        message={{
-          body: "<p>Dark mode email preview</p>",
-          format: "html",
-          subject: "Launch checklist",
-          to: ["ops@example.com"],
-        }}
-      />,
-    );
+    function EmailPreview() {
+      const [open, setOpen] = useState(false);
+      return (
+        <EmailDecisionView
+          appKey="gmail"
+          open={open}
+          onOpenChange={setOpen}
+          account="alex@example.com"
+          message={{
+            body: "<p>Dark mode email preview</p>",
+            format: "html",
+            subject: "Launch checklist",
+            to: ["ops@example.com"],
+          }}
+        />
+      );
+    }
+    render(<EmailPreview />);
 
     fireEvent.click(screen.getByRole("button", { name: "Launch checklist" }));
     const iframe = screen.getByTitle("Message body");

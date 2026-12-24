@@ -647,3 +647,84 @@ func TestPiModelInvokeEnvironmentPreservesTrustedToolsNodePathOnly(t *testing.T)
 		t.Fatalf("untrusted or relative LINGER_TOOLS_NODE_PATH leaked: %q", got)
 	}
 }
+
+func TestPiUncodedBadRequest(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{`400 {"error":{"type":"invalid_request_error","message":"arbitrary"}}`, true},
+		{`400 {"error":{"type":"invalid_request_error","code":"model_not_found"}}`, false},
+		{`400 {"error":{"type":"context_length_exceeded"}}`, false},
+		{`413 {"error":{"type":"invalid_request_error"}}`, false},
+		{`{"error":{"type":"invalid_request_error"}}`, false},
+		{"400 request exceeds the context window", false},
+	} {
+		if got := piUncodedBadRequest(tc.raw); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestClassifyPiModelInvokeFailureStructuredSentinels(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		stopReason     string
+		internalReason string
+		wantReason     string
+	}{
+		{
+			name:           "length_internal_reason",
+			internalReason: "length",
+			stopReason:     "length",
+			wantReason:     "Pi background response truncated by token limit (stop_reason=length)",
+		},
+		{
+			name:           "no_assistant_internal_reason",
+			internalReason: "no_assistant",
+			wantReason:     "Pi background turn settled without an assistant response (no_assistant)",
+		},
+		{
+			name:           "unsettled_internal_reason",
+			internalReason: "unsettled",
+			wantReason:     "Pi background process exited before settling the turn (unsettled)",
+		},
+		{
+			name:           "unsettled_overrides_length_stop_reason",
+			internalReason: "unsettled",
+			stopReason:     "length",
+			wantReason:     "Pi background process exited before settling the turn (unsettled)",
+		},
+		{
+			name:       "length_stop_reason_fallback",
+			stopReason: "length",
+			wantReason: "Pi background response truncated by token limit (stop_reason=length)",
+		},
+		{
+			name:           "aborted_stop_reason",
+			stopReason:     "aborted",
+			internalReason: "aborted",
+			wantReason:     "Pi background turn was aborted (aborted)",
+		},
+		{
+			name:           "prompt_error_internal_reason",
+			internalReason: "prompt_error",
+			wantReason:     "Pi background prompt command failed (prompt_error)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyPiModelInvokeFailure(nil, native.Outcome{
+				Status:         "failed",
+				StopReason:     tc.stopReason,
+				InternalReason: tc.internalReason,
+				Error:          "raw secret https://secret.example/v1 Bearer sk-secret-value",
+			})
+			if got.Outcome != ModelInvokeFailed || got.Reason != tc.wantReason {
+				t.Fatalf("got = %+v, want outcome=%q reason=%q", got, ModelInvokeFailed, tc.wantReason)
+			}
+			if strings.Contains(got.Reason, "secret.example") || strings.Contains(got.Reason, "sk-secret") {
+				t.Fatalf("reason leaked sensitive raw error: %q", got.Reason)
+			}
+		})
+	}
+}

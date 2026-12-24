@@ -13,6 +13,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentsendmessage"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 )
 
 // commitAgentMessage stages transport bytes without publishing business state;
@@ -51,6 +52,7 @@ func (a *App) commitAgentMessage(c *gin.Context) {
 		CardKind        string                             `json:"card_kind,omitempty"`
 		Segments        []agentsendmessage.PreparedSegment `json:"segments"`
 		Uploads         []agentsendmessage.PreparedUpload  `json:"uploads"`
+		TrackingItems   []reminder.TrackingVersion         `json:"tracking_items,omitempty"`
 	}
 	var requiredFields map[string]json.RawMessage
 	// Malformed metadata leaves requiredFields nil and is rejected by the checks just below.
@@ -63,7 +65,12 @@ func (a *App) commitAgentMessage(c *gin.Context) {
 		a.writeInvalidAgentSendMessage(c)
 		return
 	}
-	input := agentsendmessage.Input{SourceInboxIDs: []string{}, InvocationID: envelope.InvocationID, InboxID: envelope.InboxID, SourceMessageID: envelope.SourceMessageID, Continues: envelope.Continues, IfUnanswered: envelope.IfUnanswered, CardTitle: envelope.CardTitle, CardKind: envelope.CardKind, Atomic: &agentsendmessage.AtomicInput{Segments: envelope.Segments, Uploads: envelope.Uploads}}
+	input := agentsendmessage.Input{
+		SourceInboxIDs: []string{}, InvocationID: envelope.InvocationID, InboxID: envelope.InboxID,
+		SourceMessageID: envelope.SourceMessageID, Continues: envelope.Continues, IfUnanswered: envelope.IfUnanswered,
+		CardTitle: envelope.CardTitle, CardKind: envelope.CardKind,
+		Atomic: &agentsendmessage.AtomicInput{Segments: envelope.Segments, Uploads: envelope.Uploads, TrackingItems: envelope.TrackingItems},
+	}
 	if agentsendmessage.ValidateAtomicInput(input) != nil {
 		a.writeInvalidAgentSendMessage(c)
 		return
@@ -129,6 +136,8 @@ func (a *App) writeAgentMessageCommitError(c *gin.Context, err error) bool {
 	// Resource publication retains the existing file-domain errors even though
 	// its transaction is now committed with the message.
 	switch {
+	case errors.Is(err, reminder.ErrTrackingConflict):
+		return a.trackingError(c, err)
 	case errors.Is(err, document.ErrAgentTreePathConflict),
 		errors.Is(err, document.ErrVersionConflict), errors.Is(err, document.ErrIdempotencyConflict),
 		errors.Is(err, document.ErrInvalidInput), errors.Is(err, document.ErrNotFound), errors.Is(err, document.ErrConflict),

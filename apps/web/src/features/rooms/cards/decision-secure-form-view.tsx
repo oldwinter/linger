@@ -20,9 +20,14 @@ import {
 } from "@/features/credential-vault/desktop-bridge";
 import { useT } from "@/i18n/use-translation";
 
-import { CardActions, CardError } from "./approval-card-parts";
 import { decisionCardHeading } from "./card-prompts";
-import { CardBox, CardDone, type ReceiptTone } from "./card-shell";
+import {
+  CardActions,
+  CardError,
+  CardBox,
+  CardDone,
+  type ReceiptTone,
+} from "./card-shell";
 import type {
   DecisionMessageCard,
   RoomCardDecision,

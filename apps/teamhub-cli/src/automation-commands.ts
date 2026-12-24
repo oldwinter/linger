@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import { teamHubData } from "./http-client.js";
 import type {
   CommandArguments,
@@ -19,6 +20,7 @@ import {
   conflictingFlags,
   echo,
   inputIssue,
+  type InputIssue,
   invalidFlag,
   invalidInput,
   missingFlag,
@@ -83,6 +85,51 @@ const primaryScheduleFlags = [
   "--wait-run",
   "--on",
 ] as const;
+
+function isScheduleIssuePath(path: string): boolean {
+  return (
+    path === "schedule" ||
+    path.startsWith("schedule.") ||
+    path === "--schedule" ||
+    path.startsWith("--schedule.")
+  );
+}
+function enrichRoutineScheduleError(
+  error: unknown,
+  scheduleInput: unknown,
+  usedScheduleJson: boolean,
+): never {
+  if (
+    usedScheduleJson &&
+    error instanceof CliError &&
+    error.code === "invalid_input"
+  ) {
+    const rawIssues = Array.isArray(error.details.issues)
+      ? error.details.issues
+      : [];
+    const scheduleIssues = rawIssues.filter(
+      (issue): issue is InputIssue =>
+        isRecord(issue) &&
+        typeof issue.path === "string" &&
+        isScheduleIssuePath(issue.path),
+    );
+    if (scheduleIssues.length > 0) {
+      const isOnceSchedule =
+        (isRecord(scheduleInput) && scheduleInput.kind === "once") ||
+        scheduleIssues.some((issue) => issue.path.endsWith(".run_at"));
+      const hint = isOnceSchedule
+        ? `For a one-shot Routine, prefer --at <RFC3339> (for example --at 2026-10-22T08:00:00+08:00) or --schedule '{"kind":"once","run_at":"2026-10-22T08:00:00+08:00"}' (use "run_at", not "time").`
+        : "Prefer --at <RFC3339>, --daily HH:MM --timezone <IANA>, --weekly HH:MM --weekday <day> --timezone <IANA>, or --every-minutes <10-10080>.";
+      throw new CliError(
+        error.code,
+        `${error.message} ${hint}`,
+        error.details,
+        error.origin,
+      );
+    }
+  }
+  throw error;
+}
 
 const scheduleFlags = [
   ...primaryScheduleFlags,
@@ -787,10 +834,6 @@ export function createAutomationCommandDefinitions(
                 "--target-agent-id": flag(
                   `Optional active General Agent Actor ID owned by your Sponsor; provisions this ${noun} in that Agent's Direct Room mentioning it.`,
                 ),
-                ...jsonOptions(
-                  "schedule",
-                  "Complete daily, weekly, every_n_minutes, once, cron, rrule, once_wait, or event_listener schedule JSON.",
-                ),
                 "--on": flag(
                   'Persistent event listener rule: "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]"; repeat up to 8 rules (OR).',
                   true,
@@ -815,6 +858,10 @@ export function createAutomationCommandDefinitions(
                 ),
                 "--in": flag(
                   "Fire once after a relative duration (e.g. 30m, 2h, 1h30m, 2d); mutually exclusive with --at.",
+                ),
+                ...jsonOptions(
+                  "schedule",
+                  "Complete daily, weekly, every_n_minutes, once, cron, rrule, once_wait, or event_listener schedule JSON.",
                 ),
                 "--cron": flag(
                   'Standard 5-field cron expression ("minute hour dom month dow").',
@@ -1004,9 +1051,16 @@ export function createAutomationCommandDefinitions(
                     : []),
                 ],
               );
-            return {
-              input: await validate("create_routine", input),
-            };
+            try {
+              return { input: await validate("create_routine", input) };
+            } catch (error) {
+              enrichRoutineScheduleError(
+                error,
+                resolvedSchedule,
+                option(args, "--schedule") !== undefined ||
+                  option(args, "--schedule-file") !== undefined,
+              );
+            }
           }
           const input: Json =
             action === "list"
@@ -1034,7 +1088,16 @@ export function createAutomationCommandDefinitions(
           readOnly: action === "list",
           defaultTarget: "room-or-task",
           compatibilityAlias: isAlias,
-          ...(action === "create" ? { judgeFlags: ["--precheck"] } : {}),
+          ...(action === "create"
+            ? {
+                judgeFlags: ["--precheck"],
+                notes: [
+                  'One-shot reminder: teamhub routine create --name "Trip reminder" --content "..." --at 2026-10-22T08:00:00+08:00',
+                  'Daily schedule: teamhub routine create --name "Standup" --content "..." --daily 09:00 --timezone Asia/Shanghai',
+                  'With --schedule JSON, kind "once" requires "run_at" (RFC 3339 with offset), not "time".',
+                ],
+              }
+            : {}),
           ...(!isAlias && actionDiscovery[action]
             ? {
                 discoveryTags: actionDiscovery[action].tags,

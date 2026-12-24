@@ -12,6 +12,7 @@ import type { BundleUpdaterState } from "./bundle-updater.js";
 import type { ChangelogReader } from "./changelog.js";
 import { ConfigStore, type DesktopConfig } from "./config.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
+import type { SetupTelemetryHost } from "./setup-telemetry.js";
 import type { UpdateState } from "./updater.js";
 import { DESKTOP_ABOUT_EXTERNAL_URLS } from "./upstream-attribution.js";
 
@@ -64,6 +65,7 @@ const fixture = async (
     badge?: { setBadgeCount: (count: number) => boolean };
     tray?: { setUnreadCount: (count: number) => void };
     changelog?: ChangelogReader;
+    setupTelemetry?: SetupTelemetryHost;
     shellVersion?: string;
     systemLanguages?: () => readonly string[];
     mobileCompanion?: {
@@ -407,6 +409,9 @@ const fixture = async (
         piPrewarmer,
         ...(options.changelog ? { changelog: options.changelog } : {}),
         ...(options.aboutHost ? { aboutHost: options.aboutHost } : {}),
+        ...(options.setupTelemetry
+          ? { setupTelemetry: options.setupTelemetry }
+          : {}),
         imessage: withIMessage,
       }),
     ],
@@ -2496,6 +2501,45 @@ describe("DesktopIpcModule iMessage", () => {
     expect(f.send).toHaveBeenLastCalledWith(IPC.imessageStatusEvent, {
       enabled: true,
     });
+    await f.host.stop("quit");
+  });
+});
+
+describe("DesktopIpcModule setupTelemetry", () => {
+  it("records baseline on start and enforces same-origin main-frame and decision validation", async () => {
+    const setupTelemetry = {
+      recordBaselineIfMissing: vi.fn(async () => {}),
+      getState: vi.fn(async () => ({ eligible: true })),
+      respond: vi.fn(async () => {}),
+    };
+    const f = await fixture({}, { setupTelemetry });
+
+    expect(setupTelemetry.recordBaselineIfMissing).toHaveBeenCalledOnce();
+    expect(await f.invoke(IPC.setupTelemetryState, SERVER)).toEqual({
+      eligible: true,
+    });
+    await f.invoke(IPC.setupTelemetryRespond, SERVER, "share");
+    expect(setupTelemetry.respond).toHaveBeenCalledWith("share");
+    await f.invoke(IPC.setupTelemetryRespond, SERVER, "dismiss");
+    expect(setupTelemetry.respond).toHaveBeenCalledWith("dismiss");
+
+    expect(() =>
+      f.invoke(IPC.setupTelemetryState, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+    expect(() => f.invokeSubframe(IPC.setupTelemetryState, SERVER)).toThrow(
+      "Not allowed",
+    );
+    expect(() =>
+      f.invoke(IPC.setupTelemetryRespond, "https://evil.example.com", "share"),
+    ).toThrow("Not allowed");
+    expect(() =>
+      f.invokeSubframe(IPC.setupTelemetryRespond, SERVER, "share"),
+    ).toThrow("Not allowed");
+    expect(() =>
+      f.invoke(IPC.setupTelemetryRespond, SERVER, "invalid"),
+    ).toThrow();
+    expect(setupTelemetry.respond).toHaveBeenCalledTimes(2);
+
     await f.host.stop("quit");
   });
 });

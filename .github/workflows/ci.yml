@@ -30,6 +30,13 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base branch for changed-file checks
+        required: false
+        default: main
+        type: string
 
 permissions:
   contents: read
@@ -43,7 +50,7 @@ concurrency:
 env:
   # BASE reaches commitlint, the changed-file lints, the built-in Skill
   # immutability check and the doc-comment lint.
-  BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+  BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'workflow_dispatch' && format('origin/{0}', github.event.inputs.base || 'main') || github.event.before || github.sha }}
 
 jobs:
   changes:
@@ -1155,6 +1162,7 @@ jobs:
           # restrict NTFS workspace linking to root lint tooling + service-kit +
           # teamhub-cli instead of linking all 1,500+ monorepo packages.
           save-pnpm-verified: ${{ github.event_name == 'push' }}
+          cache-node-modules: false
           pnpm-filters: ". @linger/service-kit... @linger/teamhub-cli..."
       # Restore read-only from the Windows Go module and build caches that
       # computer_go_windows saves on main.

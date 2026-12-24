@@ -896,6 +896,16 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 	if err := requireTemplateAgentActive(ctx, queries, record); err != nil {
 		return Result{}, err
 	}
+	if record.TrackingItemID.Valid {
+		closed, err := queries.IsTrackingItemClosed(ctx, record.TrackingItemID.String)
+		if err != nil {
+			return Result{}, err
+		}
+		if closed {
+			return Result{}, ErrNotFound
+		}
+	}
+
 	now := s.currentTime()
 	issue, err := checkBoundSourceHealthTx(ctx, queries, record)
 	if err != nil {

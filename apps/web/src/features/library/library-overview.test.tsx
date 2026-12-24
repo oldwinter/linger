@@ -175,7 +175,7 @@ describe("Library Home", () => {
     ).toHaveAttribute("aria-current", "page");
   });
 
-  it("lists canonical recently updated Documents as page sketches", async () => {
+  it("lists canonical recently opened Documents as page sketches", async () => {
     const runtime = createDocumentTestRuntime();
 
     renderHome(runtime);

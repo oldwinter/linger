@@ -14,6 +14,9 @@ inputs:
   go-version-file:
     description: Path to the go.mod file whose Go toolchain version setup-go installs and caches.
     default: "apps/teamhub/go.mod"
+  cache-node-modules:
+    description: Restore and save the full workspace node_modules cache. Set false for filtered installs.
+    default: "true"
   save-node-modules:
     description: Save the installed node_modules and pnpm-verified caches on POSIX runners when no entry matched. Ignored for node_modules on Windows, where MSYS2 tar corrupts pnpm NTFS junctions. Only one job per OS passes true, so other jobs on that OS never upload the same tree.
     default: "false"
@@ -50,6 +53,8 @@ runs:
       shell: bash
       env:
         GO_VERSION_FILE: ${{ inputs.go-version-file }}
+        CACHE_NODE_MODULES: ${{ inputs.cache-node-modules }}
+        PNPM_FILTERS: ${{ inputs.pnpm-filters }}
       run: |
         echo "node=$(tr -d '[:space:]' <.node-version)" >>"$GITHUB_OUTPUT"
         # setup-go@v7 installs the go.mod `toolchain` directive first (falling
@@ -85,6 +90,11 @@ runs:
           pnpm_cache_dir="$HOME/.cache/pnpm"
         fi
         echo "pnpm-verified=$pnpm_cache_dir/lockfile-verified.jsonl" >>"$GITHUB_OUTPUT"
+        cleaned_filters=$(printf '%s' "${PNPM_FILTERS:-}" | tr -d '\r' | sed '/^[[:space:]]*$/d')
+        if [ -n "$cleaned_filters" ] && [ "${CACHE_NODE_MODULES:-true}" = true ]; then
+          echo "::error::pnpm-filters requires cache-node-modules: false"
+          exit 1
+        fi
     - id: node-toolcache
       uses: actions/cache/restore@v6
       if: inputs.node == 'true'
@@ -136,7 +146,7 @@ runs:
     # actions/setup-node and links node_modules natively instead.
     - id: node-modules
       uses: actions/cache/restore@v6
-      if: inputs.install == 'true' && runner.os != 'Windows' && inputs.pnpm-filters == ''
+      if: inputs.install == 'true' && inputs.cache-node-modules == 'true' && runner.os != 'Windows' && inputs.pnpm-filters == ''
       with:
         path: |
           node_modules
@@ -225,7 +235,7 @@ runs:
     # Saved before any check runs, so tool caches such as node_modules/.vite
     # never enter the entry. Never saved on Windows (see restore step above).
     - uses: actions/cache/save@v6
-      if: inputs.install == 'true' && runner.os != 'Windows' && inputs.pnpm-filters == '' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'
+      if: inputs.install == 'true' && inputs.cache-node-modules == 'true' && runner.os != 'Windows' && inputs.pnpm-filters == '' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'
       with:
         path: |
           node_modules

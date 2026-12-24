@@ -12,6 +12,7 @@ import { purgeMessageReplyTelemetry } from "@/features/rooms/chat/reply-telemetr
 import { clearReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
 import { stopReadAloud } from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { clearAllVoiceCallSummaries } from "@/features/rooms/chat/voice-mode/voice-call-summary-store";
+import { invalidateDocumentCopyChecks } from "@/features/rooms/documents/room-document-local-copies";
 import {
   clearLocalQueuedPromptsStorage,
   clearRoomDrafts,
@@ -30,6 +31,7 @@ export function clearLocalAuthenticatedStorage() {
   resetMeetingPlaybackSession();
   resetBotFmSession();
   clearAccountPreferenceKeys();
+  invalidateDocumentCopyChecks();
   clearRoomDrafts();
   clearGlobalSearchHistory();
   clearLastModelsComputer();

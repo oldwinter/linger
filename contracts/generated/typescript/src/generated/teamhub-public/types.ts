@@ -362,6 +362,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/account/generation-language": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /** Set the signed-in Account's language for future Personal Profile and Wiki generation. */
+    put: operations["setAccountGenerationLanguage"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/account/password": {
     parameters: {
       query?: never;
@@ -1600,6 +1617,52 @@ export interface paths {
      * @description Persists the owner preference on the Local Computer daemon and synchronizes VoiceSettings.use_gpu for local speech (ASR/TTS) and cross-platform ONNX/extension runtimes. Native Apple Silicon MLX media engines continue using Metal scheduling.
      */
     put: operations["setLocalComputerHardwareAccel"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/static-metrics": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read on-demand static local model performance averages and sparkline points.
+     * @description Reads static recent-50-request averages, attributed sparkline points, and host VRAM budget on demand (0 Hz, zero polling) for an owned online Local Computer. Non-owners and offline Computers receive an available=false view without error banners.
+     */
+    get: operations["getLocalComputerModelsStaticMetrics"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/request-metrics": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read single-request local model metrics causally matched to one chat message.
+     * @description On-demand lookup triggered when the Computer owner opens a chat message's local-model request metrics popover. Scoped strictly to the requested Room and causal window.
+     */
+    get: operations["getLocalComputerModelRequestMetrics"];
+    put?: never;
     post?: never;
     delete?: never;
     options?: never;
@@ -4926,7 +4989,10 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    /** List Documents visible to the current Human using a permission-safe smart view. */
+    /**
+     * List Documents visible to the current Human using a permission-safe smart view.
+     * @description Recent lists user-opened My pages and Shared with me Documents by last open, newest first. Metadata reads do not affect this order.
+     */
     get: operations["listLibraryDocuments"];
     put?: never;
     post?: never;
@@ -4947,6 +5013,50 @@ export interface paths {
     get: operations["searchLibraryDocuments"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/library/documents/move": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Move selected Documents within one personal or private shared tree atomically.
+     * @description All Documents must still be in the expected source folder. Choose exactly one destination folder or move_to_root.
+     */
+    post: operations["moveLibraryDocuments"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/library/documents/trash": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Trash all selected Documents across Rooms and shared locations atomically.
+     * @description Requires delete permission on every Document and an unchanged source folder. A stale selection changes nothing.
+     */
+    post: operations["trashLibraryDocuments"];
     delete?: never;
     options?: never;
     head?: never;
@@ -6446,6 +6556,25 @@ export interface paths {
     put?: never;
     /** Issue one opaque collaboration credential bound to the current Membership epoch. */
     post: operations["createRoomDocumentCollaborationCredential"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/documents/{documentId}/recent-open": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        documentId: components["parameters"]["DocumentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record a user opening a Library file in a panel without issuing a session. */
+    post: operations["recordDocumentRecentOpen"];
     delete?: never;
     options?: never;
     head?: never;
@@ -12321,6 +12450,12 @@ export interface components {
     UpdateMobileRelayNodeRequest: {
       enabled: boolean;
     };
+    GenerationLanguageRequest: {
+      /** @enum {string} */
+      language: "en" | "zh-CN";
+      /** @description Restore a device's saved choice only if the Account has none. */
+      only_if_unset?: boolean;
+    };
     PasswordChangeRequest: {
       current_password: string;
       /** @description 8-1024 UTF-8 bytes. TeamHub counts bytes; minLength and maxLength count characters, so they bound the byte rule only loosely. */
@@ -14809,6 +14944,74 @@ export interface components {
     /** @description Toggle local hardware acceleration on or off for a Local Computer. */
     LocalHardwareAccelUpdateRequest: {
       enabled: boolean;
+    };
+    /**
+     * @description Which memory pool bounds static VRAM utilization on the Computer: dedicated GPU VRAM (gpu), Apple Silicon Metal working-set cap (metal), or system/unified RAM fallback (uma).
+     * @enum {string}
+     */
+    LocalModelVramPoolKind: "gpu" | "metal" | "uma";
+    /** @description One point along a static sparkline. Attribution fields stay null/absent when a request came from system background work or cannot be uniquely bound to an Agent; TeamHub populates actor_id authoritatively from agent_id. */
+    LocalModelMetricPoint: {
+      value: number;
+      agent_id?: string | null;
+      actor_id?: string | null;
+      agent_name?: string | null;
+    };
+    /** @description Static recent-50-request performance summary and recent sparkline points for one installed local model. */
+    LocalModelStaticMetrics: {
+      id: string;
+      catalog_id: string;
+      pi_model?: string | null;
+      display_name: string;
+      sample_count: number;
+      avg_decode_tok_per_sec?: number | null;
+      avg_ttft_seconds?: number | null;
+      avg_prefill_tok_per_sec?: number | null;
+      vram_gb?: number | null;
+      vram_limit_gb?: number | null;
+      vram_pct?: number | null;
+      vram_pool_kind?: components["schemas"]["LocalModelVramPoolKind"];
+      total_ram_gb?: number | null;
+      decode_points: components["schemas"]["LocalModelMetricPoint"][];
+      ttft_points: components["schemas"]["LocalModelMetricPoint"][];
+      prefill_points: components["schemas"]["LocalModelMetricPoint"][];
+    };
+    /** @description Public response for Settings -> Models static per-model performance metrics. Strictly on-demand (0 Hz) and owner-scoped. */
+    LocalModelsStaticMetricsView: {
+      computer_id: components["schemas"]["Id"];
+      viewer_is_owner: boolean;
+      online: boolean;
+      available: boolean;
+      /** Format: date-time */
+      captured_at: string;
+      models: components["schemas"]["LocalModelStaticMetrics"][];
+    };
+    /** @description Single-request static local inference metrics causally matched to one chat message. Strictly limited to the four core metrics plus token counts and model identity; never carries prompt, reply text, or TeamHub authority fields. */
+    LocalModelRequestMetrics: {
+      model_id: string;
+      model_name: string;
+      generation_speed?: number | null;
+      ttft_seconds?: number | null;
+      prefill_speed?: number | null;
+      context_fill_pct?: number | null;
+      /** Format: int64 */
+      context_used_tokens?: number | null;
+      /** Format: int64 */
+      context_window?: number | null;
+      /** Format: int64 */
+      prompt_tokens?: number | null;
+      /** Format: int64 */
+      read_tokens?: number | null;
+    };
+    /** @description Public response for a chat message's on-demand single-request local model metrics popover. */
+    LocalModelRequestMetricsView: {
+      computer_id: components["schemas"]["Id"];
+      viewer_is_owner: boolean;
+      online: boolean;
+      available: boolean;
+      /** Format: date-time */
+      captured_at: string;
+      matched?: components["schemas"]["LocalModelRequestMetrics"];
     };
     LocalModelGpu: {
       index: number;
@@ -21888,6 +22091,22 @@ export interface components {
       page: components["schemas"]["PageMeta"];
     };
     ContextDocumentCreateRequest: Record<string, never>;
+    LibraryDocumentSelection: {
+      /** @enum {string} */
+      view: "owned" | "shared";
+      /** @description Expected parent in the selected tree. Omit for the root. */
+      source_folder_id?: components["schemas"]["Id"];
+      document_ids: components["schemas"]["Id"][];
+    };
+    SharedDocumentMoveRequest: {
+      parent_id?: components["schemas"]["Id"];
+      /** @constant */
+      move_to_root?: true;
+    };
+    LibraryDocumentMoveRequest: {
+      selection: components["schemas"]["LibraryDocumentSelection"];
+      destination: components["schemas"]["SharedDocumentMoveRequest"];
+    };
     DocumentPlacementFolder: {
       id: components["schemas"]["Id"];
       /**
@@ -22066,11 +22285,6 @@ export interface components {
        * @description Optional managed PostgreSQL database size in bytes on local installations; null when unavailable or on remote deployments.
        */
       database_size_bytes: number | null;
-    };
-    SharedDocumentMoveRequest: {
-      parent_id?: components["schemas"]["Id"];
-      /** @constant */
-      move_to_root?: true;
     };
     DocumentCreateRequest: {
       parent_id?: components["schemas"]["Id"];
@@ -23892,6 +24106,8 @@ export interface components {
       tenant_id: components["schemas"]["Id"];
       source_profile_generation_id?: components["schemas"]["Id"];
       prompt_version: string;
+      /** @description BCP 47 language of this revision's prose. Absent for untagged revisions. */
+      language?: string;
       profile: components["schemas"]["PersonalProfileDocument"];
       /** @description The Markdown TeamHub rendered from profile. */
       markdown: string;
@@ -30311,6 +30527,30 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
     };
   };
+  setAccountGenerationLanguage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["GenerationLanguageRequest"];
+      };
+    };
+    responses: {
+      /** @description The choice was saved or an existing choice was retained. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
   changePassword: {
     parameters: {
       query?: never;
@@ -32463,6 +32703,64 @@ export interface operations {
       409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerModelsStaticMetrics: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Static per-model performance metrics for the Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalModelsStaticMetricsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getLocalComputerModelRequestMetrics: {
+    parameters: {
+      query: {
+        room_id: string;
+        message_created_at_ms: number;
+        agent_id?: string;
+        agent_actor_id?: string;
+        agent_name?: string;
+        model_label?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Matched single-request metrics or null when no matching log exists. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalModelRequestMetricsView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   getLocalComputerModels: {
@@ -38148,6 +38446,62 @@ export interface operations {
       };
     };
   };
+  moveLibraryDocuments: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LibraryDocumentMoveRequest"];
+      };
+    };
+    responses: {
+      /** @description All selected Documents moved. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  trashLibraryDocuments: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LibraryDocumentSelection"];
+      };
+    };
+    responses: {
+      /** @description All selected Documents trashed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
   getTenantMyDocumentTree: {
     parameters: {
       query?: never;
@@ -40778,7 +41132,10 @@ export interface operations {
   };
   openDocument: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Skip Recent for session renewals and panels whose explicit opens are recorded separately. */
+        background?: boolean;
+      };
       header?: never;
       path: {
         documentId: components["parameters"]["DocumentId"];
@@ -40828,6 +41185,28 @@ export interface operations {
       409: components["responses"]["Conflict"];
       429: components["responses"]["TooManyRequests"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  recordDocumentRecentOpen: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        documentId: components["parameters"]["DocumentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Recorded if the Document is visible in My pages or Shared with me. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
     };
   };
   createDocumentReadSessionCredential: {

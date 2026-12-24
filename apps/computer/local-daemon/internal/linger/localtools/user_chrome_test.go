@@ -712,6 +712,7 @@ func TestBrowserCallNotRunNamesACallThatNeverReachedChrome(t *testing.T) {
 		err  error
 		want string
 	}{
+		{err: errUserChromeRelayUnreachable, want: "browser_connection_failed"},
 		{err: errUserChromeRequired, want: "browser_connection_required"},
 		{err: errBrowserBusy, want: "browser_busy"},
 		{err: errNoManagedBrowser, want: "browser_unavailable"},

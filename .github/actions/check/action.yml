@@ -118,6 +118,15 @@ runs:
         key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
         restore-keys: |
           golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-
+    # Probe the exact TeamHub migration binary cache before the check. Main
+    # pushes build and save it only when migration inputs changed.
+    - id: migrate-bin
+      uses: actions/cache/restore@v6
+      if: github.event_name == 'push' && inputs.app == 'teamhub'
+      with:
+        path: ~/.cache/linger-teamhub-migrate
+        key: teamhub-migrate-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.mod', 'apps/teamhub/go.sum', 'apps/teamhub/cmd/migrate/**', 'apps/teamhub/migrations/**', 'apps/teamhub/internal/**') }}
+        lookup-only: true
     # BASE comes from the workflow env.
     - shell: bash
       env:

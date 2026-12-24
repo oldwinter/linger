@@ -28,6 +28,7 @@ const (
 	piModelSessionPartialBytes = modelSessionPartialBytes
 	piModelSessionBlankRun     = modelSessionBlankRun
 	piModelSessionAbortWait    = 300 * time.Millisecond
+	piWarmupResetBudget        = 5 * time.Second
 )
 
 // ErrPiModelSessionBusy reports that the session's resident process is
@@ -44,6 +45,8 @@ var ErrPiModelOutputLimit = errors.New("Pi model reply exceeded its output limit
 // failed Pi model session turn.
 type PiModelFailureError struct {
 	FailureCode string
+	ReasonKind  string
+	StopReason  string
 	Message     string
 	Diagnostics RuntimeFailureDiagnostics
 }
@@ -80,6 +83,9 @@ type PiModelCall struct {
 	PiDisableThinking         bool
 	Effort                    string
 	MaxOutputChars            int
+	// Warmup marks a speculative session warm-up call. Excluded from the
+	// session signature so subsequent turns reuse the warmed process.
+	Warmup bool
 	// OnDelta, when non-nil, receives streamed reply chunks as Pi emits them.
 	OnDelta func(string)
 }
@@ -118,17 +124,18 @@ type PiModelSessions struct {
 }
 
 type piModelSession struct {
-	opTemp         *localworkspace.OperationTemp
-	proc           *piProcess
-	requestedModel string
-	model          string
-	localEngine    string
-	contextWindow  int
-	maxTokens      int
-	turns          int
-	logger         *slog.Logger
-	abortOnce      sync.Once
-	stopOnce       sync.Once
+	opTemp            *localworkspace.OperationTemp
+	proc              *piProcess
+	requestedModel    string
+	model             string
+	localEngine       string
+	contextWindow     int
+	maxTokens         int
+	turns             int
+	logger            *slog.Logger
+	abortOnce         sync.Once
+	stopOnce          sync.Once
+	requestedThinking string
 }
 
 func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
@@ -227,13 +234,22 @@ func (s *PiModelSessions) Run(
 	sess := entry.session
 	answer, totalInput, cancelTriggered, err := sess.runTurn(ctx, runtime.Model, reused, call)
 
-	shouldRetire := err != nil ||
+	attemptedWarmupReset := call.Warmup &&
+		!cancelTriggered &&
+		ctx.Err() == nil &&
+		totalInput < s.maxInputFor(sess.contextWindow) &&
+		isRecoverableWarmupOutcome(err, answer.Text)
+	recoverableWarmup := attemptedWarmupReset && sess.resetForWarmupReuse(ctx)
+	shouldRetire := !recoverableWarmup && (err != nil ||
 		cancelTriggered ||
 		strings.TrimSpace(answer.Text) == "" ||
-		totalInput >= s.maxInputFor(sess.contextWindow)
+		totalInput >= s.maxInputFor(sess.contextWindow))
 	var stopRetire func(*piModelSession)
-	if err != nil || cancelTriggered {
+	if shouldRetire && (err != nil || cancelTriggered || attemptedWarmupReset) {
 		stopRetire = (*piModelSession).abortAndStop
+	}
+	if recoverableWarmup && err != nil {
+		sess.turns++
 	}
 	answer.SessionRetained, answer.SessionInstanceID = s.pool.release(cfg, entry, shouldRetire, stopRetire)
 	return answer, err
@@ -353,12 +369,13 @@ func startPiModelSession(
 	proc.run()
 
 	sess := &piModelSession{
-		opTemp:         opTemp,
-		proc:           proc,
-		requestedModel: strings.TrimSpace(runtime.Model),
-		model:          strings.TrimSpace(runtime.Model),
-		localEngine:    normalizePiLocalEngine(runtime.LocalEngine),
-		logger:         logger,
+		opTemp:            opTemp,
+		proc:              proc,
+		requestedModel:    strings.TrimSpace(runtime.Model),
+		model:             strings.TrimSpace(runtime.Model),
+		localEngine:       normalizePiLocalEngine(runtime.LocalEngine),
+		logger:            logger,
+		requestedThinking: thinking,
 	}
 
 	watcher := watchSessionCancel(ctx, sess.stop)
@@ -412,6 +429,89 @@ func startPiModelSession(
 	sess.contextWindow = piModelPositiveInt(catalog.Model.ContextWindow)
 	sess.maxTokens = piModelPositiveInt(catalog.Model.MaxTokens)
 	return sess, nil
+}
+
+func (s *piModelSession) verifyIdle(ctx context.Context) bool {
+	if s == nil || s.proc == nil || !s.proc.alive() {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, piProbeBudget)
+	defer cancel()
+	reply, err := s.proc.call(probeCtx, "get_state", nil, nil)
+	if err != nil {
+		return false
+	}
+	var state piState
+	if json.Unmarshal(reply.Data, &state) != nil {
+		return false
+	}
+	return !state.IsStreaming && !state.IsCompacting && state.PendingMessageCount == 0
+}
+
+// resetForWarmupReuse verifies the resident Pi process is idle, wipes its
+// in-memory transcript with `new_session`, re-verifies idle managed state, and
+// reapplies any clamped thinking level before retaining the process for Turn 1.
+func (s *piModelSession) resetForWarmupReuse(ctx context.Context) bool {
+	if !s.verifyIdle(ctx) {
+		return false
+	}
+	resetCtx, cancel := context.WithTimeout(ctx, piWarmupResetBudget)
+	defer cancel()
+	reply, err := s.proc.call(resetCtx, "new_session", nil, nil)
+	if err != nil {
+		return false
+	}
+	var resetResult *struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	if json.Unmarshal(reply.Data, &resetResult) != nil || resetResult == nil || resetResult.Cancelled {
+		return false
+	}
+	stateReply, err := s.proc.call(resetCtx, "get_state", nil, nil)
+	if err != nil {
+		return false
+	}
+	var state piState
+	if json.Unmarshal(stateReply.Data, &state) != nil {
+		return false
+	}
+	if state.IsStreaming || state.IsCompacting || state.PendingMessageCount != 0 {
+		return false
+	}
+	if !IsManagedPiProvider(state.Model.Provider) {
+		return false
+	}
+	catalog := piCatalogState{
+		Model:         state.Model,
+		ThinkingLevel: state.ThinkingLevel,
+	}
+	if clamped, ok := piStateThinkingLevel(catalog, s.requestedThinking); ok {
+		if _, err := s.proc.call(resetCtx, "set_thinking_level", map[string]any{"level": clamped}, nil); err != nil {
+			return false
+		}
+	}
+	if reported := piQualifiedModel(state.Model.Provider, state.Model.ID); reported != "" {
+		s.model = reported
+	}
+	if cw := piModelPositiveInt(state.Model.ContextWindow); cw > 0 {
+		s.contextWindow = cw
+	}
+	if mt := piModelPositiveInt(state.Model.MaxTokens); mt > 0 {
+		s.maxTokens = mt
+	}
+	return true
+}
+
+func isRecoverableWarmupOutcome(err error, text string) bool {
+	if err == nil {
+		return strings.TrimSpace(text) == ""
+	}
+	var failureErr *PiModelFailureError
+	if !errors.As(err, &failureErr) || failureErr.FailureCode != "" {
+		return false
+	}
+	return failureErr.ReasonKind == "length" ||
+		failureErr.ReasonKind == "no_assistant"
 }
 
 func (s *piModelSession) abortAndStop() {
@@ -581,6 +681,7 @@ func (s *piModelSession) runTurn(ctx context.Context, requestedModel string, reu
 	diagnostics := turn.diagnostics.clone()
 	aborted := turn.aborted
 	sawAssistant := turn.sawAssistant
+	lengthTruncated := turn.lengthTruncated
 	stopReason := turn.assistantStopReason
 	usageMap := maps.Clone(turn.usage)
 	turn.mu.Unlock()
@@ -662,38 +763,59 @@ func (s *piModelSession) runTurn(ctx context.Context, requestedModel string, reu
 	}
 
 	if outcome.promptErr != nil {
+		msg := outcome.promptErr.Error()
 		logTurnFailure("prompt_error")
 		answer.Text = tracker.partial(piModelSessionPartialBytes)
-		return answer, input, false, &PiModelFailureError{Message: outcome.promptErr.Error()}
+		return answer, input, false, &PiModelFailureError{
+			ReasonKind: "prompt_error",
+			StopReason: stopReason,
+			Message:    msg,
+		}
 	}
 	if !outcome.settled {
-		logTurnFailure("unsettled")
 		msg := failure
 		if msg == "" {
 			msg = "Pi exited before agent_settled"
 		}
+		logTurnFailure("unsettled")
 		answer.Text = tracker.partial(piModelSessionPartialBytes)
 		return answer, input, false, &PiModelFailureError{
 			FailureCode: failureCode,
+			ReasonKind:  "unsettled",
+			StopReason:  stopReason,
 			Message:     msg,
 			Diagnostics: diagnostics,
 		}
 	}
 	if aborted || failure != "" {
-		logTurnFailure("aborted_or_failed")
 		msg := failure
 		if msg == "" {
 			msg = "Pi aborted the turn"
 		}
+		reasonKind := ""
+		switch {
+		case lengthTruncated || stopReason == "length":
+			reasonKind = "length"
+		case aborted || stopReason == "aborted":
+			reasonKind = "aborted"
+		}
+		logTurnFailure("aborted_or_failed")
 		return answer, input, false, &PiModelFailureError{
 			FailureCode: failureCode,
+			ReasonKind:  reasonKind,
+			StopReason:  stopReason,
 			Message:     msg,
 			Diagnostics: diagnostics,
 		}
 	}
 	if !sawAssistant {
+		msg := "Pi settled without an assistant result"
 		logTurnFailure("no_assistant")
-		return answer, input, false, &PiModelFailureError{Message: "Pi settled without an assistant result"}
+		return answer, input, false, &PiModelFailureError{
+			ReasonKind: "no_assistant",
+			StopReason: stopReason,
+			Message:    msg,
+		}
 	}
 	if len(output) > piModelSessionMaxBuffer || (call.MaxOutputChars > 0 && utf8.RuneCountInString(output) > call.MaxOutputChars) {
 		answer.Text = truncateBytes(output, piModelSessionPartialBytes)

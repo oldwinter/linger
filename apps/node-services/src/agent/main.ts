@@ -154,6 +154,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
             computerRegistry: localComputerRegistry,
             modelQueueConcurrency: config.modelQueueConcurrency,
             localSpeech: config.localSpeech,
+            logDirectory: config.logDirectory,
             onModelInvokeUsage: (report) => {
               teamHubModelInvokeUsage(report);
               host.hybridRouterBridge?.()?.recordModelInvokeUsage(report);

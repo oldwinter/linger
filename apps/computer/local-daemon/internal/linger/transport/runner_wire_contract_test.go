@@ -347,6 +347,8 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	}
 	capability(protocol.EventCapabilityGoogleDirectSucceeded, "google_direct", "succeeded", map[string]any{"action": "status", "result": map[string]any{"connected": true}, "token_health": googleDirectHealth})
 	capability(protocol.EventCapabilityGoogleDirectFailed, "google_direct", "failed", map[string]any{"action": "status", "error": failure, "token_health": googleDirectHealth})
+	capability(protocol.EventCapabilityLocalModelsStaticMetricsSucceeded, "local_models_static_metrics", "succeeded", map[string]any{"metrics": map[string]any{"captured_at": "2026-10-28T00:00:00Z", "vram_budget": map[string]any{"limit_bytes": 12669870080, "pool_kind": "metal", "total_ram_bytes": 17179869184}, "models": []any{}}})
+	capability(protocol.EventCapabilityLocalModelsStaticMetricsFailed, "local_models_static_metrics", "failed", map[string]any{"error": failure})
 	capability(protocol.EventCapabilityRuntimeSetupSucceeded, "runtime_setup", "succeeded", map[string]any{"runtime": "codex", "action": "login", "status": map[string]any{"runtime": "codex", "phase": "awaiting_oauth", "auth_url": "https://auth.openai.com/codex/device", "user_code": "ABCD-EFGH", "accepts_code": false, "progress": map[string]any{"completed": 1024, "total": 2048}}})
 	capability(protocol.EventCapabilityRuntimeSetupFailed, "runtime_setup", "failed", map[string]any{"runtime": "codex", "action": "install", "error": failure})
 	capability(protocol.EventCapabilityRoutinePrecheckSucceeded, "routine_precheck", "succeeded", map[string]any{"result": map[string]any{"passed": true, "exit_code": 0, "output": "M README.md", "truncated": false, "duration_ms": 12}})

@@ -5,6 +5,7 @@ import {
   type RuntimeModelGateway,
 } from "../../runtime-model-call.js";
 import { LocalComputerOfflineError } from "./local-computer-management.js";
+import { ModelQueueSkippedError } from "./model-queue.js";
 import {
   RunnerModelInvokeTimeoutError,
   RunnerModelInvokeUnavailableError,
@@ -79,6 +80,10 @@ function modelCallFailure(error: unknown): unknown {
   }
   if (error instanceof RunnerModelInvokeYieldedError)
     return new ModelCallError("yielded", error.message, { cause: error });
+  if (error instanceof ModelQueueSkippedError)
+    return new ModelCallError("warmup_skipped", error.message, {
+      cause: error,
+    });
   if (error instanceof RunnerModelInvokeTimeoutError)
     return new ModelCallError("timed_out", error.message, { cause: error });
   if (error instanceof RangeError)

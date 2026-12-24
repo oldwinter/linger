@@ -18,7 +18,10 @@ import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
-import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubLocalComputerPage,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -28,6 +31,8 @@ import { cn } from "@/lib/cn";
 import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
 import { engineNameCopy } from "./local-model-engine";
 import { LocalModelEngineUpgradeSection } from "./local-model-engine-upgrade";
+import { LocalModelPerformanceSection } from "./local-model-performance";
+import type { LocalModelStaticMetrics } from "./local-models-static-metrics-queries";
 import {
   degradedDetailCopy,
   modelErrorCopy,
@@ -799,6 +804,7 @@ function VariantComparisonTable({
 }
 
 export function ModelFacts({
+  agents,
   boundAgentNames = [],
   disabled = false,
   entry,
@@ -807,10 +813,12 @@ export function ModelFacts({
   onSelectVariant,
   onUpdateDriver,
   onUpgradeEngine,
+  staticMetrics,
   variantControls,
   variants,
   view,
 }: {
+  agents?: readonly TeamHubTenantAgent[];
   boundAgentNames?: readonly string[];
   disabled?: boolean;
   entry: ModelEntry;
@@ -819,6 +827,7 @@ export function ModelFacts({
   onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
+  staticMetrics?: LocalModelStaticMetrics;
   variantControls?: VariantRowControls;
   variants?: readonly ModelEntry[];
   view: LocalModelsView;
@@ -1427,6 +1436,10 @@ export function ModelFacts({
           variants={variants}
           view={view}
         />
+      ) : null}
+
+      {onComputer && staticMetrics ? (
+        <LocalModelPerformanceSection agents={agents} metrics={staticMetrics} />
       ) : null}
 
       <LocalModelEngineUpgradeSection

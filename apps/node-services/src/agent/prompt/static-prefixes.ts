@@ -9,6 +9,7 @@ import type { AgentLogger } from "../observability/agent-log.js";
 import {
   COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   DEFAULT_CLOUD_INSTRUCTION_TIER,
+  LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   type InstructionTier,
 } from "./instruction-tier.js";
@@ -32,6 +33,7 @@ export interface StaticPrefixBundle {
   readonly default_tier?: InstructionTier;
   readonly compact_max_context_tokens: number;
   readonly minimal_max_context_tokens: number;
+  readonly local_minimal_max_context_tokens?: number;
   readonly prefixes: {
     readonly meta: StaticPrefixVariants;
     readonly alter_ego: StaticPrefixVariants;
@@ -141,6 +143,8 @@ export function renderStaticPrefixBundle(
     default_tier: DEFAULT_CLOUD_INSTRUCTION_TIER,
     compact_max_context_tokens: COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
     minimal_max_context_tokens: MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
+    local_minimal_max_context_tokens:
+      LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
     prefixes: {
       meta: {
         full: renderStaticPrefixVariant("meta", "full", options),

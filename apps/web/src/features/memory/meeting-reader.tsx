@@ -24,6 +24,7 @@ import {
   SparklesIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
+import { useKnowledgeTranslation } from "@/components/use-knowledge-translation";
 import { ReadOnlyBlockNoteDocumentLoader } from "@/components/read-only-blocknote-document-loader";
 import {
   ActionMenu,
@@ -32,6 +33,7 @@ import {
 } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { DocumentBodySkeleton } from "@/features/rooms/documents/document-body-skeleton";
 import { ArtifactContentRendererLoader } from "@/features/rooms/files/artifact-content-renderer-loader";
 import {
   downloadArtifactPreview,
@@ -187,6 +189,9 @@ export function MeetingReader({
   const accountId = identity.data?.account.id;
   const anotherMe = useQuery(anotherMeQueryOptions(client, tenantId));
   const toldPart = useMeetingToldPart(entry.id, true);
+  const pageT = useKnowledgeTranslation(
+    meeting.summary_ready ? entry.content : "",
+  );
   const [deleting, setDeleting] = useState(false);
   // Each click is its own request, so playing the same topic again seeks again.
   const [playFrom, setPlayFrom] = useState<
@@ -762,7 +767,7 @@ export function MeetingReader({
             </button>
           ))}
         </div>
-        {tab === "summary" && meeting.summary_ready ? (
+        {tab === "summary" && meeting.summary_ready && pageT ? (
           <div className="pb-1.5">
             <Button
               size="compact"
@@ -774,10 +779,10 @@ export function MeetingReader({
                   title: heading,
                   whenLabel,
                   labels: {
-                    nextSteps: t(meetingsExtrasMessages.nextSteps),
+                    nextSteps: pageT(meetingsExtrasMessages.nextSteps),
                     formatMeta: (meta) =>
-                      t(meetingsExtrasMessages.nextStepMeta, { meta }),
-                    metaSeparator: t(
+                      pageT(meetingsExtrasMessages.nextStepMeta, { meta }),
+                    metaSeparator: pageT(
                       meetingsExtrasMessages.nextStepMetaSeparator,
                     ),
                   },
@@ -802,7 +807,9 @@ export function MeetingReader({
         role="tabpanel"
       >
         {tab === "summary" ? (
-          meeting.summary_ready ? (
+          meeting.summary_ready && !pageT ? (
+            <DocumentBodySkeleton />
+          ) : meeting.summary_ready ? (
             <>
               {summaryMarkdown.trim() || summaryCopyState ? (
                 <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
@@ -861,6 +868,7 @@ export function MeetingReader({
                     />
                   ) : block.kind === "topics" ? (
                     <MeetingOverviewCard
+                      pageT={pageT ?? undefined}
                       key={index}
                       onPlayTopic={
                         meeting.recording_document_id
@@ -877,7 +885,11 @@ export function MeetingReader({
                       topics={block.topics}
                     />
                   ) : block.kind === "nextSteps" ? (
-                    <MeetingNextSteps key={index} steps={block.steps} />
+                    <MeetingNextSteps
+                      key={index}
+                      steps={block.steps}
+                      pageT={pageT}
+                    />
                   ) : (
                     <MeetingOutcomes
                       checks={
@@ -903,7 +915,8 @@ export function MeetingReader({
                       outcomes={block.outcomes}
                       title={
                         block.title === TODO_LIST_TITLE
-                          ? t(meetingsExtrasMessages.todoList)
+                          ? (pageT?.(meetingsExtrasMessages.todoList) ??
+                            block.title)
                           : block.title
                       }
                     />

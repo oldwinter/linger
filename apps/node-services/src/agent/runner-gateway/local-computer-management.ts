@@ -13,9 +13,20 @@ import type {
   LocalModelActionCommand,
 } from "./runner-local-models.js";
 import type {
+  LocalModelRequestMetricsCommand,
+  LocalModelsStaticMetricsCommand,
+  LocalModelRequestMetricsResponse,
+  LocalModelsStaticMetricsResponse,
+} from "./runner-local-models-static-metrics.js";
+export type {
+  LocalModelRequestMetricsCommand,
+  LocalModelsStaticMetricsCommand,
+} from "./runner-local-models-static-metrics.js";
+import type {
   LocalModelsKitActionAck,
   LocalModelsKitActionCommand,
 } from "./runner-local-models-kit.js";
+
 import type {
   LocalAsrTranscribeCommand,
   LocalAsrTranscribeResult,
@@ -258,6 +269,11 @@ export const FIRST_RUNTIME_SETUP_COMPUTER_VERSION = "0.79.0";
 // additionalProperties: false and close the connection on unknown fields.
 export const FIRST_ROOM_PREFIX_WARMUP_COMPUTER_VERSION = "0.80.0";
 
+// The first release that decodes `execute:local_models_static_metrics` for
+// on-demand (0 Hz) static engine-log performance averages and VRAM budget.
+// Older Computers close the connection on an unknown command kind.
+export const FIRST_LOCAL_MODELS_METRICS_COMPUTER_VERSION = "0.87.0";
+
 /** Reports whether the Computer Daemon decodes `warm_prefix` on `provider.prepare`. */
 export function supportsProviderPrepareWarmPrefix(
   daemonVersion: string | undefined,
@@ -326,6 +342,11 @@ const DSH_EXTENSIONS_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
 
 export const isDshExtensionsControlAction = (action: string): boolean =>
   DSH_EXTENSIONS_CONTROL_ACTIONS.has(action);
+// The first release that decodes `warmup` on `execute:model_invoke` so
+// speculative session warm-up calls may retain a verified idle resident
+// process after recoverable empty or length-truncated output. An older
+// Computer rejects unknown envelope fields and closes the connection.
+export const FIRST_MODEL_INVOKE_WARMUP_COMPUTER_VERSION = "0.87.0";
 
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -487,6 +508,14 @@ export interface LocalComputerManagement {
   actOnLocalModelsKit?(
     command: LocalModelsKitActionCommand,
   ): Promise<LocalModelsKitActionAck>;
+
+  readLocalModelsStaticMetrics?(
+    command: LocalModelsStaticMetricsCommand,
+  ): Promise<LocalModelsStaticMetricsResponse>;
+
+  readLocalModelRequestMetrics?(
+    command: LocalModelRequestMetricsCommand,
+  ): Promise<LocalModelRequestMetricsResponse>;
 
   actOnLocalSpeech?(
     command: LocalSpeechActionCommand,

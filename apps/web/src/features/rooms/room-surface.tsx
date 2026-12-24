@@ -146,6 +146,8 @@ import {
   useRequestedRoomTool,
   useDetailPanelFocusReturn,
 } from "./use-room-panel-sidebar";
+import { useRecordPanelDocumentOpen } from "./use-record-panel-document-open";
+
 import { useRoomPresence } from "./use-room-presence";
 import { readPanelTabState } from "./task-sidebar/panel-tab-store";
 import { useSyncAgentInfoPanelTitle } from "./use-sync-agent-info-panel-title";
@@ -803,6 +805,17 @@ function RoomSurfaceContent({
   );
 
   const openRoomSearch = shell?.openRoomSearch;
+  // A delivered preview can open on its own. Only record explicit user selections.
+  const recordPanelOpen = useRecordPanelDocumentOpen();
+  const openRequestedTab = useCallback<typeof openPanelTabFromRoom>(
+    (input) => {
+      openPanelTabFromRoom(input);
+      if (input.kind === "file" && input.documentId)
+        recordPanelOpen(input.documentId);
+    },
+    [openPanelTabFromRoom, recordPanelOpen],
+  );
+
   const roomOutletContext: RoomOutletContext = useMemo(
     () => ({
       prefetchPanel: prefetchRoomTaskSidebar,
@@ -810,7 +823,7 @@ function RoomSurfaceContent({
       lastAppliedRoomSeq,
       messagePresentations,
       openProfile,
-      openPanelTab: openPanelTabFromRoom,
+      openPanelTab: openRequestedTab,
       openRoomSearch,
       ...(isMainDirectRoom && canCreateSideChat && !room.archived_at
         ? { onForkToSideChat: handleForkToSideChat }
@@ -850,7 +863,7 @@ function RoomSurfaceContent({
       isMainDirectRoom,
       lastAppliedRoomSeq,
       messagePresentations,
-      openPanelTabFromRoom,
+      openRequestedTab,
       openProfile,
       openRoomSearch,
       parentGroupRoomName,
