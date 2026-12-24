@@ -1,8 +1,11 @@
 {
   "multimodalActions": {
-    "checkSpace": "磁盘空间可能不足。完整模型约需 {size}，可用 {free}。",
+    "bytes": "{value} 字节",
+    "checkSpace": "预计需 {size}（含 {reserve} MiB 预留），上报可用 {free}。",
     "freeUnknown": "可用磁盘空间未知，请在下载前检查。",
-    "sizeUnknown": "模型大小未知，请在下载前检查磁盘空间。",
+    "numbered": "{detail} {number}",
+    "qualified": "{name}（{detail}）",
+    "previousShortfall": "上次下载因磁盘空间不足而失败。重试前请检查目标磁盘。",
     "target": "{action} {target}"
   }
 }

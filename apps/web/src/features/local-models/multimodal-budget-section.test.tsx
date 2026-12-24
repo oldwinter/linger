@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import actionZh from "@/i18n/locales/lingerx/multimodal-actions.zh-CN.json";
+import uxZh from "@/i18n/locales/lingerx/local-models-ux-lingerx.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { containsSimpleModeJargon } from "./locmodel-ux-lingerx/simple-mode-copy";
@@ -105,7 +106,12 @@ function downloadCatalog(): LocalMultimodalStatusView {
     repo_id: id,
     requires_exclusive_lease: modality === "video",
     resident: modality === "retrieval",
-    role: modality,
+    role:
+      modality === "retrieval"
+        ? id === "qwen3-embedding-0.6b"
+          ? "embedding"
+          : "rerank"
+        : `${modality}_generation`,
     state: "absent",
     supports_edit: false,
   });
@@ -207,15 +213,16 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
           expect(button).not.toHaveAccessibleDescription();
         } else {
           const size = {
-            "flux2-klein-4b": "4.3 GB",
-            "z-image-turbo": "5.5 GB",
-            "wan2.1-t2v-1.3b": "4.8 GB",
+            "flux2-klein-4b": "4.8 GB",
+            "z-image-turbo": "6 GB",
+            "wan2.1-t2v-1.3b": "5.3 GB",
           }[model.id]!;
           const hint =
             language === "en"
-              ? `The full model needs about ${size}. Only 2 GB free.`
+              ? `About ${size} needed with a 512 MiB reserve. Reported free space is 2 GB.`
               : actionZh.multimodalActions.checkSpace
                   .replace("{size}", size)
+                  .replace("{reserve}", "512")
                   .replace("{free}", "2 GB");
           expect(screen.getByText(hint)).toBeVisible();
           expect(button).toHaveAccessibleDescription(hint);
@@ -253,6 +260,112 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     },
   );
 
+  it("uses roles, presets and service labels to distinguish names shared across engines", () => {
+    const catalog = downloadCatalog();
+    const onManageAction = vi.fn();
+    const props = {
+      view: mac24GbView(),
+      onManageAction,
+      liveStatus: {
+        ...catalog,
+        engines: catalog.engines!.map((engine) => ({
+          ...engine,
+          name: "Studio",
+        })),
+        models: catalog.models!.map((model) => ({ ...model, name: "Atlas" })),
+      },
+    };
+    const { rerender } = render(<MultimodalBudgetSection {...props} />);
+    const targets = [
+      ["Download Atlas (Embeddings)", "qwen3-embedding-0.6b"],
+      ["Download Atlas (Reranker)", "qwen3-reranker-0.6b"],
+      ["Download Atlas (FLUX.2 Klein 4B)", "flux2-klein-4b"],
+      ["Download Atlas (Z-Image-Turbo)", "z-image-turbo"],
+      ["Download Atlas (Wan2.1-T2V-1.3B)", "wan2.1-t2v-1.3b"],
+      ["Uninstall engine Studio (Image generation service)", "mflux"],
+      ["Uninstall engine Studio (Video generation service)", "mlx-video"],
+    ] as const;
+    for (const [name, id] of targets) {
+      fireEvent.click(screen.getByRole("button", { name }));
+      expect(onManageAction).toHaveBeenLastCalledWith(
+        expect.objectContaining({ target_id: id }),
+      );
+    }
+    for (const state of [
+      { offline: true },
+      { readOnly: true },
+      { liveStatus: { ...props.liveStatus, online: false } },
+    ]) {
+      rerender(<MultimodalBudgetSection {...props} {...state} />);
+      expect(screen.queryByRole("button")).toBeNull();
+    }
+    expect(onManageAction).toHaveBeenCalledTimes(targets.length);
+  });
+
+  it("numbers identical roles by stable identity without reading IDs aloud or renumbering busy peers", () => {
+    const catalog = downloadCatalog();
+    const model = { ...catalog.models![0]!, name: "Atlas" };
+    const first = { ...model, id: "/private/example" };
+    const second = { ...model, id: "account-42" };
+    const onManageAction = vi.fn();
+    const section = (models: LocalMultimodalModelView[]) => (
+      <MultimodalBudgetSection
+        view={mac24GbView()}
+        liveStatus={{ ...catalog, models }}
+        onManageAction={onManageAction}
+      />
+    );
+    const { rerender } = render(section([second, first]));
+    const button = screen.getByRole("button", {
+      name: "Download Atlas (Embeddings 2)",
+    });
+    button.focus();
+    rerender(
+      section([
+        { ...first, state: "downloading", can_download: false },
+        second,
+      ]),
+    );
+    expect(
+      screen.getByRole("button", { name: "Cancel Atlas (Embeddings 1)" }),
+    ).toBeEnabled();
+    rerender(section([{ ...first, can_download: false }, second]));
+    expect(button).toHaveAccessibleName("Download Atlas (Embeddings 2)");
+    expect(button).toHaveFocus();
+    fireEvent.click(button);
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "download",
+      target_type: "model",
+      target_id: second.id,
+    });
+  });
+
+  it("localizes the simple model fallback before distinguishing identical titles", async () => {
+    await setLanguage("zh-CN");
+    const liveStatus = downloadCatalog();
+    const models = liveStatus
+      .models!.slice(0, 2)
+      .map((row) => ({ ...row, name: "MLX 4-bit" }));
+    render(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection
+          view={mac24GbView()}
+          liveStatus={{ ...liveStatus, models }}
+          onManageAction={vi.fn()}
+        />
+      </InterfaceContext>,
+    );
+    const name = uxZh.localModelsUx.simpleFallbackModelName;
+    expect(screen.getAllByText(name)).toHaveLength(2);
+    const buttons = screen.getAllByRole("button", {
+      name: (label) => label.includes(name),
+    });
+    expect(buttons).toHaveLength(2);
+    expect(new Set(buttons.map((b) => b.getAttribute("aria-label"))).size).toBe(
+      2,
+    );
+  });
+
   it("compares unrounded byte counts and updates a focused row when space is freed", () => {
     const liveStatus = downloadCatalog();
     const onManageAction = vi.fn();
@@ -267,27 +380,50 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         />
       );
     };
-    const size = 420_000_000;
+    const size = 420_000_000 + 512 * 1024 ** 2;
     const { rerender } = render(section(size - 1));
     const button = screen.getByRole("button", {
       name: "Download Qwen3-Reranker-0.6B",
     });
     button.focus();
-    expect(button).toHaveAccessibleDescription(/full model needs about/);
+    expect(button).toHaveAccessibleDescription(
+      /956,870,912 bytes.*512 MiB.*956,870,911 bytes/,
+    );
     for (const free of [size, size + 1, gb(24)]) {
       rerender(section(free));
       expect(button).not.toHaveAccessibleDescription();
       expect(button).toHaveFocus();
       expect(button).toBeEnabled();
     }
-    for (const free of [NaN, -1, Infinity, 0.5]) {
+    rerender(section(gb(4.5)));
+    expect(
+      screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" }),
+    ).toHaveAccessibleDescription(/4\.8 GB.*512 MiB.*4\.5 GB/);
+    for (const free of [NaN, -1, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
       rerender(section(free));
-      expect(button).toHaveAccessibleDescription(/Free disk space is unknown/);
+      expect(screen.getByText(/Free disk space is unknown/)).toHaveClass(
+        "text-muted-foreground",
+      );
+      expect(button).not.toHaveAccessibleDescription();
       expect(button).toBeEnabled();
     }
     rerender(section(0));
-    expect(button).toHaveAccessibleDescription(/0 GB free/);
+    expect(button).toHaveAccessibleDescription(/free space is 0 GB/);
+    expect(onManageAction).not.toHaveBeenCalled();
+  });
+
+  it("ignores a different computer and prevents writes on unavailable or offline snapshots", () => {
     const view = mac24GbView();
+    const liveStatus = downloadCatalog();
+    const onManageAction = vi.fn();
+    const { rerender } = render(
+      <MultimodalBudgetSection
+        view={view}
+        liveStatus={liveStatus}
+        onManageAction={onManageAction}
+      />,
+    );
+    expect(screen.getAllByRole("button")).toHaveLength(7);
     rerender(
       <MultimodalBudgetSection
         view={view}
@@ -295,8 +431,21 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         onManageAction={onManageAction}
       />,
     );
-    expect(button).toHaveAccessibleDescription(/Free disk space is unknown/);
-    expect(button).toBeEnabled();
+    expect(screen.queryByRole("button")).toBeNull();
+    for (const stale of [
+      { available: false },
+      { viewer_is_owner: false },
+      { computer: { ...view.computer, status: "offline" as const } },
+    ]) {
+      rerender(
+        <MultimodalBudgetSection
+          view={{ ...view, ...stale }}
+          liveStatus={liveStatus}
+          onManageAction={onManageAction}
+        />,
+      );
+      expect(screen.queryByRole("button")).toBeNull();
+    }
     expect(onManageAction).not.toHaveBeenCalled();
   });
 
@@ -332,12 +481,24 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       }),
     );
     const retry = screen.getByRole("button", { name: "Retry FLUX.2 Klein 4B" });
-    expect(retry).toHaveAccessibleDescription(/full model.*4\.3 GB.*2 GB/);
+    expect(retry).toHaveAccessibleDescription(/4\.8 GB.*512 MiB.*2 GB/);
     expect(retry).toBeEnabled();
-    rerender(section({ estimated_disk_bytes: 0 }));
-    expect(
-      screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" }),
-    ).toHaveAccessibleDescription(/Model size is unknown/);
+    rerender(
+      section({
+        state: "failed",
+        error: { code: "DISK_INSUFFICIENT", message: "Previous check" },
+      }),
+    );
+    expect(retry).toHaveAccessibleDescription(/last download.*Previous check/);
+    expect(screen.queryByText(/512 MiB/)).toBeNull();
+    for (const size of [0, -1, NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER]) {
+      rerender(section({ estimated_disk_bytes: size }));
+      expect(
+        screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" }),
+      ).not.toHaveAccessibleDescription();
+      if (size !== Number.MAX_SAFE_INTEGER)
+        expect(screen.getByText("Size unknown")).toBeVisible();
+    }
     rerender(section({}, `model:${model.id}`));
     expect(retry).toBeDisabled();
     fireEvent.click(retry);
@@ -345,7 +506,7 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     expect(
       screen.queryByRole("button", { name: "Download FLUX.2 Klein 4B" }),
     ).toBeNull();
-    expect(screen.queryByText(/full model needs about/)).toBeNull();
+    expect(screen.queryByText(/512 MiB/)).toBeNull();
     rerender(
       section({
         state: "installed",
@@ -355,7 +516,7 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         can_download: false,
       }),
     );
-    expect(screen.queryByText(/full model needs about/)).toBeNull();
+    expect(screen.queryByText(/512 MiB/)).toBeNull();
     expect(onManageAction).not.toHaveBeenCalled();
   });
 
