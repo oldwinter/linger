@@ -7,6 +7,7 @@ import { defineMessages } from "@/i18n/messages";
 export const liveCenterLayoutMessages = defineMessages(
   "liveCenterLayoutLingerx",
   {
+    rowAction: "{action} {target}",
     subtitleRunningWithAgents: "{running} running now · {agents} active Agents",
     subtitleRunningOnly: "{running} running now",
     subtitleActiveAgents: {

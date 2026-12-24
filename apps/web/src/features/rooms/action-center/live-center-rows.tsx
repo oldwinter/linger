@@ -281,6 +281,8 @@ export function LiveCenterWorkItemRow({
   const { t } = useTranslation();
   const { agentActor, decisions, group, item, roomId, roomName, snoozed } =
     entry;
+  const actionLabel = (action: string) =>
+    t(lm.rowAction, { action, target: `#${item.number} ${item.title}` });
   const isClosed = group === "closed";
   const canResume =
     item.state === "waiting" && !item.task_execution && Boolean(onResume);
@@ -661,7 +663,7 @@ export function LiveCenterWorkItemRow({
             <span className={LIVE_CENTER_HOVER_ACTION_TRAY}>
               {canResume ? (
                 <button
-                  aria-label={t(m.resumeWorkItem)}
+                  aria-label={actionLabel(t(m.resumeWorkItem))}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
                   disabled={pending}
                   onClick={onResume}
@@ -673,7 +675,7 @@ export function LiveCenterWorkItemRow({
               ) : null}
               {!isClosed && onDoneItem ? (
                 <button
-                  aria-label={t(tm.rowActionDone)}
+                  aria-label={actionLabel(t(tm.rowActionDone))}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
                   disabled={pending || isTaskRunning}
                   onClick={() => {
@@ -690,14 +692,14 @@ export function LiveCenterWorkItemRow({
                 <ActionMenu
                   buttonClassName={LIVE_CENTER_HOVER_ICON_BTN}
                   items={snoozeItems}
-                  label={t(tm.rowActionSnooze)}
+                  label={actionLabel(t(tm.rowActionSnooze))}
                   placement="bottom-end"
                   trigger={<Icon icon={AlarmClockIcon} size={12} />}
                 />
               ) : null}
               {!isClosed && onCloseItem ? (
                 <button
-                  aria-label={t(tm.rowActionClose)}
+                  aria-label={actionLabel(t(tm.rowActionClose))}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
                   data-voice-close="true"
                   disabled={pending || isTaskRunning}
@@ -713,9 +715,11 @@ export function LiveCenterWorkItemRow({
               ) : null}
               {roomId && onJumpToRoom ? (
                 <button
-                  aria-label={t(m.openChatAria, {
-                    name: roomName ?? item.title,
-                  })}
+                  aria-label={actionLabel(
+                    roomName && roomName !== item.title && roomName !== roomId
+                      ? t(m.openChatAria, { name: roomName })
+                      : t(m.openChatAction),
+                  )}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
                   onClick={() => {
                     const targetMessageId =

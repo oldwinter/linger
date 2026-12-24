@@ -435,7 +435,9 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
     expect(within(waitingRegion).getByText("Script URL")).toBeVisible();
 
     fireEvent.click(
-      within(waitingRegion).getByRole("button", { name: "Resume" }),
+      within(waitingRegion).getByRole("button", {
+        name: "Resume #88 Audit Slack access grant",
+      }),
     );
     await waitFor(() =>
       expect(resumedWorkItems).toEqual([

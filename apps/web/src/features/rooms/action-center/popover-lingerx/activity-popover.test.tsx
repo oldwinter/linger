@@ -796,7 +796,7 @@ describe("Activity Center Interactive Popover (Phase 1)", () => {
     // 9. Cmd+Click on Work Item #42 jumps directly without opening popover
     const rowButton = within(
       screen.getByTestId("live-center-work-item-wi-42"),
-    ).getByRole("button", { name: /#42/ });
+    ).getByRole("button", { name: "Open #42 Launch comparison outline" });
     fireEvent.click(rowButton, { metaKey: true });
     expect(onNavigate).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("current-location")).toHaveTextContent(
