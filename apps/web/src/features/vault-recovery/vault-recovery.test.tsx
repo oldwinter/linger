@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -17,10 +18,15 @@ import type {
   VaultMirrorClient,
   VaultMirrorFileDetail,
   VaultMirrorStatus,
+  VaultMirrorTreeEntry,
   VaultMirrorTreeResponse,
 } from "@/features/teamhub/teamhub-vault-mirror-client";
+import { setLanguage, translate } from "@/i18n/language";
 
+import { mirrorFileRows } from "./vault-mirror-file-labels";
+import { vaultRecoveryMessages as m } from "./vault-recovery.messages";
 import { VaultRecoveryPage } from "./vault-recovery-page";
+import { vaultMirrorTreeQueryKey } from "./vault-recovery-queries";
 
 function makeStatus(overrides?: Partial<VaultMirrorStatus>): VaultMirrorStatus {
   return {
@@ -233,35 +239,415 @@ function renderPage(options?: {
     defaultOptions: { queries: { retry: false } },
   });
   const client = options?.client ?? makeFakeClient();
+  const page = (isExpertOverride?: boolean) => (
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter
+        initialEntries={[
+          options?.initialEntry ?? "/t/ten_demo/settings/recovery",
+        ]}
+      >
+        <Routes>
+          <Route
+            element={
+              <VaultRecoveryPage
+                client={client}
+                desktopBridge={options?.desktopBridge}
+                isExpertOverride={isExpertOverride}
+                tenantId="ten_demo"
+              />
+            }
+            path="/t/:tenantId/settings/recovery"
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>
+  );
+  const view = render(page(options?.isExpertOverride));
   return {
     client,
-    ...render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter
-          initialEntries={[
-            options?.initialEntry ?? "/t/ten_demo/settings/recovery",
-          ]}
-        >
-          <Routes>
-            <Route
-              element={
-                <VaultRecoveryPage
-                  client={client}
-                  desktopBridge={options?.desktopBridge}
-                  isExpertOverride={options?.isExpertOverride}
-                  tenantId="ten_demo"
-                />
-              }
-              path="/t/:tenantId/settings/recovery"
-            />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    ),
+    queryClient,
+    ...view,
+    setExpert: (expert: boolean) => view.rerender(page(expert)),
   };
 }
 
 describe("VaultRecoveryPage", () => {
+  function mirrorEntry(
+    relative_path: string,
+    agent_name?: string,
+    agent_actor_id?: string,
+    asset_kind: VaultMirrorTreeEntry["asset_kind"] = "agent_soul",
+  ): VaultMirrorTreeEntry {
+    return {
+      relative_path,
+      agent_actor_id,
+      agent_name,
+      asset_kind,
+      editable: false,
+      sync_status: "synced",
+      redaction_count: 0,
+      size_bytes: 120,
+      updated_at: "2026-12-13T10:00:00Z",
+      apply_back_blocked: false,
+    };
+  }
+
+  it("reserves literal suffixes and keeps private or missing metadata out of mirror names", () => {
+    const first = mirrorEntry(
+      "agents/private--123456/SOUL.md",
+      "Atlas",
+      "act_secret",
+    );
+    const files = [
+      first,
+      first,
+      {
+        ...mirrorEntry("agents/private--123456/MEMORY.md"),
+        asset_kind: "agent_memory" as const,
+      },
+      mirrorEntry("agents/second--654321/SOUL.md", " Atlas "),
+      mirrorEntry("agents/third--123456/SOUL.md", "Atlas (1)"),
+      mirrorEntry("/Users/private/SOUL.md", "private@example.invalid"),
+      mirrorEntry("C:\\Users\\private\\SOUL.md", "act_hidden", "act_hidden"),
+    ];
+    const rows = mirrorFileRows(files, true, translate);
+    const names = rows.map((row) => row.accessibleName);
+    expect(names).toHaveLength(6);
+    expect(new Set(names).size).toBe(6);
+    expect(names).toContain("SOUL.md · Atlas (1)");
+    expect(names).toContain("SOUL.md · Atlas (2)");
+    expect(names).toContain("MEMORY.md · Atlas (2)");
+    expect(names.join(" ")).not.toMatch(/act_|private|123456|654321|Users|@/u);
+    expect(
+      mirrorFileRows([...files].reverse(), true, translate).map(
+        (row) => row.accessibleName,
+      ),
+    ).toEqual([...names].reverse());
+  });
+
+  it("hides inherited IDs and private prefixes without hiding ordinary filenames", () => {
+    const dir = "agents/private--123456/";
+    const files = [
+      mirrorEntry(dir + "SOUL.md", "Atlas", " act_secret "),
+      ...[
+        "act_secret.md",
+        "notes-act_secret.md",
+        "notes_act_secret.md",
+        "act_secret_v2.md",
+        "act_secretary.md",
+        "notes.md",
+      ].map((path) =>
+        mirrorEntry(
+          ` ${dir}${path} `,
+          undefined,
+          undefined,
+          "agent_skill_file",
+        ),
+      ),
+      mirrorEntry(dir + "MEMORY.md", "A_act_secret", undefined, "agent_memory"),
+    ];
+    const rows = mirrorFileRows(files, true, translate);
+    expect(rows.map((row) => row.label)).toEqual([
+      "SOUL.md",
+      ...Array(4).fill(translate(m.tabMirror)),
+      "act_secretary.md",
+      "notes.md",
+      "MEMORY.md",
+    ]);
+    expect(rows.every((row) => row.accessibleName.endsWith(" · Atlas"))).toBe(
+      true,
+    );
+    expect(new Set(rows.map((row) => row.accessibleName)).size).toBe(
+      files.length,
+    );
+  });
+
+  it("leaves conflicting directory ownership neutral and stable", () => {
+    const dir = "agents/shared--111111/";
+    const files = [
+      mirrorEntry(dir + "SOUL.md", "Alpha", "act_a"),
+      mirrorEntry(dir + "MEMORY.md", "Beta", "act_b", "agent_memory"),
+      mirrorEntry(dir + "mcps.yaml", undefined, undefined, "agent_mcps"),
+      mirrorEntry(
+        dir + "notes_act_b.md",
+        undefined,
+        undefined,
+        "agent_skill_file",
+      ),
+    ];
+    const rows = mirrorFileRows(files, true, translate);
+    expect(rows.map((row) => row.heading)).toEqual([
+      "Alpha",
+      "Beta",
+      ...Array(2).fill(`${translate(m.mirrorGroupAgents)} (1)`),
+    ]);
+    expect(rows[3]!.label).toBe(translate(m.tabMirror));
+    expect(mirrorFileRows(files.reverse(), true, translate)).toEqual(
+      rows.reverse(),
+    );
+  });
+
+  it("keeps missing and blank owners together and a literal undefined name separate", () => {
+    const [missing, blank, named] = mirrorFileRows(
+      [
+        mirrorEntry(" /Users/private/SOUL.md"),
+        mirrorEntry("custom/other.md", " "),
+        mirrorEntry("custom/MEMORY.md", "undefined"),
+      ],
+      true,
+      translate,
+    );
+    expect(missing!.key).toBe(blank!.key);
+    expect(missing!.key).not.toBe(named!.key);
+    expect(missing!.label).toBe("SOUL.md");
+    expect(missing!.heading).not.toBe(translate(m.mirrorGroupAgents));
+    expect(named!.heading).toBe("undefined");
+  });
+
+  it.each([true, false])(
+    "reserves complete names with separator collisions (expert %s)",
+    (expert) => {
+      const files = [
+        mirrorEntry("agents/a/SOUL.md", "Team · Ops"),
+        mirrorEntry(
+          "agents/b/SOUL.md · Team",
+          "Ops",
+          undefined,
+          "agent_skill_file",
+        ),
+        mirrorEntry(
+          "agents/b/journal/2026-12.md",
+          "Ops",
+          undefined,
+          "agent_journal",
+        ),
+        mirrorEntry(
+          "agents/c/Journal",
+          "2026-12 · Ops",
+          undefined,
+          "agent_skill_file",
+        ),
+      ];
+      const names = () =>
+        mirrorFileRows(files, expert, translate).map(
+          (row) => row.accessibleName,
+        );
+      const initial = names();
+      expect(new Set(initial).size).toBe(files.length);
+      files.reverse();
+      expect(names()).toEqual(initial.reverse());
+    },
+  );
+
+  it.each([true, false])(
+    "keeps skill versions and scopes but hides private accounts and paths (expert %s)",
+    (expert) => {
+      const skill = (dir: string, path: string, owner: string) =>
+        mirrorEntry(
+          `agents/${dir}/skills/ui-kit/${path}`,
+          owner,
+          undefined,
+          "agent_skill_file",
+        );
+      const examples = [
+        ["docs/guide@v2.md", "Ops @ Tokyo"],
+        ["packages/@scope/README.md", "A: Support"],
+        ["scripts/tool@v2.ts", "Ops@Work"],
+        ["assets/icon@2x.svg", "@Writer"],
+        ["docs/guide@2.0.md", "Writer@v2"],
+        ["docs/@index.md", "/plan Helper"],
+        ["packages/react@19/README.md", "UI /UX"],
+      ] as const;
+      const rows = mirrorFileRows(
+        examples.map(([path, name], i) => skill(String(i), path, name)),
+        expert,
+        translate,
+      );
+      for (const [i, [path, name]] of examples.entries()) {
+        expect(rows[i]!.label).toBe("skills/ui-kit/" + path);
+        expect(rows[i]!.heading).toBe(name);
+        expect(rows[i]!.accessibleName).toBe(`skills/ui-kit/${path} · ${name}`);
+      }
+      const privateRows = mirrorFileRows(
+        [
+          skill("a", "docs/private@example.invalid", "private@example.invalid"),
+          skill("b", "docs/file.md", "C:\\Users\\private"),
+          skill(
+            "c",
+            "docs/private@example.invalid.md",
+            "private@example.invalid",
+          ),
+          skill("d", "private@example.invalid/file.md", "/Users/private"),
+          skill("e", "docs/file.md", "C:/Users/private"),
+          {
+            ...skill("f", "docs/file.md", "Atlas_act_secret"),
+            agent_actor_id: "act_secret",
+          },
+        ],
+        expert,
+        translate,
+      );
+      for (const row of privateRows) {
+        expect(row.accessibleName).not.toMatch(/private|@|Users|act_secret/u);
+      }
+    },
+  );
+
+  it("reserves the global heading and matches each numbered heading to its button", () => {
+    const global = translate(m.mirrorGroupProfile);
+    const files = [
+      mirrorEntry("profile/RULES.md", undefined, undefined, "rules"),
+      mirrorEntry("agents/first/SOUL.md", "Atlas", "act_z"),
+      mirrorEntry("agents/last/SOUL.md", "Atlas", "act_a"),
+      mirrorEntry("agents/other/SOUL.md", global, "act_c"),
+    ];
+    const rows = mirrorFileRows(files, true, translate);
+    expect(rows.map((row) => row.heading)).toEqual([
+      global,
+      "Atlas (2)",
+      "Atlas (1)",
+      `${global} (1)`,
+    ]);
+    for (const row of rows) {
+      expect(row.accessibleName).toBe(`${row.label} · ${row.heading}`);
+    }
+    expect(mirrorFileRows(files.reverse(), true, translate)).toEqual(
+      rows.reverse(),
+    );
+  });
+
+  it.each([
+    ["en", true],
+    ["zh-CN", true],
+    ["en", false],
+    ["zh-CN", false],
+  ] as const)(
+    "keeps %s mirror buttons distinct after filtering and reordering (expert %s)",
+    async (language, expert) => {
+      await setLanguage(language);
+      const client = makeFakeClient();
+      const tree = await client.getTree("ten_demo");
+      const target = "agents/summer--def456/MEMORY.md";
+      const config = "agents/spring--abc123/mcps.yaml";
+      const entries = [
+        tree.entries[1]!,
+        mirrorEntry(config, "Atlas", "act_a", "agent_mcps"),
+        mirrorEntry(target, "Atlas", "act_b", "agent_memory"),
+        mirrorEntry(
+          "agents/spring--abc123/MEMORY.md",
+          "Atlas",
+          "act_a",
+          "agent_memory",
+        ),
+        mirrorEntry(
+          "agents/old--abc123/MEMORY.md",
+          "Atlas",
+          "act_a",
+          "agent_memory",
+        ),
+        mirrorEntry(
+          "agents/private--abc456/MEMORY.md",
+          " ",
+          undefined,
+          "agent_memory",
+        ),
+      ];
+      client.getTree = vi.fn(async () => ({ ...tree, entries }));
+      client.getFile = vi.fn(async (_tenant, path) => ({
+        entry: entries.find((entry) => entry.relative_path === path)!,
+        authority_content: path === target ? "Summer notes" : "Other notes",
+        redactions: [],
+        diff_hunks: [],
+        added_lines: 0,
+        removed_lines: 0,
+      }));
+      const { queryClient, setExpert } = renderPage({
+        client,
+        isExpertOverride: expert,
+      });
+      const label = expert ? "MEMORY.md" : translate(m.simpleLabelMemory);
+      const rules = expert ? "profile/RULES.md" : translate(m.simpleLabelRules);
+      const button = (name: string) => screen.getByRole("button", { name });
+      const summer = await screen.findByRole("button", {
+        name: `${label} · Atlas (2)`,
+      });
+      expect(summer.textContent).toBe(label);
+      expect(screen.getByText("Atlas (2)").parentElement).toContainElement(
+        summer,
+      );
+      expect(within(summer).getByTitle(label)).toHaveTextContent(label);
+      expect(summer).not.toHaveAccessibleDescription();
+      expect(button(`${label} (1) · Atlas (1)`)).toBeVisible();
+      expect(button(`${label} (2) · Atlas (1)`)).toBeVisible();
+      expect(
+        button(`${label} · ${translate(m.mirrorGroupAgents)} (1)`),
+      ).toBeVisible();
+      const profile = button(`${rules} · ${translate(m.mirrorGroupProfile)}`);
+      expect(profile).toHaveAttribute("aria-current", "true");
+      if (!expert) {
+        const advanced = "mcps.yaml · Atlas (1)";
+        expect(screen.queryByRole("button", { name: advanced })).toBeNull();
+        fireEvent.click(
+          button(translate(m.mirrorShowAdvancedFiles, { count: 1 })),
+        );
+        expect(button(advanced)).toBeVisible();
+        fireEvent.click(button(advanced));
+        const preview = await screen.findByText(config);
+        expect(button(advanced)).toHaveAttribute("aria-current", "true");
+        fireEvent.click(button(translate(m.mirrorHideAdvancedFiles)));
+        expect(screen.queryByRole("button", { name: advanced })).toBeNull();
+        expect(screen.queryByRole("button", { current: true })).toBeNull();
+        expect(preview).toBeVisible();
+      }
+      summer.focus();
+      fireEvent.click(summer);
+      expect(await screen.findByText("Summer notes")).toBeVisible();
+      expect(summer).toHaveFocus();
+      expect(profile).not.toHaveAttribute("aria-current");
+      expect(summer).toHaveAttribute("aria-current", "true");
+      const filter = screen.getByRole("searchbox");
+      fireEvent.change(filter, { target: { value: "summer" } });
+      expect(button(`${label} · Atlas (2)`)).toBe(summer);
+      fireEvent.change(filter, { target: { value: "" } });
+      queryClient.setQueryData(vaultMirrorTreeQueryKey("ten_demo"), {
+        ...tree,
+        entries: [...entries].reverse(),
+      });
+      await waitFor(() =>
+        expect(screen.getAllByText(label).at(-1)?.closest("button")).toBe(
+          summer,
+        ),
+      );
+      expect(summer).toHaveAccessibleName(`${label} · Atlas (2)`);
+      expect(summer).toHaveAttribute("aria-current", "true");
+      fireEvent.change(filter, { target: { value: "spring" } });
+      expect(screen.queryByRole("button", { current: true })).toBeNull();
+      expect(screen.getByText("Summer notes")).toBeVisible();
+      fireEvent.change(filter, { target: { value: "" } });
+      expect(button(`${label} · Atlas (2)`)).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
+      expect(
+        screen.getByTestId("vault-mirror-detail-header"),
+      ).toHaveTextContent(target);
+      setExpert(!expert);
+      await act(() => setLanguage(language === "en" ? "zh-CN" : "en"));
+      const nextLabel = expert ? translate(m.simpleLabelMemory) : "MEMORY.md";
+      const current = button(`${nextLabel} · Atlas (2)`);
+      expect(current).toHaveAttribute("aria-current", "true");
+      expect(screen.getByText("Atlas (2)").parentElement).toContainElement(
+        current,
+      );
+      expect(screen.getByTestId("vault-mirror-detail-meta")).toHaveTextContent(
+        translate(m.readOnlyBadge),
+      );
+      expect(screen.getByText("Summer notes")).toBeVisible();
+      expect(client.applyEdits).not.toHaveBeenCalled();
+      expect(client.discardEdits).not.toHaveBeenCalled();
+    },
+  );
+
   it("renders external edit diff and applies local changes back to authority", async () => {
     const desktopBridge: DesktopVaultMirrorBridge = {
       openFolder: vi.fn(async () => ({ ok: true as const })),
@@ -599,9 +985,9 @@ describe("VaultRecoveryPage", () => {
     await screen.findByText("mcps.yaml");
 
     // Clicking the orphaned file opens the orphaned review bar + disk content + discard button.
-    const orphanedBtn = screen.getByTitle(
-      "agents/deleted-helper--999999/SOUL.md",
-    );
+    const orphanedBtn = screen.getByRole("button", {
+      name: "Instructions (SOUL.md) · Deleted Helper",
+    });
     fireEvent.click(orphanedBtn);
     await screen.findByText("Orphaned local edit preserved on disk");
     await screen.findByText("# Preserved local notes for deleted helper");
