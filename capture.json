@@ -1,0 +1,3676 @@
+{
+  "setup": "Production Web, isolated Chromium, zh-CN. Synthetic API responses and uploaded read-only Markdown. No live account or message sends. Each label uses a new browser context. Default viewport 1573 x 820, 518 px docked panel.",
+  "legend": {
+    "same": "Returned to the exact initial Room URL.",
+    "doc": "The second document heading is visible in the open pane.",
+    "visible": "Panel has visible width.",
+    "chat": "Room surface has visible width.",
+    "px": "Measured rendered width.",
+    "width": "Resize handle value.",
+    "draft": "Unsent composer matches the original.",
+    "overlay": "(max-width: 70rem) matches.",
+    "safe": "On hide or closing the last tab focus is inside the Room and the next Enter or Space leaves the URL unchanged.",
+    "focus": "One run per combination of history depth, pointer, Enter on Back or Meta+[, and hide + Enter or both tab Close buttons + Space. Focus arrays are tag, accessible label or test id, scope and disabled state.",
+    "simple": "Browser Back in Simple mode.",
+    "tool": "Tool-only visit, file then selected in a second same-origin window.",
+    "visit": "Tool-only visit, file then selected in another visit to the same Room.",
+    "profile": "Click a synthetic human mention, visit network activity, Back twice, Forward and Back, then hide manually and repeat Forward and Back.",
+    "escape": "Additional observation only. Escape with a selected tab focused did not close either revision. The paired close probes use the two explicit tab buttons."
+  },
+  "revisions": {
+    "before": {
+      "sha": "cd1f036e704aaec4975cadd12d5ff5cfd3379e7c",
+      "observations": {
+        "profile-light": {
+          "label": "profile-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "mid": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "forward": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "again": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-forward"
+          },
+          "closed": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-forward"
+          },
+          "sent": 0
+        },
+        "profile-dark": {
+          "label": "profile-dark",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "mid": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "forward": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "again": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-forward"
+          },
+          "closed": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-forward"
+          },
+          "sent": 0
+        },
+        "profile-repeat": {
+          "label": "profile-repeat",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "mid": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "forward": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "again": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-forward"
+          },
+          "closed": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-forward"
+          },
+          "sent": 0
+        },
+        "direct-light": {
+          "label": "direct-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "direct-dark": {
+          "label": "direct-dark",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "direct-repeat": {
+          "label": "direct-repeat",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "five-light": {
+          "label": "five-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/recovery",
+            "/t/tenant-e2e/settings/modules",
+            "/t/tenant-e2e/settings/tools/computer-use",
+            "/t/tenant-e2e/settings/tools/knowledge-vaults"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "five-dark": {
+          "label": "five-dark",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/recovery",
+            "/t/tenant-e2e/settings/modules",
+            "/t/tenant-e2e/settings/tools/computer-use",
+            "/t/tenant-e2e/settings/tools/knowledge-vaults"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "five-repeat": {
+          "label": "five-repeat",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/recovery",
+            "/t/tenant-e2e/settings/modules",
+            "/t/tenant-e2e/settings/tools/computer-use",
+            "/t/tenant-e2e/settings/tools/knowledge-vaults"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "atlas-light": {
+          "label": "atlas-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/models",
+            "/t/tenant-e2e/settings/data",
+            "/t/tenant-e2e/settings/companion",
+            "/t/tenant-e2e/settings/phones",
+            "/t/tenant-e2e/settings/about",
+            "/t/tenant-e2e/evolution"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "atlas-dark": {
+          "label": "atlas-dark",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/models",
+            "/t/tenant-e2e/settings/data",
+            "/t/tenant-e2e/settings/companion",
+            "/t/tenant-e2e/settings/phones",
+            "/t/tenant-e2e/settings/about",
+            "/t/tenant-e2e/evolution"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "atlas-repeat": {
+          "label": "atlas-repeat",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/models",
+            "/t/tenant-e2e/settings/data",
+            "/t/tenant-e2e/settings/companion",
+            "/t/tenant-e2e/settings/phones",
+            "/t/tenant-e2e/settings/about",
+            "/t/tenant-e2e/evolution"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "focus-bottom-click-hide": {
+          "label": "focus-bottom-click-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": false,
+          "sent": 0
+        },
+        "focus-bottom-click-close": {
+          "label": "focus-bottom-click-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": false,
+          "sent": 0
+        },
+        "focus-bottom-keyboard-hide": {
+          "label": "focus-bottom-keyboard-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": false,
+          "sent": 0
+        },
+        "focus-bottom-keyboard-close": {
+          "label": "focus-bottom-keyboard-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": false,
+          "sent": 0
+        },
+        "focus-bottom-shortcut-hide": {
+          "label": "focus-bottom-shortcut-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-bottom-shortcut-close": {
+          "label": "focus-bottom-shortcut-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-earlier-click-hide": {
+          "label": "focus-earlier-click-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-back"
+          },
+          "origin": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "close": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-design/chat",
+          "safe": false,
+          "sent": 0
+        },
+        "focus-earlier-click-close": {
+          "label": "focus-earlier-click-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-back"
+          },
+          "origin": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "close": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-design/chat",
+          "safe": false,
+          "sent": 0
+        },
+        "focus-earlier-keyboard-hide": {
+          "label": "focus-earlier-keyboard-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-back"
+          },
+          "origin": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "close": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-design/chat",
+          "safe": false,
+          "sent": 0
+        },
+        "focus-earlier-keyboard-close": {
+          "label": "focus-earlier-keyboard-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-back"
+          },
+          "origin": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "close": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-design/chat",
+          "safe": false,
+          "sent": 0
+        },
+        "focus-earlier-shortcut-hide": {
+          "label": "focus-earlier-shortcut-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-earlier-shortcut-close": {
+          "label": "focus-earlier-shortcut-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "manual-light": {
+          "label": "manual-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "focus": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "sent": 0
+        },
+        "closed-light": {
+          "label": "closed-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "MAIN"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "collapsed-light": {
+          "label": "collapsed-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-0",
+            "draft": true,
+            "overlay": false,
+            "focus": "TEXTAREA"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-0",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "pin-light": {
+          "label": "pin-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "tool-light": {
+          "label": "tool-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "自动化",
+            "stored": "routines:current",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "visit-light": {
+          "label": "visit-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "自动化",
+            "stored": "routines:current",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "isolate-light": {
+          "label": "isolate-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "other": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "different": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-design/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": false,
+            "overlay": false,
+            "focus": "TEXTAREA"
+          },
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "1119-light": {
+          "label": "1119-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": true,
+            "focus": "BODY"
+          },
+          "reopened": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "1120-light": {
+          "label": "1120-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": false,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 1063,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": true,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "1121-light": {
+          "label": "1121-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "1030-light": {
+          "label": "1030-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": true,
+            "focus": "BODY"
+          },
+          "reopened": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "simple-light": {
+          "label": "simple-light",
+          "layout": "simple",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-0",
+            "draft": true,
+            "overlay": false,
+            "focus": "TEXTAREA"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-0",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        }
+      },
+      "pinnedAndManualReturn": {
+        "pinned": {
+          "same": true,
+          "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "chat": true,
+          "doc": false,
+          "visible": true,
+          "profile": false,
+          "width": "518",
+          "px": 518,
+          "selected": "任务 · 研究分析员",
+          "stored": "agentTasks:actor-research",
+          "draft": false,
+          "overlay": false,
+          "focus": "BODY"
+        },
+        "active": [
+          "BUTTON",
+          "room-header-task-sidebar-toggle",
+          "room",
+          false
+        ]
+      },
+      "at1200px18pxDefault": {
+        "same": true,
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "chat": false,
+        "doc": true,
+        "visible": true,
+        "profile": false,
+        "width": "518",
+        "px": 1143,
+        "selected": "观测记录",
+        "stored": "file:doc-observe-1",
+        "draft": true,
+        "overlay": true,
+        "focus": "BODY"
+      },
+      "escapeWithDocumentTabFocused": {
+        "one": {
+          "same": true,
+          "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "chat": true,
+          "doc": true,
+          "visible": true,
+          "profile": false,
+          "width": "518",
+          "px": 518,
+          "selected": "观测记录",
+          "stored": "file:doc-observe-1",
+          "draft": true,
+          "overlay": false,
+          "focus": "BUTTON"
+        },
+        "two": {
+          "same": true,
+          "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "chat": true,
+          "doc": true,
+          "visible": true,
+          "profile": false,
+          "width": "518",
+          "px": 518,
+          "selected": "观测记录",
+          "stored": "file:doc-observe-1",
+          "draft": true,
+          "overlay": false,
+          "focus": "BUTTON"
+        }
+      }
+    },
+    "after": {
+      "sha": "7e69bc52e1d305b56f31d250b92826b23d4ebea9",
+      "tree": "079b193eb58029ac1d76d080c2ef9e9471b9992c",
+      "observations": {
+        "profile-light": {
+          "label": "profile-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "mid": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "forward": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "again": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "closed": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "MAIN"
+          },
+          "sent": 0
+        },
+        "profile-dark": {
+          "label": "profile-dark",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "mid": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "forward": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "again": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "closed": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "MAIN"
+          },
+          "sent": 0
+        },
+        "profile-repeat": {
+          "label": "profile-repeat",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "mid": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "forward": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat?profile=actor-owner",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": true,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "H2"
+          },
+          "again": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "closed": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "MAIN"
+          },
+          "sent": 0
+        },
+        "direct-light": {
+          "label": "direct-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "direct-dark": {
+          "label": "direct-dark",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "direct-repeat": {
+          "label": "direct-repeat",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "five-light": {
+          "label": "five-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/recovery",
+            "/t/tenant-e2e/settings/modules",
+            "/t/tenant-e2e/settings/tools/computer-use",
+            "/t/tenant-e2e/settings/tools/knowledge-vaults"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "five-dark": {
+          "label": "five-dark",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/recovery",
+            "/t/tenant-e2e/settings/modules",
+            "/t/tenant-e2e/settings/tools/computer-use",
+            "/t/tenant-e2e/settings/tools/knowledge-vaults"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "five-repeat": {
+          "label": "five-repeat",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/recovery",
+            "/t/tenant-e2e/settings/modules",
+            "/t/tenant-e2e/settings/tools/computer-use",
+            "/t/tenant-e2e/settings/tools/knowledge-vaults"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "atlas-light": {
+          "label": "atlas-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/models",
+            "/t/tenant-e2e/settings/data",
+            "/t/tenant-e2e/settings/companion",
+            "/t/tenant-e2e/settings/phones",
+            "/t/tenant-e2e/settings/about",
+            "/t/tenant-e2e/evolution"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "atlas-dark": {
+          "label": "atlas-dark",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/models",
+            "/t/tenant-e2e/settings/data",
+            "/t/tenant-e2e/settings/companion",
+            "/t/tenant-e2e/settings/phones",
+            "/t/tenant-e2e/settings/about",
+            "/t/tenant-e2e/evolution"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "atlas-repeat": {
+          "label": "atlas-repeat",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network",
+            "/t/tenant-e2e/settings/models",
+            "/t/tenant-e2e/settings/data",
+            "/t/tenant-e2e/settings/companion",
+            "/t/tenant-e2e/settings/phones",
+            "/t/tenant-e2e/settings/about",
+            "/t/tenant-e2e/evolution"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "focus-bottom-click-hide": {
+          "label": "focus-bottom-click-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-bottom-click-close": {
+          "label": "focus-bottom-click-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-bottom-keyboard-hide": {
+          "label": "focus-bottom-keyboard-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-bottom-keyboard-close": {
+          "label": "focus-bottom-keyboard-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-bottom-shortcut-hide": {
+          "label": "focus-bottom-shortcut-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-bottom-shortcut-close": {
+          "label": "focus-bottom-shortcut-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-earlier-click-hide": {
+          "label": "focus-earlier-click-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-back"
+          },
+          "origin": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-earlier-click-close": {
+          "label": "focus-earlier-click-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-back"
+          },
+          "origin": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-earlier-keyboard-hide": {
+          "label": "focus-earlier-keyboard-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-back"
+          },
+          "origin": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-earlier-keyboard-close": {
+          "label": "focus-earlier-keyboard-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "nav-history-back"
+          },
+          "origin": [
+            "BUTTON",
+            "nav-history-back",
+            "outside",
+            false
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-earlier-shortcut-hide": {
+          "label": "focus-earlier-shortcut-hide",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Enter",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "focus-earlier-shortcut-close": {
+          "label": "focus-earlier-shortcut-close",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "origin": [
+            "BODY",
+            null,
+            "outside",
+            null
+          ],
+          "close": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "key": "Space",
+          "end": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "safe": true,
+          "sent": 0
+        },
+        "manual-light": {
+          "label": "manual-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "focus": [
+            "MAIN",
+            "Room 研究分析员",
+            "room",
+            null
+          ],
+          "sent": 0
+        },
+        "closed-light": {
+          "label": "closed-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "MAIN"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "collapsed-light": {
+          "label": "collapsed-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-0",
+            "draft": true,
+            "overlay": false,
+            "focus": "TEXTAREA"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-0",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "pin-light": {
+          "label": "pin-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "tool-light": {
+          "label": "tool-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "自动化",
+            "stored": "routines:current",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "visit-light": {
+          "label": "visit-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "自动化",
+            "stored": "routines:current",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "isolate-light": {
+          "label": "isolate-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "other": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "different": {
+            "same": false,
+            "path": "/t/tenant-e2e/rooms/room-design/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": false,
+            "overlay": false,
+            "focus": "TEXTAREA"
+          },
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "1119-light": {
+          "label": "1119-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": true,
+            "focus": "BODY"
+          },
+          "reopened": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "1120-light": {
+          "label": "1120-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": true,
+            "focus": "BODY"
+          },
+          "reopened": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "1121-light": {
+          "label": "1121-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "1030-light": {
+          "label": "1030-light",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BUTTON"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": true,
+            "focus": "BODY"
+          },
+          "reopened": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": true,
+            "visible": true,
+            "profile": false,
+            "width": "518",
+            "px": 518,
+            "selected": "观测记录",
+            "stored": "file:doc-observe-1",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        },
+        "simple-light": {
+          "label": "simple-light",
+          "layout": "simple",
+          "start": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-0",
+            "draft": true,
+            "overlay": false,
+            "focus": "TEXTAREA"
+          },
+          "history": [
+            "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "/t/tenant-e2e/settings/system?tab=network"
+          ],
+          "result": {
+            "same": true,
+            "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+            "chat": true,
+            "doc": false,
+            "visible": false,
+            "profile": false,
+            "stored": "file:doc-observe-0",
+            "draft": true,
+            "overlay": false,
+            "focus": "BODY"
+          },
+          "sent": 0
+        }
+      },
+      "pinnedAndManualReturn": {
+        "pinned": {
+          "same": true,
+          "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "chat": true,
+          "doc": false,
+          "visible": true,
+          "profile": false,
+          "width": "518",
+          "px": 518,
+          "selected": "任务 · 研究分析员",
+          "stored": "agentTasks:actor-research",
+          "draft": false,
+          "overlay": false,
+          "focus": "BODY"
+        },
+        "active": [
+          "BUTTON",
+          "room-header-task-sidebar-toggle",
+          "room",
+          false
+        ]
+      },
+      "at1200px18pxDefault": {
+        "same": true,
+        "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+        "chat": true,
+        "doc": false,
+        "visible": false,
+        "profile": false,
+        "stored": "file:doc-observe-1",
+        "draft": true,
+        "overlay": true,
+        "focus": "BODY"
+      },
+      "escapeWithDocumentTabFocused": {
+        "one": {
+          "same": true,
+          "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "chat": true,
+          "doc": true,
+          "visible": true,
+          "profile": false,
+          "width": "518",
+          "px": 518,
+          "selected": "观测记录",
+          "stored": "file:doc-observe-1",
+          "draft": true,
+          "overlay": false,
+          "focus": "BUTTON"
+        },
+        "two": {
+          "same": true,
+          "path": "/t/tenant-e2e/rooms/room-research-dm/chat",
+          "chat": true,
+          "doc": true,
+          "visible": true,
+          "profile": false,
+          "width": "518",
+          "px": 518,
+          "selected": "观测记录",
+          "stored": "file:doc-observe-1",
+          "draft": true,
+          "overlay": false,
+          "focus": "BUTTON"
+        }
+      }
+    }
+  },
+  "sha256": {
+    "1120-light-after.png": "828eae6ae5ee155fcd59cbad1152dbae30fc171439480f6a756133891d1593eb",
+    "1120-light-before.png": "5e0a483b4071e117f3800a74d17e8f7072e035f678ba101609c0c7a4254cde88",
+    "atlas-after.mp4": "a34d62a26c1f0893237773bdbc9184457122fc84bb4a77b7a955071955431da2",
+    "atlas-before.mp4": "eb272ba887940fbe8fdad53526fac8b41f6b35de587feafd8f8bed57708cf74d",
+    "direct-after.mp4": "2d815564eb5259f130abdd2871418f9f51e8e9f7522b409df4d27932bbe0a4ed",
+    "direct-before.mp4": "7efd5af8b46b0a996aa736d1c103fe179ba62716f16bc2d3650e8fada839ff46",
+    "direct-dark-after.png": "5a63bb393ba56dd667c4b565209336efffd2f7111ca1dfa0b15c1d0a4f74dca3",
+    "direct-dark-before.png": "5487b5fbffd262c7d40637dead9b45981ad3f7bfa42ab3cb387be5172c3feadb",
+    "direct-light-after.png": "6507ae32bbe1f38c0d0a115a9356dd665e52396d44d4057d6b76c387fc304995",
+    "direct-light-before.png": "25b3cb5de3c16c9cc80a3d4f83d51b8cff6f8f1648f9c1f9363a6de7a13dbb10",
+    "five-after.mp4": "44d323fdcfb3c97b8be617395d9547f186b390f4c59bd065e3b6e7a4986ffb2d",
+    "five-before.mp4": "486038198ab9af4c3303da54542f9a04dd47779a3f03a8846c3c2f52d0db2634",
+    "focus-after.png": "d2afe663c5e7f038d07976a78e3fdda2e788fdc1e0a066ccca544f8a446b019c",
+    "focus-before.png": "521690e72e8846584368ffe60a21b92558ef1cffb89ea7889c5e76c76e36d588",
+    "focus-bottom-click-close-after.mp4": "44a4853b54b68838b3600a250e8d03f66efc5eb4a3dfbf6d1ac75078d37ccc2c",
+    "focus-bottom-click-close-before.mp4": "96fe1f2e441f9d98325de456825e6e907cf8eb3d0a92a713f726bfa2869cec18",
+    "focus-earlier-keyboard-hide-after.mp4": "aebaa3afed6f91c830d38492a6e9174817e983cc278da353d6431448a8c5d992",
+    "focus-earlier-keyboard-hide-before.mp4": "cb1b6a5b960a619f5b8d069dda544632293e3e2f5683885634bfd041b57108ad",
+    "profile-after.mp4": "45abab9dad599a2bd5a38211d64b3129b72f182315407cd302805ca79e7c7023",
+    "profile-before.mp4": "2e9afe8b3ac5d2cb7140accec7be3ac243d823bd7c9b01599ae39462d23936c9",
+    "profile-dark-after.png": "55b29ed16114a04ecd65a26fd0d6693429bf55378c84494cf34063bb4a76a5b9",
+    "profile-dark-before.png": "33daeb22506b8f7b90ef3434ac096892c1149fca5656c2451ab76f9b4308ff20",
+    "profile-light-after.png": "25b3cb5de3c16c9cc80a3d4f83d51b8cff6f8f1648f9c1f9363a6de7a13dbb10",
+    "profile-light-before.png": "5c14e3be35bd24a4ba57a045760f8dca75b4b9e3dba9507e522cb00e5dac5ef4",
+    "tool-light-after.png": "0a0e3948088bbf0467ac8a861e23893b6674d74b9084b1aac5182cc9944b748a",
+    "tool-light-before.png": "78e8a848bc89e5415e8e8b2e7865d77038be2fa0d9a83310a48d1a5f152684ef"
+  }
+}
