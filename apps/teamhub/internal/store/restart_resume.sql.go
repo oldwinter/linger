@@ -100,7 +100,7 @@ SELECT
 FROM agent_local_runs src
 WHERE src.run_id = $2::text
   AND src.context_key = $3::text
-RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown
+RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown, claim_not_before
 `
 
 type CreateRecoveryAgentLocalRunParams struct {
@@ -138,6 +138,7 @@ func (q *Queries) CreateRecoveryAgentLocalRun(ctx context.Context, arg CreateRec
 		&i.PolicyMode,
 		&i.ExternalTaint,
 		&i.EstimatedContextBreakdown,
+		&i.ClaimNotBefore,
 	)
 	return i, err
 }

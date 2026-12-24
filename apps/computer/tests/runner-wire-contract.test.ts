@@ -156,6 +156,12 @@ const agentFrames = [
   },
   {
     type: "execute",
+    kind: "local_models_static_metrics",
+    ...localCapability,
+    command_id: "capability-local-metrics-1",
+  },
+  {
+    type: "execute",
     kind: "local_models",
     ...localCapability,
     action: "load",

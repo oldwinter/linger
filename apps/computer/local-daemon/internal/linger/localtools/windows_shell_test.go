@@ -148,7 +148,7 @@ func TestInstalledAcceptsSlimToolsManifestAndOptionalPacksOverlay(t *testing.T) 
 		"versions": map[string]string{
 			"playwright": "0.0.86",
 			"pi":         "1.5.2",
-			"cua":        "0.35.4",
+			"cua":        "0.84.1",
 			"quickjs":    "3.6.2",
 		},
 		"playwright_entry": "",
@@ -301,7 +301,7 @@ func TestInstalledDiscoversWindowsWebInstallerExtensionsDirectory(t *testing.T) 
 		"versions": map[string]string{
 			"playwright": "0.0.86",
 			"pi":         "1.5.2",
-			"cua":        "0.35.4",
+			"cua":        "0.84.1",
 			"quickjs":    "3.6.2",
 		},
 		"playwright_entry": "",

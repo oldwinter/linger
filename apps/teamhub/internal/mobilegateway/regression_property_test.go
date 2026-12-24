@@ -30,7 +30,7 @@ import (
 	"pgregory.net/rapid"
 )
 
-func propNewTestSession(ctx context.Context, outCap, urgentCap, asyncCap int, pending bool, handler http.Handler) (*session, context.CancelCauseFunc) {
+func propNewTestSession(ctx context.Context, asyncCap int, pending bool, handler http.Handler) (*session, context.CancelCauseFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -49,8 +49,8 @@ func propNewTestSession(ctx context.Context, outCap, urgentCap, asyncCap int, pe
 		logger:      slog.New(slog.DiscardHandler),
 		ctx:         sctx,
 		cancel:      cancel,
-		out:         make(chan []byte, outCap),
-		urgent:      make(chan []byte, urgentCap),
+		outbound:    newOutboundQueue(sctx),
+		pacer:       newBulkPacer(false, time.Now),
 		asyncResets: make(chan struct{}, asyncCap),
 		streams:     map[uint32]*stream{},
 	}
@@ -136,7 +136,7 @@ func assertStreamQueueInvariants(rt *rapid.T, st *stream, expectedCount, expecte
 func TestPropertyStreamQueueFrameCountAndWindowCap(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
-		s, cancel := propNewTestSession(context.Background(), 2048, 64, 4, false, nil)
+		s, cancel := propNewTestSession(context.Background(), 4, false, nil)
 		defer cancel(nil)
 		st := newStream(s, 1)
 		defer st.finish()
@@ -219,7 +219,7 @@ func TestPropertyStreamQueueFrameCountAndWindowCap(t *testing.T) {
 func TestPropertyStreamBodyLifecycleStateMachine(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
-		s, cancel := propNewTestSession(context.Background(), 2048, 64, 4, false, nil)
+		s, cancel := propNewTestSession(context.Background(), 4, false, nil)
 		defer cancel(nil)
 		st := newStream(s, 3)
 		defer st.finish()
@@ -237,17 +237,16 @@ func TestPropertyStreamBodyLifecycleStateMachine(t *testing.T) {
 		drainWindowFrames := func() int {
 			count := 0
 			for {
-				select {
-				case raw := <-s.out:
-					f, err := decodeFrame(raw)
-					if err != nil {
-						rt.Fatalf("decodeFrame from out: %v", err)
-					}
-					if f.kind == frameWindow {
-						count++
-					}
-				default:
+				item, _, ok := s.outbound.next(time.Now(), s.pacer)
+				if !ok {
 					return count
+				}
+				f, err := decodeFrame(item.plaintext)
+				if err != nil {
+					rt.Fatalf("decodeFrame from out: %v", err)
+				}
+				if f.kind == frameWindow {
+					count++
 				}
 			}
 		}
@@ -434,17 +433,19 @@ func TestPropertyStreamBodyLifecycleStateMachine(t *testing.T) {
 func TestPropertySessionApproveNonblockingAndGuard(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
-		urgentCap := rapid.IntRange(1, 8).Draw(rt, "urgent_cap")
+		urgentCap := controlQueueDepth
 		urgentFill := rapid.IntRange(0, urgentCap).Draw(rt, "urgent_fill")
 		pending := rapid.Bool().Draw(rt, "pending")
 		preClosing := rapid.Bool().Draw(rt, "pre_closing")
 		callers := rapid.IntRange(1, 6).Draw(rt, "callers")
 		digest := rapid.SliceOfN(rapid.Byte(), 1, 32).Draw(rt, "digest")
 
-		s, cancel := propNewTestSession(context.Background(), 16, urgentCap, 4, pending, nil)
+		s, cancel := propNewTestSession(context.Background(), 4, pending, nil)
 		defer cancel(nil)
 		for range urgentFill {
-			s.urgent <- []byte("filler")
+			if !s.tryControl([]byte("filler")) {
+				rt.Fatal("failed to fill control queue")
+			}
 		}
 		if preClosing {
 			s.mu.Lock()
@@ -473,8 +474,8 @@ func TestPropertySessionApproveNonblockingAndGuard(t *testing.T) {
 
 		switch {
 		case !pending || preClosing:
-			if len(s.urgent) != urgentFill {
-				rt.Fatalf("no-op approve changed urgent len from %d to %d", urgentFill, len(s.urgent))
+			if len(s.outbound.control) != urgentFill {
+				rt.Fatalf("no-op approve changed urgent len from %d to %d", urgentFill, len(s.outbound.control))
 			}
 			if s.pending() != pending {
 				rt.Fatalf("no-op approve mutated pending state")
@@ -497,8 +498,8 @@ func TestPropertySessionApproveNonblockingAndGuard(t *testing.T) {
 			if s.pending() {
 				rt.Fatal("approve with queue room left session pending")
 			}
-			if len(s.urgent) != urgentFill+1 {
-				rt.Fatalf("expected exactly one approved control frame, urgent len=%d want %d", len(s.urgent), urgentFill+1)
+			if len(s.outbound.control) != urgentFill+1 {
+				rt.Fatalf("expected exactly one approved control frame, urgent len=%d want %d", len(s.outbound.control), urgentFill+1)
 			}
 			phone := s.currentPhone()
 			if phone.ConfirmationCode != "" {
@@ -521,15 +522,17 @@ func TestPropertySessionEnqueueAsyncResetAndGoroutineDrain(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		// Part A: bounded asyncResets under full s.out and canceled enqueue/tryEnqueue.
-		outCap := rapid.IntRange(1, 4).Draw(rt, "out_cap")
+		outCap := urgentQueueDepth
 		asyncCap := rapid.IntRange(1, 6).Draw(rt, "async_cap")
 		resetBurst := rapid.IntRange(asyncCap+1, asyncCap+20).Draw(rt, "reset_burst")
 		cause := fmt.Errorf("session_cause_%d", rapid.IntRange(1, 1000).Draw(rt, "cause_id"))
 
-		s, cancel := propNewTestSession(context.Background(), outCap, 4, asyncCap, false, nil)
+		s, cancel := propNewTestSession(context.Background(), asyncCap, false, nil)
 		defer cancel(nil)
 		for range outCap {
-			s.out <- []byte("full")
+			if !s.tryReset(1, []byte("full")) {
+				rt.Fatal("failed to fill urgent queue")
+			}
 		}
 		for i := range resetBurst {
 			s.emitResetAsync(uint32(2*i+1), resetPayload{Code: "TOO_MANY_STREAMS"})
@@ -548,20 +551,17 @@ func TestPropertySessionEnqueueAsyncResetAndGoroutineDrain(t *testing.T) {
 			rt.Fatalf("asyncResets leaked %d slots after shutdown drain", len(s.asyncResets))
 		}
 
-		// Drain s.out so queue has empty capacity; canceled session must still refuse enqueue/tryEnqueue.
-		for len(s.out) > 0 {
-			<-s.out
-		}
+		// Shutdown has cleared the queue. Neither path may submit new work.
 		kind := rapid.SampledFrom([]frameType{frameData, frameReset, frameControl, frameEnd}).Draw(rt, "canceled_kind")
 		payload := rapid.SliceOfN(rapid.Byte(), 0, 64).Draw(rt, "canceled_payload")
-		if s.tryEnqueue(s.out, kind, 1, payload) {
+		if s.tryReset(1, payload) {
 			rt.Fatal("tryEnqueue succeeded on canceled session")
 		}
-		if err := s.enqueue(context.Background(), s.out, kind, 1, payload); !errors.Is(err, cause) {
+		if err := s.emitUrgent(context.Background(), kind, 1, payload); !errors.Is(err, cause) {
 			rt.Fatalf("enqueue on canceled session err=%v want %v", err, cause)
 		}
-		if len(s.out) != 0 {
-			rt.Fatalf("enqueue/tryEnqueue wrote %d items onto canceled session", len(s.out))
+		if len(s.outbound.urgent) != 0 {
+			rt.Fatalf("enqueue/tryEnqueue wrote %d items onto canceled session", len(s.outbound.urgent))
 		}
 
 		// Part B: concurrent open, emitResetAsync, and shutdown drain all streamWG goroutines before run exits.
@@ -581,7 +581,7 @@ func TestPropertySessionEnqueueAsyncResetAndGoroutineDrain(t *testing.T) {
 			_, _ = w.Write([]byte("ok"))
 		})
 
-		s2, cancel2 := propNewTestSession(context.Background(), 16, 16, 4, false, handler)
+		s2, cancel2 := propNewTestSession(context.Background(), 4, false, handler)
 		defer cancel2(nil)
 		s2.wire = wireServer
 		s2.recv = recv
@@ -876,7 +876,7 @@ func TestPropertyGatewayRawPathEncodingAndHeaderStripping(t *testing.T) {
 			seenHeaders = r.Header.Clone()
 			w.WriteHeader(http.StatusOK)
 		})
-		s, cancel := propNewTestSession(context.Background(), 32, 8, 4, false, handler)
+		s, cancel := propNewTestSession(context.Background(), 4, false, handler)
 		defer cancel(nil)
 
 		lingerSuffix := rapid.StringMatching(`[A-Za-z0-9-]{1,12}`).Draw(rt, "linger_hdr")
@@ -1425,7 +1425,7 @@ func TestPropertyDispatchPanicRecoveryAndResetSuppression(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		// Part A: responseWriter.end() reset suppression on context.Canceled / errStreamReset.
-		s, cancel := propNewTestSession(context.Background(), 16, 8, 4, false, nil)
+		s, cancel := propNewTestSession(context.Background(), 4, false, nil)
 		defer cancel(nil)
 		st := newStream(s, 1)
 		defer st.finish()
@@ -1458,8 +1458,12 @@ func TestPropertyDispatchPanicRecoveryAndResetSuppression(t *testing.T) {
 		w.end()
 
 		var frames []frame
-		for len(s.out) > 0 {
-			f, err := decodeFrame(<-s.out)
+		for {
+			item, _, ok := s.outbound.next(time.Now(), s.pacer)
+			if !ok {
+				break
+			}
+			f, err := decodeFrame(item.plaintext)
 			if err != nil {
 				rt.Fatalf("decodeFrame: %v", err)
 			}
@@ -1511,7 +1515,7 @@ func TestPropertyDispatchPanicRecoveryAndResetSuppression(t *testing.T) {
 		panickingHandler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			panic(panicVal)
 		})
-		s2, cancel2 := propNewTestSession(context.Background(), 16, 8, 4, false, panickingHandler)
+		s2, cancel2 := propNewTestSession(context.Background(), 4, false, panickingHandler)
 		defer cancel2(nil)
 		st2 := newStream(s2, 9)
 		s2.streams[9] = st2
@@ -1523,8 +1527,12 @@ func TestPropertyDispatchPanicRecoveryAndResetSuppression(t *testing.T) {
 			rt.Fatal("dispatchRequest did not release stream after panic")
 		}
 		foundAborted := false
-		for len(s2.out) > 0 {
-			f, err := decodeFrame(<-s2.out)
+		for {
+			item, _, ok := s2.outbound.next(time.Now(), s2.pacer)
+			if !ok {
+				break
+			}
+			f, err := decodeFrame(item.plaintext)
 			if err != nil {
 				rt.Fatalf("decodeFrame after panic: %v", err)
 			}

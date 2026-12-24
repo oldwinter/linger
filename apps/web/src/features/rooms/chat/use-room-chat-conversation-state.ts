@@ -143,15 +143,18 @@ export function useRoomChatConversationState({
       mentionOptions.some((actor) => actor.kind === "agent"),
     [members.items, mentionOptions, room.direct_peer?.kind],
   );
-  const { agentComputerByActorId, directory: computerDirectory } =
-    useAgentComputerDirectory({
-      agents: agentDirectory.data?.items,
-      availability: agentAvailability.data?.items,
-      client,
-      currentActorId,
-      enabled: hasAgentParticipants,
-      tenantId,
-    });
+  const {
+    agentComputerByActorId,
+    computers: localComputers,
+    directory: computerDirectory,
+  } = useAgentComputerDirectory({
+    agents: agentDirectory.data?.items,
+    availability: agentAvailability.data?.items,
+    client,
+    currentActorId,
+    enabled: hasAgentParticipants,
+    tenantId,
+  });
   const { metadata: documentMetadata, loadingIds: loadingDocumentIds } =
     useDocumentCardMetadata(
       client,
@@ -662,6 +665,7 @@ export function useRoomChatConversationState({
     interactionMessages,
     interactions,
     linkedPresentedMessage,
+    localComputers,
     memberMentionOptions,
     memoryRevisions,
     mentionOptions,

@@ -73,6 +73,7 @@ export interface RunnerModelInvokeRequest {
   readonly workspaceFiles?: ModelInvoke["workspace_files"];
   readonly sessionKey?: ModelInvoke["session_key"];
   readonly expectedSessionInstanceId?: ModelInvoke["expected_session_instance_id"];
+  readonly warmup?: boolean;
   readonly timeoutMs: number;
   readonly maxOutputChars?: ModelInvoke["max_output_chars"];
   readonly temperature?: number;
@@ -248,10 +249,17 @@ export class RunnerModelInvocation {
       ? (queue.batchKey ??
         `${queue.kind}|${request.model ?? ""}|${request.reasoningEffort}`)
       : undefined;
+    const warmGroup =
+      queue.kind === "voice_live" || queue.kind === "voice_live_summary"
+        ? JSON.stringify(["voice_live", request.tenantId, request.agentId])
+        : undefined;
     const queueWork: ModelWork = {
       ...queue,
       botId: request.agentId,
       batchKey,
+      ...(request.warmup ? { skipWhenSingleSlotBusy: true } : {}),
+      ...(warmGroup ? { warmGroup } : {}),
+      ...(queue.kind === "voice_live_summary" ? { shareWarmGroup: true } : {}),
       ...(request.sessionKey
         ? {
             affinity: JSON.stringify([
@@ -571,6 +579,9 @@ export class RunnerModelInvocation {
       request.onDelta !== undefined && supportsDeltaFields;
     const includeExpectedSessionInstance =
       request.expectedSessionInstanceId !== undefined && supportsDeltaFields;
+    const includeWarmup =
+      request.warmup === true &&
+      connections.supportsModelInvokeWarmup(computerId, connectionEpoch);
     const reasoningEffort =
       request.reasoningEffort === "none" &&
       !connections.supportsModelInvokeNoneEffort(computerId, connectionEpoch)
@@ -601,6 +612,7 @@ export class RunnerModelInvocation {
       ...(includeExpectedSessionInstance
         ? { expected_session_instance_id: request.expectedSessionInstanceId }
         : {}),
+      ...(includeWarmup ? { warmup: true } : {}),
       ...(includeWakeLocalModel ? { wake_local_model: wakeLocalModel } : {}),
       ...(includeQueueWaitMs ? { queue_wait_ms: Math.trunc(queueWaitMs) } : {}),
       ...(includeStreamDeltas ? { stream_deltas: true } : {}),
@@ -667,10 +679,10 @@ export class RunnerModelInvocation {
         call.waiter = undefined;
         reject(signal.reason ?? new Error("Model invocation was abandoned"));
         // Stop abandoned interactive calls (such as barged-in voice_live turns)
-        // on the Computer so they free the model queue immediately instead of
-        // blocking the replacement turn.
+        // and abandoned voice_live_summary calls on the Computer so they free
+        // the model queue immediately instead of blocking later work.
         if (
-          !call.yieldable &&
+          (!call.yieldable || call.kind === "voice_live_summary") &&
           !call.yielding &&
           this.owners
             .connections()

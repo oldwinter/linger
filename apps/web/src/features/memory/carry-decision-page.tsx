@@ -1,3 +1,4 @@
+import "./memory.css";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";

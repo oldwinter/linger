@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"net"
@@ -108,6 +109,8 @@ type uiExecution struct {
 	lastDriverCallID          uint64
 	lastDriverErr             error
 	lastDriverCode            string
+	lastDriverSubcode         string
+	lastDriverCircuitBreaker  bool
 	lastDriverOccluder        json.RawMessage
 	lastDriverWindowOcclusion json.RawMessage
 	// browserDispatched records whether this execution dispatched a browser call
@@ -626,6 +629,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	u.lastDriverCallID = 0
 	u.lastDriverErr = nil
 	u.lastDriverCode = ""
+	u.lastDriverSubcode = ""
+	u.lastDriverCircuitBreaker = false
 	u.lastDriverOccluder = nil
 	u.lastDriverWindowOcclusion = nil
 	u.browserDispatched = false
@@ -636,6 +641,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		invalidateWindows = []string{"*"}
 		u.pendingInvalidateAllWindows = false
 	}
+	execStarted := time.Now()
 	result, err := u.engine.ExecWithInvalidatedWindows(ctx, scheduling, input.Code, invalidateWindows)
 	defer func() {
 		u.syncImageGeneration(u.engine.Generation(), !u.browserDispatched && u.viewportDelivered)
@@ -722,6 +728,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		summary["error"] = err.Error()
 		strippedErrMsg := stripAutoViewContext(err.Error())
 		errCode := ""
+		errSubcode := ""
+		errCircuitBreaker := false
 		var errOccluder json.RawMessage
 		var errWindowOcclusion json.RawMessage
 		classErr := err
@@ -734,6 +742,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			if (result.DriverErrorID > 0 && result.DriverErrorID == u.lastDriverCallID) || (driverMsg != "" && strings.Contains(strippedErrMsg, driverMsg)) {
 				classErr = u.lastDriverErr
 				errCode = u.lastDriverCode
+				errSubcode = u.lastDriverSubcode
+				errCircuitBreaker = u.lastDriverCircuitBreaker
 				errOccluder = u.lastDriverOccluder
 				errWindowOcclusion = u.lastDriverWindowOcclusion
 			}
@@ -749,10 +759,32 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if errCode == "" && isUnknownActionError(classErr) {
 			errCode = "COMPUTER_ACTION_UNKNOWN"
 		}
-		summary["escalation"] = classifyUIEscalation(classErr, errCode)
+		escalation := classifyUIEscalation(classErr, errCode)
+		if errCircuitBreaker || errSubcode == "background_uipi_blocked" {
+			escalation = "ask_user"
+		}
+		summary["escalation"] = escalation
 		if errCode != "" {
 			summary["error_code"] = errCode
 		}
+		if errSubcode != "" {
+			summary["driver_subcode"] = errSubcode
+		}
+		if errCircuitBreaker {
+			summary["circuit_breaker"] = true
+		}
+		slog.Warn("ui_exec.failed",
+			"error_code", trustedUILogErrorCode(errCode),
+			"error_category", classifyUIErrorCategory(classErr, errCode, strippedErrMsg, u.driverFailed),
+			"escalation", escalation,
+			"driver_failed", u.driverFailed,
+			"driver_code", trustedUILogErrorCode(u.lastDriverCode),
+			"driver_subcode", errSubcode,
+			"circuit_breaker", errCircuitBreaker,
+			"receipts", len(u.receipts),
+			"state_reset", stateReset,
+			"duration_ms", time.Since(execStarted).Milliseconds(),
+		)
 		if errCode == "COMPUTER_TARGET_OCCLUDED" && len(errOccluder) > 0 {
 			summary["occluder"] = errOccluder
 		}
@@ -2044,6 +2076,75 @@ func hashNormalizedCode(code string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// knownUILogErrorCodes is the closed allowlist of Linger error codes allowed in
+// ui_exec.failed warning logs, so guest-controlled strings (e.g.
+// "UI_PRIVATE_ACCOUNT_12345") never enter failure logs.
+var knownUILogErrorCodes = map[string]bool{
+	"UI_NO_ACTION":                    true,
+	"UI_LOOP_GUARD":                   true,
+	"COMPUTER_ACTION_UNKNOWN":         true,
+	"COMPUTER_EXPECTATION_FAILED":     true,
+	"COMPUTER_INPUT_NOT_SENT":         true,
+	"COMPUTER_USER_TOOK_OVER":         true,
+	"COMPUTER_TARGET_REQUIRED":        true,
+	"COMPUTER_TARGET_OCCLUDED":        true,
+	"COMPUTER_WINDOW_OCCLUDED":        true,
+	"COMPUTER_WINDOW_NOT_FOUND":       true,
+	"COMPUTER_STALE_SNAPSHOT":         true,
+	"COMPUTER_KEYS_REFUSED":           true,
+	"COMPUTER_DEEPLINK_BLOCKED":       true,
+	"COMPUTER_SESSION_NONINTERACTIVE": true,
+	"COMPUTER_DESKTOP_LOCKED":         true,
+	"COMPUTER_WINDOW_OFF_SPACE":       true,
+	"COMPUTER_ROUTE_HUMANLIKE":        true,
+	"COMPUTER_PERMISSION_REQUIRED":    true,
+	"COMPUTER_DRIVER_STOPPED":         true,
+	"BROWSER_UNAVAILABLE":             true,
+	"BROWSER_CONNECTION_REQUIRED":     true,
+	"BROWSER_DISCONNECTED":            true,
+	"BROWSER_TOKEN_REJECTED":          true,
+	"BROWSER_FILE_ACCESS_DISABLED":    true,
+	"FILE_URL_BLOCKED":                true,
+}
+
+func trustedUILogErrorCode(code string) string {
+	if knownUILogErrorCodes[code] {
+		return code
+	}
+	return ""
+}
+
+// classifyUIErrorCategory maps a ui_exec failure onto a bounded, fixed set of
+// structured log categories so free-form guest script text never enters logs.
+func classifyUIErrorCategory(err error, errCode, message string, driverFailed bool) string {
+	switch {
+	case errCode == "COMPUTER_ACTION_UNKNOWN" || isUnknownActionError(err):
+		return "unknown_outcome"
+	case errors.Is(err, errUIReviewDenied):
+		return "review_denied"
+	case errCode == "COMPUTER_EXPECTATION_FAILED":
+		return "expectation_failed"
+	case errCode == "UI_LOOP_GUARD":
+		return "loop_guard"
+	case errCode == "UI_NO_ACTION":
+		return "no_action"
+	case strings.Contains(message, uiMethodUnavailablePrefix):
+		return "method_unavailable"
+	case errors.Is(err, errViewportExpired):
+		return "viewport_expired"
+	case strings.Contains(message, "Window observation expired"):
+		return "window_observation_expired"
+	case driverFailed:
+		return "driver_error"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "script_error"
+	}
+}
+
 func normalizeUIErrorSignature(message string) string {
 	first, _, _ := strings.Cut(strings.TrimSpace(message), "\n")
 	if len(first) > 200 {
@@ -2057,6 +2158,8 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		return nil, fmt.Errorf("browser handoff requires a new observation: %w", errNotSent)
 	}
 	structuredCode := ""
+	structuredSubcode := ""
+	structuredCircuitBreaker := false
 	var structuredOccluder json.RawMessage
 	var structuredWindowOcclusion json.RawMessage
 	skipDriverFailed := false
@@ -2065,6 +2168,8 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 			u.driverFailed = true
 			u.lastDriverCallID = call.ID
 			u.lastDriverErr = err
+			u.lastDriverSubcode = structuredSubcode
+			u.lastDriverCircuitBreaker = structuredCircuitBreaker
 			u.lastDriverOccluder = structuredOccluder
 			u.lastDriverWindowOcclusion = structuredWindowOcclusion
 			if structuredCode != "" {
@@ -2238,6 +2343,12 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 			}
 		}
 	}
+	if call.Namespace == "computer" && name == "run_actions" {
+		if _, err = decodeCanonicalRunActions(call.Arguments); err != nil {
+			structuredCode = uiruntime.ErrorCode(err)
+			return nil, classifiedUIError{err: err, sentinels: []error{uiruntime.ErrNoAutoContext}}
+		}
+	}
 	fullName := "mcp__" + endpoint.Name + "__" + name
 	write := !permission.ReadOnlyLocalTool(fullName, string(call.Arguments)) || isBlockedOnUnknownDesktopTool(endpoint.Name, name)
 	if write && u.blocked[endpoint.Name] {
@@ -2332,6 +2443,8 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		WindowOcclusion json.RawMessage    `json:"window_occlusion"`
 		Snapshot        string             `json:"snapshot"`
 		ErrorReason     string             `json:"error_reason"`
+		DriverSubcode   string             `json:"driver_subcode"`
+		CircuitBreaker  bool               `json:"circuit_breaker"`
 	}
 	_ = json.Unmarshal(envelope.Structured, &structured)
 	coordinate := name == "browser_mouse_click_xy"
@@ -2364,6 +2477,14 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		} else if call.Namespace == "computer" {
 			structuredCode = exactUIErrorCode(structured.Error.Code)
 		}
+		if call.Namespace == "computer" {
+			if structured.DriverSubcode != "" {
+				structuredSubcode = structured.DriverSubcode
+			} else if structured.Error.Code != "" && structured.Error.Code != structuredCode {
+				structuredSubcode = structured.Error.Code
+			}
+			structuredCircuitBreaker = structured.CircuitBreaker
+		}
 		if call.Namespace == "browser" && name == "browser_click" && structuredCode == "COMPUTER_TARGET_OCCLUDED" {
 			structuredOccluder = parseValidatedOccluder(structured.Occluder)
 		}
@@ -2373,6 +2494,8 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		callErr := fmt.Errorf("UI tool failed: %s", text)
 		if structured.ErrorReason == "front_window_blocked" {
 			callErr = classifiedUIError{err: callErr, sentinels: []error{uiruntime.ErrFrontWindowBlocked}}
+		} else if structured.ErrorReason == "review_denied" {
+			callErr = classifiedUIError{err: callErr, sentinels: []error{errUIReviewDenied, uiruntime.ErrNoAutoContext}}
 		}
 		if structuredCode != "" {
 			callErr = uiruntime.WithErrorCode(callErr, structuredCode)

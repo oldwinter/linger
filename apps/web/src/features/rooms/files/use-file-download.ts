@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import type { TeamHubArtifactDownloadProgress } from "@/features/teamhub/teamhub-types";
 
@@ -97,7 +97,7 @@ export function useFileDownload({
   // Abort only when downloading is disabled (never when transitioning
   // false -> true, where a click may start a transfer before passive effects
   // from the prior disabled render flush).
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (enabled) return;
     const active = activeTransferRef.current;
     activeTransferRef.current = null;
@@ -112,7 +112,7 @@ export function useFileDownload({
 
   // Abort any in-flight transfer or pending timers that belong to a previous
   // resource key, without disturbing a transfer already started for `resetKey`.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const active = activeTransferRef.current;
     if (active && active.key !== resetKey) {
       activeTransferRef.current = null;
@@ -130,7 +130,7 @@ export function useFileDownload({
   }, [clearTimers, resetKey]);
 
   // Abort any active transfer and clear timers on unmount only.
-  useEffect(() => {
+  useLayoutEffect(() => {
     return () => {
       const active = activeTransferRef.current;
       activeTransferRef.current = null;

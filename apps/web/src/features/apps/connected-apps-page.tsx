@@ -772,8 +772,12 @@ function CatalogAppCard({
         onClick={onOpen}
         type="button"
       >
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted/45 text-foreground">
-          <AppLogo appKey={app.key} name={displayName} url={app.logo_url} />
+        <span className="flex size-10 shrink-0 items-center justify-center text-foreground">
+          <AppLogo
+            appKey={app.key}
+            name={app.display_name}
+            url={app.logo_url}
+          />
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-foreground">

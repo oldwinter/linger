@@ -75,6 +75,7 @@ type WikiCandidateSourceChanges struct {
 }
 
 type WikiCandidateGenerationRequest struct {
+	OutputLanguage                             string
 	SavePreview                                func(map[string]string) error
 	RefreshID, TenantID, GeneratorAgentActorID string
 	Mode                                       string
@@ -163,6 +164,7 @@ type WikiRefreshDispatcher struct {
 }
 
 type claimedWikiRefresh struct {
+	OutputLanguage                      string
 	ID, TenantID, GeneratorAgentActorID string
 	AttemptCount                        int
 	CreatedAt                           time.Time
@@ -228,6 +230,7 @@ func (d *WikiRefreshDispatcher) prepareCandidates(
 		},
 		RefreshID: claimed.ID, TenantID: claimed.TenantID,
 		GeneratorAgentActorID: claimed.GeneratorAgentActorID,
+		OutputLanguage:        claimed.OutputLanguage,
 		Mode:                  mode, BasePages: basePages, Changes: changes,
 		Annotations: annotations,
 	})

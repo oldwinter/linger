@@ -27,6 +27,7 @@ interface Metadata {
   invocation_id: string;
   inbox_id: string;
   source_message_id?: string;
+  tracking_items?: Json[];
   continues?: true;
   if_unanswered?: true;
   card_title?: string;
@@ -98,6 +99,9 @@ async function prepare(
       : {}),
     ...(input.continues === true ? { continues: true } : {}),
     ...(input.if_unanswered === true ? { if_unanswered: true } : {}),
+    ...(Array.isArray(input.tracking_items)
+      ? { tracking_items: input.tracking_items }
+      : {}),
     ...(typeof input.card_title === "string"
       ? { card_title: input.card_title }
       : {}),

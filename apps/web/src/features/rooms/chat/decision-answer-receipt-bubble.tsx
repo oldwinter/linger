@@ -167,6 +167,7 @@ function ReceiptSection({
   return (
     <section className="min-w-0" data-receipt-section>
       <button
+        aria-label={`${statusText} ${item.question}`}
         aria-expanded={questionExpanded}
         className="group/header flex w-full cursor-pointer items-start justify-between gap-2.5 border-b border-[hsl(var(--town-border)/0.75)] bg-[hsl(var(--town-muted)/0.6)] px-3 py-2 text-left transition-colors hover:bg-[hsl(var(--town-muted)/0.92)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         onClick={() => setQuestionExpanded((open) => !open)}
@@ -198,6 +199,7 @@ function ReceiptSection({
             </span>
           ) : null}
           <span>{statusText}</span>
+          <span className="sr-only">{item.answers[0]?.raw ?? ""}</span>
           <Icon
             className={cn(
               "opacity-60 transition-transform duration-150 group-hover/header:opacity-95 motion-reduce:transition-none",

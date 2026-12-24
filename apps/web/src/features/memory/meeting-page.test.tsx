@@ -19,6 +19,7 @@ import {
   vi,
 } from "vitest";
 
+import { TeamHubEventSync } from "@/features/rooms/event-sync";
 import { LibraryLayout } from "@/features/library/library-layout";
 import {
   clearRoomDrafts,
@@ -382,6 +383,32 @@ describe("MeetingPage", () => {
     expect(
       screen.getByRole("menuitem", { name: "Hide this meeting record" }),
     ).toHaveAttribute("data-voice-risk", "never");
+  });
+
+  it("shows the finished summary in the open reader as soon as TeamHub signals it", async () => {
+    const runtime = await loggedInRuntime();
+    const entries = [meetingEntry()];
+    serveMeetings(runtime, entries);
+    const router = renderPage(runtime, `?entry=${entries[0]!.id}&file=summary`);
+    await screen.findByText(/The summary is still being written/);
+    const location = router.state.location;
+    entries[0] = meetingEntry(
+      { content: "## Decisions\n\nThe release is approved." },
+      true,
+    );
+    await act(async () =>
+      runtime.events.emitSignal({
+        type: "resource.invalidated",
+        hint: {
+          tenant_id: "tenant-northstar",
+          resource: "meetings",
+          id: "tenant-northstar",
+        },
+      }),
+    );
+    expect(await screen.findByText("The release is approved.")).toBeVisible();
+    expect(screen.queryByText(/The summary is still being written/)).toBeNull();
+    expect(router.state.location).toEqual(location);
   });
 
   it("adds summary only when ready and never sends it to the Document editor", async () => {
@@ -1914,6 +1941,7 @@ function mountMeetingPage(
   render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
+        <TeamHubEventSync />
         <RouterProvider router={router} />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,

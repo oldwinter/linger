@@ -251,7 +251,7 @@ export function LibraryFolderListing({
     visibleFolderIds: readonly string[],
     visibleDocumentIds: readonly string[],
   ) => void;
-  onToggleSelected: (
+  onToggleSelected?: (
     documentId: string,
     shiftKey?: boolean,
     orderedKeys?: readonly LibrarySelectionKey[],
@@ -493,8 +493,11 @@ export function LibraryFolderListing({
                 onToggleFolderSelected(targetFolderId, shiftKey, orderedKeys)
             : undefined
         }
-        onToggleSelected={(documentId, shiftKey) =>
-          onToggleSelected(documentId, shiftKey, orderedKeys)
+        onToggleSelected={
+          onToggleSelected
+            ? (documentId, shiftKey) =>
+                onToggleSelected(documentId, shiftKey, orderedKeys)
+            : undefined
         }
         pending={browsedPending}
         pendingUploads={

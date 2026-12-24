@@ -224,6 +224,7 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
       });
       expect(triage).toEqual({
         output: { ok: true },
+        contextWindow: 200_000,
         model: "gemini-2.5-pro",
       });
       expect(h.invokeModel).toHaveBeenCalledWith(
@@ -263,6 +264,7 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
       });
       expect(structured).toEqual({
         output: { ok: true },
+        contextWindow: 32_768,
         model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
       });
       expect(h.invokeModel).toHaveBeenLastCalledWith(

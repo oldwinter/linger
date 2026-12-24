@@ -855,6 +855,12 @@ func (s *humanEventStream) writeInvalidation(hint realtime.Invalidation) bool {
 	if hint.TenantID == "" || hint.TenantID != s.tenantID {
 		return true
 	}
+	if hint.Resource == realtime.InvalidateMeetings {
+		if s.accountID == "" || hint.ID != s.accountID {
+			return true
+		}
+		hint.ID = s.tenantID
+	}
 	return s.writeEvent("resource.invalidated", resourceInvalidatedEvent{
 		TenantID: hint.TenantID, Resource: hint.Resource, ID: hint.ID, RoomSeq: hint.RoomSeq,
 	})

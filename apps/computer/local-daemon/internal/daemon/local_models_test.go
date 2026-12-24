@@ -33,6 +33,8 @@ type fakeLocalModels struct {
 	activeLeases     map[string]int
 	leaseReleases    int
 	managedPiDir     string
+	nominalWindow    int
+	effectiveWindow  int
 	nativeJSONSchema map[string]bool
 	engines          map[string]string
 	piSpecs          map[string]localmodels.DirectPiModelSpec
@@ -369,11 +371,11 @@ func TestLocalModelsFramesFollowTheWelcomeServiceFeatures(t *testing.T) {
 }
 
 func (f *fakeLocalModels) PiModelContextWindow(string) int {
-	return 0
+	return f.nominalWindow
 }
 
 func (f *fakeLocalModels) PiModelEffectiveContextWindow(string) int {
-	return 0
+	return f.effectiveWindow
 }
 
 func TestPublishLocalModelsDowngradesDiagnosticsForOlderServices(t *testing.T) {

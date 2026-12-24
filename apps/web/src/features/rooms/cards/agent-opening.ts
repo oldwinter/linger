@@ -12,7 +12,6 @@ import {
 import { agentOpeningMessages as m } from "./agent-opening.messages";
 import { cardPromptsMessages } from "./card-prompts.messages";
 import type { DecisionMessageCard } from "./room-message-card-contract";
-import { knownRoomMessageCard } from "./room-message-card";
 
 type Question = NonNullable<
   DecisionMessageCard["question"]
@@ -108,6 +107,84 @@ function greetingName(body: string, template: string): string | undefined {
   if (name && !/[\s@]/u.test(name)) return name;
 }
 
+function openingGreetingBody(message: TeamHubMessage): string | undefined {
+  const segments = Array.isArray(message.segments) ? message.segments : [];
+  const attachments = Array.isArray(message.attachments)
+    ? message.attachments
+    : [];
+  const segment = segments[0];
+  if (
+    message.author?.kind !== "agent" ||
+    message.message_kind !== "conversation" ||
+    message.card ||
+    message.card_title ||
+    message.routine_name ||
+    attachments.length ||
+    message.context_messages?.length ||
+    message.reply_to_message_id ||
+    segments.length !== 1 ||
+    segment?.type !== "text"
+  ) {
+    return;
+  }
+  return segment.content;
+}
+
+export interface AgentOpeningGreetingContext {
+  readonly directPeerId?: string;
+  readonly hasEarlierMessages?: boolean;
+  readonly isEarliestInRoom?: boolean;
+  readonly next?: TeamHubMessage;
+  readonly roomCreatedAt?: string;
+}
+
+export function isServerSeededAgentOpeningGreeting(
+  message: TeamHubMessage,
+  context: AgentOpeningGreetingContext = {},
+): boolean {
+  const {
+    directPeerId,
+    hasEarlierMessages = false,
+    isEarliestInRoom = false,
+    next,
+    roomCreatedAt,
+  } = context;
+  if (!directPeerId || message.author.id !== directPeerId) return false;
+  const body = openingGreetingBody(message);
+  if (body === undefined) return false;
+  const isAnotherMe =
+    greetingName(body, m.anotherMeGreeting.source) !== undefined ||
+    greetingName(body, "Hi {name}, I'm Linger — your personal AI.") !==
+      undefined;
+  const isBlank = greetingName(body, m.blankGreeting.source) !== undefined;
+  if (!isAnotherMe && !isBlank) return false;
+  if (next) {
+    const opening = next.card;
+    if (
+      opening?.intent !== "decision_requested" ||
+      next.room_id !== message.room_id ||
+      next.author.id !== directPeerId ||
+      opening.requester?.id !== directPeerId
+    )
+      return false;
+    return (
+      (opening.kind === "profile_setup_apps" && isAnotherMe) ||
+      (isBlankAgentOpeningCard(opening) && isBlank)
+    );
+  }
+  if (isEarliestInRoom) return true;
+  if (hasEarlierMessages) return false;
+  if (!roomCreatedAt) return false;
+  const roomMs = Date.parse(roomCreatedAt);
+  const messageMs = Date.parse(message.created_at);
+  return (
+    Number.isFinite(roomMs) &&
+    Number.isFinite(messageMs) &&
+    messageMs - roomMs >= -1000 &&
+    messageMs - roomMs <= 5000
+  );
+}
+
 /** Both opening messages are posted together. The adjacent card identifies
  * the template even after the Agent is renamed or the card is answered. */
 export function displayAgentOpeningGreeting(
@@ -116,7 +193,7 @@ export function displayAgentOpeningGreeting(
   directPeerId: string | undefined,
   t: Translate,
 ): string | undefined {
-  const opening = knownRoomMessageCard(next?.card);
+  const opening = next?.card;
   const segments = Array.isArray(message.segments) ? message.segments : [];
   const attachments = Array.isArray(message.attachments)
     ? message.attachments
@@ -124,7 +201,7 @@ export function displayAgentOpeningGreeting(
   const segment = segments[0];
   if (
     !directPeerId ||
-    !opening ||
+    opening?.intent !== "decision_requested" ||
     next?.room_id !== message.room_id ||
     next.author?.id !== directPeerId ||
     opening.requester?.id !== directPeerId ||

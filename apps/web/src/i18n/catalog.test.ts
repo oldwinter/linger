@@ -104,6 +104,7 @@ const LEGACY_ZH_LI_CHENG_PATTERN =
 // Ordinary English adjective uses ("routine workspace writes", "routine tasks",
 // "routine updates") that do not refer to the Automation feature.
 const ENGLISH_ROUTINE_ADJECTIVE_KEYS = new Set([
+  "cards.alwaysAllowRoutineWrites",
   "cards.connectorRememberScopeForAgent",
   "cards.connectorRememberScope",
   "localModelCheckup.expertRuleR06Summary",

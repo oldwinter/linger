@@ -316,6 +316,15 @@ var mobileRoutes = []struct {
 	{"POST", "/v1/rooms/:/runs/:/resume"},
 	{"GET", "/v1/tenants/:/restart-resume-settings"},
 	{"PUT", "/v1/tenants/:/restart-resume-settings"},
+	// External IM channels: listing, WeChat QR pairing lifecycle, toggle/disconnect,
+	// and opening the paired Another Me channel room.
+	{"GET", "/v0/channels"},
+	{"PATCH", "/v0/channels/:"},
+	{"DELETE", "/v0/channels/:"},
+	{"POST", "/v0/channels/:/pairings"},
+	{"GET", "/v0/channels/pairings/:"},
+	{"POST", "/v0/channels/pairings/:/verify-code"},
+	{"POST", "/v0/tenants/:/another-me/channels/:"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {
@@ -332,6 +341,7 @@ func hasUnsafeGatewayPath(path string) bool {
 		}
 	}
 	return false
+
 }
 
 func allowed(method, path string) bool {

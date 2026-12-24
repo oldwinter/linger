@@ -89,6 +89,14 @@ function permissionCard(
     decision_owner: humanViewer,
     intent: "decision_requested",
     kind: "runtime_permission",
+    runtime_permission: {
+      input: '{"command":"git status"}',
+      kind: "code",
+      patch: "",
+      rationale: "Inspect the repository status.",
+      title: "Run production deploy",
+      tool: "shell",
+    },
     requester: {
       display_name: agentAuthor.display_name,
       id: agentAuthor.id,
@@ -177,7 +185,7 @@ describe("MessageRow settled card CSS transition", () => {
     rerenderStatus("approved");
 
     // Exiting card phase keeps the previous card briefly while easing shut.
-    const exitingWrapper = container.querySelector('[aria-hidden="true"]');
+    const exitingWrapper = container.querySelector("[inert]");
     expect(exitingWrapper).not.toBeNull();
     expect(exitingWrapper).toHaveClass("opacity-0", "scale-[0.98]");
     expect(screen.queryByRole("note")).toBeNull();
@@ -187,7 +195,7 @@ describe("MessageRow settled card CSS transition", () => {
     });
     vi.useRealTimers();
 
-    expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
+    expect(container.querySelector("[inert]")).toBeNull();
     expect(
       container.querySelector('article[data-message-id="msg-card-1"]'),
     ).toBeNull();

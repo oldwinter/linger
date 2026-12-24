@@ -104,21 +104,84 @@ it("keeps node-services CI projects and PostgreSQL test list in sync", async () 
   ).filter(Boolean);
   expect(declaredProjects.length).toBeGreaterThan(0);
 
-  const ci = parse(await readRepositoryFile(".github/workflows/ci.yml")) as {
-    jobs: {
-      node_services_tests: {
-        strategy: {
-          matrix: {
-            include: { group: string; projects: string }[];
-          };
-        };
+  interface CiStep {
+    env?: Record<string, string>;
+    run?: string;
+  }
+  interface CiJob {
+    env?: Record<string, string>;
+    needs?: string[];
+    steps?: CiStep[];
+    strategy?: {
+      matrix?: {
+        include?: { group: string; projects: string }[];
       };
     };
+  }
+  interface CiWorkflow {
+    jobs: Record<string, CiJob>;
+  }
+  const ci = parse(
+    await readRepositoryFile(".github/workflows/ci.yml"),
+  ) as CiWorkflow;
+  const requireJob = (name: string): CiJob => {
+    const job = ci.jobs[name];
+    expect(job, `Missing node-services CI job: ${name}`).toBeDefined();
+    if (!job) throw new Error(`Missing node-services CI job: ${name}`);
+    return job;
   };
+  const nodeServicesStaticJob = requireJob("node_services_static");
+  const nodeServicesTestsJob = requireJob("node_services_tests");
+  const nodeServicesPostgresJob = requireJob("node_services_postgres");
+  const nodeServicesAggregatorJob = requireJob("node_services");
+
+  const staticRunCommands = (nodeServicesStaticJob.steps ?? [])
+    .map((step) => step.run ?? "")
+    .filter(Boolean);
+  expect(
+    staticRunCommands.some((run) =>
+      /\bmake\s+check-node-services-static\b/.test(run),
+    ),
+  ).toBe(true);
+
+  const postgresRunCommands = (nodeServicesPostgresJob.steps ?? [])
+    .map((step) => step.run ?? "")
+    .filter(Boolean);
+  expect(
+    postgresRunCommands.some((run) =>
+      /\bmake\s+check-node-services-postgres\b/.test(run),
+    ),
+  ).toBe(true);
+
+  expect(nodeServicesPostgresJob.env?.MEMORY_CHUNK_TEST_DATABASE_URL).toMatch(
+    /^postgres:\/\//,
+  );
+  expect(nodeServicesPostgresJob.env?.MEMORY_SOURCE_TEST_DATABASE_URL).toMatch(
+    /^postgres:\/\//,
+  );
+
+  const aggregatorNeeds = nodeServicesAggregatorJob.needs ?? [];
+  expect(aggregatorNeeds).toEqual(
+    expect.arrayContaining([
+      "changes",
+      "node_services_static",
+      "node_services_tests",
+      "node_services_postgres",
+    ]),
+  );
+
+  const unitTestSteps = (nodeServicesTestsJob.steps ?? []).filter((step) =>
+    /\bmake\s+check-node-services-tests\b/.test(step.run ?? ""),
+  );
+  expect(unitTestSteps.length).toBeGreaterThan(0);
+  for (const step of unitTestSteps) {
+    expect(step.env?.MEMORY_CHUNK_TEST_DATABASE_URL).toBeUndefined();
+    expect(step.env?.MEMORY_SOURCE_TEST_DATABASE_URL).toBeUndefined();
+  }
   const ciProjects =
-    ci.jobs.node_services_tests.strategy.matrix.include.flatMap((entry) =>
+    nodeServicesTestsJob.strategy?.matrix?.include?.flatMap((entry) =>
       entry.projects.trim().split(/\s+/).filter(Boolean),
-    );
+    ) ?? [];
   expect(ciProjects.length).toBe(new Set(ciProjects).size);
   expect([...ciProjects].sort()).toEqual([...declaredProjects].sort());
 

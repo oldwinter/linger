@@ -17,6 +17,7 @@ import (
 	"golang.org/x/net/html"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/emailevidence"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/htmltext"
 )
 
 var ErrGmailHistoryExpired = errors.New("Gmail history checkpoint expired")
@@ -208,7 +209,7 @@ func preferredBody(root gmailPart, maxBodyBytes int) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	if strings.TrimSpace(strings.Join(plain, "\n")) != "" {
+	if hasVisibleMailText(strings.Join(plain, "\n")) {
 		return strings.Join(plain, "\n\n"), plainTruncated, nil
 	}
 	return strings.Join(rich, "\n\n"), richTruncated, nil
@@ -318,11 +319,8 @@ func renderHTMLText(value string, authored bool) string {
 			case "head", "script", "style", "template":
 				return
 			}
-			for _, attr := range node.Attr {
-				style := strings.ToLower(strings.Join(strings.Fields(attr.Val), ""))
-				if attr.Key == "hidden" || (attr.Key == "style" && (strings.Contains(style, "display:none") || strings.Contains(style, "visibility:hidden") || strings.Contains(style, "mso-hide:all"))) {
-					return
-				}
+			if htmltext.Hidden(node) {
+				return
 			}
 			if authored {
 				if htmlReplyHistoryStart(node) {

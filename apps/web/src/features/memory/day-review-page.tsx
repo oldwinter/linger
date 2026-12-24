@@ -1,3 +1,4 @@
+import "./memory.css";
 import {
   ArrowLeft01Icon,
   ArrowRight01Icon,

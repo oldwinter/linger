@@ -203,19 +203,22 @@ func TestWriteLoopExitsImmediatelyOnShutdownDespiteUrgentBacklog(t *testing.T) {
 		writeRelease: make(chan struct{}),
 	}
 	s := &session{
-		wire:    wire,
-		recv:    recv,
-		send:    send,
-		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-		ctx:     ctx,
-		cancel:  cancel,
-		out:     make(chan []byte, sendQueueDepth),
-		urgent:  make(chan []byte, sendQueueDepth),
+		wire:     wire,
+		recv:     recv,
+		send:     send,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ctx:      ctx,
+		cancel:   cancel,
+		outbound: newOutboundQueue(ctx), pacer: newBulkPacer(false, time.Now),
 		streams: map[uint32]*stream{},
 	}
 	for range 64 {
-		s.urgent <- []byte("urgent-frame")
-		s.out <- []byte("out-frame")
+		if err := s.outbound.enqueueUrgent(ctx, []byte("urgent-frame")); err != nil {
+			t.Fatal(err)
+		}
+		if !s.tryControl([]byte("control-frame")) {
+			t.Fatal("control queue full")
+		}
 	}
 	s.shutdown(errors.New("shutdown before writeLoop"))
 
@@ -240,14 +243,13 @@ func TestSessionPingAndPendingFloodBoundsGoroutines(t *testing.T) {
 	defer cancel(nil)
 
 	s := &session{
-		phone:       Phone{ID: "phone_flood", Pending: true},
-		recv:        recv,
-		send:        send,
-		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
-		ctx:         ctx,
-		cancel:      cancel,
-		out:         make(chan []byte, 4),
-		urgent:      make(chan []byte, 4),
+		phone:    Phone{ID: "phone_flood", Pending: true},
+		recv:     recv,
+		send:     send,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ctx:      ctx,
+		cancel:   cancel,
+		outbound: newOutboundQueue(ctx), pacer: newBulkPacer(false, time.Now),
 		asyncResets: make(chan struct{}, 8),
 		streams:     map[uint32]*stream{},
 	}
@@ -325,10 +327,9 @@ func TestStreamBodyReaderCloseUnblocksReadAndAllowsResponse(t *testing.T) {
 func TestStreamFinishAndContextCancelUnblockNextAndClearQueue(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	s := &session{
-		ctx:     ctx,
-		cancel:  cancel,
-		out:     make(chan []byte, 4),
-		urgent:  make(chan []byte, 4),
+		ctx:      ctx,
+		cancel:   cancel,
+		outbound: newOutboundQueue(ctx), pacer: newBulkPacer(false, time.Now),
 		streams: map[uint32]*stream{},
 	}
 
@@ -840,10 +841,9 @@ func TestZeroByteFramesTriggerFlowControl(t *testing.T) {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		defer cancel(nil)
 		s := &session{
-			ctx:     ctx,
-			cancel:  cancel,
-			out:     make(chan []byte, 4),
-			urgent:  make(chan []byte, 4),
+			ctx:      ctx,
+			cancel:   cancel,
+			outbound: newOutboundQueue(ctx), pacer: newBulkPacer(false, time.Now),
 			streams: map[uint32]*stream{},
 		}
 		st := newStream(s, 1)
@@ -1150,21 +1150,23 @@ func TestSessionRunWaitsForDispatchSocketAndAsyncResetsOnShutdown(t *testing.T) 
 			writeRelease: make(chan struct{}),
 		}
 		s := &session{
-			phone:       Phone{ID: "phone_async", Pending: true},
-			wire:        wire,
-			recv:        recv,
-			send:        send,
-			logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
-			ctx:         ctx,
-			cancel:      cancel,
-			out:         make(chan []byte, 2),
-			urgent:      make(chan []byte, 2),
+			phone:    Phone{ID: "phone_async", Pending: true},
+			wire:     wire,
+			recv:     recv,
+			send:     send,
+			logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			ctx:      ctx,
+			cancel:   cancel,
+			outbound: newOutboundQueue(ctx), pacer: newBulkPacer(false, time.Now),
 			asyncResets: make(chan struct{}, 8),
 			streams:     map[uint32]*stream{},
 		}
-		// Fill s.out so emitResetAsync spawns tracked background goroutines.
-		s.out <- []byte("fill-1")
-		s.out <- []byte("fill-2")
+		// Fill the reset queue so extra resets use tracked goroutines.
+		for range urgentQueueDepth {
+			if !s.tryReset(1, []byte("fill")) {
+				t.Fatal("reset queue full")
+			}
+		}
 		for i := range 4 {
 			s.emitResetAsync(uint32(2*i+1), resetPayload{Code: "PAIRING_PENDING"})
 		}
@@ -1500,7 +1502,7 @@ func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 	static := phoneKey(t)
 
 	// 1. Buffer the whole ping flood without relying on the reader's schedule.
-	ab, ba := make(chan []byte, sendQueueDepth+64), make(chan []byte, 64)
+	ab, ba := make(chan []byte, controlQueueDepth+64), make(chan []byte, 64)
 	closedCh := make(chan struct{})
 	closeOnce := &sync.Once{}
 	codeCh := make(chan int, 2)
@@ -1582,8 +1584,11 @@ func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 	if tracked != 2 || stalled == nil || !stalled.pending() || stalled.ctx.Err() != nil {
 		t.Fatalf("expected both pending sessions before Approve, got %d", tracked)
 	}
-	if got := len(stalled.urgent); got != sendQueueDepth || got != cap(stalled.urgent) {
-		t.Fatalf("stalled urgent queue = %d/%d, want %d queued pongs and no free slots", got, cap(stalled.urgent), sendQueueDepth)
+	stalled.outbound.mu.Lock()
+	gotControl := len(stalled.outbound.control)
+	stalled.outbound.mu.Unlock()
+	if got := gotControl; got != controlQueueDepth {
+		t.Fatalf("stalled control queue = %d/%d, want %d queued pongs and no free slots", got, controlQueueDepth, controlQueueDepth)
 	}
 
 	// 3. Approve must return promptly without blocking behind the stalled session,

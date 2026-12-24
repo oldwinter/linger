@@ -1454,6 +1454,27 @@ func (e LocalModelActionRefusalCode) Valid() bool {
 	}
 }
 
+// Defines values for LocalModelVramPoolKind.
+const (
+	LocalModelVramPoolKindGpu   LocalModelVramPoolKind = "gpu"
+	LocalModelVramPoolKindMetal LocalModelVramPoolKind = "metal"
+	LocalModelVramPoolKindUma   LocalModelVramPoolKind = "uma"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelVramPoolKind enum.
+func (e LocalModelVramPoolKind) Valid() bool {
+	switch e {
+	case LocalModelVramPoolKindGpu:
+		return true
+	case LocalModelVramPoolKindMetal:
+		return true
+	case LocalModelVramPoolKindUma:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalModelsKitActionAckOutcome.
 const (
 	LocalModelsKitActionOutcomeAccepted LocalModelsKitActionAckOutcome = "accepted"
@@ -2308,16 +2329,17 @@ func (e ModelCallEffort) Valid() bool {
 
 // Defines values for ModelCallKind.
 const (
-	ModelCallKindAgentMemory  ModelCallKind = "agent_memory"
-	ModelCallKindApproval     ModelCallKind = "approval"
-	ModelCallKindInsight      ModelCallKind = "insight"
-	ModelCallKindMeetingNotes ModelCallKind = "meeting_notes"
-	ModelCallKindMemory       ModelCallKind = "memory"
-	ModelCallKindProfile      ModelCallKind = "profile"
-	ModelCallKindTriage       ModelCallKind = "triage"
-	ModelCallKindVoiceAsk     ModelCallKind = "voice_ask"
-	ModelCallKindVoiceLive    ModelCallKind = "voice_live"
-	ModelCallKindWiki         ModelCallKind = "wiki"
+	ModelCallKindAgentMemory      ModelCallKind = "agent_memory"
+	ModelCallKindApproval         ModelCallKind = "approval"
+	ModelCallKindInsight          ModelCallKind = "insight"
+	ModelCallKindMeetingNotes     ModelCallKind = "meeting_notes"
+	ModelCallKindMemory           ModelCallKind = "memory"
+	ModelCallKindProfile          ModelCallKind = "profile"
+	ModelCallKindTriage           ModelCallKind = "triage"
+	ModelCallKindVoiceAsk         ModelCallKind = "voice_ask"
+	ModelCallKindVoiceLive        ModelCallKind = "voice_live"
+	ModelCallKindVoiceLiveSummary ModelCallKind = "voice_live_summary"
+	ModelCallKindWiki             ModelCallKind = "wiki"
 )
 
 // Valid indicates whether the value is a known member of the ModelCallKind enum.
@@ -2340,6 +2362,8 @@ func (e ModelCallKind) Valid() bool {
 	case ModelCallKindVoiceAsk:
 		return true
 	case ModelCallKindVoiceLive:
+		return true
+	case ModelCallKindVoiceLiveSummary:
 		return true
 	case ModelCallKindWiki:
 		return true
@@ -3056,6 +3080,27 @@ func (e SystemTelemetryThermalState) Valid() bool {
 	}
 }
 
+// Defines values for VoiceLiveLlmStreamRequestPurpose.
+const (
+	Summary VoiceLiveLlmStreamRequestPurpose = "summary"
+	Turn    VoiceLiveLlmStreamRequestPurpose = "turn"
+	Warmup  VoiceLiveLlmStreamRequestPurpose = "warmup"
+)
+
+// Valid indicates whether the value is a known member of the VoiceLiveLlmStreamRequestPurpose enum.
+func (e VoiceLiveLlmStreamRequestPurpose) Valid() bool {
+	switch e {
+	case Summary:
+		return true
+	case Turn:
+		return true
+	case Warmup:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WikiRefreshCandidateErrorResponseErrorDisposition.
 const (
 	Retryable WikiRefreshCandidateErrorResponseErrorDisposition = "retryable"
@@ -3125,6 +3170,24 @@ func (e WikiRefreshSessionSourceKind) Valid() bool {
 	case WikiRefreshSessionSourceKindRecording:
 		return true
 	case WikiRefreshSessionSourceKindRoom:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage.
+const (
+	En   GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage = "en"
+	ZhCN GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage = "zh-CN"
+)
+
+// Valid indicates whether the value is a known member of the GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage enum.
+func (e GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage) Valid() bool {
+	switch e {
+	case En:
+		return true
+	case ZhCN:
 		return true
 	default:
 		return false
@@ -3940,6 +4003,35 @@ type InternalIMChannelWakeRequest struct {
 	RoomId Id `json:"room_id"`
 }
 
+// InternalLocalModelMetricPoint One point along a static sparkline returned by Node Services without TeamHub authority actor fields. Attribution fields stay null/absent when a request came from system background work or cannot be uniquely bound to an Agent.
+type InternalLocalModelMetricPoint struct {
+	AgentId   *string `json:"agent_id,omitempty"`
+	AgentName *string `json:"agent_name,omitempty"`
+	Value     float32 `json:"value"`
+}
+
+// InternalLocalModelStaticMetrics Internal static recent-50-request performance summary and recent sparkline points for one installed local model (without TeamHub authority actor fields).
+type InternalLocalModelStaticMetrics struct {
+	AvgDecodeTokPerSec  *float32                        `json:"avg_decode_tok_per_sec,omitempty"`
+	AvgPrefillTokPerSec *float32                        `json:"avg_prefill_tok_per_sec,omitempty"`
+	AvgTtftSeconds      *float32                        `json:"avg_ttft_seconds,omitempty"`
+	CatalogId           string                          `json:"catalog_id"`
+	DecodePoints        []InternalLocalModelMetricPoint `json:"decode_points"`
+	DisplayName         string                          `json:"display_name"`
+	Id                  string                          `json:"id"`
+	PiModel             *string                         `json:"pi_model,omitempty"`
+	PrefillPoints       []InternalLocalModelMetricPoint `json:"prefill_points"`
+	SampleCount         int                             `json:"sample_count"`
+	TotalRamGb          *float32                        `json:"total_ram_gb,omitempty"`
+	TtftPoints          []InternalLocalModelMetricPoint `json:"ttft_points"`
+	VramGb              *float32                        `json:"vram_gb,omitempty"`
+	VramLimitGb         *float32                        `json:"vram_limit_gb,omitempty"`
+	VramPct             *int                            `json:"vram_pct,omitempty"`
+
+	// VramPoolKind Which memory pool bounds static VRAM utilization on the Computer: dedicated GPU VRAM (gpu), Apple Silicon Metal working-set cap (metal), or system/unified RAM fallback (uma).
+	VramPoolKind *LocalModelVramPoolKind `json:"vram_pool_kind,omitempty"`
+}
+
 // InternalRevokeLocalMcpRelayRequest defines model for InternalRevokeLocalMcpRelayRequest.
 type InternalRevokeLocalMcpRelayRequest struct {
 	// McpServerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -4221,6 +4313,42 @@ type LocalModelId = string
 // LocalModelPoolId A place a model can live: gpu:<index>, system (RAM beside GPUs), or unified (RAM of a host without discrete GPUs).
 type LocalModelPoolId = string
 
+// LocalModelRequestMetrics Single-request static local inference metrics causally matched to one chat message. Strictly limited to the four core metrics plus token counts and model identity; never carries prompt, reply text, or TeamHub authority fields.
+type LocalModelRequestMetrics struct {
+	ContextFillPct    *int     `json:"context_fill_pct,omitempty"`
+	ContextUsedTokens *int64   `json:"context_used_tokens,omitempty"`
+	ContextWindow     *int64   `json:"context_window,omitempty"`
+	GenerationSpeed   *float32 `json:"generation_speed,omitempty"`
+	ModelId           string   `json:"model_id"`
+	ModelName         string   `json:"model_name"`
+	PrefillSpeed      *float32 `json:"prefill_speed,omitempty"`
+	PromptTokens      *int64   `json:"prompt_tokens,omitempty"`
+	ReadTokens        *int64   `json:"read_tokens,omitempty"`
+	TtftSeconds       *float32 `json:"ttft_seconds,omitempty"`
+}
+
+// LocalModelRequestMetricsRequest Internal request body for looking up single-request local model metrics causally matched to one chat message.
+type LocalModelRequestMetricsRequest struct {
+	AgentId            *string   `json:"agent_id,omitempty"`
+	AgentName          *string   `json:"agent_name,omitempty"`
+	AllowedAgentIds    *[]string `json:"allowed_agent_ids,omitempty"`
+	MessageCreatedAtMs int64     `json:"message_created_at_ms"`
+	ModelLabel         *string   `json:"model_label,omitempty"`
+	RoomId             string    `json:"room_id"`
+}
+
+// LocalModelRequestMetricsResponse Internal response from Node Services carrying the single local model request causally matched to a chat message, or null when no matching local request exists.
+type LocalModelRequestMetricsResponse struct {
+	Available  bool      `json:"available"`
+	CapturedAt time.Time `json:"captured_at"`
+
+	// Matched Single-request static local inference metrics causally matched to one chat message. Strictly limited to the four core metrics plus token counts and model identity; never carries prompt, reply text, or TeamHub authority fields.
+	Matched *LocalModelRequestMetrics `json:"matched,omitempty"`
+}
+
+// LocalModelVramPoolKind Which memory pool bounds static VRAM utilization on the Computer: dedicated GPU VRAM (gpu), Apple Silicon Metal working-set cap (metal), or system/unified RAM fallback (uma).
+type LocalModelVramPoolKind string
+
 // LocalModelsKitActionAck The Computer's immediate answer to a localmodels kit update command.
 type LocalModelsKitActionAck struct {
 	Outcome LocalModelsKitActionAckOutcome `json:"outcome"`
@@ -4336,6 +4464,18 @@ type LocalModelsKitUpdateStatus struct {
 
 	// State Lifecycle state of the Computer's decoupled localmodels kit updater.
 	State LocalModelsKitUpdateState `json:"state"`
+}
+
+// LocalModelsStaticMetricsRequest Internal request body for on-demand static local model performance metrics. Passes computer-scoped Agent IDs in JSON so large Agent sets never hit HTTP request-header limits.
+type LocalModelsStaticMetricsRequest struct {
+	AllowedAgentIds *[]string `json:"allowed_agent_ids,omitempty"`
+}
+
+// LocalModelsStaticMetricsResponse Internal response from Node Services carrying on-demand static local model performance summaries and sparkline points for one Computer.
+type LocalModelsStaticMetricsResponse struct {
+	Available  bool                              `json:"available"`
+	CapturedAt time.Time                         `json:"captured_at"`
+	Models     []InternalLocalModelStaticMetrics `json:"models"`
 }
 
 // LocalSkillCandidate defines model for LocalSkillCandidate.
@@ -5834,6 +5974,9 @@ type VoiceLiveLlmStreamRequest struct {
 	Instructions              string  `json:"instructions"`
 	OwnerActorId              *string `json:"owner_actor_id,omitempty"`
 
+	// Purpose Optional role of this Live LLM request. Background rolling summaries use summary so they schedule on the non-interactive compaction lane instead of preempting foreground turns or tasks.
+	Purpose *VoiceLiveLlmStreamRequestPurpose `json:"purpose,omitempty"`
+
 	// SessionKey Optional stateful Runtime thread key reused across Live turns.
 	SessionKey *string                       `json:"session_key,omitempty"`
 	TenantId   string                        `json:"tenant_id"`
@@ -5844,6 +5987,9 @@ type VoiceLiveLlmStreamRequest struct {
 	// Warmup True when pre-warming a resident Live session without expecting user-facing speech or tool calls.
 	Warmup *bool `json:"warmup,omitempty"`
 }
+
+// VoiceLiveLlmStreamRequestPurpose Optional role of this Live LLM request. Background rolling summaries use summary so they schedule on the non-interactive compaction lane instead of preempting foreground turns or tasks.
+type VoiceLiveLlmStreamRequestPurpose string
 
 // VoiceLiveLlmToolDefinition defines model for VoiceLiveLlmToolDefinition.
 type VoiceLiveLlmToolDefinition struct {
@@ -6096,6 +6242,15 @@ type GetMemoryRebuildParams struct {
 	OwnerActorId *AgentId `form:"owner_actor_id,omitempty" json:"owner_actor_id,omitempty"`
 }
 
+// GenerateWikiRefreshCandidatesParams defines parameters for GenerateWikiRefreshCandidates.
+type GenerateWikiRefreshCandidatesParams struct {
+	// XLingerOutputLanguage The Wiki owner's explicit language choice. Without it, follow the source language.
+	XLingerOutputLanguage *GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage `json:"X-Linger-Output-Language,omitempty"`
+}
+
+// GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage defines parameters for GenerateWikiRefreshCandidates.
+type GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage string
+
 // NormalizeDocumentParams defines parameters for NormalizeDocument.
 type NormalizeDocumentParams struct {
 	// XSourceMediaType Canonical media type recorded for the immutable source Version.
@@ -6221,6 +6376,12 @@ type ActOnLocalComputerModelsJSONRequestBody = LocalModelActionCommand
 
 // ActOnLocalComputerModelsKitJSONRequestBody defines body for ActOnLocalComputerModelsKit for application/json ContentType.
 type ActOnLocalComputerModelsKitJSONRequestBody = LocalModelsKitActionCommand
+
+// QueryLocalComputerModelRequestMetricsJSONRequestBody defines body for QueryLocalComputerModelRequestMetrics for application/json ContentType.
+type QueryLocalComputerModelRequestMetricsJSONRequestBody = LocalModelRequestMetricsRequest
+
+// QueryLocalComputerModelsStaticMetricsJSONRequestBody defines body for QueryLocalComputerModelsStaticMetrics for application/json ContentType.
+type QueryLocalComputerModelsStaticMetricsJSONRequestBody = LocalModelsStaticMetricsRequest
 
 // ActOnLocalComputerSpeechJSONRequestBody defines body for ActOnLocalComputerSpeech for application/json ContentType.
 type ActOnLocalComputerSpeechJSONRequestBody = LocalSpeechActionCommand
@@ -7442,9 +7603,9 @@ type ClientInterface interface {
 	TranscribeLocalAsr(ctx context.Context, body TranscribeLocalAsrJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GenerateWikiRefreshCandidatesWithBody request with any body
-	GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wikiRefreshId TeamHubId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+	GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+	GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetRelatedPersonalWikiPagesWithBody request with any body
 	GetRelatedPersonalWikiPagesWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -7579,6 +7740,16 @@ type ClientInterface interface {
 	ActOnLocalComputerModelsKitWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	ActOnLocalComputerModelsKit(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ActOnLocalComputerModelsKitJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// QueryLocalComputerModelRequestMetricsWithBody request with any body
+	QueryLocalComputerModelRequestMetricsWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	QueryLocalComputerModelRequestMetrics(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelRequestMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// QueryLocalComputerModelsStaticMetricsWithBody request with any body
+	QueryLocalComputerModelsStaticMetricsWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	QueryLocalComputerModelsStaticMetrics(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelsStaticMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ActOnLocalComputerSpeechWithBody request with any body
 	ActOnLocalComputerSpeechWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -8175,8 +8346,8 @@ func (c *Client) TranscribeLocalAsr(ctx context.Context, body TranscribeLocalAsr
 	return c.Client.Do(req)
 }
 
-func (c *Client) GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wikiRefreshId TeamHubId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewGenerateWikiRefreshCandidatesRequestWithBody(c.Server, wikiRefreshId, contentType, body)
+func (c *Client) GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGenerateWikiRefreshCandidatesRequestWithBody(c.Server, wikiRefreshId, params, contentType, body)
 	if err != nil {
 		return nil, err
 	}
@@ -8187,8 +8358,8 @@ func (c *Client) GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wiki
 	return c.Client.Do(req)
 }
 
-func (c *Client) GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewGenerateWikiRefreshCandidatesRequest(c.Server, wikiRefreshId, body)
+func (c *Client) GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGenerateWikiRefreshCandidatesRequest(c.Server, wikiRefreshId, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -8801,6 +8972,54 @@ func (c *Client) ActOnLocalComputerModelsKitWithBody(ctx context.Context, tenant
 
 func (c *Client) ActOnLocalComputerModelsKit(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ActOnLocalComputerModelsKitJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewActOnLocalComputerModelsKitRequest(c.Server, tenantId, ownerActorId, computerId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) QueryLocalComputerModelRequestMetricsWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewQueryLocalComputerModelRequestMetricsRequestWithBody(c.Server, tenantId, ownerActorId, computerId, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) QueryLocalComputerModelRequestMetrics(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelRequestMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewQueryLocalComputerModelRequestMetricsRequest(c.Server, tenantId, ownerActorId, computerId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) QueryLocalComputerModelsStaticMetricsWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewQueryLocalComputerModelsStaticMetricsRequestWithBody(c.Server, tenantId, ownerActorId, computerId, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) QueryLocalComputerModelsStaticMetrics(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelsStaticMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewQueryLocalComputerModelsStaticMetricsRequest(c.Server, tenantId, ownerActorId, computerId, body)
 	if err != nil {
 		return nil, err
 	}
@@ -10293,18 +10512,18 @@ func NewTranscribeLocalAsrRequestWithBody(server string, contentType string, bod
 }
 
 // NewGenerateWikiRefreshCandidatesRequest calls the generic GenerateWikiRefreshCandidates builder with application/json body
-func NewGenerateWikiRefreshCandidatesRequest(server string, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody) (*http.Request, error) {
+func NewGenerateWikiRefreshCandidatesRequest(server string, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
 	buf, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
 	bodyReader = bytes.NewReader(buf)
-	return NewGenerateWikiRefreshCandidatesRequestWithBody(server, wikiRefreshId, "application/json", bodyReader)
+	return NewGenerateWikiRefreshCandidatesRequestWithBody(server, wikiRefreshId, params, "application/json", bodyReader)
 }
 
 // NewGenerateWikiRefreshCandidatesRequestWithBody generates requests for GenerateWikiRefreshCandidates with any type of body
-func NewGenerateWikiRefreshCandidatesRequestWithBody(server string, wikiRefreshId TeamHubId, contentType string, body io.Reader) (*http.Request, error) {
+func NewGenerateWikiRefreshCandidatesRequestWithBody(server string, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader) (*http.Request, error) {
 	var err error
 
 	var pathParam0 string
@@ -10335,6 +10554,21 @@ func NewGenerateWikiRefreshCandidatesRequestWithBody(server string, wikiRefreshI
 	}
 
 	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		if params.XLingerOutputLanguage != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Linger-Output-Language", *params.XLingerOutputLanguage, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("X-Linger-Output-Language", headerParam0)
+		}
+
+	}
 
 	return req, nil
 }
@@ -11814,6 +12048,128 @@ func NewActOnLocalComputerModelsKitRequestWithBody(server string, tenantId Tenan
 	return req, nil
 }
 
+// NewQueryLocalComputerModelRequestMetricsRequest calls the generic QueryLocalComputerModelRequestMetrics builder with application/json body
+func NewQueryLocalComputerModelRequestMetricsRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelRequestMetricsJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewQueryLocalComputerModelRequestMetricsRequestWithBody(server, tenantId, ownerActorId, computerId, "application/json", bodyReader)
+}
+
+// NewQueryLocalComputerModelRequestMetricsRequestWithBody generates requests for QueryLocalComputerModelRequestMetrics with any type of body
+func NewQueryLocalComputerModelRequestMetricsRequestWithBody(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "tenantId", tenantId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "ownerActorId", ownerActorId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam2 string
+
+	pathParam2, err = runtime.StyleParamWithOptions("simple", false, "computerId", computerId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/tenants/%s/owners/%s/local-computers/%s/local-models/request-metrics", pathParam0, pathParam1, pathParam2)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewQueryLocalComputerModelsStaticMetricsRequest calls the generic QueryLocalComputerModelsStaticMetrics builder with application/json body
+func NewQueryLocalComputerModelsStaticMetricsRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelsStaticMetricsJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewQueryLocalComputerModelsStaticMetricsRequestWithBody(server, tenantId, ownerActorId, computerId, "application/json", bodyReader)
+}
+
+// NewQueryLocalComputerModelsStaticMetricsRequestWithBody generates requests for QueryLocalComputerModelsStaticMetrics with any type of body
+func NewQueryLocalComputerModelsStaticMetricsRequestWithBody(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "tenantId", tenantId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "ownerActorId", ownerActorId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam2 string
+
+	pathParam2, err = runtime.StyleParamWithOptions("simple", false, "computerId", computerId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/tenants/%s/owners/%s/local-computers/%s/local-models/static-metrics", pathParam0, pathParam1, pathParam2)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewActOnLocalComputerSpeechRequest calls the generic ActOnLocalComputerSpeech builder with application/json body
 func NewActOnLocalComputerSpeechRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ActOnLocalComputerSpeechJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -12954,9 +13310,9 @@ type ClientWithResponsesInterface interface {
 	TranscribeLocalAsrWithResponse(ctx context.Context, body TranscribeLocalAsrJSONRequestBody, reqEditors ...RequestEditorFn) (*TranscribeLocalAsrResponse, error)
 
 	// GenerateWikiRefreshCandidatesWithBodyWithResponse request with any body
-	GenerateWikiRefreshCandidatesWithBodyWithResponse(ctx context.Context, wikiRefreshId TeamHubId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
+	GenerateWikiRefreshCandidatesWithBodyWithResponse(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
 
-	GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
+	GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
 
 	// GetRelatedPersonalWikiPagesWithBodyWithResponse request with any body
 	GetRelatedPersonalWikiPagesWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GetRelatedPersonalWikiPagesResponse, error)
@@ -13091,6 +13447,16 @@ type ClientWithResponsesInterface interface {
 	ActOnLocalComputerModelsKitWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ActOnLocalComputerModelsKitResponse, error)
 
 	ActOnLocalComputerModelsKitWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ActOnLocalComputerModelsKitJSONRequestBody, reqEditors ...RequestEditorFn) (*ActOnLocalComputerModelsKitResponse, error)
+
+	// QueryLocalComputerModelRequestMetricsWithBodyWithResponse request with any body
+	QueryLocalComputerModelRequestMetricsWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelRequestMetricsResponse, error)
+
+	QueryLocalComputerModelRequestMetricsWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelRequestMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelRequestMetricsResponse, error)
+
+	// QueryLocalComputerModelsStaticMetricsWithBodyWithResponse request with any body
+	QueryLocalComputerModelsStaticMetricsWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelsStaticMetricsResponse, error)
+
+	QueryLocalComputerModelsStaticMetricsWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelsStaticMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelsStaticMetricsResponse, error)
 
 	// ActOnLocalComputerSpeechWithBodyWithResponse request with any body
 	ActOnLocalComputerSpeechWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ActOnLocalComputerSpeechResponse, error)
@@ -15117,6 +15483,76 @@ func (r ActOnLocalComputerModelsKitResponse) ContentType() string {
 	return ""
 }
 
+type QueryLocalComputerModelRequestMetricsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *LocalModelRequestMetricsResponse
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON404      *NotFound
+	JSON502      *BadGateway
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r QueryLocalComputerModelRequestMetricsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r QueryLocalComputerModelRequestMetricsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r QueryLocalComputerModelRequestMetricsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type QueryLocalComputerModelsStaticMetricsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *LocalModelsStaticMetricsResponse
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON404      *NotFound
+	JSON502      *BadGateway
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r QueryLocalComputerModelsStaticMetricsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r QueryLocalComputerModelsStaticMetricsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r QueryLocalComputerModelsStaticMetricsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type ActOnLocalComputerSpeechResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -15597,7 +16033,6 @@ type PackageLocalComputerSkillResponse struct {
 	JSON404      *NotFound
 	JSON409      *Conflict
 	JSON413      *PayloadTooLarge
-	JSON503      *ServiceUnavailable
 }
 
 // Status returns HTTPResponse.Status
@@ -16127,16 +16562,16 @@ func (c *ClientWithResponses) TranscribeLocalAsrWithResponse(ctx context.Context
 }
 
 // GenerateWikiRefreshCandidatesWithBodyWithResponse request with arbitrary body returning *GenerateWikiRefreshCandidatesResponse
-func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithBodyWithResponse(ctx context.Context, wikiRefreshId TeamHubId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error) {
-	rsp, err := c.GenerateWikiRefreshCandidatesWithBody(ctx, wikiRefreshId, contentType, body, reqEditors...)
+func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithBodyWithResponse(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error) {
+	rsp, err := c.GenerateWikiRefreshCandidatesWithBody(ctx, wikiRefreshId, params, contentType, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
 	return ParseGenerateWikiRefreshCandidatesResponse(rsp)
 }
 
-func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error) {
-	rsp, err := c.GenerateWikiRefreshCandidates(ctx, wikiRefreshId, body, reqEditors...)
+func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error) {
+	rsp, err := c.GenerateWikiRefreshCandidates(ctx, wikiRefreshId, params, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
@@ -16581,6 +17016,40 @@ func (c *ClientWithResponses) ActOnLocalComputerModelsKitWithResponse(ctx contex
 		return nil, err
 	}
 	return ParseActOnLocalComputerModelsKitResponse(rsp)
+}
+
+// QueryLocalComputerModelRequestMetricsWithBodyWithResponse request with arbitrary body returning *QueryLocalComputerModelRequestMetricsResponse
+func (c *ClientWithResponses) QueryLocalComputerModelRequestMetricsWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelRequestMetricsResponse, error) {
+	rsp, err := c.QueryLocalComputerModelRequestMetricsWithBody(ctx, tenantId, ownerActorId, computerId, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseQueryLocalComputerModelRequestMetricsResponse(rsp)
+}
+
+func (c *ClientWithResponses) QueryLocalComputerModelRequestMetricsWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelRequestMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelRequestMetricsResponse, error) {
+	rsp, err := c.QueryLocalComputerModelRequestMetrics(ctx, tenantId, ownerActorId, computerId, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseQueryLocalComputerModelRequestMetricsResponse(rsp)
+}
+
+// QueryLocalComputerModelsStaticMetricsWithBodyWithResponse request with arbitrary body returning *QueryLocalComputerModelsStaticMetricsResponse
+func (c *ClientWithResponses) QueryLocalComputerModelsStaticMetricsWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelsStaticMetricsResponse, error) {
+	rsp, err := c.QueryLocalComputerModelsStaticMetricsWithBody(ctx, tenantId, ownerActorId, computerId, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseQueryLocalComputerModelsStaticMetricsResponse(rsp)
+}
+
+func (c *ClientWithResponses) QueryLocalComputerModelsStaticMetricsWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelsStaticMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelsStaticMetricsResponse, error) {
+	rsp, err := c.QueryLocalComputerModelsStaticMetrics(ctx, tenantId, ownerActorId, computerId, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseQueryLocalComputerModelsStaticMetricsResponse(rsp)
 }
 
 // ActOnLocalComputerSpeechWithBodyWithResponse request with arbitrary body returning *ActOnLocalComputerSpeechResponse
@@ -19752,6 +20221,128 @@ func ParseActOnLocalComputerModelsKitResponse(rsp *http.Response) (*ActOnLocalCo
 	return response, nil
 }
 
+// ParseQueryLocalComputerModelRequestMetricsResponse parses an HTTP response from a QueryLocalComputerModelRequestMetricsWithResponse call
+func ParseQueryLocalComputerModelRequestMetricsResponse(rsp *http.Response) (*QueryLocalComputerModelRequestMetricsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &QueryLocalComputerModelRequestMetricsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LocalModelRequestMetricsResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
+		var dest BadGateway
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON502 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseQueryLocalComputerModelsStaticMetricsResponse parses an HTTP response from a QueryLocalComputerModelsStaticMetricsWithResponse call
+func ParseQueryLocalComputerModelsStaticMetricsResponse(rsp *http.Response) (*QueryLocalComputerModelsStaticMetricsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &QueryLocalComputerModelsStaticMetricsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LocalModelsStaticMetricsResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
+		var dest BadGateway
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON502 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParseActOnLocalComputerSpeechResponse parses an HTTP response from a ActOnLocalComputerSpeechWithResponse call
 func ParseActOnLocalComputerSpeechResponse(rsp *http.Response) (*ActOnLocalComputerSpeechResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -20712,13 +21303,6 @@ func ParsePackageLocalComputerSkillResponse(rsp *http.Response) (*PackageLocalCo
 			return nil, err
 		}
 		response.JSON413 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
-		var dest ServiceUnavailable
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON503 = &dest
 
 	}
 

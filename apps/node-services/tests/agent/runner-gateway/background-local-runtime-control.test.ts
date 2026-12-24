@@ -99,14 +99,14 @@ describe("Background local runtime control (dual-lane queue, sampling passthroug
     batch2.release({ outcome: "completed" });
   });
 
-  it("gates temperature and max_tokens on daemon version >= 0.86.0 (matching real apps/computer/package.json release version) and applies model-family defaults for local Pi calls", async () => {
+  it("gates temperature and max_tokens on daemon version >= 0.86.0 and applies model-family defaults for local Pi calls", async () => {
     const computerPkg = JSON.parse(
       readFileSync(
         new URL("../../../../computer/package.json", import.meta.url),
         "utf8",
       ),
     ) as { readonly version: string };
-    expect(computerPkg.version).toBe("0.86.0");
+    expect(computerPkg.version).toBe("0.87.0");
 
     const gateway = createTestRunnerGateway();
     const peer = new RecordingPeer();
@@ -715,7 +715,7 @@ describe("Background local runtime control (dual-lane queue, sampling passthroug
 
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(sweepFinished).toBe(false);
-      busyLease.release({ outcome: "completed" });
+      busyLease.release({ outcome: "not_sent" });
 
       const heteroResult = await heteroSweepPromise;
       expect(heteroResult.finalResponse).toBe("Effort preserved");
@@ -1249,7 +1249,7 @@ describe("Background local runtime control (dual-lane queue, sampling passthroug
         revision: 1,
         runtime_diagnostics: makeModernDiags(false),
       });
-      holder.release({ outcome: "completed" });
+      holder.release({ outcome: "not_sent" });
 
       await expect(pendingSingle).rejects.toMatchObject({
         kind: "runtime_unavailable",

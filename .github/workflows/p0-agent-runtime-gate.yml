@@ -29,6 +29,7 @@ jobs:
         with:
           go: true
           go-version-file: apps/computer/local-daemon/go.mod
+          cache-node-modules: false
           pnpm-filters: ". @linger/node-services... @linger/teamhub-cli..."
       - id: gomod
         uses: actions/cache/restore@v6

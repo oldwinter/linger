@@ -4328,6 +4328,7 @@ func TestCodexSkillLinkCreationPermissionErrorStripsHostPathsAndPreservesErrPerm
 		t.Skip("root bypasses POSIX 0500 directory permissions")
 	}
 
+	// The numeric TempDir basename can occur in a valid opaque Skill ID.
 	user := filepath.Join(t.TempDir(), "private-codex-home")
 	if err := os.MkdirAll(user, 0o700); err != nil {
 		t.Fatal(err)

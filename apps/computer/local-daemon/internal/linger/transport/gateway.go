@@ -232,6 +232,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"CapabilityLocalAiControl":            func() wire.Shape { return &wire.CapabilityLocalAiControl{} },
 	"CapabilityAntigravityVault":          func() wire.Shape { return &wire.CapabilityAntigravityVault{} },
 	"CapabilityGoogleDirect":              func() wire.Shape { return &wire.CapabilityGoogleDirect{} },
+	"CapabilityLocalModelsStaticMetrics":  func() wire.Shape { return &wire.CapabilityLocalModelsStaticMetrics{} },
 	"CapabilityRuntimeSetup":              func() wire.Shape { return &wire.CapabilityRuntimeSetup{} },
 	"CapabilityRoutinePrecheck":           func() wire.Shape { return &wire.CapabilityRoutinePrecheck{} },
 	"CapabilityLookAroundProbe":           func() wire.Shape { return &wire.CapabilityLookAroundProbe{} },
@@ -375,7 +376,7 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe,
 		protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize,
 		protocol.CommandCapabilityLocalTtsStream,
-		protocol.CommandCapabilityModelSource, protocol.CommandCapabilityDownloadSource,
+		protocol.CommandCapabilityModelSource, protocol.CommandCapabilityDownloadSource, protocol.CommandCapabilityLocalModelsStaticMetrics,
 		protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl,
 		protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect,
 		protocol.CommandCapabilityRuntimeSetup, protocol.CommandCapabilityRoutinePrecheck,
@@ -405,6 +406,10 @@ const (
 	credentialScopeViolationReason          = "Runner credential scope violation"          //nolint:gosec // close reason text, not a credential
 	credentialVerificationUnavailableReason = "Runner credential verification unavailable" //nolint:gosec // close reason text, not a credential
 )
+
+// CloseHeartbeatTimeout is the RFC 6455 application close code used by Runner
+// Gateway when closing a session for a heartbeat timeout.
+const CloseHeartbeatTimeout = 4000
 
 // IsGatewayRestart reports whether the Gateway closed the session because the
 // Agent Service is going away (1001) or restarting (1012).
@@ -446,7 +451,8 @@ func ClassifyConnectionFailure(err error) ConnectionFailure {
 			}
 			return FailureOther
 		case websocket.CloseGoingAway, websocket.CloseAbnormalClosure,
-			websocket.CloseServiceRestart, websocket.CloseTryAgainLater:
+			websocket.CloseServiceRestart, websocket.CloseTryAgainLater,
+			CloseHeartbeatTimeout:
 			return FailureUnavailable
 		}
 		return FailureOther
@@ -609,6 +615,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventCapabilityLocalAiControlSucceeded || event.Type == protocol.EventCapabilityLocalAiControlFailed ||
 		event.Type == protocol.EventCapabilityAntigravityVaultSucceeded || event.Type == protocol.EventCapabilityAntigravityVaultFailed ||
 		event.Type == protocol.EventCapabilityGoogleDirectSucceeded || event.Type == protocol.EventCapabilityGoogleDirectFailed ||
+		event.Type == protocol.EventCapabilityLocalModelsStaticMetricsSucceeded || event.Type == protocol.EventCapabilityLocalModelsStaticMetricsFailed ||
 		event.Type == protocol.EventCapabilityRuntimeSetupSucceeded || event.Type == protocol.EventCapabilityRuntimeSetupFailed ||
 		event.Type == protocol.EventCapabilityRoutinePrecheckSucceeded || event.Type == protocol.EventCapabilityRoutinePrecheckFailed ||
 		event.Type == protocol.EventCapabilityLookAroundProbeSucceeded || event.Type == protocol.EventCapabilityLookAroundProbeFailed ||

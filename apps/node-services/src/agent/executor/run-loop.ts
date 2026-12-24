@@ -199,6 +199,8 @@ export interface ActiveExecutionSnapshot {
 }
 
 const MAX_LOCAL_RUN_START_ATTEMPTS = 2;
+const MAX_BACKGROUND_RUN_RETRY_ATTEMPTS = 5;
+const MAX_BACKGROUND_RUN_YIELDS_PER_ATTEMPT = 2;
 const MAX_RUNTIME_ADMISSION_WAIT_MS = 120_000;
 const RUNTIME_ADMISSION_RETRY_MS = 5_000;
 const MAX_PENDING_RUNTIME_STATUS_UPDATES = 1_024;
@@ -207,6 +209,9 @@ const MAX_RUNTIME_STATUS_BATCH = 50;
 
 const LOCAL_RUN_LOOP_RETRY_BASE_MS = 1_000;
 const LOCAL_RUN_LOOP_RETRY_MAX_MS = 10_000;
+
+const isBackgroundRunKind = (kind: LocalRunExecution["kind"]): boolean =>
+  kind === "routine" || kind === "proactive";
 
 interface ActiveExecution {
   readonly executionAttemptCount: number;
@@ -231,6 +236,7 @@ interface ActiveRunIntent {
   readonly resolveFinished: () => void;
   readonly resolveProviderReady: (execution: ActiveExecution | null) => void;
   readonly runId: string;
+  readonly kind: ReturnType<typeof runKind>;
   readonly sourceInboxIds: ReadonlySet<string>;
   /** Rises to the most urgent input steered into this Run. */
   readonly priority: RunPriority;
@@ -264,6 +270,7 @@ interface LocalRunExecution {
   readonly statusProvenance: RuntimeInputProvenance;
   readonly initialMessageIds: ReadonlySet<string>;
   readonly kind: ReturnType<typeof runKind>;
+  readonly hasNonBackgroundPriorInput: boolean;
   readonly resumesAttempt: boolean;
   readonly runContext: ProviderRunContext;
   readonly initializesRuntimeSession: boolean;
@@ -766,8 +773,18 @@ export class RunLoop {
     );
   }
 
-  /** resumable: an active Run goes back to the queue and resumes in the
-   * next process instead of ending canceled. */
+  /** Whether this Run still serves only background work without any non-background input or steer. */
+  #isBackgroundOnly(execution: LocalRunExecution): boolean {
+    return (
+      !execution.hasNonBackgroundPriorInput &&
+      isBackgroundRunKind(execution.kind) &&
+      isBackgroundRunKind(
+        runKind(this.#executionContextRef, execution.observedMessages),
+      )
+    );
+  }
+
+  /** Resumable shutdown delegates any recovery to TeamHub after reporting interruption. */
   requestDrain(options: {
     readonly cancelActive: boolean;
     readonly resumable?: boolean;
@@ -1049,14 +1066,13 @@ export class RunLoop {
                   next.messages,
                   next.appliedSteerMessages,
                 );
+                const kind = next.servesChat
+                  ? "chat"
+                  : runKind(this.#executionContextRef, mergedMessages);
                 intent = this.#createRunIntent(
                   next.runId,
                   provenanceOf(mergedMessages).sourceInboxIds,
-                  new RunPriority(
-                    runPriorities[
-                      runKind(this.#executionContextRef, mergedMessages)
-                    ],
-                  ),
+                  kind,
                 );
                 this.#activeRunIntent = intent;
                 return mergedMessages === next.messages
@@ -1119,6 +1135,7 @@ export class RunLoop {
                 claimed.freshSession,
                 claimed.resultsToMode,
                 claimedInitialMessages,
+                claimed.backgroundOnly,
               );
             } catch (error) {
               this.#executionFailure = { error };
@@ -1193,6 +1210,7 @@ export class RunLoop {
     freshSession?: boolean,
     resultsToMode?: AutomationResultsToMode,
     initialMessagesForStatus?: NonEmptyReadonlyArray<Message>,
+    backgroundOnly?: boolean,
   ): Promise<void> {
     const { controller } = intent;
     let execution: LocalRunExecution | undefined;
@@ -1208,7 +1226,7 @@ export class RunLoop {
       const initialMessageIds = new Set(
         initialMessages.map(({ messageId }) => messageId),
       );
-      const kind = runKind(this.#executionContextRef, messages);
+      const kind = intent.kind;
       // An earlier attempt may have started and done work before it stopped.
       const resumesAttempt =
         attemptCount > 1 && !this.#unstartedRequeues.delete(runId);
@@ -1216,11 +1234,40 @@ export class RunLoop {
       // In-memory adapters may omit this claim field.
       let cancellationRequested = claimedCancellationRequested;
       let cancellationLookupMs: number | undefined;
+      let localRun:
+        | Awaited<ReturnType<ContextRuntimeStatePort["getLocalRun"]>>
+        | undefined;
       if (cancellationRequested === undefined) {
         const lookupStartedAt = performance.now();
-        cancellationRequested = (await this.#state.getLocalRun(runId))
-          ?.cancellationRequested;
+        localRun = await this.#state.getLocalRun(runId);
+        cancellationRequested = localRun?.cancellationRequested;
         cancellationLookupMs = Math.round(performance.now() - lookupStartedAt);
+      }
+      // Older TeamHub releases omit background_only on reclaimed Runs; fall back
+      // to checking whether the Run already carries recorded steers.
+      let hasNonBackgroundPriorInput = backgroundOnly === false;
+      if (
+        backgroundOnly === undefined &&
+        attemptCount > 1 &&
+        isBackgroundRunKind(kind)
+      ) {
+        if (localRun === undefined) {
+          try {
+            localRun = await this.#state.getLocalRun(runId);
+            hasNonBackgroundPriorInput =
+              (localRun?.steerMessageIds.length ?? 0) > 0;
+          } catch (error) {
+            this.#logger.log("warn", "local_run.prior_steer_lookup_failed", {
+              runId,
+              attemptCount,
+              error,
+            });
+            hasNonBackgroundPriorInput = true;
+          }
+        } else {
+          hasNonBackgroundPriorInput =
+            (localRun?.steerMessageIds.length ?? 0) > 0;
+        }
       }
       const runContext: ProviderRunContext = Object.freeze({
         executionRunRef: runId,
@@ -1245,6 +1292,7 @@ export class RunLoop {
         resultsToMode,
       });
       execution = {
+        hasNonBackgroundPriorInput,
         runId,
         attemptCount,
         messages,
@@ -1412,6 +1460,17 @@ export class RunLoop {
         execution.removeAbortListener?.();
         await this.#settleRuntimeStatusEvents(execution);
         controller.signal.throwIfAborted();
+        // Persist the yielded native session before deciding whether to
+        // continue, requeue, or terminate on an exhausted retry budget.
+        await this.#commitDurably(() =>
+          this.#state.setRuntimeSession(this.#runtimeSession),
+        );
+        if (
+          this.#isBackgroundOnly(execution) &&
+          execution.yieldCount > MAX_BACKGROUND_RUN_YIELDS_PER_ATTEMPT
+        ) {
+          throw error;
+        }
         if (execution.runtimeStatus && !controller.signal.aborted) {
           const session = execution.runtimeStatus;
           const prior = execution.preStartStatusPublish ?? Promise.resolve();
@@ -1423,12 +1482,6 @@ export class RunLoop {
               ]);
             })
             .catch(() => undefined);
-        }
-        // The claim stays running while the next Operation waits behind chat.
-        if (!execution.freshSession) {
-          await this.#commitDurably(() =>
-            this.#state.setRuntimeSession(this.#runtimeSession),
-          );
         }
         input = { type: "text", text: "Continue on this task." };
         this.#logger.log("info", "local_run.yielded", {
@@ -2175,7 +2228,8 @@ export class RunLoop {
       execution,
       revoked ||
         controller.signal.aborted ||
-        error instanceof LocalRunPreemptedError
+        error instanceof LocalRunPreemptedError ||
+        error instanceof ProviderRunYieldedError
         ? "canceled"
         : terminal.type,
     );
@@ -2315,6 +2369,42 @@ export class RunLoop {
       });
       return;
     }
+    const backgroundOnly = this.#isBackgroundOnly(execution);
+    if (
+      backgroundOnly &&
+      error instanceof ProviderRunYieldedError &&
+      !providerCleanupFailed &&
+      !controller.signal.aborted
+    ) {
+      await this.#settleRuntimeStatusEvents(execution);
+      if (attemptCount < MAX_BACKGROUND_RUN_RETRY_ATTEMPTS) {
+        try {
+          await this.#commitDurably(() => this.#state.requeueLocalRun(runId));
+        } catch (requeueError) {
+          if (await this.#reconcileRevocation(execution, requeueError)) {
+            this.#finishRevokedExecution(execution);
+            return;
+          }
+          throw requeueError;
+        }
+        intent.resolveFinished();
+        this.#logger.log("warn", "local_run.yield_requeued", {
+          runId,
+          attemptCount,
+          maxAttempts: MAX_BACKGROUND_RUN_RETRY_ATTEMPTS,
+          yieldCount: execution.yieldCount,
+          runKind: execution.kind,
+        });
+        return;
+      }
+      this.#logger.log("warn", "local_run.yield_retry_exhausted", {
+        runId,
+        attemptCount,
+        maxAttempts: MAX_BACKGROUND_RUN_RETRY_ATTEMPTS,
+        yieldCount: execution.yieldCount,
+        runKind: execution.kind,
+      });
+    }
     // A chat took this Run's place before its Runtime started it. The Run
     // waits again; the chat, queued by its steer, is claimed first, so the
     // claim must not run before that steer settles.
@@ -2325,16 +2415,26 @@ export class RunLoop {
       !controller.signal.aborted
     ) {
       await this.#settleRuntimeStatusEvents(execution);
-      await this.#commitDurably(() => this.#state.requeueLocalRun(runId));
-      if (execution.yieldCount === 0) this.#unstartedRequeues.add(runId);
-      await Promise.allSettled(intent.preemptingSteers);
-      intent.resolveFinished();
-      this.#logger.log("info", "local_run.preempted", {
-        runId,
-        attemptCount,
-        yielded: execution.yieldCount > 0,
-      });
-      return;
+      if (backgroundOnly && attemptCount >= MAX_BACKGROUND_RUN_RETRY_ATTEMPTS) {
+        await Promise.allSettled(intent.preemptingSteers);
+        this.#logger.log("warn", "local_run.preempt_retry_exhausted", {
+          runId,
+          attemptCount,
+          maxAttempts: MAX_BACKGROUND_RUN_RETRY_ATTEMPTS,
+          runKind: execution.kind,
+        });
+      } else {
+        await this.#commitDurably(() => this.#state.requeueLocalRun(runId));
+        if (execution.yieldCount === 0) this.#unstartedRequeues.add(runId);
+        await Promise.allSettled(intent.preemptingSteers);
+        intent.resolveFinished();
+        this.#logger.log("info", "local_run.preempted", {
+          runId,
+          attemptCount,
+          yielded: execution.yieldCount > 0,
+        });
+        return;
+      }
     }
     // Stopped for process shutdown: report structured `process_interrupted` so
     // TeamHub L2 guardrails decide whether to auto-resume (or StartEpoch on error).
@@ -3255,7 +3355,7 @@ export class RunLoop {
   #createRunIntent(
     runId: string,
     sourceInboxIds: readonly string[],
-    priority: RunPriority,
+    kind: ReturnType<typeof runKind>,
   ): ActiveRunIntent {
     const controller = new AbortController();
     const providerReady = deferred<ActiveExecution | null>();
@@ -3272,8 +3372,9 @@ export class RunLoop {
       resolveFinished: () => finished.resolve(undefined),
       resolveProviderReady: providerReady.resolve,
       runId,
+      kind,
       sourceInboxIds: new Set(sourceInboxIds),
-      priority,
+      priority: new RunPriority(runPriorities[kind]),
       preemption: new AbortController(),
       preemptingSteers: new Set(),
       nextActivation: () =>
@@ -3405,6 +3506,16 @@ const failedRunTerminal = (
     isDesktopQuitStopTasksError(error)
   ) {
     return { type: "canceled" } as const;
+  }
+  if (
+    error instanceof LocalRunPreemptedError ||
+    error instanceof ProviderRunYieldedError
+  ) {
+    return {
+      type: "failed",
+      error: "process_interrupted",
+      failure: runFailure("interrupted", runtimeType),
+    } as const;
   }
   const restartReason = hostRestartOrUpdateReason(error);
   if (restartReason) {

@@ -42,6 +42,7 @@ export type StandbyModelCallErrorKind =
   | "failed";
 
 export type StandbyRuntimeOutcome =
+  | "context_too_long"
   | "runtime_unavailable"
   | "auth_required"
   | "runtime_incompatible"
@@ -320,6 +321,7 @@ export function classifyModelInvokeFailure(
       };
     case "context_too_long":
       return {
+        runtimeOutcome: outcome.outcome,
         kind: "invalid_request",
         message: `Model invocation prompt exceeded the model context window${reason}`,
         ...withCode,

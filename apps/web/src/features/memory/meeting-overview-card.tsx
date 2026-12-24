@@ -4,6 +4,7 @@ import { Fragment, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { commonMessages } from "@/i18n/common.messages";
+import { sourceTranslation, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -132,12 +133,14 @@ export function MeetingOverviewCard({
   onPlayTopic,
   onReadSpoken,
   topics,
+  pageT = sourceTranslation.t,
 }: {
   /** Starts the recording at a topic. Absent when this meeting has no recording. */
   onPlayTopic?: (seconds: number) => void;
   /** Reads the recording's lines that begin inside a topic's clock. */
   onReadSpoken?: (range: string) => Promise<string[]>;
   topics: MeetingTopic[];
+  pageT?: Translate;
 }) {
   const t = useT();
   const [spoken, setSpoken] = useState<
@@ -156,7 +159,7 @@ export function MeetingOverviewCard({
       className={cn("@container", sectionFrame)}
     >
       <h2 className={sectionHeading}>
-        {t(meetingsExtrasMessages.meetingSummary)}
+        {pageT(meetingsExtrasMessages.meetingSummary)}
       </h2>
       <ol
         aria-label={t(m.topics)}
@@ -277,7 +280,7 @@ const outcomeTints: Record<NonNullable<MeetingOutcome["label"]>, string> = {
 };
 
 // The stored page marks each entry in English; the tag names its kind in
-// the language on screen.
+// the language of the published summary.
 const outcomeNames: Record<
   NonNullable<MeetingOutcome["label"]>,
   Message<string>
@@ -301,6 +304,7 @@ export function MeetingOutcomes({
   onTrack,
   outcomes,
   title,
+  pageT = sourceTranslation.t,
 }: {
   /** Local checks for a to-do list. Decisions stay read-only without this. */
   checks?: {
@@ -313,6 +317,7 @@ export function MeetingOutcomes({
   onTrack?: (action: string) => void;
   outcomes: MeetingOutcome[];
   title: string;
+  pageT?: Translate;
 }) {
   const t = useT();
   const checklist = meetingActionChecklist(outcomes);
@@ -354,7 +359,7 @@ export function MeetingOutcomes({
       ) : null}
       {outcomes.length === 0 ? (
         <p className="text-[14px] leading-[1.65] text-app-body">
-          {t(meetingsExtrasMessages.noneObserved)}
+          {pageT(meetingsExtrasMessages.noneObserved)}
         </p>
       ) : null}
       <ul className="space-y-2 text-[14px] leading-[1.65] text-app-body">
@@ -381,7 +386,7 @@ export function MeetingOutcomes({
                     outcomeTints[item.label],
                   )}
                 >
-                  {t(outcomeNames[item.label])}
+                  {pageT(outcomeNames[item.label])}
                 </span>
               ) : null}
               <div
@@ -425,8 +430,13 @@ export function MeetingOutcomes({
  * heading and bold action titles with lightweight parenthetical ownership or
  * deadline only when explicit, plus an indented scope line.
  */
-export function MeetingNextSteps({ steps }: { steps: MeetingNextStep[] }) {
-  const t = useT();
+export function MeetingNextSteps({
+  steps,
+  pageT: t = sourceTranslation.t,
+}: {
+  steps: MeetingNextStep[];
+  pageT?: Translate;
+}) {
   const title = t(meetingsExtrasMessages.nextSteps);
   const separator = t(meetingsExtrasMessages.nextStepMetaSeparator);
   return (

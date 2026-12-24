@@ -17,6 +17,7 @@ import {
 } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
+import { isDesktopShell } from "@/app/desktop-shell";
 import { FileDropTarget } from "@/components/ui/file-drop-target";
 import { Icon } from "@/components/ui/icon";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
@@ -260,13 +261,25 @@ export function LibraryDocumentsPage() {
     () => [...quickFilters].sort().join(","),
     [quickFilters],
   );
+  const [organize] = useState(
+    () =>
+      isDesktopShell() ||
+      !window.matchMedia("(pointer: coarse) and (hover: none)").matches,
+  );
   const bulk = useLibraryBulkActions({
     client,
     documents: visibleListingDocuments,
     folders: visibleListingFolders,
     items: tab === "shared" ? browsedItems : treeItems,
     onChanged: reload,
-    resetKey: `${tab}:${folderId ?? ""}:${searchQuery.trim()}:${filterSignature}:${sortBy}`,
+    resetKey: JSON.stringify([
+      tenantId,
+      tab,
+      folderId,
+      searchQuery.trim(),
+      filterSignature,
+    ]),
+    sortBy,
     scope: tab === "shared" ? "shared" : "owned",
     tenantId,
     useBatchTrash: true,
@@ -282,10 +295,19 @@ export function LibraryDocumentsPage() {
 
   // Keyboard shortcuts: Cmd/Ctrl+A selects visible rows; Delete/Backspace opens bulk delete.
   useEffect(() => {
-    if (tab === "meetings") return;
+    if (!organize || tab === "meetings") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229)
         return;
+      if (
+        event.key === "Escape" &&
+        !document.querySelector(
+          'dialog[open], [role="dialog"], [role="menu"], [role="listbox"]',
+        )
+      ) {
+        bulk.clear();
+        return;
+      }
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -326,7 +348,13 @@ export function LibraryDocumentsPage() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [bulk, tab, visibleFolderIdsForShortcuts, visibleListingDocuments]);
+  }, [
+    bulk,
+    organize,
+    tab,
+    visibleFolderIdsForShortcuts,
+    visibleListingDocuments,
+  ]);
 
   function chooseTab(next: WorkspaceTab) {
     // A selection and inline search belong to the tab they were made in.
@@ -596,6 +624,9 @@ export function LibraryDocumentsPage() {
             return (
               <MoveFolderPickerDialog
                 currentParentId={commonParentId}
+                pending={bulk.pending}
+                disabled={bulk.stale}
+                error={bulk.conflictError ?? undefined}
                 folders={tab === "shared" ? sharedFolders : treeFolders}
                 hasMixedParents={hasMixedParents}
                 label={t(m.bulkDocumentCount, { count: bulk.moving.length })}
@@ -624,6 +655,9 @@ export function LibraryDocumentsPage() {
           />
         ) : bulk.trashing ? (
           <DocumentDeleteDialog
+            heading={t(m.deleteFilesTitle, { count: bulk.trashing.length })}
+            disabled={bulk.stale}
+            error={bulk.conflictError}
             canRestore={bulk.trashing.every(
               (doc) => doc.capabilities?.can_restore ?? tab === "owned",
             )}
@@ -635,7 +669,19 @@ export function LibraryDocumentsPage() {
                 ? documentFileName(bulk.trashing[0]!)
                 : t(m.bulkDocumentCount, { count: bulk.trashing.length })
             }
-          />
+          >
+            <ul className="workspace-scrollbar mx-5 mb-3 max-h-40 overflow-auto text-sm text-app-body">
+              {bulk.trashing.map((doc) => (
+                <li
+                  className="truncate py-1"
+                  key={doc.id}
+                  title={documentFileName(doc)}
+                >
+                  {documentFileName(doc)}
+                </li>
+              ))}
+            </ul>
+          </DocumentDeleteDialog>
         ) : null
       ) : null}
       <FileDropTarget
@@ -766,6 +812,9 @@ export function LibraryDocumentsPage() {
                       canCopy={copyDocuments.length > 0}
                       canMove={bulk.canMove}
                       canTrash={bulk.canTrash}
+                      locked={bulk.locked}
+                      selectionWarning={bulk.selectionWarning}
+                      onDeselectLocked={bulk.keepDeletable}
                       documentCount={bulk.count}
                       folderCount={bulk.folderCount}
                       onClear={bulk.clear}
@@ -802,24 +851,26 @@ export function LibraryDocumentsPage() {
                   }
                   failedUploads={treeModel.failedUploads}
                   folderActions={
-                    tab === "owned"
-                      ? {
-                          busy: Boolean(treeModel.deletingFolderId),
-                          onDelete: treeModel.onDeleteFolder,
-                          onMove: treeModel.onMoveBegin,
-                          onRename: treeModel.onBeginRename,
-                        }
-                      : {
-                          busy: sharedFolderEdits.pending,
-                          onDelete: (targetFolderId) => {
-                            const found = sharedFolders.find(
-                              (folder) => folder.id === targetFolderId,
-                            );
-                            if (found) sharedFolderEdits.onBeginDelete(found);
-                          },
-                          onMove: sharedFolderEdits.onBeginMove,
-                          onRename: sharedFolderEdits.onBeginRename,
-                        }
+                    !organize
+                      ? undefined
+                      : tab === "owned"
+                        ? {
+                            busy: Boolean(treeModel.deletingFolderId),
+                            onDelete: treeModel.onDeleteFolder,
+                            onMove: treeModel.onMoveBegin,
+                            onRename: treeModel.onBeginRename,
+                          }
+                        : {
+                            busy: sharedFolderEdits.pending,
+                            onDelete: (targetFolderId) => {
+                              const found = sharedFolders.find(
+                                (folder) => folder.id === targetFolderId,
+                              );
+                              if (found) sharedFolderEdits.onBeginDelete(found);
+                            },
+                            onMove: sharedFolderEdits.onBeginMove,
+                            onRename: sharedFolderEdits.onBeginRename,
+                          }
                   }
                   folderId={folderId}
                   folderSizesById={folderSizesById}
@@ -848,19 +899,25 @@ export function LibraryDocumentsPage() {
                   onRetryFailedUpload={treeModel.onRetryFailedUpload}
                   onSearchQueryChange={setSearchQuery}
                   onToggleFilter={toggleQuickFilter}
-                  onToggleFolderSelected={bulk.toggleFolder}
-                  onToggleSelectAll={(visibleFolderIds, visibleDocIds) => {
-                    const allSelected =
-                      visibleFolderIds.every((id) =>
-                        bulk.selectedFolderIds.has(id),
-                      ) &&
-                      visibleDocIds.every((id) =>
-                        bulk.selectedDocumentIds.has(id),
-                      );
-                    if (allSelected) bulk.clear();
-                    else bulk.selectAll(visibleFolderIds, visibleDocIds);
-                  }}
-                  onToggleSelected={bulk.toggle}
+                  onToggleFolderSelected={
+                    organize ? bulk.toggleFolder : undefined
+                  }
+                  onToggleSelectAll={
+                    !organize
+                      ? undefined
+                      : (visibleFolderIds, visibleDocIds) => {
+                          const allSelected =
+                            visibleFolderIds.every((id) =>
+                              bulk.selectedFolderIds.has(id),
+                            ) &&
+                            visibleDocIds.every((id) =>
+                              bulk.selectedDocumentIds.has(id),
+                            );
+                          if (allSelected) bulk.clear();
+                          else bulk.selectAll(visibleFolderIds, visibleDocIds);
+                        }
+                  }
+                  onToggleSelected={organize ? bulk.toggle : undefined}
                   pendingUploads={treeModel.pendingUploads}
                   searchQuery={searchQuery}
                   selectedDocumentIds={bulk.selectedDocumentIds}

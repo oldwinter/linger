@@ -377,7 +377,7 @@ func (q *Queries) GetRoomLastConversationAt(ctx context.Context, roomID string) 
 }
 
 const getUndeliveredWakeForRoutineRun = `-- name: GetUndeliveredWakeForRoutineRun :one
-SELECT id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, created_at, delivered_at, source, message_id, connection_grant, fired_routine_id, fired_routine_instruction, local_computer_id, deliver_at, urgent, webhook_endpoint_id, external_trigger, routine_run_id
+SELECT id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, created_at, delivered_at, source, message_id, connection_grant, fired_routine_id, fired_routine_instruction, local_computer_id, deliver_at, urgent, webhook_endpoint_id, external_trigger, routine_run_id, plan_item_ids
 FROM proactive_pending_wakes
 WHERE tenant_id=$1::text
   AND room_id=$2::text
@@ -423,16 +423,17 @@ func (q *Queries) GetUndeliveredWakeForRoutineRun(ctx context.Context, arg GetUn
 		&i.WebhookEndpointID,
 		&i.ExternalTrigger,
 		&i.RoutineRunID,
+		&i.PlanItemIds,
 	)
 	return i, err
 }
 
 const insertPendingWake = `-- name: InsertPendingWake :exec
 INSERT INTO proactive_pending_wakes (id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, source, connection_grant,
-                                     local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, routine_run_id, deliver_at, urgent, external_trigger)
+                                     local_computer_id, webhook_endpoint_id, fired_routine_id, fired_routine_instruction, routine_run_id, deliver_at, urgent, external_trigger, plan_item_ids)
 VALUES ($1, $2, $3, $4,
         $5, $6, $7, $8, $9,
-        $10, $11, $12, $13, $14, $15, $16, $17)
+        $10, $11, $12, $13, $14, $15, $16, $17, $18::text[])
 `
 
 type InsertPendingWakeParams struct {
@@ -453,6 +454,7 @@ type InsertPendingWakeParams struct {
 	DeliverAt               pgtype.Timestamptz `json:"deliver_at"`
 	Urgent                  bool               `json:"urgent"`
 	ExternalTrigger         bool               `json:"external_trigger"`
+	PlanItemIds             []string           `json:"plan_item_ids"`
 }
 
 func (q *Queries) InsertPendingWake(ctx context.Context, arg InsertPendingWakeParams) error {
@@ -474,15 +476,19 @@ func (q *Queries) InsertPendingWake(ctx context.Context, arg InsertPendingWakePa
 		arg.DeliverAt,
 		arg.Urgent,
 		arg.ExternalTrigger,
+		arg.PlanItemIds,
 	)
 	return err
 }
 
 const listOpenTrackingItemsByID = `-- name: ListOpenTrackingItemsByID :many
-SELECT id, kind, content, due_at, due_text
-FROM memory_index.tracking_items
-WHERE tenant_id=$1::text AND owner_actor_id=$2::text
-  AND id = ANY($3::text[]) AND status='open'
+SELECT id, kind, content, due_at, due_text FROM (
+  SELECT id, kind, content, due_at, due_text
+  FROM memory_index.tracking_items
+  WHERE tenant_id=$1::text AND owner_actor_id=$2::text
+    AND id = ANY($3::text[]) AND status='open'
+  ORDER BY id FOR SHARE
+) locked
 ORDER BY due_at NULLS LAST, id
 `
 
@@ -500,6 +506,7 @@ type ListOpenTrackingItemsByIDRow struct {
 	DueText pgtype.Text        `json:"due_text"`
 }
 
+// Lock in item order like sends and closures, then present by deadline.
 func (q *Queries) ListOpenTrackingItemsByID(ctx context.Context, arg ListOpenTrackingItemsByIDParams) ([]ListOpenTrackingItemsByIDRow, error) {
 	rows, err := q.db.Query(ctx, listOpenTrackingItemsByID, arg.TenantID, arg.OwnerActorID, arg.Ids)
 	if err != nil {
@@ -724,7 +731,7 @@ func (q *Queries) ListUndeliveredWakeRoomIDsForWebhookEndpoints(ctx context.Cont
 }
 
 const listUndeliveredWakes = `-- name: ListUndeliveredWakes :many
-SELECT wake.id, wake.tenant_id, wake.room_id, wake.author_actor_id, wake.agent_actor_id, wake.body, wake.tracking_item_id, wake.created_at, wake.delivered_at, wake.source, wake.message_id, wake.connection_grant, wake.fired_routine_id, wake.fired_routine_instruction, wake.local_computer_id, wake.deliver_at, wake.urgent, wake.webhook_endpoint_id, wake.external_trigger, wake.routine_run_id
+SELECT wake.id, wake.tenant_id, wake.room_id, wake.author_actor_id, wake.agent_actor_id, wake.body, wake.tracking_item_id, wake.created_at, wake.delivered_at, wake.source, wake.message_id, wake.connection_grant, wake.fired_routine_id, wake.fired_routine_instruction, wake.local_computer_id, wake.deliver_at, wake.urgent, wake.webhook_endpoint_id, wake.external_trigger, wake.routine_run_id, wake.plan_item_ids
 FROM proactive_pending_wakes wake
 JOIN rooms room
   ON room.id=wake.room_id
@@ -768,6 +775,53 @@ func (q *Queries) ListUndeliveredWakes(ctx context.Context, roomID string) ([]Pr
 			&i.WebhookEndpointID,
 			&i.ExternalTrigger,
 			&i.RoutineRunID,
+			&i.PlanItemIds,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockDeliveryTrackingItems = `-- name: LockDeliveryTrackingItems :many
+SELECT id, tenant_id, owner_actor_id, created_at FROM memory_index.tracking_items
+WHERE status='open' AND (id=ANY($1::text[])
+  OR owner_actor_id=ANY($2::text[]))
+ORDER BY id FOR SHARE
+`
+
+type LockDeliveryTrackingItemsParams struct {
+	Ids           []string `json:"ids"`
+	RebuildOwners []string `json:"rebuild_owners"`
+}
+
+type LockDeliveryTrackingItemsRow struct {
+	ID           string             `json:"id"`
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+}
+
+// All IDs originate in persisted wakes or their Room inputs. Lock the
+// transaction's entire set before testing eligibility in delivery order.
+func (q *Queries) LockDeliveryTrackingItems(ctx context.Context, arg LockDeliveryTrackingItemsParams) ([]LockDeliveryTrackingItemsRow, error) {
+	rows, err := q.db.Query(ctx, lockDeliveryTrackingItems, arg.Ids, arg.RebuildOwners)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LockDeliveryTrackingItemsRow{}
+	for rows.Next() {
+		var i LockDeliveryTrackingItemsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OwnerActorID,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -790,17 +844,25 @@ func (q *Queries) LockRoomPendingWakes(ctx context.Context, roomID string) error
 }
 
 const markWakeDelivered = `-- name: MarkWakeDelivered :exec
-UPDATE proactive_pending_wakes SET delivered_at=clock_timestamp(), message_id=$1::text
-WHERE id=$2::text
+UPDATE proactive_pending_wakes SET delivered_at=clock_timestamp(), message_id=$1::text,
+    body=$2::text, plan_item_ids=$3::text[]
+WHERE id=$4::text
 `
 
 type MarkWakeDeliveredParams struct {
-	MessageID string `json:"message_id"`
-	ID        string `json:"id"`
+	MessageID   string   `json:"message_id"`
+	Body        string   `json:"body"`
+	PlanItemIds []string `json:"plan_item_ids"`
+	ID          string   `json:"id"`
 }
 
 func (q *Queries) MarkWakeDelivered(ctx context.Context, arg MarkWakeDeliveredParams) error {
-	_, err := q.db.Exec(ctx, markWakeDelivered, arg.MessageID, arg.ID)
+	_, err := q.db.Exec(ctx, markWakeDelivered,
+		arg.MessageID,
+		arg.Body,
+		arg.PlanItemIds,
+		arg.ID,
+	)
 	return err
 }
 

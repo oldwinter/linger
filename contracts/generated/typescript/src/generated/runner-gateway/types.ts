@@ -28,6 +28,7 @@ export type AgentToDaemonEnvelope =
   | CapabilityLocalAiControl
   | CapabilityAntigravityVault
   | CapabilityGoogleDirect
+  | CapabilityLocalModelsStaticMetrics
   | CapabilityRuntimeSetup
   | CapabilityRoutinePrecheck
   | CapabilityLookAroundProbe
@@ -516,6 +517,19 @@ export type GoogleDirectAction =
   | "calendar_delete_event"
   | "drive_list_files"
   | "drive_get_file";
+/**
+ * Read static on-demand local model engine log metrics and host VRAM budget. Sent only to Computer 0.87.0 and later.
+ */
+export type CapabilityLocalModelsStaticMetrics = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "local_models_static_metrics";
+  confirmed_keys_by_model?: {
+    /**
+     * @maxItems 200
+     */
+    [k: string]: string[];
+  };
+};
 export type CapabilityRuntimeSetup = LocalSkillCommandIdentity & {
   type: "execute";
   kind: "runtime_setup";
@@ -890,6 +904,8 @@ export type DaemonToAgentEnvelope =
   | CapabilityAntigravityVaultFailed
   | CapabilityGoogleDirectSucceeded
   | CapabilityGoogleDirectFailed
+  | CapabilityLocalModelsStaticMetricsSucceeded
+  | CapabilityLocalModelsStaticMetricsFailed
   | CapabilityRuntimeSetupSucceeded
   | CapabilityRuntimeSetupFailed
   | CapabilityRoutinePrecheckSucceeded
@@ -1881,6 +1897,20 @@ export type CapabilityGoogleDirectFailed = LocalSkillCommandIdentity & {
   error: AgentRunnerError;
   token_health?: GoogleDirectTokenHealth;
 };
+export type CapabilityLocalModelsStaticMetricsSucceeded =
+  LocalSkillCommandIdentity & {
+    type: "executed";
+    kind: "local_models_static_metrics";
+    outcome: "succeeded";
+    metrics: LocalModelsStaticMetricsSnapshot;
+  };
+export type CapabilityLocalModelsStaticMetricsFailed =
+  LocalSkillCommandIdentity & {
+    type: "executed";
+    kind: "local_models_static_metrics";
+    outcome: "failed";
+    error: AgentRunnerError;
+  };
 export type CapabilityRuntimeSetupSucceeded = LocalSkillCommandIdentity & {
   type: "executed";
   kind: "runtime_setup";
@@ -2613,6 +2643,10 @@ export interface ModelInvoke {
    * Optional maximum completion token ceiling for local and compatible Runtimes to prevent runaway generations on background workloads. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.
    */
   max_tokens?: number;
+  /**
+   * True for speculative session warm-up calls so the Daemon may retain a verified idle resident process after recoverable empty or length-truncated warm-up output. Sent only to Computer 0.87.0 and later.
+   */
+  warmup?: boolean;
 }
 export interface ModelInvokeFile {
   path: string;
@@ -5271,6 +5305,56 @@ export interface GoogleDirectTokenHealth {
   observed_at: Timestamp;
   last_error?: string;
 }
+/**
+ * On-demand, zero-polling static snapshot of installed local model performance logs and VRAM budget.
+ */
+export interface LocalModelsStaticMetricsSnapshot {
+  captured_at: Timestamp;
+  vram_budget: LocalModelStaticMetricsVramBudget;
+  /**
+   * @maxItems 64
+   */
+  models: LocalModelStaticMetricsRaw[];
+}
+/**
+ * Static host VRAM capacity budget read from facts/local.json.
+ */
+export interface LocalModelStaticMetricsVramBudget {
+  limit_bytes: number;
+  pool_kind: "gpu" | "metal" | "uma";
+  total_ram_bytes: number;
+}
+/**
+ * Static metadata and filtered recent log rows (up to 50) for one installed local model; Node Services computes averages from recent_rows.
+ */
+export interface LocalModelStaticMetricsRaw {
+  id: string;
+  catalog_id: string;
+  pi_model?: string;
+  display_name: string;
+  context_window?: number;
+  vram_bytes?: number;
+  vram_limit_bytes?: number;
+  vram_pool_kind?: "gpu" | "metal" | "uma";
+  log_source: "engine.log" | "server.log" | "library" | "none";
+  fallback_decode_tok_per_sec?: number;
+  fallback_prefill_tok_per_sec?: number;
+  /**
+   * @maxItems 50
+   */
+  recent_rows: LocalModelStaticMetricsLogRow[];
+}
+/**
+ * One filtered local inference engine log row carrying strictly numeric token and timing counters.
+ */
+export interface LocalModelStaticMetricsLogRow {
+  prompt_tokens?: number;
+  read_tokens: number;
+  gen_tokens: number;
+  gen_tok_per_sec: number;
+  ttft_ms?: number;
+  prefill_tok_per_sec?: number;
+}
 export interface RuntimeSetupStatus {
   runtime: "codex" | "claude" | "antigravity";
   phase:
@@ -5446,7 +5530,7 @@ export interface ModelInvoked {
   model?: string;
   runtime_version?: string;
   /**
-   * True when the Runtime executed this call inside a resident stateful session for the requested session_key and retained that session for follow-up turns. Sent only after a runner.welcome whose service_features names model_invoke_delta.
+   * True when the Runtime executed this call inside a resident stateful session for the requested session_key and retained that session for follow-up turns (including verified idle retention after a recoverable warm-up failure when warmup=true). Sent only after a runner.welcome whose service_features names model_invoke_delta.
    */
   stateful_session?: boolean;
   /**

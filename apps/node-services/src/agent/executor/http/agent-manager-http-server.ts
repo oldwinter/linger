@@ -54,6 +54,7 @@ import {
   registerLocalComputerLookAroundRoutes,
   registerLocalComputerRoutinePrecheckRoutes,
   registerLocalComputerSystemTelemetryRoutes,
+  registerLocalComputerStaticMetricsRoutes,
   registerLocalComputerTtsRoutes,
 } from "./local-computer-http.js";
 import {
@@ -938,6 +939,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalComputerRoutinePrecheckRoutes(app, handlers);
   registerLocalComputerLookAroundProbeRoutes(app, handlers);
   registerLocalComputerLookAroundRoutes(app, handlers);
+  registerLocalComputerStaticMetricsRoutes(app, handlers);
 
   app.notFound((context) =>
     writeProtocolError(context, 404, "not_found", "Not found"),
@@ -997,6 +999,7 @@ const modelCallFailures: Record<
   // A yielded attempt runs again, so a caller never receives it.
   yielded: [502, "model_call_failed"],
   session_stale: [409, "session_stale"],
+  warmup_skipped: [503, "model_call_failed"],
   failed: [502, "model_call_failed"],
 };
 

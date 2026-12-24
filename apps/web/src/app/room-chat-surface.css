@@ -587,9 +587,7 @@ button.question-choice:focus-visible {
   max-width: min(100%, var(--room-readable-width));
 }
 
-/* Body copy wraps at the chat card width, so long text lines up with the
-   cards around it; code, tables, figures and cards opt out below. Inside a
-   bubble the text leaves room for the bubble's own padding. */
+/* The message width includes the bubble's horizontal padding. */
 .message-row-body > :not(pre):not(table):not(figure):not(.agent-status-card) {
   max-width: min(100%, var(--chat-card-width));
 }
@@ -979,13 +977,12 @@ button.question-choice:focus-visible {
   }
 }
 
-/* The composer reads as a chat card: same border, surface and shadow. */
 .message-composer-box {
   border: 1px solid var(--app-border);
   border-radius: var(--composer-radius);
   background: var(--composer-surface);
   padding: 8px;
-  box-shadow: var(--chat-card-shadow);
+  box-shadow: var(--town-shadow-sm);
   transition: border-color var(--app-micro-duration) var(--app-emphasized-curve);
 }
 
@@ -1591,7 +1588,8 @@ button.question-choice:focus-visible {
 }
 
 .message-row:hover .message-row-actions,
-.message-row:focus-within .message-row-actions {
+.message-row:focus-within .message-row-actions,
+.message-row-actions[data-metrics-popover-open] {
   pointer-events: auto;
   opacity: 1;
 }
@@ -1708,11 +1706,52 @@ button.question-choice:focus-visible {
   transform: translateY(0) scale(1);
 }
 
-/* The open Reaction picker replaces its trigger's hint. */
+/* Open popovers replace their trigger's hover hint. */
 [data-reaction-picker-open]
+  .message-action-tooltip-trigger
+  .message-action-tooltip,
+[data-metrics-popover-open]
   .message-action-tooltip-trigger
   .message-action-tooltip {
   display: none;
+}
+
+.local-model-request-popover {
+  animation: local-model-popover-in-down 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.local-model-request-popover[data-placement="top"] {
+  animation-name: local-model-popover-in-up;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .local-model-request-popover {
+    animation: none;
+  }
+}
+
+@keyframes local-model-popover-in-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes local-model-popover-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 /* Reclaim the side action gutter whenever the chat column itself is narrow

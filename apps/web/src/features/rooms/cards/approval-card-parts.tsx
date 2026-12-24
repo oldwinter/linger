@@ -1,21 +1,8 @@
-import {
-  ArrowDown01Icon,
-  ArrowUp02Icon,
-  Cancel01Icon,
-  PencilEdit01Icon,
-  Tick02Icon,
-} from "@hugeicons/core-free-icons";
-import {
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type ReactNode,
-  type RefObject,
-} from "react";
+import { SquareLock02Icon, PencilEdit01Icon } from "@hugeicons/core-free-icons";
+import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 
 import { AutoHeight } from "@/components/ui/auto-height";
-import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type { VoiceRisk } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { commonMessages } from "@/i18n/common.messages";
@@ -23,75 +10,55 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
+import { ConnectedAppIcon } from "./connected-app-identity";
+import {
+  CardActions,
+  CardButton,
+  CardHeader,
+  CardRememberCheckbox,
+} from "./card-shell";
 import { cardsMessages } from "./cards.messages";
-import { cliActionCardsMessages } from "./cli-action-confirmation.messages";
 
-/**
- * One row in a card's box: a 32px muted icon square, one truncated line and
- * an optional 12px second line. With `onToggle` the row is a button that
- * opens and closes what sits under it.
- */
-export function CardRow({
-  detail,
-  icon,
-  onToggle,
-  open = false,
+/** Hero Row for Gmail, Outlook, and Feishu Mail approval and draft cards. */
+export function MailCardHeader({
+  action,
+  appKey,
+  readOnly,
+  subtitle,
   title,
-  trailing,
 }: {
-  detail?: ReactNode;
-  icon: ReactNode;
-  onToggle?: () => void;
-  open?: boolean;
+  action?: ReactNode;
+  appKey: string;
+  readOnly: boolean;
+  subtitle?: ReactNode;
   title: ReactNode;
-  trailing?: ReactNode;
 }) {
-  const body = (
-    <>
-      <span className="flex size-10 shrink-0 items-center justify-center [&>svg]:size-6 [&>img]:size-7 text-app-ink">
-        {icon}
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm text-app-ink">{title}</span>
-        {detail ? (
-          <span className="block truncate text-xs text-app-muted">
-            {detail}
-          </span>
-        ) : null}
-      </span>
-      {onToggle ? (
-        <Icon
-          className={cn(
-            "shrink-0 text-app-muted transition-transform duration-(--chat-resize-duration) ease-(--app-out-quint) motion-reduce:transition-none",
-            open && "rotate-180",
-          )}
-          icon={ArrowDown01Icon}
-          size={14}
-        />
-      ) : null}
-      {trailing}
-    </>
-  );
-  const rowClassName =
-    "flex w-full min-w-0 items-center gap-2.5 rounded-lg p-2 text-left";
-  return onToggle ? (
-    <button
-      aria-expanded={open}
-      className={cn(
-        rowClassName,
-        "transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-app-focus motion-reduce:transition-none",
-      )}
-      onClick={onToggle}
-      type="button"
-    >
-      {body}
-    </button>
+  const t = useT();
+  const badge = readOnly ? (
+    <span className="card-hero-badge">
+      <Icon icon={SquareLock02Icon} size={12} />
+      {t(cardsMessages.readOnly)}
+    </span>
   ) : (
-    <div className={rowClassName}>{body}</div>
+    action
+  );
+  return (
+    <CardHeader
+      badge={badge}
+      icon={
+        <ConnectedAppIcon
+          appKey={appKey}
+          className="size-[22px] shrink-0 object-contain"
+          size={22}
+        />
+      }
+      iconVariant="brand"
+      subtitle={subtitle}
+      title={title}
+    />
   );
 }
 
-/** What a card's row opens to: the full view TeamHub froze. */
 /**
  * What a card row's toggle reveals. It eases open and shut; once opened it
  * stays mounted so closing can ease too.
@@ -108,156 +75,126 @@ export function CardRowDetails({
   if (!shown) return null;
   return (
     <AutoHeight appear open={open}>
-      <div className="flex flex-col gap-2 pt-1 pb-2">{children}</div>
+      <div className="flex flex-col gap-2 pt-2 pb-1">{children}</div>
     </AutoHeight>
   );
 }
 
-/** The buttons at the bottom of a card's box. */
-export function CardActions({ children }: { children: ReactNode }) {
-  return (
-    <div className="flex flex-wrap items-center gap-2 pt-2">{children}</div>
-  );
-}
-
-/** Why the last action did not go through. */
-export function CardError({ children }: { children: ReactNode }) {
-  return (
-    <p
-      className="pb-2 [overflow-wrap:anywhere] text-xs text-app-danger"
-      role="alert"
-    >
-      {children}
-    </p>
-  );
-}
-
 const subtleControl =
-  "bg-secondary transition-colors duration-150 hover:bg-primary/[0.09] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:opacity-45 motion-reduce:transition-none";
+  "transition-colors duration-150 disabled:opacity-45 motion-reduce:transition-none";
 
-function SecondConfirmBox({
-  cancelRef,
-  cancelText,
-  confirmText,
-  denyRisk,
-  disabled,
-  onCancel,
-  onConfirm,
-  onKeyDown,
-  promptText,
-  secondConfirmRisk,
-}: {
-  cancelRef: RefObject<HTMLButtonElement | null>;
-  cancelText: string;
-  confirmText: string;
-  denyRisk?: VoiceRisk;
-  disabled: boolean;
-  onCancel: () => void;
-  onConfirm: () => void;
-  onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
-  promptText: string;
-  secondConfirmRisk?: VoiceRisk;
-}) {
-  const t = useT();
-  return (
-    <div
-      aria-label={t(cardsMessages.approvalActions)}
-      className="flex w-full flex-col gap-2 rounded-lg border border-app-danger-border bg-destructive/10 p-2.5"
-      data-testid="second-confirm-box"
-      role="group"
-    >
-      <p
-        className="text-xs leading-5 text-app-ink [overflow-wrap:anywhere]"
-        role="alert"
-      >
-        {promptText}
-      </p>
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          className={buttonClassName({
-            className: "bg-app-surface",
-            size: "large",
-            tone: "secondary",
-          })}
-          data-testid="second-confirm-cancel"
-          data-voice-risk={denyRisk}
-          disabled={disabled}
-          onClick={onCancel}
-          onKeyDown={onKeyDown}
-          ref={cancelRef}
-          type="button"
-        >
-          {cancelText}
-        </button>
-        <Button
-          aria-label={confirmText}
-          data-testid="second-confirm-submit"
-          data-voice-risk={secondConfirmRisk}
-          disabled={disabled}
-          onClick={onConfirm}
-          onKeyDown={onKeyDown}
-          size="large"
-          tone="danger"
-        >
-          {confirmText}
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-function DenyReasonControl({
-  composing,
+/** Editing a denial replaces every approval action until the editor closes. */
+export function DecisionActions({
+  approveLabel,
+  approveRisk,
   denyLabel,
   denyRisk,
   disabled,
-  draft,
-  hasDraft,
-  inputRef,
+  loading = false,
+  onApprove,
   onDeny,
-  onDraftChange,
-  onKeyDown,
-  onToggleComposing,
-  reasonRequired,
-  stacked,
-  toggleLabel,
-  toggleRef,
+  reasonMode,
+  remember,
 }: {
-  composing: boolean;
+  approveLabel: string;
+  approveRisk?: VoiceRisk;
   denyLabel: string;
   denyRisk?: VoiceRisk;
   disabled: boolean;
-  draft: string;
-  hasDraft: boolean;
-  inputRef: RefObject<HTMLInputElement | null>;
+  loading?: boolean;
+  onApprove: () => void;
   onDeny: (reason?: string) => void;
-  onDraftChange: (value: string) => void;
-  onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
-  onToggleComposing: () => void;
-  reasonRequired: boolean;
-  stacked: boolean;
-  toggleLabel: string;
-  toggleRef: RefObject<HTMLButtonElement | null>;
+  reasonMode: "none" | "optional" | "required";
+  remember?: {
+    approveLabel?: string;
+    label: string;
+    onApprove: () => void;
+    voiceRisk?: VoiceRisk;
+  };
 }) {
   const t = useT();
-  return (
-    <div className={cn("flex min-w-0 gap-px", stacked && "w-full")}>
-      <div className="grid min-w-0 flex-1">
-        {/* Each layer hides on its own wrapper: the controls inside carry
-            disabled:opacity, which would otherwise show a hidden layer. */}
-        <div
-          className={cn(
-            "col-start-1 row-start-1 flex transition-opacity duration-[var(--app-floating-duration)] motion-reduce:transition-none",
-            composing && "pointer-events-none opacity-0",
-          )}
-          data-testid="deny-plain-layer"
-          inert={composing}
+  const [composing, setComposing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [rememberChecked, setRememberChecked] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const reason = draft.trim();
+  const toggleLabel = t(
+    reason ? cardsMessages.continueReason : cardsMessages.addReason,
+  );
+
+  function editReason(next: boolean) {
+    flushSync(() => setComposing(next));
+    (next ? inputRef : toggleRef).current?.focus({ preventScroll: true });
+  }
+
+  function submitReason() {
+    if (reason && !disabled) onDeny(reason);
+  }
+
+  function onReasonKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (isImeComposition(event)) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitReason();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      editReason(false);
+    }
+  }
+
+  const groupLabel = t(cardsMessages.approvalActions);
+  if (composing) {
+    return (
+      <CardActions label={groupLabel}>
+        <input
+          aria-label={t(cardsMessages.denyReasonLabel)}
+          className="card-action-row ui-field-control w-full min-w-0 px-3 text-sm placeholder:text-app-placeholder"
+          disabled={disabled}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={onReasonKeyDown}
+          placeholder={t(cardsMessages.denyReasonPlaceholder)}
+          ref={inputRef}
+          value={draft}
+        />
+        <CardButton
+          data-voice-close=""
+          disabled={disabled}
+          onClick={() => editReason(false)}
+          tone="subtle"
         >
-          {/* Not the shared Button: its size class sets the radius outside
-              Tailwind's layers, so a square right edge would be dropped. */}
+          {t(commonMessages.cancel)}
+        </CardButton>
+        <CardButton
+          data-voice-risk={denyRisk ?? "confirm"}
+          disabled={disabled || !reason}
+          loading={loading}
+          onClick={submitReason}
+          tone="primary"
+        >
+          {t(cardsMessages.denyWithReason)}
+        </CardButton>
+      </CardActions>
+    );
+  }
+
+  const rememberControl = remember ? (
+    <CardRememberCheckbox
+      checked={rememberChecked}
+      disabled={disabled}
+      label={remember.label}
+      onChange={setRememberChecked}
+      voiceRisk={remember.voiceRisk ?? "never"}
+    />
+  ) : undefined;
+
+  return (
+    <CardActions label={groupLabel} leading={rememberControl}>
+      {reasonMode === "optional" ? (
+        <div className="card-deny">
           <button
             className={cn(
-              "inline-flex h-9 w-full items-center justify-center whitespace-nowrap rounded-l-lg px-4 text-sm font-medium text-secondary-foreground",
+              "card-deny-action min-w-0 rounded-l-full pl-3.5 pr-2.5 text-[13.5px] font-medium whitespace-nowrap",
               subtleControl,
             )}
             data-voice-risk={denyRisk}
@@ -267,309 +204,62 @@ function DenyReasonControl({
           >
             {denyLabel}
           </button>
-        </div>
-        <div
-          className={cn(
-            "col-start-1 row-start-1 flex h-9 min-w-0 items-center gap-1 rounded-l-lg bg-secondary pr-1 pl-4 transition-opacity duration-[var(--app-floating-duration)] motion-reduce:transition-none",
-            !composing && "pointer-events-none opacity-0",
-          )}
-          data-testid="deny-reason-layer"
-          inert={!composing}
-        >
-          <input
-            aria-label={t(cardsMessages.denyReasonLabel)}
-            className="h-full w-0 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
-            disabled={disabled}
-            onChange={(event) => onDraftChange(event.target.value)}
-            onKeyDown={onKeyDown}
-            placeholder={t(cardsMessages.denyReasonPlaceholder)}
-            ref={inputRef}
-            value={draft}
-          />
+          <span aria-hidden="true" className="card-deny-sep" />
           <button
-            aria-label={t(cardsMessages.denyWithReason)}
-            data-voice-risk={denyRisk ?? "confirm"}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-45"
-            disabled={disabled || (reasonRequired && !hasDraft)}
-            onClick={() => onDeny(draft.trim())}
+            aria-label={toggleLabel}
+            className={cn(
+              "card-deny-action group/tip relative inline-flex w-8 shrink-0 items-center justify-center rounded-r-full",
+              subtleControl,
+              reason ? "text-app-ink" : "text-app-muted",
+            )}
+            disabled={disabled}
+            onClick={() => editReason(true)}
+            ref={toggleRef}
             type="button"
           >
-            <Icon icon={ArrowUp02Icon} size={14} />
+            <Icon icon={PencilEdit01Icon} size={13} />
+            {reason ? (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-app-ink"
+              />
+            ) : null}
+            <HoverTip>{toggleLabel}</HoverTip>
           </button>
         </div>
-      </div>
-      <button
-        aria-label={toggleLabel}
-        aria-pressed={composing}
-        data-voice-close={composing && reasonRequired ? "" : undefined}
-        data-voice-risk={
-          denyRisk === "never"
-            ? "never"
-            : composing && !reasonRequired
-              ? "confirm"
-              : undefined
-        }
-        className={cn(
-          "group/tip relative inline-flex size-9 shrink-0 items-center justify-center rounded-r-lg",
-          subtleControl,
-          composing ? "text-app-ink" : "text-app-muted",
-        )}
-        disabled={disabled}
-        onClick={onToggleComposing}
-        ref={toggleRef}
-        type="button"
-      >
-        {composing ? (
-          <Icon icon={Cancel01Icon} size={14} />
-        ) : (
-          <Icon icon={PencilEdit01Icon} size={14} />
-        )}
-        {hasDraft && !composing ? (
-          <span
-            aria-hidden="true"
-            className="absolute top-1 right-1 size-1.5 rounded-full bg-app-ink"
-          />
-        ) : null}
-        <HoverTip align="end">{toggleLabel}</HoverTip>
-      </button>
-    </div>
-  );
-}
-
-/**
- * Approve, or the soft deny beside it. When `allowDenyReason` is enabled, the
- * pencil next to deny turns it into a reason field in place (approve shrinks
- * to a check mark to make room); pressing it again returns to a plain deny and
- * keeps the draft. When a denial needs a reason, deny opens the field and only
- * a written reason denies.
- */
-export function DecisionActions({
-  allowDenyReason = true,
-  approveLabel: approveText,
-  approveRisk = approveText === undefined ? "confirm" : undefined,
-  approveTone = "primary",
-  denyLabel: denyText,
-  denyRisk = denyText === undefined ? "confirm" : undefined,
-  disabled,
-  onApprove,
-  onApproveRemember,
-  onDeny,
-  reasonRequired = false,
-  rememberLabel,
-  requireSecondConfirm = false,
-  secondConfirmCancelLabel,
-  secondConfirmLabel,
-  secondConfirmPrompt,
-  secondConfirmRisk,
-}: {
-  allowDenyReason?: boolean;
-  approveLabel?: string;
-  /** What Voice Mode risks by approving, as on `data-voice-risk`. */
-  approveRisk?: VoiceRisk;
-  approveTone?: "primary" | "danger";
-  denyLabel?: string;
-  /** What Voice Mode risks by denying, as on `data-voice-risk`. */
-  denyRisk?: VoiceRisk;
-  disabled: boolean;
-  onApprove: () => void;
-  onApproveRemember?: () => void;
-  onDeny: (reason?: string) => void;
-  reasonRequired?: boolean;
-  rememberLabel?: string;
-  /** Require an in-place second confirmation step with focus on safe cancel. */
-  requireSecondConfirm?: boolean;
-  secondConfirmCancelLabel?: string;
-  secondConfirmLabel?: string;
-  secondConfirmPrompt?: string;
-  secondConfirmRisk?: VoiceRisk;
-}) {
-  const t = useT();
-  const approveLabel = approveText ?? t(cardsMessages.approve);
-  const denyLabel = denyText ?? t(cardsMessages.deny);
-  const [composing, setComposing] = useState(false);
-  const [armed, setArmed] = useState(false);
-  const [draft, setDraft] = useState("");
-  const inputRef = useRef<HTMLInputElement>(null);
-  const toggleRef = useRef<HTMLButtonElement>(null);
-  const approveButtonRef = useRef<HTMLButtonElement>(null);
-  const cancelArmRef = useRef<HTMLButtonElement>(null);
-  const hasDraft = draft.trim() !== "";
-  const isArmed = armed && requireSecondConfirm && !disabled && !composing;
-  const toggleLabel = t(
-    composing
-      ? reasonRequired
-        ? cardsMessages.closeReason
-        : cardsMessages.denyWithoutReason
-      : hasDraft
-        ? cardsMessages.continueReason
-        : cardsMessages.addReason,
-  );
-
-  function deny(reason?: string) {
-    if (reasonRequired && !reason) {
-      setComposingAndFocus(true);
-      return;
-    }
-    setArmed(false);
-    onDeny(reason);
-  }
-
-  function setComposingAndFocus(next: boolean) {
-    flushSync(() => {
-      if (next) setArmed(false);
-      setComposing(next);
-    });
-    if (next) inputRef.current?.focus({ preventScroll: true });
-    else toggleRef.current?.focus({ preventScroll: true });
-  }
-
-  function armSecondConfirm() {
-    flushSync(() => {
-      setComposing(false);
-      setArmed(true);
-    });
-    // Default focus lands on the safe cancel button so muscle-memory Enter or
-    // double-click cannot accidentally execute Tier C.
-    cancelArmRef.current?.focus({ preventScroll: true });
-  }
-
-  function disarmSecondConfirm() {
-    flushSync(() => setArmed(false));
-    approveButtonRef.current?.focus({ preventScroll: true });
-  }
-
-  function onArmedButtonKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      disarmSecondConfirm();
-    }
-  }
-
-  function onReasonKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    // Enter while an input method is composing picks a candidate.
-    if (event.key === "Enter" && !isImeComposition(event)) {
-      event.preventDefault();
-      deny(draft.trim());
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      setComposingAndFocus(false);
-    }
-  }
-
-  const canComposeReason = allowDenyReason || reasonRequired;
-  const hasRemember = Boolean(rememberLabel && onApproveRemember);
-  const stacked = hasRemember && !composing;
-
-  if (isArmed) {
-    return (
-      <SecondConfirmBox
-        cancelRef={cancelArmRef}
-        cancelText={secondConfirmCancelLabel ?? t(commonMessages.cancel)}
-        confirmText={
-          secondConfirmLabel ?? t(cliActionCardsMessages.secondConfirmSubmit)
-        }
-        denyRisk={denyRisk}
-        disabled={disabled}
-        onCancel={disarmSecondConfirm}
-        onConfirm={() => {
-          setArmed(false);
-          onApprove();
-        }}
-        onKeyDown={onArmedButtonKeyDown}
-        promptText={
-          secondConfirmPrompt ?? t(cliActionCardsMessages.secondConfirmPrompt)
-        }
-        secondConfirmRisk={secondConfirmRisk ?? approveRisk}
-      />
-    );
-  }
-
-  return (
-    <div
-      aria-label={t(cardsMessages.approvalActions)}
-      className={cn(
-        "w-full gap-2",
-        stacked
-          ? "flex flex-col"
-          : "grid transition-[grid-template-columns] duration-[var(--app-emphasized-duration)] ease-[var(--app-out-quint)] motion-reduce:transition-none",
-        !stacked &&
-          (composing
-            ? "grid-cols-[0fr_1fr]"
-            : "grid-cols-[auto_auto] justify-start"),
-      )}
-      role="group"
-    >
-      <button
-        aria-label={approveLabel}
-        className={buttonClassName({
-          className: "group/tip w-full",
-          size: composing ? "icon" : "large",
-          tone: approveTone,
-        })}
-        data-approve-tone={approveTone}
-        data-voice-risk={approveRisk}
-        disabled={disabled}
-        onClick={() => {
-          if (requireSecondConfirm) armSecondConfirm();
-          else onApprove();
-        }}
-        ref={approveButtonRef}
-        type="button"
-      >
-        {composing ? (
-          <>
-            <Icon icon={Tick02Icon} size={14} />
-            <HoverTip align="start">{approveLabel}</HoverTip>
-          </>
-        ) : (
-          approveLabel
-        )}
-      </button>
-      {hasRemember && !composing ? (
-        <Button
-          aria-label={rememberLabel}
-          className="w-full"
-          data-voice-risk="never"
-          disabled={disabled}
-          onClick={onApproveRemember}
-          size="large"
-          tone="secondary"
-        >
-          {rememberLabel}
-        </Button>
-      ) : null}
-      {!canComposeReason ? (
-        <Button
-          className="w-full"
+      ) : (
+        <CardButton
+          tone="subtle"
           data-voice-risk={denyRisk}
           disabled={disabled}
-          onClick={() => onDeny()}
-          size="large"
-          tone="subtle"
+          onClick={() =>
+            reasonMode === "required" ? editReason(true) : onDeny()
+          }
+          ref={toggleRef}
+          type="button"
         >
           {denyLabel}
-        </Button>
-      ) : (
-        <DenyReasonControl
-          composing={composing}
-          denyLabel={denyLabel}
-          denyRisk={denyRisk}
-          disabled={disabled}
-          draft={draft}
-          hasDraft={hasDraft}
-          inputRef={inputRef}
-          onDeny={deny}
-          onDraftChange={setDraft}
-          onKeyDown={onReasonKeyDown}
-          onToggleComposing={() => setComposingAndFocus(!composing)}
-          reasonRequired={reasonRequired}
-          stacked={stacked}
-          toggleLabel={toggleLabel}
-          toggleRef={toggleRef}
-        />
+        </CardButton>
       )}
-    </div>
+      <CardButton
+        className="min-w-0 max-w-full"
+        data-voice-risk={
+          remember && rememberChecked
+            ? (remember.voiceRisk ?? "never")
+            : approveRisk
+        }
+        disabled={disabled}
+        loading={loading}
+        onClick={() =>
+          remember && rememberChecked ? remember.onApprove() : onApprove()
+        }
+        tone="primary"
+      >
+        {remember && rememberChecked
+          ? (remember.approveLabel ?? approveLabel)
+          : approveLabel}
+      </CardButton>
+    </CardActions>
   );
 }
 
@@ -578,17 +268,11 @@ export function DecisionActions({
  * `group/tip`. The name matters: the timeline's message row is a plain
  * `group`, and hovering it must not show every label in the card.
  */
-function HoverTip({
-  align,
-  children,
-}: {
-  align: "end" | "start";
-  children: ReactNode;
-}) {
+function HoverTip({ children }: { children: ReactNode }) {
   return (
     <span
       aria-hidden="true"
-      className={`pointer-events-none absolute bottom-[calc(100%+6px)] z-20 whitespace-nowrap rounded-md bg-primary px-2 py-1 text-xs text-primary-foreground opacity-0 transition-opacity duration-150 group-hover/tip:opacity-100 group-hover/tip:delay-200 group-focus-visible/tip:opacity-100 motion-reduce:transition-none ${align === "start" ? "left-0" : "right-0"}`}
+      className="pointer-events-none absolute bottom-[calc(100%+6px)] right-0 z-20 whitespace-nowrap rounded-md bg-primary px-2 py-1 text-xs text-primary-foreground opacity-0 transition-opacity duration-150 group-hover/tip:opacity-100 group-hover/tip:delay-200 group-focus-visible/tip:opacity-100 motion-reduce:transition-none"
     >
       {children}
     </span>
@@ -604,7 +288,7 @@ export function DetailBlock({
   label: ReactNode;
 }) {
   return (
-    <section className="overflow-hidden rounded-lg border border-border">
+    <section className="overflow-hidden rounded-[11px] border border-app-border">
       <h4 className="bg-muted/50 px-3 py-1.5 [overflow-wrap:anywhere] text-xs font-medium text-muted-foreground">
         {label}
       </h4>

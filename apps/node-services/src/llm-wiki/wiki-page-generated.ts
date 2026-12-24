@@ -58,6 +58,7 @@ export function allowedWikiFrontmatterFields(definition: {
     "type",
     "title",
     "description",
+    "language",
     "status",
     ...definition.fields,
     "relations",

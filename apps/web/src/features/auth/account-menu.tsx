@@ -801,7 +801,11 @@ export function LogoutConfirmationDialog() {
   return (
     <ModalDialog
       closeOnBackdrop
-      description={t(authMessages.logoutUnsavedDocuments)}
+      description={t(
+        pending.unverified
+          ? authMessages.logoutUnverifiedDocuments
+          : authMessages.logoutUnsavedDocuments,
+      )}
       footer={
         <>
           <Button onClick={pending.cancel} tone="secondary">

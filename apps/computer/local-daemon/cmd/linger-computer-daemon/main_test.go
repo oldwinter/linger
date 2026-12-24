@@ -1055,10 +1055,10 @@ func TestRuntimeCredentialFilesIncludesAntigravity(t *testing.T) {
 		t.Fatalf("antigravity USERPROFILE credential file = %q, want %q", winFiles["antigravity"], wantWin)
 	}
 	if wantCodex := filepath.Join(userProfile, ".codex", "auth.json"); winFiles["codex"] != wantCodex {
-		t.Fatalf("codex USERPROFILE credential file = %q, want %q", winFiles["codex"], wantCodex)
+		t.Fatalf("codex USERPROFILE credential files = %q, want %q", winFiles["codex"], wantCodex)
 	}
 	if wantClaude := filepath.Join(userProfile, ".claude", ".credentials.json"); winFiles["claude"] != wantClaude {
-		t.Fatalf("claude USERPROFILE credential file = %q, want %q", winFiles["claude"], wantClaude)
+		t.Fatalf("claude USERPROFILE credential files = %q, want %q", winFiles["claude"], wantClaude)
 	}
 
 	emptyFiles := runtimeCredentialFiles(map[string]string{})

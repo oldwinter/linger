@@ -37,6 +37,12 @@ export interface ModelWork {
   readonly batchKey?: string;
   /** A chain's steps share this signal, which aborts when the chain ends. */
   readonly chain?: AbortSignal;
+  /** Skip queueing instead of waiting or preempting when the endpoint has a single busy or cooling-down slot. */
+  readonly skipWhenSingleSlotBusy?: boolean;
+  /** Shared foreground warm-hold group (for example a Live conversation and its rolling summary). */
+  readonly warmGroup?: string;
+  /** Allows reusing an idle warm place owned by the same `warmGroup` without extending its original expiry. */
+  readonly shareWarmGroup?: boolean;
 }
 
 export const CONSTRAINED_LOCAL_VRAM_MAX_BYTES = 16 * 1024 ** 3;
@@ -330,7 +336,9 @@ export function endpointConcurrency(
     : apiModelQueueConcurrency(apiInitialConcurrency);
 }
 
+export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 20_000;
 export interface EndpointLocality {
+  readonly singleSlotForegroundHoldMs?: number;
   readonly foregroundHoldMs: number;
   readonly modelIdentity?: string;
   readonly hasLoadedModel?: boolean;
@@ -384,13 +392,21 @@ export function endpointLocality(
     runtimeType === "dsh" &&
     !isExplicitCloudOrProxyDshModelId(modelId) &&
     model?.link === "api";
+  const managedLocal =
+    managedPiModelSource(modelId) === "local" ||
+    Boolean(modelId?.startsWith("localmodels-library/"));
   if (
-    !localModels?.available ||
-    (runtimeType === "dsh" && !isLocalDsh) ||
     (!isLocalDsh && model?.link === "subscription") ||
-    isByokModelId(modelId) ||
-    (runtimeType === "dsh" && isExplicitCloudOrProxyDshModelId(modelId))
-  ) {
+    (runtimeType === "dsh" && !isLocalDsh)
+  )
+    return { foregroundHoldMs: 0, modelIdentity: modelId };
+  if (isByokModelId(modelId) || (!localModels?.available && managedLocal))
+    return {
+      foregroundHoldMs: 0,
+      singleSlotForegroundHoldMs: CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      modelIdentity: modelId,
+    };
+  if (!localModels?.available) {
     return { foregroundHoldMs: 0, modelIdentity: modelId };
   }
 
@@ -432,8 +448,12 @@ export function endpointLocality(
           )?.total_bytes ?? 0));
     return totalBytes > 0 && totalBytes <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
   });
+  const foregroundHoldMs = resolveForegroundQuietMs(localModels, constrained);
   return {
-    foregroundHoldMs: resolveForegroundQuietMs(localModels, constrained),
+    foregroundHoldMs,
+    ...(foregroundHoldMs === 0
+      ? { singleSlotForegroundHoldMs: CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS }
+      : {}),
     hasLoadedModel: rows.length > 0,
     modelIdentity: JSON.stringify([
       normalizeLocalPiModel(modelId),

@@ -4,7 +4,7 @@
 .PHONY: check-computer check-computer-go check-computer-go-lint-race check-computer-go-unit check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
 .PHONY: check-teamhub check-teamhub-static check-teamhub-test check-teamhub-tooling check-teamhub-integration check-relay check-companion-cloud
 .PHONY: check-teamhub-integration-process check-teamhub-integration-migrations
-.PHONY: check-contracts check-packages check-scripts check-scripts-fast check-scripts-heavy check-docs check-repository check-repository-gate check-tear
+.PHONY: check-contracts check-packages check-scripts check-scripts-fast check-windows-console-spawns check-scripts-heavy check-docs check-repository check-repository-gate check-tear
 .PHONY: check-web-build check-node-services-build check-build check-voice-runtime-build
 .PHONY: check-release-cache-core check-release-cache
 .PHONY: check-container-web check-container-node-services check-container-other check-containers
@@ -64,7 +64,7 @@ SCRIPT_FAST_PURE_TESTS = $(filter-out $(SCRIPT_FAST_SPAWN_TESTS),$(SCRIPT_FAST_P
 # immutability check inside check-teamhub.
 FAST_CHECKS := check-repository check-docs check-contracts check-packages \
 	check-voice-runtime check-teamhub-cli check-chrome-extension check-installer check-desktop \
-	check-teamhub check-teamhub-tooling check-scripts-fast check-relay check-companion-cloud
+	check-teamhub check-teamhub-tooling check-scripts-fast check-windows-console-spawns check-relay check-companion-cloud
 HEAVY_CHECKS := check-web check-node-services check-computer
 CHECK_JOBS ?= 4
 # The planned targets; `make check` sets them for its sub-make.
@@ -300,6 +300,9 @@ endif
 ifneq ($(strip $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_FAST_PROCESS_TESTS))),)
 	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_PROCESS_WORKERS:-1}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_FAST_PROCESS_TESTS))
 endif
+
+check-windows-console-spawns:
+	pnpm vitest run scripts/windows-console-spawns.test.ts
 
 check-scripts-heavy:
 	pnpm vitest run --no-file-parallelism --maxConcurrency="$${SCRIPT_TEST_INSTALLER_CONCURRENCY:-2}" $(SCRIPT_INSTALLER_TEST)

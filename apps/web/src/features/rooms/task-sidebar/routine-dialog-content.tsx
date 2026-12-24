@@ -524,14 +524,11 @@ function RoutineDialogForm({
         }
         const patchBody: TeamHubRoutineUpdateRequest = {
           expected_revision: baselineRoutine.revision,
-          ...(nextName !== baselineRoutine.name ? { name: nextName } : {}),
-          ...(trimmedInstruction !== baselineRoutine.instruction.trim()
-            ? { instruction: trimmedInstruction }
+          ...(!agentScoped
+            ? { name: nextName, mention_actor_id: mention || null }
             : {}),
+          instruction: trimmedInstruction,
           ...(nextCadence ? { cadence: nextCadence } : {}),
-          ...(mention !== (baselineRoutine.mention_actor_id ?? "")
-            ? { mention_actor_id: mention || null }
-            : {}),
           ...advancedPatch,
         };
         return teamHubData(
@@ -797,9 +794,10 @@ function RoutineDialogForm({
       name !== baselineRoutine.name ||
       mention !== (baselineRoutine.mention_actor_id ?? "")),
   );
-  const unchanged = Boolean(baselineRoutine && !isDirty);
+  const scheduleUnchanged =
+    baselineRoutine && !hasCadenceDraftChanged(initial, draft);
   const nextRun =
-    unchanged && baselineRoutine?.enabled && baselineRoutine.next_run_at
+    scheduleUnchanged && baselineRoutine.enabled && baselineRoutine.next_run_at
       ? formatWhen(baselineRoutine.next_run_at)
       : "";
   const schedule =

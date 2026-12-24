@@ -16,6 +16,22 @@ import inventory from "./playwright-cases.json";
 import { execute, redact } from "./process.mjs";
 import accepted from "./accepted-cases.json";
 import { plan, stages } from "./plan.mjs";
+import { configureStageEnvironment } from "./stage-environment.mjs";
+
+it("uses a bounded default static batch without overriding callers", () => {
+  expect(configureStageEnvironment("static", {})).toEqual({
+    CHECK_FILES_BATCH_SIZE: "160",
+  });
+  expect(
+    configureStageEnvironment("static", { CHECK_FILES_BATCH_SIZE: "160" }),
+  ).toEqual({ CHECK_FILES_BATCH_SIZE: "160" });
+  expect(
+    configureStageEnvironment("static", { CHECK_FILES_BATCH_SIZE: "" }),
+  ).toEqual({
+    CHECK_FILES_BATCH_SIZE: "",
+  });
+  expect(configureStageEnvironment("harness", {})).toEqual({});
+});
 
 it("rejects partial, skipped and retried reports even on exit zero", () => {
   expect(() =>

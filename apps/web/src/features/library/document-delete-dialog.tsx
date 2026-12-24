@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { commonMessages } from "@/i18n/common.messages";
@@ -7,6 +8,9 @@ import { libraryMessages as m } from "./library.messages";
 
 export function DocumentDeleteDialog({
   canRestore = true,
+  children,
+  disabled,
+  heading,
   error,
   onCancel,
   onConfirm,
@@ -14,6 +18,9 @@ export function DocumentDeleteDialog({
   title,
 }: {
   canRestore?: boolean;
+  children?: ReactNode;
+  disabled?: boolean;
+  heading?: string;
   error?: string | null;
   onCancel: () => void;
   onConfirm: () => void;
@@ -22,17 +29,52 @@ export function DocumentDeleteDialog({
 }) {
   const t = useT();
   return (
-    <ModalDialog
-      closeOnBackdrop={!pending}
+    <LibraryDeleteDialog
       description={t(
         canRestore ? m.deleteDocumentBody : m.deleteDocumentBodyNonRestorable,
         { title },
       )}
+      heading={heading ?? t(m.deleteDocumentTitle)}
+      disabled={disabled}
+      error={error}
+      pending={pending}
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    >
+      {children}
+    </LibraryDeleteDialog>
+  );
+}
+
+export function LibraryDeleteDialog({
+  children,
+  description,
+  heading,
+  error,
+  pending,
+  onCancel,
+  onConfirm,
+  disabled,
+}: {
+  children?: ReactNode;
+  description: string;
+  heading: string;
+  error?: string | null;
+  pending: boolean;
+  disabled?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const t = useT();
+  return (
+    <ModalDialog
+      closeOnBackdrop={!pending}
+      description={description}
       onClose={() => {
         if (!pending) onCancel();
       }}
       size="sm"
-      title={t(m.deleteDocumentTitle)}
+      title={heading}
       footer={
         <>
           <Button disabled={pending} onClick={onCancel} tone="secondary">
@@ -40,6 +82,7 @@ export function DocumentDeleteDialog({
           </Button>
           <Button
             data-voice-risk="never"
+            disabled={disabled}
             loading={pending}
             onClick={onConfirm}
             tone="danger"
@@ -49,6 +92,7 @@ export function DocumentDeleteDialog({
         </>
       }
     >
+      {children}
       {error ? (
         <p className="px-5 py-4 text-sm text-app-danger" role="alert">
           {error}

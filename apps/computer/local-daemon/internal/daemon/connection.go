@@ -474,6 +474,15 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 				slog.Warn("google_direct.outcome_not_sent", "error", err)
 			}
 		}()
+	case protocol.CommandCapabilityLocalModelsStaticMetrics:
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
+			return errors.New("Local models static metrics command uses a stale connection epoch")
+		}
+		go func() {
+			if err := d.handleLocalModelsStaticMetricsCommand(connectionCtx, stream, command); err != nil {
+				slog.Warn("local_models_static_metrics.outcome_not_sent", "error", err)
+			}
+		}()
 	case protocol.CommandCapabilityRuntimeSetup:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Runtime setup command uses a stale connection epoch")

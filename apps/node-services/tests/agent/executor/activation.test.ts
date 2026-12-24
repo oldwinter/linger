@@ -1085,6 +1085,7 @@ describe("Context Runtime Activator", () => {
             `tier:${instructionTier}`,
           );
           expect(harness.requests[0]!.instructionTier).toBe(instructionTier);
+          expect(active.instructionTier).toBe(instructionTier);
         } finally {
           await active.deactivate();
         }
@@ -1132,6 +1133,7 @@ describe("Context Runtime Activator", () => {
           userMemories.instructionTier(encodeExecutionContextRef(harness.ref)),
         ).toBe("minimal");
         expect(userMemories.latest("agent-1")?.version).toBe(3);
+        expect(active.instructionTier).toBe("minimal");
       } finally {
         await active.deactivate();
       }

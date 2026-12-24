@@ -1,4 +1,8 @@
-import { type QueryClient, queryOptions } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  queryOptions,
+  replaceEqualDeep,
+} from "@tanstack/react-query";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -350,6 +354,37 @@ export function roomPinsQueryOptions(
     staleTime: 10_000,
   });
 }
+// A Room event can advance the card while a timeline or detail read is in flight.
+function withLatestCard(
+  message: TeamHubMessage,
+  cached?: TeamHubMessage["card"],
+) {
+  return cached && (!message.card || message.card.version < cached.version)
+    ? { ...message, card: cached }
+    : message;
+}
+
+export async function readRoomMessage(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  roomId: string,
+  messageId: string,
+) {
+  const message = normalizeTeamHubMessage(
+    await teamHubData(
+      client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
+        params: { path: { roomId, messageId } },
+      }),
+    ),
+  );
+  return requireScope(
+    message.id === messageId &&
+      message.room_id === roomId &&
+      message.tenant_id === tenantId &&
+      message.author.tenant_id === tenantId,
+    message,
+  );
+}
 
 export function roomMessageQueryOptions(
   client: TeamHubClient,
@@ -358,15 +393,14 @@ export function roomMessageQueryOptions(
   messageId: string,
 ) {
   return queryOptions({
-    queryFn: async () =>
-      requireMessageScope(
-        await teamHubData(
-          client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
-            params: { path: { roomId, messageId } },
-          }),
+    queryFn: () => readRoomMessage(client, tenantId, roomId, messageId),
+    structuralSharing: (cached, incoming) =>
+      replaceEqualDeep(
+        cached,
+        withLatestCard(
+          incoming as TeamHubMessage,
+          (cached as TeamHubMessage | undefined)?.card,
         ),
-        tenantId,
-        roomId,
       ),
     queryKey: roomMessageQueryKey(tenantId, roomId, messageId),
     staleTime: 10_000,
@@ -591,20 +625,6 @@ function requireMessagePinListScope(
         (!pin.message.author || pin.message.author.tenant_id === tenantId),
     ),
     changed ? { ...list, items } : list,
-  );
-}
-
-function requireMessageScope(
-  message: TeamHubMessage,
-  tenantId: string,
-  roomId: string,
-) {
-  const normalized = normalizeTeamHubMessage(message);
-  return requireScope(
-    normalized.room_id === roomId &&
-      normalized.tenant_id === tenantId &&
-      normalized.author.tenant_id === tenantId,
-    normalized,
   );
 }
 

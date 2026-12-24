@@ -28,6 +28,7 @@ func fakeSpeechEnv() map[string]string {
 }
 
 func TestLocalmodelsVersionAtLeast(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		actual  string
 		minimum string
@@ -65,6 +66,7 @@ func TestLocalmodelsVersionAtLeast(t *testing.T) {
 }
 
 func TestSpeechLibraryGracefulUnsupportedByVersion(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	// Older kit (0.1.0.dev60) fails `speech` with arbitrary opaque stderr (not
 	// Python argparse prose), while `library status --json` structurally reports
@@ -119,6 +121,7 @@ func TestSpeechLibraryGracefulUnsupportedByVersion(t *testing.T) {
 }
 
 func TestSpeechLibraryNewerKitFailureReportsToolFailed(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	// Newer kit (0.1.0.dev61) reports speech support structurally, so a crash
 	// during `speech status` must surface TOOL_FAILED rather than SPEECH_UNSUPPORTED.
@@ -151,6 +154,7 @@ func TestSpeechLibraryNewerKitFailureReportsToolFailed(t *testing.T) {
 }
 
 func TestSpeechLibraryStatusActionsAndTranscribe(t *testing.T) {
+	t.Parallel()
 	keyFile := filepath.Join(t.TempDir(), "speech.key")
 	if err := os.WriteFile(keyFile, []byte("secret-loopback-token\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -336,6 +340,7 @@ func TestSpeechLibraryStatusActionsAndTranscribe(t *testing.T) {
 }
 
 func TestParseSpeechRefusalMatchesKitErrorEvents(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		stdout string
@@ -381,6 +386,7 @@ func TestParseSpeechRefusalMatchesKitErrorEvents(t *testing.T) {
 }
 
 func TestMapSpeechStatusAcceptsObjectAndStringFallbackDetail(t *testing.T) {
+	t.Parallel()
 	rawObj := `{
 		"schema": "localmodels.speech-status/v1",
 		"tool_version": "0.1.0.dev62",
@@ -416,6 +422,7 @@ func TestMapSpeechStatusAcceptsObjectAndStringFallbackDetail(t *testing.T) {
 }
 
 func TestSpeechLibraryLoopbackClientDisablesProxyAndReconcilesAdoptedDownload(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	downloadingDoc := map[string]any{
 		"schema":       "localmodels.speech-status/v1",
@@ -495,6 +502,7 @@ func TestSpeechLibraryLoopbackClientDisablesProxyAndReconcilesAdoptedDownload(t 
 }
 
 func TestSpeechLibraryWindowsORTPreload(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows-specific onnxruntime preload")
 	}
@@ -529,6 +537,7 @@ func TestSpeechLibraryWindowsORTPreload(t *testing.T) {
 }
 
 func TestSpeechActAnswersBeforeDeadlineWhenRefreshMuContended(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("speech-status.json", map[string]any{
 		"schema":       "localmodels.speech-status/v1",
@@ -581,6 +590,7 @@ func TestSpeechActAnswersBeforeDeadlineWhenRefreshMuContended(t *testing.T) {
 }
 
 func TestSpeechStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *testing.T) {
+	t.Parallel()
 	statusDoc := func(modelState, runtimeState, activeModel string) map[string]any {
 		var activePtr any
 		if activeModel != "" {
@@ -631,6 +641,7 @@ func TestSpeechStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *
 	}
 
 	t.Run("download tails JSONL progress with zero mid-flight status polls", func(t *testing.T) {
+		t.Parallel()
 		fake := newFakeTool(t)
 		fake.write("speech-status.json", statusDoc("absent", "stopped", ""))
 
@@ -737,6 +748,7 @@ func TestSpeechStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *
 	})
 
 	t.Run("load tails JSONL progress with zero mid-flight status polls", func(t *testing.T) {
+		t.Parallel()
 		fake := newFakeTool(t)
 		fake.write("speech-status.json", statusDoc("idle", "standby", ""))
 
@@ -811,6 +823,7 @@ func TestSpeechStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *
 	})
 
 	t.Run("throttled download progress coalesces rapid updates and closes cleanly with pending timer", func(t *testing.T) {
+		t.Parallel()
 		fake := newFakeTool(t)
 		fake.write("speech-status.json", statusDoc("absent", "stopped", ""))
 
@@ -963,6 +976,7 @@ func TestSpeechStreamingDownloadAndLoadTailJSONLWithZeroMidFlightStatusPolls(t *
 }
 
 func TestApplySpeechProgressScopesByAction(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
 	snap := wire.LocalSpeechSnapshot{
 		Available: true,
@@ -1025,6 +1039,7 @@ func TestApplySpeechProgressScopesByAction(t *testing.T) {
 }
 
 func TestMapSpeechStatusAcceptsFutureEngineAndUnknownQualityRating(t *testing.T) {
+	t.Parallel()
 	payload := `{
 		"schema": "localmodels.speech-status/v1",
 		"tool_version": "0.1.0.dev120",
@@ -1119,6 +1134,7 @@ func TestMapSpeechStatusAcceptsFutureEngineAndUnknownQualityRating(t *testing.T)
 }
 
 func TestMapSpeechStatusDeduplicatesAndCapsAt64Models(t *testing.T) {
+	t.Parallel()
 	models := make([]map[string]any, 0, 70)
 	models = append(models, map[string]any{
 		"id": "dup-speech", "name": "First", "engine": "sherpa-onnx",
@@ -1241,6 +1257,7 @@ func TestSpeechPostTranscriptionSecurityHardening(t *testing.T) {
 }
 
 func TestSpeechDownloadMonotonicAcrossVerifyAndRefreshRace(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	const total uint64 = 941_000_000
 	statusDoc := func(modelState string, download map[string]any) map[string]any {
@@ -1436,9 +1453,11 @@ func TestSpeechDownloadMonotonicAcrossVerifyAndRefreshRace(t *testing.T) {
 }
 
 func TestMapSpeechStatusRejectsTotalRowDropAndAllowsEmptyCatalog(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 
 	t.Run("all_raw_rows_invalid_returns_error", func(t *testing.T) {
+		t.Parallel()
 		raw := `{
 			"schema": "localmodels.speech-status/v1",
 			"tool_version": "0.2.1",
@@ -1454,6 +1473,7 @@ func TestMapSpeechStatusRejectsTotalRowDropAndAllowsEmptyCatalog(t *testing.T) {
 	})
 
 	t.Run("empty_raw_models_array_succeeds", func(t *testing.T) {
+		t.Parallel()
 		raw := `{
 			"schema": "localmodels.speech-status/v1",
 			"tool_version": "0.2.1",
@@ -1470,6 +1490,7 @@ func TestMapSpeechStatusRejectsTotalRowDropAndAllowsEmptyCatalog(t *testing.T) {
 	})
 
 	t.Run("mixed_valid_and_invalid_rows_keeps_valid", func(t *testing.T) {
+		t.Parallel()
 		raw := `{
 			"schema": "localmodels.speech-status/v1",
 			"tool_version": "0.2.1",
@@ -1490,6 +1511,7 @@ func TestMapSpeechStatusRejectsTotalRowDropAndAllowsEmptyCatalog(t *testing.T) {
 }
 
 func TestSpeechLibraryPrunesAndClearsDownloadTrackerAcrossRedownload(t *testing.T) {
+	t.Parallel()
 	const modelID = "qwen3-asr-0.6b"
 	const total uint64 = 941_000_000
 	now := time.Date(2026, 12, 12, 3, 0, 0, 0, time.UTC)
