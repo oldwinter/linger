@@ -1,0 +1,830 @@
+{
+  "head": "67a1fffb591320d733962a5860633068020ee6ae",
+  "browser": "Chromium 149.0.7827.55",
+  "locale": "en",
+  "mode": "Expert, unless marked simple",
+  "fixture": "Synthetic 2 GiB free. Keyboard events use callback spies only.",
+  "firstRevision": {
+    "head": "c06fec3a16ca0c28c6c5d51554a057ae50d8a354",
+    "duplicates": [
+      {
+        "name": "Download Atlas",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Studio",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas",
+        "description": "The full model needs about 4.3 GB. Only 2 GB free.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas",
+        "description": "The full model needs about 5.5 GB. Only 2 GB free.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Studio",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas",
+        "description": "The full model needs about 4.8 GB. Only 2 GB free.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ]
+  },
+  "finalRevision": {
+    "duplicates": [
+      {
+        "name": "Download Atlas (Embeddings)",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas (Reranker)",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Studio (Image generation service)",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas (FLUX.2 Klein 4B)",
+        "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas (Z-Image-Turbo)",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Studio (Video generation service)",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas (Wan2.1-T2V-1.3B)",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "duplicates-reversed": [
+      {
+        "name": "Download Atlas (Reranker)",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas (Embeddings)",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Studio (Image generation service)",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas (FLUX.2 Klein 4B)",
+        "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas (Z-Image-Turbo)",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Studio (Video generation service)",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas (Wan2.1-T2V-1.3B)",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "simple-duplicates": [
+      {
+        "name": "Download Atlas (Embeddings)",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas (Reranker)",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Image generation service",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas (FLUX.2 Klein 4B)",
+        "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas (Z-Image-Turbo)",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Video generation service",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas (Wan2.1-T2V-1.3B)",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "simple-duplicates-reversed": [
+      {
+        "name": "Download Atlas (Reranker)",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas (Embeddings)",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Image generation service",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas (FLUX.2 Klein 4B)",
+        "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Download Atlas (Z-Image-Turbo)",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "Uninstall engine Video generation service",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "Download Atlas (Wan2.1-T2V-1.3B)",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "twins": [
+      {
+        "mode": "twins",
+        "ax": [
+          {
+            "name": "Download Cobalt (Embeddings 1)",
+            "disabled": false
+          },
+          {
+            "name": "Download Cobalt (Embeddings 2)",
+            "disabled": false
+          }
+        ],
+        "focusedCallback": {
+          "action": "download",
+          "target_id": "catalog-b",
+          "target_type": "model"
+        }
+      },
+      {
+        "mode": "twins-busy",
+        "ax": [
+          {
+            "name": "Download Cobalt (Embeddings 2)",
+            "disabled": false
+          },
+          {
+            "name": "Cancel Cobalt (Embeddings 1)",
+            "disabled": false
+          }
+        ],
+        "focusedCallback": {
+          "action": "download",
+          "target_id": "catalog-b",
+          "target_type": "model"
+        }
+      },
+      {
+        "mode": "twins-unavailable",
+        "ax": [
+          {
+            "name": "Download Cobalt (Embeddings 2)",
+            "disabled": false
+          }
+        ],
+        "focusedCallback": {
+          "action": "download",
+          "target_id": "catalog-b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "offline": [],
+    "readonly": [],
+    "disconnected": [],
+    "external": [
+      {
+        "name": "Start oMLX",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mflux",
+        "disabled": false
+      },
+      {
+        "name": "Download Z-Image-Turbo",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "Download Wan2.1-T2V-1.3B",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      }
+    ],
+    "installed": [
+      {
+        "name": "Start oMLX",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mflux",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall FLUX.2 Klein 4B",
+        "disabled": false
+      },
+      {
+        "name": "Download Z-Image-Turbo",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "Download Wan2.1-T2V-1.3B",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      }
+    ],
+    "progress": [
+      {
+        "name": "Start oMLX",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mflux",
+        "disabled": false
+      },
+      {
+        "name": "Cancel FLUX.2 Klein 4B",
+        "disabled": false
+      },
+      {
+        "name": "Download Z-Image-Turbo",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "Download Wan2.1-T2V-1.3B",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      }
+    ],
+    "retry": [
+      {
+        "name": "Start oMLX",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mflux",
+        "disabled": false
+      },
+      {
+        "name": "Retry FLUX.2 Klein 4B",
+        "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      },
+      {
+        "name": "Download Z-Image-Turbo",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "Download Wan2.1-T2V-1.3B",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      }
+    ],
+    "pending": [
+      {
+        "name": "Start oMLX",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mflux",
+        "disabled": false
+      },
+      {
+        "name": "Download FLUX.2 Klein 4B",
+        "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": true
+      },
+      {
+        "name": "Download Z-Image-Turbo",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "Download Wan2.1-T2V-1.3B",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      }
+    ],
+    "host-offline": [],
+    "mismatch": [],
+    "non-owner": [],
+    "unavailable": [],
+    "no-handler": [],
+    "host-missing": [
+      {
+        "name": "Start oMLX",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mflux",
+        "disabled": false
+      },
+      {
+        "name": "Download FLUX.2 Klein 4B",
+        "disabled": false
+      },
+      {
+        "name": "Download Z-Image-Turbo",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "Download Wan2.1-T2V-1.3B",
+        "disabled": false
+      }
+    ],
+    "size-unknown": [
+      {
+        "name": "Start oMLX",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mflux",
+        "disabled": false
+      },
+      {
+        "name": "Download FLUX.2 Klein 4B",
+        "disabled": false
+      },
+      {
+        "name": "Download Z-Image-Turbo",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "Download Wan2.1-T2V-1.3B",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      }
+    ],
+    "previous": [
+      {
+        "name": "Start oMLX",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Download Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mflux",
+        "disabled": false
+      },
+      {
+        "name": "Retry FLUX.2 Klein 4B",
+        "description": "The last download failed due to low disk space. Check the destination before retrying. Previous destination check.",
+        "disabled": false
+      },
+      {
+        "name": "Download Z-Image-Turbo",
+        "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      },
+      {
+        "name": "Uninstall engine mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "Download Wan2.1-T2V-1.3B",
+        "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+        "disabled": false
+      }
+    ],
+    "boundaries": [
+      {
+        "free": "0",
+        "warnings": 5,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 0 GB.",
+          "disabled": false
+        }
+      },
+      {
+        "free": "2147483648",
+        "warnings": 3,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
+          "disabled": false
+        }
+      },
+      {
+        "free": "4831838208",
+        "warnings": 3,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 4.5 GB.",
+          "disabled": false
+        }
+      },
+      {
+        "free": "5153960754",
+        "warnings": 3,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "description": "About 5,153,960,755 bytes needed with a 512 MiB reserve. Reported free space is 5,153,960,754 bytes.",
+          "disabled": false
+        }
+      },
+      {
+        "free": "5153960755",
+        "warnings": 2,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "5153960756",
+        "warnings": 2,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "8589934592",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "undefined",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "null",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "NaN",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "-1",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "Infinity",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "0.5",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "Download FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      }
+    ],
+    "fallback": [
+      {
+        "name": "Download Local model (Embeddings)",
+        "disabled": false
+      },
+      {
+        "name": "Download Local model (Reranker)",
+        "disabled": false
+      }
+    ]
+  }
+}

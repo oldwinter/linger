@@ -1,0 +1,102 @@
+{
+  "environment": "Isolated Python, no sockets or subprocesses, synthetic inputs only. Patched file listing, disk readings, endpoints and HTTP body. Real downloader, checks and probes.",
+  "catalogEstimate": 300,
+  "resolvedFileBytes": 128,
+  "reserveBytes": 536870912,
+  "cases": [
+    {
+      "scenario": "installed external cache",
+      "origin": "external",
+      "can_download": false,
+      "can_remove": false,
+      "disk_bytes": 128,
+      "events": []
+    },
+    {
+      "scenario": "one byte below reserve plus resolved size",
+      "free": 536871039,
+      "outcome": "DISK_INSUFFICIENT",
+      "events": [
+        "resolve",
+        "check destination"
+      ]
+    },
+    {
+      "scenario": "zero available",
+      "free": 0,
+      "outcome": "DISK_INSUFFICIENT",
+      "events": [
+        "resolve",
+        "check destination"
+      ]
+    },
+    {
+      "scenario": "exact reserve plus resolved size, empty cache",
+      "free": 536871040,
+      "outcome": "installed",
+      "events": [
+        "resolve",
+        "check destination",
+        "read 128 synthetic bytes"
+      ]
+    },
+    {
+      "scenario": "one byte above threshold",
+      "free": 536871041,
+      "outcome": "installed",
+      "events": [
+        "resolve",
+        "check destination",
+        "read 128 synthetic bytes"
+      ]
+    },
+    {
+      "scenario": "verified managed file reused in staging",
+      "free": 536871040,
+      "outcome": "installed",
+      "events": [
+        "resolve",
+        "check destination"
+      ]
+    },
+    {
+      "scenario": "48-byte matching partial below threshold",
+      "free": 536871039,
+      "outcome": "DISK_INSUFFICIENT",
+      "events": [
+        "resolve",
+        "check destination"
+      ]
+    },
+    {
+      "scenario": "48-byte matching partial at threshold",
+      "free": 536871040,
+      "outcome": "installed",
+      "events": [
+        "resolve",
+        "check destination",
+        "read 80 synthetic bytes"
+      ]
+    },
+    {
+      "scenario": "stale partial revision",
+      "free": 536871040,
+      "outcome": "installed",
+      "events": [
+        "resolve",
+        "check destination",
+        "read 128 synthetic bytes"
+      ]
+    },
+    {
+      "scenario": "matching metadata but corrupt prefix",
+      "free": 536871040,
+      "outcome": "CHECKSUM_MISMATCH",
+      "events": [
+        "resolve",
+        "check destination",
+        "read 80 synthetic bytes"
+      ]
+    }
+  ]
+}

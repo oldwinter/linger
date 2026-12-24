@@ -17,12 +17,12 @@
   },
   {
     "name": "下载 FLUX.2 Klein 4B",
-    "description": "磁盘空间可能不足。完整模型约需 4.3 GB，可用 2 GB。",
+    "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
     "disabled": false
   },
   {
     "name": "下载 Z-Image-Turbo",
-    "description": "磁盘空间可能不足。完整模型约需 5.5 GB，可用 2 GB。",
+    "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
     "disabled": false
   },
   {
@@ -31,7 +31,7 @@
   },
   {
     "name": "下载 Wan2.1-T2V-1.3B",
-    "description": "磁盘空间可能不足。完整模型约需 4.8 GB，可用 2 GB。",
+    "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
     "disabled": false
   }
 ]

@@ -17,12 +17,12 @@
   },
   {
     "name": "Download FLUX.2 Klein 4B",
-    "description": "The full model needs about 4.3 GB. Only 2 GB free.",
+    "description": "About 4.8 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
     "disabled": false
   },
   {
     "name": "Download Z-Image-Turbo",
-    "description": "The full model needs about 5.5 GB. Only 2 GB free.",
+    "description": "About 6 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
     "disabled": false
   },
   {
@@ -31,7 +31,7 @@
   },
   {
     "name": "Download Wan2.1-T2V-1.3B",
-    "description": "The full model needs about 4.8 GB. Only 2 GB free.",
+    "description": "About 5.3 GB needed with a 512 MiB reserve. Reported free space is 2 GB.",
     "disabled": false
   }
 ]

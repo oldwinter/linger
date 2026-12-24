@@ -1,0 +1,830 @@
+{
+  "head": "67a1fffb591320d733962a5860633068020ee6ae",
+  "browser": "Chromium 149.0.7827.55",
+  "locale": "zh-CN",
+  "mode": "Expert, unless marked simple",
+  "fixture": "Synthetic 2 GiB free. Keyboard events use callback spies only.",
+  "firstRevision": {
+    "head": "c06fec3a16ca0c28c6c5d51554a057ae50d8a354",
+    "duplicates": [
+      {
+        "name": "下载 Atlas",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 Studio",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas",
+        "description": "磁盘空间可能不足。完整模型约需 4.3 GB，可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas",
+        "description": "磁盘空间可能不足。完整模型约需 5.5 GB，可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 Studio",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas",
+        "description": "磁盘空间可能不足。完整模型约需 4.8 GB，可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ]
+  },
+  "finalRevision": {
+    "duplicates": [
+      {
+        "name": "下载 Atlas（向量）",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas（重排）",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 Studio（图像生成服务）",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas（FLUX.2 Klein 4B）",
+        "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas（Z-Image-Turbo）",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 Studio（视频生成服务）",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas（Wan2.1-T2V-1.3B）",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "duplicates-reversed": [
+      {
+        "name": "下载 Atlas（重排）",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas（向量）",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 Studio（图像生成服务）",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas（FLUX.2 Klein 4B）",
+        "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas（Z-Image-Turbo）",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 Studio（视频生成服务）",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas（Wan2.1-T2V-1.3B）",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "simple-duplicates": [
+      {
+        "name": "下载 Atlas（向量）",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas（重排）",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 图像生成服务",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas（FLUX.2 Klein 4B）",
+        "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas（Z-Image-Turbo）",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 视频生成服务",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas（Wan2.1-T2V-1.3B）",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "simple-duplicates-reversed": [
+      {
+        "name": "下载 Atlas（重排）",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-reranker-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas（向量）",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "qwen3-embedding-0.6b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 图像生成服务",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mflux",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas（FLUX.2 Klein 4B）",
+        "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "flux2-klein-4b",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "下载 Atlas（Z-Image-Turbo）",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "z-image-turbo",
+          "target_type": "model"
+        }
+      },
+      {
+        "name": "卸载引擎 视频生成服务",
+        "disabled": false,
+        "callback": {
+          "action": "uninstall",
+          "target_id": "mlx-video",
+          "target_type": "engine"
+        }
+      },
+      {
+        "name": "下载 Atlas（Wan2.1-T2V-1.3B）",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false,
+        "callback": {
+          "action": "download",
+          "target_id": "wan2.1-t2v-1.3b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "twins": [
+      {
+        "mode": "twins",
+        "ax": [
+          {
+            "name": "下载 Cobalt（向量 1）",
+            "disabled": false
+          },
+          {
+            "name": "下载 Cobalt（向量 2）",
+            "disabled": false
+          }
+        ],
+        "focusedCallback": {
+          "action": "download",
+          "target_id": "catalog-b",
+          "target_type": "model"
+        }
+      },
+      {
+        "mode": "twins-busy",
+        "ax": [
+          {
+            "name": "下载 Cobalt（向量 2）",
+            "disabled": false
+          },
+          {
+            "name": "取消 Cobalt（向量 1）",
+            "disabled": false
+          }
+        ],
+        "focusedCallback": {
+          "action": "download",
+          "target_id": "catalog-b",
+          "target_type": "model"
+        }
+      },
+      {
+        "mode": "twins-unavailable",
+        "ax": [
+          {
+            "name": "下载 Cobalt（向量 2）",
+            "disabled": false
+          }
+        ],
+        "focusedCallback": {
+          "action": "download",
+          "target_id": "catalog-b",
+          "target_type": "model"
+        }
+      }
+    ],
+    "offline": [],
+    "readonly": [],
+    "disconnected": [],
+    "external": [
+      {
+        "name": "启动 oMLX",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mflux",
+        "disabled": false
+      },
+      {
+        "name": "下载 Z-Image-Turbo",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "下载 Wan2.1-T2V-1.3B",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      }
+    ],
+    "installed": [
+      {
+        "name": "启动 oMLX",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mflux",
+        "disabled": false
+      },
+      {
+        "name": "卸载 FLUX.2 Klein 4B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Z-Image-Turbo",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "下载 Wan2.1-T2V-1.3B",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      }
+    ],
+    "progress": [
+      {
+        "name": "启动 oMLX",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mflux",
+        "disabled": false
+      },
+      {
+        "name": "取消 FLUX.2 Klein 4B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Z-Image-Turbo",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "下载 Wan2.1-T2V-1.3B",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      }
+    ],
+    "retry": [
+      {
+        "name": "启动 oMLX",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mflux",
+        "disabled": false
+      },
+      {
+        "name": "重试 FLUX.2 Klein 4B",
+        "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      },
+      {
+        "name": "下载 Z-Image-Turbo",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "下载 Wan2.1-T2V-1.3B",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      }
+    ],
+    "pending": [
+      {
+        "name": "启动 oMLX",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mflux",
+        "disabled": false
+      },
+      {
+        "name": "下载 FLUX.2 Klein 4B",
+        "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": true
+      },
+      {
+        "name": "下载 Z-Image-Turbo",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "下载 Wan2.1-T2V-1.3B",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      }
+    ],
+    "host-offline": [],
+    "mismatch": [],
+    "non-owner": [],
+    "unavailable": [],
+    "no-handler": [],
+    "host-missing": [
+      {
+        "name": "启动 oMLX",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mflux",
+        "disabled": false
+      },
+      {
+        "name": "下载 FLUX.2 Klein 4B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Z-Image-Turbo",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "下载 Wan2.1-T2V-1.3B",
+        "disabled": false
+      }
+    ],
+    "size-unknown": [
+      {
+        "name": "启动 oMLX",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mflux",
+        "disabled": false
+      },
+      {
+        "name": "下载 FLUX.2 Klein 4B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Z-Image-Turbo",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "下载 Wan2.1-T2V-1.3B",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      }
+    ],
+    "previous": [
+      {
+        "name": "启动 oMLX",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Embedding-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "下载 Qwen3-Reranker-0.6B",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mflux",
+        "disabled": false
+      },
+      {
+        "name": "重试 FLUX.2 Klein 4B",
+        "description": "上次下载因磁盘空间不足而失败。重试前请检查目标磁盘。 Previous destination check.",
+        "disabled": false
+      },
+      {
+        "name": "下载 Z-Image-Turbo",
+        "description": "预计需 6 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      },
+      {
+        "name": "卸载引擎 mlx-video",
+        "disabled": false
+      },
+      {
+        "name": "下载 Wan2.1-T2V-1.3B",
+        "description": "预计需 5.3 GB（含 512 MiB 预留），上报可用 2 GB。",
+        "disabled": false
+      }
+    ],
+    "boundaries": [
+      {
+        "free": "0",
+        "warnings": 5,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 0 GB。",
+          "disabled": false
+        }
+      },
+      {
+        "free": "2147483648",
+        "warnings": 3,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 2 GB。",
+          "disabled": false
+        }
+      },
+      {
+        "free": "4831838208",
+        "warnings": 3,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "description": "预计需 4.8 GB（含 512 MiB 预留），上报可用 4.5 GB。",
+          "disabled": false
+        }
+      },
+      {
+        "free": "5153960754",
+        "warnings": 3,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "description": "预计需 5,153,960,755 字节（含 512 MiB 预留），上报可用 5,153,960,754 字节。",
+          "disabled": false
+        }
+      },
+      {
+        "free": "5153960755",
+        "warnings": 2,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "5153960756",
+        "warnings": 2,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "8589934592",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "undefined",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "null",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "NaN",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "-1",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "Infinity",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      },
+      {
+        "free": "0.5",
+        "warnings": 0,
+        "focusKept": true,
+        "flux": {
+          "name": "下载 FLUX.2 Klein 4B",
+          "disabled": false
+        }
+      }
+    ],
+    "fallback": [
+      {
+        "name": "下载 本地模型（向量）",
+        "disabled": false
+      },
+      {
+        "name": "下载 本地模型（重排）",
+        "disabled": false
+      }
+    ]
+  }
+}
