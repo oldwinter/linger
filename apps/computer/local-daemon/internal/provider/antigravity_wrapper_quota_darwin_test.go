@@ -240,6 +240,10 @@ for arg in "$@"; do
 done
 exec "$TEST_ACP" "$@"
 `)
+			canonical, err := filepath.EvalSymlinks(agy)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if _, state, kc := ws.ReadAntigravityHostActivePublicIdentityState(env); !kc || state != ws.AntigravityIdentityKnown {
 				t.Fatal("missing fake Keychain")
 			}
@@ -270,7 +274,7 @@ exec "$TEST_ACP" "$@"
 					t.Fatalf("%s discovery: %v", stage, err)
 				}
 				d := discovery.Diagnostics[0]
-				if d.Status != "ready" || !d.AccountIdentityKnown || d.AccountEmail != email || d.ExecutablePath != agy || d.ExecutableOverride != "" {
+				if d.Status != "ready" || !d.AccountIdentityKnown || d.AccountEmail != email || d.ExecutablePath != canonical || d.ExecutableOverride != "" {
 					t.Fatalf("%s: unexpected wrapper diagnostic %s", stage, d.Status)
 				}
 				spec.ExecutablePath = d.ExecutablePath
