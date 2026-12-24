@@ -76,6 +76,7 @@ type AntigravityProbeIdentitySignal struct {
 	TokenModified             bool
 	KeyringUnavailableCreated bool
 	CustomWrapper             bool
+	KeychainRejected          bool
 }
 
 // IsCustomAntigravityWrapperPath checks the executable itself even when
@@ -193,6 +194,10 @@ func ParseAntigravityPublicIdentity(raw []byte) (AntigravityPublicIdentity, bool
 // the legacy or unified file login when present. Raw OAuth tokens are
 // never returned or retained, and OS Keychain is never accessed.
 func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPublicIdentity, bool) {
+	return readAntigravityPublicIdentityInAppDataDir(appDataDir, true)
+}
+
+func readAntigravityPublicIdentityInAppDataDir(appDataDir string, allowOpaqueLegacy bool) (AntigravityPublicIdentity, bool) {
 	trimmed := strings.TrimSpace(appDataDir)
 	if trimmed == "" {
 		return AntigravityPublicIdentity{}, false
@@ -202,16 +207,16 @@ func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPu
 		return AntigravityPublicIdentity{}, false
 	}
 	defer root.Close()
-	data, _, err := readAntigravityLoginFromRoot(root)
+	data, name, err := readAntigravityLoginFromRoot(root)
 	if err != nil || len(data) == 0 {
 		return AntigravityPublicIdentity{}, false
 	}
-	if id, ok := ParseAntigravityPublicIdentity(data); ok {
-		return id, true
+	// A rotating, unparseable legacy seed alone is a credential change.
+	// Only a unified login or independent evidence of file use warrants
+	// a payload scope in discovery. Runtime homes retain their local scope.
+	if id, ok := ParseAntigravityPublicIdentity(data); ok || (name == antigravityOAuthTokenFile && !allowOpaqueLegacy) {
+		return id, ok
 	}
-	// An isolated grant can be opaque to the Daemon even though agy can
-	// use it. Keep its local scope distinct without inventing an email or
-	// treating the mere presence of a host file as proof of authentication.
 	return AntigravityPublicIdentity{AccountKeyHash: computeAntigravityIdentityHash("", "", "", data)}, true
 }
 
@@ -377,8 +382,9 @@ func ResolveAntigravityProbePublicIdentityState(
 	signal AntigravityProbeIdentitySignal,
 	environment map[string]string,
 ) (AntigravityPublicIdentity, AntigravityIdentityLookupState) {
-	if signal.TokenModified || signal.KeyringUnavailableCreated || signal.CustomWrapper {
-		if id, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
+	fileConfirmed := signal.TokenModified || signal.KeyringUnavailableCreated || signal.KeychainRejected
+	if fileConfirmed || signal.CustomWrapper {
+		if id, ok := readAntigravityPublicIdentityInAppDataDir(appDataDir, fileConfirmed); ok {
 			return antigravityIdentityWithMatchingEmail(id, environment), AntigravityIdentityKnown
 		}
 		return AntigravityPublicIdentity{}, AntigravityIdentityAbsent

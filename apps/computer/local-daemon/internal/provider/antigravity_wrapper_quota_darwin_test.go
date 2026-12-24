@@ -111,6 +111,7 @@ exec "$TEST_AGY_HELPER" "$@"
 		{"outside-path", outside, "config", token},
 		{"path-unified", "", "", unified},
 		{"opaque-unified", "", "", unified},
+		{"opaque-legacy", "", "", token},
 		{"no-orca", "", "", token},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,6 +121,11 @@ exec "$TEST_AGY_HELPER" "$@"
 				env["ORCA_CLI_COMMAND"] = filepath.Join(bin, "missing-orca")
 				ws.InvalidateAntigravityOrcaIdentityCache()
 				t.Cleanup(ws.InvalidateAntigravityOrcaIdentityCache)
+			}
+			if tc.name == "opaque-legacy" {
+				env["HOME"] = t.TempDir()
+				expectEmail = ""
+				writeAntigravityTestFile(t, filepath.Join(ws.AntigravityUserAppDataDir(env), token), "opaque-legacy-login")
 			}
 			if tc.login == unified {
 				env["HOME"] = t.TempDir()

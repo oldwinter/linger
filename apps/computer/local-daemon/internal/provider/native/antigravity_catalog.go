@@ -289,6 +289,8 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			TokenModified:             preRunTokenState.ModifiedComparedTo(postRunTokenState),
 			KeyringUnavailableCreated: preRunTokenState.KeyringMarkerCreatedComparedTo(postRunTokenState),
 			CustomWrapper:             opts.CustomWrapper && !useKeychain,
+			// Only the second, file-backed attempt runs without a fallback.
+			KeychainRejected: preferFile == nil,
 		}
 		result.LoginSource = localworkspace.AntigravityStorageFileStore
 		if useKeychain && !signal.TokenModified && !signal.KeyringUnavailableCreated {
