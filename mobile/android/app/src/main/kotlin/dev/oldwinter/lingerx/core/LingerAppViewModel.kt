@@ -57,6 +57,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val _uiState = MutableStateFlow(LingerUiState(route = AppRoute.Connect))
     val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
 
+    private val workspaceJobs = viewModelScope.captureWorkspaceOnLaunch()
     val modes = InterfaceModeStore(application)
     val experimentalFeatures = ExperimentalFeaturesStore(application)
     private val drafts = ScopedDrafts.encrypted(application, viewModelScope)
@@ -239,14 +240,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
     private fun createChatController(scope: CoroutineScope) = ChatActionsController(
-        scope = scope,
+        scope = scope.captureWorkspaceOnLaunch(),
         isNativeCoreActive = { _uiState.value.nativeCoreActive },
         refreshScopes = { scopes -> refreshScopes(scopes) },
     )
 
     /** Room Inspector, archive, and sidebar section organization (RoomAdminController.kt). */
     val roomAdmin = RoomAdminController(
-        scope = viewModelScope,
+        scope = workspaceJobs,
         currentState = { _uiState.value },
         updateState = { transform -> _uiState.update(transform) },
         refresh = { scopes -> refreshScopes(scopes) },
@@ -256,11 +257,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         strings = { resId -> appString(resId) },
     )
 
-    val helpers = HelpersController(viewModelScope, { _uiState.value }, { refreshScopes(it) }, { m, e -> showToast(message = m, isError = e) }, ::appString)
+    val helpers = HelpersController(workspaceJobs, { _uiState.value }, { refreshScopes(it) }, { m, e -> showToast(message = m, isError = e) }, ::appString)
 
     /** Library Docs trees and Document Reader (DocsController.kt). */
     val docs = DocsController(
-        scope = viewModelScope,
+        scope = workspaceJobs,
         isNativeCoreActive = { _uiState.value.nativeCoreActive },
         refreshScopes = { scopes -> refreshScopes(scopes) },
         showToast = { message, isError -> showToast(message = message, isError = isError) },
@@ -269,7 +270,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Library Personal Wiki & Memory journals / Voice Capture controller (WikiMemoryController.kt). */
     val wikiMemory = WikiMemoryController(
-        scope = viewModelScope,
+        scope = workspaceJobs,
         isNativeCoreActive = { _uiState.value.nativeCoreActive },
         showToast = { message, isError -> showToast(message, isError = isError) },
         strings = { resId -> appString(resId) },
@@ -284,7 +285,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 if (receipt != null && result.confirmsTerminalAction(type)) receipt.success()
             }
         },
-        scope = viewModelScope,
+        scope = workspaceJobs,
         isNativeCoreActive = { _uiState.value.nativeCoreActive },
         refreshLiveScope = {
             if (_uiState.value.nativeCoreActive) {
@@ -297,10 +298,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Wave 5 Companion Surfaces: Briefing, QuickTalk, Pinned Cards, and World Radio. */
     val companion = CompanionSurfacesController(
-        viewModelScope, { _uiState.value.nativeCoreActive },
+        workspaceJobs, { _uiState.value.nativeCoreActive },
         { message, isError -> showToast(message, isError = isError) }, ::appString,
     )
-    val worldRadio = WorldRadioController(application.applicationContext, viewModelScope, { _uiState.value.nativeCoreActive }, { m, e -> showToast(m, isError = e) }, ::appString)
+    val worldRadio = WorldRadioController(application.applicationContext, workspaceJobs, { _uiState.value.nativeCoreActive }, { m, e -> showToast(m, isError = e) }, ::appString)
 
     /** Native on-device LiteRT-LM inference, local model manager, and Phone Pi bridge controller. */
     val onDevice: dev.oldwinter.lingerx.ondevice.OnDeviceController by lazy {
@@ -462,7 +463,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 // Hydrate core lock state before exposing nativeCoreActive so cold-start intents
                 // never race past biometric lock.
                 synchronized(snapshotLock) {
-                    cacheOwners.rememberSaved(nativeSettings()?.hosts.orEmpty(), File(dataDir, "cache"))
+                    // Never infer the owner of a legacy file from its name. A
+                    // modern runtime owns its partition inventory entirely.
+                    val initialCore = nativeCore()
+                    scopedBridge = initialCore?.usesWorkspaceContract == true
+                    if (!scopedBridge) cacheOwners.rememberSaved(nativeSettings()?.hosts.orEmpty(), File(dataDir, "cache"))
                 }
                 refreshScopes(if (startInDemo) initialScopes else listOf("core", "settings", "discovered"))
                 val booted = _uiState.value
@@ -522,11 +527,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (_uiState.value.restricted && event.type != "snapshot.changed") return
         when (event.type) {
             "snapshot.changed" -> {
-                val dirty = if (event.dirty.isEmpty()) {
-                    listOf("core", "rooms", "live")
-                } else {
-                    event.dirty
-                }
+                val dirty = changedScopes(event.dirty)
                 if (!_uiState.value.restricted && !_uiState.value.busy) _dirtyScopes.tryEmit(dirty)
                 val currentRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
                 val scopes = buildList {
@@ -539,7 +540,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         add("room:$currentRoomId")
                     }
                 }.distinct()
-                viewModelScope.launch(Dispatchers.IO) {
+                workspaceJobs.launch(Dispatchers.IO) {
                     refreshScopes(scopes)
                 }
             }
@@ -569,6 +570,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     // events. Serialize the local JNI read and commit, including equal revisions.
     private val snapshotLock = Any()
     private var authenticating = false // guarded by snapshotLock
+    @Volatile private var scopedBridge = false
+    private val legacyOwners get() = if (scopedBridge) null else cacheOwners
     private val cacheOwners by lazy {
         val prefs = getApplication<Application>().getSharedPreferences("workspace_cache_owners", 0)
         HostCacheOwners({ prefs.getString(it, null) }, { slot, value -> prefs.edit().putString(slot, value).commit() })
@@ -587,7 +590,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun SnapshotResponseDto.coreScope() = data["core"]?.takeIf { ok }?.let {
-        runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(it) }.getOrNull()
+        runCatching { it.decodeCoreScope() }.getOrNull()
     }
 
     private fun nativeCore() = CoreBridge.snapshot(scopes = listOf("core")).coreScope()
@@ -602,6 +605,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun permitsHost(host: HostProfileDto): Boolean {
         val saved = nativeSettings()?.hosts?.singleOrNull { it.id == host.id } ?: return false
         if (!host.hydratesTo(saved) || _uiState.value.core.biometricLocked || _uiState.value.restricted) return false
+        if (scopedBridge) return true
         if (!cacheOwners.unknown(saved.id) && (!saved.identified() || cacheOwners.permits(saved))) {
             if (!cacheOwners.needsIdentity(saved) || authenticating) return true
             if (!cacheOwners.pending(saved)) return false
@@ -674,7 +678,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun refreshScopes(scopes: List<String>) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            viewModelScope.launch(Dispatchers.IO) { refreshScopes(scopes) }
+            val origin = queuedVisit.get() ?: CoreBridge.visit()
+            viewModelScope.launch(Dispatchers.IO) {
+                if (origin == CoreBridge.visit()) refreshScopes(scopes)
+            }
             return
         }
         var reload = false
@@ -687,18 +694,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             ticket = hostRequest.get()
             val before = _uiState.value
             val requested = before.identityKey()
-            val metadataOnly = before.restricted || before.busy || before.core.biometricLocked ||
-                !before.core.demoMode && !before.core.hasWorkspaceOwner()
-            val request = if (metadataOnly) before.metadataScopes(scopes) else if ("core" in scopes) scopes else scopes + "core"
-            var resp = CoreBridge.snapshot(scopes = request)
-            var snapshot = WorkspaceSnapshot(resp, requested, localDemoRooms, demoUnreadOverrides, cacheOwners)
+            val read = before.readWorkspace(scopes) { CoreBridge.snapshot(scopes = it) }
+            var resp = read.response
+            var snapshot = WorkspaceSnapshot(resp, requested, localDemoRooms, demoUnreadOverrides, legacyOwners, scopedBridge)
             // A dirty subset can be the only notification of a new identity.
             // Hydrate all its scopes from the same local store before publishing.
-            if (!metadataOnly) snapshot.hydrationScopes(request)?.let { all ->
+            if (!read.metadataOnly) snapshot.hydrationScopes(read.request)?.let { all ->
                 val full = CoreBridge.snapshot(scopes = all)
                 if (full.ok && !full.unchanged && full.rev >= resp.rev && "core" in full.data) {
                     resp = full
-                    snapshot = WorkspaceSnapshot(full, requested, localDemoRooms, demoUnreadOverrides, cacheOwners)
+                    snapshot = WorkspaceSnapshot(full, requested, localDemoRooms, demoUnreadOverrides, legacyOwners, scopedBridge)
                 }
             }
             while (true) {
@@ -732,7 +737,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     next.core.pairingEnded && next.route is AppRoute.Connect && !next.restricted) {
                     ended = resp.coreScope()?.activeHost
                 }
-                reload = metadataOnly && !next.restricted && !next.busy && !next.core.biometricLocked && next.core.hasWorkspaceOwner()
+                reload = read.reloadAfterChange(next, changed)
                 recheck = prev.revalidationTarget(next)
                 val cache = cacheFor(next)
                 cache.putAll(snapshot.details(next))
@@ -764,7 +769,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
-        if (reload) return refreshScopes((workspaceScopes + scopes).distinct())
+        if (reload) {
+            val fresh = CoreBridge.visit()
+            if (queuedVisit.get()?.let { it != fresh } == true) {
+                viewModelScope.launch(Dispatchers.IO + workspaceContext(fresh)) { refreshScopes(workspaceScopes) }
+                return
+            }
+            return refreshScopes(if (_uiState.value.core.demoMode) (workspaceScopes + scopes).distinct() else workspaceScopes)
+        }
         recheck?.let { chat ->
             val state = _uiState.value
             if (state.route === chat && state.canUseBotOperations()) loadRoomVisit(state, chat, true,
@@ -818,8 +830,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openSearch(returnTab: RootTab, initialQuery: String = "") {
-        if (_uiState.value.restricted || _uiState.value.core.biometricLocked) return
-        _uiState.update { it.copy(route = AppRoute.Search(returnTab, initialQuery.trim())) }
+        _uiState.update {
+            if (it.canAccessContent("search.query") || it.core.demoMode && !it.nativeCoreActive &&
+                !it.core.biometricLocked && !it.restricted)
+                it.copy(route = AppRoute.Search(returnTab, initialQuery.trim())) else it
+        }
     }
 
     fun openSource(source: MessageSource, origin: LingerUiState, onOpened: () -> Unit = {}) =
@@ -838,7 +853,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             showToast(appString(R.string.graphite_offline))
             return
         }
-        viewModelScope.launch {
+        workspaceJobs.launch {
             val hint = launch {
                 delay(700)
                 if (current()) showToast(appString(R.string.graphite_locating))
@@ -972,7 +987,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val roomId = targetRoute.roomId
         fun currentRoom() = _uiState.value.let { it.route === targetRoute && it.identityKey() == state.identityKey() &&
             !it.core.biometricLocked && !it.restricted }
-        viewModelScope.launch(Dispatchers.IO) {
+        workspaceJobs.launch(Dispatchers.IO) {
             if (!currentRoom()) return@launch
             val access = if (unlisted) {
                 val proof = if (state.core.demoMode) state.threadAccess(targetRoute)
@@ -1615,7 +1630,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun stopRoomRun(origin: LingerUiState, roomId: String, runId: String, done: () -> Unit) {
         val ticket = hostRequest.get()
-        viewModelScope.launch {
+        workspaceJobs.launch {
             try {
                 val result = voiceClient.start {
                     if (ticket != hostRequest.get() || !_uiState.value.canStopRun(origin, roomId, runId)) return@start null
@@ -1658,7 +1673,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         if (!origin.nativeCoreActive) return
-        viewModelScope.launch(Dispatchers.IO) {
+        workspaceJobs.launch(Dispatchers.IO) {
             voiceClient.start {
                 if (allowed(_uiState.value)) CoreBridge.dispatch("rooms.markAllRead", null) else null
             } ?: return@launch
@@ -1919,7 +1934,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 return
             }
             val payload = submission.toCoreBridgePayload(roomId, decisionId)
-            viewModelScope.launch {
+            workspaceJobs.launch {
                 val response = withContext(Dispatchers.IO) {
                     if (!allowed() || !attempt.validIn(_uiState.value, submission)) return@withContext null
                     val result = CoreBridge.dispatch("rooms.decideCard", payload)
@@ -1976,7 +1991,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         val payload = submission.toCoreBridgePayload(roomId, decisionId)
-        viewModelScope.launch(Dispatchers.IO) {
+        workspaceJobs.launch(Dispatchers.IO) {
             val resp = if (allowed()) CoreBridge.dispatch("rooms.decideCard", payload)
                 else ActionResponseDto(ok = false, message = appString(R.string.graphite_access))
             if (resp.ok) {
@@ -2070,7 +2085,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             openCreated(id)
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        workspaceJobs.launch(Dispatchers.IO) {
             if (!sameOrigin(state)) return@launch
             if (!_uiState.value.canUseBotOperations()) {
                 showToast(appString(R.string.bot_create_offline))
@@ -2119,7 +2134,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             st.copy(workItems = updated)
         }
         if (!state.nativeCoreActive || state.core.demoMode || isNote) return
-        viewModelScope.launch(Dispatchers.IO) {
+        workspaceJobs.launch(Dispatchers.IO) {
             val resp = if (isRoutine) {
                 CoreBridge.dispatch("work.toggleRoutine", buildJsonObject {
                     put("routine_id", id)
@@ -2167,7 +2182,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             st.copy(workItems = listOf(note) + st.workItems)
         }
         if (!state.nativeCoreActive || state.core.demoMode) return
-        viewModelScope.launch(Dispatchers.IO) {
+        workspaceJobs.launch(Dispatchers.IO) {
             val resp = CoreBridge.dispatch("work.addPocketNote", buildJsonObject {
                 put("text", trimmed)
             })
@@ -2257,7 +2272,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
+        workspaceJobs.launch(Dispatchers.IO) {
             if (!sameOrigin(state) || !_uiState.value.canUseBotOperations()) return@launch
             val resp = CoreBridge.dispatch("rooms.openDirect", buildJsonObject {
                 put("peer_actor_id", cleanId)
@@ -2338,15 +2353,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 synchronized(snapshotLock) { authenticating = true }
                 val cache = File(getApplication<Application>().filesDir, "linger-core/cache")
                 val resp = try {
-                    if (!sameOrigin(origin) || cancelled() || !cacheOwners.beginPairing(cache)) ActionResponseDto()
+                    if (!sameOrigin(origin) || cancelled() || legacyOwners?.beginPairing(cache) == false) ActionResponseDto()
                     else hosts.authenticate(origin.core, relay, request, snapshot = ::nativeCore,
-                        cancelled = ::cancelled, markPending = cacheOwners::pending, fromUri = fromUri)
+                        cancelled = ::cancelled, markPending = { legacyOwners?.pending(it) != false }, fromUri = fromUri)
                 } finally {
                     synchronized(snapshotLock) { authenticating = false }
                 }
                 refreshScopes(listOf("core", "settings"))
-                if (resp.ok) cacheOwners.finishPairing()
-                else cacheOwners.rememberSaved(nativeSettings()?.hosts.orEmpty(), cache)
+                if (resp.ok) legacyOwners?.finishPairing()
+                else legacyOwners?.rememberSaved(nativeSettings()?.hosts.orEmpty(), cache)
                 _uiState.update { st ->
                     val done = st.copy(busy = false)
                     val restored = origin.core.activeHost?.sameProfile(st.core.activeHost) == true &&
@@ -2806,11 +2821,19 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         allowed: (LingerUiState) -> Boolean = { true },
         observe: ((ActionResponseDto) -> Unit)? = null,
     ) {
-        if (!_uiState.value.nativeCoreActive) return
-        viewModelScope.launch(Dispatchers.IO) {
+        val origin = _uiState.value
+        if (!origin.nativeCoreActive) return
+        val content = workspaceAction(type)
+        val jobs = if (content) workspaceJobs else viewModelScope
+        jobs.launch(Dispatchers.IO) {
             val resp = if (allowed(_uiState.value)) CoreBridge.dispatch(type, payload)
                 else ActionResponseDto(ok = false, code = "STALE_SCOPE")
-            if (observe != null) withContext(Dispatchers.Main) { observe(resp) }
+            fun current() = !content || _uiState.value.let {
+                it.identityKey() == origin.identityKey() && it.canAccessContent(type)
+            }
+            if (!current()) return@launch
+            if (observe != null) withContext(Dispatchers.Main) { if (current()) observe(resp) }
+            if (!current()) return@launch
             if (!resp.ok && !resp.message.isNullOrBlank()) {
                 _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
             }

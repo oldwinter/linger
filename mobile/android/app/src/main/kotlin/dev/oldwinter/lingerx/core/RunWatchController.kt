@@ -566,12 +566,13 @@ fun dispatchManualResumeRun(
  * and dispatches Stop Run / Redeliver / Resume.
  */
 class RunWatchController(
-    private val scope: CoroutineScope,
+    scope: CoroutineScope,
     val roomId: String,
     val runId: String,
     private val gateway: RunCoreGateway = NativeRunCoreGateway,
     private val resumeRequestId: String = "android:${UUID.randomUUID()}",
 ) {
+    private val scope = scope.captureWorkspaceOnLaunch()
     private val _state = MutableStateFlow(RunWatchState())
     val state: StateFlow<RunWatchState> = _state.asStateFlow()
     private val loadMutex = Mutex()

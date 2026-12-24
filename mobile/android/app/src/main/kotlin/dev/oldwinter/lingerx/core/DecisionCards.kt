@@ -2,11 +2,7 @@ package dev.oldwinter.lingerx.core
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -1206,44 +1202,24 @@ private fun JsonObject.stringList(key: String): List<String> =
  * decoded bitmaps in an in-memory LRU.
  */
 object DecisionScreenshotLoader {
-    private val memory = object : LruCache<String, Bitmap>(memoryBudgetBytes()) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
-    }
+    private val images = WorkspaceImages("decisions.screenshot",
+        (Runtime.getRuntime().maxMemory() / 24).coerceIn(4L * 1024 * 1024, 24L * 1024 * 1024).toInt())
 
-    private fun memoryBudgetBytes(): Int =
-        (Runtime.getRuntime().maxMemory() / 24).coerceIn(4L * 1024 * 1024, 24L * 1024 * 1024).toInt()
-
-    private fun key(decisionId: String, maxSide: Int): String = "$maxSide|$decisionId"
-
-    fun cached(decisionId: String, maxSide: Int): ImageBitmap? =
-        memory.get(key(decisionId, maxSide))?.asImageBitmap()
+    fun cached(decisionId: String, maxSide: Int) = images.cached("decision", decisionId, maxSide)
 
     suspend fun load(
         decisionId: String,
         maxSide: Int,
         forceRefresh: Boolean = false,
-    ): Result<ImageBitmap> = withContext(Dispatchers.IO) {
-        if (!forceRefresh) {
-            memory.get(key(decisionId, maxSide))?.let { return@withContext Result.success(it.asImageBitmap()) }
-        }
-        val resp = CoreBridge.dispatch(
-            "decisions.screenshot",
-            buildJsonObject {
-                put("decision_id", decisionId)
-                put("force_refresh", forceRefresh)
-            },
-        )
+    ): Result<ImageBitmap> = images.load("decision", decisionId, maxSide, forceRefresh) { visit ->
+        val resp = CoreBridge.dispatch(visit, "decisions.screenshot", buildJsonObject {
+            put("decision_id", decisionId)
+            put("force_refresh", forceRefresh)
+        })
         val data = resp.data
-        if (!resp.ok || data == null) {
-            return@withContext Result.failure(IllegalStateException(resp.message ?: resp.code.orEmpty()))
-        }
-        runCatching {
-            val fetched = CoreBridgeJson.decodeFromJsonElement(MediaFetchResultDto.serializer(), data)
-            val bitmap = decodeSampled(fetched.path, maxSide)
-                ?: error("undecodable screenshot: ${fetched.mime}")
-            memory.put(key(decisionId, maxSide), bitmap)
-            bitmap.asImageBitmap()
-        }
+        check(resp.ok && data != null) { resp.message ?: resp.code.orEmpty() }
+        val fetched = CoreBridgeJson.decodeFromJsonElement(MediaFetchResultDto.serializer(), data)
+        decodeSampled(fetched.path, maxSide) ?: error("undecodable screenshot: ${fetched.mime}")
     }
 
     private fun decodeSampled(path: String, maxSide: Int): Bitmap? {

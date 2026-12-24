@@ -932,7 +932,7 @@ class CompanionSurfacesController(
             if (outlineId != null) put("outline_id", outlineId)
             if (index != null) put("audio_index", index)
         }
-        val response = withContext(ioDispatcher) { gateway.dispatch("pinned.briefing", payload) }
+        val response = withContext(ioDispatcher + workspaceContext()) { gateway.dispatch("pinned.briefing", payload) }
         if (hostEpoch.get() != epoch || !response.ok) return null
         return response.data?.let { runCatching { CoreBridgeJson.decodeFromJsonElement<CommuteOutline>(it) }.getOrNull() }
     }

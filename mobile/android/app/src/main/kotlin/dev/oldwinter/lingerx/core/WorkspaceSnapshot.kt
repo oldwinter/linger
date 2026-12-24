@@ -15,18 +15,46 @@ internal fun LingerUiState.metadataScopes(scopes: List<String>) = buildList {
     if (!restricted && !busy && !core.biometricLocked && !core.suspended && "discovered" in scopes) add("discovered")
 }
 
+internal fun changedScopes(dirty: List<String>) = dirty.ifEmpty { listOf("core", "rooms", "live") }
+
+internal data class WorkspaceRead(val request: List<String>, val response: SnapshotResponseDto) {
+    val metadataOnly get() = !request.hasWorkspaceContent()
+
+    fun reloadAfterChange(next: LingerUiState, changed: Boolean): Boolean =
+        metadataOnly && changed && !next.restricted && !next.busy && !next.core.biometricLocked &&
+            !next.core.suspended && next.core.hasWorkspaceOwner()
+}
+
+internal fun LingerUiState.readWorkspace(scopes: List<String>, read: (List<String>) -> SnapshotResponseDto): WorkspaceRead {
+    val metadata = restricted || busy || core.biometricLocked || core.suspended || !core.demoMode && !core.hasWorkspaceOwner()
+    val request = if (metadata) metadataScopes(scopes) else if ("core" in scopes) scopes else scopes + "core"
+    val response = read(request)
+    if (request.hasWorkspaceContent() && response.code == "STALE_SCOPE") {
+        // A single dirty event may be the only announcement of a new visit.
+        // Identify it without retrying an old room, run, or revision cursor.
+        val probe = listOf("core")
+        return WorkspaceRead(probe, read(probe))
+    }
+    return WorkspaceRead(request, response)
+}
+
 internal class WorkspaceSnapshot(
     private val resp: SnapshotResponseDto,
     private val requested: WorkIdentityScopeKey,
     private val localDemoRooms: Map<String, RoomListItemDto> = emptyMap(),
     private val demoUnreadOverrides: Map<String, Long> = emptyMap(),
-    private val cacheOwners: HostCacheOwners? = null,
+    cacheOwners: HostCacheOwners? = null,
+    scopedBridge: Boolean = requested.workspaceVerified != null,
 ) {
     private val incoming = resp.data["core"]?.let {
-        runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(it) }.getOrNull()
+        runCatching { it.decodeCoreScope() }.getOrNull()?.let { core ->
+            if (!core.demoMode && (scopedBridge || requested.workspaceVerified != null) && !core.usesWorkspaceContract)
+                core.copy(workspaceVerified = false) else core
+        }
     }
+    private val cacheOwners = cacheOwners?.takeUnless { incoming?.usesWorkspaceContract == true }
     private val cacheConflict by lazy(LazyThreadSafetyMode.NONE) {
-        incoming != null && !incoming.demoMode && incoming.hasWorkspaceOwner() && cacheOwners?.accepts(incoming) == false
+        incoming != null && !incoming.demoMode && incoming.hasWorkspaceOwner() && this.cacheOwners?.accepts(incoming) == false
     }
 
     fun hydrationScopes(request: List<String>): List<String>? {
@@ -69,12 +97,17 @@ internal class WorkspaceSnapshot(
     // This may be retried by StateFlow. Do not mutate caches or controllers here.
     fun merge(prev: LingerUiState): LingerUiState? {
         if (!resp.ok || resp.unchanged || resp.rev < prev.lastRev) return null
-        if (incoming == null && ("core" in resp.data || prev.identityKey() != requested)) return null
+        if (prev.identityKey() != requested || incoming == null && ("core" in resp.data ||
+                requested.workspaceVerified != null)) return null
         var next = prev.copy(lastRev = resp.rev)
         incoming?.let { raw ->
             val previous = prev.identityKey()
             val owner = WorkIdentityScopeKey.from(prev.nativeCoreActive, raw)
-            val unexpected = !previous.demoMode && !owner.demoMode && previous.hostId != null &&
+            // A new partition may legitimately replace an old user behind the
+            // same saved host. No unscoped rows or route state cross this edge.
+            val changedPartition = raw.usesWorkspaceContract && previous.hostId == owner.hostId &&
+                previous.workspaceScope != raw.workspaceScope
+            val unexpected = !changedPartition && !previous.demoMode && !owner.demoMode && previous.hostId != null &&
                 (previous.hostId != owner.hostId ||
                     previous.accountId != null && owner.accountId != null && previous.accountId != owner.accountId ||
                     previous.tenantId != null && owner.tenantId != null && previous.tenantId != owner.tenantId)
@@ -82,24 +115,26 @@ internal class WorkspaceSnapshot(
             val expected = prev.verifyingHost
             val pairing = !raw.demoMode && (expected != null || raw.relayPendingCode.isNotBlank() ||
                 host != null && (raw.phase != "disconnected" || raw.offlineViewingCache) &&
-                (!host.identified() || cacheOwners?.needsIdentity(host) == true))
+                (!host.identified() || cacheOwners?.needsIdentity(host) == true ||
+                    raw.usesWorkspaceContract && !raw.hasWorkspaceOwner() && !raw.biometricLocked))
             // A refused approval and an unauthorized first Me stop the native
             // handshake. Go keeps the selected profile even after disconnect.
-            val terminated = raw.pairingEnded &&
+            val terminated = raw.pairingEnded && !raw.hasWorkspaceOwner() &&
                 (pairing || prev.awaitingRelayApproval || prev.busy && raw.identity == null && host != null)
-            val idle = raw.phase == "disconnected" && raw.identity == null && !raw.offlineViewingCache
+            val idle = raw.phase == "disconnected" && raw.identity == null && !raw.offlineViewingCache && !raw.hasWorkspaceOwner()
             // Go UpsertHost retains the prior account until Me replaces it.
             // During an explicit pair, never take that value as a claim by
             // the newly connected account, even if the tenant arrived first.
-            val provisional = host != null && raw.identity == null && cacheOwners?.awaitingMe(host) == true
+            val provisional = host != null && (raw.usesWorkspaceContract && !raw.hasWorkspaceOwner() ||
+                raw.identity == null && cacheOwners?.awaitingMe(host) == true)
             val conflict = host != null && !raw.demoMode && (!idle || pairing) && (
-                expected != null && !expected.hydratesTo(host) ||
+                expected != null && (expected.id != host.id || !raw.usesWorkspaceContract && !expected.hydratesTo(host)) ||
                     cacheOwners?.unknown(host.id) == true ||
                     !provisional && host.identified() && cacheOwners?.permits(host) == false ||
                     !host.accountId.isNullOrBlank() && !raw.identity?.account?.id.isNullOrBlank() &&
                         raw.identity.account.id != host.accountId ||
                     !host.tenantId.isNullOrBlank() && !raw.tenantId.isNullOrBlank() && raw.tenantId != host.tenantId)
-            val waiting = pairing && !terminated && (raw.identity == null || !raw.hasWorkspaceOwner() ||
+            val waiting = pairing && !terminated && (raw.identity == null && !raw.usesWorkspaceContract || !raw.hasWorkspaceOwner() ||
                 expected != null && prev.busy ||
                 prev.core.biometricLocked || prev.core.suspended || raw.biometricLocked || raw.suspended)
             val blocked = prev.workspaceBlocked || unexpected || conflict || waiting && expected == null && host == null ||
@@ -111,8 +146,9 @@ internal class WorkspaceSnapshot(
                 terminated -> raw.copy(online = false, identity = null, activeHost = null, tenantId = null,
                     offlineViewingCache = false, pendingDeepLink = "", pendingPairUri = "")
                 // Disconnect clears the store but Go keeps the *saved* active profile.
-                previous.hostId == null && raw.phase == "disconnected" && raw.identity == null &&
-                    !raw.offlineViewingCache -> raw.copy(activeHost = null)
+                idle && (previous.hostId == null || raw.usesWorkspaceContract) -> raw.copy(activeHost = null)
+                raw.usesWorkspaceContract && !raw.demoMode && !raw.hasWorkspaceOwner() ->
+                    raw.copy(identity = null, tenantId = null, offlineViewingCache = false, workspaceScope = null)
                 else -> raw
             }
             val sanitizedCoreErr = sanitizeCoreErrorMessage(core.transientError)
@@ -167,7 +203,7 @@ internal class WorkspaceSnapshot(
                     next = next.copy(settingsScope = safe)
                 }
         }
-        if (next.restricted || !next.core.hasWorkspaceOwner()) return next
+        if (next.restricted || next.core.biometricLocked || !next.core.hasWorkspaceOwner()) return next
         val readOnly = !next.core.demoMode && next.core.identity == null
         if (!readOnly) resp.data["library"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
