@@ -56,6 +56,7 @@ const ModelSwitchCheckupDot = lazy(() =>
 );
 
 interface Props {
+  accountId?: string;
   client: TeamHubClient;
   currentActorId?: string;
   externalOpenNonce?: number;
@@ -75,6 +76,7 @@ export function DirectAgentModelSwitch(props: Props) {
 }
 
 function RuntimeSettingsEntry({
+  accountId,
   client,
   externalOpenNonce = 0,
   modelSwitchLockScopeKey,
@@ -345,6 +347,7 @@ function RuntimeSettingsEntry({
       {open ? (
         <Suspense fallback={null}>
           <EditAgentRuntimeDialog
+            chatAccountId={accountId}
             client={client}
             registration={effectiveRegistration}
             tenantId={tenantId}

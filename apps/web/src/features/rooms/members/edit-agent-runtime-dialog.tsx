@@ -48,6 +48,7 @@ import { localModelsQueryOptions } from "@/features/local-models/local-models-qu
 import { magpieGatewayMessages } from "@/features/local-models/magpie-gateway.messages";
 import { AssistantFileLocationRow } from "@/features/storage-manager-lingerx/assistant-file-location-row";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type {
   TeamHubAgentReasoningEffort,
   TeamHubLocalRuntimeType,
@@ -66,6 +67,7 @@ import {
   runtimeLabels,
 } from "./agent-move-target";
 import { agentRuntimeMessages } from "./agent-runtime.messages";
+import { ModelSettingSelect } from "./model-setting-select";
 import { formatRuntimeModel } from "./runtime-model-label";
 import {
   ChoiceLabel,
@@ -96,6 +98,7 @@ export interface AgentRuntimeUpdateInput {
 
 export function EditAgentRuntimeDialog({
   busy = false,
+  chatAccountId,
   field = "runtime",
   client,
   error,
@@ -106,6 +109,7 @@ export function EditAgentRuntimeDialog({
   tenantId,
 }: {
   busy?: boolean;
+  chatAccountId?: string;
   client: Pick<TeamHubClient, "listTenantLocalComputers"> &
     Partial<Pick<TeamHubClient, "api">>;
   field?: AgentRuntimeField;
@@ -124,9 +128,15 @@ export function EditAgentRuntimeDialog({
     retry: false,
     refetchInterval: 5_000,
   });
-  const computerItems = Array.isArray(computers.data?.items)
-    ? computers.data.items
-    : undefined;
+  // Do not present a cached catalog after an explicit access denial.
+  const accessRevoked =
+    chatAccountId !== undefined &&
+    computers.error instanceof TeamHubError &&
+    [401, 403, 404].includes(computers.error.status);
+  const computerItems =
+    !accessRevoked && Array.isArray(computers.data?.items)
+      ? computers.data.items
+      : undefined;
   const selection = useAgentMoveTarget(registration, computerItems);
   const {
     computer,
@@ -291,7 +301,9 @@ export function EditAgentRuntimeDialog({
     ? localModels.data.models
     : [];
   const unavailableModelLabel =
-    (selection.runtimeType === "pi" && localModels.data?.available
+    (!accessRevoked &&
+    selection.runtimeType === "pi" &&
+    localModels.data?.available
       ? localModelEntries.find((item) =>
           sameLocalPiModel(item.model.pi_model, model),
         )?.model.name
@@ -440,57 +452,63 @@ export function EditAgentRuntimeDialog({
               </SelectItem>
             ))}
           </SettingSelect>
-          <SettingSelect
-            aria-label={t(agentRuntimeMessages.modelLabel)}
+          <ModelSettingSelect
+            scope={
+              chatAccountId && grant && localReady
+                ? [
+                    chatAccountId,
+                    tenantId,
+                    selection.computerId,
+                    grant.grant_id,
+                    runtimeType,
+                  ]
+                : undefined
+            }
             disabled={
               field === "reasoning" ||
+              accessRevoked ||
+              (chatAccountId !== undefined && noWritableGrant) ||
               (selection.modelOptions.length === 0 && !model)
             }
-            label={t(agentRuntimeMessages.model)}
             onValueChange={selection.selectModel}
-            placeholder={t(agentRuntimeMessages.noModels)}
-            popupClassName="runtime-model-select-popup"
             value={model}
-          >
-            {/* Until the computers load, the saved model is shown as it is;
-                only a loaded catalog that lacks it marks it unavailable. */}
-            {model && !modelIsAvailable ? (
-              <SelectItem disabled value={model}>
-                {loading
+            unavailableLabel={
+              model && !modelIsAvailable
+                ? loading
                   ? model
                   : t(agentRuntimeMessages.unavailableOption, {
                       name: unavailableModelLabel,
-                    })}
-              </SelectItem>
-            ) : null}
-            {groupedModelOptions.map(({ group, item }) => {
+                    })
+                : undefined
+            }
+            options={groupedModelOptions.map(({ group, item }) => {
               const localModel = localPiModels?.get(
                 normalizeLocalPiModel(item.id),
               );
               const formatted = formatRuntimeModel(item, t);
-              return (
-                <SelectItem
-                  group={group}
-                  key={item.id}
-                  triggerLabel={
-                    <RuntimeModelTriggerLabel
-                      formatted={formatted}
-                      localModel={localModel}
-                      showStandardEngine={showStandardEngine}
-                    />
-                  }
-                  value={item.id}
-                >
+              return {
+                group,
+                name: localModel?.display_name || formatted.name,
+                label: item.label,
+                value: item.id,
+                triggerLabel: (
+                  <RuntimeModelTriggerLabel
+                    formatted={formatted}
+                    localModel={localModel}
+                    showStandardEngine={showStandardEngine}
+                  />
+                ),
+                children: (
                   <RuntimeModelOption
                     formatted={formatted}
                     localModel={localModel}
                     selected={item.id === model}
                     showStandardEngine={showStandardEngine}
                   />
-                </SelectItem>
-              );
+                ),
+              };
             })}
-          </SettingSelect>
+          />
           {selection.runtimeType === "pi" &&
           selection.computerId &&
           !loading &&

@@ -1487,6 +1487,7 @@ export function RoomChatComposerSection({
               {directAgentRegistration ? (
                 <Suspense fallback={null}>
                   <DirectAgentModelSwitch
+                    accountId={draftScope.accountId}
                     client={client}
                     currentActorId={currentActorId}
                     externalOpenNonce={modelSwitcherOpenNonce}

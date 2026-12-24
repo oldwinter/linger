@@ -58,6 +58,39 @@ describe("Direct Agent runtime settings", () => {
     renderSwitch({ currentActorId: "someone-else" });
     expect(screen.queryByRole("button")).toBeNull();
   });
+  it("keeps pinning and reselecting the current model local until another choice is confirmed", async () => {
+    const updateTenantAgent = vi.fn(() => ({
+      ...localAgent(),
+      configuration_revision: 5,
+    }));
+    renderSwitch({
+      updateTenantAgent,
+      accountId: "demo-owner",
+      roomId: "demo-room",
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: /5\.4 Sol · Thinking/ }),
+    );
+    const model = await screen.findByRole("combobox", { name: "Agent model" });
+    await waitFor(() => expect(model).toHaveTextContent("5.4 Sol"));
+    fireEvent.click(model);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Pin 5.4 Luna to favorites" }),
+    );
+    fireEvent.click(screen.getByRole("option", { name: /5\.4 Sol/ }));
+    expect(
+      screen.getByRole("combobox", { name: "Agent thinking depth" }),
+    ).toHaveTextContent("Medium");
+    expect(updateTenantAgent).not.toHaveBeenCalled();
+    fireEvent.click(model);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Unpin 5.4 Luna" }),
+    );
+    fireEvent.click(screen.getByRole("option", { name: /5\.4 Luna/ }));
+    expect(updateTenantAgent).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Save Runtime" }));
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+  });
   it("keeps one summary entry and saves only after confirming the full dialog", async () => {
     const updateTenantAgent = vi.fn(({ body }: { body: unknown }) => ({
       ...localAgent(),
@@ -1369,6 +1402,7 @@ describe("Direct Agent runtime settings", () => {
 });
 
 function renderSwitch({
+  accountId,
   busy = false,
   currentActorId = "actor-jenny",
   modelSwitchLockScopeKey,
@@ -1376,6 +1410,7 @@ function renderSwitch({
   roomId,
   updateTenantAgent = vi.fn(),
 }: {
+  accountId?: string;
   busy?: boolean;
   currentActorId?: string;
   modelSwitchLockScopeKey?: string;
@@ -1416,6 +1451,7 @@ function renderSwitch({
         }
       >
         <DirectAgentModelSwitch
+          accountId={accountId}
           busy={busy}
           client={runtime.client}
           currentActorId={currentActorId}
