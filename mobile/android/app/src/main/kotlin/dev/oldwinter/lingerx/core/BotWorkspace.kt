@@ -120,11 +120,11 @@ internal fun CoreScopeDto.hasWorkspaceOwner(): Boolean {
 }
 
 internal fun LingerUiState.canUseBotOperations(): Boolean =
-    nativeCoreActive && !busy && !workspaceBlocked && !core.biometricLocked && (core.demoMode ||
+    nativeCoreActive && !busy && !restricted && !core.biometricLocked && (core.demoMode ||
         core.identity != null && core.hasWorkspaceOwner() && core.isConnected && core.online)
 
 internal fun LingerUiState.canWriteRoom(id: String): Boolean {
-    if (busy || workspaceBlocked || core.biometricLocked) return false
+    if (busy || restricted || core.biometricLocked) return false
     if (!core.demoMode && (!nativeCoreActive || core.identity == null || !core.hasWorkspaceOwner())) return false
     val room = roomForAccess(id) ?: return false
     if (room.kind == "thread" && room.parentRoomId != null) {
@@ -152,7 +152,7 @@ private fun String.eventTime(): Long = parseDecisionInstant(this)?.toEpochMilli(
 internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
     val key = identityKey()
     val tenant = key.tenantId ?: return BotWorkspace()
-    if (workspaceBlocked || core.biometricLocked || !core.hasWorkspaceOwner() || !key.demoMode && !key.nativeCoreActive) return BotWorkspace()
+    if (restricted || core.biometricLocked || !core.hasWorkspaceOwner() || !key.demoMode && !key.nativeCoreActive) return BotWorkspace()
     val readOnly = !core.demoMode && core.identity == null
 
     val rooms = roomsScope.rooms.filter {

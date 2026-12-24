@@ -92,6 +92,8 @@ import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.botWorkspace
 import dev.oldwinter.lingerx.core.canWriteRoom
+import dev.oldwinter.lingerx.core.restricted
+import dev.oldwinter.lingerx.ui.screens.AccountCheck
 import dev.oldwinter.lingerx.core.roomForAccess
 import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.ui.screens.BotHome
@@ -212,7 +214,7 @@ class MainActivity : FragmentActivity() {
             val state by viewModel.uiState.collectAsState()
             val voiceState by viewModel.voiceController.state.collectAsState()
             val isDark = state.resolveDarkTheme(osDark)
-            val isConnectCamera = !state.core.biometricLocked && state.route is AppRoute.Connect
+            val isConnectCamera = !state.core.biometricLocked && !state.restricted && state.route is AppRoute.Connect
 
             LaunchedEffect(osDark) {
                 // Never fall into demo on cold start (#620): an unpaired device
@@ -242,8 +244,8 @@ class MainActivity : FragmentActivity() {
                 is AppRoute.Connect -> state.connectReturnRoute != null || state.core.isConnected
                 else -> true
             }
-            BackHandler(enabled = interceptBack && !state.core.biometricLocked) {
-                viewModel.navigateBack()
+            BackHandler(enabled = (interceptBack || state.restricted) && !state.core.biometricLocked) {
+                if (state.restricted) viewModel.returnToOriginalAccount(state) else viewModel.navigateBack()
             }
 
             LocalizedContextProvider(languagePref = state.core.prefs.language) {
@@ -304,6 +306,10 @@ class MainActivity : FragmentActivity() {
                                 },
                             )
                         }
+                        return@TownTheme
+                    }
+                    if (state.restricted) {
+                        AccountCheck(state) { viewModel.returnToOriginalAccount(state) }
                         return@TownTheme
                     }
                     val showNavRail = adaptive.useNavRail &&

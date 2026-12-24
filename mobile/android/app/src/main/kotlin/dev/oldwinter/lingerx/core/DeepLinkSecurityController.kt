@@ -503,12 +503,34 @@ class DeepLinkSecurityController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) {
-    @Volatile
-    private var stashedDeepLink: String? = null
+    private data class Pending(val uri: String, val host: HostProfileDto?)
+    private val pending = java.util.concurrent.atomic.AtomicReference<Pending?>()
+    private val generation = java.util.concurrent.atomic.AtomicLong()
     private val dispatching = AtomicBoolean(false)
 
     internal val pendingDeepLink: String?
-        get() = stashedDeepLink
+        get() = pending.get()?.uri
+
+    internal fun revoke(clearQueued: Boolean = true) {
+        generation.incrementAndGet()
+        if (clearQueued) pending.set(null)
+        cancelPendingPair()
+    }
+
+    private fun defer(link: String, state: LingerUiState) {
+        if (!state.restricted && PairUriPreviewParser.isAcceptableDeepLink(link)) {
+            pending.set(Pending(link, state.core.activeHost ?: state.settingsScope.activeHost))
+        }
+    }
+
+    private fun ready(state: LingerUiState, link: String) = state.nativeCoreActive &&
+        !state.restricted && !state.busy && !state.core.biometricLocked && !state.core.suspended &&
+        (DeepLinkRoutes.resolve(link) is DeepLinkDestination.Pair || state.canUseBotOperations())
+
+    private fun current(ticket: Long, origin: LingerUiState, link: String): Boolean {
+        val now = currentState()
+        return ticket == generation.get() && ready(now, link) && origin.identityKey() == now.identityKey()
+    }
 
     fun isBiometricLockActive(state: LingerUiState = currentState()): Boolean =
         state.core.biometricLocked
@@ -517,10 +539,8 @@ class DeepLinkSecurityController(
         val link = rawUri.trim()
         if (link.isEmpty()) return
         val state = currentState()
-        if (!state.nativeCoreActive || isBiometricLockActive(state)) {
-            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
-                stashedDeepLink = link
-            }
+        if (!ready(state, link)) {
+            defer(link, state)
             return
         }
         offerDeepLink(link)
@@ -532,18 +552,28 @@ class DeepLinkSecurityController(
      */
     fun flushPendingIfReady() {
         val state = currentState()
-        if (!state.nativeCoreActive || isBiometricLockActive(state)) return
-        val queued = stashedDeepLink
-        if (!queued.isNullOrBlank()) {
-            stashedDeepLink = null
-            offerDeepLink(queued)
+        if (state.restricted) {
+            if (state.workspaceBlocked) pending.set(null)
+            return
+        }
+        if (!state.nativeCoreActive || isBiometricLockActive(state) || state.busy || state.core.suspended || dispatching.get()) return
+        val queued = pending.get()
+        if (queued != null) {
+            if (queued.host == null && state.settingsScope.activeHost != null && !ready(state, queued.uri)) {
+                pending.compareAndSet(queued, queued.copy(host = state.settingsScope.activeHost))
+                return
+            }
+            if (!ready(state, queued.uri) || !pending.compareAndSet(queued, null)) return
+            if (queued.host == null || queued.host.hydratesTo(state.core.activeHost ?: state.settingsScope.activeHost)) {
+                offerDeepLink(queued.uri)
+            }
             return
         }
         if (state.core.pendingPairUri.isNotBlank()) {
             consumeCorePendingPairUri()
             return
         }
-        if (state.core.pendingDeepLink.isNotBlank()) {
+        if (state.core.pendingDeepLink.isNotBlank() && ready(state, state.core.pendingDeepLink)) {
             consumeCorePendingDeepLink()
         }
     }
@@ -555,10 +585,9 @@ class DeepLinkSecurityController(
         val link = rawUri.trim()
         if (link.isEmpty()) return false
         val state = currentState()
+        if (state.restricted) return false
         if (isBiometricLockActive(state)) {
-            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
-                stashedDeepLink = link
-            }
+            defer(link, state)
             return false
         }
         val preview = PairUriPreviewParser.parse(link)
@@ -575,7 +604,7 @@ class DeepLinkSecurityController(
      */
     fun confirmPendingPair() {
         val state = currentState()
-        if (isBiometricLockActive(state)) return
+        if (isBiometricLockActive(state) || state.restricted || state.core.suspended) return
         val pending = state.pendingPairConfirmation ?: return
         updateState { it.copy(pendingPairConfirmation = null) }
         onConfirmPairUri(pending.rawUri, pending.isRelayUri)
@@ -590,10 +619,8 @@ class DeepLinkSecurityController(
 
     private fun offerDeepLink(link: String) {
         val state = currentState()
-        if (!state.nativeCoreActive || isBiometricLockActive(state)) {
-            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
-                stashedDeepLink = link
-            }
+        if (!ready(state, link)) {
+            defer(link, state)
             return
         }
         val resolved = DeepLinkRoutes.resolve(link)
@@ -605,10 +632,13 @@ class DeepLinkSecurityController(
         } else {
             null
         }
+        val ticket = generation.get()
+        if (!dispatching.compareAndSet(false, true)) return defer(link, state)
         scope.launch(ioDispatcher) {
-            dispatching.set(true)
             try {
+                if (!current(ticket, state, link)) return@launch
                 val opened = dispatch("lifecycle.openUrl", buildJsonObject { put("url", link) })
+                if (!current(ticket, state, link)) return@launch
                 if (!opened.ok) {
                     refreshScopes(listOf("core"))
                     val msg = sanitizeCoreErrorMessage(opened.message)
@@ -622,12 +652,7 @@ class DeepLinkSecurityController(
                     dispatch("lifecycle.consumePendingPairUri", null)
                     val preview = localPairPreview ?: PairUriPreviewParser.parse(link)
                     withContext(mainDispatcher) {
-                        if (isBiometricLockActive(currentState())) {
-                            if (preview != null) {
-                                stashedDeepLink = link
-                            }
-                            return@withContext
-                        }
+                        if (!current(ticket, state, link)) return@withContext
                         if (preview == null) {
                             onBannerError(strings(R.string.connect_pair_link_invalid))
                             return@withContext
@@ -642,12 +667,7 @@ class DeepLinkSecurityController(
                     ?.let { (it as? JsonPrimitive)?.contentOrNull }
                 if (uri.isNullOrBlank()) return@launch
                 withContext(mainDispatcher) {
-                    if (isBiometricLockActive(currentState())) {
-                        if (PairUriPreviewParser.isAcceptableDeepLink(uri)) {
-                            stashedDeepLink = uri
-                        }
-                        return@withContext
-                    }
+                    if (!current(ticket, state, uri)) return@withContext
                     if (DeepLinkRoutes.resolve(uri) is DeepLinkDestination.Pair) {
                         requestPairConfirmation(uri)
                     } else {
@@ -656,23 +676,26 @@ class DeepLinkSecurityController(
                 }
             } finally {
                 dispatching.set(false)
+                if (pending.get() != null) flushPendingIfReady()
             }
         }
     }
 
     private fun consumeCorePendingPairUri() {
         val state = currentState()
+        val ticket = generation.get()
         if (!state.nativeCoreActive || isBiometricLockActive(state) || !dispatching.compareAndSet(false, true)) {
             return
         }
         scope.launch(ioDispatcher) {
             try {
+                if (!current(ticket, state, state.core.pendingPairUri)) return@launch
                 val consumed = dispatch("lifecycle.consumePendingPairUri", null)
                 val uri = (consumed.data as? JsonObject)?.get("uri")
                     ?.let { (it as? JsonPrimitive)?.contentOrNull }
                 if (!uri.isNullOrBlank()) {
                     withContext(mainDispatcher) {
-                        requestPairConfirmation(uri)
+                        if (current(ticket, state, uri)) requestPairConfirmation(uri)
                     }
                 }
             } finally {
@@ -683,23 +706,20 @@ class DeepLinkSecurityController(
 
     private fun consumeCorePendingDeepLink() {
         val state = currentState()
+        val ticket = generation.get()
         if (!state.nativeCoreActive || isBiometricLockActive(state) || !dispatching.compareAndSet(false, true)) {
             return
         }
         scope.launch(ioDispatcher) {
             try {
+                if (!current(ticket, state, state.core.pendingDeepLink)) return@launch
                 val consumed = dispatch("lifecycle.consumePendingDeepLink", null)
                 val uri = (consumed.data as? JsonObject)?.get("uri")
                     ?.let { (it as? JsonPrimitive)?.contentOrNull }
                 if (!uri.isNullOrBlank()) {
                     refreshScopes(listOf("core", "rooms", "live"))
                     withContext(mainDispatcher) {
-                        if (isBiometricLockActive(currentState())) {
-                            if (PairUriPreviewParser.isAcceptableDeepLink(uri)) {
-                                stashedDeepLink = uri
-                            }
-                            return@withContext
-                        }
+                        if (!current(ticket, state, uri)) return@withContext
                         if (DeepLinkRoutes.resolve(uri) is DeepLinkDestination.Pair) {
                             requestPairConfirmation(uri)
                         } else {

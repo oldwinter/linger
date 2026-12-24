@@ -20,16 +20,38 @@ internal fun HostProfileDto.sameProfile(other: HostProfileDto?) = other != null 
 internal fun HostProfileDto.identified() =
     id.isNotBlank() && !tenantId.isNullOrBlank() && !accountId.isNullOrBlank()
 
+internal fun HostProfileDto.hydratesTo(other: HostProfileDto?) = other != null && id.isNotBlank() && id == other.id &&
+    (tenantId.isNullOrBlank() || tenantId == other.tenantId) &&
+    (accountId.isNullOrBlank() || accountId == other.accountId)
+
+internal val LingerUiState.restricted get() = workspaceBlocked || verifyingHost != null
+
+internal fun LingerUiState.sameVisitAfterHydration(next: LingerUiState): Boolean {
+    if (next.route !== route || next.restricted || next.core.biometricLocked) return false
+    val before = identityKey()
+    val after = next.identityKey()
+    if (before.hostId == null && after.hostId != null) {
+        val saved = settingsScope.activeHost ?: return false
+        return saved.identified() && saved.sameProfile(next.core.activeHost) &&
+            after.accountId == saved.accountId && after.tenantId == saved.tenantId
+    }
+    return before == after || before.actorId == null && before.copy(actorId = after.actorId) == after &&
+        (cachedActorId == null || cachedActorId == after.actorId)
+}
+
 // A duplicate mapping or an absent target must not route a notification to
 // whichever host happens to be connected when authentication finishes.
 internal data class PushDestination(val host: HostProfileDto, val roomId: String?) {
+    fun alreadyConnecting(state: LingerUiState) = host.sameProfile(state.core.activeHost) &&
+        state.core.phase in setOf("connected", "connecting", "reconnecting") && !state.restricted && !state.core.biometricLocked
+
     fun ready(state: LingerUiState) = state.canUseBotOperations() && !state.core.demoMode &&
         host.sameProfile(state.core.activeHost) && host.accountId == state.identityKey().accountId &&
         host.tenantId == state.identityKey().tenantId
 
     companion object {
         fun resolve(payload: String, state: LingerUiState): PushDestination? {
-            if (!state.nativeCoreActive || state.core.demoMode || state.core.biometricLocked || state.busy) return null
+            if (!state.nativeCoreActive || state.core.demoMode || state.core.biometricLocked || state.busy || state.restricted) return null
             val top = runCatching { CoreBridgeJson.parseToJsonElement(payload) as? JsonObject }.getOrNull() ?: return null
             val data = (top["data"] as? JsonObject)?.also {
                 if (listOf("kind", "host_id", "room_id", "decision_id", "event_id").any(top::containsKey)) return null

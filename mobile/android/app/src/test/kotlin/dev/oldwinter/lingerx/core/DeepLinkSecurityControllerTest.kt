@@ -36,10 +36,79 @@ class DeepLinkSecurityControllerTest {
         primaryUrl = "https://192.168.1.10:48210",
     )
 
+    private val connected = CoreScopeDto(phase = "connected", tenantId = "t",
+        activeHost = existingHost.copy(accountId = "a", tenantId = "t"),
+        identity = CurrentIdentityDto(listOf(ActorDto("me", "t", "human")), AccountRefDto("a")))
+
     private fun expectedGroupedSha256(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val hex = digest.take(8).joinToString("") { b -> "%02X".format(b.toInt() and 0xFF) }
         return "${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}"
+    }
+
+    @Test fun coldOrUnlockRouteMustWaitForTheSelectedAccountAndOnlyRunOnce() {
+        val target = "lingerx://room/second_page"
+        val host = existingHost.copy(accountId = "a", tenantId = "t")
+        val h = Harness(LingerUiState(settingsScope = SettingsScopeDto(hosts = listOf(host), activeHost = host)))
+        h.controller.handleDeepLink(target)
+        h.state = h.state.copy(nativeCoreActive = true)
+        h.controller.flushPendingIfReady()
+        assertEquals(target, h.controller.pendingDeepLink)
+        h.state = h.state.copy(core = CoreScopeDto(activeHost = host, phase = "connected", sseState = "connected"))
+        h.controller.flushPendingIfReady()
+        assertTrue(h.dispatched.isEmpty())
+        h.state = h.state.copy(core = h.state.core.copy(identity = CurrentIdentityDto(
+            listOf(ActorDto("me", "t", "human")), AccountRefDto("a")), tenantId = "t"))
+        repeat(2) { h.controller.flushPendingIfReady() }
+        assertEquals(listOf(target), h.routedLinks)
+        assertNull(h.controller.pendingDeepLink)
+    }
+
+    @Test fun quarantineNeverDispatchesOrReplaysARoomLink() {
+        val h = Harness(LingerUiState(nativeCoreActive = true, workspaceBlocked = true))
+        h.controller.handleDeepLink("lingerx://room/secret")
+        h.state = h.state.copy(workspaceBlocked = false)
+        h.controller.flushPendingIfReady()
+        assertTrue(h.dispatched.isEmpty())
+        assertNull(h.controller.pendingDeepLink)
+    }
+
+    @Test fun waitingRoomLinkNeverCrossesProfilesOrSurvivesRevocation() {
+        val target = "lingerx://room/shared"
+        val boot = LingerUiState(nativeCoreActive = true, settingsScope = SettingsScopeDto(activeHost = connected.activeHost))
+        for (cancel in listOf(false, true)) {
+            val h = Harness(boot)
+            h.controller.handleDeepLink(target)
+            assertEquals(target, h.controller.pendingDeepLink)
+            if (cancel) h.controller.revoke()
+            h.state = boot.copy(core = if (cancel) connected else connected.copy(
+                activeHost = connected.activeHost!!.copy(id = "different")))
+            h.controller.flushPendingIfReady()
+            assertNull(h.controller.pendingDeepLink)
+            assertTrue(h.routedLinks.isEmpty())
+            assertTrue(h.dispatched.isEmpty())
+        }
+    }
+
+    @Test fun unlockWaitsForNativeAcknowledgmentAndANewerLockAlwaysWins() {
+        for (mode in listOf("ok", "failed", "relocked")) {
+            var screen = LingerUiState(nativeCoreActive = true, core = connected.copy(biometricLocked = true))
+            var generation = 1L
+            var resumed = false
+            val settings = SettingsController(scope = CoroutineScope(Dispatchers.Unconfined),
+                currentState = { screen }, updateState = { screen = it(screen) },
+                refresh = {}, showMessage = { _, _ -> }, strings = { "" }, onHostSwitched = {}, onSignedOut = {},
+                onBiometricUnlocked = { resumed = true }, hostGeneration = { generation },
+                dispatch = { type, _ ->
+                    assertEquals("lifecycle.setBiometricLocked", type)
+                    assertTrue(screen.core.biometricLocked && !resumed)
+                    if (mode == "relocked") generation++
+                    ActionResponseDto(ok = mode != "failed")
+                }, ioDispatcher = Dispatchers.Unconfined)
+            settings.reportBiometricLocked(false)
+            assertEquals(mode == "ok", resumed)
+            assertEquals(mode != "ok", screen.core.biometricLocked)
+        }
     }
 
     private fun lanPairUri(
@@ -387,9 +456,7 @@ class DeepLinkSecurityControllerTest {
         val h = Harness(
             LingerUiState(
                 nativeCoreActive = true,
-                core = CoreScopeDto(
-                    phase = "connected",
-                    activeHost = existingHost,
+                core = connected.copy(
                     biometricLocked = true,
                     prefs = AppPreferencesDto(biometricLock = true),
                 ),
@@ -497,7 +564,7 @@ class DeepLinkSecurityControllerTest {
         val h = Harness(
             LingerUiState(
                 nativeCoreActive = true,
-                core = CoreScopeDto(phase = "connected", activeHost = existingHost),
+                core = connected,
             ),
         )
 

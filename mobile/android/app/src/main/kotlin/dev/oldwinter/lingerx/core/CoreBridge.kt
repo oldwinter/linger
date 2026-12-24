@@ -27,7 +27,9 @@ object CoreBridge {
     @Volatile
     private var started: Boolean = false
 
-    fun start(config: StartConfigDto, hostBridge: HostBridge): Result<Unit> {
+    @Volatile private var currentState: (() -> LingerUiState)? = null
+
+    fun start(config: StartConfigDto, hostBridge: HostBridge, state: () -> LingerUiState): Result<Unit> {
         if (!isNativeAvailable) {
             return Result.failure(IllegalStateException("Native liblingercore is not bundled"))
         }
@@ -38,11 +40,15 @@ object CoreBridge {
             val parsed = runCatching { CoreBridgeJson.decodeFromString<ActionResponseDto>(raw) }.getOrNull()
             return Result.failure(IllegalStateException(parsed?.message ?: raw))
         }
+        currentState = state
         started = true
         return Result.success(Unit)
     }
 
     fun dispatch(type: String, payload: JsonElement? = null, id: String? = null): ActionResponseDto {
+        if (currentState?.invoke()?.allowsNativeAction(type) == false) {
+            return ActionResponseDto(ok = false, id = id, code = "STALE_SCOPE")
+        }
         if (!isNativeAvailable || !started) {
             return ActionResponseDto(
                 ok = false,
@@ -70,6 +76,10 @@ object CoreBridge {
         runId: String? = null,
         sinceRev: Long = 0L,
     ): SnapshotResponseDto {
+        if (currentState?.invoke()?.let { it.restricted || it.busy || it.core.biometricLocked } == true &&
+            (scopes.isEmpty() || scopes.any { it != "core" && it != "settings" } || roomId != null || runId != null)) {
+            return SnapshotResponseDto(ok = false, code = "STALE_SCOPE")
+        }
         if (!isNativeAvailable || !started) {
             return SnapshotResponseDto(
                 ok = false,
@@ -98,6 +108,7 @@ object CoreBridge {
     fun stop(): Int {
         if (!isNativeAvailable || !started) return 0
         started = false
+        currentState = null
         return nativeStop()
     }
 
@@ -105,4 +116,15 @@ object CoreBridge {
     private external fun nativeDispatch(actionJson: ByteArray): ByteArray?
     private external fun nativeSnapshot(scopeJson: ByteArray): ByteArray?
     private external fun nativeStop(): Int
+}
+
+// Every controller, including background refreshes outside the main view
+// model, passes this boundary. Only lifecycle, teardown and the actual
+// authentication request may run before the owner has been established.
+internal fun LingerUiState.allowsNativeAction(type: String): Boolean = when (type) {
+    "host.disconnect", "voice.endSession", "lifecycle.setSuspended", "lifecycle.setBiometricLocked" -> true
+    "prefs.setBiometric" -> !restricted
+    "pair.withPin", "pair.withUri", "pair.withRelayUri", "auth.loginDirect", "host.connect", "demo.enable" ->
+        !restricted && !core.biometricLocked && !core.suspended
+    else -> !restricted && !busy && !core.biometricLocked
 }

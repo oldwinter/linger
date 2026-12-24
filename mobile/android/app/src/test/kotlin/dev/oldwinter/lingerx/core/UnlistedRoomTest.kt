@@ -42,6 +42,46 @@ class UnlistedRoomTest {
         }
     }
 
+    @Test fun minimizedCallRemainsBoundToItsOwnRoomWhenBrowsingAnotherTab() {
+        val grant = checkNotNull(state.inspectAccess(chat, RoomInspectDto(room.id, room)))
+        val minimized = MinimizedVoiceCall(room.id, "Room", "bot", "Bot", chat)
+        val browsing = state.copy(route = AppRoute.Main(), roomAccess = grant, minimizedVoice = minimized,
+            activeVoiceSession = VoicePreparedSessionDto(allowed = true, sessionId = "live", roomId = room.id))
+        assertTrue(browsing.canWriteRoom(room.id))
+        assertFalse(browsing.copy(activeVoiceSession = null).canWriteRoom(room.id))
+        assertFalse(browsing.copy(minimizedVoice = null).canWriteRoom(room.id))
+        assertFalse(browsing.copy(minimizedVoice = minimized.copy(returnChat = chat.copy())).canWriteRoom(room.id))
+    }
+
+    @Test fun revalidateOnceOnIdentityReturnAndDoNotGrantWritesFromHistoryAlone() {
+        val visit = merge(state.copy(roomAccess = state.inspectAccess(chat, RoomInspectDto(room.id, room))))
+        val offline = visit.withWorkspaceCore(core.copy(identity = null, phase = "reconnecting"))
+        val data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(core),
+            "rooms" to CoreBridgeJson.encodeToJsonElement(state.roomsScope))
+        val snapshot = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 8, data = data), offline.identityKey())
+        val restored = checkNotNull(snapshot.merge(offline))
+        assertSame(chat, offline.revalidationTarget(restored))
+        assertEquals(detail.messages, restored.activeRoomDetail?.messages)
+        assertFalse(restored.canWriteRoom(room.id))
+        assertNull(restored.revalidationTarget(restored))
+        assertNull(offline.revalidationTarget(restored.copy(route = chat.copy())))
+        assertNull(offline.revalidationTarget(restored.copy(core = core.copy(activeHost = host.copy(id = "away")))))
+        assertNull(offline.revalidationTarget(restored.copy(core = core.copy(biometricLocked = true))))
+        assertNull(offline.revalidationTarget(restored.copy(roomsScope = RoomsScopeDto(rooms = listOf(room)))))
+    }
+
+    @Test fun participationNeedsTheCurrentVisitIncludingRejoinOfALeftUnlistedRoom() {
+        for (status in listOf(RoomParticipation.LEFT, RoomParticipation.JOINED)) {
+            val target = room.copy(participation = status)
+            val inspected = state.copy(roomAccess = state.inspectAccess(chat, RoomInspectDto(room.id, target)))
+            assertEquals(target, inspected.participationRoom(room.id))
+            assertEquals(status == RoomParticipation.JOINED, inspected.canWriteRoom(room.id))
+            assertNull(inspected.copy(route = chat.copy()).participationRoom(room.id))
+            assertNull(inspected.copy(workspaceBlocked = true).participationRoom(room.id))
+            assertNull(inspected.copy(core = core.copy(identity = null)).participationRoom(room.id))
+        }
+    }
+
     @Test fun aBareIdAndConflictingInspectResponsesCannotGrantAccess() {
         assertNull(merge(state).activeRoomDetail)
         assertFalse(state.canWriteRoom(room.id))

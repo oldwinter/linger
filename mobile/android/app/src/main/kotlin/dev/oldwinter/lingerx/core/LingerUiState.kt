@@ -90,6 +90,7 @@ data class LingerUiState(
     // Unannounced native owner changes remain quarantined until an explicit disconnect.
     internal val workspaceBlocked: Boolean = false,
     internal val conflictingHost: HostProfileDto? = null,
+    internal val verifyingHost: HostProfileDto? = null,
     val core: CoreScopeDto = CoreScopeDto(),
     val discovered: List<DiscoveredHostDto> = emptyList(),
     val roomsScope: RoomsScopeDto = RoomsScopeDto(),

@@ -61,6 +61,43 @@ class BotRoutesInstrumentation : Instrumentation() {
             await("offline core") { vm.uiState.value.nativeCoreActive }
             val initial = vm.uiState.value
             check(initial.core.demoMode || (initial.core.activeHost == null && initial.settingsScope.hosts.isEmpty()))
+            if (scenario == "discovery") {
+                check(!initial.core.demoMode && initial.route == AppRoute.Connect)
+                val found = DiscoveredHostDto(name = "Studio Computer", host = "studio.invalid", hostId = "studio", pairingOpen = true)
+                val data = mapOf("discovered" to CoreBridgeJson.encodeToJsonElement(listOf(found)))
+                fun event(state: LingerUiState): LingerUiState {
+                    val scopes = state.metadataScopes(listOf("discovered"))
+                    check(("discovered" in scopes) == !state.restricted)
+                    return checkNotNull(WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 99,
+                        data = data.filterKeys { it in scopes }), state.identityKey()).merge(state))
+                }
+                val first = event(initial)
+                publish(first)
+                visible(found.name)
+                val hidden = event(first.copy(workspaceBlocked = true))
+                publish(hidden)
+                visible(targetContext.getString(R.string.bot_hidden_title))
+                check(hidden.discovered.isEmpty() && node(found.name) == null)
+                tap(targetContext.getString(R.string.bot_original_account))
+                await("return to discovery") { !vm.uiState.value.restricted && vm.uiState.value.route == AppRoute.Connect }
+                publish(event(vm.uiState.value.copy(lastRev = 98)))
+                visible(found.name)
+                return@runCatching
+            }
+            if (scenario == "pairStore") {
+                // External Go schema fixtures live only in the disposable test
+                // APK sandbox. Never inspect the app's actual cache directory.
+                val fixtures = java.io.File(targetContext.cacheDir, "synthetic-pair-fixtures")
+                for (name in listOf("empty", "messages", "rooms", "search_fts", "outbox_queue", "helper_recovered_drafts", "invalid")) {
+                    val db = java.io.File(fixtures, "$name.sqlite")
+                    val original = db.readBytes()
+                    val accepted = emptyPairStore(db)
+                    check(accepted == (name == "empty")) { "$name returned $accepted" }
+                    check(db.exists() && db.readBytes().contentEquals(original))
+                    sendStatus(1, Bundle().apply { putString(REPORT_KEY_STREAMRESULT, "$name empty=$accepted unchanged\n") })
+                }
+                return@runCatching
+            }
             if (cold != null) {
                 check(VoicePackPrefs.readPendingResume(targetContext) == cold)
                 check(initial.activeVoiceSession == null && initial.minimizedVoice == null)
@@ -77,9 +114,10 @@ class BotRoutesInstrumentation : Instrumentation() {
                 "cache" -> checkCachedReading()
                 "thread", "unknown" -> checkUnlistedRoom()
                 "blockedDemo", "original" -> checkReturnFromBlocked()
-                "sse", "darkSse", "install", "offlineNew", "rejoin", "switch" -> checkReview()
+                "sse", "darkSse", "install", "offlineNew", "rejoin", "switch", "darkSwitch", "waiting", "relay" -> checkReview()
                 "blocked" -> checkBlockedCall()
                 "lockedVoice" -> checkLockedVoice()
+                "voicePair" -> checkVoicePairCancellation()
                 "lock" -> checkLock()
                 "create" -> checkCreateAndReturn()
                 "helpers" -> checkMoreHelpers()
@@ -98,6 +136,10 @@ class BotRoutesInstrumentation : Instrumentation() {
                     await("returned to Feed") { vm.uiState.value.route == AppRoute.Main(RootTab.FEED) }
                 }
                 "light" -> checkLightLock()
+                "systemTheme" -> {
+                    runOnMainSync { vm.setThemePreference("system") }
+                    awaitTheme("system", 600L)
+                }
                 "voice" -> checkVoiceReturn()
                 "preparing" -> checkPendingVoiceExit()
                 "feedback" -> checkFeedback()
@@ -292,7 +334,7 @@ class BotRoutesInstrumentation : Instrumentation() {
             android.content.pm.PackageManager.PERMISSION_DENIED)
         val host = HostProfileDto("studio", "Studio Mac", tenantId = "local", accountId = "sample")
         val core = CoreScopeDto(activeHost = host, tenantId = "local", phase = "connected",
-            prefs = AppPreferencesDto(theme = if (scenario == "darkSse") "dark" else "light"),
+            prefs = AppPreferencesDto(theme = if (scenario in listOf("darkSse", "darkSwitch", "relay")) "dark" else "light"),
             identity = CurrentIdentityDto(listOf(ActorDto("alex", "local", "human")), AccountRefDto("sample")))
         val peer = ActorRefDto("scout", "local", "agent", "Scout")
         val room = RoomListItemDto(id = "travel", tenantId = "local", kind = "direct",
@@ -356,13 +398,40 @@ class BotRoutesInstrumentation : Instrumentation() {
                 shot("offlineResult")
                 check(node("New room") == null && message?.message == targetContext.getString(R.string.bot_create_offline))
             }
-            "switch" -> {
+            "waiting", "relay" -> {
+                val relay = scenario == "relay"
+                val ledger = mutableMapOf<String, String>()
+                val owners = HostCacheOwners(ledger::get) { key, value -> ledger[key] = value; true }
+                check(owners.accepts(core))
+                val interim = core.copy(activeHost = host.copy(accountId = null, tenantId = if (relay) null else "local"),
+                    identity = null, phase = if (relay) "connecting" else "connected",
+                    relayPendingCode = if (relay) "123456" else "")
+                val start = LingerUiState(nativeCoreActive = true, route = if (relay) AppRoute.Connect else AppRoute.Main())
+                fun merge(previous: LingerUiState, raw: CoreScopeDto, rev: Long) = checkNotNull(WorkspaceSnapshot(
+                    SnapshotResponseDto(ok = true, rev = rev, data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(raw),
+                        "rooms" to CoreBridgeJson.encodeToJsonElement(online.roomsScope))),
+                    previous.identityKey(), cacheOwners = owners).merge(previous))
+                val pending = merge(start, interim, 3)
+                publish(pending)
+                shot(if (relay) "relay" else "waiting")
+                check(pending.verifyingHost != null && !pending.workspaceBlocked && pending.roomsScope.rooms.isEmpty())
+                check(!pending.canWriteRoom(room.id) && !pending.canUseBotOperations())
+                visible(targetContext.getString(if (relay) R.string.connect_relay_verify_title else R.string.bot_verifying_title))
+                val confirmed = merge(pending, core, 4)
+                check(!confirmed.restricted && confirmed.canWriteRoom(room.id))
+                publish(confirmed)
+                visible("Feed")
+                tap("Sessions")
+                visible("Weekend plans")
+                shot(if (relay) "relayReady" else "waitingReady")
+            }
+            "switch", "darkSwitch" -> {
                 val directory = LibraryScopeDto(agents = listOf(
                     TenantAgentDto(ActorDto("pine", "local", "agent", "Studio assistant"))))
                 val studio = online.copy(route = AppRoute.Main(RootTab.BOTS), libraryScope = directory)
                 publish(studio)
                 visible("Studio assistant")
-                shot("studio")
+                shot(if (scenario == "switch") "studio" else "nightStudio")
                 val cabin = offline.core.copy(activeHost = host.copy(id = "cabin", accountId = "other", name = "Cabin PC"))
                 val mixed = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 3, data = mapOf(
                     "core" to CoreBridgeJson.encodeToJsonElement(cabin),
@@ -371,12 +440,29 @@ class BotRoutesInstrumentation : Instrumentation() {
                 )), studio.identityKey())
                 val result = checkNotNull(mixed.merge(studio))
                 publish(result)
-                shot("cabin")
+                shot(if (scenario == "switch") "cabin" else "nightCabin")
                 check(result.libraryScope.agents.isEmpty() && result.roomsScope.rooms.isEmpty())
                 await("the old assistant disappears from the accessibility tree") {
                     if (Build.VERSION.SDK_INT >= 33) uiAutomation.clearCache()
-                    node("Studio assistant") == null && node("Scout") == null && node("Bots") != null
+                    node("Studio assistant") == null && node("Scout") == null && node("Bots") == null &&
+                        node("More") == null && node(targetContext.getString(R.string.bot_original_account)) != null
                 }
+                val isolated = vm.uiState.value
+                runOnMainSync {
+                    vm.openSearch(RootTab.FEED, "sample")
+                    vm.openTool(RootTab.MORE)
+                    vm.handleDeepLink("lingerx://room/travel")
+                    vm.refreshAll()
+                }
+                check(vm.uiState.value.route === isolated.route && vm.deepLinks.pendingDeepLink == null)
+                check(CoreBridge.dispatch("host.refresh").code == "STALE_SCOPE")
+                check(CoreBridge.snapshot(listOf("rooms")).code == "STALE_SCOPE")
+                tap(targetContext.getString(R.string.bot_original_account))
+                await("connect without old history") {
+                    val current = vm.uiState.value
+                    current.route == AppRoute.Connect && !current.restricted && current.roomsScope.rooms.isEmpty()
+                }
+                shot(if (scenario == "switch") "back" else "nightBack")
             }
             else -> {
                 val sse = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 3, data = mapOf(
@@ -449,6 +535,39 @@ class BotRoutesInstrumentation : Instrumentation() {
         visible("Original message")
         frame("voiceUnlock")
         stopped()
+    }
+
+    private fun checkVoicePairCancellation() {
+        val chat = openOfflineVoiceSource()
+        runOnMainSync { vm.openVoice(chat.roomId) }
+        await("offline preview") { vm.voiceController.state.value.connected }
+        // Only replace the native pairing call, never open a network connection.
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val request = {
+            started.countDown()
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            ActionResponseDto(ok = false, message = "Expired demo request")
+        }
+        val authenticate = vm.javaClass.getDeclaredMethod("authenticate",
+            Boolean::class.javaPrimitiveType, Function0::class.java).apply { isAccessible = true }
+        runOnMainSync { authenticate.invoke(vm, false, request) }
+        try {
+            check(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val state = vm.uiState.value
+            check(state.busy && state.route == chat && !vm.voiceController.state.value.connected &&
+                state.activeVoiceSession == null && state.minimizedVoice == null)
+            runOnMainSync {
+                vm.setSuspended(true)
+                vm.setSuspended(false)
+            }
+        } finally {
+            release.countDown()
+        }
+        await("cancelled pairing") { !vm.uiState.value.busy }
+        val returned = vm.uiState.value
+        check(returned.bannerError == null && returned.route == chat && returned.core.demoMode &&
+            returned.activeVoiceSession == null && !vm.voiceController.state.value.connected)
     }
 
     private fun checkPendingVoiceExit() {
@@ -630,9 +749,23 @@ class BotRoutesInstrumentation : Instrumentation() {
 
     // The view model reflects a tap optimistically. Wait for the native preference
     // and the activity's applied theme before the next test can write over it.
-    private fun awaitTheme(theme: String, idleMs: Long) = awaitWindow("theme $theme", idleMs) {
-        val core = CoreBridge.snapshot(listOf("core")).data["core"] ?: return@awaitWindow false
-        if (CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(core).prefs.theme != theme) return@awaitWindow false
+    private fun awaitTheme(theme: String, idleMs: Long, restoreAfterUnlock: Boolean = false) {
+        var restore = restoreAfterUnlock
+        awaitWindow("theme $theme", idleMs) {
+            // A lock rejects preference writes. Restore once, only after
+            // acknowledged unlock and within the same five-second deadline.
+            if (restore) {
+                if (vm.uiState.value.core.biometricLocked) return@awaitWindow false
+                runOnMainSync { vm.setThemePreference(theme) }
+                restore = false
+            }
+            themeApplied(theme)
+        }
+    }
+
+    private fun themeApplied(theme: String): Boolean {
+        val core = CoreBridge.snapshot(listOf("core")).data["core"] ?: return false
+        if (CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(core).prefs.theme != theme) return false
         var applied = false
         runOnMainSync {
             val state = vm.uiState.value
@@ -643,7 +776,7 @@ class BotRoutesInstrumentation : Instrumentation() {
             applied = state.core.prefs.theme == theme && state.settingsScope.prefs.theme == theme &&
                 bars.isAppearanceLightStatusBars == light && bars.isAppearanceLightNavigationBars == light
         }
-        applied
+        return applied
     }
 
     private fun checkLightLock() {
@@ -673,11 +806,8 @@ class BotRoutesInstrumentation : Instrumentation() {
                 screen.recycle()
             }
         } finally {
-            runOnMainSync {
-                vm.settings.reportBiometricLocked(false)
-                vm.setThemePreference(theme)
-            }
-            awaitTheme(theme, 600L)
+            runOnMainSync { vm.settings.reportBiometricLocked(false) }
+            awaitTheme(theme, 600L, restoreAfterUnlock = true)
         }
     }
 

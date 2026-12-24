@@ -20,8 +20,18 @@ internal class HostConnection(
 
     fun connect(host: HostProfileDto, replace: Boolean, current: () -> Boolean = { true }): ActionResponseDto {
         if (locked() || !current() || replace && !disconnect()) return ActionResponseDto()
-        if (locked() || !permits(host) || locked() || !current()) return ActionResponseDto()
-        return dispatch("host.connect", buildJsonObject { put("host_id", host.id) })
+        if (locked() || !current()) return ActionResponseDto()
+        if (!permits(host)) {
+            if (!replace) dispatch("host.disconnect", null)
+            return ActionResponseDto()
+        }
+        if (locked() || !current()) return ActionResponseDto()
+        val response = dispatch("host.connect", buildJsonObject { put("host_id", host.id) })
+        if (locked() || !current()) {
+            disconnect()
+            return ActionResponseDto()
+        }
+        return response
     }
 
     fun authenticate(
@@ -35,34 +45,25 @@ internal class HostConnection(
         val original = origin.activeHost?.takeUnless { origin.demoMode }
         // Relay takes ownership before the confirmation code is displayed.
         // It cannot be disconnected again while waiting for approval.
-        val prepared = relay && original != null
+        // Pairing replaces Go's client itself. Close the previous store first
+        // so a successful, possibly still hydrating client stays connected.
+        val prepared = original != null
         if (prepared && !disconnect()) return ActionResponseDto()
         val response = if (locked() || cancelled()) ActionResponseDto() else request()
         val actual = snapshot()
-        if (!response.ok || cancelled() || locked() || actual == null) {
-            val unchanged = !prepared && actual != null && (origin.demoMode && actual.demoMode ||
-                original != null && original.sameProfile(actual.activeHost) &&
-                    actual.identity?.account?.id == original.accountId && actual.isConnected)
-            if (!unchanged && disconnect() && !locked()) {
+        if (!response.ok || cancelled() || locked() || actual?.activeHost == null) {
+            if (!(origin.demoMode && actual?.demoMode == true) && disconnect() && !locked() && !cancelled()) {
                 if (origin.demoMode) dispatch("demo.enable", null)
-                else if (original != null) connect(original, replace = false)
+                else if (original != null) connect(original, replace = false) { !cancelled() }
             }
             return if (!response.ok) response else ActionResponseDto()
         }
-        val selected = actual.activeHost ?: return ActionResponseDto()
-        if (prepared || original == null) {
-            if (!permits(selected)) {
-                dispatch("host.disconnect", null)
-                return ActionResponseDto()
-            }
-            return response
+        val selected = actual.activeHost
+        val pending = actual.identity == null || relay && actual.relayPendingCode.isNotBlank()
+        if (selected.id.isBlank() || !pending && !permits(selected) || cancelled() || locked()) {
+            dispatch("host.disconnect", null)
+            return ActionResponseDto()
         }
-        // Pair and direct login switch Go's client without clearing private
-        // snapshots. Reopen the saved profile only after the clean boundary.
-        val result = connect(selected, replace = true) { !cancelled() }
-        if (!result.ok && !locked() && original.id != selected.id && disconnect()) {
-            connect(original, replace = false)
-        }
-        return result
+        return response
     }
 }

@@ -57,6 +57,8 @@ class SettingsController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val permitsHost: (HostProfileDto) -> Boolean = { true },
     private val useClient: suspend (() -> Unit) -> Unit = { it() },
+    private val hostGeneration: () -> Long = { 0L },
+    private val serializeLockChange: (() -> Unit) -> Unit = { it() },
 ) {
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
@@ -64,6 +66,8 @@ class SettingsController(
     private val nativeActive: Boolean get() = currentState().nativeCoreActive
 
     fun switchHost(host: HostProfileDto) {
+        if (currentState().restricted || currentState().core.biometricLocked || currentState().core.suspended) return
+        val generation = hostGeneration()
         run(
             busy = SettingsBusy.SWITCH_HOST,
             changingHost = true,
@@ -71,8 +75,9 @@ class SettingsController(
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
             operation = {
-                HostConnection(dispatch, onHostSwitched, permitsHost) { currentState().core.biometricLocked }
-                    .connect(host, replace = true)
+                HostConnection(dispatch, onHostSwitched, permitsHost) {
+                    currentState().core.biometricLocked || currentState().core.suspended
+                }.connect(host, replace = true) { generation == hostGeneration() }
             },
             onOk = {},
             afterRefresh = { ok ->
@@ -167,11 +172,28 @@ class SettingsController(
     }
 
     fun reportBiometricLocked(locked: Boolean) {
-        if (locked) onBiometricLocked()
-        updateState { st -> st.copy(core = st.core.copy(biometricLocked = locked)) }
-        runQuiet("lifecycle.setBiometricLocked", buildJsonObject { put("locked", locked) }, emptyList())
-        if (!locked) {
-            onBiometricUnlocked()
+        if (locked) {
+            onBiometricLocked()
+            updateState { st -> st.copy(core = st.core.copy(biometricLocked = true)) }
+        }
+        val generation = hostGeneration()
+        scope.launch(ioDispatcher) {
+            // Close immediately, but only reopen once native lock state and
+            // the next snapshot agree. Never wait on JNI from the main thread.
+            var unlocked = false
+            serializeLockChange {
+                if (generation != hostGeneration()) return@serializeLockChange
+                if (nativeActive && !dispatch("lifecycle.setBiometricLocked",
+                        buildJsonObject { put("locked", locked) }).ok) return@serializeLockChange
+                if (!locked) {
+                    updateState { st ->
+                        if (generation != hostGeneration() || st.core.suspended) st
+                        else st.copy(core = st.core.copy(biometricLocked = false))
+                    }
+                    unlocked = generation == hostGeneration() && !currentState().core.biometricLocked
+                }
+            }
+            if (unlocked && generation == hostGeneration()) onBiometricUnlocked()
         }
     }
 

@@ -23,6 +23,154 @@ class HostBoundaryTest {
         ActionResponseDto(ok = connected)
     }, { calls += "reset" }, { allowed }, { locked })
 
+    @Test fun existingRelayMustKeepItsPendingApprovalUntilMeReturns() {
+        val pins = mutableMapOf<String, String>()
+        val owners = HostCacheOwners(pins::get) { k, v -> pins[k] = v; true }
+        assertTrue(owners.accepts(core(a)))
+        val relay = a.copy(mode = "relay", tenantId = "", accountId = null)
+        val pending = CoreScopeDto(phase = "connecting", relayPendingCode = "123456", activeHost = relay)
+        val lane = HostConnection({ type, _ -> calls += type; ActionResponseDto(ok = true) },
+            { calls += "reset" }, owners::permits, { false })
+        assertTrue(lane.authenticate(CoreScopeDto(), true, { ActionResponseDto(ok = true) },
+            { pending }, { false }).ok)
+        assertTrue(calls.isEmpty())
+        assertFalse(pending.hasWorkspaceOwner())
+        assertFalse(owners.accepts(pending))
+        assertTrue(owners.accepts(core(a)))
+        assertFalse(owners.accepts(core(a.copy(accountId = "other"))))
+    }
+
+    @Test fun lateMeHydratesButCannotChangeAKnownFieldOrOpenAnEarlierUsersStore() {
+        val pins = mutableMapOf<String, String>()
+        val owners = HostCacheOwners(pins::get) { k, v -> pins[k] = v; true }
+        val partial = a.copy(accountId = null)
+        assertTrue(partial.hydratesTo(a))
+        assertFalse(a.hydratesTo(partial))
+        assertFalse(partial.hydratesTo(a.copy(tenantId = "other")))
+        assertTrue(owners.accepts(core(a)))
+        assertTrue(owners.pending(partial))
+        fun merge(previous: LingerUiState, incoming: CoreScopeDto): LingerUiState {
+            val response = SnapshotResponseDto(ok = true, rev = 3, data = mapOf(
+                "core" to CoreBridgeJson.encodeToJsonElement(CoreScopeDto.serializer(), incoming)))
+            return checkNotNull(WorkspaceSnapshot(response, previous.identityKey(), cacheOwners = owners).merge(previous))
+        }
+        val waiting = merge(state.afterNativeDisconnect(), core(a).copy(identity = null, sseState = "connected"))
+        assertTrue(waiting.restricted)
+        assertFalse(waiting.workspaceBlocked)
+        val wrong = merge(waiting, core(a.copy(accountId = "someone-else")))
+        assertTrue(wrong.workspaceBlocked)
+        assertTrue(merge(wrong, core(a)).workspaceBlocked)
+        for (closed in listOf(waiting, wrong)) {
+            for (type in listOf("rooms.loadMessages", "host.refresh", "lifecycle.openUrl", "search.query", "work.list",
+                "voice.prepareSession", "host.connect", "rooms.send", "cache.clear", "auth.loginDirect")) {
+                assertFalse(type, closed.allowsNativeAction(type))
+            }
+            assertTrue(closed.allowsNativeAction("host.disconnect"))
+            assertNull(PushDestination.resolve("""{"host_id":"studio","room_id":"same"}""", closed))
+        }
+        val restored = merge(wrong.afterNativeDisconnect(), core(a))
+        assertFalse(restored.restricted)
+        assertTrue(restored.canUseBotOperations())
+        assertFalse(owners.accepts(core(a.copy(accountId = "someone-else"))))
+        // A previous unsuccessful login can leave its AccountID in Go's
+        // profile until the original account's new Me arrives.
+        val carried = a.copy(accountId = "someone-else")
+        assertTrue(owners.pending(carried))
+        val retained = merge(wrong.afterNativeDisconnect(), core(carried).copy(identity = null, sseState = "connected"))
+        assertTrue(retained.restricted && !retained.workspaceBlocked && retained.core.activeHost == null)
+        assertTrue(merge(retained, core(a)).canUseBotOperations())
+    }
+
+    @Test fun pushFollowsOnlyASavedIdentityThroughHydrationAndRevocationWinsDuringConnect() {
+        val cold = state.copy(core = CoreScopeDto())
+        val partial = state.copy(core = core(a).copy(identity = null, phase = "connecting"))
+        assertTrue(cold.sameVisitAfterHydration(state))
+        assertTrue(partial.sameVisitAfterHydration(state))
+        assertTrue(PushDestination(a, "same").alreadyConnecting(partial))
+        assertFalse(PushDestination(b, "same").alreadyConnecting(partial))
+        assertFalse(partial.sameVisitAfterHydration(state.copy(route = AppRoute.Main())))
+        assertFalse(cold.sameVisitAfterHydration(state.copy(core = core(b))))
+        assertFalse(partial.sameVisitAfterHydration(state.copy(core = core(a.copy(accountId = "other")))))
+        assertFalse(partial.copy(cachedActorId = "other").sameVisitAfterHydration(state))
+        var generation = 0
+        val lane = HostConnection({ type, _ ->
+            calls += type
+            if (type == "host.connect") generation++
+            ActionResponseDto(ok = true)
+        }, { calls += "reset" }, { true }, { false })
+        assertFalse(lane.connect(b, false) { generation == 0 }.ok)
+        assertEquals(listOf("host.connect", "host.disconnect", "reset"), calls)
+    }
+
+    @Test fun discoveryIsAvailableAtBootAndOnReturningToConnectOnlyOutsideQuarantine() {
+        val nearby = listOf(DiscoveredHostDto(name = "Studio", hostId = a.id, pairingOpen = true))
+        val discovery = SnapshotResponseDto(ok = true, rev = 3, data = mapOf(
+            "discovered" to CoreBridgeJson.encodeToJsonElement(
+                kotlinx.serialization.builtins.ListSerializer(DiscoveredHostDto.serializer()), nearby)))
+        val initial = LingerUiState(route = AppRoute.Connect)
+        val back = state.afterNativeDisconnect().copy(route = AppRoute.Connect)
+        for (st in listOf(initial, back)) {
+            assertEquals(listOf("core", "settings", "discovered"), st.metadataScopes(workspaceScopes))
+            assertTrue("discovered" in st.metadataScopes(listOf("discovered")))
+            val visible = checkNotNull(WorkspaceSnapshot(discovery, st.identityKey()).merge(st))
+            assertEquals(nearby, visible.discovered)
+            for (closed in listOf(visible.copy(workspaceBlocked = true), visible.copy(verifyingHost = a),
+                visible.copy(busy = true), visible.copy(core = visible.core.copy(biometricLocked = true)))) {
+                assertEquals(listOf("core", "settings"), closed.metadataScopes(workspaceScopes))
+                assertTrue(checkNotNull(WorkspaceSnapshot(discovery, closed.identityKey()).merge(closed)).discovered.isEmpty())
+            }
+        }
+    }
+
+    @Test fun interruptedPairCanFinishOnlyWithPriorAbsenceAndAnEmptyKnownStore() {
+        val dir = Files.createTempDirectory("new-pair").toFile()
+        try {
+            val pins = mutableMapOf<String, String>()
+            val pending = a.copy(tenantId = null, accountId = null)
+            fun ledger() = HostCacheOwners(pins::get) { k, v -> pins[k] = v; true }
+            val db = File(dir, "studio.sqlite")
+            val older = File(dir, "cabin.sqlite").also { it.writeText("old") }
+            ledger().rememberSaved(emptyList(), dir)
+            check(ledger().beginPairing(dir))
+            db.writeText("synthetic schema")
+            val during = ledger()
+            during.rememberSaved(listOf(pending, b), dir) { it == db }
+            assertFalse(during.accepts(core(b)))
+            assertFalse(during.accepts(CoreScopeDto(activeHost = pending, phase = "connecting")))
+            val cold = ledger()
+            cold.rememberSaved(listOf(pending), dir) { it == db }
+            val alternate = pins.toMutableMap()
+            val dirty = HostCacheOwners(alternate::get) { k, v -> alternate[k] = v; true }
+            dirty.rememberSaved(listOf(pending), dir) { false }
+            assertFalse(dirty.accepts(core(a)))
+            assertTrue(cold.accepts(core(a)))
+            assertFalse(cold.accepts(core(a.copy(accountId = "b"))))
+            assertEquals("old", older.readText())
+            assertEquals("synthetic schema", db.readText())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun companionReturnsBeforeMeAndMustNotOpenASecondConnection() {
+        val unconfirmed = CoreScopeDto(activeHost = b.copy(accountId = null), phase = "connected")
+        val lane = HostConnection({ type, _ -> calls += type; ActionResponseDto(ok = true) },
+            { calls += "reset" }, { it.sameProfile(b) }, { false })
+        assertTrue(lane.authenticate(core(a), false, {
+            calls += "pair"
+            ActionResponseDto(ok = true)
+        }, { unconfirmed }, { false }).ok)
+        assertEquals(listOf("host.disconnect", "reset", "pair"), calls)
+    }
+
+    @Test fun anUnexpectedOwnerMustOfferRecoveryEvenWithoutAnExistingPin() {
+        val raw = core(b)
+        val snapshot = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+            "core" to CoreBridgeJson.encodeToJsonElement(CoreScopeDto.serializer(), raw))), state.identityKey())
+        val blocked = checkNotNull(snapshot.merge(state))
+        assertTrue(blocked.workspaceBlocked)
+        assertEquals(b, blocked.conflictingHost)
+        assertFalse(blocked.canWriteRoom("same"))
+    }
+
     @Test fun aPushNeedsOneSavedIdentityAndTheSameVerifiedDestinationAfterSwitching() {
         val json = """{"data":{"host_id":"${b.relayHostId}","room_id":"same"}}"""
         val target = checkNotNull(PushDestination.resolve(json, state))
@@ -80,15 +228,16 @@ class HostBoundaryTest {
             }, { actual }, { cancelled && finished }).ok
         }
         assertFalse(attempt(false, core(a)))
-        assertEquals(listOf("authenticate"), calls)
+        val restore = listOf("host.disconnect", "reset", "authenticate", "host.disconnect", "reset", "host.connectstudio")
+        assertEquals(restore, calls)
         assertFalse(attempt(false, core(b)))
-        assertEquals(listOf("authenticate", "host.disconnect", "reset", "host.connectstudio"), calls)
+        assertEquals(restore, calls)
         assertFalse(attempt(true, core(b), cancelled = true))
-        assertEquals("host.connectstudio", calls.last())
+        assertEquals(restore.dropLast(1), calls)
         assertFalse(attempt(false, null, relay = true))
         assertEquals("host.connectstudio", calls.last())
         assertTrue(attempt(true, core(b)))
-        assertEquals(listOf("authenticate", "host.disconnect", "reset", "host.connectcabin"), calls)
+        assertEquals(listOf("host.disconnect", "reset", "authenticate"), calls)
         assertTrue(attempt(true, core(b).copy(relayPendingCode = "123456"), relay = true))
         assertEquals(listOf("host.disconnect", "reset", "authenticate"), calls)
         allowed = false

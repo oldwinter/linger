@@ -25,6 +25,27 @@ import dev.oldwinter.lingerx.ui.theme.TownTheme
 internal val LocalBotOperations = staticCompositionLocalOf<OpsController> { error("Missing bot operations") }
 
 @Composable
+internal fun AccountCheck(state: LingerUiState, onCancel: () -> Unit) {
+    val colors = TownTheme.colors
+    Box(Modifier.fillMaxSize().background(colors.canvas).safeDrawingPadding(), contentAlignment = Alignment.Center) {
+        Column(Modifier.widthIn(max = 440.dp).verticalScroll(rememberScrollState()).padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            if (!state.workspaceBlocked && state.core.relayPendingCode.isNotBlank()) {
+                RelayPendingVerificationCard(state.core.relayPendingCode, onCancel)
+            } else {
+                TownIcon(R.drawable.ic_town_shield, null, 34.dp, colors.ink)
+                BotText(stringResource(if (state.workspaceBlocked) R.string.bot_hidden_title else R.string.bot_verifying_title),
+                    size = 24, weight = FontWeight.SemiBold, lines = 3)
+                BotText(stringResource(if (state.workspaceBlocked) R.string.bot_account_unconfirmed else R.string.bot_verifying_body),
+                    color = colors.ink.copy(alpha = .78f), lines = Int.MAX_VALUE)
+                TownPrimaryButton(stringResource(if (state.workspaceBlocked) R.string.bot_original_account else R.string.common_cancel),
+                    onClick = onCancel, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), maxLines = 3)
+            }
+        }
+    }
+}
+
+@Composable
 internal fun rememberBotOperations(state: LingerUiState, vm: LingerAppViewModel): OpsController {
     val owner = state.identityKey()
     val available = state.canUseBotOperations()
@@ -60,7 +81,6 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     val opsUi by ops.state.collectAsState()
     val online = state.core.demoMode || state.canUseBotOperations()
     val offline = stringResource(when {
-        state.workspaceBlocked -> R.string.bot_account_unconfirmed
         state.core.identity == null && state.core.hasWorkspaceOwner() ->
             if (state.core.isConnected && state.core.online) R.string.bot_checking_account else R.string.bot_cached_history
         else -> R.string.graphite_offline
@@ -127,11 +147,6 @@ private fun BotListContent(
         }
         if (!online) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             14, requestOrange, lines = 3)
-        if (state.workspaceBlocked && state.conflictingHost != null) {
-            BotText(stringResource(R.string.bot_original_account), Modifier
-                .clickable(role = Role.Button) { vm.returnToOriginalAccount(state) }
-                .padding(horizontal = 16.dp, vertical = 15.dp), 15, weight = FontWeight.SemiBold)
-        }
         when (tab) {
             RootTab.FEED -> BotFeed(state, vm, canPrompt, { vm.showBotProfile(tab, it.id) }, create, devices)
             RootTab.BOTS -> BotDirectory(state, vm) { vm.showBotProfile(tab, it.id) }

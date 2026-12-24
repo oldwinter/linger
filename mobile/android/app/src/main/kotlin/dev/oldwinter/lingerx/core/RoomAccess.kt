@@ -24,14 +24,35 @@ internal fun LingerUiState.inspectUnlistedRoom(chat: AppRoute.RoomChat): RoomAcc
 }
 
 internal fun LingerUiState.roomForAccess(id: String): RoomListItemDto? {
-    if (id.isBlank() || workspaceBlocked || !core.hasWorkspaceOwner()) return null
+    if (id.isBlank() || restricted || !core.hasWorkspaceOwner()) return null
     val key = identityKey()
     val listed = roomsScope.rooms.filter { it.id == id }
     if (listed.isNotEmpty()) return listed.singleOrNull()?.takeIf { it.tenantId == key.tenantId }
     val access = roomAccess ?: return null
-    if (access.owner != key || access.room.id != id || access.room.tenantId != key.tenantId ||
-        (route !== access.chat && (route as? AppRoute.Voice)?.returnChat !== access.chat)) return null
+    if (access.owner != key || access.room.id != id || access.room.tenantId != key.tenantId) return null
+    val visit = when (val page = route) {
+        is AppRoute.RoomChat -> page
+        is AppRoute.Voice -> page.returnChat
+        is AppRoute.RoomInspector -> page.returnChat
+        is AppRoute.RunWatch -> page.returnChat
+        else -> null
+    }
+    if (visit !== access.chat && (minimizedVoice?.takeIf { it.roomId == id }?.returnChat !== access.chat ||
+            activeVoiceSession?.roomId != id)) return null
     return access.room
+}
+
+internal fun LingerUiState.participationRoom(id: String): RoomListItemDto? =
+    roomForAccess(id)?.takeIf { !it.isArchived && !core.biometricLocked && !core.suspended &&
+        (core.demoMode || canUseBotOperations()) }
+
+// A single edge back to a usable connection. Subsequent room snapshots,
+// including the result of the inspection, must not schedule another request.
+internal fun LingerUiState.revalidationTarget(next: LingerUiState): AppRoute.RoomChat? {
+    val chat = route as? AppRoute.RoomChat ?: return null
+    if (chat !== next.route || next.core.demoMode || canUseBotOperations() || !next.canUseBotOperations() ||
+        !sharesHistoryWith(next) || next.roomAccess != null || next.roomsScope.rooms.any { it.id == chat.roomId }) return null
+    return chat
 }
 
 internal fun LingerUiState.inspectAccess(chat: AppRoute.RoomChat, inspect: RoomInspectDto): RoomAccess? {

@@ -6,6 +6,12 @@ import kotlinx.serialization.json.decodeFromJsonElement
 // Never infer a clean native store from the arrival of a new identity.
 internal val workspaceScopes = listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings")
 
+internal fun LingerUiState.metadataScopes(scopes: List<String>) = buildList {
+    add("core")
+    add("settings")
+    if (!restricted && !busy && !core.biometricLocked && !core.suspended && "discovered" in scopes) add("discovered")
+}
+
 internal class WorkspaceSnapshot(
     private val resp: SnapshotResponseDto,
     private val requested: WorkIdentityScopeKey,
@@ -37,7 +43,7 @@ internal class WorkspaceSnapshot(
     }.toMap()
 
     fun details(next: LingerUiState): Map<String, RoomDetailScopeDto> {
-        if (decoded.isEmpty() || next.workspaceBlocked || next.core.biometricLocked) return emptyMap()
+        if (decoded.isEmpty() || next.restricted || next.core.biometricLocked) return emptyMap()
         val scope = next.identityKey()
         val owner = incoming?.let { WorkIdentityScopeKey.from(requested.nativeCoreActive, it) } ?: requested
         if (owner != scope || !next.core.hasWorkspaceOwner() || scope.tenantId == null) return emptyMap()
@@ -68,9 +74,31 @@ internal class WorkspaceSnapshot(
                 (previous.hostId != owner.hostId ||
                     previous.accountId != null && owner.accountId != null && previous.accountId != owner.accountId ||
                     previous.tenantId != null && owner.tenantId != null && previous.tenantId != owner.tenantId)
-            val blocked = prev.workspaceBlocked || unexpected || cacheConflict
+            val host = raw.activeHost
+            val expected = prev.verifyingHost
+            val pairing = !raw.demoMode && (expected != null || raw.relayPendingCode.isNotBlank() ||
+                host != null && (raw.phase != "disconnected" || raw.offlineViewingCache) &&
+                (!host.identified() || cacheOwners?.needsIdentity(host) == true))
+            val idle = raw.phase == "disconnected" && raw.identity == null && !raw.offlineViewingCache
+            // Go UpsertHost retains the prior account until Me replaces it.
+            // During an explicit pair, never take that value as a claim by
+            // the newly connected account, even if the tenant arrived first.
+            val provisional = host != null && raw.identity == null && cacheOwners?.awaitingMe(host) == true
+            val conflict = host != null && !raw.demoMode && (!idle || pairing) && (
+                expected != null && !expected.hydratesTo(host) ||
+                    cacheOwners?.unknown(host.id) == true ||
+                    !provisional && host.identified() && cacheOwners?.permits(host) == false ||
+                    !host.accountId.isNullOrBlank() && !raw.identity?.account?.id.isNullOrBlank() &&
+                        raw.identity.account.id != host.accountId ||
+                    !host.tenantId.isNullOrBlank() && !raw.tenantId.isNullOrBlank() && raw.tenantId != host.tenantId)
+            val waiting = pairing && (raw.identity == null || !raw.hasWorkspaceOwner() ||
+                prev.core.biometricLocked || prev.core.suspended || raw.biometricLocked || raw.suspended)
+            val blocked = prev.workspaceBlocked || unexpected || conflict || waiting && expected == null && host == null ||
+                !waiting && cacheConflict
             val core = when {
-                blocked -> raw.copy(phase = "disconnected", online = false, identity = null, offlineViewingCache = false)
+                blocked || waiting -> raw.copy(phase = if (blocked) "disconnected" else "connecting",
+                    online = false, identity = null, activeHost = null, tenantId = null, offlineViewingCache = false,
+                    pendingDeepLink = "", pendingPairUri = "", relayPendingCode = if (blocked) "" else raw.relayPendingCode)
                 // Disconnect clears the store but Go keeps the *saved* active profile.
                 previous.hostId == null && raw.phase == "disconnected" && raw.identity == null &&
                     !raw.offlineViewingCache -> raw.copy(activeHost = null)
@@ -91,13 +119,15 @@ internal class WorkspaceSnapshot(
                 incomingPhase = core.phase,
                 incomingDemoMode = core.demoMode,
             )
-            val relayJustApproved = relayTransition.shouldEnterWorkspace
+            val relayJustApproved = !blocked && !waiting &&
+                (relayTransition.shouldEnterWorkspace || expected != null && core.hasWorkspaceOwner())
             // A late response predating suspension must not expose the workspace.
             // Only the explicit unlock handler releases a locally held lock.
             next = next.withWorkspaceCore(if (prev.core.biometricLocked) core.copy(biometricLocked = true) else core)
             next = next.copy(
                 workspaceBlocked = blocked,
-                conflictingHost = if (cacheConflict) raw.activeHost else prev.conflictingHost.takeIf { blocked },
+                conflictingHost = if (blocked) prev.conflictingHost ?: host ?: expected ?: prev.core.activeHost else null,
+                verifyingHost = if (waiting && !blocked) expected ?: if (provisional) host?.copy(accountId = null) else host else null,
                 lastCoreTransientError = sanitizedCoreErr,
                 awaitingRelayApproval = relayTransition.awaitingRelayApproval,
                 bannerError = if (relayJustApproved) null else resolvedBanner,
@@ -105,20 +135,22 @@ internal class WorkspaceSnapshot(
                 connectReturnRoute = if (relayJustApproved) null else next.connectReturnRoute,
             )
         }
-        resp.data["discovered"]?.let { el ->
+        if (next.restricted || next.core.biometricLocked || next.busy) {
+            next = next.copy(discovered = emptyList())
+        } else resp.data["discovered"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<List<DiscoveredHostDto>>(el) }
                 .onSuccess { list -> next = next.copy(discovered = list) }
         }
         resp.data["settings"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
                 .onSuccess { scope ->
-                    val safe = if (!next.workspaceBlocked) scope else SettingsScopeDto(
-                        prefs = scope.prefs, activeLocale = scope.activeLocale, hosts = scope.hosts,
+                    val safe = if (!next.restricted) scope else SettingsScopeDto(
+                        prefs = scope.prefs, activeLocale = scope.activeLocale,
                     )
                     next = next.copy(settingsScope = safe)
                 }
         }
-        if (next.workspaceBlocked || !next.core.hasWorkspaceOwner()) return next
+        if (next.restricted || !next.core.hasWorkspaceOwner()) return next
         val readOnly = !next.core.demoMode && next.core.identity == null
         if (!readOnly) resp.data["library"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
@@ -195,16 +227,16 @@ internal class WorkspaceSnapshot(
         }
         val openRoom = (next.route as? AppRoute.RoomChat)?.roomId
         val granted = next.roomAccess
-        val updated = decoded[openRoom]?.room
+        val updated = decoded[granted?.room?.id]?.room
         if (granted != null && updated != null && updated.id == granted.room.id &&
             updated.tenantId == granted.room.tenantId && (updated.isLeft || updated.isArchived)) {
             next = next.copy(roomAccess = RoomAccess(granted.owner, granted.chat, updated))
         }
-        if (next.roomAccess != null && next.roomsScope.rooms.any { it.id == openRoom }) {
+        if (granted != null && next.roomsScope.rooms.any { it.id == granted.room.id }) {
             next = next.copy(roomAccess = null)
         }
         val detail = openRoom?.let { details(next)[it] }
-        if (next.roomAccess != null && "room:$openRoom" in resp.data && detail == null && !readOnly) {
+        if (next.roomAccess?.room?.id == openRoom && openRoom != null && "room:$openRoom" in resp.data && detail == null && !readOnly) {
             return next.copy(roomAccess = null, activeRoomDetail = null)
         }
         val current = next.activeRoomDetail?.takeIf { it.roomId == openRoom }
@@ -212,7 +244,8 @@ internal class WorkspaceSnapshot(
         return when {
             detail != null -> next.copy(activeRoomDetail = detail)
             current != null && room != null -> next.copy(activeRoomDetail = current.copy(room = room))
-            current != null && "rooms" in resp.data && next.roomAccess == null && !readOnly ->
+            current != null && "rooms" in resp.data && next.roomAccess == null && !readOnly &&
+                prev.revalidationTarget(next) == null ->
                 next.copy(activeRoomDetail = null)
             else -> next
         }
