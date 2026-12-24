@@ -426,6 +426,18 @@ export function isTimelineSurfaceActive(
   return true;
 }
 
+function isInClosedPopover(overlay: HTMLElement): boolean {
+  // The Agent composer keeps Network Activity and its roles mounted when closed.
+  const popover = overlay.closest<HTMLElement>("[popover]");
+  if (!popover || popover.matches("dialog[open]")) return false;
+  try {
+    return !popover.matches(":popover-open");
+  } catch {
+    // Older engines may not recognize the native popover selector.
+    return !isElementVisibleInDom(popover);
+  }
+}
+
 function hasCompetingOverlayOpen(
   ownOverlay?: HTMLElement | null,
   ownerId?: string,
@@ -439,6 +451,7 @@ function hasCompetingOverlayOpen(
       continue;
     }
     if (overlay instanceof HTMLElement) {
+      if (isInClosedPopover(overlay)) continue;
       if (ownerId) {
         const overlayOwner =
           overlay.getAttribute(HISTORY_RAIL_OWNER_ATTR) ??

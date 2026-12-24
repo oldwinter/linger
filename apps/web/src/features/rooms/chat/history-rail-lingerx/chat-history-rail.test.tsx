@@ -950,6 +950,63 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
 });
 
 describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+O), profile/multi-rail scoping, focus safety, and Arrow roving focus", () => {
+  it("blocks hover and shortcuts only while the mounted network popover is open", () => {
+    installViewportMatchMedia(1280);
+    vi.useFakeTimers();
+    const messages = makeConversationTurns(16);
+    render(
+      <>
+        <div popover="auto" role="dialog">
+          <div role="menu" />
+        </div>
+        <ChatHistoryRail
+          awayFromLatest={false}
+          messages={messages}
+          onJumpToMessage={() => makeJumpResult()}
+          onReturnToPosition={() => undefined}
+          roomId="room-network"
+          timelineElement={createTimelineElement(messages)}
+        />
+      </>,
+    );
+
+    // jsdom has no showPopover/hidePopover. Keep the same mounted element.
+    const network = screen.getByRole("dialog", { hidden: true });
+    const matches = network.matches.bind(network);
+    let open = false;
+    vi.spyOn(network, "matches").mockImplementation((selector) =>
+      selector === ":popover-open" ? open : matches(selector),
+    );
+    const rail = screen.getByTestId("chat-history-rail");
+    const search = () => screen.queryByTestId("chat-history-rail-search");
+    const shortcut = () =>
+      fireEvent.keyDown(window, { altKey: true, metaKey: true, key: "o" });
+    const hover = () => {
+      fireEvent.mouseEnter(rail);
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+    };
+
+    hover();
+    expect(search()).toBeInTheDocument();
+    fireEvent.mouseLeave(rail);
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(search()).toBeNull();
+
+    open = true;
+    hover();
+    expect(search()).toBeNull();
+    shortcut();
+    expect(search()).toBeNull();
+
+    open = false;
+    shortcut();
+    expect(search()).toBeInTheDocument();
+  });
+
   it("ignores macOS Hide Others Cmd+Alt+H and Chrome Page Setup Cmd+Alt+P with zero DOM scan, blocks profile panel, and toggles closed on second Cmd+Alt+O", async () => {
     installViewportMatchMedia(1280);
     const messages = [
