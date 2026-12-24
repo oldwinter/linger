@@ -4323,7 +4323,10 @@ func TestCodexSkillLinkCreationPermissionErrorStripsHostPathsAndPreservesErrPerm
 		t.Skip("root bypasses POSIX 0500 directory permissions")
 	}
 
-	user := t.TempDir()
+	user := filepath.Join(t.TempDir(), "private-codex-home")
+	if err := os.MkdirAll(user, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	shared := filepath.Join(user, ".codex")
 	target := filepath.Join(user, "context")
 	agentsRoot := filepath.Join(user, ".agents", "skills")
@@ -7972,6 +7975,33 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 		if _, err := PrepareCodexHome(target, CodexHomeOptions{SharedHome: shared, UserHome: user}, slog.New(&captureLogHandler{})); err != nil {
 			t.Fatalf("PrepareCodexHome with static FIFOs failed: %v", err)
 		}
+		// Claude installed_plugins.json as static FIFO must not block DiscoverClaudeSkills.
+		claudeHome := filepath.Join(user, ".claude")
+		if err := os.MkdirAll(filepath.Join(claudeHome, "plugins"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("mkfifo", filepath.Join(claudeHome, "plugins", "installed_plugins.json")).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo installed_plugins.json failed: %v (%s)", err, out)
+		}
+		writeSyntheticCodexSkill(t, filepath.Join(claudeHome, "skills", "claude-ok"), "claude-ok", "Valid Claude skill")
+		if cs, err := DiscoverClaudeSkills(claudeHome); err != nil || len(cs) != 1 || cs[0].Name != "claude-ok" {
+			t.Fatalf("DiscoverClaudeSkills with FIFO installed_plugins.json = (%+v, %v), want [claude-ok]", cs, err)
+		}
+		// Claude SyncClaudeSkills strips host paths on LinkError/PathError.
+		roRoot := filepath.Join(user, "claude-ro-secret")
+		roSkills := filepath.Join(roRoot, "skills")
+		if err := os.MkdirAll(roSkills, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roSkills, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roSkills, 0o700) })
+		if os.Geteuid() != 0 {
+			if _, err := SyncClaudeSkills(roRoot, claudeHome, ""); err == nil || strings.Contains(err.Error(), "claude-ro-secret") || strings.Contains(err.Error(), user) {
+				t.Fatalf("SyncClaudeSkills permission error leaked host path or succeeded: %v", err)
+			}
+		}
 		// Claude SyncClaudeSkills refuses symlinked skills target without touching target contents.
 		claudeConfigRoot := filepath.Join(user, "claude-runtime")
 		victimDir := filepath.Join(user, "victim-dir")
@@ -8040,6 +8070,124 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 		_, scanErr := DiscoverCodexSkills(filepath.Join(floodHome, ".codex"), floodHome)
 		if !errors.Is(scanErr, ErrSkillScanLimitExceeded) || !strings.Contains(scanErr.Error(), "~/.agents/skills") || strings.Contains(scanErr.Error(), floodHome) {
 			t.Fatalf("unexpected scan limit error: %v", scanErr)
+		}
+	})
+
+	t.Run("reverse_and_forward_aliases_do_not_double_count_companion_files", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			reverse     bool
+			deepReverse bool
+		}{
+			{name: "reverse_same_depth", reverse: true},
+			{name: "forward_same_depth", reverse: false},
+			{name: "reverse_deep_to_shallow_visibility", reverse: true, deepReverse: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				user := t.TempDir()
+				shared, target := filepath.Join(user, ".codex"), filepath.Join(user, "context")
+				agentsRoot, codexRoot := filepath.Join(user, ".agents", "skills"), filepath.Join(shared, "skills")
+				if err := os.MkdirAll(agentsRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(codexRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				srcRoot, aliasRoot := agentsRoot, codexRoot
+				if tc.reverse {
+					srcRoot, aliasRoot = codexRoot, agentsRoot
+				}
+				// 3 dirs x 11,000 companion files = 33,000 entries (< 65,536, but 2x = 66,000 > 65,536).
+				for i := range 3 {
+					bigDir := filepath.Join(srcRoot, fmt.Sprintf("big-%d", i))
+					if err := os.MkdirAll(bigDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					for j := range 11000 {
+						if err := os.WriteFile(filepath.Join(bigDir, fmt.Sprintf("asset-%05d.txt", j)), nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					linkParent := aliasRoot
+					if tc.deepReverse {
+						linkParent = filepath.Join(aliasRoot, "cat")
+						if err := os.MkdirAll(linkParent, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := createTestDirectoryLink(bigDir, filepath.Join(linkParent, fmt.Sprintf("alias-%d", i))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeSyntheticCodexSkill(t, filepath.Join(srcRoot, "big-0"), "big-skill", "Big asset skill")
+				wantCount := 1
+				if tc.deepReverse {
+					// Depth 6 directly under big-0 (depth 7 via cat/alias-0): shallow direct walk must still discover it.
+					writeSyntheticCodexSkill(t, filepath.Join(srcRoot, "big-0", "d2", "d3", "d4", "d5", "d6"), "shallow-child", "Visible via shallow direct root")
+					wantCount = 2
+				}
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil || len(discovered) != wantCount {
+					t.Fatalf("DiscoverCodexSkills(%s) = (%d, %v), want %d", tc.name, len(discovered), err, wantCount)
+				}
+				if _, err := PrepareCodexHome(target, CodexHomeOptions{SharedHome: shared, UserHome: user}, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("PrepareCodexHome(%s) failed: %v", tc.name, err)
+				}
+			})
+		}
+		// Global 65,536 streamed-entry ceiling remains enforced across distinct physical directories (6 x 11,000 = 66,000).
+		overUser := t.TempDir()
+		overRoot := filepath.Join(overUser, ".agents", "skills")
+		for i := range 6 {
+			dir := filepath.Join(overRoot, fmt.Sprintf("distinct-%d", i))
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for j := range 11000 {
+				if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f-%05d.txt", j)), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, err := DiscoverCodexSkills(filepath.Join(overUser, ".codex"), overUser); !errors.Is(err, ErrSkillScanLimitExceeded) {
+			t.Fatalf("DiscoverCodexSkills(66,000 distinct entries) err = %v, want ErrSkillScanLimitExceeded", err)
+		}
+	})
+
+	t.Run("many_dirs_and_symlinks_reuse_bounded_parent_index", func(t *testing.T) {
+		t.Parallel()
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		agentsRoot := filepath.Join(user, ".agents", "skills")
+		if err := os.MkdirAll(agentsRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 1024 {
+			dir := filepath.Join(agentsRoot, fmt.Sprintf("dir-%04d", i))
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := createTestDirectoryLink(dir, filepath.Join(agentsRoot, fmt.Sprintf("link-%04d", i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "dir-0000"), "indexed-skill", "Skill with 1024 peer links")
+		cache := &trueDiskNameCache{seg: make(map[string]string), dirIndex: make(map[string]map[string][]string)}
+		for i := range 1024 {
+			got := resolveTrueDiskPathUnderRoot(agentsRoot, filepath.Join(agentsRoot, fmt.Sprintf("dir-%04d", i)), cache, nil)
+			if filepath.Base(got) != fmt.Sprintf("dir-%04d", i) {
+				t.Fatalf("resolved base = %q, want dir-%04d", filepath.Base(got), i)
+			}
+		}
+		// Parent directory must be enumerated only once (2048 entries), not 1024x (~524,800).
+		if cache.totalRead > 4096 {
+			t.Fatalf("resolveTrueDiskPathUnderRoot read %d entries for 1024 links, want <= 4096 (single parent enumeration)", cache.totalRead)
+		}
+		discovered, err := DiscoverCodexSkills(shared, user)
+		if err != nil || len(discovered) != 1 || discovered[0].Name != "indexed-skill" {
+			t.Fatalf("DiscoverCodexSkills(1024 dirs + 1024 links) = (%+v, %v), want [indexed-skill]", discovered, err)
 		}
 	})
 }

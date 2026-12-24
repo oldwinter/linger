@@ -32,10 +32,10 @@ func resolveDirectoryLinkPath(path string) (string, error) {
 	defer windows.CloseHandle(handle)
 	buf := make([]uint16, 32768)
 	n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0) // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
-	if err != nil || n == 0 || n >= uint32(len(buf)) {
-		if err != nil {
-			return "", err
-		}
+	if err != nil {
+		return "", err
+	}
+	if n == 0 || n >= uint32(len(buf)) {
 		return "", errors.New("resolved Windows final path is empty or too long")
 	}
 	normalized, err := normalizeWindowsFinalPath(windows.UTF16ToString(buf[:n]))
@@ -45,17 +45,18 @@ func resolveDirectoryLinkPath(path string) (string, error) {
 	return filepath.Clean(normalized), nil
 }
 
-func openSkillDirectoryNonBlocking(dir string) (*os.File, error) {
+// OpenSkillDirectoryNonBlocking opens dir and verifies it is a directory.
+func OpenSkillDirectoryNonBlocking(dir string) (*os.File, error) {
 	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
 	if info, statErr := f.Stat(); statErr != nil || !info.IsDir() {
 		_ = f.Close()
-		if statErr != nil {
-			return nil, statErr
+		if statErr == nil {
+			statErr = ErrSkillDirectoryUnreadable
 		}
-		return nil, ErrSkillDirectoryUnreadable
+		return nil, statErr
 	}
 	return f, nil
 }

@@ -125,8 +125,8 @@ type installedClaudePlugin struct {
 // unreadable or malformed record means no plugin Skills are inherited; it never
 // fails discovery, because personal Skills are still perfectly inheritable.
 func installedClaudePlugins(configHome string) []installedClaudePlugin {
-	raw, err := os.ReadFile(filepath.Join(configHome, "plugins", "installed_plugins.json"))
-	if err != nil || len(raw) > 4*1024*1024 {
+	raw, err := readBoundedRegularFile(filepath.Join(configHome, "plugins", "installed_plugins.json"), 4*1024*1024, ErrCodexConfigLimitExceeded)
+	if err != nil || len(raw) == 0 {
 		return nil
 	}
 	var record struct {
@@ -309,21 +309,21 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 			}
 			// This directory is daemon-owned. Anything in it that is no longer a
 			// link is stale state to replace, not an Operation failure.
-			return os.RemoveAll(filepath.Join(root, name))
+			return stripPathError(os.RemoveAll(filepath.Join(root, name)))
 		}
 		if expected[name] != linked {
 			if removeErr := skillsRoot.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				return removeErr
+				return stripPathError(removeErr)
 			}
 		}
 		return nil
 	}); err != nil {
-		return nil, err
+		return nil, stripPathError(err)
 	}
 	names := make([]string, 0, len(expected))
 	for name, source := range expected {
 		if err := ensureSymlink(source, filepath.Join(root, name)); err != nil {
-			return nil, err
+			return nil, stripPathError(err)
 		}
 		names = append(names, name)
 	}

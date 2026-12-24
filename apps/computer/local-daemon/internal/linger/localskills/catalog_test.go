@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -894,5 +895,26 @@ func TestCatalogCodexScanApplies4096LimitPerRoot(t *testing.T) {
 	}())
 	if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 2 {
 		t.Fatalf("per-root 4096 Codex scan failed: outcome=%q len=%d items=%+v", scanned.Outcome, len(scanned.Items), scanned.Items)
+	}
+}
+
+func TestCatalogRejectsStaticFIFOSkillRootWithoutBlocking(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mkfifo test")
+	}
+	home := t.TempDir()
+	agentsParent := filepath.Join(home, ".agents")
+	if err := os.MkdirAll(agentsParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mkfifo", filepath.Join(agentsParent, "skills")).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo failed: %v (%s)", err, out)
+	}
+	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	scan := testCommand(now)
+	scan.RuntimeType = "codex"
+	failed := handleOutcome[failedOutcome](t, openTestCatalog(t, home, now), scan)
+	if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != "LOCAL_SKILL_DIRECTORY_UNREADABLE" {
+		t.Fatalf("static FIFO root scan = %+v, want LOCAL_SKILL_DIRECTORY_UNREADABLE", failed)
 	}
 }

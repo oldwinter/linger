@@ -479,13 +479,17 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 	for rootIdx, root := range roots {
 		rootCap := maxLocalSkillScanEntries - scannedEntries
 		if command.RuntimeType == "codex" {
-			// Match Codex discovery's per-root depth-0 entry cap so two
-			// distinct Codex roots (~/.agents/skills and ~/.codex/skills) each
-			// allow up to 4096 entries while total scanned entries remain
-			// bounded by MaxCodexSkillTotalScanEntries.
+			// Apply the 4096 cap per Codex root while keeping total scanned entries bounded.
 			rootCap = min(maxLocalSkillScanEntries, workspace.MaxCodexSkillTotalScanEntries-scannedEntries)
 		}
-		directories, count, exceeded, err := immediateDirectoriesBounded(root, rootCap)
+		var directories []string
+		count, exceeded, err := 0, false, error(nil)
+		if f, openErr := workspace.OpenSkillDirectoryNonBlocking(root); openErr == nil {
+			_ = f.Close()
+			directories, count, exceeded, err = immediateDirectoriesBounded(root, rootCap)
+		} else if !errors.Is(openErr, os.ErrNotExist) && !os.IsNotExist(openErr) {
+			err = openErr
+		}
 		if err != nil {
 			return scannedOutcome{}, &catalogError{
 				Code:    "LOCAL_SKILL_DIRECTORY_UNREADABLE",

@@ -25,9 +25,9 @@ func resolveDirectoryLinkPath(path string) (string, error) {
 	return filepath.Clean(resolved), nil
 }
 
-// openSkillDirectoryNonBlocking uses O_DIRECTORY|O_NONBLOCK so static FIFOs
+// OpenSkillDirectoryNonBlocking uses O_DIRECTORY|O_NONBLOCK so static FIFOs
 // fail fast with ENOTDIR instead of blocking startup.
-func openSkillDirectoryNonBlocking(dir string) (*os.File, error) {
+func OpenSkillDirectoryNonBlocking(dir string) (*os.File, error) {
 	return os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
 }
 
