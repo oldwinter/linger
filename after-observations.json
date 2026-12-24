@@ -1,0 +1,1719 @@
+{
+  "revision": "c3d4a4c11d5e57e3c08e29e8c45829a1cad2c918",
+  "browser": "149.0.7827.55",
+  "cases": [
+    {
+      "id": "desktop",
+      "lang": "zh-CN",
+      "platform": "darwin",
+      "theme": "light",
+      "viewport": {
+        "width": 1056,
+        "height": 760
+      },
+      "pending": {
+        "t": 234,
+        "buttons": [
+          {
+            "name": "在访达中打开",
+            "disabled": true,
+            "rect": [
+              37,
+              102,
+              113,
+              28
+            ]
+          },
+          {
+            "name": "在 Obsidian 中打开",
+            "disabled": true,
+            "rect": [
+              158,
+              102,
+              148,
+              28
+            ]
+          },
+          {
+            "name": "下载镜像压缩包 (.zip)",
+            "disabled": false,
+            "rect": [
+              315,
+              102,
+              158,
+              28
+            ]
+          },
+          {
+            "name": "立即同步",
+            "disabled": false,
+            "rect": [
+              481,
+              102,
+              91,
+              28
+            ]
+          },
+          {
+            "name": "立即备份快照",
+            "disabled": false,
+            "rect": [
+              580,
+              102,
+              115,
+              28
+            ]
+          }
+        ],
+        "tabs": [
+          16,
+          263,
+          192,
+          40
+        ],
+        "overflow": 0
+      },
+      "focused": {
+        "t": 978,
+        "buttons": [
+          {
+            "name": "在访达中打开",
+            "disabled": true,
+            "rect": [
+              37,
+              102,
+              113,
+              28
+            ]
+          },
+          {
+            "name": "在 Obsidian 中打开",
+            "disabled": true,
+            "rect": [
+              158,
+              102,
+              148,
+              28
+            ]
+          },
+          {
+            "name": "下载镜像压缩包 (.zip)",
+            "disabled": false,
+            "rect": [
+              315,
+              102,
+              158,
+              28
+            ]
+          },
+          {
+            "name": "立即同步",
+            "disabled": false,
+            "rect": [
+              481,
+              102,
+              91,
+              28
+            ]
+          },
+          {
+            "name": "立即备份快照",
+            "disabled": false,
+            "rect": [
+              580,
+              102,
+              115,
+              28
+            ]
+          }
+        ],
+        "focus": "立即备份快照",
+        "tabs": [
+          16,
+          263,
+          192,
+          40
+        ],
+        "overflow": 0
+      },
+      "release": 3202,
+      "ready": {
+        "t": 4343,
+        "buttons": [
+          {
+            "name": "在访达中打开",
+            "disabled": false,
+            "rect": [
+              37,
+              102,
+              113,
+              28
+            ]
+          },
+          {
+            "name": "在 Obsidian 中打开",
+            "disabled": false,
+            "rect": [
+              158,
+              102,
+              148,
+              28
+            ]
+          },
+          {
+            "name": "下载镜像压缩包 (.zip)",
+            "disabled": false,
+            "rect": [
+              315,
+              102,
+              158,
+              28
+            ]
+          },
+          {
+            "name": "立即同步",
+            "disabled": false,
+            "rect": [
+              481,
+              102,
+              91,
+              28
+            ]
+          },
+          {
+            "name": "立即备份快照",
+            "disabled": false,
+            "rect": [
+              580,
+              102,
+              115,
+              28
+            ]
+          },
+          {
+            "name": "复制路径",
+            "disabled": false,
+            "rect": [
+              916,
+              151,
+              90,
+              28
+            ]
+          }
+        ],
+        "focus": "立即备份快照",
+        "tabs": [
+          16,
+          263,
+          192,
+          40
+        ],
+        "overflow": 0
+      },
+      "hits": [
+        [
+          "在访达中打开",
+          "在访达中打开"
+        ],
+        [
+          "在 Obsidian 中打开",
+          "在 Obsidian 中打开"
+        ],
+        [
+          "下载镜像压缩包 (.zip)",
+          "下载镜像压缩包 (.zip)"
+        ],
+        [
+          "立即同步",
+          "立即同步"
+        ],
+        [
+          "立即备份快照",
+          "立即备份快照"
+        ]
+      ],
+      "frames": [
+        {
+          "ms": 236,
+          "buttons": [
+            [
+              "在访达中打开",
+              true,
+              37,
+              102,
+              113
+            ],
+            [
+              "在 Obsidian 中打开",
+              true,
+              158,
+              102,
+              148
+            ],
+            [
+              "下载镜像压缩包 (.zip)",
+              false,
+              315,
+              102,
+              158
+            ],
+            [
+              "立即同步",
+              false,
+              481,
+              102,
+              91
+            ],
+            [
+              "立即备份快照",
+              false,
+              580,
+              102,
+              115
+            ]
+          ]
+        },
+        {
+          "ms": 3213,
+          "buttons": [
+            [
+              "在访达中打开",
+              false,
+              37,
+              102,
+              113
+            ],
+            [
+              "在 Obsidian 中打开",
+              false,
+              158,
+              102,
+              148
+            ],
+            [
+              "下载镜像压缩包 (.zip)",
+              false,
+              315,
+              102,
+              158
+            ],
+            [
+              "立即同步",
+              false,
+              481,
+              102,
+              91
+            ],
+            [
+              "立即备份快照",
+              false,
+              580,
+              102,
+              115
+            ],
+            [
+              "复制路径",
+              false,
+              916,
+              151,
+              90
+            ]
+          ]
+        }
+      ],
+      "axBefore": [
+        [
+          "在访达中打开",
+          "disabled"
+        ],
+        [
+          "在 Obsidian 中打开",
+          "disabled"
+        ],
+        [
+          "下载镜像压缩包 (.zip)",
+          "enabled"
+        ],
+        [
+          "立即同步",
+          "enabled"
+        ],
+        [
+          "立即备份快照",
+          "enabled"
+        ]
+      ],
+      "axAfter": [
+        [
+          "在访达中打开",
+          "enabled"
+        ],
+        [
+          "在 Obsidian 中打开",
+          "enabled"
+        ],
+        [
+          "下载镜像压缩包 (.zip)",
+          "enabled"
+        ],
+        [
+          "立即同步",
+          "enabled"
+        ],
+        [
+          "立即备份快照",
+          "enabled"
+        ],
+        [
+          "复制路径",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Orchid",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Cedar",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Maple",
+          "enabled"
+        ],
+        [
+          "在文件夹中显示",
+          "enabled"
+        ],
+        [
+          "保存策略",
+          "enabled"
+        ]
+      ],
+      "calls": []
+    },
+    {
+      "id": "narrow",
+      "lang": "en",
+      "platform": "win32",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "pending": {
+        "t": 224,
+        "buttons": [
+          {
+            "name": "Open in Explorer",
+            "disabled": true,
+            "rect": [
+              37,
+              150,
+              136,
+              44
+            ]
+          },
+          {
+            "name": "Open in Obsidian",
+            "disabled": true,
+            "rect": [
+              181,
+              150,
+              141,
+              44
+            ]
+          },
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              202,
+              169,
+              44
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              214,
+              202,
+              100,
+              44
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              37,
+              254,
+              147,
+              44
+            ]
+          }
+        ],
+        "tabs": [
+          16,
+          477,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "focused": {
+        "t": 253,
+        "buttons": [
+          {
+            "name": "Open in Explorer",
+            "disabled": true,
+            "rect": [
+              37,
+              150,
+              136,
+              44
+            ]
+          },
+          {
+            "name": "Open in Obsidian",
+            "disabled": true,
+            "rect": [
+              181,
+              150,
+              141,
+              44
+            ]
+          },
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              202,
+              169,
+              44
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              214,
+              202,
+              100,
+              44
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              37,
+              254,
+              147,
+              44
+            ]
+          }
+        ],
+        "focus": "Save Backup Now",
+        "tabs": [
+          16,
+          477,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "release": 543,
+      "ready": {
+        "t": 745,
+        "buttons": [
+          {
+            "name": "Open in Explorer",
+            "disabled": false,
+            "rect": [
+              37,
+              150,
+              136,
+              44
+            ]
+          },
+          {
+            "name": "Open in Obsidian",
+            "disabled": false,
+            "rect": [
+              181,
+              150,
+              141,
+              44
+            ]
+          },
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              202,
+              169,
+              44
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              214,
+              202,
+              100,
+              44
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              37,
+              254,
+              147,
+              44
+            ]
+          },
+          {
+            "name": "Copy Path",
+            "disabled": false,
+            "rect": [
+              240,
+              319,
+              100,
+              44
+            ]
+          }
+        ],
+        "focus": "Save Backup Now",
+        "tabs": [
+          16,
+          477,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "hits": [
+        [
+          "Open in Explorer",
+          "Open in Explorer"
+        ],
+        [
+          "Open in Obsidian",
+          "Open in Obsidian"
+        ],
+        [
+          "Download Mirror (.zip)",
+          "Download Mirror (.zip)"
+        ],
+        [
+          "Sync Now",
+          "Sync Now"
+        ],
+        [
+          "Save Backup Now",
+          "Save Backup Now"
+        ]
+      ],
+      "frames": [
+        {
+          "ms": 225,
+          "buttons": [
+            [
+              "Open in Explorer",
+              true,
+              37,
+              150,
+              136
+            ],
+            [
+              "Open in Obsidian",
+              true,
+              181,
+              150,
+              141
+            ],
+            [
+              "Download Mirror (.zip)",
+              false,
+              37,
+              202,
+              169
+            ],
+            [
+              "Sync Now",
+              false,
+              214,
+              202,
+              100
+            ],
+            [
+              "Save Backup Now",
+              false,
+              37,
+              254,
+              147
+            ]
+          ]
+        },
+        {
+          "ms": 560,
+          "buttons": [
+            [
+              "Open in Explorer",
+              false,
+              37,
+              150,
+              136
+            ],
+            [
+              "Open in Obsidian",
+              false,
+              181,
+              150,
+              141
+            ],
+            [
+              "Download Mirror (.zip)",
+              false,
+              37,
+              202,
+              169
+            ],
+            [
+              "Sync Now",
+              false,
+              214,
+              202,
+              100
+            ],
+            [
+              "Save Backup Now",
+              false,
+              37,
+              254,
+              147
+            ],
+            [
+              "Copy Path",
+              false,
+              240,
+              319,
+              100
+            ]
+          ]
+        }
+      ],
+      "axBefore": [
+        [
+          "Open in Explorer",
+          "disabled"
+        ],
+        [
+          "Open in Obsidian",
+          "disabled"
+        ],
+        [
+          "Download Mirror (.zip)",
+          "enabled"
+        ],
+        [
+          "Sync Now",
+          "enabled"
+        ],
+        [
+          "Save Backup Now",
+          "enabled"
+        ]
+      ],
+      "axAfter": [
+        [
+          "Open in Explorer",
+          "enabled"
+        ],
+        [
+          "Open in Obsidian",
+          "enabled"
+        ],
+        [
+          "Download Mirror (.zip)",
+          "enabled"
+        ],
+        [
+          "Sync Now",
+          "enabled"
+        ],
+        [
+          "Save Backup Now",
+          "enabled"
+        ],
+        [
+          "Copy Path",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Orchid",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Cedar",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Maple",
+          "enabled"
+        ],
+        [
+          "Reveal in Folder",
+          "enabled"
+        ],
+        [
+          "Save Policy",
+          "enabled"
+        ]
+      ],
+      "calls": []
+    },
+    {
+      "id": "web",
+      "lang": "en",
+      "platform": "web",
+      "theme": "light",
+      "viewport": {
+        "width": 800,
+        "height": 720
+      },
+      "pending": {
+        "t": 218,
+        "buttons": [
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              102,
+              167,
+              28
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              212,
+              102,
+              100,
+              28
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              320,
+              102,
+              147,
+              28
+            ]
+          }
+        ],
+        "tabs": [
+          16,
+          263,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "focused": {
+        "t": 255,
+        "buttons": [
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              102,
+              167,
+              28
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              212,
+              102,
+              100,
+              28
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              320,
+              102,
+              147,
+              28
+            ]
+          }
+        ],
+        "focus": "Save Backup Now",
+        "tabs": [
+          16,
+          263,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "release": 542,
+      "ready": {
+        "t": 745,
+        "buttons": [
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              102,
+              167,
+              28
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              212,
+              102,
+              100,
+              28
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              320,
+              102,
+              147,
+              28
+            ]
+          },
+          {
+            "name": "Copy Path",
+            "disabled": false,
+            "rect": [
+              650,
+              151,
+              100,
+              28
+            ]
+          }
+        ],
+        "focus": "Save Backup Now",
+        "tabs": [
+          16,
+          263,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "hits": [
+        [
+          "Download Mirror (.zip)",
+          "Download Mirror (.zip)"
+        ],
+        [
+          "Sync Now",
+          "Sync Now"
+        ],
+        [
+          "Save Backup Now",
+          "Save Backup Now"
+        ]
+      ],
+      "frames": [
+        {
+          "ms": 219,
+          "buttons": [
+            [
+              "Download Mirror (.zip)",
+              false,
+              37,
+              102,
+              167
+            ],
+            [
+              "Sync Now",
+              false,
+              212,
+              102,
+              100
+            ],
+            [
+              "Save Backup Now",
+              false,
+              320,
+              102,
+              147
+            ]
+          ]
+        },
+        {
+          "ms": 559,
+          "buttons": [
+            [
+              "Download Mirror (.zip)",
+              false,
+              37,
+              102,
+              167
+            ],
+            [
+              "Sync Now",
+              false,
+              212,
+              102,
+              100
+            ],
+            [
+              "Save Backup Now",
+              false,
+              320,
+              102,
+              147
+            ],
+            [
+              "Copy Path",
+              false,
+              650,
+              151,
+              100
+            ]
+          ]
+        }
+      ],
+      "axBefore": [
+        [
+          "Download Mirror (.zip)",
+          "enabled"
+        ],
+        [
+          "Sync Now",
+          "enabled"
+        ],
+        [
+          "Save Backup Now",
+          "enabled"
+        ]
+      ],
+      "axAfter": [
+        [
+          "Download Mirror (.zip)",
+          "enabled"
+        ],
+        [
+          "Sync Now",
+          "enabled"
+        ],
+        [
+          "Save Backup Now",
+          "enabled"
+        ],
+        [
+          "Copy Path",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Orchid",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Cedar",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Maple",
+          "enabled"
+        ],
+        [
+          "Save Policy",
+          "enabled"
+        ]
+      ],
+      "calls": []
+    },
+    {
+      "id": "web-small",
+      "lang": "zh-CN",
+      "platform": "web",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "pending": {
+        "t": 217,
+        "buttons": [
+          {
+            "name": "下载镜像压缩包 (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              120,
+              156,
+              44
+            ]
+          },
+          {
+            "name": "立即同步",
+            "disabled": false,
+            "rect": [
+              201,
+              120,
+              91,
+              44
+            ]
+          },
+          {
+            "name": "立即备份快照",
+            "disabled": false,
+            "rect": [
+              37,
+              172,
+              115,
+              44
+            ]
+          }
+        ],
+        "tabs": [
+          16,
+          395,
+          192,
+          40
+        ],
+        "overflow": 0
+      },
+      "focused": {
+        "t": 254,
+        "buttons": [
+          {
+            "name": "下载镜像压缩包 (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              120,
+              156,
+              44
+            ]
+          },
+          {
+            "name": "立即同步",
+            "disabled": false,
+            "rect": [
+              201,
+              120,
+              91,
+              44
+            ]
+          },
+          {
+            "name": "立即备份快照",
+            "disabled": false,
+            "rect": [
+              37,
+              172,
+              115,
+              44
+            ]
+          }
+        ],
+        "focus": "立即备份快照",
+        "tabs": [
+          16,
+          395,
+          192,
+          40
+        ],
+        "overflow": 0
+      },
+      "release": 540,
+      "ready": {
+        "t": 742,
+        "buttons": [
+          {
+            "name": "下载镜像压缩包 (.zip)",
+            "disabled": false,
+            "rect": [
+              37,
+              120,
+              156,
+              44
+            ]
+          },
+          {
+            "name": "立即同步",
+            "disabled": false,
+            "rect": [
+              201,
+              120,
+              91,
+              44
+            ]
+          },
+          {
+            "name": "立即备份快照",
+            "disabled": false,
+            "rect": [
+              37,
+              172,
+              115,
+              44
+            ]
+          },
+          {
+            "name": "复制路径",
+            "disabled": false,
+            "rect": [
+              250,
+              237,
+              90,
+              44
+            ]
+          }
+        ],
+        "focus": "立即备份快照",
+        "tabs": [
+          16,
+          395,
+          192,
+          40
+        ],
+        "overflow": 0
+      },
+      "hits": [
+        [
+          "下载镜像压缩包 (.zip)",
+          "下载镜像压缩包 (.zip)"
+        ],
+        [
+          "立即同步",
+          "立即同步"
+        ],
+        [
+          "立即备份快照",
+          "立即备份快照"
+        ]
+      ],
+      "frames": [
+        {
+          "ms": 218,
+          "buttons": [
+            [
+              "下载镜像压缩包 (.zip)",
+              false,
+              37,
+              120,
+              156
+            ],
+            [
+              "立即同步",
+              false,
+              201,
+              120,
+              91
+            ],
+            [
+              "立即备份快照",
+              false,
+              37,
+              172,
+              115
+            ]
+          ]
+        },
+        {
+          "ms": 560,
+          "buttons": [
+            [
+              "下载镜像压缩包 (.zip)",
+              false,
+              37,
+              120,
+              156
+            ],
+            [
+              "立即同步",
+              false,
+              201,
+              120,
+              91
+            ],
+            [
+              "立即备份快照",
+              false,
+              37,
+              172,
+              115
+            ],
+            [
+              "复制路径",
+              false,
+              250,
+              237,
+              90
+            ]
+          ]
+        }
+      ],
+      "axBefore": [
+        [
+          "下载镜像压缩包 (.zip)",
+          "enabled"
+        ],
+        [
+          "立即同步",
+          "enabled"
+        ],
+        [
+          "立即备份快照",
+          "enabled"
+        ]
+      ],
+      "axAfter": [
+        [
+          "下载镜像压缩包 (.zip)",
+          "enabled"
+        ],
+        [
+          "立即同步",
+          "enabled"
+        ],
+        [
+          "立即备份快照",
+          "enabled"
+        ],
+        [
+          "复制路径",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Orchid",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Cedar",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Maple",
+          "enabled"
+        ],
+        [
+          "保存策略",
+          "enabled"
+        ]
+      ],
+      "calls": []
+    },
+    {
+      "id": "linux",
+      "lang": "en",
+      "platform": "linux",
+      "theme": "light",
+      "viewport": {
+        "width": 650,
+        "height": 720
+      },
+      "pending": {
+        "t": 234,
+        "buttons": [
+          {
+            "name": "Open Local Folder",
+            "disabled": true,
+            "rect": [
+              37,
+              102,
+              145,
+              44
+            ]
+          },
+          {
+            "name": "Open in Obsidian",
+            "disabled": true,
+            "rect": [
+              190,
+              102,
+              141,
+              44
+            ]
+          },
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              339,
+              102,
+              169,
+              44
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              37,
+              154,
+              100,
+              44
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              145,
+              154,
+              147,
+              44
+            ]
+          }
+        ],
+        "tabs": [
+          16,
+          347,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "focused": {
+        "t": 271,
+        "buttons": [
+          {
+            "name": "Open Local Folder",
+            "disabled": true,
+            "rect": [
+              37,
+              102,
+              145,
+              44
+            ]
+          },
+          {
+            "name": "Open in Obsidian",
+            "disabled": true,
+            "rect": [
+              190,
+              102,
+              141,
+              44
+            ]
+          },
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              339,
+              102,
+              169,
+              44
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              37,
+              154,
+              100,
+              44
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              145,
+              154,
+              147,
+              44
+            ]
+          }
+        ],
+        "focus": "Save Backup Now",
+        "tabs": [
+          16,
+          347,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "release": 543,
+      "ready": {
+        "t": 749,
+        "buttons": [
+          {
+            "name": "Open Local Folder",
+            "disabled": false,
+            "rect": [
+              37,
+              102,
+              145,
+              44
+            ]
+          },
+          {
+            "name": "Open in Obsidian",
+            "disabled": false,
+            "rect": [
+              190,
+              102,
+              141,
+              44
+            ]
+          },
+          {
+            "name": "Download Mirror (.zip)",
+            "disabled": false,
+            "rect": [
+              339,
+              102,
+              169,
+              44
+            ]
+          },
+          {
+            "name": "Sync Now",
+            "disabled": false,
+            "rect": [
+              37,
+              154,
+              100,
+              44
+            ]
+          },
+          {
+            "name": "Save Backup Now",
+            "disabled": false,
+            "rect": [
+              145,
+              154,
+              147,
+              44
+            ]
+          },
+          {
+            "name": "Copy Path",
+            "disabled": false,
+            "rect": [
+              500,
+              219,
+              100,
+              44
+            ]
+          }
+        ],
+        "focus": "Save Backup Now",
+        "tabs": [
+          16,
+          347,
+          256,
+          40
+        ],
+        "overflow": 0
+      },
+      "hits": [
+        [
+          "Open Local Folder",
+          "Open Local Folder"
+        ],
+        [
+          "Open in Obsidian",
+          "Open in Obsidian"
+        ],
+        [
+          "Download Mirror (.zip)",
+          "Download Mirror (.zip)"
+        ],
+        [
+          "Sync Now",
+          "Sync Now"
+        ],
+        [
+          "Save Backup Now",
+          "Save Backup Now"
+        ]
+      ],
+      "frames": [
+        {
+          "ms": 235,
+          "buttons": [
+            [
+              "Open Local Folder",
+              true,
+              37,
+              102,
+              145
+            ],
+            [
+              "Open in Obsidian",
+              true,
+              190,
+              102,
+              141
+            ],
+            [
+              "Download Mirror (.zip)",
+              false,
+              339,
+              102,
+              169
+            ],
+            [
+              "Sync Now",
+              false,
+              37,
+              154,
+              100
+            ],
+            [
+              "Save Backup Now",
+              false,
+              145,
+              154,
+              147
+            ]
+          ]
+        },
+        {
+          "ms": 555,
+          "buttons": [
+            [
+              "Open Local Folder",
+              false,
+              37,
+              102,
+              145
+            ],
+            [
+              "Open in Obsidian",
+              false,
+              190,
+              102,
+              141
+            ],
+            [
+              "Download Mirror (.zip)",
+              false,
+              339,
+              102,
+              169
+            ],
+            [
+              "Sync Now",
+              false,
+              37,
+              154,
+              100
+            ],
+            [
+              "Save Backup Now",
+              false,
+              145,
+              154,
+              147
+            ],
+            [
+              "Copy Path",
+              false,
+              500,
+              219,
+              100
+            ]
+          ]
+        }
+      ],
+      "axBefore": [
+        [
+          "Open Local Folder",
+          "disabled"
+        ],
+        [
+          "Open in Obsidian",
+          "disabled"
+        ],
+        [
+          "Download Mirror (.zip)",
+          "enabled"
+        ],
+        [
+          "Sync Now",
+          "enabled"
+        ],
+        [
+          "Save Backup Now",
+          "enabled"
+        ]
+      ],
+      "axAfter": [
+        [
+          "Open Local Folder",
+          "enabled"
+        ],
+        [
+          "Open in Obsidian",
+          "enabled"
+        ],
+        [
+          "Download Mirror (.zip)",
+          "enabled"
+        ],
+        [
+          "Sync Now",
+          "enabled"
+        ],
+        [
+          "Save Backup Now",
+          "enabled"
+        ],
+        [
+          "Copy Path",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Orchid",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Cedar",
+          "enabled"
+        ],
+        [
+          "MEMORY.md · Maple",
+          "enabled"
+        ],
+        [
+          "Reveal in Folder",
+          "enabled"
+        ],
+        [
+          "Save Policy",
+          "enabled"
+        ]
+      ],
+      "calls": []
+    }
+  ]
+}

@@ -1,0 +1,118 @@
+{
+  "revision": "c3d4a4c11d5e57e3c08e29e8c45829a1cad2c918",
+  "browser": "149.0.7827.55",
+  "cases": [
+    {
+      "platform": "darwin",
+      "width": 1056,
+      "crossResponsePress": "Backup dialog opened and Escape restored focus",
+      "mockCalls": [
+        [
+          "zip",
+          "ten_demo"
+        ],
+        [
+          "sync",
+          "ten_demo"
+        ],
+        [
+          "folder",
+          "/Demo/Local Mirror/Example"
+        ],
+        [
+          "obsidian",
+          "/Demo/Local Mirror/Example"
+        ],
+        [
+          "copy",
+          "/Demo/Local Mirror/Example"
+        ]
+      ],
+      "failure": "Reload, error and retry preserved command geometry. Retry did not overlap Copy Path.",
+      "empty": "ZIP available, no path targets enabled",
+      "cache": "Cached mount, failed revalidation and retry preserved command geometry, path actions blocked on failure"
+    },
+    {
+      "platform": "web",
+      "width": 390,
+      "crossResponsePress": "Backup dialog opened and Escape restored focus",
+      "mockCalls": [
+        [
+          "zip",
+          "ten_demo"
+        ],
+        [
+          "sync",
+          "ten_demo"
+        ],
+        [
+          "copy",
+          "/Demo/Local Mirror/Example"
+        ]
+      ],
+      "failure": "Reload, error and retry preserved command geometry. Retry did not overlap Copy Path.",
+      "empty": "ZIP available, no path targets enabled",
+      "cache": "Cached mount, failed revalidation and retry preserved command geometry, path actions blocked on failure"
+    },
+    {
+      "platform": "win32",
+      "width": 390,
+      "crossResponsePress": "Backup dialog opened and Escape restored focus",
+      "mockCalls": [
+        [
+          "zip",
+          "ten_demo"
+        ],
+        [
+          "sync",
+          "ten_demo"
+        ],
+        [
+          "folder",
+          "C:\\Demo\\Local Mirror\\Example"
+        ],
+        [
+          "obsidian",
+          "C:\\Demo\\Local Mirror\\Example"
+        ],
+        [
+          "copy",
+          "C:\\Demo\\Local Mirror\\Example"
+        ]
+      ],
+      "failure": "Reload, error and retry preserved command geometry. Retry did not overlap Copy Path.",
+      "empty": "ZIP available, no path targets enabled",
+      "cache": "Cached mount, failed revalidation and retry preserved command geometry, path actions blocked on failure"
+    },
+    {
+      "platform": "linux",
+      "width": 640,
+      "crossResponsePress": "Backup dialog opened and Escape restored focus",
+      "mockCalls": [
+        [
+          "zip",
+          "ten_demo"
+        ],
+        [
+          "sync",
+          "ten_demo"
+        ],
+        [
+          "folder",
+          "/Demo/Local Mirror/Example"
+        ],
+        [
+          "obsidian",
+          "/Demo/Local Mirror/Example"
+        ],
+        [
+          "copy",
+          "/Demo/Local Mirror/Example"
+        ]
+      ],
+      "failure": "Reload, error and retry preserved command geometry. Retry did not overlap Copy Path.",
+      "empty": "ZIP available, no path targets enabled",
+      "cache": "Cached mount, failed revalidation and retry preserved command geometry, path actions blocked on failure"
+    }
+  ]
+}

@@ -1,0 +1,235 @@
+before 4e3d042daf0bb43d4b2fca89985718d2e166c6c9   Chromium 149.0.7827.55
+All times in ms from just before clicking the entry link. The in-memory tree response is manually held. Rectangles are rounded CSS pixels (x, y, width, height).
+
+desktop | darwin | zh-CN | light | {'width': 1056, 'height': 760}
+  pending at 209 ms. Tab list y=171 px.
+    下载镜像压缩包 (.zip) (enabled)
+    立即同步 (enabled)
+    立即备份快照 (enabled)
+  ready at 4338 ms. Tab list y=259 px.
+    在访达中打开 (enabled)
+    在 Obsidian 中打开 (enabled)
+    复制路径 (enabled)
+    立即同步 (enabled)
+    立即备份快照 (enabled)
+    下载镜像压缩包 (.zip) (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    在文件夹中显示 (enabled)
+    保存策略 (enabled)
+  Response released at 3202 ms. Keyboard focus 立即备份快照 -> 立即备份快照
+  Hit test at each original center
+    下载镜像压缩包 (.zip) -> 在访达中打开
+    立即同步 -> 在 Obsidian 中打开
+    立即备份快照 -> 复制路径
+
+narrow | win32 | en | dark | {'width': 390, 'height': 844}
+  pending at 226 ms. Tab list y=287 px.
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+  ready at 753 ms. Tab list y=473 px.
+    Open in Explorer (enabled)
+    Open in Obsidian (enabled)
+    Copy Path (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+    Download Mirror (.zip) (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    Reveal in Folder (enabled)
+    Save Policy (enabled)
+  Response released at 541 ms. Keyboard focus Save Backup Now -> Save Backup Now
+  Hit test at each original center
+    Download Mirror (.zip) -> Open in Explorer
+    Sync Now -> Open in Obsidian
+    Save Backup Now -> Copy Path
+
+web | web | en | light | {'width': 800, 'height': 720}
+  pending at 214 ms. Tab list y=171 px.
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+  ready at 740 ms. Tab list y=263 px.
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+    Copy Path (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    Save Policy (enabled)
+  Response released at 540 ms. Keyboard focus Save Backup Now -> Save Backup Now
+  Hit test at each original center
+    Download Mirror (.zip) -> Download Mirror (.zip)
+    Sync Now -> Sync Now
+    Save Backup Now -> Save Backup Now
+
+web-small | web | zh-CN | dark | {'width': 390, 'height': 844}
+  pending at 210 ms. Tab list y=257 px.
+    下载镜像压缩包 (.zip) (enabled)
+    立即同步 (enabled)
+    立即备份快照 (enabled)
+  ready at 773 ms. Tab list y=395 px.
+    下载镜像压缩包 (.zip) (enabled)
+    立即同步 (enabled)
+    立即备份快照 (enabled)
+    复制路径 (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    保存策略 (enabled)
+  Response released at 543 ms. Keyboard focus 立即备份快照 -> 立即备份快照
+  Hit test at each original center
+    下载镜像压缩包 (.zip) -> 下载镜像压缩包 (.zip)
+    立即同步 -> 立即同步
+    立即备份快照 -> 立即备份快照
+
+linux | linux | en | light | {'width': 650, 'height': 720}
+  pending at 218 ms. Tab list y=187 px.
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+  ready at 754 ms. Tab list y=373 px.
+    Open Local Folder (enabled)
+    Open in Obsidian (enabled)
+    Copy Path (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+    Download Mirror (.zip) (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    Reveal in Folder (enabled)
+    Save Policy (enabled)
+  Response released at 541 ms. Keyboard focus Save Backup Now -> Save Backup Now
+  Hit test at each original center
+    Download Mirror (.zip) -> Open Local Folder
+    Sync Now -> Open in Obsidian
+    Save Backup Now -> Copy Path
+
+after c3d4a4c11d5e57e3c08e29e8c45829a1cad2c918   Chromium 149.0.7827.55
+All times in ms from just before clicking the entry link. The in-memory tree response is manually held. Rectangles are rounded CSS pixels (x, y, width, height).
+
+desktop | darwin | zh-CN | light | {'width': 1056, 'height': 760}
+  pending at 234 ms. Tab list y=263 px.
+    在访达中打开 (disabled)
+    在 Obsidian 中打开 (disabled)
+    下载镜像压缩包 (.zip) (enabled)
+    立即同步 (enabled)
+    立即备份快照 (enabled)
+  ready at 4343 ms. Tab list y=263 px.
+    在访达中打开 (enabled)
+    在 Obsidian 中打开 (enabled)
+    下载镜像压缩包 (.zip) (enabled)
+    立即同步 (enabled)
+    立即备份快照 (enabled)
+    复制路径 (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    在文件夹中显示 (enabled)
+    保存策略 (enabled)
+  Response released at 3202 ms. Keyboard focus 立即备份快照 -> 立即备份快照
+  Hit test at each original center
+    在访达中打开 -> 在访达中打开
+    在 Obsidian 中打开 -> 在 Obsidian 中打开
+    下载镜像压缩包 (.zip) -> 下载镜像压缩包 (.zip)
+    立即同步 -> 立即同步
+    立即备份快照 -> 立即备份快照
+
+narrow | win32 | en | dark | {'width': 390, 'height': 844}
+  pending at 224 ms. Tab list y=477 px.
+    Open in Explorer (disabled)
+    Open in Obsidian (disabled)
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+  ready at 745 ms. Tab list y=477 px.
+    Open in Explorer (enabled)
+    Open in Obsidian (enabled)
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+    Copy Path (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    Reveal in Folder (enabled)
+    Save Policy (enabled)
+  Response released at 543 ms. Keyboard focus Save Backup Now -> Save Backup Now
+  Hit test at each original center
+    Open in Explorer -> Open in Explorer
+    Open in Obsidian -> Open in Obsidian
+    Download Mirror (.zip) -> Download Mirror (.zip)
+    Sync Now -> Sync Now
+    Save Backup Now -> Save Backup Now
+
+web | web | en | light | {'width': 800, 'height': 720}
+  pending at 218 ms. Tab list y=263 px.
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+  ready at 745 ms. Tab list y=263 px.
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+    Copy Path (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    Save Policy (enabled)
+  Response released at 542 ms. Keyboard focus Save Backup Now -> Save Backup Now
+  Hit test at each original center
+    Download Mirror (.zip) -> Download Mirror (.zip)
+    Sync Now -> Sync Now
+    Save Backup Now -> Save Backup Now
+
+web-small | web | zh-CN | dark | {'width': 390, 'height': 844}
+  pending at 217 ms. Tab list y=395 px.
+    下载镜像压缩包 (.zip) (enabled)
+    立即同步 (enabled)
+    立即备份快照 (enabled)
+  ready at 742 ms. Tab list y=395 px.
+    下载镜像压缩包 (.zip) (enabled)
+    立即同步 (enabled)
+    立即备份快照 (enabled)
+    复制路径 (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    保存策略 (enabled)
+  Response released at 540 ms. Keyboard focus 立即备份快照 -> 立即备份快照
+  Hit test at each original center
+    下载镜像压缩包 (.zip) -> 下载镜像压缩包 (.zip)
+    立即同步 -> 立即同步
+    立即备份快照 -> 立即备份快照
+
+linux | linux | en | light | {'width': 650, 'height': 720}
+  pending at 234 ms. Tab list y=347 px.
+    Open Local Folder (disabled)
+    Open in Obsidian (disabled)
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+  ready at 749 ms. Tab list y=347 px.
+    Open Local Folder (enabled)
+    Open in Obsidian (enabled)
+    Download Mirror (.zip) (enabled)
+    Sync Now (enabled)
+    Save Backup Now (enabled)
+    Copy Path (enabled)
+    MEMORY.md · Orchid (enabled)
+    MEMORY.md · Cedar (enabled)
+    MEMORY.md · Maple (enabled)
+    Reveal in Folder (enabled)
+    Save Policy (enabled)
+  Response released at 543 ms. Keyboard focus Save Backup Now -> Save Backup Now
+  Hit test at each original center
+    Open Local Folder -> Open Local Folder
+    Open in Obsidian -> Open in Obsidian
+    Download Mirror (.zip) -> Download Mirror (.zip)
+    Sync Now -> Sync Now
+    Save Backup Now -> Save Backup Now
