@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -26,7 +26,7 @@ import {
   buildMinimalNodeBuildEnv,
   buildMinimalProbeEnv,
   isSensitiveObjectKey,
-  LIVE_TEMP_PREFIX,
+  liveTempPrefix,
   parseLiveSmokeArgs,
   sanitizeReport,
   sanitizeText,
@@ -49,15 +49,78 @@ const scriptPath = path.join(
 );
 const tempDirs: string[] = [];
 
-// tsx binds a Unix socket below both nested temp roots. A macOS TMPDIR
-// can already use most of the socket path limit before either is created.
-const signalTempRoot =
-  process.platform === "darwin" ? realpathSync("/tmp") : os.tmpdir();
-
 const makeTempDir = (prefix: string, parent = os.tmpdir()): string => {
   const dir = mkdtempSync(path.join(parent, prefix));
   tempDirs.push(dir);
   return dir;
+};
+
+const shortTempRoot = (): string => {
+  // macOS sandboxes may allow the user's private temp directory only.
+  if (process.platform !== "darwin") return "/tmp";
+  const dir = execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], {
+    encoding: "utf8",
+  });
+  return realpathSync(dir.trim());
+};
+
+const signalTempParent = (
+  parent: string,
+  platform: NodeJS.Platform,
+  uid: number,
+  fallback = shortTempRoot,
+): string => {
+  if (platform === "win32") return parent;
+  // Both fixture prefixes have the same length. Reserve six random bytes
+  // per mkdtemp, the largest PID and the terminating NUL in sun_path.
+  const pid = platform === "darwin" ? "99999" : "4194304";
+  const socket = `p-XXXXXX/t/${liveTempPrefix(platform)}XXXXXX/tsx-${uid}/${pid}.pipe`;
+  const capacity = platform === "linux" ? 108 : 104;
+  const fits = (dir: string) =>
+    path.posix.isAbsolute(dir) &&
+    Buffer.byteLength(path.posix.join(dir, socket)) < capacity;
+  if (fits(parent)) return parent;
+  const shorter = fallback();
+  if (!fits(shorter)) throw new Error("No temp root fits the tsx socket");
+  return shorter;
+};
+
+const makeSignalFixture = (
+  kind: "auth" | "pg",
+  signal: NodeJS.Signals,
+  baseEnv = process.env,
+) => {
+  const windows = process.platform === "win32";
+  const parent = signalTempParent(
+    os.tmpdir(),
+    process.platform,
+    process.geteuid?.() ?? 0,
+  );
+  const prefix = windows
+    ? `linger-live-${kind === "pg" ? "pg-" : ""}sig-${signal}-`
+    : kind === "pg"
+      ? "p-"
+      : "a-";
+  const harnessRoot = makeTempDir(prefix, parent);
+  const fakeHome = path.join(harnessRoot, "fake-home");
+  const isolatedTmp = path.join(harnessRoot, windows ? "isolated-tmp" : "t");
+  const fakeBinDir =
+    kind === "pg"
+      ? path.join(isolatedTmp, "prebuilt-fixtures")
+      : path.join(harnessRoot, "fake-bins");
+  const fakeCliDir = path.join(fakeBinDir, "cli");
+  mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
+  mkdirSync(isolatedTmp, { recursive: true });
+  mkdirSync(fakeCliDir, { recursive: true });
+  // The live runner nests TMPDIR again. Trust only this fixture's binaries,
+  // even when the parent process points RUNNER_TEMP at a different tree.
+  const env = {
+    ...baseEnv,
+    HOME: fakeHome,
+    TMPDIR: isolatedTmp,
+    ...(windows ? {} : { RUNNER_TEMP: fakeBinDir }),
+  };
+  return { harnessRoot, fakeHome, isolatedTmp, fakeBinDir, fakeCliDir, env };
 };
 
 const waitUntil = async (
@@ -242,7 +305,7 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
       {
         homeAliasPath: `${homeAlias}/.lingerx/secret`,
         homeCanonicalPath: `${canonicalHome}/.codex/auth.json`,
-        privateVarPath: `/private/var/folders/xx/123456/T/${LIVE_TEMP_PREFIX}abc/state`,
+        privateVarPath: `/private/var/folders/xx/123456/T/${liveTempPrefix()}abc/state`,
         tmpPath: "/tmp/linger-live-123/state",
         // Nested object with sensitive keys, deep arrays, and Error instance:
         nested: {
@@ -1009,16 +1072,63 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
     });
   });
 
+  it.each([
+    ["darwin", 501, 63],
+    ["darwin", 4294967294, 56],
+    ["linux", 1000, 64],
+    ["linux", 4294967294, 58],
+  ] as const)(
+    "budgets the tsx socket in bytes on %s for uid %i",
+    (platform, uid, limit) => {
+      const root = "/" + "x".repeat(limit - 1);
+      const fallback = () => "/tmp";
+      expect(signalTempParent(root, platform, uid, fallback)).toBe(root);
+      const tooLong = root.slice(0, -1) + "\u00e9";
+      expect(signalTempParent(tooLong, platform, uid, fallback)).toBe("/tmp");
+      expect(() =>
+        signalTempParent(tooLong, platform, uid, () => tooLong),
+      ).toThrow(/No temp root fits/);
+    },
+  );
+
+  it("keeps the configured Windows temp root for named pipes", () => {
+    const parent = "C:\\temp\\" + "x".repeat(128);
+    expect(signalTempParent(parent, "win32", 0, () => "/tmp")).toBe(parent);
+  });
+
+  it.each(["auth", "pg"] as const)(
+    "isolates %s prebuilt roots with or without an inherited RUNNER_TEMP",
+    (kind) => {
+      for (const baseEnv of [{}, { RUNNER_TEMP: "/unrelated" }]) {
+        const { env, fakeBinDir, fakeCliDir, isolatedTmp } = makeSignalFixture(
+          kind,
+          "SIGINT",
+          baseEnv,
+        );
+        const tmpRoot = mkdtempSync(path.join(isolatedTmp, liveTempPrefix()));
+        const daemonBin = path.join(fakeBinDir, "daemon");
+        const runner = buildMinimalLiveRunnerEnv({
+          isolatedHome: path.join(tmpRoot, "home"),
+          tmpRoot,
+          binaries: { daemonBin, cliDir: fakeCliDir },
+          baseEnv: env,
+        });
+        expect(runner.TMPDIR).toBe(tmpRoot);
+        expect(runner.RUNNER_TEMP).toBe(
+          process.platform === "win32"
+            ? (baseEnv.RUNNER_TEMP ?? isolatedTmp)
+            : fakeBinDir,
+        );
+        expect(runner.LINGER_P0_DAEMON_BINARY).toBe(daemonBin);
+        expect(runner.LINGER_P0_TEAMHUB_CLI_DIR).toBe(fakeCliDir);
+      }
+    },
+  );
+
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     it(`cleans up staged credentials, temp directories, and child processes with zero residue on ${signal}`, async () => {
-      const harnessRoot = makeTempDir(`lx-auth-${signal}-`, signalTempRoot);
-      const fakeHome = path.join(harnessRoot, "fake-home");
-      const isolatedTmp = path.join(harnessRoot, "tmp");
-      const fakeBinDir = path.join(harnessRoot, "fake-bins");
-      const fakeCliDir = path.join(fakeBinDir, "cli");
-      mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
-      mkdirSync(isolatedTmp, { recursive: true });
-      mkdirSync(fakeCliDir, { recursive: true });
+      const { fakeHome, isolatedTmp, fakeBinDir, fakeCliDir, env } =
+        makeSignalFixture("auth", signal);
 
       // Stage BOTH codex AND antigravity mock credentials in fakeHome so we also
       // prove `--runtimes codex` NEVER copies Antigravity credentials into tmpRoot (P1-5).
@@ -1074,18 +1184,14 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
         ],
         {
           cwd: repoRoot,
-          env: {
-            ...process.env,
-            HOME: fakeHome,
-            TMPDIR: isolatedTmp,
-          },
+          env,
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
 
       const findStagedAuth = (): boolean => {
         for (const entry of readdirSync(isolatedTmp)) {
-          if (!entry.startsWith(LIVE_TEMP_PREFIX)) continue;
+          if (!entry.startsWith(liveTempPrefix())) continue;
           const staged = path.join(
             isolatedTmp,
             entry,
@@ -1157,14 +1263,14 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
         return;
       }
 
-      const harnessRoot = makeTempDir(`lx-pg-${signal}-`, signalTempRoot);
-      const fakeHome = path.join(harnessRoot, "fake-home");
-      const isolatedTmp = path.join(harnessRoot, "tmp");
-      const fakeBinDir = path.join(isolatedTmp, "prebuilt-fixtures");
-      const fakeCliDir = path.join(fakeBinDir, "cli");
-      mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
-      mkdirSync(isolatedTmp, { recursive: true });
-      mkdirSync(fakeCliDir, { recursive: true });
+      const {
+        harnessRoot,
+        fakeHome,
+        isolatedTmp,
+        fakeBinDir,
+        fakeCliDir,
+        env,
+      } = makeSignalFixture("pg", signal);
 
       writeFileSync(
         path.join(fakeHome, ".codex", "auth.json"),
@@ -1221,9 +1327,7 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
         {
           cwd: repoRoot,
           env: {
-            ...process.env,
-            HOME: fakeHome,
-            TMPDIR: isolatedTmp,
+            ...env,
             LINGER_P0_PG_BIN: pgBin,
             LINGER_P0_POSTGRES_ADMIN_URL: "",
           },
