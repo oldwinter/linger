@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import { useRef } from "react";
 import {
   MemoryRouter,
   Route,
@@ -14,37 +15,61 @@ import {
   openPanelTab,
   readPanelTabState,
 } from "./task-sidebar/panel-tab-store";
-import { useRoomPanelSidebar } from "./use-room-panel-sidebar";
+import {
+  useDetailPanelFocusReturn,
+  useRoomPanelSidebar,
+} from "./use-room-panel-sidebar";
 
 const scope = { accountId: "a", tenantId: "t", roomId: "one" };
 
-function Room() {
-  const { roomId } = useParams();
-  return <RoomPanel key={roomId} roomId={roomId!} />;
+interface Visit {
+  accountId?: string;
+  tenantId?: string;
+  layout?: "simple" | "preview" | "expert";
 }
 
-function RoomPanel({ roomId }: { roomId: string }) {
+function Room(props: Visit) {
+  const { roomId } = useParams();
+  return <RoomPanel key={roomId} roomId={roomId!} {...props} />;
+}
+
+function RoomPanel({ layout, ...identity }: Visit & { roomId: string }) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const profileOpen = searchParams.has("profile");
+  const roomSurfaceRef = useRef<HTMLElement>(null);
   const panel = useRoomPanelSidebar({
-    profileOpen: false,
-    scope: { ...scope, roomId },
+    layout,
+    profileOpen,
+    scope: { ...scope, ...identity },
     searchParams,
     setSearchParams,
   });
+  const open = useDetailPanelFocusReturn({
+    detailOpen: profileOpen || panel.panelVisible,
+    openPanelTab: panel.openPanelTab,
+    preventScroll: false,
+    roomSurfaceRef,
+  });
   return (
     <>
-      <button
-        onClick={() => panel.openPanelTab({ kind: "file", documentId: "b" })}
-      >
-        Open document
-      </button>
+      <main ref={roomSurfaceRef} tabIndex={-1}>
+        <button onClick={() => open({ kind: "file", documentId: "b" })}>
+          Open document
+        </button>
+        <button onClick={() => open({ kind: "routines" })}>Open tool</button>
+        <button onClick={() => setSearchParams({ profile: "member" })}>
+          Profile
+        </button>
+      </main>
       <button onClick={panel.closePanel}>Close</button>
-      <output>{panel.panelVisible ? "visible" : "collapsed"}</output>
+      <output data-explicit={panel.hasExplicitPanelIntent("a:t:one")}>
+        {profileOpen ? "profile" : panel.panelVisible ? "visible" : "collapsed"}
+      </output>
     </>
   );
 }
 
-function WindowRoutes() {
+function WindowRoutes(props: Visit) {
   const navigate = useNavigate();
   return (
     <RoomPanelHistory>
@@ -55,20 +80,25 @@ function WindowRoutes() {
       <button onClick={() => void navigate("/room/two")}>Other room</button>
       <button onClick={() => void navigate("/room/one")}>New visit</button>
       <button onClick={() => void navigate(-1)}>Back</button>
+      <button onClick={() => void navigate(1)}>Forward</button>
       <Routes>
-        <Route path="/room/:roomId" element={<Room />} />
+        <Route path="/room/:roomId" element={<Room {...props} />} />
         <Route path="/settings/*" element={null} />
       </Routes>
     </RoomPanelHistory>
   );
 }
 
-function openWindow() {
-  return render(
+function windowRoutes(props: Visit = {}) {
+  return (
     <MemoryRouter initialEntries={["/room/one"]}>
-      <WindowRoutes />
-    </MemoryRouter>,
+      <WindowRoutes {...props} />
+    </MemoryRouter>
   );
+}
+
+function openWindow() {
+  return render(windowRoutes());
 }
 
 function click(name: string) {
@@ -77,6 +107,9 @@ function click(name: string) {
 
 beforeEach(() => {
   vi.stubGlobal("innerWidth", 1573);
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(max-width: 70rem)" && window.innerWidth <= 1120,
+  }));
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -136,6 +169,97 @@ it("does not reopen a different tool when the document is no longer active", () 
   click("Open document");
   click("Activity");
   openPanelTab(scope, { kind: "terminals", title: "Terminals" });
+  click("Back");
+  expect(screen.getByRole("status")).toHaveTextContent("collapsed");
+});
+
+it("returns focus to the Room after navigation and to a manual opener that remains mounted", () => {
+  openWindow();
+  const opener = screen.getByRole("button", { name: "Open document" });
+  opener.focus();
+  click("Open document");
+  click("Close");
+  expect(opener).toHaveFocus();
+  click("Open document");
+  click("Activity");
+  screen.getByRole("button", { name: "Back" }).focus();
+  click("Back");
+  click("Close");
+  expect(screen.getByRole("main")).toHaveFocus();
+});
+
+it("restores the document entry across a profile POP without reopening a later close", () => {
+  openWindow();
+  click("Open document");
+  click("Profile");
+  click("Activity");
+  click("Back");
+  expect(screen.getByRole("status")).toHaveTextContent("profile");
+  click("Back");
+  expect(screen.getByRole("status")).toHaveTextContent("visible");
+  expect(screen.getByRole("status")).toHaveAttribute("data-explicit", "true");
+  click("Forward");
+  expect(screen.getByRole("status")).toHaveTextContent("profile");
+  click("Back");
+  expect(screen.getByRole("status")).toHaveTextContent("visible");
+  click("Close");
+  click("Forward");
+  click("Back");
+  expect(screen.getByRole("status")).toHaveTextContent("collapsed");
+  expect(screen.getByRole("status")).toHaveAttribute("data-explicit", "true");
+});
+
+it("does not treat a tool-only visit as a document if another window selects a file", () => {
+  openWindow();
+  click("Open document");
+  click("Open tool");
+  click("Activity");
+  openPanelTab(scope, { kind: "file", documentId: "b", title: "Second" });
+  click("Back");
+  expect(screen.getByRole("status")).toHaveTextContent("collapsed");
+});
+
+it("gives an explicit Thread route priority over a previously active document", () => {
+  render(
+    <MemoryRouter initialEntries={["/room/one?thread=message"]}>
+      <WindowRoutes />
+    </MemoryRouter>,
+  );
+  click("Open document");
+  expect(readPanelTabState(scope).activeTabId).toBe("file:b");
+  click("Activity");
+  click("Back");
+  expect(readPanelTabState(scope).activeTabId).toBe("thread:message");
+});
+
+it.each([1119, 1120, 1121])(
+  "respects the inclusive overlay boundary at %i px",
+  (width) => {
+    openWindow();
+    click("Open document");
+    click("Activity");
+    vi.stubGlobal("innerWidth", width);
+    click("Back");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      width > 1120 ? "visible" : "collapsed",
+    );
+  },
+);
+
+it.each<Visit>([
+  { accountId: "another-account" },
+  { tenantId: "another-tenant" },
+  { layout: "simple" },
+  { layout: "preview" },
+])("does not carry an expert return into %o", (target) => {
+  const view = openWindow();
+  click("Open document");
+  click("Activity");
+  openPanelTab(
+    { ...scope, ...target },
+    { kind: "file", documentId: "b", title: "Second" },
+  );
+  view.rerender(windowRoutes(target));
   click("Back");
   expect(screen.getByRole("status")).toHaveTextContent("collapsed");
 });
