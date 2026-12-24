@@ -58,6 +58,7 @@ import {
   type WorldRadioAudioEngineStatus,
 } from "./world-radio-audio-engine";
 import { WorldRadioGlobe } from "./world-radio-globe";
+import { WorldRadioMiniBarEnhancement } from "./world-radio-mini-bar-strip";
 import { WorldRadioPage } from "./world-radio-page";
 import { WorldRadioPopover } from "./world-radio-popover";
 import {
@@ -217,6 +218,82 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     setWorldRadioFetchForTest(null);
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   });
+
+  it.each([
+    ["zh-CN", true, "Canberra ACT", "11:32"],
+    ["en", false, "Canberra ACT", "11:32"],
+    ["en", true, "Australia", ""],
+  ] as const)(
+    "shares the station clock across %s surfaces (embedded=%s, %s)",
+    async (language, embedded, city, time) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-24T00:32:08Z"));
+      await setLanguage(language);
+      setWorldRadioFetchForTest(async (url) =>
+        url === "/world-radio/catalog.v1.json.gz"
+          ? new Response(null, { status: 404 })
+          : Response.json({
+              version: 1,
+              tables: {
+                countries: ["AU"],
+                cities: [city],
+                tags: [],
+                languages: [],
+                codecs: ["MP3"],
+              },
+              columns: {
+                id: ["test-act"],
+                name: ["TrustFM"],
+                url: ["https://example.invalid/radio"],
+                cc: [0],
+                city: [0],
+                lat: [-35.28],
+                lon: [149.13],
+                langs: [[]],
+                tags: [[]],
+                codec: [0],
+                bitrate: [128],
+                httpsReady: [1],
+              },
+            }),
+      );
+      const synced: WorldRadioDesktopState[] = [];
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        worldRadio: {
+          syncState: (payload: WorldRadioDesktopState) => synced.push(payload),
+        },
+      };
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
+            <MemoryRouter>
+              <WorldRadioPage embedded={embedded} tenantId="demo" />
+              <WorldRadioMiniBarEnhancement tenantId="demo" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      const stage = screen.getByTestId("world-radio-stage");
+      expect(
+        await within(stage).findByRole("heading", { name: city }),
+      ).toBeVisible();
+      const bar = screen.getByTestId("world-radio-minibar-station");
+      expect(bar).toHaveAccessibleDescription(time ? `${city} ${time}` : city);
+      fireEvent.click(bar);
+      const popover = await screen.findByTestId("world-radio-popover");
+      for (const surface of [stage, bar, popover]) {
+        if (time) expect(within(surface).getByText(time)).toBeVisible();
+        else expect(surface).not.toHaveTextContent(/\d{2}:\d{2}/u);
+      }
+      syncWorldRadioDesktopSnapshot(getWorldRadioState());
+      expect(synced.at(-1)?.localTime).toBe(time);
+      expect(getWorldRadioState().playbackStatus).toBe("off");
+    },
+  );
 
   it("never calls engine.pause() from superseded tune generations during 90ms rapid switches (#1128)", async () => {
     vi.useFakeTimers();
@@ -862,6 +939,7 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     });
 
     const combined = drawnTexts.join("");
+    expect(drawnTexts).toContain("21:00");
     expect(combined).toContain("\u8fdc\u65b9\u7535\u6ce2\u90ae\u6233");
     expect(combined).toContain(
       "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2\u56fe\u96c6",

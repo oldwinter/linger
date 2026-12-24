@@ -2,10 +2,10 @@ import { geoCircle, geoGraticule10, geoOrthographic, geoPath } from "d3-geo";
 
 import {
   computeSubsolarPoint,
-  estimateLocalTime,
   formatCoordinates,
   formatCountryName,
 } from "./geo-math";
+import { stationClock } from "./station-clock";
 import type { WorldRadioResolvedGlobeTheme, WorldRadioStation } from "./types";
 import {
   getFibonacciLandDots,
@@ -351,7 +351,7 @@ export async function renderWorldRadioPostcard(
   const atlas = await loadWorldRadioAtlas().catch(() => null);
   const now = options.now ?? new Date();
   const palette = WORLD_RADIO_THEME_PALETTES[options.theme];
-  const localClock = estimateLocalTime(options.station.lon, now);
+  const localClock = stationClock(options.station, now);
   const coordsText = formatCoordinates(
     options.station.lat,
     options.station.lon,
@@ -360,7 +360,9 @@ export async function renderWorldRadioPostcard(
     options.station.countryCode,
     options.locale ?? "en",
   );
-  const dateStamp = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, "0")}.${String(now.getDate()).padStart(2, "0")}`;
+  const dateStamp =
+    localClock?.dateStamp ??
+    `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, "0")}.${String(now.getDate()).padStart(2, "0")}`;
   const copy = formatWorldRadioPostcardCopy(
     options.locale,
     options.exploredCountriesCount,
@@ -495,7 +497,7 @@ export async function renderWorldRadioPostcard(
     // Telemetry strip: local clock + weather + bitrate
     ctx.font = "500 32px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = palette.ink;
-    ctx.fillText(localClock.hhmm, leftX, 386);
+    if (localClock) ctx.fillText(localClock.hhmm, leftX, 386);
 
     ctx.font = `400 13px ${metaFont}`;
     ctx.fillStyle = palette.inkMuted;
@@ -594,7 +596,7 @@ export async function renderWorldRadioPostcard(
 
     ctx.font = "500 42px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = palette.ink;
-    ctx.fillText(localClock.hhmm, leftX, 1172);
+    if (localClock) ctx.fillText(localClock.hhmm, leftX, 1172);
 
     ctx.font = `400 15px ${metaFont}`;
     ctx.fillStyle = palette.inkMuted;

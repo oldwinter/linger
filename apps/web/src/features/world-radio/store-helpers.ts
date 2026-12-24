@@ -2,7 +2,8 @@ import { getLanguage } from "@/i18n/language";
 
 import { applyAiTuneFilterWithFallback, isAiTuneFilterEmpty } from "./ai-tuner";
 import { syncWorldRadioDesktopState } from "./desktop-bridge";
-import { classifyWmoWeatherCode, estimateLocalTime } from "./geo-math";
+import { classifyWmoWeatherCode } from "./geo-math";
+import { stationClock } from "./station-clock";
 import type { WorldRadioState, WorldRadioStation } from "./types";
 
 type WeatherKind = ReturnType<typeof classifyWmoWeatherCode>;
@@ -258,7 +259,9 @@ export function syncWorldRadioDesktopSnapshot(current: WorldRadioState): void {
         locale,
       )
     : undefined;
-  const localTime = station ? estimateLocalTime(station.lon).hhmm : "";
+  const localTime = station
+    ? (stationClock(station, new Date())?.hhmm ?? "")
+    : "";
   const bitrateKbps =
     current.sourceMode === "world-radio"
       ? (current.streamBitrateKbps ?? station?.bitrate)

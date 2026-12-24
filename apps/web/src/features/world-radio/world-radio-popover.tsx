@@ -35,11 +35,11 @@ import { useTranslation } from "@/i18n/use-translation";
 import {
   classifyWmoWeatherCode,
   computeSolarPhase,
-  estimateLocalTime,
   formatCountryName,
   formatLanguageName,
   formatWorldRadioCityLabel,
 } from "./geo-math";
+import { stationClock } from "./station-clock";
 import {
   applyWorldRadioAiTunePrompt,
   clearWorldRadioAiTune,
@@ -159,7 +159,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
-  const localClock = station ? estimateLocalTime(station.lon, nowTick) : null;
+  const localClock = station ? stationClock(station, nowTick) : null;
   const solarPhase = station
     ? computeSolarPhase(station.lat, station.lon, nowTick)
     : "day";
@@ -328,19 +328,17 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
           {/* Local Clock + Solar Phase + Opt-in Weather Chip */}
           {station && radio.sourceMode === "world-radio" ? (
             <div className="wr-popover-meta-row">
-              {localClock ? (
-                <span
-                  className="wr-mono-meta"
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                  }}
-                >
-                  <Icon icon={solarPhaseIcon(solarPhase)} size={12} />
-                  <span>{localClock.hhmm}</span>
-                </span>
-              ) : null}
+              <span
+                className="wr-mono-meta"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                <Icon icon={solarPhaseIcon(solarPhase)} size={12} />
+                {localClock ? <span>{localClock.hhmm}</span> : null}
+              </span>
               {showSecondaryCountry ? (
                 <span className="wr-mono-meta">{stationCountryLabel}</span>
               ) : null}
