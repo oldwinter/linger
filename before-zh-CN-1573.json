@@ -1,0 +1,34 @@
+[
+  {
+    "name": "启动",
+    "disabled": false
+  },
+  {
+    "name": "下载",
+    "disabled": false
+  },
+  {
+    "name": "下载",
+    "disabled": false
+  },
+  {
+    "name": "卸载引擎",
+    "disabled": false
+  },
+  {
+    "name": "下载",
+    "disabled": false
+  },
+  {
+    "name": "下载",
+    "disabled": false
+  },
+  {
+    "name": "卸载引擎",
+    "disabled": false
+  },
+  {
+    "name": "下载",
+    "disabled": false
+  }
+]

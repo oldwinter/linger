@@ -1,0 +1,37 @@
+[
+  {
+    "name": "Start oMLX",
+    "disabled": false
+  },
+  {
+    "name": "Download Qwen3-Embedding-0.6B",
+    "disabled": false
+  },
+  {
+    "name": "Download Qwen3-Reranker-0.6B",
+    "disabled": false
+  },
+  {
+    "name": "Uninstall engine mflux",
+    "disabled": false
+  },
+  {
+    "name": "Download FLUX.2 Klein 4B",
+    "description": "The full model needs about 4.3 GB. Only 2 GB free.",
+    "disabled": false
+  },
+  {
+    "name": "Download Z-Image-Turbo",
+    "description": "The full model needs about 5.5 GB. Only 2 GB free.",
+    "disabled": false
+  },
+  {
+    "name": "Uninstall engine mlx-video",
+    "disabled": false
+  },
+  {
+    "name": "Download Wan2.1-T2V-1.3B",
+    "description": "The full model needs about 4.8 GB. Only 2 GB free.",
+    "disabled": false
+  }
+]
