@@ -33,6 +33,8 @@ import {
 } from "./room-message-sender";
 import {
   createMemoryRoomMessageOutbox,
+  roomMessageReceipt,
+  StaleRoomMessageIntent,
   type PersistedRoomMessageIntent,
 } from "./room-message-outbox";
 import { useRoomMessageDelivery } from "./use-room-message-delivery";
@@ -231,6 +233,227 @@ describe("Room Message delivery identity", () => {
     expect(await store.list(saved.scope)).toMatchObject([expected]);
     await act(() => tab.result.current.cancelMessage("one"));
     expect(await store.list(saved.scope)).toEqual([]);
+  });
+
+  it.each(["stale read", "stale display", "stale pause"])(
+    "pauses the latest uncertain send when cancel fails after a %s",
+    async (race) => {
+      const store = createMemoryRoomMessageOutbox();
+      const scope = testOutboxScope("room-1");
+      const original = persistedIntent(scope, "one", "Keep this");
+      const newer = {
+        ...original,
+        status: "unknown" as const,
+        deliveryLease: { owner: "other tab", until: 1 },
+        uploadAttempts: [1],
+      };
+      await store.put({
+        ...original,
+        status: race === "stale read" ? "unknown" : "failed",
+      });
+      const create = vi.fn();
+      const first = renderStoredDelivery(store, create);
+      await waitFor(() =>
+        expect(first.result.current.outgoing).toHaveLength(1),
+      );
+      if (race === "stale read") {
+        const remove = store.remove;
+        vi.spyOn(store, "remove").mockImplementationOnce(async (...args) => {
+          await store.put(newer);
+          await remove(...args);
+        });
+      } else if (race === "stale pause") {
+        const put = store.put;
+        vi.spyOn(store, "remove").mockRejectedValueOnce(new DOMException());
+        vi.spyOn(store, "put").mockImplementationOnce(async (...args) => {
+          await put(newer);
+          await put(...args);
+        });
+      } else {
+        await store.put(newer);
+        vi.spyOn(store, "remove").mockRejectedValueOnce(new DOMException());
+      }
+      await act(() => first.result.current.cancelMessage("one"));
+      expect(await store.list(scope)).toMatchObject([
+        {
+          ...newer,
+          heldByPerson: true,
+          failure: { reason: "outbox_cancel_failed" },
+        },
+      ]);
+      first.unmount();
+      const second = renderStoredDelivery(store, create);
+      await waitFor(() =>
+        expect(second.result.current.outgoing).toHaveLength(1),
+      );
+      const hidden = vi.spyOn(document, "hidden", "get");
+      await act(async () => {
+        hidden.mockReturnValue(true);
+        document.dispatchEvent(new Event("visibilitychange"));
+        hidden.mockReturnValue(false);
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(create).not.toHaveBeenCalled();
+      await act(() => second.result.current.cancelMessage("one"));
+      expect(await store.list(scope)).toEqual([]);
+    },
+  );
+
+  it.each(["claimed", "deleted", "confirmed"])(
+    "leaves a concurrently %s intent alone when cancel loses ownership",
+    async (change) => {
+      const store = createMemoryRoomMessageOutbox();
+      const scope = testOutboxScope("room-1");
+      const intent = persistedIntent(scope, "one", "Text");
+      await store.put({ ...intent, status: "unknown" });
+      const create = vi.fn();
+      const tab = renderStoredDelivery(store, create);
+      await waitFor(() => expect(tab.result.current.outgoing).toHaveLength(1));
+      const claimed = {
+        ...intent,
+        deliveryLease: { owner: "another tab", until: Date.now() + 15_000 },
+      };
+      const remove = store.remove;
+      vi.spyOn(store, "remove").mockImplementationOnce(async (...args) => {
+        if (change === "deleted") await remove(scope, "one");
+        else
+          await store.put(
+            change === "claimed" ? claimed : roomMessageReceipt(intent, "sent"),
+          );
+        await remove(...args);
+      });
+      await act(() => tab.result.current.cancelMessage("one"));
+      expect(await store.list(scope)).toEqual(
+        change === "claimed" ? [claimed] : [],
+      );
+      if (change !== "claimed") expect(tab.result.current.outgoing).toEqual([]);
+      expect(create).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reports a local failure if neither removal nor a pause can be saved", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    const row = {
+      ...persistedIntent(scope, "one", "Text"),
+      status: "unknown" as const,
+    };
+    await store.put(row);
+    const tab = renderStoredDelivery(store, vi.fn());
+    await waitFor(() => expect(tab.result.current.outgoing).toHaveLength(1));
+    const error = new DOMException("private/path", "QuotaExceededError");
+    vi.spyOn(store, "remove").mockRejectedValue(error);
+    vi.spyOn(store, "put").mockRejectedValue(error);
+    await act(() => tab.result.current.cancelMessage("one"));
+    expect(tab.result.current.outgoing[0]).toMatchObject({
+      status: "unknown",
+      heldByPerson: true,
+      failure: { reason: "local_storage_full" },
+    });
+    expect(await store.list(scope)).toEqual([row]);
+  });
+
+  it("does not report a conflicting draft restore as a cancellation", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    await store.put({
+      ...persistedIntent(scope, "one", "Text"),
+      status: "failed",
+    });
+    const restore = vi.fn();
+    const tab = renderStoredDelivery(store, vi.fn());
+    await waitFor(() => expect(tab.result.current.outgoing).toHaveLength(1));
+    vi.spyOn(store, "remove").mockRejectedValueOnce(
+      new StaleRoomMessageIntent(),
+    );
+    await act(() => tab.result.current.cancelMessage("one", restore));
+    expect(restore).not.toHaveBeenCalled();
+    expect(tab.result.current.outgoing[0]?.failure?.reason).toBe(
+      "draft_restore_failed",
+    );
+    await act(() => tab.result.current.cancelMessage("one", restore));
+    expect(restore).toHaveBeenCalledOnce();
+  });
+
+  it("restores the newer owner's pause after a late request failure", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    store.renew = vi.fn();
+    const scope = testOutboxScope("room-1");
+    const tab = renderStoredDelivery(store, async () => {
+      const [sending] = await store.list(scope);
+      await store.put({
+        ...sending!,
+        deliveryLease: undefined,
+        status: "unknown",
+        heldByPerson: true,
+      });
+      vi.spyOn(store, "put").mockRejectedValueOnce(
+        new StaleRoomMessageIntent(),
+      );
+      throw new TypeError();
+    });
+    await act(async () => {
+      await tab.result.current.sendMessage({
+        body: "Text",
+        files: [],
+        mentions: [],
+      });
+    });
+    expect(tab.result.current.outgoing).toMatchObject([
+      { status: "unknown", heldByPerson: true, body: "Text" },
+    ]);
+  });
+
+  it("keeps a cancellation when the last staging callback records a cancelled file", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    const create = vi.fn<RoomMessageSender["createMessage"]>(async (input) => {
+      await new Promise<void>((resolve) =>
+        input.signal!.addEventListener("abort", () => resolve()),
+      );
+      await input.saveUploadAttempts!([1, 0]);
+      throw new DOMException("Aborted", "AbortError");
+    });
+    const tab = renderStoredDelivery(store, create);
+    let send!: Promise<unknown>;
+    act(() => {
+      send = tab.result.current.sendMessage({
+        body: "Two",
+        files: [new File(["a"], "a"), new File(["b"], "b")],
+        mentions: [],
+      });
+    });
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    await act(async () => {
+      await tab.result.current.cancelMessage(
+        tab.result.current.outgoing[0]!.clientId,
+      );
+      await send;
+    });
+    expect(await store.list(scope)).toMatchObject([
+      { status: "unknown", heldByPerson: true, uploadAttempts: [1, 0] },
+    ]);
+  });
+
+  it("removes the local cleanup notice after another tab prompts a successful sweep", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    let refresh!: () => void;
+    store.onRemoval = (listener) => {
+      refresh = listener;
+      return () => {};
+    };
+    const scope = testOutboxScope("room-1");
+    await store.put(
+      roomMessageReceipt(persistedIntent(scope, "one", "Text"), "saved"),
+    );
+    vi.spyOn(store, "remove").mockRejectedValueOnce(new DOMException());
+    const create = vi.fn();
+    const tab = renderStoredDelivery(store, create);
+    await waitFor(() => expect(tab.result.current.outgoing).toHaveLength(1));
+    await act(async () => refresh());
+    expect(await store.list(scope)).toEqual([]);
+    expect(tab.result.current.outgoing).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("does not restore an older v2 record while its sender owns the lock", async () => {

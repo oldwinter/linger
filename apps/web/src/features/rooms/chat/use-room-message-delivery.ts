@@ -112,6 +112,10 @@ export function useRoomMessageDelivery({
     async (receipt: OutgoingMessage) => {
       try {
         await outbox.remove(receipt.scope, receipt.clientId);
+        if (sameScope(activeScope.current, receipt.scope))
+          setOutgoing((items) =>
+            items.filter((item) => item.clientId !== receipt.clientId),
+          );
       } catch (error) {
         if (!sameScope(activeScope.current, receipt.scope)) return;
         setOutgoing((items) => [
@@ -331,10 +335,23 @@ export function useRoomMessageDelivery({
         options.onCommitted,
         options.validateQueuedSend,
       );
-    }).finally(() => {
-      if (abortControllersRef.current.get(current.clientId) === controller)
-        abortControllersRef.current.delete(current.clientId);
-    });
+    })
+      .finally(() => {
+        if (abortControllersRef.current.get(current.clientId) === controller)
+          abortControllersRef.current.delete(current.clientId);
+      })
+      .catch((error) => {
+        if (!(error instanceof StaleRoomMessageIntent)) throw error;
+        // Recovery skips active controllers. Release ours before reading the
+        // successor's pause, receipt or deletion, including late failures.
+        if (sameScope(activeScope.current, current.scope)) {
+          setOutgoing((items) =>
+            items.filter((item) => item.clientId !== current.clientId),
+          );
+          refreshOutbox.current();
+        }
+        return false;
+      });
   }
 
   // Retry and cancellation use the record observed *after* acquiring ownership.
@@ -497,13 +514,17 @@ export function useRoomMessageDelivery({
           // Navigation can cancel staged files. Never re-key a possible replay.
           if (controller.signal.aborted && uncertain) return;
           const next = { ...sending, uploadAttempts: attempts };
-          const updated = validateQueuedSend
-            ? {
-                ...next,
-                awaitingQueueCheck: true,
-                heldByPerson: true as const,
-              }
-            : next;
+          const cancellation = cancelWritesRef.current.get(current.clientId);
+          if (cancellation) await cancellation;
+          const updated = cancellation
+            ? canceledAfterNetworkStartedIntent(next)
+            : validateQueuedSend
+              ? {
+                  ...next,
+                  awaitingQueueCheck: true,
+                  heldByPerson: true as const,
+                }
+              : next;
           try {
             await outbox.put(updated, "update");
             sending = next;
@@ -608,13 +629,8 @@ export function useRoomMessageDelivery({
       // The response is authoritative and already appended. Realtime gap and
       // reconnect recovery still refresh history when it is actually missing.
     } catch (error) {
-      if (error instanceof StaleRoomMessageIntent || leaseLost) {
-        setOutgoing((items) =>
-          items.filter((item) => item.clientId !== current.clientId),
-        );
-        if (sending.deliveryLease) refreshOutbox.current();
-        return false;
-      }
+      if (leaseLost) throw new StaleRoomMessageIntent();
+      if (error instanceof StaleRoomMessageIntent) throw error;
       if (withdrawn) {
         setOutgoing((items) =>
           items.filter((item) => item.clientId !== sending.clientId),
@@ -641,12 +657,8 @@ export function useRoomMessageDelivery({
         try {
           await outbox.put(failed, "update");
         } catch (persistenceError) {
-          if (persistenceError instanceof StaleRoomMessageIntent) {
-            setOutgoing((items) =>
-              items.filter((item) => item.clientId !== current.clientId),
-            );
-            return false;
-          }
+          if (persistenceError instanceof StaleRoomMessageIntent)
+            throw persistenceError;
           replaceOutgoing(
             outboxPersistenceFailedIntent(failed, persistenceError),
           );
@@ -801,6 +813,47 @@ export function useRoomMessageDelivery({
     void commitOutgoing(current).catch(() => undefined);
   }
 
+  async function recoverFailedRemoval(
+    current: OutgoingMessage,
+    error: unknown,
+    restoring: boolean,
+  ) {
+    // Another tab may have retried even a definite rejection. Without Web
+    // Locks the record can change again between the read and the pause.
+    let pending = normalizeRestoredIntent(current);
+    for (;;) {
+      try {
+        const latest = await readPending(current);
+        if (!latest) return;
+        pending = normalizeRestoredIntent(latest);
+        if (restoring) {
+          replaceOutgoing({
+            ...pending,
+            ...clientFailure(
+              isStorageFull(error)
+                ? "local_storage_full"
+                : "draft_restore_failed",
+            ),
+          });
+          return;
+        }
+        const paused = outboxCancelFailedIntent(pending);
+        await outbox.put(paused, latest);
+        replaceOutgoing(paused);
+        return;
+      } catch (saveError) {
+        if (outbox.get && saveError instanceof StaleRoomMessageIntent) continue;
+        replaceOutgoing(
+          outboxPersistenceFailedIntent(
+            { ...pending, heldByPerson: true },
+            saveError,
+          ),
+        );
+        return;
+      }
+    }
+  }
+
   async function cancelMessage(clientId: string, restore?: () => void) {
     const current = outgoing.find((item) => item.clientId === clientId);
     if (!current || removing.current.has(clientId)) return;
@@ -827,7 +880,6 @@ export function useRoomMessageDelivery({
       return;
     }
     removing.current.add(clientId);
-    let cancelTarget = current;
     try {
       if (!unsaved.current.has(clientId)) {
         await durableWritesRef.current.get(clientId);
@@ -837,7 +889,6 @@ export function useRoomMessageDelivery({
           const removed = await withDeliveryLock(current, async () => {
             const saved = await readPending(current);
             if (!saved) return false;
-            cancelTarget = saved;
             if (restore && saved.status !== "failed") {
               replaceOutgoing(normalizeRestoredIntent(saved));
               return false;
@@ -849,27 +900,9 @@ export function useRoomMessageDelivery({
         }
       }
     } catch (error) {
-      if (error instanceof StaleRoomMessageIntent) {
-        const latest = await readPending(current).catch(() => current);
-        if (latest)
-          replaceOutgoing(
-            outboxCancelFailedIntent(normalizeRestoredIntent(latest)),
-          );
-        return;
-      }
-      const failed = restore
-        ? {
-            ...current,
-            ...clientFailure(
-              isStorageFull(error)
-                ? "local_storage_full"
-                : "draft_restore_failed",
-            ),
-          }
-        : outboxCancelFailedIntent(normalizeRestoredIntent(cancelTarget));
-      replaceOutgoing(failed);
-      if (current.status === "unknown")
-        await outbox.put(failed, cancelTarget).catch(() => undefined);
+      await withDeliveryLock(current, () =>
+        recoverFailedRemoval(current, error, !!restore),
+      );
       return;
     } finally {
       removing.current.delete(clientId);
