@@ -486,7 +486,7 @@ export function DesktopMobileCompanionSection({
       {state ? (
         <>
           {/* Gateway Status & Connection Info */}
-          <section className="rounded-2xl border border-border bg-background p-5">
+          <section className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <span className="flex size-9 items-center justify-center rounded-xl bg-muted text-foreground">
@@ -638,7 +638,7 @@ export function DesktopMobileCompanionSection({
           </section>
 
           {/* Pair Mobile Device */}
-          <section className="rounded-2xl border border-border bg-background p-5">
+          <section className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-sm font-semibold text-foreground">
@@ -814,7 +814,7 @@ export function DesktopMobileCompanionSection({
           </section>
 
           {/* Paired Devices */}
-          <section className="rounded-2xl border border-border bg-background p-5">
+          <section className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-foreground">
@@ -901,7 +901,7 @@ export function DesktopMobileCompanionSection({
           </section>
 
           {/* Gateway Settings */}
-          <section className="rounded-2xl border border-border bg-background p-5">
+          <section className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-foreground">

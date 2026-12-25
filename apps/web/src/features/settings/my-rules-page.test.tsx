@@ -590,9 +590,10 @@ describe("My Rules", () => {
       expect(section).toHaveClass(
         "rounded-2xl",
         "border",
-        "border-border",
-        "bg-background",
+        "border-border/70",
+        "bg-card",
         "p-6",
+        "shadow-outline",
       );
     }
 

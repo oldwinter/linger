@@ -961,7 +961,7 @@ function WorkItemsLoadedView({
   const sidebarVisible = !sidebarCollapsed || mobileSidebarOpen;
 
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden bg-app-surface">
+    <div className="flex min-h-0 flex-1 overflow-hidden bg-app-canvas">
       {sidebarVisible ? (
         <NavigationDrawer
           ariaLabel={t(vm.dashboardSidebar)}
@@ -989,7 +989,7 @@ function WorkItemsLoadedView({
           />
         </NavigationDrawer>
       ) : null}
-      <main className="work-items-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-app-surface">
+      <main className="work-items-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-app-canvas">
         <header className="work-items-header shrink-0 px-4 py-3 sm:px-8">
           {/* Row 1: Title + count + scope tabs on left; View toggle + Export + mobile Views + New issue on right. */}
           {/* On narrow screens (<sm), Title + Views + New issue share Row 1 and List|Board + Export share Row 2 with no orphan wrap. */}
@@ -2351,7 +2351,7 @@ function WorkItemsError({
   return (
     <main
       aria-label={t(m.dashboardError)}
-      className="work-items-surface flex min-h-0 flex-1 items-center justify-center bg-app-surface px-6 py-12 text-center"
+      className="work-items-surface flex min-h-0 flex-1 items-center justify-center bg-app-canvas px-6 py-12 text-center"
       role="alert"
     >
       <div className="max-w-md">

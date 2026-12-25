@@ -167,7 +167,7 @@ export function WikiGraphPage() {
   );
 
   return (
-    <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-app-surface [scrollbar-gutter:stable]">
+    <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-app-canvas [scrollbar-gutter:stable]">
       <div className="mx-auto flex w-full max-w-[820px] flex-1 flex-col px-4 pt-6 pb-16 md:px-8">
         <WikiBack />
 

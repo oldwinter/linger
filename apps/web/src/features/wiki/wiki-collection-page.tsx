@@ -64,7 +64,7 @@ export function WikiCollectionPage() {
       </Suspense>
     );
   return (
-    <main className="workspace-scrollbar wiki-landing flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-app-surface">
+    <main className="workspace-scrollbar wiki-landing flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-app-canvas">
       {isWikiCollection(collection) ? (
         <WikiCollectionContent collection={collection} />
       ) : (

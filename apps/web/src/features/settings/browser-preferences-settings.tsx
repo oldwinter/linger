@@ -160,7 +160,7 @@ export function BrowserPreferencesSettings({
   return (
     <section
       aria-labelledby={headingId}
-      className="rounded-2xl border border-border bg-background p-6"
+      className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
     >
       <div className="flex min-h-7 items-center justify-between gap-3">
         <h2 className="text-sm font-medium text-app-ink" id={headingId}>

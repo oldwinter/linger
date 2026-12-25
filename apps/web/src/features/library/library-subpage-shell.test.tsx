@@ -39,7 +39,10 @@ describe("LibrarySubpageShell", () => {
     const setOpen = vi.fn();
     renderShell({ hasList: true, setOpen });
 
-    expect(screen.getByRole("main")).toHaveClass("overflow-y-auto");
+    const main = screen.getByRole("main");
+    expect(main).toHaveClass("overflow-y-auto", "bg-app-canvas");
+    expect(main).not.toHaveClass("bg-app-surface");
+    expect(main.firstElementChild).toHaveClass("bg-app-canvas/95");
     expect(
       screen.getByRole("heading", { level: 1, name: "Subpage title" }),
     ).toBeVisible();

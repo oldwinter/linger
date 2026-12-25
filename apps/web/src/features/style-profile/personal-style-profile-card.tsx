@@ -47,15 +47,15 @@ export function PersonalStyleProfileCard({
   return (
     <section
       aria-label={t(m.cardTitle)}
-      className="rounded-xl border border-border bg-card p-4"
+      className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline"
       data-testid="personal-style-profile-card"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-medium text-foreground">
+            <h2 className="text-sm font-medium text-foreground">
               {t(m.cardTitle)}
-            </h3>
+            </h2>
             <StatusPill tone={hasProfile ? "success" : "neutral"}>
               {t(hasProfile ? m.cardStatusReady : m.cardStatusEmpty)}
             </StatusPill>

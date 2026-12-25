@@ -97,7 +97,7 @@ export function MyRulesPage() {
       {identity.data ? (
         <section
           aria-labelledby="my-rules-quiet"
-          className="flex flex-col gap-3 rounded-2xl border border-border bg-background p-6"
+          className="flex flex-col gap-3 rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
         >
           <h2
             className="text-sm font-medium text-foreground"
@@ -121,13 +121,13 @@ export function MyRulesPage() {
         <div
           aria-busy="true"
           aria-label={t(m.loadingRules)}
-          className="rounded-2xl border border-border bg-background p-6"
+          className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
           role="status"
         >
           <Skeleton className="h-40 w-full" />
         </div>
       ) : rules.isError ? (
-        <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-border bg-background p-6">
+        <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-border/70 bg-card p-6 shadow-outline">
           <p className="text-sm text-(--app-status-danger-text)" role="alert">
             {t(m.loadFailed)}
           </p>
@@ -182,7 +182,7 @@ function RuleBook({
     <>
       <section
         aria-labelledby="my-rules-rules"
-        className="flex flex-col gap-3 rounded-2xl border border-border bg-background p-6"
+        className="flex flex-col gap-3 rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
       >
         <div className="flex items-center justify-between gap-3">
           <h2
@@ -241,7 +241,7 @@ function RuleBook({
       </section>
       <section
         aria-labelledby="my-rules-clues"
-        className="flex flex-col gap-3 rounded-2xl border border-border bg-background p-6"
+        className="flex flex-col gap-3 rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
       >
         <div>
           <h2

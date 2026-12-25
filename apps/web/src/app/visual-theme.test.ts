@@ -187,4 +187,48 @@ describe("visual-theme.css contrast and globals.css laptop layout guards", () =>
     expect(visualImportIdx).toBeGreaterThan(-1);
     expect(customVariantIdx).toBeGreaterThan(visualImportIdx);
   });
+
+  it("keeps Pure Black OLED canvas at #000000 below elevated card surfaces and calibrates dark/OLED guide artwork", () => {
+    const librarySurfaceCss = readFileSync(
+      resolve(appDir, "library-surface.css"),
+      "utf8",
+    );
+    const wikiHomeCss = readFileSync(
+      resolve(appDir, "../features/wiki/wiki-home-page.css"),
+      "utf8",
+    );
+
+    const oledStart = visualThemeCss.indexOf(
+      ':root[data-theme="dark"][data-theme-variant="black"]',
+    );
+    expect(oledStart).toBeGreaterThan(0);
+    const oledEnd = visualThemeCss.indexOf("}", oledStart);
+    const oledBlock = visualThemeCss.slice(oledStart, oledEnd);
+
+    // Pure Black OLED canvas must remain true #000000 while card surfaces lift above it.
+    expect(oledBlock).toContain("--town-background: 0 0% 0%;");
+    expect(oledBlock).toContain("--town-card: 0 0% 6.5%;");
+    expect(oledBlock).toContain("--app-guide-art-filter:");
+    expect(oledBlock).toContain("--app-guide-art-scrim:");
+    expect(oledBlock).toContain("--app-guide-art-bg:");
+
+    // Town Dark must also calibrate guide artwork filter and scrim.
+    const darkStart = visualThemeCss.indexOf(':root[data-theme="dark"]');
+    const darkBlock = visualThemeCss.slice(darkStart, oledStart);
+    expect(darkBlock).toContain("--app-guide-art-filter:");
+    expect(darkBlock).toContain("--app-guide-art-scrim:");
+
+    // Work Items surface class must paint L0 --app-canvas instead of L1 --app-work-surface.
+    expect(globalsCss).toMatch(
+      /\.work-items-surface\s*\{\s*background:\s*var\(--app-canvas\);/u,
+    );
+
+    // Library & Wiki guide artwork selectors consume the calibrated theme tokens.
+    expect(librarySurfaceCss).toContain("filter: var(--app-guide-art-filter);");
+    expect(librarySurfaceCss).toContain(
+      "background: var(--app-guide-art-scrim);",
+    );
+    expect(wikiHomeCss).toContain("filter: var(--app-guide-art-filter);");
+    expect(wikiHomeCss).toContain("background: var(--app-guide-art-scrim);");
+  });
 });

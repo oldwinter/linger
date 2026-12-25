@@ -497,7 +497,7 @@ export function IdeasPage() {
       aria-label={t(m.ideasTitle)}
       className={cn(
         "workspace-scrollbar flex min-h-0 flex-1 flex-col",
-        "overflow-x-hidden overflow-y-auto bg-app-surface",
+        "overflow-x-hidden overflow-y-auto bg-app-canvas",
       )}
     >
       <div

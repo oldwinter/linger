@@ -23,7 +23,7 @@ export function HearingPage() {
   const earlier = items.slice(0, -1).slice(-3);
 
   return (
-    <main className="min-h-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7">
+    <main className="min-h-0 flex-1 overflow-y-auto bg-app-canvas px-5 py-7">
       <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
         <SubpageHeader
           backLabel={t(m.backToMessages)}

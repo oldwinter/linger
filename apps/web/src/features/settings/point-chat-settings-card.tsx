@@ -123,7 +123,7 @@ export function PointChatSettingsCard() {
   return (
     <section
       aria-labelledby="point-chat-settings-heading"
-      className="rounded-2xl border border-border bg-background p-5 sm:p-6"
+      className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline sm:p-6"
       data-testid="point-chat-settings-card"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">

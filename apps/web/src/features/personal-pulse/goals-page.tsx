@@ -319,7 +319,7 @@ export function GoalsPage() {
   }
 
   return (
-    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
+    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-canvas">
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-6 sm:px-8 sm:py-8">
         <PersonalPulseNav active="goals" tenantId={tenantId} />
 

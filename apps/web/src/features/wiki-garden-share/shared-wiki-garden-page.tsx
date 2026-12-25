@@ -290,7 +290,7 @@ function SharedGardenSurface({ token }: { token: string }) {
   const isDark = theme.resolved === "dark";
 
   return (
-    <div className="min-h-dvh bg-app-surface text-app-body">
+    <div className="min-h-dvh bg-app-canvas text-app-body">
       <div
         className="border-b border-app-border bg-app-surface-soft px-4 py-2.5 sm:px-6"
         role="region"
@@ -451,7 +451,7 @@ function SharedGardenSurface({ token }: { token: string }) {
               </aside>
 
               <main
-                className="min-w-0 rounded-xl border border-app-border bg-app-surface p-5 sm:p-7"
+                className="min-w-0 rounded-xl border border-app-border bg-card p-5 shadow-outline sm:p-7"
                 ref={articleTopRef}
               >
                 {pageSwitchError ? (
