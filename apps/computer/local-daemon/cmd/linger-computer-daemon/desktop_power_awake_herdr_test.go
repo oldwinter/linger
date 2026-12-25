@@ -67,3 +67,32 @@ func TestHerdrCoreAwakeTrackerNotifiesOnlyStateChanges(t *testing.T) {
 		t.Fatal("tracker remained online after reset")
 	}
 }
+
+func TestHerdrCoreAwakeTrackerKeepsWorkingBeyondBlockedEntriesAndResetsOffline(t *testing.T) {
+	tracker := newHerdrCoreAwakeTracker()
+	terminals := make([]herdrcore.Terminal, 0, 9)
+	for index := 0; index < 8; index++ {
+		terminals = append(terminals, herdrcore.Terminal{
+			Address: "local/blocked-" + string(rune('a'+index)),
+			Argv:    []string{"claude"},
+			State:   herdrcore.TerminalStateLive,
+			Status:  &herdrcore.Status{State: herdrcore.StatusBlocked},
+		})
+	}
+	terminals = append(terminals, herdrcore.Terminal{
+		Address: "local/working",
+		Argv:    []string{"codex"},
+		State:   herdrcore.TerminalStateLive,
+		Status:  &herdrcore.Status{State: herdrcore.StatusWorking},
+	})
+	tracker.ResetSnapshot(terminals)
+	ids, online := tracker.Snapshot()
+	if !online || len(ids) != 1 || ids[0] != "local/working" {
+		t.Fatalf("snapshot=(%v, %v), want local/working online", ids, online)
+	}
+	tracker.Reset()
+	ids, online = tracker.Snapshot()
+	if online || len(ids) != 0 {
+		t.Fatalf("gateway reset snapshot=(%v, %v), want empty offline", ids, online)
+	}
+}

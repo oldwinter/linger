@@ -18,6 +18,7 @@ import { PocketHandoffModule } from "./pocket-handoff.js";
 import { createQuitGuard } from "./quit-guard.js";
 import {
   DEFAULT_RELEASE_DEBOUNCE_MS,
+  HERDR_CORE_SETTLE_MS,
   extractActivePocketRunIds,
   parseMacPmsetBattery,
   parseWindowsBattery,
@@ -68,6 +69,7 @@ async function createHarness(options?: {
   readonly initialConfig?: {
     readonly mode?: "prevent-app-suspension" | "prevent-display-sleep" | "off";
     readonly pauseOnLowBattery?: boolean;
+    readonly disabledTerminalWorkspace?: boolean;
   };
   readonly initialRunning?: number;
   readonly initialModelInvokes?: number;
@@ -93,9 +95,19 @@ async function createHarness(options?: {
         readonly roomId: string;
       }
   >;
+  readonly pocketActivity?: () => {
+    readonly authenticated: boolean;
+    readonly online: boolean;
+    readonly localTerminalRunIds: readonly string[];
+    readonly localObservedAtMs?: number;
+    readonly remoteActiveRunIds: readonly string[];
+    readonly remoteObservedAtMs?: number;
+  };
   readonly backgroundModelState?: () =>
     | { readonly model: string; readonly state: "downloading" | "done" }
     | undefined;
+  readonly herdrCoreWorkingIds?: readonly string[];
+  readonly herdrCoreWatchOnline?: boolean;
 }) {
   const blocker = createFakeBlocker();
   let batteryListener: ((onBattery: boolean) => void) | undefined;
@@ -106,6 +118,8 @@ async function createHarness(options?: {
   };
   let daemonRunning = options?.initialRunning ?? 0;
   let daemonModels = options?.initialModelInvokes ?? 0;
+  let herdrCoreWorkingIds = options?.herdrCoreWorkingIds;
+  let herdrCoreWatchOnline = options?.herdrCoreWatchOnline;
   let nowMs = 1_700_000_000_000;
 
   const hostApi: PowerAwakeHostApi = {
@@ -129,6 +143,8 @@ async function createHarness(options?: {
     ...stubModule("ComputerDaemon"),
     running: () => daemonRunning,
     modelInvokes: () => daemonModels,
+    herdrCoreWorkingIds: () => herdrCoreWorkingIds,
+    herdrCoreWatchOnline: () => herdrCoreWatchOnline,
   };
   const configMod = stubModule("Config");
   const localServer = {
@@ -144,6 +160,9 @@ async function createHarness(options?: {
         runningItems: options?.pocketRunningItems?.() ?? [],
       },
     }),
+    ...(options?.pocketActivity
+      ? { powerAwakeActivity: options.pocketActivity }
+      : {}),
   };
   const gatewayMode = {
     ...stubModule("GatewayModeController"),
@@ -170,6 +189,9 @@ async function createHarness(options?: {
             mode: options.initialConfig.mode ?? "prevent-app-suspension",
             pauseOnLowBattery: options.initialConfig.pauseOnLowBattery ?? true,
           },
+          ...(options.initialConfig.disabledTerminalWorkspace
+            ? { coreModules: { disabledIds: ["terminal-workspace"] } }
+            : {}),
         }
       : {},
   );
@@ -186,6 +208,19 @@ async function createHarness(options?: {
     setDaemonCounts: (running: number, models: number) => {
       daemonRunning = running;
       daemonModels = models;
+    },
+    setHerdrCore: (ids: readonly string[] | undefined, online?: boolean) => {
+      herdrCoreWorkingIds = ids;
+      herdrCoreWatchOnline = online;
+      host.ctx.bus.emit("runtime.activity_frame", {
+        running: daemonRunning,
+        executing: undefined,
+        modelInvokes: daemonModels,
+        gatewayActiveRequests: undefined,
+        localModelBusyIds: undefined,
+        herdrCoreWorkingIds: ids,
+        herdrCoreWatchOnline: online,
+      });
     },
     advanceNow: (ms: number) => {
       nowMs += ms;
@@ -570,6 +605,91 @@ describe("PowerAwakeLingerxModule", () => {
     vi.advanceTimersByTime(DEFAULT_RELEASE_DEBOUNCE_MS);
     expect(h.blocker.api.isStarted(id)).toBe(false);
     await h.host.stop("quit");
+  });
+
+  it("uses authoritative herdr-core activity, ignores pocket local fallback, and settles for 45 seconds", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pocket = [
+      {
+        id: "pocket:local:stale",
+        kind: "task" as const,
+        title: "stale local preview",
+        status: "running" as const,
+        roomId: "room-1",
+      },
+    ];
+    const h = await createHarness({
+      pocketActivity: () => ({
+        authenticated: true,
+        online: true,
+        localTerminalRunIds: pocket.map((item) => item.id),
+        localObservedAtMs: 1_700_000_000_000,
+        remoteActiveRunIds: [],
+      }),
+      herdrCoreWorkingIds: [],
+      herdrCoreWatchOnline: true,
+    });
+    expect(h.blocker.startedHistory).toHaveLength(0);
+
+    h.setHerdrCore(["local/claude"], true);
+    expect(h.blocker.startedHistory).toHaveLength(1);
+    const blockerID = h.blocker.startedHistory[0]!.id;
+    h.setHerdrCore([], true);
+    expect(h.blocker.api.isStarted(blockerID)).toBe(true);
+    expect(h.guard.snapshot().activeRunCount).toBe(1);
+    vi.advanceTimersByTime(HERDR_CORE_SETTLE_MS - 1);
+    expect(h.blocker.api.isStarted(blockerID)).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(h.blocker.api.isStarted(blockerID)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    await h.host.stop("quit");
+  });
+
+  it("cancels the herdr settle timer on resumed work and on all immediate release fences", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const h = await createHarness({
+      herdrCoreWorkingIds: ["local/codex"],
+      herdrCoreWatchOnline: true,
+    });
+    const firstID = h.blocker.startedHistory[0]!.id;
+    h.setHerdrCore([], true);
+    expect(vi.getTimerCount()).toBe(1);
+    h.setHerdrCore(["local/codex"], true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.blocker.api.isStarted(firstID)).toBe(true);
+
+    h.setHerdrCore([], true);
+    h.guard.forceRelease("prepare_quit");
+    expect(h.blocker.active.size).toBe(0);
+    h.setHerdrCore(["local/codex"], true);
+    expect(h.blocker.active.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await h.host.stop("quit");
+  });
+
+  it("releases immediately when terminal-workspace is disabled and keeps old daemons on pocket fallback", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const disabled = await createHarness({
+      initialConfig: { disabledTerminalWorkspace: true },
+      herdrCoreWorkingIds: ["local/claude"],
+      herdrCoreWatchOnline: true,
+    });
+    expect(disabled.blocker.active.size).toBe(0);
+    await disabled.host.stop("quit");
+
+    const legacy = await createHarness({
+      pocketRunningItems: () => [
+        {
+          id: "legacy:pocket",
+          kind: "task",
+          title: "legacy",
+          status: "running",
+          roomId: "room-legacy",
+        },
+      ],
+    });
+    expect(legacy.blocker.active.size).toBe(1);
+    await legacy.host.stop("quit");
   });
 });
 

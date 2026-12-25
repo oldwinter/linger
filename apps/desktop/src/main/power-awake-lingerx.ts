@@ -463,6 +463,7 @@ export class PowerAwakeLingerxModule implements Module {
   #daemonReportsExecuting = false;
   #daemonReportsGatewayActivity = false;
   #daemonReportsLocalModelBusy = false;
+  #daemonReportsHerdrCore = false;
 
   // Legacy PocketHandoff fallback observation tracking (never renews stale previews).
   #legacyPocketKey = "";
@@ -522,6 +523,7 @@ export class PowerAwakeLingerxModule implements Module {
     this.#daemonReportsExecuting = false;
     this.#daemonReportsGatewayActivity = false;
     this.#daemonReportsLocalModelBusy = false;
+    this.#daemonReportsHerdrCore = false;
     this.#clearHerdrCoreSettleTimer();
     this.#probeEpoch += 1;
     this.#legacyPocketKey = "";
@@ -592,6 +594,7 @@ export class PowerAwakeLingerxModule implements Module {
           frame.herdrCoreWorkingIds !== undefined ||
           frame.herdrCoreWatchOnline !== undefined
         ) {
+          this.#daemonReportsHerdrCore = true;
           this.#syncDaemonHerdrCoreSource(frame.herdrCoreWorkingIds ?? []);
         }
         this.#evaluate();
@@ -641,6 +644,7 @@ export class PowerAwakeLingerxModule implements Module {
           this.#daemonReportsExecuting = false;
           this.#daemonReportsGatewayActivity = false;
           this.#daemonReportsLocalModelBusy = false;
+          this.#daemonReportsHerdrCore = false;
           this.#clearHerdrCoreSettleTimer();
           this.#setSourceRuns("daemon:herdr-core", []);
           this.#probeEpoch += 1;
@@ -1304,11 +1308,21 @@ export class PowerAwakeLingerxModule implements Module {
     const herdrIDs = daemon.herdrCoreWorkingIds?.();
     const herdrOnline = daemon.herdrCoreWatchOnline?.();
     if (herdrIDs !== undefined || herdrOnline !== undefined) {
+      this.#daemonReportsHerdrCore = true;
       this.#syncDaemonHerdrCoreSource(herdrIDs ?? []);
     }
   }
 
   #syncDaemonHerdrCoreSource(workingIDs: readonly string[]): void {
+    if (
+      this.#ctx?.config
+        .get()
+        .coreModules?.disabledIds?.includes("terminal-workspace")
+    ) {
+      this.#clearHerdrCoreSettleTimer();
+      this.#setSourceRuns("daemon:herdr-core", []);
+      return;
+    }
     const ids = workingIDs.map((id) => `herdr:${id}`);
     if (ids.length > 0) {
       this.#clearHerdrCoreSettleTimer();
@@ -1430,7 +1444,8 @@ export class PowerAwakeLingerxModule implements Module {
           : null;
       this.#setSourceRuns(
         "pocket:local",
-        activity.localObservedAtMs !== undefined
+        !this.#daemonReportsHerdrCore &&
+          activity.localObservedAtMs !== undefined
           ? activity.localTerminalRunIds
           : [],
         { expiresAtMs: localExpiresAt },
