@@ -5672,6 +5672,96 @@ func (e HerdrCoreConversationEntriesKind) Valid() bool {
 	}
 }
 
+// Defines values for HerdrCoreConversationAgentV2.
+const (
+	HerdrCoreConversationAgentV2Agy      HerdrCoreConversationAgentV2 = "agy"
+	HerdrCoreConversationAgentV2Claude   HerdrCoreConversationAgentV2 = "claude"
+	HerdrCoreConversationAgentV2Codex    HerdrCoreConversationAgentV2 = "codex"
+	HerdrCoreConversationAgentV2Grok     HerdrCoreConversationAgentV2 = "grok"
+	HerdrCoreConversationAgentV2Omp      HerdrCoreConversationAgentV2 = "omp"
+	HerdrCoreConversationAgentV2Opencode HerdrCoreConversationAgentV2 = "opencode"
+	HerdrCoreConversationAgentV2Pi       HerdrCoreConversationAgentV2 = "pi"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationAgentV2 enum.
+func (e HerdrCoreConversationAgentV2) Valid() bool {
+	switch e {
+	case HerdrCoreConversationAgentV2Agy:
+		return true
+	case HerdrCoreConversationAgentV2Claude:
+		return true
+	case HerdrCoreConversationAgentV2Codex:
+		return true
+	case HerdrCoreConversationAgentV2Grok:
+		return true
+	case HerdrCoreConversationAgentV2Omp:
+		return true
+	case HerdrCoreConversationAgentV2Opencode:
+		return true
+	case HerdrCoreConversationAgentV2Pi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreConversationImageRefMime.
+const (
+	Imagegif  HerdrCoreConversationImageRefMime = "image/gif"
+	Imagejpeg HerdrCoreConversationImageRefMime = "image/jpeg"
+	Imagepng  HerdrCoreConversationImageRefMime = "image/png"
+	Imagewebp HerdrCoreConversationImageRefMime = "image/webp"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationImageRefMime enum.
+func (e HerdrCoreConversationImageRefMime) Valid() bool {
+	switch e {
+	case Imagegif:
+		return true
+	case Imagejpeg:
+		return true
+	case Imagepng:
+		return true
+	case Imagewebp:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreConversationItemKind.
+const (
+	HerdrCoreConversationItemKindAssistant HerdrCoreConversationItemKind = "assistant"
+	HerdrCoreConversationItemKindNotice    HerdrCoreConversationItemKind = "notice"
+	HerdrCoreConversationItemKindRecap     HerdrCoreConversationItemKind = "recap"
+	HerdrCoreConversationItemKindTeammate  HerdrCoreConversationItemKind = "teammate"
+	HerdrCoreConversationItemKindThinking  HerdrCoreConversationItemKind = "thinking"
+	HerdrCoreConversationItemKindTool      HerdrCoreConversationItemKind = "tool"
+	HerdrCoreConversationItemKindUser      HerdrCoreConversationItemKind = "user"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationItemKind enum.
+func (e HerdrCoreConversationItemKind) Valid() bool {
+	switch e {
+	case HerdrCoreConversationItemKindAssistant:
+		return true
+	case HerdrCoreConversationItemKindNotice:
+		return true
+	case HerdrCoreConversationItemKindRecap:
+		return true
+	case HerdrCoreConversationItemKindTeammate:
+		return true
+	case HerdrCoreConversationItemKindThinking:
+		return true
+	case HerdrCoreConversationItemKindTool:
+		return true
+	case HerdrCoreConversationItemKindUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HerdrCoreTerminalState.
 const (
 	HerdrCoreTerminalStateFinished HerdrCoreTerminalState = "finished"
@@ -25083,6 +25173,93 @@ type HerdrCoreConversationAgent string
 // HerdrCoreConversationEntriesKind defines model for HerdrCoreConversation.Entries.Kind.
 type HerdrCoreConversationEntriesKind string
 
+// HerdrCoreConversationAgentV2 Coding-assistant engine backing a v2 transcript timeline.
+type HerdrCoreConversationAgentV2 string
+
+// HerdrCoreConversationImageRef defines model for HerdrCoreConversationImageRef.
+type HerdrCoreConversationImageRef struct {
+	Mime HerdrCoreConversationImageRefMime `json:"mime"`
+	Name string                            `json:"name"`
+	Url  string                            `json:"url"`
+}
+
+// HerdrCoreConversationImageRefMime defines model for HerdrCoreConversationImageRef.Mime.
+type HerdrCoreConversationImageRefMime string
+
+// HerdrCoreConversationItem defines model for HerdrCoreConversationItem.
+type HerdrCoreConversationItem struct {
+	Id        string                           `json:"id"`
+	Images    *[]HerdrCoreConversationImageRef `json:"images,omitempty"`
+	Kind      HerdrCoreConversationItemKind    `json:"kind"`
+	Queued    *bool                            `json:"queued,omitempty"`
+	Streaming *bool                            `json:"streaming,omitempty"`
+	Text      string                           `json:"text"`
+	Time      *string                          `json:"time,omitempty"`
+	Tool      *HerdrCoreConversationToolCall   `json:"tool,omitempty"`
+}
+
+// HerdrCoreConversationItemKind defines model for HerdrCoreConversationItemKind.
+type HerdrCoreConversationItemKind string
+
+// HerdrCoreConversationPageResponse Byte-offset paginated coding-assistant transcript response across all 7 engines.
+type HerdrCoreConversationPageResponse struct {
+	// Agent Coding-assistant engine backing a v2 transcript timeline.
+	Agent            *HerdrCoreConversationAgentV2           `json:"agent,omitempty"`
+	End              int64                                   `json:"end"`
+	HasMore          bool                                    `json:"has_more"`
+	Items            []HerdrCoreConversationItem             `json:"items"`
+	PendingSubagents *[]HerdrCoreConversationPendingSubagent `json:"pending_subagents,omitempty"`
+	Queued           *[]HerdrCoreConversationQueuedMessage   `json:"queued,omitempty"`
+	SessionId        *string                                 `json:"session_id,omitempty"`
+	Settings         *HerdrCoreConversationSettings          `json:"settings,omitempty"`
+	Start            int64                                   `json:"start"`
+	Supported        bool                                    `json:"supported"`
+	Todos            *[]HerdrCoreConversationTodo            `json:"todos,omitempty"`
+}
+
+// HerdrCoreConversationPendingSubagent defines model for HerdrCoreConversationPendingSubagent.
+type HerdrCoreConversationPendingSubagent struct {
+	Role    *string `json:"role,omitempty"`
+	Running bool    `json:"running"`
+	ToolId  string  `json:"tool_id"`
+}
+
+// HerdrCoreConversationQueuedMessage defines model for HerdrCoreConversationQueuedMessage.
+type HerdrCoreConversationQueuedMessage struct {
+	Id   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// HerdrCoreConversationSettings defines model for HerdrCoreConversationSettings.
+type HerdrCoreConversationSettings struct {
+	ContextTokens  *int64  `json:"context_tokens,omitempty"`
+	Effort         *string `json:"effort,omitempty"`
+	GitBranch      *string `json:"git_branch,omitempty"`
+	Model          *string `json:"model,omitempty"`
+	PermissionMode *string `json:"permission_mode,omitempty"`
+}
+
+// HerdrCoreConversationTodo defines model for HerdrCoreConversationTodo.
+type HerdrCoreConversationTodo struct {
+	ActiveForm *string `json:"active_form,omitempty"`
+	Content    string  `json:"content"`
+	Status     string  `json:"status"`
+}
+
+// HerdrCoreConversationToolCall defines model for HerdrCoreConversationToolCall.
+type HerdrCoreConversationToolCall struct {
+	Background *bool                   `json:"background,omitempty"`
+	Diff       *string                 `json:"diff,omitempty"`
+	Done       bool                    `json:"done"`
+	Id         string                  `json:"id"`
+	Input      *map[string]interface{} `json:"input,omitempty"`
+	IsError    *bool                   `json:"is_error,omitempty"`
+	Name       string                  `json:"name"`
+	Result     *string                 `json:"result,omitempty"`
+	SubagentId *string                 `json:"subagent_id,omitempty"`
+	Summary    *string                 `json:"summary,omitempty"`
+}
+
 // HerdrCoreCreateTerminalRequest defines model for HerdrCoreCreateTerminalRequest.
 type HerdrCoreCreateTerminalRequest struct {
 	Argv     *[]string          `json:"argv,omitempty"`
@@ -25186,7 +25363,7 @@ type HerdrCoreStatusResponse struct {
 	CoreId       string `json:"core_id"`
 	CoreName     string `json:"core_name"`
 
-	// Features Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1).
+	// Features Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1, herdr_core_conversation_v2).
 	Features      *[]string `json:"features,omitempty"`
 	FinishedCount int       `json:"finished_count"`
 	LiveCount     int       `json:"live_count"`
@@ -39054,6 +39231,28 @@ type DeleteHerdrCoreTerminalParams struct {
 // GetHerdrCoreTerminalParams defines parameters for GetHerdrCoreTerminal.
 type GetHerdrCoreTerminalParams struct {
 	Address string `form:"address" json:"address"`
+}
+
+// GetHerdrCoreTerminalConversationParams defines parameters for GetHerdrCoreTerminalConversation.
+type GetHerdrCoreTerminalConversationParams struct {
+	Address string `form:"address" json:"address"`
+	Before  *int64 `form:"before,omitempty" json:"before,omitempty"`
+	Since   *int64 `form:"since,omitempty" json:"since,omitempty"`
+	Limit   *int   `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// StreamHerdrCoreTerminalConversationParams defines parameters for StreamHerdrCoreTerminalConversation.
+type StreamHerdrCoreTerminalConversationParams struct {
+	Address string `form:"address" json:"address"`
+	From    *int64 `form:"from,omitempty" json:"from,omitempty"`
+}
+
+// GetHerdrCoreTerminalSubagentConversationParams defines parameters for GetHerdrCoreTerminalSubagentConversation.
+type GetHerdrCoreTerminalSubagentConversationParams struct {
+	Address string `form:"address" json:"address"`
+	ToolId  string `form:"tool_id" json:"tool_id"`
+	Before  *int64 `form:"before,omitempty" json:"before,omitempty"`
+	Limit   *int   `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // ReadHerdrCoreTerminalParams defines parameters for ReadHerdrCoreTerminal.

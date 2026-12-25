@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/lifecycle"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/transcript"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -309,6 +310,21 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 			return map[string]any{"status": "forbidden", "detail": "Only the Computer's owner can repair the herdr-core login session"}, nil
 		}
 		return d.herdrCoreSessionRepair(callCtx), nil
+	case "conversation":
+		if agentID != ownerHerdrCoreAgentID {
+			return map[string]any{"status": "forbidden", "detail": "Only the Computer's owner can read herdr-core conversation transcripts"}, nil
+		}
+		return d.herdrCoreConversation(callCtx, arguments), nil
+	case "conversation_subagent":
+		if agentID != ownerHerdrCoreAgentID {
+			return map[string]any{"status": "forbidden", "detail": "Only the Computer's owner can read herdr-core subagent transcripts"}, nil
+		}
+		return d.herdrCoreConversationSubagent(callCtx, arguments), nil
+	case "image":
+		if agentID != ownerHerdrCoreAgentID {
+			return map[string]any{"status": "forbidden", "detail": "Only the Computer's owner can fetch herdr-core transcript images"}, nil
+		}
+		return d.herdrCoreImage(callCtx, arguments), nil
 	}
 	if d.resolveHerdrCoreClient(false) == nil {
 		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}, nil
@@ -503,6 +519,7 @@ func herdrCoreStatusFeatures() []string {
 		serviceFeatureHerdrCoreV1,
 		serviceFeatureHerdrCoreViewer,
 		herdrcore.FeatureHerdrCorePaneHealthV1,
+		herdrcore.FeatureHerdrCoreConversationV2,
 	}
 }
 
@@ -540,6 +557,7 @@ func (d *Daemon) herdrCoreStatus(ctx context.Context) map[string]any {
 			applied[i] = term
 		}
 		evaluator.Prune(liveSet)
+		d.getHerdrCoreTranscript().Prune(liveSet)
 		counts := countHerdrCoreMachineTerminals(applied)
 		blockedCount = counts.totalBlocked
 		workingCount = counts.totalWorking
@@ -647,16 +665,21 @@ func (d *Daemon) evaluateHerdrCoreTerminalHealth(
 		}
 		return res.Text, nil
 	})
-	if eval.ClearedBlocked && term.Status != nil && term.Status.State == herdrcore.StatusBlocked {
-		cleared := *term.Status
-		cleared.State = herdrcore.StatusIdle
-		cleared.Kind = nil
-		cleared.Msg = ""
-		term.Status = &cleared
+	// Bidirectional transcript <-> screen status fusion (AskUserQuestion,
+	// pi/omp approval boxes without prose false-positives, active subagents/goals
+	// preserving working, while keeping Wave B1's stale-blocked guard intact).
+	var transcriptPage *transcript.ConversationPage
+	if term.State == herdrcore.TerminalStateLive && herdrcore.ReportsCodingAssistant(term) && ctx.Err() == nil {
+		if eng := d.getHerdrCoreTranscript(); eng != nil {
+			readCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			if page, err := eng.ReadConversation(readCtx, herdrcore.TerminalContextFromTerminal(term), transcript.PageOptions{Limit: 1}); err == nil && page.Supported {
+				transcriptPage = &page
+			}
+			cancel()
+		}
 	}
-	health := eval.Health
-	term.Health = &health
-	return term, health
+	fused := herdrcore.FuseTerminalStatus(term, transcriptPage, eval.FreshScreenText, eval)
+	return fused, eval.Health
 }
 
 // evaluateHerdrCoreTerminalsBatch evaluates pane health across terminals with
@@ -766,6 +789,7 @@ func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) m
 			}
 		}
 		d.getHerdrCorePaneHealth().Prune(liveAddresses)
+		d.getHerdrCoreTranscript().Prune(liveAddresses)
 	}
 	evaluated := d.evaluateHerdrCoreTerminalsBatch(ctx, client, listed.Terminals, herdrCoreListHealthBudget)
 	machineFilter := strings.TrimSpace(req.Machine)
@@ -1000,6 +1024,9 @@ func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments jso
 			}
 		}
 		return herdrCoreErrorResult(err, true)
+	}
+	if res.Terminal.Address != "" {
+		d.recordHerdrCoreLaunch(res.Terminal)
 	}
 	out := map[string]any{"terminal": serializeHerdrCoreTerminal(res.Terminal)}
 	if createdWorktree != nil {

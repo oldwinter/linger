@@ -9007,6 +9007,14 @@ paths:
     $ref: '../paths/web-herdr-core.yaml#/terminal'
   /api/v1/computers/{computerId}/herdr-core/terminal/read:
     $ref: '../paths/web-herdr-core.yaml#/terminalRead'
+  /api/v1/computers/{computerId}/herdr-core/terminal/conversation:
+    $ref: '../paths/web-herdr-core.yaml#/terminalConversation'
+  /api/v1/computers/{computerId}/herdr-core/terminal/conversation/stream:
+    $ref: '../paths/web-herdr-core.yaml#/terminalConversationStream'
+  /api/v1/computers/{computerId}/herdr-core/terminal/conversation/subagent:
+    $ref: '../paths/web-herdr-core.yaml#/terminalConversationSubagent'
+  /api/v1/computers/{computerId}/herdr-core/image/{name}:
+    $ref: '../paths/web-herdr-core.yaml#/image'
   /api/v1/computers/{computerId}/herdr-core/terminal/send:
     $ref: '../paths/web-herdr-core.yaml#/terminalSend'
   /api/v1/computers/{computerId}/herdr-core/terminal/keys:

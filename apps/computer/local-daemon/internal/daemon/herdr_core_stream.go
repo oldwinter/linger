@@ -41,6 +41,8 @@ var herdrCoreStreamCloseTimeout = 250 * time.Millisecond
 
 type herdrCoreAttachRequest struct {
 	Events              bool   `json:"events"`
+	Conversation        bool   `json:"conversation"`
+	FromOffset          int64  `json:"from_offset"`
 	ClientCredit        bool   `json:"client_credit"`
 	SizeControl         bool   `json:"size_control"`
 	SessionID           string `json:"session_id"`
@@ -89,7 +91,11 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 	req.SessionID = strings.TrimSpace(req.SessionID)
 	req.StreamPath = strings.TrimSpace(req.StreamPath)
 	req.Address = strings.TrimSpace(req.Address)
-	if req.SessionID == "" || (req.Events && (!req.Observe || req.Address != "")) || (!req.Events && req.Address == "") {
+	if req.SessionID == "" ||
+		(req.Events && req.Conversation) ||
+		(req.Events && (!req.Observe || req.Address != "")) ||
+		(req.Conversation && (!req.Observe || req.Address == "" || req.FromOffset < 0)) ||
+		(!req.Events && !req.Conversation && req.Address == "") {
 		return map[string]any{"status": "invalid_arguments", "detail": "session_id and address are required"}
 	}
 	if !validHerdrCoreStreamPath(req.StreamPath) {
@@ -163,6 +169,9 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 			return map[string]any{"status": "unsupported"}
 		}
 		events, err = client.EventsSubscribe(callCtx, herdrcore.EventsSubscribeParams{})
+	} else if req.Conversation {
+		// Verify terminal exists before opening the outbound WebSocket stream.
+		_, err = hcClient.TerminalGet(callCtx, herdrcore.TerminalGetParams{Terminal: req.Address})
 	} else {
 		attachSession, err = hcClient.AttachWithOptions(callCtx, attachParams, herdrcore.AttachOptions{ManualCredit: true})
 	}
@@ -174,7 +183,7 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		if reserved {
 			if events != nil {
 				_ = events.Close()
-			} else {
+			} else if attachSession != nil {
 				_ = attachSession.Close()
 			}
 		}
@@ -252,6 +261,10 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 
 	if events != nil {
 		go bridge.runEvents(events)
+		return map[string]any{"status": "accepted", "session_id": req.SessionID}
+	}
+	if req.Conversation {
+		go bridge.runConversation(req.Address, req.FromOffset)
 		return map[string]any{"status": "accepted", "session_id": req.SessionID}
 	}
 	if err := bridge.writeJSON(map[string]any{
@@ -341,6 +354,31 @@ func (d *Daemon) ActiveHerdrCoreStreamCount() int {
 		}
 	}
 	return count
+}
+
+// Conversation streams share the owner's bounded outbound stream lifecycle.
+// They emit ordered transcript v2 frames (items, todos, queued, settings,
+// subagents, session_changed, tick) and tear down immediately on disconnect.
+func (b *herdrCoreAttachBridge) runConversation(address string, fromOffset int64) {
+	defer b.daemon.herdrCoreStreamsWG.Done()
+	defer b.daemon.unregisterHerdrCoreStream(b.sessionID, b)
+	defer b.teardown("stream_ended")
+	stop := context.AfterFunc(b.ctx, b.closeUnderlying)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer b.cancel()
+		_, _, _ = b.ws.ReadMessage()
+	}()
+	defer func() { b.cancel(); <-done }()
+
+	_ = b.daemon.StreamTerminalConversation(b.ctx, address, fromOffset, false, func(eventType string, data any) error {
+		return b.writeJSON(map[string]any{
+			"type": eventType,
+			"data": data,
+		})
+	})
 }
 
 // Event subscriptions share the owner's bounded outbound stream lifecycle.
