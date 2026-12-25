@@ -7,6 +7,12 @@ import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-type
 import { useT } from "@/i18n/use-translation";
 
 import { composerMessages } from "./composer.messages";
+import { composerWritingUxMessages } from "./composer-writing-ux-lingerx/composer-writing-ux.messages";
+import {
+  formatSendShortcutKey,
+  sendShortcutAriaKeyShortcuts,
+  useSendShortcutMode,
+} from "./composer-writing-ux-lingerx/send-shortcut-preference";
 import {
   composerQueueModifierLabel,
   composerQueueShortcutLabel,
@@ -40,9 +46,11 @@ export function ComposerDeliveryControls({
   showSendButton,
 }: ComposerDeliveryControlsProps) {
   const t = useT();
+  const sendShortcutMode = useSendShortcutMode();
   const isMac = isMacComposerPlatform();
   const queueShortcut = composerQueueShortcutLabel(isMac);
   const modifier = composerQueueModifierLabel(isMac);
+  const sendShortcutKey = formatSendShortcutKey(sendShortcutMode, isMac);
   const isFollowUp = deliveryMode !== undefined;
   const isQueue = deliveryMode === "queue";
 
@@ -52,16 +60,19 @@ export function ComposerDeliveryControls({
       ? t(composerMessages.sendQueueMessage)
       : t(composerMessages.sendSteerMessage);
 
-  const sendTitle = !isFollowUp
-    ? undefined
-    : isQueue
-      ? queueModifierHeld
-        ? t(composerMessages.deliveryModeQueueHeldTooltip, {
-            modifier,
-            queueShortcut,
-          })
-        : t(composerMessages.deliveryModeQueueTooltip, { queueShortcut })
-      : t(composerMessages.deliveryModeSteerTooltip, { queueShortcut });
+  const sendTitle =
+    !isFollowUp || sendShortcutMode === "mod-enter"
+      ? t(composerWritingUxMessages.sendButtonTitle, {
+          shortcut: sendShortcutKey,
+        })
+      : isQueue
+        ? queueModifierHeld
+          ? t(composerMessages.deliveryModeQueueHeldTooltip, {
+              modifier,
+              queueShortcut,
+            })
+          : t(composerMessages.deliveryModeQueueTooltip, { queueShortcut })
+        : t(composerMessages.deliveryModeSteerTooltip, { queueShortcut });
 
   return (
     <>
@@ -103,6 +114,7 @@ export function ComposerDeliveryControls({
       {betweenControls}
       {showSendButton ? (
         <Button
+          aria-keyshortcuts={sendShortcutAriaKeyShortcuts(sendShortcutMode)}
           aria-label={sendAriaLabel}
           className="message-composer-send"
           data-delivery-mode={deliveryMode}

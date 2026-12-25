@@ -734,6 +734,7 @@ describe("Browser preferences", () => {
     "lingerx.chat-ux.streaming-scroll.v1",
     "lingerx.chat-ux.composer-height.v1",
     "lingerx.chat-ux.code-wrap.v1",
+    "lingerx.chat-ux.send-shortcut.v1",
   ];
 
   it("lists every registered preference and disables Clear when nothing is stored", async () => {
@@ -777,6 +778,7 @@ describe("Browser preferences", () => {
       "Read aloud playback speed",
       "Chat streaming scroll and input height",
       "Code block line wrapping",
+      "Message send shortcut",
       "Pinned command palette actions",
       "Sidebar view mode and visible sections",
     ]);
