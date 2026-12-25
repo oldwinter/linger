@@ -239,21 +239,99 @@ func ParseAndValidate(raw []byte) (Pack, error) {
 		return Pack{}, fmt.Errorf("%w: %v", ErrInvalidPack, err)
 	}
 
-	// Ensure required slice fields are explicitly present in JSON (not omitted).
-	for _, reqField := range []string{
-		"schema_version", "pack_id", "name", "description", "author_label",
-		"exported_at", "verification_seal", "persona", "fill_in_templates",
-		"skill_refs", "sample_checks",
-	} {
-		if _, exists := rootObj[reqField]; !exists {
-			return Pack{}, fmt.Errorf("%w: missing required field %q", ErrInvalidPack, reqField)
-		}
+	// Ensure required root and nested fields match contracts/lingerpack/v1.schema.json.
+	if err := validateRequiredJSONStructure(rootObj); err != nil {
+		return Pack{}, err
 	}
 
 	if err := ValidatePack(pack); err != nil {
 		return Pack{}, err
 	}
 	return pack, nil
+}
+
+func validateRequiredJSONStructure(rootObj map[string]any) error {
+	for _, reqField := range []string{
+		"schema_version", "pack_id", "name", "description", "author_label",
+		"exported_at", "verification_seal", "persona", "fill_in_templates",
+		"skill_refs", "sample_checks",
+	} {
+		if _, exists := rootObj[reqField]; !exists {
+			return fmt.Errorf("%w: missing required field %q", ErrInvalidPack, reqField)
+		}
+	}
+	if seal, ok := rootObj["verification_seal"].(map[string]any); ok {
+		for _, k := range []string{"passed", "total", "redacted_fields_count", "zero_secrets_verified"} {
+			if _, exists := seal[k]; !exists {
+				return fmt.Errorf("%w: verification_seal missing required field %q", ErrInvalidPack, k)
+			}
+		}
+	}
+	if persona, ok := rootObj["persona"].(map[string]any); ok {
+		for _, k := range []string{"display_name", "role_summary", "system_prompt"} {
+			if _, exists := persona[k]; !exists {
+				return fmt.Errorf("%w: persona missing required field %q", ErrInvalidPack, k)
+			}
+		}
+	}
+	if tpls, ok := rootObj["fill_in_templates"].([]any); ok {
+		for i, item := range tpls {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%w: fill_in_templates[%d] must be an object", ErrInvalidFillInTemplate, i)
+			}
+			for _, k := range []string{"id", "title", "body"} {
+				if _, exists := m[k]; !exists {
+					return fmt.Errorf("%w: fill_in_templates[%d] missing required field %q", ErrInvalidFillInTemplate, i, k)
+				}
+			}
+			// Match v1.schema.json: icon may be omitted, but explicit empty string "" is rejected.
+			if rawIcon, present := m["icon"]; present {
+				iconStr, ok := rawIcon.(string)
+				if !ok || iconStr == "" {
+					return fmt.Errorf("%w: fill_in_templates[%d].icon must be omitted or a non-empty allowed icon", ErrInvalidFillInTemplate, i)
+				}
+			}
+		}
+	}
+	if refs, ok := rootObj["skill_refs"].([]any); ok {
+		for i, item := range refs {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%w: skill_refs[%d] must be an object", ErrUnsafeSkillRef, i)
+			}
+			for _, k := range []string{"skill_slug", "required"} {
+				if _, exists := m[k]; !exists {
+					return fmt.Errorf("%w: skill_refs[%d] missing required field %q", ErrUnsafeSkillRef, i, k)
+				}
+			}
+		}
+	}
+	if rawRules, exists := rootObj["rules_template"]; exists && rawRules != nil {
+		m, ok := rawRules.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%w: rules_template must be an object", ErrInvalidPack)
+		}
+		for _, k := range []string{"enabled", "instructions"} {
+			if _, ok := m[k]; !ok {
+				return fmt.Errorf("%w: rules_template missing required field %q", ErrInvalidPack, k)
+			}
+		}
+	}
+	if checks, ok := rootObj["sample_checks"].([]any); ok {
+		for i, item := range checks {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%w: sample_checks[%d] must be an object", ErrInvalidPack, i)
+			}
+			for _, k := range []string{"name", "input", "expected_contains"} {
+				if _, exists := m[k]; !exists {
+					return fmt.Errorf("%w: sample_checks[%d] missing required field %q", ErrInvalidPack, i, k)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func scanForbiddenJSONKeys(node any, path string) error {

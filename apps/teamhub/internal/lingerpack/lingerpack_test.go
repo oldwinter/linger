@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -488,4 +490,144 @@ func TestLingerPackJSONSchemaDraft202012Contract(t *testing.T) {
 	if err := compiled.Validate(badMap); err == nil {
 		t.Fatalf("expected canonical JSON Schema to reject post_install_script")
 	}
+}
+
+func TestLingerPackDecodedScanBlocksJSONEscapesWindowsPathsAndConcurrentImport(t *testing.T) {
+	baseValidJSON := func(promptLiteral string) []byte {
+		return []byte(`{
+  "schema_version": "lingerpack/v1",
+  "pack_id": "escape-audit-pack",
+  "name": "Escape Audit",
+  "description": "Tests JSON escape resistance.",
+  "author_label": "security-test",
+  "exported_at": "2026-12-25T16:00:00Z",
+  "verification_seal": {
+    "passed": 0,
+    "total": 0,
+    "redacted_fields_count": 0,
+    "zero_secrets_verified": true
+  },
+  "persona": {
+    "display_name": "Auditor",
+    "role_summary": "Checks secrets.",
+    "system_prompt": ` + promptLiteral + `
+  },
+  "fill_in_templates": [],
+  "skill_refs": [],
+  "sample_checks": []
+}`)
+	}
+
+	evasions := []struct {
+		name    string
+		literal string
+	}{
+		{
+			name:    "json double-backslash windows host path",
+			literal: `"Read C:\\Users\\AlicePrivate\\Desktop\\payroll.xlsx"`,
+		},
+		{
+			name:    "unicode escaped openai api key",
+			literal: `"Use sk\u002dproj\u002dUnicodeEscapeCanary9876543210ABCDEF"`,
+		},
+		{
+			name:    "unicode escaped unix host path",
+			literal: `"Open \u002fUsers\u002falice\u002f.ssh\u002fid_rsa"`,
+		},
+		{
+			name:    "json newline escaped PEM private key",
+			literal: `"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAACmNhbmFyeV9zZWNyZXQ=\n-----END OPENSSH PRIVATE KEY-----"`,
+		},
+	}
+
+	for _, tc := range evasions {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := baseValidJSON(tc.literal)
+			report, err := Inspect(raw)
+			if err != nil {
+				t.Fatalf("Inspect(%s) unexpected parse err: %v", tc.name, err)
+			}
+			if report.SafeToImport || report.ResidualSecretFindingsCount == 0 {
+				t.Fatalf("Inspect(%s) missed escaped secret: %+v", tc.name, report)
+			}
+			if _, err := PrepareImport(raw, ImportRequest{OperationID: "op-evasion", Confirmed: true}); !errors.Is(err, ErrResidualSecretDetected) {
+				t.Fatalf("PrepareImport(%s) err=%v, want ErrResidualSecretDetected", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("explicit empty icon and missing nested required fields rejected", func(t *testing.T) {
+		emptyIcon := []byte(`{
+  "schema_version": "lingerpack/v1",
+  "pack_id": "icon-check",
+  "name": "Icon Check",
+  "description": "Validates icon.",
+  "author_label": "sec",
+  "exported_at": "2026-12-25T16:00:00Z",
+  "verification_seal": {"passed":0,"total":0,"redacted_fields_count":0,"zero_secrets_verified":true},
+  "persona": {"display_name":"A","role_summary":"B","system_prompt":"C"},
+  "fill_in_templates": [{"id":"t1","title":"T","icon":"","body":"Check \u3010slot\u3011"}],
+  "skill_refs": [],
+  "sample_checks": []
+}`)
+		if _, err := ParseAndValidate(emptyIcon); !errors.Is(err, ErrInvalidFillInTemplate) {
+			t.Fatalf("explicit empty icon err=%v, want ErrInvalidFillInTemplate", err)
+		}
+
+		missingRequired := []byte(`{
+  "schema_version": "lingerpack/v1",
+  "pack_id": "req-check",
+  "name": "Req Check",
+  "description": "Validates nested required.",
+  "author_label": "sec",
+  "exported_at": "2026-12-25T16:00:00Z",
+  "verification_seal": {"passed":0,"total":0,"redacted_fields_count":0,"zero_secrets_verified":true},
+  "persona": {"display_name":"A","role_summary":"B","system_prompt":"C"},
+  "fill_in_templates": [],
+  "skill_refs": [{"skill_slug":"safe-skill"}],
+  "sample_checks": []
+}`)
+		if _, err := ParseAndValidate(missingRequired); !errors.Is(err, ErrUnsafeSkillRef) {
+			t.Fatalf("missing skill_refs.required err=%v, want ErrUnsafeSkillRef", err)
+		}
+	})
+
+	t.Run("concurrent IdempotentImporter.Apply executes applyFn strictly once", func(t *testing.T) {
+		clean := baseValidJSON(`"Stay concise and accurate."`)
+		importer := NewIdempotentImporter()
+		var calls atomic.Int32
+		gate := make(chan struct{})
+		applyFn := func(_ context.Context, _ ImportPlan) (string, error) {
+			calls.Add(1)
+			<-gate
+			return "agent_concurrent_1", nil
+		}
+
+		const workers = 8
+		var wg sync.WaitGroup
+		outcomes := make([]ImportOutcome, workers)
+		errs := make([]error, workers)
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				outcomes[idx], errs[idx] = importer.Apply(context.Background(), clean, ImportRequest{
+					OperationID: "op-concurrent-1",
+					Confirmed:   true,
+				}, applyFn)
+			}(i)
+		}
+		time.Sleep(25 * time.Millisecond)
+		close(gate)
+		wg.Wait()
+
+		if calls.Load() != 1 {
+			t.Fatalf("concurrent Apply ran applyFn %d times, want strictly 1", calls.Load())
+		}
+		for i := range workers {
+			if errs[i] != nil || outcomes[i].AssistantID != "agent_concurrent_1" {
+				t.Fatalf("worker %d failed: outcome=%+v err=%v", i, outcomes[i], errs[i])
+			}
+		}
+	})
 }

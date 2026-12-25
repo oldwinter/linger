@@ -141,8 +141,8 @@ func Export(ctx context.Context, req ExportRequest, runner RehearsalRunner) (Exp
 	if err != nil {
 		return ExportResult{}, err
 	}
-	// Final serialized zero-secret verification after seal stamping.
-	if residual := ScanPackJSON(encoded); len(residual) > 0 {
+	// Final decoded + raw zero-secret verification after seal stamping.
+	if residual := append(ScanPack(validated), ScanPackJSON(encoded)...); len(residual) > 0 {
 		return ExportResult{}, fmt.Errorf("%w: %s", ErrResidualSecretDetected, residual[0].Rule)
 	}
 
@@ -212,7 +212,7 @@ func Inspect(raw []byte) (InspectReport, error) {
 	if err != nil {
 		return InspectReport{}, err
 	}
-	residual := ScanPackJSON(raw)
+	residual := append(ScanPack(pack), ScanPackJSON(raw)...)
 	warnings := make([]string, 0)
 	if len(residual) > 0 {
 		warnings = append(warnings, fmt.Sprintf("Detected %d unredacted secret or private identifier findings; import blocked until sanitized.", len(residual)))
@@ -297,7 +297,7 @@ func PrepareImport(raw []byte, req ImportRequest) (ImportPlan, error) {
 	if err != nil {
 		return ImportPlan{}, err
 	}
-	if residual := ScanPackJSON(raw); len(residual) > 0 {
+	if residual := append(ScanPack(pack), ScanPackJSON(raw)...); len(residual) > 0 {
 		return ImportPlan{}, fmt.Errorf("%w: %d residual findings", ErrResidualSecretDetected, len(residual))
 	}
 
@@ -362,28 +362,46 @@ type ImportOutcome struct {
 	Replayed           bool   `json:"replayed"`
 }
 
-// IdempotentImporter deduplicates confirmed imports by operation_id so network
-// retries never create duplicate assistants or templates.
-type IdempotentImporter struct {
-	mu      sync.Mutex
-	history map[string]ImportOutcome
+const defaultImporterHistoryCapacity = 1024
+
+type inFlightImport struct {
+	done    chan struct{}
+	digest  string
+	outcome ImportOutcome
+	err     error
 }
 
-// NewIdempotentImporter constructs an IdempotentImporter.
+// IdempotentImporter deduplicates confirmed imports by operation_id (including
+// concurrent in-flight retries) using a bounded LRU history so retries never
+// create duplicate assistants or leak unbounded memory.
+type IdempotentImporter struct {
+	mu           sync.Mutex
+	maxHistory   int
+	history      map[string]ImportOutcome
+	historyOrder []string
+	inFlight     map[string]*inFlightImport
+}
+
+// NewIdempotentImporter constructs an IdempotentImporter with a bounded LRU cache.
 func NewIdempotentImporter() *IdempotentImporter {
 	return &IdempotentImporter{
-		history: make(map[string]ImportOutcome),
+		maxHistory: defaultImporterHistoryCapacity,
+		history:    make(map[string]ImportOutcome),
+		inFlight:   make(map[string]*inFlightImport),
 	}
 }
 
 // Apply prepares and applies a confirmed LingerPack import exactly once per
-// operation_id, returning the original outcome with Replayed=true on retries
-// for the same payload digest (and failing closed if the same operation_id is
-// reused with a different pack payload).
+// operation_id, synchronizing concurrent retries and returning the original
+// outcome with Replayed=true on retries for the same payload digest (failing
+// closed if the same operation_id is reused with a different pack payload).
 func (im *IdempotentImporter) Apply(ctx context.Context, raw []byte, req ImportRequest, applyFn ImportApplyFunc) (ImportOutcome, error) {
 	plan, err := PrepareImport(raw, req)
 	if err != nil {
 		return ImportOutcome{}, err
+	}
+	if applyFn == nil {
+		return ImportOutcome{}, fmt.Errorf("%w: apply function is required", ErrInvalidPack)
 	}
 
 	im.mu.Lock()
@@ -395,26 +413,72 @@ func (im *IdempotentImporter) Apply(ctx context.Context, raw []byte, req ImportR
 		prev.Replayed = true
 		return prev, nil
 	}
+	if inflight, busy := im.inFlight[plan.OperationID]; busy {
+		digest := inflight.digest
+		im.mu.Unlock()
+		if digest != plan.ContentSHA256 {
+			return ImportOutcome{}, fmt.Errorf("%w: operation_id %q already in flight with a different pack digest", ErrInvalidPack, plan.OperationID)
+		}
+		select {
+		case <-inflight.done:
+			if inflight.err != nil {
+				return ImportOutcome{}, inflight.err
+			}
+			out := inflight.outcome
+			out.Replayed = true
+			return out, nil
+		case <-ctx.Done():
+			return ImportOutcome{}, ctx.Err()
+		}
+	}
+	inflight := &inFlightImport{
+		done:   make(chan struct{}),
+		digest: plan.ContentSHA256,
+	}
+	im.inFlight[plan.OperationID] = inflight
 	im.mu.Unlock()
 
-	if applyFn == nil {
-		return ImportOutcome{}, fmt.Errorf("%w: apply function is required", ErrInvalidPack)
-	}
-	assistantID, err := applyFn(ctx, plan)
-	if err != nil {
-		return ImportOutcome{}, err
+	assistantID, applyErr := applyFn(ctx, plan)
+	var outcome ImportOutcome
+	if applyErr == nil {
+		outcome = ImportOutcome{
+			OperationID:        plan.OperationID,
+			ContentSHA256:      plan.ContentSHA256,
+			AssistantID:        assistantID,
+			InstalledTemplates: len(plan.CustomFillInTemplates),
+			SkillRefsCount:     len(plan.SkillBindingRequests),
+			Replayed:           false,
+		}
 	}
 
-	outcome := ImportOutcome{
-		OperationID:        plan.OperationID,
-		ContentSHA256:      plan.ContentSHA256,
-		AssistantID:        assistantID,
-		InstalledTemplates: len(plan.CustomFillInTemplates),
-		SkillRefsCount:     len(plan.SkillBindingRequests),
-		Replayed:           false,
-	}
 	im.mu.Lock()
-	im.history[plan.OperationID] = outcome
+	inflight.outcome = outcome
+	inflight.err = applyErr
+	delete(im.inFlight, plan.OperationID)
+	if applyErr == nil {
+		im.recordHistoryLocked(plan.OperationID, outcome)
+	}
+	close(inflight.done)
 	im.mu.Unlock()
+
+	if applyErr != nil {
+		return ImportOutcome{}, applyErr
+	}
 	return outcome, nil
+}
+
+func (im *IdempotentImporter) recordHistoryLocked(opID string, outcome ImportOutcome) {
+	if _, exists := im.history[opID]; !exists {
+		im.historyOrder = append(im.historyOrder, opID)
+	}
+	im.history[opID] = outcome
+	capLimit := im.maxHistory
+	if capLimit <= 0 {
+		capLimit = defaultImporterHistoryCapacity
+	}
+	for len(im.historyOrder) > capLimit {
+		oldest := im.historyOrder[0]
+		im.historyOrder = im.historyOrder[1:]
+		delete(im.history, oldest)
+	}
 }

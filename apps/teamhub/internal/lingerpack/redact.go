@@ -177,14 +177,78 @@ func redactFieldString(fieldPath, value string) (string, RedactionEntry) {
 	}
 }
 
-// VerifyZeroSecrets runs a full secret and PII audit over pack (both field-by-field
-// and over its canonical JSON serialization) and returns any residual findings.
+// ScanPack audits every decoded string field inside pack using both
+// agentpackage.ScanContent and LingerPack's PII/path/token rules. Scanning
+// decoded fields defeats JSON escape evasions (such as \\ in Windows paths,
+// \uXXXX Unicode escapes, and \n-escaped multiline PEM private keys).
+func ScanPack(pack Pack) []ResidualFinding {
+	findings := make([]ResidualFinding, 0)
+	scanField := func(fieldPath, value string) {
+		if value == "" {
+			return
+		}
+		for _, f := range agentpackage.ScanContent(fieldPath, value) {
+			findings = append(findings, ResidualFinding{
+				FieldPath: fieldPath,
+				Rule:      f.Rule,
+				Line:      f.Line,
+			})
+		}
+		for _, rule := range lingerPackPIIRules {
+			if rule.pattern.MatchString(value) {
+				findings = append(findings, ResidualFinding{
+					FieldPath: fieldPath,
+					Rule:      rule.name,
+				})
+			}
+		}
+	}
+
+	scanField("pack_id", pack.PackID)
+	scanField("name", pack.Name)
+	scanField("description", pack.Description)
+	scanField("author_label", pack.AuthorLabel)
+	scanField("persona.display_name", pack.Persona.DisplayName)
+	scanField("persona.role_summary", pack.Persona.RoleSummary)
+	scanField("persona.system_prompt", pack.Persona.SystemPrompt)
+	scanField("persona.avatar_key", pack.Persona.AvatarKey)
+	scanField("persona.model_hint", pack.Persona.ModelHint)
+	for i, tpl := range pack.FillInTemplates {
+		scanField(fmt.Sprintf("fill_in_templates[%d].id", i), tpl.ID)
+		scanField(fmt.Sprintf("fill_in_templates[%d].title", i), tpl.Title)
+		scanField(fmt.Sprintf("fill_in_templates[%d].body", i), tpl.Body)
+	}
+	for i, ref := range pack.SkillRefs {
+		scanField(fmt.Sprintf("skill_refs[%d].skill_slug", i), ref.SkillSlug)
+		scanField(fmt.Sprintf("skill_refs[%d].semver_range", i), ref.SemverRange)
+	}
+	if pack.RulesTemplate != nil {
+		scanField("rules_template.instructions", pack.RulesTemplate.Instructions)
+	}
+	for i, chk := range pack.SampleChecks {
+		scanField(fmt.Sprintf("sample_checks[%d].name", i), chk.Name)
+		scanField(fmt.Sprintf("sample_checks[%d].input", i), chk.Input)
+		for j, term := range chk.ExpectedContains {
+			scanField(fmt.Sprintf("sample_checks[%d].expected_contains[%d]", i, j), term)
+		}
+		for j, term := range chk.ForbiddenContains {
+			scanField(fmt.Sprintf("sample_checks[%d].forbidden_contains[%d]", i, j), term)
+		}
+	}
+	return findings
+}
+
+// VerifyZeroSecrets runs a full secret and PII audit over pack (both decoded
+// field-by-field and over its canonical JSON serialization) and returns any
+// residual findings.
 func VerifyZeroSecrets(pack Pack) ([]ResidualFinding, error) {
+	findings := ScanPack(pack)
 	encoded, err := json.MarshalIndent(pack, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal lingerpack for secret scan: %w", err)
 	}
-	return ScanPackJSON(encoded), nil
+	findings = append(findings, ScanPackJSON(encoded)...)
+	return findings, nil
 }
 
 // ScanPackJSON audits raw serialized .lingerpack.json bytes using both
