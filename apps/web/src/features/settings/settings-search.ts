@@ -25,6 +25,7 @@ export interface SettingsNavItem {
 
 export interface SearchSettingsOptions {
   readonly isToolVisible?: (tool: SettingsToolDefinition) => boolean;
+  readonly includeNestedSystemRoutes?: boolean;
 }
 
 export function searchSettings(
@@ -40,7 +41,7 @@ export function searchSettings(
 
   // Nested tabs inherit both the icon and availability of their parent.
   const system = items.find((item) => item.to === "system");
-  if (system) {
+  if (system && options?.includeNestedSystemRoutes !== false) {
     destinations.push(
       {
         icon: system.icon,

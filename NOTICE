@@ -194,21 +194,26 @@ README demo materials
     Copyright (c) 2025-2026 yetone. MIT License.
     Source: https://github.com/yetone/alma
     Reference commits:
-      e5e84ba580b0196df01ff47992bf2cacbb267dd1
-      b2511c5411ecae7a0f8262b4f86868805a6c8c7c
-    Reference scope:
-      - shared/lib/herdr/prompt.ts and terminal UX patterns (structured
-        interactive prompt detection, double-check pre-send guards, per-turn
-        change summaries, and conversation stability invariants).
-      - server-go/internal/toolgroupsummary/toolgroupsummary.go and desktop
-        client batching patterns (SHA-256 segment keying, bounded tail-first
-        async summary queue, per-key cooldown, provider circuit breaker,
-        anti-generic summary cleaning, and 40ms frame-level client batching).
-    Adapted files in this repository:
+      - e5e84ba580b0196df01ff47992bf2cacbb267dd1 (herdr-core terminal UX)
+      - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (desktop floating Watch PiP stack,
+        dismiss cooldown, non-focus-stealing display, and macOS workspace flags;
+        and collapsed activity group summary patterns: SHA-256 segment keying,
+        bounded tail-first async summary queue, per-key cooldown, provider
+        circuit breaker, anti-generic summary cleaning, and 40ms client batching)
+    Adapted/inspired files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/desktop/src/shared/watch-pip-api.ts
+      apps/desktop/src/main/watch-pip-lingerx/module.ts
+      apps/desktop/src/main/watch-pip-lingerx/window-geometry.ts
+      apps/desktop/src/main/watch-pip-lingerx/ipc.ts
+      apps/desktop/src/preload/watch-pip-lingerx.ts
+      apps/desktop/src/shell/watch-pip-lingerx.html
+      apps/desktop/src/shell/watch-pip-lingerx.messages.ts
+      apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-controls.tsx
+      apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-lingerx.messages.ts
       apps/teamhub/internal/activitysummary/segment_key.go
       apps/teamhub/internal/activitysummary/clean.go
       apps/teamhub/internal/activitysummary/prompt.go

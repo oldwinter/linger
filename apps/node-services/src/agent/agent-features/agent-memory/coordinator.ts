@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { isRecord } from "@linger/service-kit";
 import {
   decodeExecutionContextKey,
   type ExecutionContextRef,
@@ -13,7 +15,11 @@ import type { AgentId } from "../../executor/types.js";
 import type { LocalRuntimeSettings } from "../../runtime-settings.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
-import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
+import {
+  ModelCallError,
+  schemaProblem,
+  type ModelCall,
+} from "../../../runtime-model-call.js";
 import { sanitizeStructuredOutput } from "../../../structured-output-sanitize.js";
 import {
   ExhaustedCheckpoints,
@@ -41,6 +47,7 @@ import {
 } from "./guardrail.js";
 import {
   abortStaleConsolidateCheckpoint,
+  buildCommitSidecarsWithStats,
   buildConsolidateBaseShell,
   buildConsolidateCommitExtras,
   buildDreamShell,
@@ -48,6 +55,7 @@ import {
   runStage0Salvage,
   runStage0SalvageWithStats,
   salvageConservativeConsolidate,
+  salvageDreamProtectedOps,
   verifyConsolidateCandidate,
   verifyDreamCandidate,
   withConsolidateMemoryLimit,
@@ -62,6 +70,7 @@ import {
 } from "./dream-schedule.js";
 export type { AgentMemoryDreamConfig, DreamRunSummary, DreamTriggerReason };
 import {
+  ProtectedRuleViolationError,
   purifyExtractedMemory,
   type ApplyMemoryLineOpsResult,
   type BlockedResurrection,
@@ -2458,6 +2467,9 @@ export class AgentMemoryCoordinator {
           salvagedCount: stage0.salvagedCount,
           mergedOrRetiredCount: 0,
           demotedCount: 0,
+          outboundJournalCount: stage0.outboundJournalCount,
+          newlyRetiredCount: stage0.newlyRetiredCount,
+          outboundRetiredCount: stage0.outboundRetiredCount,
         };
         this.#dream.recordSucceeded(
           agentId,
@@ -2478,6 +2490,9 @@ export class AgentMemoryCoordinator {
           salvagedCount: summary.salvagedCount,
           mergedOrRetiredCount: 0,
           demotedCount: 0,
+          outboundJournalCount: summary.outboundJournalCount,
+          newlyRetiredCount: summary.newlyRetiredCount,
+          outboundRetiredCount: summary.outboundRetiredCount,
         });
       } else {
         this.#dream.recordChecked(agentId, slot, document.revision);
@@ -2513,11 +2528,26 @@ export class AgentMemoryCoordinator {
           previous: document.memory,
           candidate,
           expectedMemorySha256: shell.base_memory_sha256,
+          retiredEntries: document.retired_entries,
           nowMs: this.#now(),
         });
       };
       let output: Record<string, unknown>;
+      let lastProtectedRejection:
+        | {
+            readonly raw: Record<string, unknown>;
+            readonly sanitized: Record<string, unknown>;
+            readonly error: ProtectedRuleViolationError;
+          }
+        | undefined;
+      let salvagedDream:
+        | ReturnType<typeof salvageDreamProtectedOps>
+        | undefined;
       const dreamSanitizedCache = new WeakMap<
+        object,
+        Record<string, unknown>
+      >();
+      const dreamRawBySanitized = new WeakMap<
         object,
         Record<string, unknown>
       >();
@@ -2526,9 +2556,14 @@ export class AgentMemoryCoordinator {
       ): Record<string, unknown> => {
         const cached = dreamSanitizedCache.get(raw);
         if (cached) return cached;
+        // Every new attempt entering `normalize` invalidates any prior
+        // attempt's protected-rule candidate so a later schema/parse failure
+        // can never silently commit an earlier attempt.
+        lastProtectedRejection = undefined;
         const cleaned = this.#sanitizeStageOutput(agentId, "dream", raw);
         dreamSanitizedCache.set(raw, cleaned);
         dreamSanitizedCache.set(cleaned, cleaned);
+        dreamRawBySanitized.set(cleaned, raw);
         return cleaned;
       };
       try {
@@ -2545,10 +2580,19 @@ export class AgentMemoryCoordinator {
           normalize: sanitizeDreamOnce,
           validate: (candidate) => {
             const sanitized = sanitizeDreamOnce(candidate);
+            lastProtectedRejection = undefined;
             try {
               checked(sanitized);
               return undefined;
             } catch (error) {
+              if (error instanceof ProtectedRuleViolationError) {
+                lastProtectedRejection = {
+                  raw: dreamRawBySanitized.get(sanitized) ?? candidate,
+                  sanitized,
+                  error,
+                };
+                return error.message;
+              }
               if (error instanceof InvalidMemoryOutputError) {
                 return error.message;
               }
@@ -2589,24 +2633,75 @@ export class AgentMemoryCoordinator {
             continue;
           }
         }
-        throw error;
+        const finalAttemptEligibleForProtectedSalvage =
+          isEligibleFinalProtectedRejection(
+            error,
+            lastProtectedRejection,
+            outputSchema,
+          );
+        if (finalAttemptEligibleForProtectedSalvage && lastProtectedRejection) {
+          salvagedDream = salvageDreamProtectedOps({
+            previous: document.memory,
+            candidate: lastProtectedRejection.sanitized,
+            expectedMemorySha256: shell.base_memory_sha256,
+            retiredEntries: document.retired_entries,
+            nowMs: this.#now(),
+          });
+        }
+        if (!salvagedDream || !lastProtectedRejection) {
+          throw error;
+        }
+        output = lastProtectedRejection.sanitized;
+        const skippedRefs = [
+          ...new Set(
+            salvagedDream.ops.skippedProtectedOps.flatMap((item) => item.refs),
+          ),
+        ];
+        const skippedKinds = [
+          ...new Set(
+            salvagedDream.ops.skippedProtectedOps.flatMap((item) => item.kinds),
+          ),
+        ];
+        logger.log("info", "agent_memory.dream_protected_ops_skipped", {
+          agentId,
+          reason,
+          skippedCount: salvagedDream.ops.skippedProtectedOps.length,
+          skippedOpsCount: salvagedDream.ops.skippedProtectedOps.length,
+          skippedRefCount: skippedRefs.length,
+          skippedKinds,
+          skippedRefs,
+          survivingOpsCount: salvagedDream.ops.appliedOpsCount,
+        });
       }
 
-      const verified = checked(output);
+      const verified = salvagedDream ?? checked(output);
+      if (verified.blocked.length > 0) {
+        logger.log("info", "agent_memory.anti_resurrection_blocked", {
+          agentId,
+          blockedCount: verified.blocked.length,
+        });
+      }
+      const skippedProtectedOpsCount = verified.ops.skippedProtectedOps.length;
       const nextSummary = outputText(output, "summary", 8_000);
       const opsChanged =
         verified.ops.mergeAndRetireCount > 0 || verified.ops.demoteCount > 0;
       const summaryChanged =
         nextSummary.trim().length > 0 && nextSummary !== document.summary;
 
+      let dreamOutboundJournalCount = 0;
+      let dreamNewlyRetiredCount = 0;
+      let dreamOutboundRetiredCount = 0;
       if (opsChanged || summaryChanged) {
         const { pending: _dropped, ...published } = document;
-        const commitExtras = buildConsolidateCommitExtras({
+        const sidecars = buildCommitSidecarsWithStats({
           existingRetired: document.retired_entries,
           opsResult: verified.ops,
           explicitForgetLines: [],
           nowMs: this.#now(),
         });
+        dreamOutboundJournalCount = sidecars.outboundJournalCount;
+        dreamNewlyRetiredCount = sidecars.newlyRetiredCount;
+        dreamOutboundRetiredCount = sidecars.outboundRetiredCount;
         document = await memory.commit(
           agentId,
           {
@@ -2614,7 +2709,7 @@ export class AgentMemoryCoordinator {
             summary:
               nextSummary.trim().length > 0 ? nextSummary : document.summary,
             memory: verified.markdown,
-            ...commitExtras,
+            ...sidecars.extras,
           },
           signal,
         );
@@ -2643,6 +2738,12 @@ export class AgentMemoryCoordinator {
         salvagedCount: stage0.salvagedCount,
         mergedOrRetiredCount: verified.ops.mergeAndRetireCount,
         demotedCount: verified.ops.demoteCount,
+        outboundJournalCount:
+          stage0.outboundJournalCount + dreamOutboundJournalCount,
+        newlyRetiredCount: stage0.newlyRetiredCount + dreamNewlyRetiredCount,
+        outboundRetiredCount:
+          stage0.outboundRetiredCount + dreamOutboundRetiredCount,
+        ...(skippedProtectedOpsCount > 0 ? { skippedProtectedOpsCount } : {}),
       };
       this.#dream.recordSucceeded(
         agentId,
@@ -2664,6 +2765,10 @@ export class AgentMemoryCoordinator {
         salvagedCount: summary.salvagedCount,
         mergedOrRetiredCount: summary.mergedOrRetiredCount,
         demotedCount: summary.demotedCount,
+        outboundJournalCount: summary.outboundJournalCount,
+        newlyRetiredCount: summary.newlyRetiredCount,
+        outboundRetiredCount: summary.outboundRetiredCount,
+        skippedProtectedOpsCount,
       });
       return true;
     }
@@ -2726,4 +2831,111 @@ export class AgentMemoryCoordinator {
       { agentId, error },
     );
   }
+}
+
+function tryParseJsonRecord(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function unfenceCandidateText(text: string): string {
+  const fenced = /^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/iu.exec(text);
+  return fenced?.[1] ?? text.trim();
+}
+
+function extractBalancedJsonRecord(
+  text: string,
+): Record<string, unknown> | undefined {
+  let start = text.indexOf("{");
+  while (start >= 0) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let closedAt = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          closedAt = i;
+          break;
+        }
+      }
+    }
+    if (closedAt < 0) return undefined;
+    const parsed = tryParseJsonRecord(text.slice(start, closedAt + 1));
+    if (parsed !== undefined) return parsed;
+    start = text.indexOf("{", closedAt + 1);
+  }
+  return undefined;
+}
+
+/**
+ * Parses the raw structured candidate object from a final-attempt
+ * `ModelCallError.output` using the same extraction rules as `runtime-model-call`
+ * so Dream salvage eligibility compares structured candidate identity rather
+ * than matching error message prose.
+ */
+function parseStructuredCandidateRecord(
+  raw: string,
+): Record<string, unknown> | undefined {
+  const direct = tryParseJsonRecord(raw);
+  if (direct !== undefined) return direct;
+  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/giu, "").trim();
+  if (/<think\b/iu.test(cleaned)) return undefined;
+  if (cleaned !== raw) {
+    const afterThink = tryParseJsonRecord(unfenceCandidateText(cleaned));
+    if (afterThink !== undefined) return afterThink;
+  }
+  if (cleaned.startsWith("{")) return undefined;
+  for (const match of cleaned.matchAll(
+    /```(?:json)?\s*\n([\s\S]*?)\n\s*```/giu,
+  )) {
+    const inner = match[1]?.trim();
+    if (!inner) continue;
+    const parsed = tryParseJsonRecord(inner);
+    if (parsed !== undefined) return parsed;
+  }
+  return extractBalancedJsonRecord(cleaned);
+}
+
+function isEligibleFinalProtectedRejection(
+  error: unknown,
+  rejection:
+    | {
+        readonly raw: Record<string, unknown>;
+        readonly sanitized: Record<string, unknown>;
+        readonly error: ProtectedRuleViolationError;
+      }
+    | undefined,
+  outputSchema: Readonly<Record<string, unknown>>,
+): boolean {
+  if (!rejection) return false;
+  if (!(rejection.error instanceof ProtectedRuleViolationError)) return false;
+  if (schemaProblem(outputSchema, rejection.sanitized) !== undefined) {
+    return false;
+  }
+  if (error instanceof ProtectedRuleViolationError) return true;
+  if (!(error instanceof ModelCallError) || error.kind !== "invalid_output") {
+    return false;
+  }
+  if (error.output !== undefined) {
+    const finalRaw = parseStructuredCandidateRecord(error.output);
+    return finalRaw !== undefined && isDeepStrictEqual(finalRaw, rejection.raw);
+  }
+  return true;
 }

@@ -7,7 +7,10 @@ import {
   EVERYDAY_ALLOWED_RIGHT_PANEL_TABS,
   EVERYDAY_MORE_NAV_IDS,
   EVERYDAY_PRIMARY_NAV_IDS,
+  EVERYDAY_SETTINGS_ALLOWED_SEGMENTS,
+  EVERYDAY_SETTINGS_PRIMARY_SEGMENTS,
   isEngineeringOnlyRoute,
+  isEngineeringOnlySettingsSegment,
   isRightPanelTabAllowed,
   resolveInterfaceLayoutPolicy,
   resolveLayoutPolicyFromContext,
@@ -46,6 +49,19 @@ describe("interface layout policy", () => {
     expect(policy.showSecondarySidebarCrewControls).toBe(false);
     expect(policy.showSecondarySidebarAdvancedFilters).toBe(false);
     expect(policy.showPrimaryRailCustomization).toBe(false);
+    expect(policy.settingsLayout).toBe("everyday");
+    expect(policy.showSettingsEngineeringTelemetry).toBe(false);
+    expect(policy.showModelEngineeringTelemetry).toBe(false);
+    expect(policy.showVoiceDiagnostics).toBe(false);
+    expect(policy.showSystemEngineeringTabs).toBe(false);
+    expect(policy.showComposerTerminalAction).toBe(false);
+    expect(policy.showIdleComposerNetworkPill).toBe(false);
+    expect(policy.contextGaugeThresholdPercent).toBe(75);
+    expect(policy.defaultNaturalReading).toBe(true);
+    expect(policy.showTurnCodeDiffDrawer).toBe(false);
+    expect(policy.showLiveRunCliDetails).toBe(false);
+    expect(policy.simplifyApprovalCards).toBe(true);
+    expect(policy.allowEverydayLabsEntries).toBe(true);
     expect(policy.allowedRightPanelTabs).toEqual(
       EVERYDAY_ALLOWED_RIGHT_PANEL_TABS,
     );
@@ -75,6 +91,19 @@ describe("interface layout policy", () => {
     expect(policy.showSecondarySidebarCrewControls).toBe(true);
     expect(policy.showSecondarySidebarAdvancedFilters).toBe(true);
     expect(policy.showPrimaryRailCustomization).toBe(true);
+    expect(policy.settingsLayout).toBe("engineering");
+    expect(policy.showSettingsEngineeringTelemetry).toBe(true);
+    expect(policy.showModelEngineeringTelemetry).toBe(true);
+    expect(policy.showVoiceDiagnostics).toBe(true);
+    expect(policy.showSystemEngineeringTabs).toBe(true);
+    expect(policy.showComposerTerminalAction).toBe(true);
+    expect(policy.showIdleComposerNetworkPill).toBe(true);
+    expect(policy.contextGaugeThresholdPercent).toBe(60);
+    expect(policy.defaultNaturalReading).toBe(false);
+    expect(policy.showTurnCodeDiffDrawer).toBe(true);
+    expect(policy.showLiveRunCliDetails).toBe(true);
+    expect(policy.simplifyApprovalCards).toBe(false);
+    expect(policy.allowEverydayLabsEntries).toBe(true);
     for (const kind of [
       ...EVERYDAY_ALLOWED_RIGHT_PANEL_TABS,
       ...ENGINEERING_ONLY_PANEL_TAB_KINDS,
@@ -230,5 +259,38 @@ describe("interface layout policy", () => {
     expect(isEngineeringOnlyRoute("/t/tenant-1/automations", "tenant-1")).toBe(
       false,
     );
+  });
+
+  it("defines the 8 Everyday Settings segments and classifies Engineering-only settings routes", () => {
+    expect(EVERYDAY_SETTINGS_PRIMARY_SEGMENTS).toEqual([
+      "general",
+      "shortcuts",
+      "models",
+      "voice",
+      "my-rules",
+      "channels",
+      "system",
+      "about",
+    ]);
+    for (const seg of EVERYDAY_SETTINGS_PRIMARY_SEGMENTS) {
+      expect(EVERYDAY_SETTINGS_ALLOWED_SEGMENTS.has(seg)).toBe(true);
+      expect(isEngineeringOnlySettingsSegment(seg)).toBe(false);
+    }
+    expect(isEngineeringOnlySettingsSegment("phones")).toBe(false);
+    expect(isEngineeringOnlySettingsSegment("resources")).toBe(false);
+    expect(isEngineeringOnlySettingsSegment("privacy-router")).toBe(false);
+    for (const engSeg of [
+      "mcp",
+      "skills",
+      "tools",
+      "gateway",
+      "computers",
+      "labs",
+      "recovery",
+      "data",
+      "modules",
+    ]) {
+      expect(isEngineeringOnlySettingsSegment(engSeg)).toBe(true);
+    }
   });
 });
