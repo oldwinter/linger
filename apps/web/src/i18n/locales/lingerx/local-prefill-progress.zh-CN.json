@@ -1,0 +1,14 @@
+{
+  "localPrefillProgress": {
+    "honestWaitGeneric": "本地模型正在阅读本次输入 · 已等待 {waitTime}，尚未卡死",
+    "honestWaitWithInputChars": "本地模型正在阅读本次输入（约 {inputChars} 字）· 已等待 {waitTime}，尚未卡死",
+    "progressBarAria": "长内容读取进度",
+    "readingCompleteWaiting": "正在阅读长内容（已读取 100%）· 已等待 {waitTime}",
+    "readingPercentOnly": "正在阅读长内容（已读取约 {percent}%）· 已等待 {waitTime}",
+    "readingShortLabel": "正在阅读长内容",
+    "readingWithRemaining": "正在阅读长内容（已读取约 {percent}% · 剩余约 {remainingChars} 字）· 已等待 {waitTime}",
+    "waitMinutes": "{minutes} 分钟",
+    "waitMinutesSeconds": "{minutes} 分 {seconds} 秒",
+    "waitSeconds": "{seconds} 秒"
+  }
+}
