@@ -46,10 +46,14 @@ export function RunningTerminalsPreview({
                 <HerdrCoreStatusPill terminal={term} compact />
               </div>
               <Button
-                aria-label={t(ux.attachTerminalTarget, {
-                  action: attachLabel,
-                  target: displayName,
-                })}
+                aria-label={
+                  terminals.length > 1
+                    ? t(ux.attachTerminalTarget, {
+                        action: attachLabel,
+                        target: displayName,
+                      })
+                    : undefined
+                }
                 onClick={() => onAttach(term)}
                 size="compact"
                 tone="secondary"
