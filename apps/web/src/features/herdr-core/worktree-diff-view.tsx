@@ -34,6 +34,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  formatQuoteLocation,
+  type NewFileQuoteInput,
+} from "./alma-ux-lingerx/file-quote-tray";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -55,6 +60,12 @@ import {
 import { useHerdrClipboard } from "./use-herdr-clipboard";
 import { WorktreeDiffNotice } from "./worktree-diff-view-notice";
 
+export interface WorktreeDiffFocusTarget {
+  readonly filePath: string;
+  readonly lineNumber?: number | null;
+  readonly nonce: number;
+}
+
 export interface WorktreeDiffStepInViewProps {
   readonly client: HerdrCoreClient;
   readonly terminal: HerdrCoreTerminal;
@@ -63,6 +74,8 @@ export interface WorktreeDiffStepInViewProps {
   readonly platformOverride?: DesktopPlatform;
   readonly onTakeOver?: () => void;
   readonly onSendToRoomChat?: (text: string) => boolean;
+  readonly onStageQuote?: (input: NewFileQuoteInput) => void;
+  readonly focusTarget?: WorktreeDiffFocusTarget | null;
   readonly onRefreshWorkbench: () => void;
 }
 
@@ -179,6 +192,8 @@ export function WorktreeDiffStepInView({
   platformOverride,
   onTakeOver,
   onSendToRoomChat,
+  onStageQuote,
+  focusTarget = null,
   onRefreshWorkbench,
 }: WorktreeDiffStepInViewProps) {
   const t = useT();
@@ -368,6 +383,60 @@ export function WorktreeDiffStepInView({
       ),
     [effectiveSelectedDiffPath, statusData?.diff_path, statusDiff],
   );
+
+  const lastFocusNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (
+      !focusTarget ||
+      statusQuery.isPending ||
+      lastFocusNonceRef.current === focusTarget.nonce
+    ) {
+      return;
+    }
+    lastFocusNonceRef.current = focusTarget.nonce;
+    const matchesChanged = statusFiles.some(
+      (change) => change.path === focusTarget.filePath,
+    );
+    if (matchesChanged) {
+      setPaneTab("changes");
+      setPreviewFilePath(null);
+      setSelectedDiffPath(focusTarget.filePath);
+    } else {
+      setPaneTab("files");
+      setPreviewFilePath(focusTarget.filePath);
+    }
+  }, [focusTarget, statusFiles, statusQuery.isPending]);
+
+  function stageQuoteItem(input: NewFileQuoteInput) {
+    if (!onStageQuote) return;
+    onStageQuote(input);
+    setNotice({
+      tone: "success",
+      text: t(ux.diffQuoteStagedNotice, {
+        label: formatQuoteLocation(input),
+      }),
+    });
+  }
+
+  function resolveFileLineRange(file: UnifiedDiffFile): {
+    readonly startLine: number | null;
+    readonly endLine: number | null;
+    readonly snippet: string;
+  } {
+    const codeLines = file.lines.filter(
+      (line) => line.kind !== "meta" && line.kind !== "hunk",
+    );
+    const lineNumbers = codeLines
+      .map((line) => line.newLine ?? line.oldLine)
+      .filter((num): num is number => typeof num === "number" && num > 0);
+    const startLine = lineNumbers.length > 0 ? Math.min(...lineNumbers) : null;
+    const endLine = lineNumbers.length > 0 ? Math.max(...lineNumbers) : null;
+    const snippet = codeLines
+      .slice(0, 20)
+      .map((line) => line.raw)
+      .join("\n");
+    return { startLine, endLine, snippet };
+  }
 
   const canOpenLocally = Boolean(
     isDesktopLocalComputer && desktopApi?.openWorktreeInApp && worktreePath,
@@ -1328,15 +1397,62 @@ export function WorktreeDiffStepInView({
                     <span className="truncate font-mono font-medium text-foreground">
                       {previewFilePath}
                     </span>
-                    <Button
-                      data-testid="worktree-close-file-preview"
-                      data-voice-close
-                      onClick={() => setPreviewFilePath(null)}
-                      size="compact"
-                      tone="ghost"
-                    >
-                      {t(m.worktreeFilesClosePreview)}
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {onStageQuote &&
+                      fileQuery.data &&
+                      !fileQuery.data.is_binary ? (
+                        <>
+                          <Button
+                            data-testid="worktree-file-quote-btn"
+                            onClick={() => {
+                              const lines = (fileQuery.data?.content ?? "")
+                                .split("\n")
+                                .slice(0, 20);
+                              stageQuoteItem({
+                                kind: "quote",
+                                filePath: previewFilePath,
+                                startLine: 1,
+                                endLine: Math.max(1, lines.length),
+                                snippet: lines.join("\n"),
+                              });
+                            }}
+                            size="compact"
+                            tone="secondary"
+                            type="button"
+                          >
+                            {t(ux.diffQuoteSnippetAction)}
+                          </Button>
+                          <Button
+                            data-testid="worktree-file-ref-btn"
+                            onClick={() =>
+                              stageQuoteItem({
+                                kind: "reference",
+                                filePath: previewFilePath,
+                                startLine: 1,
+                                endLine: Math.max(
+                                  1,
+                                  fileQuery.data?.line_count ?? 1,
+                                ),
+                              })
+                            }
+                            size="compact"
+                            tone="ghost"
+                            type="button"
+                          >
+                            {t(ux.diffReferencePathAction)}
+                          </Button>
+                        </>
+                      ) : null}
+                      <Button
+                        data-testid="worktree-close-file-preview"
+                        data-voice-close
+                        onClick={() => setPreviewFilePath(null)}
+                        size="compact"
+                        tone="ghost"
+                      >
+                        {t(m.worktreeFilesClosePreview)}
+                      </Button>
+                    </div>
                   </div>
                   {fileQuery.isPending ? (
                     <div className="flex flex-1 flex-col gap-2 p-3">
@@ -1452,18 +1568,57 @@ export function WorktreeDiffStepInView({
                       className="border-b border-border last:border-b-0"
                       key={file.filePath}
                     >
-                      <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-border bg-muted/85 px-3 py-1 backdrop-blur-xs">
+                      <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/85 px-3 py-1 backdrop-blur-xs">
                         <span className="truncate text-[11px] font-semibold text-foreground">
                           {file.filePath}
                         </span>
-                        <span className="flex shrink-0 items-center gap-1.5 text-[10px] tabular-nums">
-                          <span className="text-[var(--app-status-success-text)]">
-                            +{file.additions}
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {onStageQuote ? (
+                            <div className="flex items-center gap-1 font-sans">
+                              <button
+                                className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                data-testid={`diff-file-quote-${file.filePath}`}
+                                onClick={() => {
+                                  const range = resolveFileLineRange(file);
+                                  stageQuoteItem({
+                                    kind: "quote",
+                                    filePath: file.filePath,
+                                    startLine: range.startLine,
+                                    endLine: range.endLine,
+                                    snippet: range.snippet,
+                                  });
+                                }}
+                                type="button"
+                              >
+                                {t(ux.diffQuoteSnippetAction)}
+                              </button>
+                              <button
+                                className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                data-testid={`diff-file-ref-${file.filePath}`}
+                                onClick={() => {
+                                  const range = resolveFileLineRange(file);
+                                  stageQuoteItem({
+                                    kind: "reference",
+                                    filePath: file.filePath,
+                                    startLine: range.startLine,
+                                    endLine: range.endLine,
+                                  });
+                                }}
+                                type="button"
+                              >
+                                {t(ux.diffReferencePathAction)}
+                              </button>
+                            </div>
+                          ) : null}
+                          <span className="flex shrink-0 items-center gap-1.5 text-[10px] tabular-nums">
+                            <span className="text-[var(--app-status-success-text)]">
+                              +{file.additions}
+                            </span>
+                            <span className="text-[var(--app-status-danger-text)]">
+                              -{file.deletions}
+                            </span>
                           </span>
-                          <span className="text-[var(--app-status-danger-text)]">
-                            -{file.deletions}
-                          </span>
-                        </span>
+                        </div>
                       </div>
 
                       <div>
@@ -1682,7 +1837,55 @@ export function WorktreeDiffStepInView({
                                     value={commentText}
                                   />
                                   <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
-                                    <div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {onStageQuote ? (
+                                        <>
+                                          <Button
+                                            data-testid="diff-line-quote-btn"
+                                            onClick={() =>
+                                              stageQuoteItem({
+                                                kind: "quote",
+                                                filePath: annotation.filePath,
+                                                startLine:
+                                                  annotation.lineNumber,
+                                                endLine:
+                                                  annotation.lineNumber !== null
+                                                    ? annotation.lineNumber +
+                                                      Math.max(
+                                                        0,
+                                                        annotation.snippet
+                                                          .length - 1,
+                                                      )
+                                                    : null,
+                                                snippet:
+                                                  annotation.snippet.join("\n"),
+                                              })
+                                            }
+                                            size="compact"
+                                            tone="secondary"
+                                            type="button"
+                                          >
+                                            {t(ux.diffQuoteSnippetAction)}
+                                          </Button>
+                                          <Button
+                                            data-testid="diff-line-ref-btn"
+                                            onClick={() =>
+                                              stageQuoteItem({
+                                                kind: "reference",
+                                                filePath: annotation.filePath,
+                                                startLine:
+                                                  annotation.lineNumber,
+                                                endLine: annotation.lineNumber,
+                                              })
+                                            }
+                                            size="compact"
+                                            tone="ghost"
+                                            type="button"
+                                          >
+                                            {t(ux.diffReferencePathAction)}
+                                          </Button>
+                                        </>
+                                      ) : null}
                                       {commentText.trim() ? (
                                         <Button
                                           data-testid="diff-annotation-discard"
