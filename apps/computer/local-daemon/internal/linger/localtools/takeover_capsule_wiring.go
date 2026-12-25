@@ -2,18 +2,30 @@ package localtools
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
-const maxTrackedTakeoverBoundaries = 32
+const (
+	maxTrackedTakeoverBoundaries   = 32
+	cuaHintsWorkspaceIndexFileName = "workspaces.json"
+	maxTrackedHintsWorkspaces      = 64
+	maxHintsWorkspaceIndexBytes    = 64 * 1024
+)
+
+var cuaHintsWorkspaceIndexMu sync.Mutex
 
 var (
 	// Matches concise AX summary lines produced by CUA observations, e.g.
@@ -110,6 +122,208 @@ func (m *Manager) resolveTakeoverHintsWorkspaceDir(op uiruntime.HumanTakeoverOpe
 		"cua-hints",
 		sanitizeHintAgentSegment(op.AgentID),
 	)
+}
+
+func (m *Manager) cuaHintsBaseDir() string {
+	if m == nil || strings.TrimSpace(m.options.StateDirectory) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(strings.TrimSpace(m.options.StateDirectory)), "computer-tools", "cua-hints")
+}
+
+func (m *Manager) recordRememberedTakeoverHintsWorkspace(workspaceDir string) {
+	baseDir := m.cuaHintsBaseDir()
+	if baseDir == "" || !isSafeWorkspaceDirPath(workspaceDir) {
+		return
+	}
+	cleanWS := filepath.Clean(strings.TrimSpace(workspaceDir))
+	info, err := os.Lstat(cleanWS)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+
+	cuaHintsWorkspaceIndexMu.Lock()
+	defer cuaHintsWorkspaceIndexMu.Unlock()
+
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return
+	}
+	baseInfo, err := os.Lstat(baseDir)
+	if err != nil || baseInfo.Mode()&os.ModeSymlink != 0 || !baseInfo.IsDir() {
+		return
+	}
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+
+	dirs := readWorkspaceIndexFromRoot(root)
+	if slices.Contains(dirs, cleanWS) {
+		return
+	}
+	dirs = append(dirs, cleanWS)
+	if len(dirs) > maxTrackedHintsWorkspaces {
+		dirs = dirs[len(dirs)-maxTrackedHintsWorkspaces:]
+	}
+	payload, err := json.MarshalIndent(struct {
+		Version    int      `json:"version"`
+		Workspaces []string `json:"workspaces"`
+	}{
+		Version:    1,
+		Workspaces: dirs,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	payload = append(payload, '\n')
+
+	tmpName := ".workspaces-" + rand.Text() + ".tmp"
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpName)
+		return
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpName)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpName)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmpName)
+		return
+	}
+	if err := root.Rename(tmpName, cuaHintsWorkspaceIndexFileName); err != nil {
+		_ = root.Remove(tmpName)
+	}
+}
+
+func readWorkspaceIndexFromRoot(root *os.Root) []string {
+	if root == nil {
+		return nil
+	}
+	fi, err := root.Lstat(cuaHintsWorkspaceIndexFileName)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > maxHintsWorkspaceIndexBytes {
+		return nil
+	}
+	f, err := root.Open(cuaHintsWorkspaceIndexFileName)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxHintsWorkspaceIndexBytes+1))
+	if err != nil || len(raw) > maxHintsWorkspaceIndexBytes {
+		return nil
+	}
+	var disk struct {
+		Workspaces []string `json:"workspaces"`
+	}
+	if json.Unmarshal(raw, &disk) != nil {
+		return nil
+	}
+	out := make([]string, 0, len(disk.Workspaces))
+	seen := map[string]struct{}{}
+	for _, rawDir := range disk.Workspaces {
+		if !isSafeWorkspaceDirPath(rawDir) {
+			continue
+		}
+		clean := filepath.Clean(strings.TrimSpace(rawDir))
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+		if len(out) >= maxTrackedHintsWorkspaces {
+			break
+		}
+	}
+	return out
+}
+
+func (m *Manager) collectAllTakeoverHintsWorkspaceDirs() []string {
+	if m == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var dirs []string
+	add := func(raw string) {
+		if !isSafeWorkspaceDirPath(raw) {
+			return
+		}
+		clean := filepath.Clean(strings.TrimSpace(raw))
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		dirs = append(dirs, clean)
+	}
+
+	m.mu.Lock()
+	for candidate := range m.operations {
+		if candidate == nil || candidate.closing {
+			continue
+		}
+		add(candidate.spec.ContextWorkspaceDir())
+	}
+	m.mu.Unlock()
+
+	if baseDir := m.cuaHintsBaseDir(); baseDir != "" {
+		cuaHintsWorkspaceIndexMu.Lock()
+		if baseInfo, err := os.Lstat(baseDir); err == nil && baseInfo.Mode()&os.ModeSymlink == 0 && baseInfo.IsDir() {
+			if root, err := os.OpenRoot(baseDir); err == nil {
+				for _, indexed := range readWorkspaceIndexFromRoot(root) {
+					add(indexed)
+				}
+				_ = root.Close()
+			}
+			if entries, err := os.ReadDir(baseDir); err == nil {
+				for _, entry := range entries {
+					if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+						continue
+					}
+					add(filepath.Join(baseDir, entry.Name()))
+				}
+			}
+		}
+		cuaHintsWorkspaceIndexMu.Unlock()
+		add(filepath.Join(baseDir, "default"))
+	}
+	return dirs
+}
+
+func (m *Manager) listAggregatedTakeoverHints() ([]uiruntime.CUAHintEntry, error) {
+	dirs := m.collectAllTakeoverHintsWorkspaceDirs()
+	seen := map[string]struct{}{}
+	var merged []uiruntime.CUAHintEntry
+	for _, dir := range dirs {
+		items, err := uiruntime.NewCUAHintsStore(dir).List()
+		if err != nil {
+			continue
+		}
+		for _, item := range items {
+			if _, dup := seen[item.ID]; dup {
+				continue
+			}
+			seen[item.ID] = struct{}{}
+			merged = append(merged, item)
+		}
+	}
+	slices.SortFunc(merged, func(a, b uiruntime.CUAHintEntry) int {
+		if a.LastUsedAt != b.LastUsedAt {
+			return strings.Compare(b.LastUsedAt, a.LastUsedAt)
+		}
+		return strings.Compare(b.CreatedAt, a.CreatedAt)
+	})
+	return merged, nil
 }
 
 func (m *Manager) recordObservedTakeoverBoundary(opID string, snap uiruntime.TakeoverBoundarySnapshot) {
@@ -232,11 +446,19 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 		}
 		agentID := strings.TrimSpace(r.URL.Query().Get("agent_id"))
 		roomID := strings.TrimSpace(r.URL.Query().Get("room_id"))
-		resolved := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
-			AgentID: agentID,
-			RoomID:  roomID,
-		})
-		hints, err := uiruntime.NewCUAHintsStore(resolved).List()
+		var (
+			hints []uiruntime.CUAHintEntry
+			err   error
+		)
+		if agentID == "" && roomID == "" {
+			hints, err = m.listAggregatedTakeoverHints()
+		} else {
+			resolved := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
+				AgentID: agentID,
+				RoomID:  roomID,
+			})
+			hints, err = uiruntime.NewCUAHintsStore(resolved).List()
+		}
 		if err != nil {
 			code := uiruntime.ErrorCode(err)
 			if code == "" {
@@ -331,31 +553,60 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Custom workspace_dir overrides are not permitted")
 			return
 		}
-		resolved := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
-			AgentID: strings.TrimSpace(req.AgentID),
-			RoomID:  strings.TrimSpace(req.RoomID),
-		})
-		store := uiruntime.NewCUAHintsStore(resolved)
-		var removed bool
-		if req.ClearAll {
-			if err := store.ClearAll(); err != nil {
-				writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_CLEAR_FAILED", safeTakeoverHTTPErrorMessage(err, "Failed to clear CUA hints"))
-				return
+		agentID := strings.TrimSpace(req.AgentID)
+		roomID := strings.TrimSpace(req.RoomID)
+		var (
+			removed bool
+			hints   []uiruntime.CUAHintEntry
+		)
+		if agentID == "" && roomID == "" {
+			dirs := m.collectAllTakeoverHintsWorkspaceDirs()
+			if req.ClearAll {
+				for _, dir := range dirs {
+					if err := uiruntime.NewCUAHintsStore(dir).ClearAll(); err != nil {
+						continue
+					}
+					removed = true
+				}
+			} else {
+				if strings.TrimSpace(req.HintID) == "" {
+					writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "hint_id or clear_all is required")
+					return
+				}
+				for _, dir := range dirs {
+					ok, err := uiruntime.NewCUAHintsStore(dir).Delete(req.HintID)
+					if err == nil && ok {
+						removed = true
+					}
+				}
 			}
-			removed = true
+			hints, _ = m.listAggregatedTakeoverHints()
 		} else {
-			if strings.TrimSpace(req.HintID) == "" {
-				writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "hint_id or clear_all is required")
-				return
+			resolved := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
+				AgentID: agentID,
+				RoomID:  roomID,
+			})
+			store := uiruntime.NewCUAHintsStore(resolved)
+			if req.ClearAll {
+				if err := store.ClearAll(); err != nil {
+					writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_CLEAR_FAILED", safeTakeoverHTTPErrorMessage(err, "Failed to clear CUA hints"))
+					return
+				}
+				removed = true
+			} else {
+				if strings.TrimSpace(req.HintID) == "" {
+					writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "hint_id or clear_all is required")
+					return
+				}
+				var err error
+				removed, err = store.Delete(req.HintID)
+				if err != nil {
+					writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_DELETE_FAILED", safeTakeoverHTTPErrorMessage(err, "Failed to delete CUA hint"))
+					return
+				}
 			}
-			var err error
-			removed, err = store.Delete(req.HintID)
-			if err != nil {
-				writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_DELETE_FAILED", safeTakeoverHTTPErrorMessage(err, "Failed to delete CUA hint"))
-				return
-			}
+			hints, _ = store.List()
 		}
-		hints, _ := store.List()
 		if hints == nil {
 			hints = []uiruntime.CUAHintEntry{}
 		}

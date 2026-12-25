@@ -126,7 +126,8 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 		t.Fatalf("unexpected remember response: %s", rec.Body.String())
 	}
 
-	// GET /open-kitchen/human-takeover/hints lists the persisted entry (no workspace_dir param).
+	// GET /open-kitchen/human-takeover/hints lists the persisted entry both for
+	// agent-scoped callers and for the global Settings view (no agent_id param).
 	listReq := httptest.NewRequest(http.MethodGet, "/open-kitchen/human-takeover/hints?agent_id=agent-1", nil)
 	listRec := httptest.NewRecorder()
 	handler.ServeHTTP(listRec, listReq)
@@ -134,7 +135,13 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 		t.Fatalf("expected 200 on list, got %d: %s", listRec.Code, listRec.Body.String())
 	}
 	if !strings.Contains(listRec.Body.String(), remEnv.Data.Hint.ID) {
-		t.Fatalf("expected saved hint in list response: %s", listRec.Body.String())
+		t.Fatalf("expected saved hint in agent-scoped list response: %s", listRec.Body.String())
+	}
+	globalListReq := httptest.NewRequest(http.MethodGet, "/open-kitchen/human-takeover/hints", nil)
+	globalListRec := httptest.NewRecorder()
+	handler.ServeHTTP(globalListRec, globalListReq)
+	if globalListRec.Code != http.StatusOK || !strings.Contains(globalListRec.Body.String(), remEnv.Data.Hint.ID) {
+		t.Fatalf("expected saved hint in global Settings list response, got %d: %s", globalListRec.Code, globalListRec.Body.String())
 	}
 
 	// Verify uiExecution window-entry recall injects prompt-isolated hints once per window.
@@ -186,20 +193,72 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 		t.Fatalf("expected 400 UNSAFE_HINT_PATH on delete workspace_dir, got %d: %s", badDelRec.Code, badDelRec.Body.String())
 	}
 
-	// Explicit DELETE via POST /open-kitchen/human-takeover/hints/delete removes the hint.
+	// Explicit DELETE via POST /open-kitchen/human-takeover/hints/delete works
+	// from global Settings (no agent_id) as well as agent-scoped callers.
 	delBody, _ := json.Marshal(map[string]any{
-		"hint_id":  remEnv.Data.Hint.ID,
-		"agent_id": "agent-1",
+		"hint_id": remEnv.Data.Hint.ID,
 	})
 	delReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/delete", bytes.NewReader(delBody))
 	delRec := httptest.NewRecorder()
 	handler.ServeHTTP(delRec, delReq)
 	if delRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on delete, got %d: %s", delRec.Code, delRec.Body.String())
+		t.Fatalf("expected 200 on global delete, got %d: %s", delRec.Code, delRec.Body.String())
 	}
 	remaining, err := uiruntime.NewCUAHintsStore(expectedHintsDir).List()
 	if err != nil || len(remaining) != 0 {
-		t.Fatalf("expected 0 remaining hints after delete, got %d (err=%v)", len(remaining), err)
+		t.Fatalf("expected 0 remaining hints after global delete, got %d (err=%v)", len(remaining), err)
+	}
+
+	// Verify global Settings list & clear_all also reach hints saved in an
+	// assistant's custom WorkspaceDir (recorded in workspaces.json on Remember).
+	release()
+	ht.SetPrivacyExclusions(nil)
+	customWS := t.TempDir()
+	_, releaseCustom := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID:  "op-custom-ws",
+		RoomID:       "room-custom",
+		AgentID:      "agent-custom",
+		WorkspaceDir: customWS,
+	})
+	defer releaseCustom()
+	calls.Store(0)
+	ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindPointer})
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatalf("WaitCapsuleIdle custom pause: %v", err)
+	}
+	ht.ResumeNow()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatalf("WaitCapsuleIdle custom resume: %v", err)
+	}
+	customSnap := ht.Snapshot()
+	if customSnap.PendingCapsule == nil {
+		t.Fatalf("expected pending capsule for custom workspace")
+	}
+	customRemBody, _ := json.Marshal(map[string]any{
+		"capsule_id": customSnap.PendingCapsule.CapsuleID,
+		"room_id":    "room-custom",
+	})
+	customRemReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/remember", bytes.NewReader(customRemBody))
+	customRemRec := httptest.NewRecorder()
+	handler.ServeHTTP(customRemRec, customRemReq)
+	if customRemRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on custom remember, got %d: %s", customRemRec.Code, customRemRec.Body.String())
+	}
+	globalList2Req := httptest.NewRequest(http.MethodGet, "/open-kitchen/human-takeover/hints", nil)
+	globalList2Rec := httptest.NewRecorder()
+	handler.ServeHTTP(globalList2Rec, globalList2Req)
+	if globalList2Rec.Code != http.StatusOK || !strings.Contains(globalList2Rec.Body.String(), "Last Month") {
+		t.Fatalf("expected custom-workspace hint in global Settings list, got %d: %s", globalList2Rec.Code, globalList2Rec.Body.String())
+	}
+	clearAllReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/delete", bytes.NewReader([]byte(`{"clear_all":true}`)))
+	clearAllRec := httptest.NewRecorder()
+	handler.ServeHTTP(clearAllRec, clearAllReq)
+	if clearAllRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on global clear_all, got %d: %s", clearAllRec.Code, clearAllRec.Body.String())
+	}
+	customRemaining, err := uiruntime.NewCUAHintsStore(customWS).List()
+	if err != nil || len(customRemaining) != 0 {
+		t.Fatalf("expected 0 hints in custom workspace after global clear_all, got %d (err=%v)", len(customRemaining), err)
 	}
 }
 

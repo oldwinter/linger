@@ -246,6 +246,7 @@ func New(options Options) (*Manager, error) {
 		CapsuleSummarizer:   options.HumanTakeoverCapsuleSummarizer,
 		PrivacyExclusions:   options.HumanTakeoverPrivacyExclusions,
 		WorkspaceResolver:   m.resolveTakeoverHintsWorkspaceDir,
+		OnHintRemembered:    m.recordRememberedTakeoverHintsWorkspace,
 	})
 	initSucceeded := false
 	defer func() {

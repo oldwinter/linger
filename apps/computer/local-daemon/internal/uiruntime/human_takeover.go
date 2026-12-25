@@ -229,6 +229,7 @@ type HumanTakeoverOptions struct {
 	PrivacyExclusions         []PrivacyExclusionRule
 	PrivacyExclusionsProvider func() []PrivacyExclusionRule
 	WorkspaceResolver         func(op HumanTakeoverOperation) string
+	OnHintRemembered          func(workspaceDir string)
 	CapsuleTTL                time.Duration
 }
 
@@ -275,6 +276,7 @@ type HumanTakeoverController struct {
 	capsuleSummarizer         func(ctx context.Context, req TakeoverSummaryRequest) (string, error)
 	privacyExclusionsProvider func() []PrivacyExclusionRule
 	workspaceResolver         func(op HumanTakeoverOperation) string
+	onHintRemembered          func(workspaceDir string)
 	capsuleTTL                time.Duration
 	capsuleCtx                context.Context
 	capsuleCancel             context.CancelFunc
@@ -411,6 +413,7 @@ func NewHumanTakeoverController(opts HumanTakeoverOptions) *HumanTakeoverControl
 		capsuleSummarizer:         opts.CapsuleSummarizer,
 		privacyExclusionsProvider: opts.PrivacyExclusionsProvider,
 		workspaceResolver:         opts.WorkspaceResolver,
+		onHintRemembered:          opts.OnHintRemembered,
 		capsuleTTL:                opts.CapsuleTTL,
 		capsuleCtx:                capsuleCtx,
 		capsuleCancel:             capsuleCancel,

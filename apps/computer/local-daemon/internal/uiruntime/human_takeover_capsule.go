@@ -236,6 +236,9 @@ func (c *HumanTakeoverController) RememberTakeoverCapsule(
 	if err != nil {
 		return CUAHintEntry{}, c.Snapshot(), err
 	}
+	if c.onHintRemembered != nil {
+		c.onHintRemembered(workspaceDir)
+	}
 
 	c.mu.Lock()
 	c.clearPendingCapsuleLocked(cid, capsule.RoomID)
