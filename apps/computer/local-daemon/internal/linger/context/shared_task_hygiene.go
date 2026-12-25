@@ -6,19 +6,25 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 const (
-	defaultSQLiteVacuumMinBytes     int64   = 16 << 20 // 16 MiB
-	defaultSQLiteVacuumMinFreeRatio float64 = 0.30
-	maxEmptyOrphanSweepDepth        int     = 32
-	hygieneReadDirBatchSize         int     = 256
+	defaultSQLiteVacuumMinBytes     int64         = 16 << 20 // 16 MiB
+	defaultSQLiteVacuumMinFreeRatio float64       = 0.30
+	maxEmptyOrphanSweepDepth        int           = 32
+	hygieneReadDirBatchSize         int           = 256
+	generationLockFileName          string        = ".generation.lock"
+	defaultGenerationSweepGrace     time.Duration = 10 * time.Minute
 )
 
 // SharedTaskHygieneOptions configures one bounded shared_task_links cleanup
@@ -59,16 +65,29 @@ type sharedTaskLinkTriple struct {
 	targetPath string
 }
 
+type sharedTaskLinkDeleteReason uint8
+
+const (
+	deleteReasonTargetMissing sharedTaskLinkDeleteReason = iota + 1
+	deleteReasonLinkMissing
+	deleteReasonDuplicate
+)
+
+type sharedTaskLinkDeleteCandidate struct {
+	row    sharedTaskLinkRow
+	reason sharedTaskLinkDeleteReason
+}
+
 // RunSharedTaskHygiene prunes stale/duplicate rows from shared_task_links,
 // runs PRAGMA wal_checkpoint(TRUNCATE), and (when AllowVacuum is true and DB
 // bloat exceeds thresholds) runs a single non-fatal VACUUM.
 //
 // Invariants:
 //   - Never touches context_views_v3 or assistant_visible_workspaces.
-//   - Never deletes any row whose target_path and link_path both exist unless
-//     another row for the exact same (link_path, task_id, target_path) is kept.
-//   - Never deletes a row with a missing link_path if its execution_context_key
-//     is active in-flight.
+//   - Never prunes or deduplicates any row belonging to an active/in-flight
+//     execution_context_key (neither missing target_path nor missing link_path).
+//   - Revalidates active-key status and os.Lstat ENOENT under s.mu inside a
+//     BEGIN IMMEDIATE transaction before issuing any DELETE.
 func (s *ViewStore) RunSharedTaskHygiene(ctx context.Context, opts SharedTaskHygieneOptions) (SharedTaskHygieneReport, error) {
 	var report SharedTaskHygieneReport
 	if ctx == nil {
@@ -83,14 +102,13 @@ func (s *ViewStore) RunSharedTaskHygiene(ctx context.Context, opts SharedTaskHyg
 		minFreeRatio = defaultSQLiteVacuumMinFreeRatio
 	}
 
-	activeKeys := s.activeExecutionKeys()
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return report, ErrContextClosed
 	}
 
+	activeKeys := s.activeExecutionKeys()
 	report.BytesBefore = sqliteFootprintBytes(s.path)
 
 	rows, err := s.db.QueryContext(ctx, `SELECT execution_context_key, task_id, link_path, target_path FROM shared_task_links ORDER BY rowid ASC`)
@@ -115,7 +133,8 @@ func (s *ViewStore) RunSharedTaskHygiene(ctx context.Context, opts SharedTaskHyg
 	}
 
 	// Cache os.Lstat existence per unique path string so thousands of duplicate
-	// rows sharing the same link_path/target_path perform at most one Lstat each.
+	// rows sharing the same link_path/target_path perform at most one Lstat each
+	// during candidate discovery; selected deletes are revalidated fresh below.
 	missingCache := make(map[string]bool, 64)
 	isPathMissing := func(p string) bool {
 		if missing, ok := missingCache[p]; ok {
@@ -128,20 +147,26 @@ func (s *ViewStore) RunSharedTaskHygiene(ctx context.Context, opts SharedTaskHyg
 	}
 
 	seenLive := make(map[sharedTaskLinkTriple]bool, len(allRows))
-	var deadDeletes []sharedTaskLinkRow
-	var dupDeletes []sharedTaskLinkRow
+	var candidates []sharedTaskLinkDeleteCandidate
 	for _, row := range allRows {
-		if isPathMissing(row.targetPath) {
-			deadDeletes = append(deadDeletes, row)
+		// Guard active/in-flight keys FIRST so neither missing target_path nor
+		// missing link_path can ever prune an active Context's registry rows.
+		if _, isActive := activeKeys[row.executionContextKey]; isActive {
+			if !isPathMissing(row.targetPath) && !isPathMissing(row.linkPath) {
+				seenLive[sharedTaskLinkTriple{
+					linkPath:   filepath.Clean(row.linkPath),
+					taskID:     row.taskID,
+					targetPath: filepath.Clean(row.targetPath),
+				}] = true
+			}
 			continue
 		}
-		_, isActive := activeKeys[row.executionContextKey]
+		if isPathMissing(row.targetPath) {
+			candidates = append(candidates, sharedTaskLinkDeleteCandidate{row: row, reason: deleteReasonTargetMissing})
+			continue
+		}
 		if isPathMissing(row.linkPath) {
-			if !isActive {
-				deadDeletes = append(deadDeletes, row)
-				continue
-			}
-			// Keep missing-link rows for active in-flight contexts.
+			candidates = append(candidates, sharedTaskLinkDeleteCandidate{row: row, reason: deleteReasonLinkMissing})
 			continue
 		}
 		triple := sharedTaskLinkTriple{
@@ -149,48 +174,17 @@ func (s *ViewStore) RunSharedTaskHygiene(ctx context.Context, opts SharedTaskHyg
 			taskID:     row.taskID,
 			targetPath: filepath.Clean(row.targetPath),
 		}
-		if seenLive[triple] && !isActive {
-			dupDeletes = append(dupDeletes, row)
+		if seenLive[triple] {
+			candidates = append(candidates, sharedTaskLinkDeleteCandidate{row: row, reason: deleteReasonDuplicate})
 			continue
 		}
 		seenLive[triple] = true
 	}
 
-	if len(deadDeletes) > 0 || len(dupDeletes) > 0 {
-		tx, txErr := s.db.BeginTx(ctx, nil)
-		if txErr != nil {
-			return report, txErr
-		}
-		stmt, prepErr := tx.PrepareContext(ctx, `DELETE FROM shared_task_links WHERE execution_context_key=? AND task_id=?`)
-		if prepErr != nil {
-			_ = tx.Rollback()
-			return report, prepErr
-		}
-		deleteBatch := func(batch []sharedTaskLinkRow) (int64, error) {
-			var deleted int64
-			for _, row := range batch {
-				res, execErr := stmt.ExecContext(ctx, row.executionContextKey, row.taskID)
-				if execErr != nil {
-					return deleted, execErr
-				}
-				if n, raErr := res.RowsAffected(); raErr == nil {
-					deleted += n
-				}
-			}
-			return deleted, nil
-		}
-		pruned, delErr := deleteBatch(deadDeletes)
-		var deduped int64
-		if delErr == nil {
-			deduped, delErr = deleteBatch(dupDeletes)
-		}
-		_ = stmt.Close()
+	if len(candidates) > 0 {
+		pruned, deduped, delErr := s.deleteValidatedSharedTaskLinksLocked(ctx, candidates)
 		if delErr != nil {
-			_ = tx.Rollback()
 			return report, delErr
-		}
-		if commitErr := tx.Commit(); commitErr != nil {
-			return report, commitErr
 		}
 		report.PrunedDeadLinks = pruned
 		report.DeduplicatedLinks = deduped
@@ -251,6 +245,90 @@ func (s *ViewStore) shouldVacuumLocked(ctx context.Context, minBytes int64, minF
 	}
 	freeRatio := float64(freeCount) / float64(pageCount)
 	return freeRatio > minFreeRatio && dbBytes > minBytes, pageCount, freeCount, dbBytes
+}
+
+func (s *ViewStore) deleteValidatedSharedTaskLinksLocked(
+	ctx context.Context,
+	candidates []sharedTaskLinkDeleteCandidate,
+) (pruned int64, deduped int64, err error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return 0, 0, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+
+	stmt, err := conn.PrepareContext(ctx, `DELETE FROM shared_task_links
+		WHERE execution_context_key=? AND task_id=? AND link_path=? AND target_path=?`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, cand := range candidates {
+		// Revalidate inside BEGIN IMMEDIATE while holding s.mu so a concurrent
+		// Ensure() or target/link creation cannot race with deletion.
+		if s.isExecutionKeyActive(cand.row.executionContextKey) {
+			continue
+		}
+		switch cand.reason {
+		case deleteReasonTargetMissing:
+			if _, lErr := os.Lstat(cand.row.targetPath); !errors.Is(lErr, os.ErrNotExist) {
+				continue
+			}
+		case deleteReasonLinkMissing:
+			if _, lErr := os.Lstat(cand.row.linkPath); !errors.Is(lErr, os.ErrNotExist) {
+				continue
+			}
+		case deleteReasonDuplicate:
+			// Exact live duplicate; keep canonical row intact.
+		}
+		res, execErr := stmt.ExecContext(ctx, cand.row.executionContextKey, cand.row.taskID, cand.row.linkPath, cand.row.targetPath)
+		if execErr != nil {
+			return pruned, deduped, execErr
+		}
+		if n, raErr := res.RowsAffected(); raErr == nil {
+			if cand.reason == deleteReasonDuplicate {
+				deduped += n
+			} else {
+				pruned += n
+			}
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return pruned, deduped, err
+	}
+	committed = true
+	return pruned, deduped, nil
+}
+
+func (s *ViewStore) isExecutionKeyActive(key string) bool {
+	s.ensureMu.Lock()
+	inFlight := s.inFlightEnsure[key] > 0
+	s.ensureMu.Unlock()
+	if inFlight {
+		return true
+	}
+	now := s.currentTime()
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	if _, ok := s.shared.loops[key]; ok {
+		return true
+	}
+	if entry, ok := s.shared.activeAlterEgos[key]; ok && now.Sub(entry.lastSeen) <= s.alterEgoActiveWindowLocked() {
+		return true
+	}
+	return false
 }
 
 func (s *ViewStore) activeExecutionKeys() map[string]struct{} {
@@ -315,14 +393,51 @@ func sqliteFootprintBytes(path string) int64 {
 	return total
 }
 
+type contextViewsSweepOptions struct {
+	now             func() time.Time
+	generationGrace time.Duration
+}
+
+// acquireGenerationLease takes an exclusive non-blocking OS file lock on
+// .generation.lock inside a newly created .generation-* staging directory so
+// startup sweeps never remove an active generation while materialization or
+// publication is in progress.
+func acquireGenerationLease(stagingDir string) (*os.File, error) {
+	lockPath := filepath.Join(stagingDir, generationLockFileName)
+	file, acquired, err := privatefs.AcquireLock(lockPath)
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		return nil, fmt.Errorf("generation staging directory is locked: %s", stagingDir)
+	}
+	return file, nil
+}
+
 // sweepContextViewsStartup runs once during OpenViewStore before any Ensure
 // executes. It removes strictly disposable crash artifacts:
-//  1. Verified non-symlink context-views/<hash>/.generation-* staging dirs.
+//  1. Verified non-symlink context-views/<hash>/.generation-* staging dirs
+//     that are NOT locked by an active OS lease and (when unlocked with no
+//     .generation.lock file) are older than the startup grace window.
 //  2. Orphan context-views/<hash> directories that have NO row in
 //     context_views_v3 AND contain ZERO regular files and ZERO symlinks
 //     anywhere beneath (strictly empty directory trees only).
 func sweepContextViewsStartup(db *sql.DB, root string, logger *slog.Logger) (ContextViewsSweepReport, error) {
+	return sweepContextViewsStartupWithOptions(db, root, logger, contextViewsSweepOptions{})
+}
+
+func sweepContextViewsStartupWithOptions(db *sql.DB, root string, logger *slog.Logger, opts contextViewsSweepOptions) (ContextViewsSweepReport, error) {
 	var report ContextViewsSweepReport
+	nowFn := opts.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	grace := opts.generationGrace
+	if grace <= 0 {
+		grace = defaultGenerationSweepGrace
+	}
+	now := nowFn()
+
 	cleanRoot := filepath.Clean(root)
 	rootInfo, err := os.Lstat(cleanRoot)
 	if errors.Is(err, os.ErrNotExist) {
@@ -364,6 +479,9 @@ func sweepContextViewsStartup(db *sql.DB, root string, logger *slog.Logger) (Con
 				if !strings.HasPrefix(childName, ".generation-") || !isSingleContextSegment(childName) {
 					continue
 				}
+				if !canSweepGenerationDir(hashRoot, childName, now, grace) {
+					continue
+				}
 				if removed, rmErr := removeStagingDirInRoot(hashRoot, childName, 0); rmErr == nil && removed {
 					report.RemovedGenerations++
 				}
@@ -390,6 +508,92 @@ func sweepContextViewsStartup(db *sql.DB, root string, logger *slog.Logger) (Con
 			"removed_empty_orphans", report.RemovedEmptyOrphans)
 	}
 	return report, nil
+}
+
+// canSweepGenerationDir verifies that a .generation-* staging directory is safe
+// to remove:
+//   - If .generation.lock exists, it must be a regular non-symlink file and a
+//     non-blocking exclusive OS lock probe must succeed (proving no active
+//     materialization holds the lease).
+//   - If .generation.lock does not exist (legacy/external writer or a process
+//     that just created the directory), the directory and its entries must all
+//     have mtimes strictly older than the grace window.
+//   - Any non-ENOENT error or suspicious non-regular lock entry fails closed
+//     and preserves the directory.
+func canSweepGenerationDir(hashRoot *os.Root, name string, now time.Time, grace time.Duration) bool {
+	genRoot, ok, err := openRealContextSubroot(hashRoot, name)
+	if err != nil || !ok {
+		return false
+	}
+	defer func() { _ = genRoot.Close() }()
+
+	lockInfo, lErr := genRoot.Lstat(generationLockFileName)
+	switch {
+	case lErr == nil:
+		if directoryLink(lockInfo) || !lockInfo.Mode().IsRegular() {
+			return false
+		}
+		lockFile, openErr := genRoot.OpenFile(generationLockFileName, os.O_RDWR, 0)
+		if openErr != nil {
+			return false
+		}
+		acquired, tryErr := privatefs.TryLock(lockFile)
+		privatefs.ReleaseLock(lockFile)
+		return tryErr == nil && acquired
+	case errors.Is(lErr, fs.ErrNotExist):
+		latestMod, okMod := generationLatestModTime(genRoot, 0)
+		if !okMod {
+			return false
+		}
+		return now.Sub(latestMod) >= grace
+	default:
+		return false
+	}
+}
+
+func generationLatestModTime(dirRoot *os.Root, depth int) (time.Time, bool) {
+	if depth > maxEmptyOrphanSweepDepth {
+		return time.Time{}, false
+	}
+	info, err := dirRoot.Stat(".")
+	if err != nil {
+		return time.Time{}, false
+	}
+	latest := info.ModTime()
+	entries, err := readRootDirNames(dirRoot)
+	if err != nil {
+		return time.Time{}, false
+	}
+	for _, entryName := range entries {
+		if !isSingleContextSegment(entryName) {
+			return time.Time{}, false
+		}
+		entryInfo, lErr := dirRoot.Lstat(entryName)
+		if errors.Is(lErr, fs.ErrNotExist) {
+			continue
+		}
+		if lErr != nil {
+			return time.Time{}, false
+		}
+		if entryInfo.ModTime().After(latest) {
+			latest = entryInfo.ModTime()
+		}
+		if realDirectory(entryInfo) {
+			subRoot, ok, openErr := openRealContextSubroot(dirRoot, entryName)
+			if openErr != nil || !ok {
+				return time.Time{}, false
+			}
+			subMod, subOK := generationLatestModTime(subRoot, depth+1)
+			_ = subRoot.Close()
+			if !subOK {
+				return time.Time{}, false
+			}
+			if subMod.After(latest) {
+				latest = subMod
+			}
+		}
+	}
+	return latest, true
 }
 
 func loadReferencedContextViewHashes(db *sql.DB, cleanRoot string) (map[string]struct{}, error) {

@@ -479,8 +479,9 @@ type sharedTaskState struct {
 }
 
 type activeAlterEgo struct {
-	scope    SharedTaskScope
-	lastSeen time.Time
+	execAgentID string
+	scope       SharedTaskScope
+	lastSeen    time.Time
 }
 
 type metaDiscovery struct {
@@ -579,7 +580,7 @@ func (s *ViewStore) afterSharedTaskApply(record ViewRecord) {
 		s.startMetaDiscovery(record.View.ExecutionContextKey, *scope)
 		return
 	}
-	s.markAlterEgoActive(record.View.ExecutionContextKey, *scope)
+	s.markAlterEgoActive(record.View.ExecutionContextKey, record.View.AgentID, *scope)
 	// A Task created on this daemon appears in its Meta without waiting for
 	// the next periodic check, lazily starting the Room's Meta discovery loop
 	// if it has not been started yet or previously idle-stopped.
@@ -627,7 +628,7 @@ func (s *ViewStore) activeMetaDiscoveryCount() int {
 	return len(s.shared.loops)
 }
 
-func (s *ViewStore) markAlterEgoActive(key string, scope SharedTaskScope) {
+func (s *ViewStore) markAlterEgoActive(key, execAgentID string, scope SharedTaskScope) {
 	now := s.currentTime()
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
@@ -643,7 +644,18 @@ func (s *ViewStore) markAlterEgoActive(key string, scope SharedTaskScope) {
 			delete(s.shared.activeAlterEgos, existingKey)
 		}
 	}
-	s.shared.activeAlterEgos[key] = activeAlterEgo{scope: scope, lastSeen: now}
+	s.shared.activeAlterEgos[key] = activeAlterEgo{execAgentID: execAgentID, scope: scope, lastSeen: now}
+}
+
+func (s *ViewStore) forgetActiveAlterEgos(tenantID, agentID string) {
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	for key, entry := range s.shared.activeAlterEgos {
+		if entry.scope.TenantID == tenantID &&
+			(entry.scope.AgentID == agentID || entry.execAgentID == agentID) {
+			delete(s.shared.activeAlterEgos, key)
+		}
+	}
 }
 
 func (s *ViewStore) activeSiblingAlterEgos(excludeKey string, scope SharedTaskScope) []string {

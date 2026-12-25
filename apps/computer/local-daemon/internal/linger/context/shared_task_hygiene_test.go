@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 func TestSharedTaskLinksPathTaskIndexUsedByQueryPlan(t *testing.T) {
@@ -412,7 +414,7 @@ func TestStartupSweepRemovesCrashStagingAndStrictlyEmptyOrphansSafely(t *testing
 		return hex.EncodeToString(sum[:16])
 	}
 
-	// 1. Crashed .generation-* staging dir inside DB-referenced hash dir (including read-only file + symlink to outside).
+	// 1. Crashed .generation-* staging dir inside DB-referenced hash dir (including read-only file + unlocked stale lease + symlink to outside).
 	validHashDir := filepath.Dir(validRec.WorkspacePath)
 	crashedGen := filepath.Join(validHashDir, ".generation-crashed1")
 	if err := os.MkdirAll(filepath.Join(crashedGen, "nested"), 0o700); err != nil {
@@ -421,6 +423,12 @@ func TestStartupSweepRemovesCrashStagingAndStrictlyEmptyOrphansSafely(t *testing
 	if err := os.WriteFile(filepath.Join(crashedGen, "nested", "ro.txt"), []byte("tmp"), 0o400); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a crashed writer whose .generation.lock was released by the OS on process exit.
+	crashedLease, err := acquireGenerationLease(crashedGen)
+	if err != nil {
+		t.Fatalf("acquireGenerationLease: %v", err)
+	}
+	privatefs.ReleaseLock(crashedLease)
 	if runtime.GOOS != "windows" {
 		if err := os.Symlink(outsideDir, filepath.Join(crashedGen, "escape-link")); err != nil {
 			t.Fatal(err)
@@ -510,5 +518,220 @@ func TestStartupSweepRemovesCrashStagingAndStrictlyEmptyOrphansSafely(t *testing
 				t.Fatalf("expected symlink %s to be preserved untouched: %v", mustExist, err)
 			}
 		}
+	}
+}
+
+func TestSharedTaskHygieneProtectsActiveInFlightKeyWhenTargetMissing(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	store := fixture.store
+
+	alterKey := `["alter_ego","agent-1","task-inflight-target"]`
+	_ = applyScoped(t, store, scopedView("inflight-1", alterKey, alterScope("task-inflight-target", "room-1")))
+
+	// Mark the alter_ego key as actively in-flight (and expire its activeAlterEgos
+	// timestamp so protection is specifically proved via markEnsureInFlight).
+	store.shared.mu.Lock()
+	delete(store.shared.activeAlterEgos, alterKey)
+	store.shared.mu.Unlock()
+	store.markEnsureInFlight(alterKey, 1)
+	defer store.markEnsureInFlight(alterKey, -1)
+
+	// Remove the task target directory while the key is in-flight.
+	taskTarget := filepath.Join(fixture.roomTasks(), "task-inflight-target")
+	if err := os.RemoveAll(taskTarget); err != nil {
+		t.Fatalf("remove task target: %v", err)
+	}
+
+	report, err := store.RunSharedTaskHygiene(context.Background(), SharedTaskHygieneOptions{})
+	if err != nil {
+		t.Fatalf("RunSharedTaskHygiene: %v", err)
+	}
+	if report.PrunedDeadLinks != 0 {
+		t.Fatalf("PrunedDeadLinks = %d, want 0 while alter_ego key is in-flight", report.PrunedDeadLinks)
+	}
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM shared_task_links WHERE execution_context_key=? AND task_id=?`,
+		alterKey, "task-inflight-target").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("in-flight alter_ego shared_task_links row count = %d, want 1", count)
+	}
+}
+
+func TestForgetAgentEvictsActiveAlterEgoSiblings(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	store := fixture.store
+
+	taskAKey := `["alter_ego","agent-1","task-a"]`
+	taskARec := applyScoped(t, store, scopedView("gen-a", taskAKey, alterScope("task-a", "room-1")))
+
+	// Forget agent-1; its active alter_ego entry must be evicted immediately.
+	store.ForgetAgent("tenant-1", "agent-1")
+
+	// Creating task B in the same room must NOT back-link playground/task-b into task A's workspace.
+	taskBKey := `["alter_ego","agent-1","task-b"]`
+	_ = applyScoped(t, store, scopedView("gen-b", taskBKey, alterScope("task-b", "room-1")))
+
+	backLink := filepath.Join(taskARec.WorkspacePath, "playground", "task-b")
+	if _, err := os.Lstat(backLink); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("forgotten agent workspace unexpectedly received back-link %s: %v", backLink, err)
+	}
+	var taskARows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM shared_task_links WHERE execution_context_key=? AND task_id=?`,
+		taskAKey, "task-b").Scan(&taskARows); err != nil {
+		t.Fatal(err)
+	}
+	if taskARows != 0 {
+		t.Fatalf("forgotten agent received new shared_task_links row for task-b: count=%d want 0", taskARows)
+	}
+
+	// Cross-specialist delegated task must also be evicted when the executing specialist is forgotten.
+	specKey := `["alter_ego","agent-specialist","task-spec-a"]`
+	specScope := &SharedTaskScope{
+		Version:      1,
+		TenantID:     "tenant-1",
+		AgentID:      "agent-1",
+		OriginRoomID: "room-1",
+		Role:         sharedTaskRoleAlterEgo,
+		TaskID:       "task-spec-a",
+	}
+	specRec := applyScoped(t, store, scopedViewForAgent("gen-spec-a", "tenant-1", "agent-specialist", specKey, specScope))
+	store.ForgetAgent("tenant-1", "agent-specialist")
+
+	taskCKey := `["alter_ego","agent-1","task-c"]`
+	_ = applyScoped(t, store, scopedView("gen-c", taskCKey, alterScope("task-c", "room-1")))
+	if _, err := os.Lstat(filepath.Join(specRec.WorkspacePath, "playground", "task-c")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("forgotten specialist workspace received back-link for task-c: %v", err)
+	}
+}
+
+func TestStartupSweepProtectsLockedGenerationAndSweepsAfterRelease(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "context-views.sqlite")
+	viewsDir := filepath.Join(root, "context-views")
+
+	store, err := OpenViewStore(dbPath, viewsDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validRec := applyScoped(t, store, testView("gen-lock-owner"))
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	hashDir := filepath.Dir(validRec.WorkspacePath)
+	activeGen := filepath.Join(hashDir, ".generation-active")
+	if err := os.MkdirAll(activeGen, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payloadPath := filepath.Join(activeGen, "staged.txt")
+	if err := os.WriteFile(payloadPath, []byte("in-progress"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := acquireGenerationLease(activeGen)
+	if err != nil {
+		t.Fatalf("acquireGenerationLease: %v", err)
+	}
+	defer func() { privatefs.ReleaseLock(lease) }()
+
+	// Backdate mtimes well past grace window so ONLY the held OS lease protects it.
+	staleTime := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(payloadPath, staleTime, staleTime)
+	_ = os.Chtimes(filepath.Join(activeGen, generationLockFileName), staleTime, staleTime)
+	_ = os.Chtimes(activeGen, staleTime, staleTime)
+
+	// Reopening ViewStore while the OS lease is held MUST preserve .generation-active.
+	reopened1, err := OpenViewStore(dbPath, viewsDir, nil)
+	if err != nil {
+		t.Fatalf("reopen while locked: %v", err)
+	}
+	if err := reopened1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !readsAs(payloadPath, "in-progress")() {
+		t.Fatal("startup sweep removed actively locked .generation-active directory")
+	}
+
+	// Release the OS lease and reopen -> .generation-active MUST now be swept.
+	privatefs.ReleaseLock(lease)
+	lease = nil
+	reopened2, err := OpenViewStore(dbPath, viewsDir, nil)
+	if err != nil {
+		t.Fatalf("reopen after unlock: %v", err)
+	}
+	defer func() { _ = reopened2.Close() }()
+	if _, err := os.Lstat(activeGen); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unlocked .generation-active to be swept, lstat err=%v", err)
+	}
+}
+
+func TestStartupSweepProtectsFreshUnlockedGenerationAndSweepsStaleUnlocked(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "context-views.sqlite")
+	viewsDir := filepath.Join(root, "context-views")
+
+	store, err := OpenViewStore(dbPath, viewsDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validRec := applyScoped(t, store, testView("gen-grace-owner"))
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	hashDir := filepath.Dir(validRec.WorkspacePath)
+	liveGen := filepath.Join(hashDir, ".generation-live")
+	nestedDir := filepath.Join(liveGen, "sub")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	openPath := filepath.Join(nestedDir, "writing.tmp")
+	f, err := os.OpenFile(openPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("live-writer"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+
+	// Unlocked .generation-live with fresh mtime MUST be preserved by the grace window.
+	reopened1, err := OpenViewStore(dbPath, viewsDir, nil)
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("reopen with fresh unlocked generation: %v", err)
+	}
+	if err := reopened1.Close(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(openPath); err != nil {
+		_ = f.Close()
+		t.Fatalf("fresh unlocked .generation-live was removed inside grace window: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Backdate mtimes past the grace window (with no lock held) and reopen -> MUST be swept.
+	staleTime := time.Now().Add(-30 * time.Minute)
+	if err := os.Chtimes(openPath, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(nestedDir, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(liveGen, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened2, err := OpenViewStore(dbPath, viewsDir, nil)
+	if err != nil {
+		t.Fatalf("reopen with stale unlocked generation: %v", err)
+	}
+	defer func() { _ = reopened2.Close() }()
+	if _, err := os.Lstat(liveGen); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale unlocked .generation-live to be swept, lstat err=%v", err)
 	}
 }
