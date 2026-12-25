@@ -586,6 +586,7 @@ export type ProviderCompactResult =
       readonly status: "compacted";
       /** Context size before compaction, when the Runtime reports it. */
       readonly preTokens?: number;
+      readonly postTokens?: number;
     }
   | { readonly status: "nothing_to_compact" }
   /** The Runtime cannot compact this session right now, e.g. no parked process. */

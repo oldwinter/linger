@@ -70,6 +70,9 @@ type storedRuntimeDiagnosticsEntry struct {
 }
 
 type storedCompactionState struct {
+	ThresholdPercent  *int  `json:"threshold_percent,omitempty"`
+	ThresholdWindow   *int  `json:"threshold_window,omitempty"`
+	PostTokens        *int  `json:"post_tokens,omitempty"`
 	SucceededRuns     int32 `json:"succeeded_runs"`
 	PeriodStartedAtMs int64 `json:"period_started_at_ms"`
 	LastRunAtMs       int64 `json:"last_run_at_ms"`
@@ -663,8 +666,14 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 	if contextWindow > 0 {
 		cw := contextWindow
 		entry.ContextWindow = &cw
-		if threshold := PiCompactionThresholdTokens(runtimeType, displayModel, contextWindow); threshold > 0 {
+		if parsedCompaction != nil && parsedCompaction.ThresholdPercent != nil && (runtimeType == "claude" || runtimeType == "codex" || runtimeType == "antigravity") {
+			entry.ThresholdPercent = parsedCompaction.ThresholdPercent
+			threshold := contextWindow * int64(*entry.ThresholdPercent) / 100
 			entry.CompactionThresholdTokens = &threshold
+		} else if threshold := PiCompactionThresholdTokens(runtimeType, displayModel, contextWindow); threshold > 0 {
+			entry.CompactionThresholdTokens = &threshold
+			canInspect := displayModel != ""
+			entry.PiThresholdControl = &canInspect
 		}
 	}
 
@@ -769,6 +778,17 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 			TotalEstimatedTokens:     latestEstimated.TotalEstimatedTokens,
 			Method:                   httpapi.RoomContextEstimatedBreakdownMethodCharEstimateV1,
 			Estimated:                true,
+		}
+	}
+
+	// Only the native receipt can replace stale occupancy. The pre-compaction
+	// token breakdown does not describe the new summary.
+	if parsedCompaction != nil && parsedCompaction.SucceededRuns == 0 && parsedCompaction.NoticePending && input.HasSession {
+		entry.EstimatedContextBreakdown = nil
+		if post := parsedCompaction.PostTokens; post != nil && *post > 0 && int64(*post) <= contextWindow {
+			pct := roundOneDecimal(float64(*post) * 100 / float64(contextWindow))
+			entry.Availability = httpapi.RoomContextTelemetryAvailabilityExact
+			entry.LastUsage = &httpapi.RoomContextLastUsage{Input: int64(*post), ContextUsedTokens: int64(*post), OccupancyPct: &pct}
 		}
 	}
 

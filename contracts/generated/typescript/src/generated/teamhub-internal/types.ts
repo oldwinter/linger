@@ -2605,6 +2605,9 @@ export interface components {
       /** Format: int64 */
       last_run_at_ms?: number;
       notice_pending: boolean;
+      threshold_percent?: number;
+      threshold_window?: number;
+      post_tokens?: number;
       notice_message_id?: string;
     };
     AgentExecutionContext: {

@@ -29,6 +29,11 @@ export interface AgentDeletionOptions {
 }
 
 export interface AgentManagerApi<TRuntimeSettings> {
+  requestCompaction?(
+    ref: ExecutionContextRef,
+    runtimeType: string,
+    threshold?: { percent: number; window: number },
+  ): Promise<string>;
   cancelLocalRun(
     ref: ExecutionContextRef,
     runId: string,

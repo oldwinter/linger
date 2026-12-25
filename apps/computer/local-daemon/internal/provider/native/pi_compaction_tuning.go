@@ -15,6 +15,7 @@ import (
 // PiCompactionTuningOverride holds an explicit health-tuning override for one
 // Pi model's soft-compaction thresholds that routine syncs must preserve.
 type PiCompactionTuningOverride struct {
+	ThresholdPercent int `json:"threshold_percent,omitempty"`
 	ReserveTokens    int `json:"reserve_tokens"`
 	KeepRecentTokens int `json:"keep_recent_tokens"`
 }
@@ -80,11 +81,54 @@ func ClearAllPiCompactionTuningOverrides() {
 	piCompactionTuningMu.Unlock()
 }
 
-func effectivePiCompactionThresholds(modelID string, contextWindow int) (reserveTokens, keepRecentTokens int) {
-	if ov, ok := GetPiCompactionTuningOverride(modelID); ok {
+// PiThresholdOverride uses the current effective window so a posture change
+// does not silently change the selected percentage.
+func PiThresholdOverride(model string, window, percent int) (PiCompactionTuningOverride, error) {
+	if (percent != 60 && percent != 75 && percent != 85) || window < 4 || window > 1<<30 {
+		return PiCompactionTuningOverride{}, errors.New("invalid Pi threshold")
+	}
+	trigger := int(int64(window) * int64(percent) / 100)
+	_, keep := PiCompactionThresholdsForModel(model, window)
+	return PiCompactionTuningOverride{ThresholdPercent: percent, ReserveTokens: window - trigger, KeepRecentTokens: min(keep, trigger/2)}, nil
+}
+
+func storedPiPercent(entry map[string]any) int {
+	for _, pct := range []int{60, 75, 85} {
+		if piJSONIntEquals(entry["lingerThresholdPercent"], pct) {
+			return pct
+		}
+	}
+	return 0
+}
+
+func effectivePiCompactionThresholds(modelID string, contextWindow int, entry map[string]any) (reserveTokens, keepRecentTokens int) {
+	if ov, err := PiThresholdOverride(modelID, contextWindow, storedPiPercent(entry)); err == nil {
+		return ov.ReserveTokens, ov.KeepRecentTokens
+	}
+	if ov, ok := GetPiCompactionTuningOverride(modelID); ok && ov.ThresholdPercent == 0 {
 		return ov.ReserveTokens, ov.KeepRecentTokens
 	}
 	return PiCompactionThresholdsForModel(modelID, contextWindow)
+}
+
+// ReadPiThreshold reads only the managed profile. Never run a model or a sync for inspection.
+func ReadPiThreshold(dir, model string, window int, stateDir string) (int, int, error) {
+	if !IsManagedPiAgentDir(dir, stateDir) || !piValidOverrideModelKey(model) {
+		return 0, 0, ErrUnmanagedPiAgentDir
+	}
+	path := filepath.Join(dir, "settings.json")
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return 0, 0, ErrUnmanagedPiAgentDir
+	}
+	root, err := piReadSettingsMapForMerge(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	compaction, _ := root["compaction"].(map[string]any)
+	overrides, _ := compaction["modelOverrides"].(map[string]any)
+	entry, _ := overrides[model].(map[string]any)
+	reserve, _ := effectivePiCompactionThresholds(model, window, entry)
+	return storedPiPercent(entry), window - reserve, nil
 }
 
 // ApplyPiCompactionTuningOverrideAndRecycle persists a tuning override into
@@ -104,8 +148,7 @@ func ApplyPiCompactionTuningOverrideAndRecycle(
 	if override.ReserveTokens <= 0 || override.KeepRecentTokens <= 0 {
 		return 0, errors.New("pi compaction override thresholds must be positive")
 	}
-	SetPiCompactionTuningOverride(trimmed, override)
-	if err := writeSinglePiCompactionOverride(agentDir, trimmed, override.ReserveTokens, override.KeepRecentTokens, stateDirs...); err != nil {
+	if err := writeSinglePiCompactionOverride(agentDir, trimmed, override.ReserveTokens, override.KeepRecentTokens, override.ThresholdPercent, stateDirs...); err != nil {
 		return 0, err
 	}
 	if strings.TrimSpace(reason) == "" {
@@ -124,12 +167,13 @@ func RevertPiCompactionTuningOverrideAndRecycle(
 	stateDirs ...string,
 ) (int, error) {
 	trimmed := strings.TrimSpace(modelID)
-	DeletePiCompactionTuningOverride(trimmed)
 	if piValidOverrideModelKey(trimmed) && contextWindow > 0 {
 		reserve, keep := PiCompactionThresholdsForModel(trimmed, contextWindow)
-		if err := writeSinglePiCompactionOverride(agentDir, trimmed, reserve, keep, stateDirs...); err != nil {
+		if err := writeSinglePiCompactionOverride(agentDir, trimmed, reserve, keep, -1, stateDirs...); err != nil {
 			return 0, err
 		}
+	} else {
+		DeletePiCompactionTuningOverride(trimmed)
 	}
 	if strings.TrimSpace(reason) == "" {
 		reason = "local_health_compaction_rollback"
@@ -137,7 +181,7 @@ func RevertPiCompactionTuningOverrideAndRecycle(
 	return StopParkedPiResidentsForManagedDir(agentDir, reason)
 }
 
-func writeSinglePiCompactionOverride(agentDir, modelID string, reserveTokens, keepRecentTokens int, stateDirs ...string) error {
+func writeSinglePiCompactionOverride(agentDir, modelID string, reserveTokens, keepRecentTokens, percent int, stateDirs ...string) error {
 	if !IsManagedPiAgentDir(agentDir, stateDirs...) {
 		return fmt.Errorf("%w: %s", ErrUnmanagedPiAgentDir, agentDir)
 	}
@@ -180,6 +224,15 @@ func writeSinglePiCompactionOverride(agentDir, modelID string, reserveTokens, ke
 		return err
 	}
 	changed := false
+	if percent > 0 {
+		if !piJSONIntEquals(entry["lingerThresholdPercent"], percent) {
+			entry["lingerThresholdPercent"] = percent
+			changed = true
+		}
+	} else if _, ok := entry["lingerThresholdPercent"]; ok {
+		delete(entry, "lingerThresholdPercent")
+		changed = true
+	}
 	if !piJSONIntEquals(entry["reserveTokens"], reserveTokens) {
 		entry["reserveTokens"] = reserveTokens
 		changed = true
@@ -189,13 +242,20 @@ func writeSinglePiCompactionOverride(agentDir, modelID string, reserveTokens, ke
 		changed = true
 	}
 	modeFix := info == nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600)
-	if !changed && !modeFix {
-		return nil
+	if changed || modeFix {
+		encoded, err := json.MarshalIndent(root, "", "  ")
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, '\n')
+		if err := piWritePrivate(settingsPath, encoded); err != nil {
+			return err
+		}
 	}
-	encoded, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return err
+	if percent < 0 {
+		DeletePiCompactionTuningOverride(modelID)
+	} else {
+		SetPiCompactionTuningOverride(modelID, PiCompactionTuningOverride{ReserveTokens: reserveTokens, KeepRecentTokens: keepRecentTokens, ThresholdPercent: percent})
 	}
-	encoded = append(encoded, '\n')
-	return piWritePrivate(settingsPath, encoded)
+	return nil
 }

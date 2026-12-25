@@ -234,8 +234,11 @@ func (a *App) setAgentExecutionContextCompactionState(c *gin.Context) {
 			return
 		}
 		converted := agentruntimestate.CompactionState{
-			SucceededRuns: request.CompactionState.SucceededRuns,
-			NoticePending: request.CompactionState.NoticePending,
+			PostTokens:       request.CompactionState.PostTokens,
+			ThresholdPercent: request.CompactionState.ThresholdPercent,
+			ThresholdWindow:  request.CompactionState.ThresholdWindow,
+			SucceededRuns:    request.CompactionState.SucceededRuns,
+			NoticePending:    request.CompactionState.NoticePending,
 		}
 		if request.CompactionState.PeriodStartedAtMs != nil {
 			periodStartedAtMs := *request.CompactionState.PeriodStartedAtMs
@@ -1032,8 +1035,11 @@ func agentExecutionContextToContract(value agentruntimestate.Context) (teamhubin
 	}
 	if state := value.CompactionState; state != nil {
 		compactionState := &teamhubinternal.AgentRuntimeCompactionState{
-			SucceededRuns: state.SucceededRuns,
-			NoticePending: state.NoticePending,
+			PostTokens:       state.PostTokens,
+			ThresholdPercent: state.ThresholdPercent,
+			ThresholdWindow:  state.ThresholdWindow,
+			SucceededRuns:    state.SucceededRuns,
+			NoticePending:    state.NoticePending,
 		}
 		if state.PeriodStartedAtMs != nil {
 			periodStartedAtMs := *state.PeriodStartedAtMs

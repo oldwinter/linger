@@ -845,6 +845,13 @@ export class RunTimeline {
     return { reason: undefined, messageId: undefined };
   }
 
+  /** Never trigger maintenance from a cumulative or unverified tool-loop total. */
+  lastContextTokens(): number | undefined {
+    const usage = this.#lastUsage;
+    if (!usage || !this.#hasTrustedSingleStepLastUsage()) return undefined;
+    return usage.input + usage.cacheRead + usage.cacheWrite + usage.output;
+  }
+
   #hasTrustedSingleStepLastUsage(): boolean {
     if (!this.#lastUsage) return false;
     if (this.#lastMainResponseContextUsed) return true;

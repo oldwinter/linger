@@ -5967,6 +5967,26 @@ describe("RunLoop session compaction", () => {
     harness.state.close();
   });
 
+  it("refuses manual compaction during a streaming reply without canceling the Run", async () => {
+    const harness = compactingHarness();
+    harness.state.setRuntimeSession({ threadId: "thread-1" });
+    const run = new FakeRun();
+    harness.provider.runs.push(run);
+    enqueue(harness.state, message("streaming"));
+    harness.execution.notifyWorkAvailable();
+    await vi.waitFor(() => expect(run.waitCalls).toBe(1));
+    await expect(
+      harness.execution.compactSession({
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toEqual({ status: "busy" });
+    expect(harness.calls).toHaveLength(0);
+    expect(harness.execution.activeOperations).toBeGreaterThan(0);
+    run.complete("finished normally");
+    await harness.execution.drain({ cancelActive: false });
+    harness.state.close();
+  });
+
   it("aborts compaction for new work and runs the input right after", async () => {
     const harness = compactingHarness();
     harness.state.setRuntimeSession({ threadId: "thread-1" });

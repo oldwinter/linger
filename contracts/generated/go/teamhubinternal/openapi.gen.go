@@ -4722,7 +4722,10 @@ type AgentRuntimeCompactionState struct {
 	NoticeMessageId   *string `json:"notice_message_id,omitempty"`
 	NoticePending     bool    `json:"notice_pending"`
 	PeriodStartedAtMs *int64  `json:"period_started_at_ms,omitempty"`
+	PostTokens        *int    `json:"post_tokens,omitempty"`
 	SucceededRuns     int     `json:"succeeded_runs"`
+	ThresholdPercent  *int    `json:"threshold_percent,omitempty"`
+	ThresholdWindow   *int    `json:"threshold_window,omitempty"`
 }
 
 // AgentRuntimeComputerDaemonId defines model for AgentRuntimeComputerDaemonId.

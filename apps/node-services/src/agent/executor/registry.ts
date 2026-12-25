@@ -1093,6 +1093,18 @@ export class ExecutorRegistry<
     });
   }
 
+  async requestCompaction(
+    ref: ExecutionContextRef,
+    runtimeType: string,
+    threshold?: { percent: number; window: number },
+  ): Promise<string> {
+    return this.#duringOpen(async () => {
+      const context = this.#contexts.get(encodeExecutionContextRef(ref));
+      if (!context || ref.kind !== "meta") return "unavailable";
+      return context.requestCompaction(runtimeType, threshold);
+    });
+  }
+
   async getContextStatus(
     ref: ExecutionContextRef,
   ): Promise<AgentManagerStatus | null> {

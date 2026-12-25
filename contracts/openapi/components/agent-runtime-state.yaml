@@ -478,6 +478,16 @@ components:
           minimum: 0
         notice_pending:
           type: boolean
+        threshold_percent:
+          type: integer
+          minimum: 1
+          maximum: 85
+        threshold_window:
+          type: integer
+          minimum: 1
+        post_tokens:
+          type: integer
+          minimum: 1
         notice_message_id:
           type: string
           minLength: 1

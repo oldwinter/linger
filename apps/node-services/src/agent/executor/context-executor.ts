@@ -1161,7 +1161,10 @@ export class ContextExecutor<TRuntimeSettings> {
       });
       return finish(
         result.status === "compacted"
-          ? { status: "completed" }
+          ? {
+              status: "completed",
+              ...(result.postTokens ? { postTokens: result.postTokens } : {}),
+            }
           : {
               status: "skipped",
               reason:
@@ -1611,6 +1614,36 @@ export class ContextExecutor<TRuntimeSettings> {
         : {}),
     });
     return result;
+  }
+
+  async requestCompaction(
+    runtimeType: string,
+    threshold?: { percent: number; window: number },
+  ): Promise<string> {
+    if (
+      this.#stopped ||
+      !this.#host.owns(this) ||
+      this.#status !== "active" ||
+      configuredRuntimeName(this.runtime) !== runtimeType
+    )
+      return "unavailable";
+    if (!this.#isIdle()) return "busy";
+    if (threshold) {
+      return (await this.features.configureCompaction?.(
+        threshold.percent,
+        threshold.window,
+      ))
+        ? "configured"
+        : "unavailable";
+    }
+    const trigger = { kind: "manual" } as const;
+    const action = this.features.decideMaintenance(trigger);
+    if (!action) return "unsupported";
+    const outcome = await this.#executeMaintenance(trigger, action);
+    if (outcome.status === "skipped") return outcome.reason;
+    if (outcome.status === "failed") return "unavailable";
+    await this.features.flush();
+    return "compacted";
   }
 
   async inspectRuntimeHistory(
@@ -2211,14 +2244,14 @@ export class ContextExecutor<TRuntimeSettings> {
         onActiveRunContextChanged: (context, budget) =>
           activeRuntime.setActiveRunContext(context, budget),
         onActivityChanged: () => this.#notifyActivityChanged(),
-        onRunTerminal: (runId, terminal) => {
+        onRunTerminal: (runId, terminal, contextTokens) => {
           if (retainedExecutionRunId === runId)
             retainedExecutionRunId = undefined;
           this.#sessionRecoveryCounts.delete(runId);
           this.#sessionRecoveryExhaustedRunIds.delete(runId);
           this.#partialWorkRecoveredRunIds.delete(runId);
           this.#recoveredSteerMessages.delete(runId);
-          this.#emitTurnTerminal(runId, terminal);
+          this.#emitTurnTerminal(runId, terminal, contextTokens);
         },
         // Feature-aware canonical rebuild plus ordered input contributions run
         // here — inside the loop's try/requeue/terminal boundary — so a
@@ -2841,13 +2874,18 @@ export class ContextExecutor<TRuntimeSettings> {
     }
   }
 
-  #emitTurnTerminal(runId: string, terminal: LocalTurnTerminal): void {
+  #emitTurnTerminal(
+    runId: string,
+    terminal: LocalTurnTerminal,
+    contextTokens?: number,
+  ): void {
     if (!this.#forwardTurnTerminals) return;
     try {
       if (this.#host.owns(this)) this.usePreparedContext();
       this.#features?.onRunTerminal({
         runId,
         terminal: snapshotTerminal(terminal),
+        ...(contextTokens ? { contextTokens } : {}),
       });
     } catch (error) {
       this.#log("warn", "trusted_turn.listener_failed", { runId, error });

@@ -1,0 +1,54 @@
+package collaboration
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+// RoomCompactionTarget is resolved entirely from current membership and
+// placement. Never accept Computer IDs or execution context keys from a client.
+type RoomCompactionTarget struct {
+	AgentID, Runtime, TenantID, SponsorID, ComputerID, Model string
+	Window                                                   int64
+}
+
+func (s *Service) RoomCompactionTarget(ctx context.Context, accountID, roomID, actorID string) (RoomCompactionTarget, error) {
+	var target RoomCompactionTarget
+	room, err := s.AuthorizedRoom(ctx, accountID, roomID)
+	if err != nil {
+		return target, err
+	}
+	human, err := s.queries.GetHumanActor(ctx, store.GetHumanActorParams{TenantID: room.TenantID, AccountID: textValue(accountID)})
+	if err != nil {
+		return target, err
+	}
+	reg, err := s.queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{ActorID: actorID, TenantID: room.TenantID})
+	if err != nil {
+		return target, err
+	}
+	if reg.Status != "active" || reg.CreatedByActorID != human.ID || reg.AgentManagementID.String == "" {
+		return target, pgx.ErrNoRows
+	}
+	// Use the same model resolution as the gauge, including the latest
+	// recorded model for a Runtime configured with a default alias.
+	telemetry, err := s.RoomContextTelemetry(ctx, accountID, roomID, "")
+	if err != nil {
+		return target, err
+	}
+	for _, entry := range telemetry.Items {
+		if entry.AgentActorId != actorID || entry.RuntimeType == nil || string(*entry.RuntimeType) != reg.LocalRuntimeType.String {
+			continue
+		}
+		target = RoomCompactionTarget{AgentID: reg.AgentManagementID.String, Runtime: string(*entry.RuntimeType), TenantID: room.TenantID, SponsorID: human.ID, ComputerID: reg.ComputerID.String}
+		if entry.Model != nil {
+			target.Model = *entry.Model
+		}
+		if entry.ContextWindow != nil {
+			target.Window = *entry.ContextWindow
+		}
+		return target, nil
+	}
+	return target, pgx.ErrNoRows
+}

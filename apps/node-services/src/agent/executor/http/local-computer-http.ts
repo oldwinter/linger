@@ -1813,6 +1813,7 @@ const LOCAL_AI_CONTROL_ACTION_REGISTRY = {
   local_health_run_checkup: true,
   local_health_prepare_apply: true,
   local_health_apply_daemon: true,
+  pi_compaction_threshold: true,
   local_health_finalize_snapshot: true,
   local_health_rollback_daemon: true,
   local_health_dismiss: true,

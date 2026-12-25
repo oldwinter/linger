@@ -890,3 +890,138 @@ describe("compact instructions", () => {
     );
   });
 });
+
+describe("Room compaction controls", () => {
+  const threshold = {
+    kind: "timer",
+    name: "context-restart.threshold",
+  } as const;
+  it.each(["codex", "claude", "antigravity"])(
+    "defers %s compaction to idle and consumes the threshold once",
+    async (runtimeType) => {
+      const timers = { set: vi.fn(), clear: vi.fn() };
+      const persistState = vi.fn(async () => {});
+      const { context } = makeTestFeatureContext({
+        runtime: { type: "local", placement: { runtimeType } },
+      });
+      const composed = composeContextFeatures({
+        context,
+        features: [createContextRestartFeature({ timers, persistState })],
+      });
+      await composed.bindSources({ bootstrap: "restored" });
+      expect(await composed.configureCompaction?.(75, 10000)).toBe(true);
+      expect(persistState).toHaveBeenCalledWith(
+        context.ref,
+        expect.objectContaining({
+          thresholdPercent: 75,
+          thresholdWindow: 10000,
+        }),
+        undefined,
+      );
+      const reply = (contextTokens: number) =>
+        composed.onRunTerminal({
+          runId: "run",
+          terminal: { type: "succeeded" },
+          contextTokens,
+        });
+      reply(7499);
+      expect(composed.decideMaintenance(threshold)).toBeNull();
+      reply(7500);
+      expect(timers.set).toHaveBeenCalledWith(
+        expect.objectContaining({ ref: context.ref }),
+        threshold.name,
+        expect.any(Number),
+      );
+      const action = composed.decideMaintenance(threshold);
+      expect(action).toMatchObject({ kind: "compact", reason: "threshold" });
+      expect(composed.decideMaintenance(threshold)).toBeNull();
+      composed.onMaintenance({
+        phase: "finished",
+        action: action!,
+        trigger: threshold,
+        outcome: { status: "completed", postTokens: 2130 },
+      });
+      await composed.flush();
+      expect(persistState).toHaveBeenLastCalledWith(
+        context.ref,
+        expect.objectContaining({
+          thresholdPercent: 75,
+          postTokens: 2130,
+          noticePending: true,
+        }),
+        undefined,
+      );
+      expect(await composed.configureCompaction?.(0, 10000)).toBe(true);
+      reply(8900);
+      expect(composed.decideMaintenance(threshold)).toBeNull();
+      await composed.release();
+    },
+  );
+  it("accepts explicit manual or restored thresholds when periodic compaction is disabled", async () => {
+    const timers = { set: vi.fn(), clear: vi.fn() };
+    const { context } = makeTestFeatureContext({
+      runtime: { type: "local", placement: { runtimeType: "codex" } },
+      compactionState: {
+        thresholdPercent: 60,
+        thresholdWindow: 10000,
+        succeededRuns: 0,
+        noticePending: false,
+      },
+    });
+    const composed = composeContextFeatures({
+      context,
+      features: [
+        createContextRestartFeature({ timers, disablePeriodic: true }),
+      ],
+    });
+    await composed.bindSources({ bootstrap: "restored" });
+    expect(composed.decideMaintenance({ kind: "manual" })).toMatchObject({
+      kind: "compact",
+      reason: "manual",
+    });
+    composed.onRunTerminal({
+      runId: "reply",
+      terminal: { type: "succeeded" },
+      contextTokens: 6001,
+    });
+    expect(timers.set).toHaveBeenCalledTimes(1);
+    expect(composed.decideMaintenance({ kind: "idle_suspend" })).toBeNull();
+    expect(composed.decideMaintenance(threshold)).toMatchObject({
+      reason: "threshold",
+    });
+    await composed.release();
+  });
+  it.each(["gemini", "cursor", "opencode", "hermes", "dsh"])(
+    "rejects manual %s maintenance",
+    (runtimeType) => {
+      expect(
+        setup({ runtimeType }).composed.decideMaintenance({ kind: "manual" }),
+      ).toBeNull();
+    },
+  );
+  it("does not report a failed threshold write as saved", async () => {
+    const { context } = makeTestFeatureContext({
+      runtime: { type: "local", placement: { runtimeType: "codex" } },
+    });
+    const composed = composeContextFeatures({
+      context,
+      features: [
+        createContextRestartFeature({
+          timers: { set: vi.fn(), clear: vi.fn() },
+          persistState: async () => {
+            throw new Error("offline");
+          },
+        }),
+      ],
+    });
+    await composed.bindSources({ bootstrap: "restored" });
+    expect(await composed.configureCompaction?.(60, 10000)).toBe(false);
+    composed.onRunTerminal({
+      runId: "run",
+      terminal: { type: "succeeded" },
+      contextTokens: 9000,
+    });
+    expect(composed.decideMaintenance(threshold)).toBeNull();
+    await composed.release();
+  });
+});

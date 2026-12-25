@@ -12257,6 +12257,87 @@ func (e RoomChannel) Valid() bool {
 	}
 }
 
+// Defines values for RoomContextCompactRequestAction.
+const (
+	RoomContextCompactRequestActionCompact   RoomContextCompactRequestAction = "compact"
+	RoomContextCompactRequestActionConfigure RoomContextCompactRequestAction = "configure"
+	RoomContextCompactRequestActionInspect   RoomContextCompactRequestAction = "inspect"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactRequestAction enum.
+func (e RoomContextCompactRequestAction) Valid() bool {
+	switch e {
+	case RoomContextCompactRequestActionCompact:
+		return true
+	case RoomContextCompactRequestActionConfigure:
+		return true
+	case RoomContextCompactRequestActionInspect:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomContextCompactRequestThresholdPercent.
+const (
+	N0  RoomContextCompactRequestThresholdPercent = 0
+	N60 RoomContextCompactRequestThresholdPercent = 60
+	N75 RoomContextCompactRequestThresholdPercent = 75
+	N85 RoomContextCompactRequestThresholdPercent = 85
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactRequestThresholdPercent enum.
+func (e RoomContextCompactRequestThresholdPercent) Valid() bool {
+	switch e {
+	case N0:
+		return true
+	case N60:
+		return true
+	case N75:
+		return true
+	case N85:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomContextCompactResultStatus.
+const (
+	RoomCompactBusy        RoomContextCompactResultStatus = "busy"
+	RoomCompactCompleted   RoomContextCompactResultStatus = "compacted"
+	RoomCompactConfigured  RoomContextCompactResultStatus = "configured"
+	RoomCompactEmpty       RoomContextCompactResultStatus = "nothing_to_compact"
+	RoomCompactInspected   RoomContextCompactResultStatus = "inspected"
+	RoomCompactInterrupted RoomContextCompactResultStatus = "input_arrived"
+	RoomCompactUnavailable RoomContextCompactResultStatus = "unavailable"
+	RoomCompactUnsupported RoomContextCompactResultStatus = "unsupported"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactResultStatus enum.
+func (e RoomContextCompactResultStatus) Valid() bool {
+	switch e {
+	case RoomCompactBusy:
+		return true
+	case RoomCompactCompleted:
+		return true
+	case RoomCompactConfigured:
+		return true
+	case RoomCompactEmpty:
+		return true
+	case RoomCompactInspected:
+		return true
+	case RoomCompactInterrupted:
+		return true
+	case RoomCompactUnavailable:
+		return true
+	case RoomCompactUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomContextEstimatedBreakdownMethod.
 const (
 	RoomContextEstimatedBreakdownMethodCharEstimateV1 RoomContextEstimatedBreakdownMethod = "char_estimate_v1"
@@ -16816,22 +16897,22 @@ func (e WorkItemKind) Valid() bool {
 
 // Defines values for WorkItemPriority.
 const (
-	WorkItemPriorityHigh   WorkItemPriority = "high"
-	WorkItemPriorityLow    WorkItemPriority = "low"
-	WorkItemPriorityMedium WorkItemPriority = "medium"
-	WorkItemPriorityUrgent WorkItemPriority = "urgent"
+	High   WorkItemPriority = "high"
+	Low    WorkItemPriority = "low"
+	Medium WorkItemPriority = "medium"
+	Urgent WorkItemPriority = "urgent"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemPriority enum.
 func (e WorkItemPriority) Valid() bool {
 	switch e {
-	case WorkItemPriorityHigh:
+	case High:
 		return true
-	case WorkItemPriorityLow:
+	case Low:
 		return true
-	case WorkItemPriorityMedium:
+	case Medium:
 		return true
-	case WorkItemPriorityUrgent:
+	case Urgent:
 		return true
 	default:
 		return false
@@ -32000,8 +32081,12 @@ type RoomAgentContextTelemetry struct {
 	LastUsage       *RoomContextLastUsage      `json:"last_usage,omitempty"`
 	Link            *string                    `json:"link,omitempty"`
 	Model           *string                    `json:"model,omitempty"`
-	RuntimeType     *LocalRuntimeType          `json:"runtime_type,omitempty"`
-	SessionUsage    *RoomContextSessionUsage   `json:"session_usage,omitempty"`
+
+	// PiThresholdControl The model threshold may be inspected on the owning Computer.
+	PiThresholdControl *bool                    `json:"pi_threshold_control,omitempty"`
+	RuntimeType        *LocalRuntimeType        `json:"runtime_type,omitempty"`
+	SessionUsage       *RoomContextSessionUsage `json:"session_usage,omitempty"`
+	ThresholdPercent   *int                     `json:"threshold_percent,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
@@ -32064,6 +32149,36 @@ type RoomBackgroundTaskStatus string
 
 // RoomChannel External messaging channel bridged to this Room.
 type RoomChannel string
+
+// RoomContextCompactRequest defines model for RoomContextCompactRequest.
+type RoomContextCompactRequest struct {
+	Action RoomContextCompactRequestAction `json:"action"`
+
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// Model Expected model when configuring a threshold.
+	Model *string `json:"model,omitempty"`
+
+	// ThresholdPercent Required only for configure. Zero restores the runtime default.
+	ThresholdPercent *RoomContextCompactRequestThresholdPercent `json:"threshold_percent,omitempty"`
+}
+
+// RoomContextCompactRequestAction defines model for RoomContextCompactRequest.Action.
+type RoomContextCompactRequestAction string
+
+// RoomContextCompactRequestThresholdPercent Required only for configure. Zero restores the runtime default.
+type RoomContextCompactRequestThresholdPercent int
+
+// RoomContextCompactResult defines model for RoomContextCompactResult.
+type RoomContextCompactResult struct {
+	CompactionThresholdTokens *int64                         `json:"compaction_threshold_tokens,omitempty"`
+	Status                    RoomContextCompactResultStatus `json:"status"`
+	ThresholdPercent          *int                           `json:"threshold_percent,omitempty"`
+}
+
+// RoomContextCompactResultStatus defines model for RoomContextCompactResult.Status.
+type RoomContextCompactResultStatus string
 
 // RoomContextCompactionState defines model for RoomContextCompactionState.
 type RoomContextCompactionState struct {
@@ -39623,6 +39738,9 @@ type UpdateRoomArchiveJSONRequestBody = RoomArchiveUpdateRequest
 
 // ControlBrowserTakeoverJSONRequestBody defines body for ControlBrowserTakeover for application/json ContentType.
 type ControlBrowserTakeoverJSONRequestBody = BrowserTakeoverCommand
+
+// CompactRoomContextJSONRequestBody defines body for CompactRoomContext for application/json ContentType.
+type CompactRoomContextJSONRequestBody = RoomContextCompactRequest
 
 // CreateRoomDocumentJSONRequestBody defines body for CreateRoomDocument for application/json ContentType.
 type CreateRoomDocumentJSONRequestBody = ContextDocumentCreateRequest

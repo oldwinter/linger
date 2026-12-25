@@ -712,40 +712,31 @@ export const createAgentManagerApplication = (
       ...(agentMemoryServices
         ? { agentMemory: agentMemoryServices.featureDeps }
         : {}),
-      // Compaction drops detail from the native context; only a deployment
-      // that keeps extracting memory may compact.
-      ...(agentMemoryServices && options.agentMemoryMaintenance
+      // Manual actions and user-selected thresholds are opt-in. Preserve the
+      // extraction prerequisite for unsolicited periodic compaction.
+      ...(stateBackend.kind === "teamhub"
         ? {
-            contextRestart:
-              stateBackend.kind === "teamhub"
-                ? {
-                    readSessionRevision: (ref) => sessionRevisions.read(ref),
-                    persistState: async (
-                      ref,
-                      state,
-                      expectedSessionRevision,
-                    ) => {
-                      const compactionState = toWireCompactionState(state);
-                      await stateBackend.client.setContextCompactionState({
-                        context_key: encodeExecutionContextRef(ref),
-                        epoch: stateBackend.client.epoch,
-                        ...(expectedSessionRevision !== undefined
-                          ? {
-                              expected_session_revision:
-                                expectedSessionRevision,
-                            }
-                          : {}),
-                        ...(compactionState
-                          ? { compaction_state: compactionState }
-                          : {}),
-                      });
-                      runtimeStateContextStore?.observeCompactionState(
-                        ref,
-                        state,
-                      );
-                    },
-                  }
-                : {},
+            contextRestart: {
+              disablePeriodic:
+                !agentMemoryServices || !options.agentMemoryMaintenance,
+              readSessionRevision: (ref) => sessionRevisions.read(ref),
+              persistState: async (ref, state, expectedSessionRevision) => {
+                const compactionState = toWireCompactionState(state);
+                await stateBackend.client.setContextCompactionState({
+                  context_key: encodeExecutionContextRef(ref),
+                  epoch: stateBackend.client.epoch,
+                  ...(expectedSessionRevision !== undefined
+                    ? {
+                        expected_session_revision: expectedSessionRevision,
+                      }
+                    : {}),
+                  ...(compactionState
+                    ? { compaction_state: compactionState }
+                    : {}),
+                });
+                runtimeStateContextStore?.observeCompactionState(ref, state);
+              },
+            },
           }
         : {}),
       userMemories,
