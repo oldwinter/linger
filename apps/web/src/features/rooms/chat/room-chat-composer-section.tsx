@@ -100,6 +100,7 @@ import { useRoomQueuedMessages } from "./use-room-queued-messages";
 import { roomOffersVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { RoomComposerDock } from "./room-composer-dock";
 import { composerMessages } from "./composer.messages";
+import { findTimelineMessageElement } from "./use-room-timeline-scroll";
 import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
 import {
@@ -978,10 +979,14 @@ export function RoomChatComposerSection({
       }
       const outcome = sendGuardedMessage(composition, {
         clearComposerDraft: true,
+        confirmStillValid: interactions.composerRef.current?.confirmBlockQuote
+          ? () =>
+              interactions.composerRef.current?.confirmBlockQuote?.() === true
+          : undefined,
       });
       return outcome === "blocked_high_risk" ? false : outcome;
     },
-    [sendGuardedMessage, slashCommands],
+    [interactions.composerRef, sendGuardedMessage, slashCommands],
   );
 
   const handleAutoResumeAfterDecision = useCallback(async () => {
@@ -1371,7 +1376,29 @@ export function RoomChatComposerSection({
         documentOptions={boundDocumentOptions}
         documentOptionsReady={roomDocuments.isSuccess}
         draftDocumentIssues={draftDocumentIssues}
-        key={draftScope.accountId}
+        key={JSON.stringify([draftScope.accountId, tenantId, roomId])}
+        blockQuotes={
+          interactions.stageBlockQuote && !room.side_chat_of_room_id
+            ? {
+                initial: initialDraft.blockQuote,
+                messages: orderedMessages,
+                onChange: (blockQuote) => {
+                  setPendingHighRiskSend(null);
+                  writeRoomComposerDraft(draftScope, {
+                    ...readRoomComposerDraft(draftScope),
+                    blockQuote,
+                  });
+                },
+                onJump: (id) => {
+                  const viewport = state.timeline.timelineElement;
+                  const row =
+                    viewport && findTimelineMessageElement(viewport, id);
+                  row?.scrollIntoView({ block: "start" });
+                  return Boolean(row);
+                },
+              }
+            : undefined
+        }
         hasAgentMembers={hasAgentMembers}
         historyScope={draftScope}
         initialDocumentContexts={initialDraft.documentContexts}
@@ -1397,6 +1424,7 @@ export function RoomChatComposerSection({
           writeRoomComposerDraft(draftScope, {
             ...draft,
             // Reply context and material selection own their own fields.
+            blockQuote: stored.blockQuote,
             contextMessages: stored.contextMessages,
             voiceMaterials: stored.voiceMaterials,
           });

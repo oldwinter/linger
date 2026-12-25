@@ -1,5 +1,5 @@
 import { Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -9,6 +9,7 @@ import { renderMermaidSvg } from "../mermaid-preview-adapter";
 import { chatMessages } from "./chat.messages";
 
 export interface InlineMermaidBlockProps {
+  quoteAction?: ReactNode;
   code: string;
   copied: boolean;
   copyLabel: string;
@@ -34,6 +35,7 @@ export const INLINE_MERMAID_DEBOUNCE_MS = 200;
  * syntax or DOM errors.
  */
 export function InlineMermaidBlock({
+  quoteAction,
   code,
   copied,
   copyLabel,
@@ -166,6 +168,7 @@ export function InlineMermaidBlock({
           </span>
         </div>
         <div className="message-code-actions">
+          {quoteAction}
           <div
             aria-label={t(chatMessages.mermaidViewToggle)}
             className="message-mermaid-toggle"

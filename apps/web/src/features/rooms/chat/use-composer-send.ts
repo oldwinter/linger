@@ -17,12 +17,14 @@ import {
   TEAMHUB_MESSAGE_MAX_LENGTH,
 } from "./use-composer-draft";
 import type { ComposerHistory } from "./use-composer-history";
+import type { ComposerBlockQuote } from "./composer-block-quote";
 import type { ComposerPicker } from "./use-composer-picker";
 import type { ComposerVoiceState } from "./use-composer-voice";
 import { withVoiceMaterials } from "./voice-mode/voice-material-composition";
 import type { VoiceModeTarget } from "./voice-mode/voice-mode-controls";
 
 export interface ComposerSendInput {
+  blockQuote: ComposerBlockQuote;
   attachments: ComposerAttachments;
   deliveryMode?: TeamHubMessageDeliveryMode;
   disabled: boolean;
@@ -41,6 +43,7 @@ export interface ComposerSendInput {
 
 /** Commits the written draft, its files, and selected voice materials. */
 export function useComposerSend({
+  blockQuote,
   attachments: {
     attachmentIntentKeyRef,
     selectedFiles,
@@ -98,6 +101,7 @@ export function useComposerSend({
       voiceMode.entered ||
       selectedFiles.some((attachment) => attachment.status !== "ready") ||
       (!normalized &&
+        !blockQuote.quote &&
         selectedFiles.length === 0 &&
         documentContexts.length === 0)
     ) {
@@ -114,6 +118,8 @@ export function useComposerSend({
       unavailableMentions,
       unresolvedDocuments,
     } = resolveReferences(normalized);
+    const excerpt = blockQuote.quote;
+    if (excerpt && !blockQuote.validate(excerpt)) return;
     // The per-Document notice tracks retries and clears when resolution succeeds.
     if (unresolvedDocuments.length) return;
     if (pendingAvailability) {
@@ -153,7 +159,10 @@ export function useComposerSend({
         ...(effectiveDeliveryMode
           ? { deliveryMode: effectiveDeliveryMode }
           : {}),
-        body: normalized,
+        ...(excerpt ? { contextMessages: [] } : {}),
+        body: excerpt
+          ? blockQuote.bodyWithQuote(excerpt, normalized)
+          : normalized,
         files: committedAttachments.map((attachment) => attachment.file),
         mentions,
         ...(hasMentionTokens ? { mentionTokens } : {}),
@@ -179,6 +188,7 @@ export function useComposerSend({
       });
       // Selected material belongs to the one message it was sent with.
       for (const material of materials) voiceMaterials?.remove(material.id);
+      blockQuote.remove();
       setDocumentContexts([]);
       updateBody("", []);
       setAttachmentError(null);
@@ -197,7 +207,7 @@ export function useComposerSend({
       selectedMentionTokensRef.current = mentionTokens;
       selectedDocumentsRef.current = documentReferences;
       selectedSkillsRef.current = skillReferences;
-      updateBody(normalized, documentContexts);
+      updateBody(excerpt ? body : normalized, documentContexts);
       setMessageError(
         error instanceof Error
           ? error.message

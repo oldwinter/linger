@@ -243,6 +243,7 @@ export function ConciseReplyCard({
                     <MessageMarkdown
                       authorKind="agent"
                       body={card.markdown}
+                      quoteSourceStart={card.sourceStart}
                       documentTitles={documentTitles}
                       mentions={mentions}
                       onOpenActor={onOpenActor}

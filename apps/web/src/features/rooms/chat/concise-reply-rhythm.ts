@@ -13,6 +13,7 @@
 export type ConciseVisualBlockKind = "diagram" | "table" | "code";
 
 export interface ConciseVisualCard {
+  readonly sourceStart: number;
   readonly id: string;
   readonly kind: ConciseVisualBlockKind;
   readonly language?: string;
@@ -37,6 +38,7 @@ export interface ConciseReplyStructure {
 }
 
 interface ParsedBlock {
+  readonly sourceStart?: number;
   readonly kind:
     | "paragraph"
     | "heading"
@@ -74,13 +76,18 @@ function isTableStart(lines: readonly string[], index: number): boolean {
 }
 
 function parseMarkdownBlocks(raw: string): ParsedBlock[] {
-  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  const normalized = raw.replace(/\r\n?/g, "\n");
   if (!normalized) return [];
+  const starts = [0];
+  for (const match of raw.matchAll(/\r\n?|\n/g)) {
+    starts.push(match.index + match[0].length);
+  }
   const lines = normalized.split("\n");
   const blocks: ParsedBlock[] = [];
   let index = 0;
 
   while (index < lines.length) {
+    const sourceStart = starts[index]!;
     const line = lines[index] ?? "";
     if (!line.trim()) {
       index += 1;
@@ -111,6 +118,7 @@ function parseMarkdownBlocks(raw: string): ParsedBlock[] {
       }
       blocks.push({
         kind: language === "mermaid" ? "diagram" : "code",
+        sourceStart,
         language,
         lines: blockLines,
         markdown: blockLines.join("\n"),
@@ -129,6 +137,7 @@ function parseMarkdownBlocks(raw: string): ParsedBlock[] {
       }
       blocks.push({
         kind: "table",
+        sourceStart,
         lines: blockLines,
         markdown: blockLines.join("\n"),
       });
@@ -341,7 +350,7 @@ export function analyzeConciseReply(body: string): ConciseReplyStructure {
     };
   }
 
-  const blocks = parseMarkdownBlocks(trimmed);
+  const blocks = parseMarkdownBlocks(body);
   if (blocks.length === 0) {
     return {
       condensed: false,
@@ -362,6 +371,7 @@ export function analyzeConciseReply(body: string): ConciseReplyStructure {
       visualIndices.add(index);
       visualCards.push({
         id: `diagram-${index}`,
+        sourceStart: block.sourceStart!,
         kind: "diagram",
         language: "mermaid",
         lineCount: Math.max(1, block.lines.length - 2),
@@ -371,6 +381,7 @@ export function analyzeConciseReply(body: string): ConciseReplyStructure {
       visualIndices.add(index);
       visualCards.push({
         id: `table-${index}`,
+        sourceStart: block.sourceStart!,
         kind: "table",
         lineCount: Math.max(1, block.lines.length - 2),
         markdown: block.markdown,
@@ -382,6 +393,7 @@ export function analyzeConciseReply(body: string): ConciseReplyStructure {
       visualIndices.add(index);
       visualCards.push({
         id: `code-${index}`,
+        sourceStart: block.sourceStart!,
         kind: "code",
         language: block.language,
         lineCount: Math.max(1, block.lines.length - 2),

@@ -7,6 +7,7 @@ import {
   File01Icon,
   FileCodeIcon,
   Tick02Icon,
+  TextQuoteIcon,
 } from "@hugeicons/core-free-icons";
 import {
   createContext,
@@ -30,6 +31,9 @@ import ReactMarkdown, {
 import "./message-markdown.css";
 
 import { Icon } from "@/components/ui/icon";
+import { showToast } from "@/components/ui/toast-store";
+import type { RoomBlockQuote } from "../room-drafts";
+import { sourceBlock } from "./quote-reply";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -37,6 +41,7 @@ import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 
 import type {
   TeamHubActorRef,
+  TeamHubMessage,
   TeamHubMessageDocumentSegment,
   TeamHubMessageSegment,
 } from "@/features/teamhub/teamhub-types";
@@ -130,6 +135,7 @@ export interface MessageSkillReference {
 }
 
 interface MessageMarkdownProps {
+  quoteSourceStart?: number;
   variant?: "activity-thought" | "activity-output";
   readOnlyReferences?: boolean;
   authorKind: "agent" | "human";
@@ -216,6 +222,7 @@ export function MessageMarkdown({
 }
 
 const MemoizedMarkdownContent = memo(function MarkdownContent({
+  quoteSourceStart,
   authorKind,
   body,
   segments,
@@ -280,7 +287,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
     });
   }
   // Link targets change with the content; a new value only re-renders links.
-  const links = { authorKind, mentionsByUrl, documentsByUrl, skillsByUrl };
+  const source = useContext(BlockQuoteSource);
 
   const cites: string[] = [];
   const renderedMarkdown =
@@ -292,6 +299,20 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
         })
       : markdownBody;
   const vaultCites = cites.join("\n");
+  const links = {
+    authorKind,
+    mentionsByUrl,
+    documentsByUrl,
+    skillsByUrl,
+    quote:
+      source && authorKind === "agent"
+        ? {
+            ...source,
+            renderedMarkdown,
+            quoteSourceStart,
+          }
+        : undefined,
+  };
 
   const allowedElements =
     authorKind === "agent" ? agentElements : humanElements;
@@ -357,7 +378,16 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   );
 });
 
+interface QuoteSource {
+  body: string;
+  message: TeamHubMessage;
+  stage: (quote: RoomBlockQuote) => void;
+}
+
+export const BlockQuoteSource = createContext<QuoteSource | null>(null);
+
 const MarkdownLinksContext = createContext<{
+  quote?: QuoteSource & { renderedMarkdown: string; quoteSourceStart?: number };
   authorKind: "agent" | "human";
   mentionsByUrl: ReadonlyMap<string, MentionToken>;
   documentsByUrl: ReadonlyMap<string, TeamHubMessageDocumentSegment>;
@@ -400,12 +430,17 @@ const markdownComponents: Components = {
   p({ children }) {
     return <p>{children}</p>;
   },
-  pre({ children }) {
-    return <MarkdownCodeBlock>{children}</MarkdownCodeBlock>;
+  pre({ children, node }) {
+    return (
+      <MarkdownCodeBlock position={node?.position}>
+        {children}
+      </MarkdownCodeBlock>
+    );
   },
-  table({ children }) {
+  table({ children, node }) {
     return (
       <div className="tiptap-table-scroll-wrapper">
+        <BlockQuoteButton kind="table" position={node?.position} />
         <div className="tiptap-table-scroll-viewport">
           <table>{children}</table>
         </div>
@@ -422,6 +457,63 @@ const markdownComponents: Components = {
     return <ul>{children}</ul>;
   },
 };
+
+interface QuotePosition {
+  start: { offset?: number; column: number };
+  end: { offset?: number };
+}
+
+function BlockQuoteButton({
+  kind,
+  position,
+}: {
+  kind: RoomBlockQuote["kind"];
+  position?: QuotePosition;
+}) {
+  const { quote } = useContext(MarkdownLinksContext);
+  const t = useT();
+  if (!quote) return null;
+  const { message, renderedMarkdown, quoteSourceStart } = quote;
+  const offset = position?.start.offset;
+  const end = position?.end.offset;
+  const start = offset === undefined ? -1 : offset - position!.start.column + 1;
+  const block = sourceBlock(message, quoteSourceStart ?? start);
+  const exact =
+    block &&
+    block.kind === kind &&
+    quote.body === message.raw_message.trimEnd() &&
+    start >= 0 &&
+    end !== undefined &&
+    (quoteSourceStart === undefined
+      ? renderedMarkdown === message.raw_message.trimEnd()
+      : start === 0 && end === renderedMarkdown.length) &&
+    renderedMarkdown.slice(start, end).replaceAll("\r\n", "\n") ===
+      block.markdown.replaceAll("\r\n", "\n");
+  const label = t(
+    kind === "table"
+      ? chatMessages.quoteTable
+      : kind === "diagram"
+        ? chatMessages.quoteDiagram
+        : chatMessages.quoteCode,
+  );
+  const reason = t(chatMessages.quoteUnmapped);
+  return (
+    <button
+      type="button"
+      className="message-code-action-btn message-quote-block"
+      aria-label={label}
+      aria-disabled={!exact}
+      aria-description={!exact ? reason : undefined}
+      title={exact ? label : reason}
+      onClick={() => {
+        if (exact) quote.stage(block);
+        else showToast({ message: reason, tone: "danger" });
+      }}
+    >
+      <Icon icon={TextQuoteIcon} size={15} />
+    </button>
+  );
+}
 
 function MarkdownLink({
   children,
@@ -1022,7 +1114,13 @@ function CodeDownloadButton({
  * A fenced code block with language badge, line count, dynamic syntax
  * highlighting, long-block collapse (> 24 lines), and lazy inline Mermaid.
  */
-function MarkdownCodeBlock({ children }: { children: ReactNode }) {
+function MarkdownCodeBlock({
+  children,
+  position,
+}: {
+  children: ReactNode;
+  position?: QuotePosition;
+}) {
   const preRef = useRef<HTMLPreElement>(null);
   const mountedRef = useRef(true);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
@@ -1059,6 +1157,12 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
     [collapsed, lines, normalizedCode],
   );
   const isMermaid = language === "mermaid";
+  const quoteAction = (
+    <BlockQuoteButton
+      kind={isMermaid ? "diagram" : "code"}
+      position={position}
+    />
+  );
   const canHighlight = Boolean(
     !isMermaid && language && HIGHLIGHT_LANGUAGE_PATTERN.test(language),
   );
@@ -1122,6 +1226,7 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
           </span>
         </div>
         <div className="message-code-actions">
+          {quoteAction}
           {collapsible ? (
             <button
               aria-expanded={expanded}
@@ -1198,6 +1303,7 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
     return (
       <Suspense fallback={codeBlockElement}>
         <InlineMermaidBlock
+          quoteAction={quoteAction}
           code={normalizedCode}
           copied={copied}
           copyLabel={copyLabel}

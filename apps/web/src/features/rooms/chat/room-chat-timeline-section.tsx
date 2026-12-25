@@ -696,6 +696,9 @@ export function RoomChatTimelineSection({
           onOpenUrl={actions.timelineActions.onOpenUrl}
           onOpenThread={isChannelRoom ? undefined : navigation.openThread}
           onReply={isChannelRoom ? undefined : interactions.replyToMessage}
+          onQuoteBlock={
+            room.side_chat_of_room_id ? undefined : interactions.stageBlockQuote
+          }
           onQuickFollowUp={isChannelRoom ? undefined : onQuickFollowUp}
           onReplyWithQuote={
             // A structured reply already stages the same Message as context, so
