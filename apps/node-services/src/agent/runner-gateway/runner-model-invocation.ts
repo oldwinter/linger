@@ -317,6 +317,18 @@ export class RunnerModelInvocation {
           session_mismatch: true,
         };
       }
+      if (
+        request.queue.kind === "ephemeral_chat" &&
+        (!supportsDeltaFields ||
+          !connections.supportsModelInvokeModel(
+            computerId,
+            connection.connectionEpoch,
+          ))
+      ) {
+        throw new RunnerModelInvokeUnavailableError(
+          "Temporary chat requires explicit streaming model selection",
+        );
+      }
       const wakeLocalModel = shouldWakeLocalModel(
         request.queue.kind,
         connection.localModelsSnapshot,
@@ -395,7 +407,7 @@ export class RunnerModelInvocation {
       invoke_id: _invokeId,
       ...outcome
     } = envelope;
-    if (envelope.usage) {
+    if (envelope.usage && call.kind !== "ephemeral_chat") {
       try {
         const model = envelope.model?.trim() || call.requestedModel?.trim();
         this.context.options.onModelInvokeUsage?.({

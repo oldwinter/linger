@@ -22,6 +22,7 @@ import { documentSourceLabels } from "@/features/library/document-source-label";
 import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
 import type { AgentComputerIdentity } from "@/features/rooms/agent-computer-identity";
 export type { AgentComputerIdentity };
+import { temporaryChatMessages as temporary } from "@/features/rooms/ephemeral-chat-lingerx/ephemeral-chat-lingerx.messages";
 import { navigationMessages } from "@/features/rooms/room-navigation.messages";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
@@ -610,6 +611,16 @@ export interface SearchCommandOptions {
 }
 
 /** Executable command-palette actions matched during search. */
+function temporaryChatCommand(tenant: string, t: Translate): SearchCommand {
+  return {
+    id: "temporary-chat",
+    title: t(temporary.start),
+    detail: t(temporary.detail),
+    path: `/t/${tenant}/temporary-chat`,
+    keywords: ["temporary", "incognito", "private", "chat", "\u65e0\u75d5"],
+  };
+}
+
 export function buildSearchCommands(
   tenantId: string,
   t: Translate = translate,
@@ -778,6 +789,7 @@ export function buildSearchCommands(
   }
   return [
     ...interfaceCommands,
+    temporaryChatCommand(encodedTenant, t),
     {
       action: "new-helper",
       detail: t(helperUiMsg.createHelperTitle),
@@ -1078,6 +1090,7 @@ export function buildStartViewQuickCommands(
   return {
     actions: [
       ...modeQuickActions,
+      temporaryChatCommand(encodedTenant, t),
       {
         action: "new-room",
         detail: t(m.actionNewRoomDetail),

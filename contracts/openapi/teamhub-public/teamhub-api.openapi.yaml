@@ -651,6 +651,14 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/ephemeral-chat/models:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-ephemeral-chat.yaml#/models'
+  /v0/tenants/{tenantId}/ephemeral-chat/stream:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-ephemeral-chat.yaml#/stream'
   /v0/tenants/{tenantId}/another-me:
     parameters:
       - $ref: '#/components/parameters/TenantId'

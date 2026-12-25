@@ -5363,6 +5363,20 @@ operations:
     exemption_reason: human_decider_only
     notes: Human enterprise admin reporting of daily shared inference pool usage aggregates.
   - method: GET
+    path: /v0/tenants/{tenantId}/ephemeral-chat/models
+    operation_id: listEphemeralChatModels
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: The temporary chat picker shows the Human's bound Computer models and their privacy boundaries.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ephemeral-chat/stream
+    operation_id: streamEphemeralChat
+    domain: models
+    status: exempt
+    exemption_reason: sse_or_realtime_stream
+    notes: Stateless NDJSON stream for a Human's browser-only temporary conversation.
+  - method: GET
     path: /v0/tenants/{tenantId}/companion/status
     operation_id: getCompanionStatus
     domain: companion

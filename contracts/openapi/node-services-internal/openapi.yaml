@@ -77,6 +77,36 @@ paths:
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
       security:
         - agentManagementBearer: []
+  /internal/v1/ephemeral-chat:
+    post:
+      summary: List explicit Pi targets or stream one tool-free, unlogged turn on the owner's Computer
+      operationId: invokeEphemeralChat
+      security:
+        - agentManagementBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ephemeral-chat.yaml#/components/schemas/EphemeralChatInvocation"
+      responses:
+        "200":
+          description: Returns the catalog when chat is omitted, otherwise a stream of JSON lines.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/ephemeral-chat.yaml#/components/schemas/EphemeralChatCatalog"
+            application/x-ndjson:
+              schema:
+                type: string
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "403":
+          $ref: ../components/common.yaml#/components/responses/Forbidden
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
   /v1/model-calls:
     post:
       summary: Answer one stateless prompt on the owner's Agent Runtime

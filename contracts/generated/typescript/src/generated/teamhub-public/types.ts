@@ -564,6 +564,44 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/ephemeral-chat/models": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List eligible one-shot models on the signed-in Human's Computer. */
+    get: operations["listEphemeralChatModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ephemeral-chat/stream": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Answer a temporary conversation without creating a Room, Context or saved transcript. */
+    post: operations["streamEphemeralChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/another-me": {
     parameters: {
       query?: never;
@@ -12921,6 +12959,24 @@ export interface components {
     TenantAgentAvailabilityPage: {
       items: components["schemas"]["TenantAgentAvailabilitySnapshot"][];
       page: components["schemas"]["PageMeta"];
+    };
+    EphemeralChatCatalog: {
+      items: {
+        id: string;
+        label: string;
+        local: boolean;
+      }[];
+    };
+    EphemeralChatRequest: {
+      model: string;
+      /** @description Must match live catalog provenance. No fallback is permitted. */
+      local_only: boolean;
+      /** @description Alternating turns starting and ending with the user. No server-side history. */
+      messages: {
+        /** @enum {string} */
+        role: "user" | "assistant";
+        content: string;
+      }[];
     };
     /**
      * @description Why the latest background model call failed: the Runtime is incompatible or its model is not available to the account, the Runtime needs sign-in, the Runtime is unavailable, or a cause the Human cannot act on. Clients show an unknown value as unknown.
@@ -31188,6 +31244,62 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  listEphemeralChatModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Explicitly addressable models and their processing boundary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EphemeralChatCatalog"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  streamEphemeralChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["EphemeralChatRequest"];
+      };
+    };
+    responses: {
+      /** @description UTF-8 JSON lines. Each delta holds incremental text. A final done holds the authoritative answer, or error is true. EOF without done means interruption. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/x-ndjson": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getAnotherMe: {

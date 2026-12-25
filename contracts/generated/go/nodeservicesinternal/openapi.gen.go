@@ -749,6 +749,24 @@ func (e EditNativeDocumentSemanticOperationCommand) Valid() bool {
 	}
 }
 
+// Defines values for EphemeralChatRequestMessagesRole.
+const (
+	EphemeralChatRequestMessagesRoleAssistant EphemeralChatRequestMessagesRole = "assistant"
+	EphemeralChatRequestMessagesRoleUser      EphemeralChatRequestMessagesRole = "user"
+)
+
+// Valid indicates whether the value is a known member of the EphemeralChatRequestMessagesRole enum.
+func (e EphemeralChatRequestMessagesRole) Valid() bool {
+	switch e {
+	case EphemeralChatRequestMessagesRoleAssistant:
+		return true
+	case EphemeralChatRequestMessagesRoleUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExportDocumentRequestFormat.
 const (
 	ExportDocumentRequestFormatBlocks    ExportDocumentRequestFormat = "blocks"
@@ -2542,16 +2560,16 @@ func (e PersonalKnowledgeSearchEntryKind) Valid() bool {
 
 // Defines values for PersonalKnowledgeSessionFactFactType.
 const (
-	Assistant PersonalKnowledgeSessionFactFactType = "assistant"
-	World     PersonalKnowledgeSessionFactFactType = "world"
+	PersonalKnowledgeSessionFactFactTypeAssistant PersonalKnowledgeSessionFactFactType = "assistant"
+	PersonalKnowledgeSessionFactFactTypeWorld     PersonalKnowledgeSessionFactFactType = "world"
 )
 
 // Valid indicates whether the value is a known member of the PersonalKnowledgeSessionFactFactType enum.
 func (e PersonalKnowledgeSessionFactFactType) Valid() bool {
 	switch e {
-	case Assistant:
+	case PersonalKnowledgeSessionFactFactTypeAssistant:
 		return true
-	case World:
+	case PersonalKnowledgeSessionFactFactTypeWorld:
 		return true
 	default:
 		return false
@@ -3909,6 +3927,40 @@ type EditNativeDocumentSemanticOperation struct {
 
 // EditNativeDocumentSemanticOperationCommand defines model for EditNativeDocumentSemanticOperation.Command.
 type EditNativeDocumentSemanticOperationCommand string
+
+// EphemeralChatCatalog defines model for EphemeralChatCatalog.
+type EphemeralChatCatalog struct {
+	Items []struct {
+		Id    string `json:"id"`
+		Label string `json:"label"`
+		Local bool   `json:"local"`
+	} `json:"items"`
+}
+
+// EphemeralChatInvocation defines model for EphemeralChatInvocation.
+type EphemeralChatInvocation struct {
+	AgentId      string                `json:"agent_id"`
+	Chat         *EphemeralChatRequest `json:"chat,omitempty"`
+	ComputerId   string                `json:"computer_id"`
+	OwnerActorId string                `json:"owner_actor_id"`
+	TenantId     string                `json:"tenant_id"`
+}
+
+// EphemeralChatRequest defines model for EphemeralChatRequest.
+type EphemeralChatRequest struct {
+	// LocalOnly Must match live catalog provenance. No fallback is permitted.
+	LocalOnly bool `json:"local_only"`
+
+	// Messages Alternating turns starting and ending with the user. No server-side history.
+	Messages []struct {
+		Content string                           `json:"content"`
+		Role    EphemeralChatRequestMessagesRole `json:"role"`
+	} `json:"messages"`
+	Model string `json:"model"`
+}
+
+// EphemeralChatRequestMessagesRole defines model for EphemeralChatRequest.Messages.Role.
+type EphemeralChatRequestMessagesRole string
 
 // Error defines model for Error.
 type Error struct {
@@ -6374,6 +6426,9 @@ type ApplyDocumentChangeJSONRequestBody = ApplyDocumentChangeRequest
 // DisconnectDocumentConnectionsJSONRequestBody defines body for DisconnectDocumentConnections for application/json ContentType.
 type DisconnectDocumentConnectionsJSONRequestBody = DisconnectDocumentConnectionsRequest
 
+// InvokeEphemeralChatJSONRequestBody defines body for InvokeEphemeralChat for application/json ContentType.
+type InvokeEphemeralChatJSONRequestBody = EphemeralChatInvocation
+
 // RetryMemoryFailuresJSONRequestBody defines body for RetryMemoryFailures for application/json ContentType.
 type RetryMemoryFailuresJSONRequestBody = MemoryFailureRetryRequest
 
@@ -7616,6 +7671,11 @@ type ClientInterface interface {
 
 	DisconnectDocumentConnections(ctx context.Context, documentId DocumentId, body DisconnectDocumentConnectionsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// InvokeEphemeralChatWithBody request with any body
+	InvokeEphemeralChatWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	InvokeEphemeralChat(ctx context.Context, body InvokeEphemeralChatJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetMemoryFailureSummary request
 	GetMemoryFailureSummary(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -8035,6 +8095,30 @@ func (c *Client) DisconnectDocumentConnectionsWithBody(ctx context.Context, docu
 
 func (c *Client) DisconnectDocumentConnections(ctx context.Context, documentId DocumentId, body DisconnectDocumentConnectionsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewDisconnectDocumentConnectionsRequest(c.Server, documentId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) InvokeEphemeralChatWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInvokeEphemeralChatRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) InvokeEphemeralChat(ctx context.Context, body InvokeEphemeralChatJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInvokeEphemeralChatRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -9703,6 +9787,46 @@ func NewDisconnectDocumentConnectionsRequestWithBody(server string, documentId D
 	}
 
 	operationPath := fmt.Sprintf("/internal/v1/documents/%s/disconnect", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewInvokeEphemeralChatRequest calls the generic InvokeEphemeralChat builder with application/json body
+func NewInvokeEphemeralChatRequest(server string, body InvokeEphemeralChatJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewInvokeEphemeralChatRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewInvokeEphemeralChatRequestWithBody generates requests for InvokeEphemeralChat with any type of body
+func NewInvokeEphemeralChatRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/ephemeral-chat")
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -13399,6 +13523,11 @@ type ClientWithResponsesInterface interface {
 
 	DisconnectDocumentConnectionsWithResponse(ctx context.Context, documentId DocumentId, body DisconnectDocumentConnectionsJSONRequestBody, reqEditors ...RequestEditorFn) (*DisconnectDocumentConnectionsResponse, error)
 
+	// InvokeEphemeralChatWithBodyWithResponse request with any body
+	InvokeEphemeralChatWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InvokeEphemeralChatResponse, error)
+
+	InvokeEphemeralChatWithResponse(ctx context.Context, body InvokeEphemeralChatJSONRequestBody, reqEditors ...RequestEditorFn) (*InvokeEphemeralChatResponse, error)
+
 	// GetMemoryFailureSummaryWithResponse request
 	GetMemoryFailureSummaryWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetMemoryFailureSummaryResponse, error)
 
@@ -13869,6 +13998,40 @@ func (r DisconnectDocumentConnectionsResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r DisconnectDocumentConnectionsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type InvokeEphemeralChatResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *EphemeralChatCatalog
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *Forbidden
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r InvokeEphemeralChatResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r InvokeEphemeralChatResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r InvokeEphemeralChatResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -16485,6 +16648,23 @@ func (c *ClientWithResponses) DisconnectDocumentConnectionsWithResponse(ctx cont
 	return ParseDisconnectDocumentConnectionsResponse(rsp)
 }
 
+// InvokeEphemeralChatWithBodyWithResponse request with arbitrary body returning *InvokeEphemeralChatResponse
+func (c *ClientWithResponses) InvokeEphemeralChatWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InvokeEphemeralChatResponse, error) {
+	rsp, err := c.InvokeEphemeralChatWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInvokeEphemeralChatResponse(rsp)
+}
+
+func (c *ClientWithResponses) InvokeEphemeralChatWithResponse(ctx context.Context, body InvokeEphemeralChatJSONRequestBody, reqEditors ...RequestEditorFn) (*InvokeEphemeralChatResponse, error) {
+	rsp, err := c.InvokeEphemeralChat(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInvokeEphemeralChatResponse(rsp)
+}
+
 // GetMemoryFailureSummaryWithResponse request returning *GetMemoryFailureSummaryResponse
 func (c *ClientWithResponses) GetMemoryFailureSummaryWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetMemoryFailureSummaryResponse, error) {
 	rsp, err := c.GetMemoryFailureSummary(ctx, reqEditors...)
@@ -17690,6 +17870,63 @@ func ParseDisconnectDocumentConnectionsResponse(rsp *http.Response) (*Disconnect
 			return nil, err
 		}
 		response.JSONDefault = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseInvokeEphemeralChatResponse parses an HTTP response from a InvokeEphemeralChatWithResponse call
+func ParseInvokeEphemeralChatResponse(rsp *http.Response) (*InvokeEphemeralChatResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &InvokeEphemeralChatResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest EphemeralChatCatalog
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	case rsp.StatusCode == 200:
+		// Content-type (application/x-ndjson) unsupported
 
 	}
 
