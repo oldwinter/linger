@@ -15,10 +15,12 @@ import {
   getEditRecoveryEpoch,
   getRecoveredEditDraft,
   hasMeaningfulEditDiff,
+  MAX_RECOVERED_TEXT_CHARS,
   recordRecoveredEditDraft,
   resetEditTargetRecoveryMemoryForTest,
   setRecoveredEditDraftStatus,
   subscribeRecoveredEditDraft,
+  truncateRecoveredTextSafe,
 } from "./edit-target-recovery-store";
 
 const SCOPE_A: EditRecoveryScope = {
@@ -253,5 +255,48 @@ describe("edit-target-recovery-store", () => {
     expect(ok).toBe(true);
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(writeText).toHaveBeenCalledWith("Synchronous clipboard payload");
+  });
+
+  it("truncates long recovered drafts without splitting UTF-16 surrogate pairs at the boundary", () => {
+    const hasLoneSurrogate = (value: string): boolean => {
+      for (let i = 0; i < value.length; i += 1) {
+        const code = value.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = value.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const emoji = "\uD83D\uDE80"; // rocket emoji (2 UTF-16 code units)
+    const straddling = `${"a".repeat(MAX_RECOVERED_TEXT_CHARS - 1)}${emoji}tail`;
+    const exactFit = `${"a".repeat(MAX_RECOVERED_TEXT_CHARS - 2)}${emoji}`;
+
+    const truncated = truncateRecoveredTextSafe(straddling);
+    expect(truncated.length).toBe(MAX_RECOVERED_TEXT_CHARS - 1);
+    expect(hasLoneSurrogate(truncated)).toBe(false);
+    expect(truncateRecoveredTextSafe(exactFit)).toBe(exactFit);
+    expect(hasLoneSurrogate(truncateRecoveredTextSafe(exactFit))).toBe(false);
+
+    // End-to-end store record + sessionStorage reload hydration preserve well-formed UTF-16.
+    const saved = recordRecoveredEditDraft({
+      editedText: straddling,
+      originalText: "short",
+      reason: "target_removed",
+      scope: SCOPE_A,
+      targetId: "lq-emoji-boundary",
+      targetKind: "queued_message",
+    });
+    expect(saved?.editedText.length).toBe(MAX_RECOVERED_TEXT_CHARS - 1);
+    expect(hasLoneSurrogate(saved?.editedText ?? "")).toBe(false);
+
+    resetEditTargetRecoveryMemoryForTest();
+    const restored = getRecoveredEditDraft(SCOPE_A);
+    expect(restored?.editedText.length).toBe(MAX_RECOVERED_TEXT_CHARS - 1);
+    expect(hasLoneSurrogate(restored?.editedText ?? "")).toBe(false);
   });
 });

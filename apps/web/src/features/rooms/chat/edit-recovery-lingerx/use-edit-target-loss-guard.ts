@@ -149,9 +149,9 @@ export function useEditTargetLossGuard({
         if (intentionalExitRef.current) {
           activeSessionRef.current = null;
           intentionalExitRef.current = false;
-          if (isEditing) onForceExitEditRef.current();
+          onForceExitEditRef.current();
         } else {
-          flushLoss(latest, "read_only", isEditing ? "current" : "none");
+          flushLoss(latest, "read_only", "current");
         }
         return;
       }
@@ -182,7 +182,7 @@ export function useEditTargetLossGuard({
         activeSessionRef.current = null;
         intentionalExitRef.current = false;
       } else {
-        flushLoss(latest, "target_removed", isEditing ? "current" : "none");
+        flushLoss(latest, "target_removed", "current");
       }
       return;
     }

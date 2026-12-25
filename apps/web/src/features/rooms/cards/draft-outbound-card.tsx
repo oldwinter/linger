@@ -488,6 +488,7 @@ export function DraftOutboundActions({
 }) {
   const t = useT();
   const actionsRef = useRef<HTMLDivElement>(null);
+  const linkRef = useRef<OutboundCardLink | null>(null);
   const mountedRef = useRef(false);
   const prevDisabledRef = useRef(disabled);
   const latestPropsRef = useRef({ editing, hasEdits });
@@ -503,6 +504,7 @@ export function DraftOutboundActions({
     latestPropsRef.current = { editing, hasEdits };
     activeComposerRef.current = activeComposer;
     const link = getOrCreateOutboundCardLink(actionsRef.current);
+    linkRef.current = link;
     if (!link) return;
     link.exitEdit = () => {
       if (latestPropsRef.current.editing) {
@@ -524,7 +526,7 @@ export function DraftOutboundActions({
     const actionsEl = actionsRef.current;
     return () => {
       mountedRef.current = false;
-      const link = getOrCreateOutboundCardLink(actionsEl);
+      const link = linkRef.current ?? getOrCreateOutboundCardLink(actionsEl);
       if (!link) return;
       const snapshot = {
         decisionId: link.decisionId,

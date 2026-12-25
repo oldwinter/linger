@@ -27,10 +27,12 @@ import { LocalQueueBar } from "../model-recovery-lingerx/local-queue-bar";
 import {
   clearAllLocalQueuedPrompts,
   enqueueLocalQueueItem,
+  getLocalQueueRuntimeState,
   localQueueStorageKey,
   type LocalQueueScope,
   setLocalQueuePauseReason,
   tryRemoveLocalQueueItem,
+  updateLocalQueueRuntimeState,
 } from "../model-recovery-lingerx/local-queue-storage";
 import { RoomChatComposerSection } from "../room-chat-composer-section";
 import {
@@ -42,6 +44,7 @@ import {
   resetEditTargetRecoveryMemoryForTest,
 } from "./edit-target-recovery-store";
 import { RecoveredEditDraftBanner } from "./recovered-edit-draft-banner";
+import { useEditTargetLossGuard } from "./use-edit-target-loss-guard";
 
 const composerMocks = vi.hoisted(() => ({
   focusSpy: vi.fn(),
@@ -1060,5 +1063,231 @@ describe("F11 edit-target loss auto-exit & lossless draft recovery", () => {
     expect(
       window.sessionStorage.getItem(EDIT_TARGET_RECOVERY_STORAGE_KEY),
     ).toBeNull();
+  });
+
+  it("P1-1: clears stale editingItemId when edited q1 is removed externally so remaining q2 resumes and sends without deadlock", async () => {
+    const q1 = enqueueLocalQueueItem(QUEUE_SCOPE, { body: "Queued item q1" });
+    const q2 = enqueueLocalQueueItem(QUEUE_SCOPE, { body: "Queued item q2" });
+    if (!q1.ok || !q2.ok) throw new Error("expected enqueue ok");
+    setLocalQueuePauseReason(QUEUE_SCOPE, "restored_after_reload");
+
+    const queueSendSpy = vi.fn(async (composition) => {
+      composition.onCommitted?.("msg-q2-committed");
+      return "committed" as const;
+    });
+
+    render(
+      <AirgapProvider>
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          onSendMessage={queueSendSpy}
+          runStatuses={[]}
+          scope={QUEUE_SCOPE}
+        />
+      </AirgapProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${q1.item.id}`));
+    fireEvent.change(screen.getByTestId("local-queue-edit-textarea"), {
+      target: { value: "Edited q1 draft before external removal" },
+    });
+    expect(getLocalQueueRuntimeState(QUEUE_SCOPE).editingItemId).toBe(
+      q1.item.id,
+    );
+
+    // Simulate external removal of q1 while leaving q2 AND simulating a stale
+    // non-null editingItemId in runtime state (e.g. target disappeared before
+    // runtime state cleared).
+    act(() => {
+      const storageKey = localQueueStorageKey(QUEUE_SCOPE);
+      const persisted = JSON.parse(
+        window.localStorage.getItem(storageKey) ?? "{}",
+      ) as { items: Array<{ id: string }> };
+      persisted.items = persisted.items.filter(
+        (item) => item.id !== q1.item.id,
+      );
+      window.localStorage.setItem(storageKey, JSON.stringify(persisted));
+      // Re-inject stale editingItemId for q1 right before the storage event
+      // triggers rerender so LocalQueueBar sees isEditing=false while
+      // runtimeState.editingItemId is still stale non-null.
+      updateLocalQueueRuntimeState(QUEUE_SCOPE, (current) => ({
+        ...current,
+        editingDraft: "Edited q1 draft before external removal",
+        editingItemId: q1.item.id,
+      }));
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: storageKey,
+          newValue: JSON.stringify(persisted),
+        }),
+      );
+    });
+
+    // Guard MUST unconditionally clear stale editingItemId & editingDraft!
+    await waitFor(() => {
+      expect(getLocalQueueRuntimeState(QUEUE_SCOPE).editingItemId).toBeNull();
+      expect(getLocalQueueRuntimeState(QUEUE_SCOPE).editingDraft).toBe("");
+    });
+    expect(getRecoveredEditDraft(RECOVERY_SCOPE)?.editedText).toBe(
+      "Edited q1 draft before external removal",
+    );
+    expect(queueSendSpy).not.toHaveBeenCalled();
+
+    // Remaining q2 MUST resume and send cleanly without deadlock!
+    const resumeButton = screen.getByTestId("local-queue-resume");
+    expect(resumeButton).toBeEnabled();
+    fireEvent.click(resumeButton);
+    await waitFor(() => expect(queueSendSpy).toHaveBeenCalledTimes(1));
+    expect(queueSendSpy.mock.calls[0]?.[0].body).toBe("Queued item q2");
+
+    // Also prove useEditTargetLossGuard invokes onForceExitEdit even when
+    // isEditing drops to false on the same render targetAvailable becomes false.
+    const onForceExitEdit = vi.fn();
+    function GuardHarness({
+      isEditing,
+      targetAvailable,
+    }: {
+      isEditing: boolean;
+      targetAvailable: boolean;
+    }) {
+      useEditTargetLossGuard({
+        canCompose: true,
+        editedText: "Revised text",
+        isEditing,
+        onForceExitEdit,
+        originalText: "Original text",
+        scope: RECOVERY_SCOPE,
+        targetAvailable,
+        targetId: isEditing ? "q1" : null,
+        targetKind: "queued_message",
+      });
+      return null;
+    }
+
+    const { rerender } = render(<GuardHarness isEditing targetAvailable />);
+    rerender(<GuardHarness isEditing={false} targetAvailable={false} />);
+    expect(onForceExitEdit).toHaveBeenCalledTimes(1);
+  });
+
+  it("P1-2: recovers unsaved outbound draft edits when card expires or settles while in Preview mode with 0 auto-sends", async () => {
+    const onDecision = vi.fn();
+    const { draftScope, props } = buildComposerSectionProps({
+      initialDraftBody: "",
+    });
+    const queryClient = new QueryClient();
+
+    // Case A: Edit -> Preview draft -> Card expires.
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <DecisionCard
+          card={makeEditableEmailCard({ decision_id: "decision_preview_exp" })}
+          currentActorId={SPONSOR.id}
+          messageId="msg-preview-1"
+          onDecision={onDecision}
+          roomId={RECOVERY_SCOPE.roomId}
+          tenantId={RECOVERY_SCOPE.tenantId}
+        />
+        <RoomChatComposerSection {...props} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit body" }));
+    const editor = screen.getByTestId("draft-outbound-editor");
+    fireEvent.change(within(editor).getByLabelText("Message body"), {
+      target: { value: "Previewed revision before card expiry." },
+    });
+
+    // Switch back to preview mode (editing=false, hasEdits=true).
+    fireEvent.click(screen.getByRole("button", { name: "Preview draft" }));
+    expect(
+      screen.queryByTestId("draft-outbound-editor"),
+    ).not.toBeInTheDocument();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // Switching to preview must NOT falsely trigger recovery while card is still pending.
+    expect(getRecoveredEditDraft(RECOVERY_SCOPE)).toBeNull();
+
+    // Card expires while user is viewing preview -> DraftOutboundActions unmounts detached!
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <DecisionCard
+          card={makeEditableEmailCard({
+            decision_id: "decision_preview_exp",
+            status: "expired",
+            version: 2,
+          })}
+          currentActorId={SPONSOR.id}
+          messageId="msg-preview-1"
+          onDecision={onDecision}
+          roomId={RECOVERY_SCOPE.roomId}
+          tenantId={RECOVERY_SCOPE.tenantId}
+        />
+        <RoomChatComposerSection {...props} />
+      </QueryClientProvider>,
+    );
+
+    const banner = await screen.findByTestId("recovered-edit-draft-banner");
+    expect(banner).toHaveAttribute("data-recovery-tier", "tier1");
+    expect(readRoomComposerDraft(draftScope).body).toBe(
+      "Previewed revision before card expiry.",
+    );
+    expect(onDecision).not.toHaveBeenCalled();
+    expect(composerMocks.sendSpy).not.toHaveBeenCalled();
+
+    // Case B: Edit -> Preview draft -> Card settles remotely as succeeded while composer already holds text (Tier 2).
+    fireEvent.click(screen.getByTestId("edit-recovery-dismiss"));
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <DecisionCard
+          card={makeEditableEmailCard({ decision_id: "decision_preview_ok" })}
+          currentActorId={SPONSOR.id}
+          messageId="msg-preview-2"
+          onDecision={onDecision}
+          roomId={RECOVERY_SCOPE.roomId}
+          tenantId={RECOVERY_SCOPE.tenantId}
+        />
+        <RoomChatComposerSection {...props} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit body" }));
+    const editor2 = screen.getByTestId("draft-outbound-editor");
+    fireEvent.change(within(editor2).getByLabelText("Message body"), {
+      target: { value: "Previewed revision before remote approval." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Preview draft" }));
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <DecisionCard
+          card={makeEditableEmailCard({
+            decision_id: "decision_preview_ok",
+            status: "succeeded",
+            version: 2,
+          })}
+          currentActorId={SPONSOR.id}
+          messageId="msg-preview-2"
+          onDecision={onDecision}
+          roomId={RECOVERY_SCOPE.roomId}
+          tenantId={RECOVERY_SCOPE.tenantId}
+        />
+        <RoomChatComposerSection {...props} />
+      </QueryClientProvider>,
+    );
+
+    const tier2Banner = await screen.findByTestId(
+      "recovered-edit-draft-banner",
+    );
+    expect(tier2Banner).toHaveAttribute("data-recovery-tier", "tier2");
+    expect(screen.getByTestId("edit-recovery-preview")).toHaveTextContent(
+      "Previewed revision before remote approval.",
+    );
+    expect(readRoomComposerDraft(draftScope).body).toBe(
+      "Previewed revision before card expiry.",
+    );
+    expect(onDecision).not.toHaveBeenCalled();
+    expect(composerMocks.sendSpy).not.toHaveBeenCalled();
   });
 });

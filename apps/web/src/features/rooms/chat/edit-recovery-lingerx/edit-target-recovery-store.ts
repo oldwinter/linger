@@ -1,8 +1,26 @@
 export const EDIT_TARGET_RECOVERY_STORAGE_KEY =
   "linger.edit-target-recovery.v1";
 
-const MAX_RECOVERED_TEXT_CHARS = 24_000;
+export const MAX_RECOVERED_TEXT_CHARS = 24_000;
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Truncates text to at most `maxCodeUnits` UTF-16 code units without splitting
+ * a surrogate pair (high surrogate U+D800..U+DBFF at the cut boundary).
+ */
+export function truncateRecoveredTextSafe(
+  text: string,
+  maxCodeUnits: number = MAX_RECOVERED_TEXT_CHARS,
+): string {
+  if (text.length <= maxCodeUnits) return text;
+  if (maxCodeUnits <= 0) return "";
+  let end = maxCodeUnits;
+  const lastCodeUnit = text.charCodeAt(end - 1);
+  if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
 
 export interface EditRecoveryScope {
   readonly accountId: string;
@@ -190,7 +208,7 @@ function parseEntry(raw: unknown): RecoveredEditDraftEntry | null {
   }
   return {
     createdAt: record.createdAt,
-    editedText: record.editedText.slice(0, MAX_RECOVERED_TEXT_CHARS),
+    editedText: truncateRecoveredTextSafe(record.editedText),
     id: record.id,
     reason: record.reason,
     scope,
@@ -347,7 +365,7 @@ export function recordRecoveredEditDraft(
   }
   ensureHydrated();
   const key = editRecoveryScopeKey(scope);
-  const clippedEdited = input.editedText.slice(0, MAX_RECOVERED_TEXT_CHARS);
+  const clippedEdited = truncateRecoveredTextSafe(input.editedText);
   const existing = entriesByKey.get(key);
 
   // Deduplicate identical consecutive loss triggers for the same target & text.
@@ -366,9 +384,8 @@ export function recordRecoveredEditDraft(
     existing &&
     existing.status === "needs_action" &&
     existing.editedText.trim() !== clippedEdited.trim()
-      ? appendRecoveredDraftText(existing.editedText, clippedEdited).slice(
-          0,
-          MAX_RECOVERED_TEXT_CHARS,
+      ? truncateRecoveredTextSafe(
+          appendRecoveredDraftText(existing.editedText, clippedEdited),
         )
       : clippedEdited;
 
