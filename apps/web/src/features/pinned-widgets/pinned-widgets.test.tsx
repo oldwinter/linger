@@ -723,7 +723,9 @@ describe("Pinned Live Cards (#06-A)", () => {
     );
 
     expect(await screen.findByText("Metrics Card")).toBeVisible();
-    const compactBtn = screen.getByRole("button", { name: "Compact" });
+    const compactBtn = screen.getByRole("button", {
+      name: "Set Metrics Card card size to Compact",
+    });
     fireEvent.click(compactBtn);
     fireEvent.click(compactBtn);
 

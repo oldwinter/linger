@@ -20,6 +20,8 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { roomSettingsMessages as m } from "../room-settings.messages";
 import type { ExcerptScope } from "./offline-excerpt-source";
@@ -370,6 +372,13 @@ export function RoomHistoryShareDialog({
                       </span>
                     ) : isConfirming ? null : (
                       <Button
+                        aria-label={
+                          compactAriaTarget(createdAt)
+                            ? t(uxa.revokeSnapshotTarget, {
+                                date: compactAriaTarget(createdAt),
+                              })
+                            : undefined
+                        }
                         data-voice-risk="never"
                         disabled={revoke.isPending}
                         loading={isRevokingRow}
@@ -388,6 +397,13 @@ export function RoomHistoryShareDialog({
                       </p>
                       <div className="flex items-center gap-1.5">
                         <Button
+                          aria-label={
+                            compactAriaTarget(createdAt)
+                              ? t(uxa.cancelRevokeSnapshotTarget, {
+                                  date: compactAriaTarget(createdAt),
+                                })
+                              : undefined
+                          }
                           data-voice-close=""
                           disabled={revoke.isPending}
                           onClick={() => setConfirmingRevokeId(null)}
@@ -397,6 +413,13 @@ export function RoomHistoryShareDialog({
                           {t(commonMessages.cancel)}
                         </Button>
                         <Button
+                          aria-label={
+                            compactAriaTarget(createdAt)
+                              ? t(uxa.confirmRevokeSnapshotTarget, {
+                                  date: compactAriaTarget(createdAt),
+                                })
+                              : undefined
+                          }
                           data-voice-risk="never"
                           disabled={revoke.isPending && !isRevokingRow}
                           loading={isRevokingRow}
