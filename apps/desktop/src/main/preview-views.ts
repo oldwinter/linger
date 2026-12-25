@@ -14,6 +14,7 @@ import {
   type PreviewCommand,
   type PreviewViewState,
 } from "../shared/api.js";
+import { previewLocalImage } from "./local-image-preview-lingerx.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
 import { checkDesktopSessionUrl } from "./airgap-guard.js";
 
@@ -40,6 +41,7 @@ export interface PreviewViewsHost {
   // The view holding the Linger page.
   content(): WebContentsView | undefined;
   serverUrl(): string | undefined;
+  workspaceRoots?(): readonly string[];
   warn(event: string, fields: Record<string, unknown>): void;
 }
 
@@ -157,6 +159,7 @@ function ensurePreviewSession(): Session {
 function previewWebPreferences(): Electron.WebPreferences {
   return {
     session: ensurePreviewSession(),
+    zoomMode: "isolated",
     sandbox: true,
     contextIsolation: true,
     nodeIntegration: false,
@@ -261,6 +264,11 @@ export class PreviewViews {
         return run(valid, ...args);
       });
     };
+    ipcMain.handle(IPC.previewLocalImage, (event, rawPath: unknown) => {
+      if (!this.#fromPage(event)) return { ok: false };
+      return previewLocalImage(rawPath, this.#host.workspaceRoots?.() ?? []);
+    });
+    handle(IPC.previewSetZoom, (id, factor) => this.#setZoom(id, factor));
     handle(IPC.previewOpen, (id, url) => this.#open(id, url));
     handle(IPC.previewPlace, (id, bounds) => this.#place(id, bounds));
     handle(IPC.previewHide, (id) => this.#hide(id));
@@ -268,6 +276,8 @@ export class PreviewViews {
     handle(IPC.previewClose, (id) => this.#close(id));
     return () => {
       for (const channel of [
+        IPC.previewLocalImage,
+        IPC.previewSetZoom,
         IPC.previewOpen,
         IPC.previewPlace,
         IPC.previewHide,
@@ -382,6 +392,15 @@ export class PreviewViews {
     view.setVisible(false);
   }
 
+  #setZoom(id: string, factor: unknown): void {
+    if (typeof factor !== "number" || !Number.isFinite(factor))
+      throw new Error("Invalid zoom factor");
+    const contents = this.#previews.get(id)?.view.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    contents.setZoomFactor(Math.min(3, Math.max(0.5, factor)));
+    this.#report(id, contents);
+  }
+
   #command(id: string, value: unknown): void {
     const contents = this.#previews.get(id)?.view.webContents;
     if (
@@ -431,6 +450,29 @@ export class PreviewViews {
   #guard(id: string, preview: Preview): void {
     const contents = preview.view.webContents;
     preview.cleanup.push(keepToWeb(contents));
+    void contents.setVisualZoomLevelLimits?.(1, 3).catch(() => {
+      this.#host.warn("preview.visual_zoom_unavailable", {});
+    });
+    const onInput = (event: Electron.Event, input: Electron.Input) => {
+      if (
+        input.type !== "keyDown" ||
+        !(input.control || input.meta) ||
+        input.alt
+      )
+        return;
+      const delta =
+        input.key === "-" ? -1 : input.key === "+" || input.key === "=" ? 1 : 0;
+      if (!delta && input.key !== "0") return;
+      event.preventDefault();
+      this.#setZoom(
+        id,
+        delta ? Math.round(contents.getZoomFactor() * 10 + delta) / 10 : 1,
+      );
+    };
+    contents.on("before-input-event", onInput);
+    preview.cleanup.push(() =>
+      contents.removeListener("before-input-event", onInput),
+    );
     contents.setWindowOpenHandler((details) => {
       if (this.#previews.get(id) !== preview) return { action: "deny" };
       const url = previewUrl(details.url);
@@ -539,6 +581,7 @@ export class PreviewViews {
       return;
     const state: PreviewViewState = {
       url: contents.getURL(),
+      zoomFactor: contents.getZoomFactor(),
       canGoBack: contents.navigationHistory.canGoBack(),
       canGoForward: contents.navigationHistory.canGoForward(),
     };

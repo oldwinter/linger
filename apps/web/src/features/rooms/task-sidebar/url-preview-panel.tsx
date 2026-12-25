@@ -1,3 +1,4 @@
+import { NativeZoom, PreviewZoom } from "../files/preview-zoom-lingerx";
 import {
   ArrowLeft01Icon,
   ArrowRight01Icon,
@@ -46,6 +47,7 @@ interface PreviewBounds {
 }
 
 interface PreviewViewState {
+  zoomFactor?: number;
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
@@ -157,6 +159,7 @@ function PreviewToolbar({
   onReload,
   onSubmit,
   previewViewId,
+  zoomFactor,
 }: {
   address: string;
   canGoBack: boolean;
@@ -170,6 +173,7 @@ function PreviewToolbar({
   onReload: () => void;
   onSubmit: () => void;
   previewViewId?: string;
+  zoomFactor?: number;
 }) {
   const t = useT();
   const teachTask = useOptionalTeachTask();
@@ -225,6 +229,9 @@ function PreviewToolbar({
             />
           </div>
         </form>
+        {previewViewId && currentUrl ? (
+          <NativeZoom id={previewViewId} factor={zoomFactor ?? 1} />
+        ) : null}
         {teachTask ? (
           <button
             aria-label={t(teachTaskEntryMessages.actionLabel)}
@@ -386,6 +393,7 @@ function NativeUrlPreview({
         onReload={() => command("reload")}
         onSubmit={submit}
         previewViewId={id}
+        zoomFactor={state?.zoomFactor}
       />
       <div className="min-h-0 flex-1 bg-card">
         {!request ? (
@@ -659,21 +667,22 @@ function FramedUrlPreview({
         ) : refused ? (
           <RefusedPage url={refused.url} />
         ) : (
-          <FramingCheck url={currentUrl}>
-            <iframe
-              className="h-full w-full border-0 bg-app-surface"
-              key={frameKey}
-              name={frameName}
-              ref={frameRef}
-              sandbox={
-                previewProxied()
-                  ? previewSandbox
-                  : `${previewSandbox} allow-same-origin`
-              }
-              src={previewFrameSrc(currentUrl)}
-              title={t(m.previewTitle, { url: currentUrl })}
-            />
-          </FramingCheck>
+          <PreviewZoom key={frameKey}>
+            <FramingCheck url={currentUrl}>
+              <iframe
+                className="h-full w-full border-0 bg-app-surface"
+                name={frameName}
+                ref={frameRef}
+                sandbox={
+                  previewProxied()
+                    ? previewSandbox
+                    : `${previewSandbox} allow-same-origin`
+                }
+                src={previewFrameSrc(currentUrl)}
+                title={t(m.previewTitle, { url: currentUrl })}
+              />
+            </FramingCheck>
+          </PreviewZoom>
         )}
       </div>
     </section>

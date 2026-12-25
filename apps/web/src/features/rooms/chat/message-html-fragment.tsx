@@ -1,3 +1,4 @@
+import { PreviewZoom } from "../files/preview-zoom-lingerx";
 import {
   Copy01Icon,
   Download04Icon,
@@ -232,19 +233,21 @@ export function HtmlFragmentFrame({
       }}
     >
       {nearViewport ? (
-        <iframe
-          className="block card-surface card-wide"
-          data-html-fragment=""
-          name={outerFrameName}
-          onLoad={syncTheme}
-          ref={frameRef}
-          sandbox="allow-scripts"
-          srcDoc={cagedSource}
-          // The reported height is the content's; the 1px border on each side
-          // comes on top, so the fragment shows in full without a scrollbar.
-          style={{ height: height + 2 }}
-          title={title}
-        />
+        <PreviewZoom fragmentHeight={height + 2}>
+          <iframe
+            className="block card-surface card-wide"
+            data-html-fragment=""
+            name={outerFrameName}
+            onLoad={syncTheme}
+            ref={frameRef}
+            sandbox="allow-scripts"
+            srcDoc={cagedSource}
+            // The reported height is the content's; the 1px border on each side
+            // comes on top, so the fragment shows in full without a scrollbar.
+            style={{ height: height + 2 }}
+            title={title}
+          />
+        </PreviewZoom>
       ) : (
         <div
           aria-label={title}
