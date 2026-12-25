@@ -70,6 +70,82 @@ const EXPLICIT_CLOUD_PROVIDER_PREFIXES: readonly string[] = [
   "deepseek-official/",
 ];
 
+const NON_READING_STATUS_STAGES: ReadonlySet<string> = new Set([
+  "loading_local_model",
+  "queued",
+  "recovering",
+  "running_tool",
+  "waiting_background",
+  "waiting_for_decision",
+  "yielded",
+]);
+
+const IPV4_LOOPBACK_OCTET_PATTERN = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u;
+const SCHEME_PREFIX_PATTERN = /^[a-z][a-z0-9+.-]*:\/\//iu;
+const BARE_LOOPBACK_ENDPOINT_PATTERN =
+  /^(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.localhost)(?::\d{1,5})?(?:\/|$)/iu;
+
+function isValidLoopbackIpv4(host: string): boolean {
+  const match = IPV4_LOOPBACK_OCTET_PATTERN.exec(host);
+  if (!match) return false;
+  return (
+    Number(match[1]) <= 255 &&
+    Number(match[2]) <= 255 &&
+    Number(match[3]) <= 255
+  );
+}
+
+function isLoopbackHostname(rawHostname: string): boolean {
+  const unbracketed =
+    rawHostname.startsWith("[") && rawHostname.endsWith("]")
+      ? rawHostname.slice(1, -1)
+      : rawHostname;
+  const host = unbracketed.toLowerCase().replace(/\.$/u, "");
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  return isValidLoopbackIpv4(host);
+}
+
+/**
+ * Recognizes explicit loopback local inference endpoints such as
+ * `http://127.0.0.1:11434/v1`, `http://localhost:1234/v1`,
+ * `http://[::1]:8080/v1`, or `http://omlx.localhost:8000/v1`, while rejecting
+ * cloud URLs, userinfo tricks (`http://localhost@api.openai.com`), and cloud
+ * model names containing the substring "local".
+ */
+export function isExplicitLoopbackInferenceEndpoint(
+  value: string | null | undefined,
+): boolean {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+
+  let candidateUrl: string | undefined;
+  if (SCHEME_PREFIX_PATTERN.test(trimmed)) {
+    const lower = trimmed.toLowerCase();
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+      return false;
+    }
+    candidateUrl = trimmed;
+  } else if (BARE_LOOPBACK_ENDPOINT_PATTERN.test(trimmed)) {
+    candidateUrl = `http://${trimmed}`;
+  } else {
+    return false;
+  }
+
+  try {
+    const parsed = new URL(candidateUrl);
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 const BACKGROUND_VISIBILITY_KINDS: ReadonlySet<string> = new Set([
   "background_callback",
   "background_check",
@@ -206,14 +282,20 @@ export function isAgentLocalModelRuntime(
   if (piSource === "local") return true;
 
   const lower = normalized.toLowerCase();
+  if (lower.startsWith("localmodels-byok-")) {
+    return false;
+  }
   if (
     EXPLICIT_CLOUD_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix))
   ) {
     return false;
   }
-  return EXPLICIT_LOCAL_PROVIDER_PREFIXES.some((prefix) =>
-    lower.startsWith(prefix),
-  );
+  if (
+    EXPLICIT_LOCAL_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  ) {
+    return true;
+  }
+  return isExplicitLoopbackInferenceEndpoint(normalized);
 }
 
 function isControlCodePoint(cp: number): boolean {
@@ -243,88 +325,62 @@ export function countUserInputChars(text: string | null | undefined): number {
 
 /**
  * Estimates the character count of the latest human input sent in this Room
- * or Thread (including explicitly selected context messages when present),
- * falling back cleanly to 0 when no human text message exists.
+ * or Thread (including explicitly selected context messages when present).
+ * Strictly inspects only the single latest human conversation message (or newer
+ * pending outgoing message); if that latest turn has empty text (such as an
+ * image-only or attachment-only message), returns 0 instead of reusing an
+ * older turn's character count.
  */
 export function estimateLatestUserInputChars(input: {
   readonly currentActorId?: string;
   readonly messages: readonly TeamHubMessage[];
   readonly outgoingMessages?: readonly LocalPrefillPendingMessageLike[];
 }): number {
-  let latestText: string | undefined;
-  let latestCreatedAt: string | undefined;
-  let latestExtraChars = 0;
+  let latestCommittedMessage: TeamHubMessage | undefined;
 
   for (let index = input.messages.length - 1; index >= 0; index -= 1) {
     const message = input.messages[index];
     if (!message || message.message_kind !== "conversation") continue;
     if (message.author.kind !== "human") continue;
-    if (input.currentActorId && message.author.id !== input.currentActorId) {
-      continue;
-    }
-    const baseChars = countUserInputChars(message.raw_message);
-    let contextChars = 0;
-    if (Array.isArray(message.context_messages)) {
-      for (const ctx of message.context_messages) {
-        if (typeof ctx?.raw_message === "string") {
-          contextChars += countUserInputChars(ctx.raw_message);
-        }
-      }
-    }
-    if (baseChars + contextChars > 0) {
-      latestText = message.raw_message;
-      latestCreatedAt = message.created_at;
-      latestExtraChars = contextChars;
-      break;
-    }
+    latestCommittedMessage = message;
+    break;
   }
 
-  // Fall back to any human conversation message if currentActorId had none.
-  if (latestText === undefined && input.currentActorId) {
-    for (let index = input.messages.length - 1; index >= 0; index -= 1) {
-      const message = input.messages[index];
-      if (!message || message.message_kind !== "conversation") continue;
-      if (message.author.kind !== "human") continue;
-      const baseChars = countUserInputChars(message.raw_message);
-      if (baseChars > 0) {
-        latestText = message.raw_message;
-        latestCreatedAt = message.created_at;
-        latestExtraChars = 0;
-        break;
-      }
-    }
-  }
+  const latestCommittedMs = parseTimestampMs(
+    latestCommittedMessage?.created_at,
+  );
 
   if (input.outgoingMessages && input.outgoingMessages.length > 0) {
-    const latestCreatedMs = parseTimestampMs(latestCreatedAt);
-    for (
-      let index = input.outgoingMessages.length - 1;
-      index >= 0;
-      index -= 1
-    ) {
-      const pending = input.outgoingMessages[index];
-      if (!pending) continue;
-      const pendingChars = countUserInputChars(pending.body);
-      if (pendingChars === 0) continue;
+    const latestPending =
+      input.outgoingMessages[input.outgoingMessages.length - 1];
+    if (latestPending) {
       const pendingMs =
-        typeof pending.createdAt === "number"
-          ? Number.isFinite(pending.createdAt)
-            ? pending.createdAt
+        typeof latestPending.createdAt === "number"
+          ? Number.isFinite(latestPending.createdAt)
+            ? latestPending.createdAt
             : undefined
-          : parseTimestampMs(pending.createdAt);
+          : parseTimestampMs(latestPending.createdAt);
       if (
-        latestCreatedMs === undefined ||
+        latestCommittedMs === undefined ||
         pendingMs === undefined ||
-        pendingMs >= latestCreatedMs
+        pendingMs >= latestCommittedMs
       ) {
-        return pendingChars;
+        return countUserInputChars(latestPending.body);
       }
-      break;
     }
   }
 
-  if (latestText === undefined) return 0;
-  return countUserInputChars(latestText) + latestExtraChars;
+  if (!latestCommittedMessage) return 0;
+
+  let totalChars = countUserInputChars(latestCommittedMessage.raw_message);
+  if (Array.isArray(latestCommittedMessage.context_messages)) {
+    for (const ctx of latestCommittedMessage.context_messages) {
+      if (typeof ctx?.raw_message === "string") {
+        totalChars += countUserInputChars(ctx.raw_message);
+      }
+    }
+  }
+  return totalChars;
 }
 
 /**
@@ -474,6 +530,7 @@ function scanSilentReadingStretch(
   let serverSinceMs: number | undefined;
   let activePrefillActivityId: string | undefined;
   let activePrefillProgress: RuntimeActivityProgress | undefined;
+  let lastPrefillActivityId: string | undefined;
   const openNonSilentActivities = new Set<string>();
 
   for (const record of records) {
@@ -482,10 +539,17 @@ function scanSilentReadingStretch(
     const recordMs = parseTimestampMs(record.created_at);
 
     if (event.type === "status.changed") {
+      const eventStage =
+        "stage" in event && typeof event.stage === "string"
+          ? event.stage.trim().toLowerCase()
+          : undefined;
       if (
         event.status === "stopped" ||
         event.status === "queued" ||
-        event.status === "waiting_background"
+        event.status === "waiting_background" ||
+        (eventStage !== undefined &&
+          eventStage.length > 0 &&
+          NON_READING_STATUS_STAGES.has(eventStage))
       ) {
         inSilentStretch = false;
         anchorKey = "";
@@ -508,7 +572,21 @@ function scanSilentReadingStretch(
         (event.title === "awaiting_model" ||
           event.title === "prefilling_context")
       ) {
-        if (!inSilentStretch) {
+        const isSubsequentPrefillCycle =
+          event.title === "prefilling_context" &&
+          lastPrefillActivityId !== undefined &&
+          (lastPrefillActivityId !== event.activity_id ||
+            activePrefillActivityId === undefined);
+        const isAwaitingAfterCompletedPrefill =
+          event.title === "awaiting_model" &&
+          activePrefillActivityId === undefined &&
+          lastPrefillActivityId !== undefined;
+
+        if (
+          !inSilentStretch ||
+          isSubsequentPrefillCycle ||
+          isAwaitingAfterCompletedPrefill
+        ) {
           inSilentStretch = true;
           anchorKey = `activity:${event.activity_id}:${record.event_ordinal}`;
           serverSinceMs = recordMs;
@@ -516,6 +594,7 @@ function scanSilentReadingStretch(
         if (event.title === "prefilling_context") {
           activePrefillActivityId = event.activity_id;
           activePrefillProgress = event.progress;
+          lastPrefillActivityId = event.activity_id;
         }
       } else {
         openNonSilentActivities.add(event.activity_id);
@@ -732,7 +811,7 @@ export function reconcileLocalPrefillTracking(
   return next;
 }
 
-function resolveEffectiveSinceMs(
+export function resolveEffectiveSinceMs(
   candidate: SilentPrefillCandidate,
   tracked: LocalPrefillTrackedEntry | undefined,
   nowMs: number,
@@ -782,14 +861,10 @@ export function resolveLocalPrefillProgressView(input: {
     hasExplicitClockOverride,
   );
   const elapsedMs = Math.max(0, nowMs - sinceMs);
-  const waitSeconds = Math.floor(elapsedMs / 1_000);
-  const thresholdSeconds = Math.floor(thresholdMs / 1_000);
-  if (
-    elapsedMs <= thresholdMs ||
-    (thresholdSeconds > 0 && waitSeconds <= thresholdSeconds)
-  ) {
+  if (elapsedMs <= thresholdMs) {
     return null;
   }
+  const waitSeconds = Math.max(1, Math.floor(elapsedMs / 1_000));
 
   if (candidate.realProgress) {
     const percent =
