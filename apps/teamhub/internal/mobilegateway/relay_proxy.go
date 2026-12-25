@@ -13,7 +13,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,34 +67,6 @@ func readBoundedReader(r io.Reader, maxBytes int64) ([]byte, error) {
 	}
 	if err != nil {
 		return nil, err
-	}
-	return out, nil
-}
-
-func readBoundedCommandOutput(cmd *exec.Cmd, maxBytes int64) ([]byte, error) {
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	out, readErr := readBoundedReader(stdout, maxBytes)
-	if errors.Is(readErr, errSystemProxyOutputTooLarge) {
-		_ = stdout.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-		return nil, errSystemProxyOutputTooLarge
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if waitErr != nil {
-		return nil, waitErr
 	}
 	return out, nil
 }
