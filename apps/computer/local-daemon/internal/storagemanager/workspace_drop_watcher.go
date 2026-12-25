@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -120,17 +121,30 @@ type pendingFileObservation struct {
 	lastChange time.Time
 }
 
+type processedFileStat struct {
+	size        int64
+	modTimeNano int64
+	sha256      string
+}
+
+type readyDispatchFile struct {
+	item        DroppedFileItem
+	modTimeNano int64
+}
+
 type watchedAssistantState struct {
-	agentID        string
-	workspaceDir   string
-	pending        map[string]*pendingFileObservation
-	batchDirtyAt   time.Time
-	processedOrder []string
-	processedSet   map[string]struct{}
-	rejectedCache  map[string]string
-	lastBatchAt    time.Time
-	processedCount int
-	rejectedCount  int
+	agentID            string
+	workspaceDir       string
+	pending            map[string]*pendingFileObservation
+	inFlight           map[string]struct{}
+	processedFileStats map[string]processedFileStat
+	batchDirtyAt       time.Time
+	processedOrder     []string
+	processedSet       map[string]struct{}
+	rejectedCache      map[string]string
+	lastBatchAt        time.Time
+	processedCount     int
+	rejectedCount      int
 }
 
 // WorkspaceDropWatcher monitors explicitly opted-in assistant Inbox/ folders
@@ -153,6 +167,7 @@ type WorkspaceDropWatcher struct {
 	onBatch          DropBatchDispatcher
 	onRejected       func(agentID string, rejected RejectedDropFile)
 	targets          map[string]*watchedAssistantState
+	hashCount        atomic.Int64
 
 	running bool
 	cancel  context.CancelFunc
@@ -222,17 +237,21 @@ func (w *WorkspaceDropWatcher) Register(target DropTarget) error {
 		if existing.workspaceDir != dir {
 			existing.workspaceDir = dir
 			existing.pending = make(map[string]*pendingFileObservation)
+			existing.inFlight = make(map[string]struct{})
+			existing.processedFileStats = make(map[string]processedFileStat)
 			existing.batchDirtyAt = time.Time{}
 			existing.rejectedCache = make(map[string]string)
 		}
 		return nil
 	}
 	w.targets[agentID] = &watchedAssistantState{
-		agentID:       agentID,
-		workspaceDir:  dir,
-		pending:       make(map[string]*pendingFileObservation),
-		processedSet:  make(map[string]struct{}),
-		rejectedCache: make(map[string]string),
+		agentID:            agentID,
+		workspaceDir:       dir,
+		pending:            make(map[string]*pendingFileObservation),
+		inFlight:           make(map[string]struct{}),
+		processedFileStats: make(map[string]processedFileStat),
+		processedSet:       make(map[string]struct{}),
+		rejectedCache:      make(map[string]string),
 	}
 	return nil
 }
@@ -388,6 +407,7 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	}
 
 	var batchToDispatch *DropBatchEvent
+	var readyItems []readyDispatchFile
 	var moveNames []string
 	var rejectedNow []RejectedDropFile
 
@@ -405,6 +425,11 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 			continue
 		}
 		seenNames[name] = struct{}{}
+
+		if _, busy := st.inFlight[name]; busy {
+			// Skip files already in-flight in an active dispatch callback.
+			continue
+		}
 
 		// Lstat via os.Root guarantees symlink detection without following links.
 		info, statErr := inboxRoot.Lstat(name)
@@ -447,6 +472,19 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 		// File passed basic metadata checks; clear any stale rejection record.
 		delete(st.rejectedCache, name)
 
+		// Short-circuit unchanged files that were already processed (for example
+		// when move_to_processed is false) without re-enqueuing, refreshing
+		// batchDirtyAt, or repeatedly re-hashing up to 100 MiB every debounce window.
+		if prev, done := st.processedFileStats[name]; done {
+			if prev.size == info.Size() && prev.modTimeNano == info.ModTime().UnixNano() {
+				if _, stillProcessed := st.processedSet[prev.sha256]; stillProcessed {
+					delete(st.pending, name)
+					continue
+				}
+			}
+			delete(st.processedFileStats, name)
+		}
+
 		obs, exists := st.pending[name]
 		if !exists {
 			st.pending[name] = &pendingFileObservation{
@@ -468,7 +506,8 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 		}
 	}
 
-	// Prune vanished files from pending/rejected maps.
+	// Prune vanished files from pending/rejected/stat maps (processedSet digest
+	// cache is preserved so re-dropping identical content stays idempotent).
 	for name := range st.pending {
 		if _, alive := seenNames[name]; !alive {
 			delete(st.pending, name)
@@ -477,6 +516,11 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	for name := range st.rejectedCache {
 		if _, alive := seenNames[name]; !alive {
 			delete(st.rejectedCache, name)
+		}
+	}
+	for name := range st.processedFileStats {
+		if _, alive := seenNames[name]; !alive {
+			delete(st.processedFileStats, name)
 		}
 	}
 
@@ -504,7 +548,7 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 					// Leave remaining files queued for the next debounced batch.
 					break
 				}
-				digest, sizeBytes, hashErr := hashRootRegularFile(inboxRoot, name, w.maxFileBytes)
+				digest, sizeBytes, modTimeNano, hashErr := w.hashRootRegularFile(inboxRoot, name, w.maxFileBytes)
 				if hashErr != nil {
 					reason := classifyDropReadError(hashErr)
 					st.rejectedCache[name] = reason
@@ -516,7 +560,13 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 					continue
 				}
 				if _, dup := st.processedSet[digest]; dup {
-					// SHA-256 idempotency: already processed identical content -> 0 trigger.
+					// SHA-256 idempotency: already processed identical content -> 0 trigger,
+					// and cache (size, mtime) so subsequent scans short-circuit without re-hashing.
+					st.processedFileStats[name] = processedFileStat{
+						size:        sizeBytes,
+						modTimeNano: modTimeNano,
+						sha256:      digest,
+					}
 					delete(st.pending, name)
 					continue
 				}
@@ -536,14 +586,20 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 
 				batchBytes += sizeBytes
 				_, _ = batchHash.Write([]byte(name + "\x00" + digest + "\n"))
-				readyFiles = append(readyFiles, DroppedFileItem{
+				item := DroppedFileItem{
 					Name:                name,
 					RelativeInboxPath:   DropInboxDirName + "/" + name,
 					SizeBytes:           sizeBytes,
 					SHA256:              digest,
 					TrustClassification: TrustClassificationExternalUntrustedFile,
+				}
+				readyFiles = append(readyFiles, item)
+				readyItems = append(readyItems, readyDispatchFile{
+					item:        item,
+					modTimeNano: modTimeNano,
 				})
 				moveNames = append(moveNames, name)
+				st.inFlight[name] = struct{}{}
 				delete(st.pending, name)
 			}
 
@@ -567,11 +623,6 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 					DispatchedAt:  now.UTC(),
 				}
 				batchToDispatch = &event
-				for _, item := range readyFiles {
-					w.recordProcessedDigestLocked(st, item.SHA256)
-				}
-				st.processedCount += len(readyFiles)
-				st.lastBatchAt = now.UTC()
 			}
 			if len(st.pending) == 0 {
 				st.batchDirtyAt = time.Time{}
@@ -593,10 +644,37 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	}
 	if w.onBatch != nil {
 		if dispatchErr := w.onBatch(ctx, *batchToDispatch); dispatchErr != nil {
+			// Release inFlight without recording processed digests or bumping counters
+			// so transient dispatch errors retry cleanly on subsequent scans.
+			w.mu.Lock()
+			if cur, ok := w.targets[agentID]; ok && cur.workspaceDir == wsDir {
+				for _, ri := range readyItems {
+					delete(cur.inFlight, ri.item.Name)
+				}
+			}
+			w.mu.Unlock()
 			w.logger.Warn("drop_watcher.dispatch_failed", "agent_id", agentID, "error", dispatchErr)
 			return
 		}
 	}
+
+	// Commit processed state strictly after dispatch succeeds.
+	w.mu.Lock()
+	if cur, ok := w.targets[agentID]; ok && cur.workspaceDir == wsDir {
+		for _, ri := range readyItems {
+			delete(cur.inFlight, ri.item.Name)
+			w.recordProcessedDigestLocked(cur, ri.item.SHA256)
+			cur.processedFileStats[ri.item.Name] = processedFileStat{
+				size:        ri.item.SizeBytes,
+				modTimeNano: ri.modTimeNano,
+				sha256:      ri.item.SHA256,
+			}
+		}
+		cur.processedCount += len(readyItems)
+		cur.lastBatchAt = now.UTC()
+	}
+	w.mu.Unlock()
+
 	if rules.MoveToProcessed {
 		_ = moveProcessedDropFiles(inboxRoot, moveNames, now)
 	}
@@ -639,46 +717,47 @@ var (
 	errDropFileTooBig = errors.New("file_too_large")
 )
 
-func hashRootRegularFile(inboxRoot *os.Root, name string, maxBytes int64) (string, int64, error) {
+func (w *WorkspaceDropWatcher) hashRootRegularFile(inboxRoot *os.Root, name string, maxBytes int64) (string, int64, int64, error) {
+	w.hashCount.Add(1)
 	info, err := inboxRoot.Lstat(name)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	if info.Mode()&fs.ModeSymlink != 0 {
-		return "", 0, errDropSymlink
+		return "", 0, 0, errDropSymlink
 	}
 	if !info.Mode().IsRegular() {
-		return "", 0, errDropNonRegular
+		return "", 0, 0, errDropNonRegular
 	}
 	if info.Size() > maxBytes {
-		return "", 0, errDropFileTooBig
+		return "", 0, 0, errDropFileTooBig
 	}
 
 	f, err := inboxRoot.Open(name)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	defer f.Close()
 
 	// Re-verify opened fd is still regular (TOCTOU guard).
 	fdInfo, err := f.Stat()
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	if !fdInfo.Mode().IsRegular() {
-		return "", 0, errDropNonRegular
+		return "", 0, 0, errDropNonRegular
 	}
 
 	h := sha256.New()
 	buf := make([]byte, dropSafeCopyReadBufferSize)
 	written, err := io.CopyBuffer(h, io.LimitReader(f, maxBytes+1), buf)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	if written > maxBytes {
-		return "", 0, errDropFileTooBig
+		return "", 0, 0, errDropFileTooBig
 	}
-	return hex.EncodeToString(h.Sum(nil)), written, nil
+	return hex.EncodeToString(h.Sum(nil)), written, fdInfo.ModTime().UnixNano(), nil
 }
 
 func classifyDropReadError(err error) string {

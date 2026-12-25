@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -307,4 +308,153 @@ func TestDropInboxHTTPControlRoutes(t *testing.T) {
 	if getRec.Code != http.StatusOK {
 		t.Fatalf("GET drop-inbox status=%d body=%s", getRec.Code, getRec.Body.String())
 	}
+}
+
+func TestWorkspaceDropWatcherRetryOnDispatchErrorAndNoRehashWhenNotMoved(t *testing.T) {
+	t.Run("transient dispatch failure retries cleanly without inflating stats", func(t *testing.T) {
+		wsDir := t.TempDir()
+		rules := DefaultDropRules()
+		rules.Enabled = true
+		rules.MoveToProcessed = true
+		if _, err := EnsureDropInboxScaffold(wsDir, rules); err != nil {
+			t.Fatal(err)
+		}
+		inboxDir := filepath.Join(wsDir, DropInboxDirName)
+		if err := os.WriteFile(filepath.Join(inboxDir, "retry-me.txt"), []byte("important-invoice"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+		attempts := 0
+		watcher := NewWorkspaceDropWatcher(DropWatcherOptions{
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+			OnBatch: func(_ context.Context, _ DropBatchEvent) error {
+				mu.Lock()
+				attempts++
+				cur := attempts
+				mu.Unlock()
+				if cur == 1 {
+					return errors.New("transient daemon bridge error")
+				}
+				return nil
+			},
+		})
+		if err := watcher.Register(DropTarget{AgentID: "agent_retry", WorkspaceDir: wsDir}); err != nil {
+			t.Fatal(err)
+		}
+
+		advanceAndScan := func(d time.Duration) {
+			mu.Lock()
+			now = now.Add(d)
+			mu.Unlock()
+			watcher.ScanOnce(context.Background())
+		}
+
+		// First cycle: observe -> stable -> debounce -> dispatch fails on attempt 1.
+		watcher.ScanOnce(context.Background())
+		advanceAndScan(1 * time.Second)
+		advanceAndScan(3 * time.Second)
+		if attempts != 1 {
+			t.Fatalf("attempts=%d, want 1", attempts)
+		}
+		processed, _, lastAt := watcher.Stats("agent_retry")
+		if processed != 0 || !lastAt.IsZero() {
+			t.Fatalf("failed dispatch mutated stats: processed=%d lastAt=%v", processed, lastAt)
+		}
+		if _, err := os.Stat(filepath.Join(inboxDir, "retry-me.txt")); err != nil {
+			t.Fatalf("file should remain in Inbox after failed dispatch: %v", err)
+		}
+
+		// Second cycle: re-observe -> stable -> debounce -> attempt 2 succeeds.
+		advanceAndScan(1 * time.Second)
+		advanceAndScan(1 * time.Second)
+		advanceAndScan(3 * time.Second)
+		if attempts != 2 {
+			t.Fatalf("attempts=%d, want 2 (retry after failure)", attempts)
+		}
+		processed, _, lastAt = watcher.Stats("agent_retry")
+		if processed != 1 || lastAt.IsZero() {
+			t.Fatalf("successful retry did not update stats: processed=%d lastAt=%v", processed, lastAt)
+		}
+		if _, err := os.Stat(filepath.Join(inboxDir, DropProcessedDirName, "retry-me.txt")); err != nil {
+			t.Fatalf("expected file moved to _processed after retry success: %v", err)
+		}
+	})
+
+	t.Run("move_to_processed=false short-circuits unchanged files with zero re-hashing", func(t *testing.T) {
+		wsDir := t.TempDir()
+		rules := DefaultDropRules()
+		rules.Enabled = true
+		rules.MoveToProcessed = false
+		if _, err := EnsureDropInboxScaffold(wsDir, rules); err != nil {
+			t.Fatal(err)
+		}
+		inboxDir := filepath.Join(wsDir, DropInboxDirName)
+		if err := os.WriteFile(filepath.Join(inboxDir, "stay.txt"), []byte("static-payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		now := time.Date(2026, 12, 25, 17, 0, 0, 0, time.UTC)
+		var batches []DropBatchEvent
+		watcher := NewWorkspaceDropWatcher(DropWatcherOptions{
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+			OnBatch: func(_ context.Context, batch DropBatchEvent) error {
+				mu.Lock()
+				batches = append(batches, batch)
+				mu.Unlock()
+				return nil
+			},
+		})
+		if err := watcher.Register(DropTarget{AgentID: "agent_keep", WorkspaceDir: wsDir}); err != nil {
+			t.Fatal(err)
+		}
+
+		advanceAndScan := func(d time.Duration) {
+			mu.Lock()
+			now = now.Add(d)
+			mu.Unlock()
+			watcher.ScanOnce(context.Background())
+		}
+
+		watcher.ScanOnce(context.Background())
+		advanceAndScan(1 * time.Second)
+		advanceAndScan(3 * time.Second)
+		if len(batches) != 1 || watcher.hashCount.Load() != 1 {
+			t.Fatalf("after first dispatch: batches=%d hashes=%d, want 1/1", len(batches), watcher.hashCount.Load())
+		}
+
+		// Run 10 subsequent scan cycles with stay.txt remaining in Inbox/.
+		// Zero re-hashing must occur.
+		for range 10 {
+			advanceAndScan(4 * time.Second)
+		}
+		if len(batches) != 1 || watcher.hashCount.Load() != 1 {
+			t.Fatalf("unchanged kept file triggered re-hash or re-dispatch: batches=%d hashes=%d", len(batches), watcher.hashCount.Load())
+		}
+
+		// Dropping a new file dispatches cleanly in one debounce window without
+		// re-hashing stay.txt.
+		if err := os.WriteFile(filepath.Join(inboxDir, "second.txt"), []byte("new-payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		advanceAndScan(1 * time.Second)
+		advanceAndScan(1 * time.Second)
+		advanceAndScan(3 * time.Second)
+		if len(batches) != 2 || len(batches[1].Files) != 1 || batches[1].Files[0].Name != "second.txt" {
+			t.Fatalf("unexpected second batch: %+v", batches)
+		}
+		if watcher.hashCount.Load() != 2 {
+			t.Fatalf("expected exactly 2 total hashes (stay.txt + second.txt), got %d", watcher.hashCount.Load())
+		}
+	})
 }
