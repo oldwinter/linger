@@ -23,6 +23,7 @@ import {
   updateCuaHumanTakeoverPrefs,
   useCuaHumanTakeoverPrefs,
 } from "./cua-human-takeover-store";
+import { CuaTakeoverHintsSettingsCard } from "./cua-takeover-hints-settings-card";
 
 export type CuaHumanTakeoverHostAvailability =
   | "local"
@@ -253,6 +254,8 @@ export function CuaHumanTakeoverSettingsSection({
             />
             <span>{t(m.privacyNote)}</span>
           </div>
+
+          <CuaTakeoverHintsSettingsCard interactive={interactive} />
 
           {saveError ? (
             <p
