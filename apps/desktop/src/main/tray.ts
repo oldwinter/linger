@@ -79,6 +79,7 @@ import {
   SETTINGS_NAVIGATE_PATH,
   TERMINAL_WORKSPACE_NAVIGATE_PATH,
   TRAY_MENU_SF_SYMBOLS,
+  formatTrayMemorySize,
   resolveTrayCounts,
   trayMenu,
   trayTitle,
@@ -127,6 +128,8 @@ export interface DesktopTrayHost {
 
 const BUSY_FRAME_MS = 400;
 const MENU_SHOW_STALE_MS = 3_000;
+const RESOURCE_HEALTH_POLL_INTERVAL_MS = 15_000;
+const RESOURCE_HEALTH_CACHE_MAX_AGE_MS = 5_000;
 
 const ARTWORK: Record<number, TrayArtwork> = {
   1: { mark: Buffer.from(mark16), tile: Buffer.from(tile16) },
@@ -210,6 +213,9 @@ export class TrayModule implements Module, DesktopTrayHost {
   #started = false;
   #frame = 0;
   #animation: NodeJS.Timeout | undefined;
+  #resourceHealthTimer: NodeJS.Timeout | undefined;
+  #menuOpen = false;
+  #pendingMenuRefresh = false;
   readonly #icons = new Map<string, NativeImage>();
   readonly #menuIcons = new Map<string, NativeImage | null>();
   readonly #lostTrays = new WeakSet<Tray>();
@@ -232,6 +238,14 @@ export class TrayModule implements Module, DesktopTrayHost {
 
   setResourceManager(bridge: ResourceManagerBridge): void {
     this.#resourceManager = bridge;
+    if (this.#started) {
+      this.#startResourceHealthPolling();
+      if (!bridge.getCachedHealth()) {
+        void bridge
+          .getHealth({ maxAgeMs: RESOURCE_HEALTH_CACHE_MAX_AGE_MS })
+          .catch(() => undefined);
+      }
+    }
   }
 
   setUnifiedGateway(bridge: UnifiedGatewayBridge): void {
@@ -245,6 +259,8 @@ export class TrayModule implements Module, DesktopTrayHost {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#started = false;
+    this.#menuOpen = false;
+    this.#pendingMenuRefresh = false;
     this.#lastTitle = undefined;
     this.#lastToolTip = undefined;
     this.#lastIconKey = undefined;
@@ -332,13 +348,40 @@ export class TrayModule implements Module, DesktopTrayHost {
         }
       },
     );
+    this.#startResourceHealthPolling();
     this.#refresh();
+  }
+
+  #startResourceHealthPolling(): void {
+    if (!this.#resourceManager || this.#resourceHealthTimer) return;
+    if (!this.#resourceManager.getCachedHealth()) {
+      void this.#resourceManager
+        .getHealth({ maxAgeMs: RESOURCE_HEALTH_CACHE_MAX_AGE_MS })
+        .catch(() => undefined);
+    }
+    this.#resourceHealthTimer = setInterval(() => {
+      if (!this.#started) return;
+      void this.#resourceManager
+        ?.getHealth({ maxAgeMs: RESOURCE_HEALTH_CACHE_MAX_AGE_MS })
+        .catch(() => undefined);
+    }, RESOURCE_HEALTH_POLL_INTERVAL_MS);
+    this.#resourceHealthTimer.unref?.();
+  }
+
+  #stopResourceHealthPolling(): void {
+    if (this.#resourceHealthTimer) {
+      clearInterval(this.#resourceHealthTimer);
+      this.#resourceHealthTimer = undefined;
+    }
   }
 
   async stop(): Promise<void> {
     this.#started = false;
+    this.#menuOpen = false;
+    this.#pendingMenuRefresh = false;
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#stopAnimation();
+    this.#stopResourceHealthPolling();
     this.#interfaceMode = null;
     this.#lastTitle = undefined;
     this.#lastToolTip = undefined;
@@ -792,6 +835,10 @@ export class TrayModule implements Module, DesktopTrayHost {
   #applyContextMenu(precomputedUpdate?: TrayUpdateState): void {
     const tray = this.#activeTray();
     if (!tray) return;
+    if (this.#menuOpen) {
+      this.#pendingMenuRefresh = true;
+      return;
+    }
     const items = this.#menuItems(precomputedUpdate);
     const signature = JSON.stringify(items);
     if (signature === this.#lastMenuSignature) return;
@@ -799,14 +846,27 @@ export class TrayModule implements Module, DesktopTrayHost {
     const menu = Menu.buildFromTemplate(items.map((item) => this.#item(item)));
     if (typeof menu?.on === "function") {
       menu.on("menu-will-show", () => {
+        this.#menuOpen = true;
         if (this.#appMode() === "gateway") {
           void this.#refreshGatewayStatus().then(() => this.#refresh());
+          void this.#resourceManager
+            ?.getHealth({ maxAgeMs: RESOURCE_HEALTH_CACHE_MAX_AGE_MS })
+            .catch(() => undefined);
           return;
         }
         void this.#optional<PocketHandoffModule>("PocketHandoff")
           ?.refreshIfStale?.(MENU_SHOW_STALE_MS)
           .catch(() => undefined);
-        void this.#resourceManager?.getHealth().catch(() => undefined);
+        void this.#resourceManager
+          ?.getHealth({ maxAgeMs: RESOURCE_HEALTH_CACHE_MAX_AGE_MS })
+          .catch(() => undefined);
+      });
+      menu.on("menu-will-close", () => {
+        this.#menuOpen = false;
+        if (this.#pendingMenuRefresh) {
+          this.#pendingMenuRefresh = false;
+          this.#refresh();
+        }
       });
     }
     tray.setContextMenu(menu);
@@ -854,6 +914,7 @@ export class TrayModule implements Module, DesktopTrayHost {
         : item.checked !== undefined
           ? { type: "checkbox" as const, checked: item.checked }
           : {}),
+      ...(item.disabled ? { enabled: false } : {}),
       click: () => this.#run(item),
     };
   }
@@ -1023,6 +1084,51 @@ export class TrayModule implements Module, DesktopTrayHost {
     }
   }
 
+  async #runResourceRelief(): Promise<void> {
+    const manager = this.#resourceManager;
+    if (!manager) return;
+    try {
+      const result = await manager.runAction({ action: "one_click_relief" });
+      if (result.ok) {
+        const reclaimedBytes =
+          typeof result.reclaimedBytesEstimate === "number" &&
+          Number.isFinite(result.reclaimedBytesEstimate) &&
+          result.reclaimedBytesEstimate > 0
+            ? result.reclaimedBytesEstimate
+            : 0;
+        if (reclaimedBytes > 0) {
+          this.#notify(
+            this.#t(trayMessages.resourcesReliefDoneTitle),
+            this.#t(trayMessages.resourcesReliefDoneBody, {
+              size: formatTrayMemorySize(reclaimedBytes),
+            }),
+          );
+        } else {
+          this.#notify(
+            this.#t(trayMessages.resourcesReliefDoneTitle),
+            this.#t(trayMessages.resourcesReliefCleanBody),
+          );
+        }
+      } else {
+        this.#notify(
+          this.#t(trayMessages.resourcesReliefFailedTitle),
+          this.#t(trayMessages.resourcesReliefFailedBody),
+        );
+      }
+    } catch (error) {
+      this.#ctx?.log.warn("tray.resource_relief_failed", {
+        error: String(error),
+      });
+      this.#notify(
+        this.#t(trayMessages.resourcesReliefFailedTitle),
+        this.#t(trayMessages.resourcesReliefFailedBody),
+      );
+    } finally {
+      await manager.getHealth().catch(() => undefined);
+      this.#refresh();
+    }
+  }
+
   #run(item: Extract<TrayMenuItem, { readonly kind: "action" }>): void {
     const ctx = this.#ctx!;
     const action: TrayAction = item.action;
@@ -1057,13 +1163,18 @@ export class TrayModule implements Module, DesktopTrayHost {
         this.#navigateMain(NETWORK_ACTIVITY_NAVIGATE_PATH);
         break;
       case "open-resource-manager":
-        this.#navigateMain(RESOURCES_NAVIGATE_PATH);
+        if (this.#appMode() === "gateway") {
+          this.#optional<WindowManagerModule>(
+            "WindowManager",
+          )?.showGatewayConsole({
+            navigate: { tab: "resources" },
+          });
+        } else {
+          this.#navigateMain(RESOURCES_NAVIGATE_PATH);
+        }
         break;
       case "run-resource-relief":
-        void this.#resourceManager
-          ?.runAction({ action: "one_click_relief" })
-          .catch(() => undefined)
-          .finally(() => this.#refresh());
+        void this.#runResourceRelief();
         break;
       case "open-local-model-checkup":
         this.#navigateMain(
@@ -1138,6 +1249,25 @@ export class TrayModule implements Module, DesktopTrayHost {
         if (powerAwake) {
           const snap = powerAwake.snapshot();
           powerAwake.setTemporaryPause(!snap.temporarilyPaused);
+        }
+        break;
+      }
+      case "set-power-awake-mode": {
+        const powerAwake =
+          this.#optional<PowerAwakeLingerxModule>("PowerAwakeGuard");
+        if (powerAwake && item.powerAwakeMode) {
+          powerAwake.updatePreferences({ mode: item.powerAwakeMode });
+        }
+        break;
+      }
+      case "toggle-power-awake-low-battery": {
+        const powerAwake =
+          this.#optional<PowerAwakeLingerxModule>("PowerAwakeGuard");
+        if (powerAwake) {
+          const snap = powerAwake.snapshot();
+          powerAwake.updatePreferences({
+            pauseOnLowBattery: !snap.pauseOnLowBattery,
+          });
         }
         break;
       }

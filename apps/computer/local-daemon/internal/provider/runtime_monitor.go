@@ -1490,7 +1490,7 @@ func hasResolvedModelLinks(models []RuntimeModel) bool {
 }
 
 func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions, attempt int, urgent bool) runtimeProbeOutcome {
-	budget := boundedAuthTimeout(options.Timeout)
+	budget := boundedAuthTimeoutForRuntime(diagnostic.Type, options.Timeout)
 	probeOpts := probeOptions{
 		runtimeHomeRoot:               options.RuntimeHomeRoot,
 		tempBase:                      options.TempBase,

@@ -15,6 +15,7 @@ import { quickNoteMessages } from "../shell/quick-note.messages.js";
 import { setupMessages } from "../shell/setup.messages.js";
 import { startupRecoveryMessages } from "../shell/startup-recovery-lingerx.messages.js";
 import { titlebarMessages } from "../shell/titlebar.messages.js";
+import { watchPipMessages } from "../shell/watch-pip-lingerx.messages.js";
 import { LANGUAGES, SOURCE_LANGUAGE, catalogFor } from "./language.js";
 
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -249,6 +250,7 @@ describe.each([
   ["point-chat-card.html", pointChatMessages],
   ["quick-note.html", quickNoteMessages],
   ["titlebar.html", titlebarMessages],
+  ["watch-pip-lingerx.html", watchPipMessages],
 ] as const)("%s", (file, messages) => {
   const page = readFileSync(path.join(SRC, "shell", file), "utf8");
   const named = [

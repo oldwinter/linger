@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -1787,60 +1788,125 @@ describe("Room shell Tenant transition", () => {
     expect(screen.getByRole("button", { name: "Account menu" })).toBeVisible();
   });
 
-  it("keeps the topbar resource health capsule in Engineering mode without rendering a full-width memory pressure banner under critical pressure", async () => {
+  it("surfaces the on-demand critical memory alert in BOTH Everyday and Engineering modes without a full-width banner, and renders zero capsules when memory is normal", async () => {
     const desktop = window as { lingerDesktop?: Record<string, unknown> };
     const GIB = 1024 ** 3;
     const MIB = 1024 ** 2;
-    desktop.lingerDesktop = {
-      platform: "darwin",
-      resources: {
-        getHealth: vi.fn(async () => ({
-          sampledAtMs: 1_765_000_000_000,
-          daemonReachable: true,
-          hostMemoryPressure: "critical",
-          hostRamTotalBytes: 24 * GIB,
-          hostRamAvailableBytes: 3.3 * GIB,
-          hostRamUsedBytes: 20.7 * GIB,
-          hostSwapUsedBytes: 4.8 * GIB,
-          hostSwapTotalBytes: 8 * GIB,
-          hostCompressedBytes: 2.2 * GIB,
-          loadAvg: [3.1, 2.7, 2.2],
-          activeOperationsCount: 1,
-          parkedResidentsCount: 1,
-          loadedModelsCount: 1,
-          knownOrphanCount: 2,
-          knownOrphanBytes: 480 * MIB,
-          reclaimableEstimateBytes: 4.5 * GIB,
-          backpressureActive: true,
-          electronMemoryBytes: 340 * MIB,
-          nativeServicesMemoryBytes: 260 * MIB,
-          totalLingerXMemoryBytes: 6.4 * GIB,
-        })),
-        getSnapshot: vi.fn(async () => null),
-        runAction: vi.fn(),
-        getPolicy: vi.fn(),
-        setPolicy: vi.fn(),
-        exportSnapshot: vi.fn(),
-      },
-    };
-    markDesktopShell();
-    try {
-      await renderAccountShell({
-        configureRuntime: (runtime) => {
-          localStorage.setItem(
-            `linger.interface.v1:${runtime.seed.identity.account.id}`,
-            '{"mode":"expert"}',
-          );
-        },
-        initialEntry: "/t/tenant-northstar/rooms",
-      });
 
-      const capsules = await screen.findAllByTestId("resource-health-capsule");
-      expect(capsules.length).toBeGreaterThan(0);
-      expect(screen.queryByTestId("memory-pressure-banner")).toBeNull();
-    } finally {
-      document.documentElement.removeAttribute("data-desktop-shell");
-      delete desktop.lingerDesktop;
+    for (const mode of ["simple", "expert"] as const) {
+      // 1. Normal host memory (17.5 / 24 GB): zero resource or power-awake capsule.
+      const normalGetHealth = vi.fn(async () => ({
+        sampledAtMs: 1_765_000_000_000,
+        daemonReachable: true,
+        hostMemoryPressure: "normal",
+        hostRamTotalBytes: 24 * GIB,
+        hostRamAvailableBytes: 6.5 * GIB,
+        hostRamUsedBytes: 17.5 * GIB,
+        hostSwapUsedBytes: 0.4 * GIB,
+        hostSwapTotalBytes: 8 * GIB,
+        hostCompressedBytes: 1.2 * GIB,
+        loadAvg: [1.5, 1.4, 1.2],
+        activeOperationsCount: 1,
+        parkedResidentsCount: 0,
+        loadedModelsCount: 1,
+        knownOrphanCount: 0,
+        knownOrphanBytes: 0,
+        reclaimableEstimateBytes: 0,
+        backpressureActive: false,
+        electronMemoryBytes: 340 * MIB,
+        nativeServicesMemoryBytes: 260 * MIB,
+        totalLingerXMemoryBytes: 1.8 * GIB,
+      }));
+      desktop.lingerDesktop = {
+        platform: "darwin",
+        resources: {
+          getHealth: normalGetHealth,
+          getSnapshot: vi.fn(async () => null),
+          runAction: vi.fn(),
+          getPolicy: vi.fn(),
+          setPolicy: vi.fn(),
+          exportSnapshot: vi.fn(),
+        },
+      };
+      markDesktopShell();
+      try {
+        await renderAccountShell({
+          configureRuntime: (runtime) => {
+            localStorage.setItem(
+              `linger.interface.v1:${runtime.seed.identity.account.id}`,
+              JSON.stringify({ mode }),
+            );
+          },
+          initialEntry: "/t/tenant-northstar/rooms",
+        });
+
+        await waitFor(() => {
+          expect(normalGetHealth).toHaveBeenCalled();
+        });
+        expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
+        expect(screen.queryByTestId("power-awake-capsule")).toBeNull();
+        cleanup();
+      } finally {
+        document.documentElement.removeAttribute("data-desktop-shell");
+        delete desktop.lingerDesktop;
+      }
+
+      // 2. Extreme critical pressure: surfaces on-demand red alert in BOTH Everyday & Engineering.
+      desktop.lingerDesktop = {
+        platform: "darwin",
+        resources: {
+          getHealth: vi.fn(async () => ({
+            sampledAtMs: 1_765_000_010_000,
+            daemonReachable: true,
+            hostMemoryPressure: "critical",
+            hostRamTotalBytes: 24 * GIB,
+            hostRamAvailableBytes: 0.9 * GIB,
+            hostRamUsedBytes: 23.1 * GIB,
+            hostSwapUsedBytes: 9.2 * GIB,
+            hostSwapTotalBytes: 12 * GIB,
+            hostCompressedBytes: 2.2 * GIB,
+            loadAvg: [3.1, 2.7, 2.2],
+            activeOperationsCount: 1,
+            parkedResidentsCount: 1,
+            loadedModelsCount: 1,
+            knownOrphanCount: 2,
+            knownOrphanBytes: 480 * MIB,
+            reclaimableEstimateBytes: 4.5 * GIB,
+            backpressureActive: true,
+            electronMemoryBytes: 340 * MIB,
+            nativeServicesMemoryBytes: 260 * MIB,
+            totalLingerXMemoryBytes: 6.4 * GIB,
+          })),
+          getSnapshot: vi.fn(async () => null),
+          runAction: vi.fn(),
+          getPolicy: vi.fn(),
+          setPolicy: vi.fn(),
+          exportSnapshot: vi.fn(),
+        },
+      };
+      markDesktopShell();
+      try {
+        await renderAccountShell({
+          configureRuntime: (runtime) => {
+            localStorage.setItem(
+              `linger.interface.v1:${runtime.seed.identity.account.id}`,
+              JSON.stringify({ mode }),
+            );
+          },
+          initialEntry: "/t/tenant-northstar/rooms",
+        });
+
+        const capsules = await screen.findAllByTestId(
+          "resource-health-capsule",
+        );
+        expect(capsules.length).toBeGreaterThan(0);
+        expect(screen.queryByTestId("memory-pressure-banner")).toBeNull();
+        expect(screen.queryByTestId("power-awake-capsule")).toBeNull();
+        cleanup();
+      } finally {
+        document.documentElement.removeAttribute("data-desktop-shell");
+        delete desktop.lingerDesktop;
+      }
     }
   });
 });

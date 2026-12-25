@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/sqlitedb"
 )
 
@@ -206,9 +207,10 @@ type ViewStore struct {
 	mu         sync.Mutex
 	closed     bool
 	// ensureMu serializes Ensure per Context, so one fetch serves concurrent
-	// Operations of that Context.
-	ensureMu    sync.Mutex
-	ensureLocks map[string]*sync.Mutex
+	// Operations of that Context, and tracks in-flight keys for hygiene.
+	ensureMu       sync.Mutex
+	ensureLocks    map[string]*sync.Mutex
+	inFlightEnsure map[string]int
 	// verifiedMu guards the verified-file cache and its read counter. Downloads
 	// run without mu, so digest checks can run concurrently for different keys.
 	verifiedMu                  sync.Mutex
@@ -662,8 +664,15 @@ func openViewStore(path, root string, client *http.Client, warm downloadWarmSett
 	store := &ViewStore{
 		db: db, path: path, root: root, httpClient: client, logger: slog.Default(), now: time.Now,
 		ensureLocks:             make(map[string]*sync.Mutex),
+		inFlightEnsure:          make(map[string]int),
 		verifiedProjectionFiles: make(map[string]verifiedProjectionFile), connected: time.Now(),
 		skills: skillPackageCache{root: skillPackages, locks: make(map[string]*sync.Mutex)},
+	}
+	if _, sweepErr := sweepContextViewsStartup(db, root, store.logger); sweepErr != nil {
+		store.logger.Warn("runner.context_view.startup_sweep_failed", "error", sweepErr)
+	}
+	if _, hygieneErr := store.RunSharedTaskHygiene(context.Background(), SharedTaskHygieneOptions{AllowVacuum: true}); hygieneErr != nil {
+		store.logger.Warn("runner.shared_task.startup_hygiene_failed", "error", hygieneErr)
 	}
 	store.startDownloadWarmer(warm)
 	return store, nil
@@ -834,6 +843,8 @@ func (s *ViewStore) Ensure(ctx context.Context, request ViewRequest, source Cont
 	lock := s.ensureLock(request.ExecutionContextKey)
 	lock.Lock()
 	defer lock.Unlock()
+	s.markEnsureInFlight(request.ExecutionContextKey, 1)
+	defer s.markEnsureInFlight(request.ExecutionContextKey, -1)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -990,6 +1001,20 @@ func (s *ViewStore) ensureLock(key string) *sync.Mutex {
 	return lock
 }
 
+func (s *ViewStore) markEnsureInFlight(key string, delta int) {
+	s.ensureMu.Lock()
+	defer s.ensureMu.Unlock()
+	if s.inFlightEnsure == nil {
+		s.inFlightEnsure = make(map[string]int)
+	}
+	next := s.inFlightEnsure[key] + delta
+	if next <= 0 {
+		delete(s.inFlightEnsure, key)
+	} else {
+		s.inFlightEnsure[key] = next
+	}
+}
+
 type manifestDocument struct {
 	Version             int              `json:"version"`
 	ExecutionContextKey string           `json:"execution_context_key"`
@@ -1073,6 +1098,7 @@ func (s *ViewStore) get(ctx context.Context, contentURL, resource string, limit 
 
 func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, timing contextApplyTiming) (result ViewRecord, resultErr error) {
 	stagedPath := ""
+	var stagedLease *os.File
 	cleanupPending := false
 	timingActive := false
 	var admitStartedAt time.Time
@@ -1082,8 +1108,13 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 		}
 		if cleanupPending {
 			startedAt := time.Now()
+			privatefs.ReleaseLock(stagedLease)
+			stagedLease = nil
 			_ = removeGeneration(stagedPath)
 			timing.cleanup = time.Since(startedAt)
+		} else if stagedLease != nil {
+			privatefs.ReleaseLock(stagedLease)
+			stagedLease = nil
 		}
 		if timingActive {
 			s.logApplyTiming(view, timing, resultErr == nil)
@@ -1141,7 +1172,7 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	// The per-Context Ensure lock keeps this Context's row unchanged meanwhile.
 	s.mu.Unlock()
 	materializeStartedAt := time.Now()
-	materializedPath, materialized, err := s.materialize(ctx, view, projectionPrevious, contentURL)
+	materializedPath, lease, materialized, err := s.materialize(ctx, view, projectionPrevious, contentURL)
 	timing.materialize = time.Since(materializeStartedAt)
 	timing.downloadWall = materialized.downloadWall
 	timing.fileCount = materialized.fileCount
@@ -1151,6 +1182,7 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	timing.localCopyFileCount = materialized.localCopyFileCount
 	if err == nil {
 		stagedPath = materializedPath
+		stagedLease = lease
 		cleanupPending = true
 	}
 	// If an already-bound visible workspace was externally deleted alongside the
@@ -1582,12 +1614,15 @@ func checkRealDirectoryPath(root *os.Root, relative string) (missingErr error, e
 	return nil, nil
 }
 
-// ForgetAgent stops the shared Task discovery of a removed Agent's Views. Its
-// workspaces stay; a later View of the same Agent reconciles them.
+// ForgetAgent stops the shared Task discovery of a removed Agent's Views and
+// evicts its active alter_ego sibling entries so subsequent tasks do not
+// back-link into the forgotten Agent's workspaces. Its workspaces stay; a later
+// View of the same Agent reconciles them.
 func (s *ViewStore) ForgetAgent(tenantID, agentID string) {
 	s.stopMetaDiscovery(func(_ string, scope SharedTaskScope) bool {
 		return scope.TenantID == tenantID && scope.AgentID == agentID
 	})
+	s.forgetActiveAlterEgos(tenantID, agentID)
 }
 
 func (s *ViewStore) Close() error {
@@ -1602,20 +1637,26 @@ func (s *ViewStore) Close() error {
 	return s.db.Close()
 }
 
-func (s *ViewStore) materialize(ctx context.Context, view View, previous ViewRecord, contentURL string) (string, materializeTiming, error) {
+func (s *ViewStore) materialize(ctx context.Context, view View, previous ViewRecord, contentURL string) (string, *os.File, materializeTiming, error) {
 	var timing materializeTiming
 	contextDigest := sha256.Sum256([]byte(view.ExecutionContextKey))
 	contextRoot := filepath.Join(s.root, hex.EncodeToString(contextDigest[:16]))
 	if err := os.MkdirAll(contextRoot, 0o700); err != nil {
-		return "", timing, err
+		return "", nil, timing, err
 	}
 	temporary, err := os.MkdirTemp(contextRoot, ".generation-*")
 	if err != nil {
-		return "", timing, err
+		return "", nil, timing, err
+	}
+	lease, err := acquireGenerationLease(temporary)
+	if err != nil {
+		_ = os.RemoveAll(temporary)
+		return "", nil, timing, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
+			privatefs.ReleaseLock(lease)
 			_ = os.RemoveAll(temporary)
 		}
 	}()
@@ -1624,19 +1665,19 @@ func (s *ViewStore) materialize(ctx context.Context, view View, previous ViewRec
 	for _, mapping := range view.Mappings {
 		mappingRoot, err := safeJoin(temporary, mapping.TargetPath)
 		if err != nil {
-			return "", timing, err
+			return "", nil, timing, err
 		}
 		if err := os.MkdirAll(mappingRoot, 0o700); err != nil {
-			return "", timing, err
+			return "", nil, timing, err
 		}
 		for _, input := range mapping.Files {
 			target, err := safeJoin(mappingRoot, input.RelativePath)
 			if err != nil {
-				return "", timing, err
+				return "", nil, timing, err
 			}
 			if digest, duplicate := seen[target]; duplicate {
 				if digest != input.SHA256 {
-					return "", timing, errors.New("Context View maps multiple files to one path")
+					return "", nil, timing, errors.New("Context View maps multiple files to one path")
 				}
 				continue
 			}
@@ -1671,10 +1712,10 @@ func (s *ViewStore) materialize(ctx context.Context, view View, previous ViewRec
 	}
 	timing.downloadFileCount = len(downloads) - timing.localCopyFileCount
 	if downloadErr != nil {
-		return "", timing, downloadErr
+		return "", nil, timing, downloadErr
 	}
 	committed = true
-	return temporary, timing, nil
+	return temporary, lease, timing, nil
 }
 
 // downloadAll fills every job's target. A job satisfied by a verified local copy

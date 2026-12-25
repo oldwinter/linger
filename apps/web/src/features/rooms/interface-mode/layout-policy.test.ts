@@ -55,7 +55,6 @@ describe("interface layout policy", () => {
     expect(policy.showVoiceDiagnostics).toBe(false);
     expect(policy.showSystemEngineeringTabs).toBe(false);
     expect(policy.showComposerTerminalAction).toBe(false);
-    expect(policy.showTopbarResourceCapsule).toBe(false);
     expect(policy.showIdleComposerNetworkPill).toBe(false);
     expect(policy.contextGaugeThresholdPercent).toBe(75);
     expect(policy.defaultNaturalReading).toBe(true);
@@ -98,7 +97,6 @@ describe("interface layout policy", () => {
     expect(policy.showVoiceDiagnostics).toBe(true);
     expect(policy.showSystemEngineeringTabs).toBe(true);
     expect(policy.showComposerTerminalAction).toBe(true);
-    expect(policy.showTopbarResourceCapsule).toBe(true);
     expect(policy.showIdleComposerNetworkPill).toBe(true);
     expect(policy.contextGaugeThresholdPercent).toBe(60);
     expect(policy.defaultNaturalReading).toBe(false);

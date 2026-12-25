@@ -1,5 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
+import {
+  advanceCriticalMemoryAlert,
+  createInitialCriticalMemoryAlertState,
+  snoozeCriticalMemoryAlert,
+  type CriticalMemoryAlertState,
+} from "./critical-memory-alert-state";
 import {
   DEFAULT_RESOURCE_POLICY,
   getDesktopResourcesApi,
@@ -20,11 +32,30 @@ function isDocumentVisible(): boolean {
   return document.visibilityState !== "hidden";
 }
 
+interface SharedHealthView {
+  readonly health: ResourceHealth | null;
+  readonly loaded: boolean;
+  readonly alertState: CriticalMemoryAlertState;
+  readonly alertNowMs: number;
+}
+
+const INITIAL_CRITICAL_ALERT_STATE = createInitialCriticalMemoryAlertState();
+const DISABLED_HEALTH_VIEW: SharedHealthView = {
+  health: null,
+  loaded: true,
+  alertState: INITIAL_CRITICAL_ALERT_STATE,
+  alertNowMs: 0,
+};
+
 interface SharedHealthChannel {
   health: ResourceHealth | null;
   loaded: boolean;
+  alertState: CriticalMemoryAlertState;
+  alertNowMs: number;
+  view: SharedHealthView;
   inFlight: Promise<ResourceHealth | null> | null;
   timer: number | null;
+  snoozeTimer: number | null;
   visibilityHandler: (() => void) | null;
   readonly subscribers: Set<() => void>;
 }
@@ -39,11 +70,21 @@ function getSharedHealthChannel(
 ): SharedHealthChannel {
   let channel = sharedHealthChannels.get(api);
   if (!channel) {
+    const initialAlertState = createInitialCriticalMemoryAlertState();
     channel = {
       health: null,
       loaded: false,
+      alertState: initialAlertState,
+      alertNowMs: 0,
+      view: {
+        health: null,
+        loaded: false,
+        alertState: initialAlertState,
+        alertNowMs: 0,
+      },
       inFlight: null,
       timer: null,
+      snoozeTimer: null,
       visibilityHandler: null,
       subscribers: new Set(),
     };
@@ -52,10 +93,57 @@ function getSharedHealthChannel(
   return channel;
 }
 
+function updateChannelView(channel: SharedHealthChannel): void {
+  channel.view = {
+    health: channel.health,
+    loaded: channel.loaded,
+    alertState: channel.alertState,
+    alertNowMs: channel.alertNowMs,
+  };
+}
+
 function notifyHealthSubscribers(channel: SharedHealthChannel): void {
+  updateChannelView(channel);
   for (const listener of channel.subscribers) {
     listener();
   }
+}
+
+function clearSnoozeTimer(channel: SharedHealthChannel): void {
+  if (channel.snoozeTimer !== null) {
+    window.clearTimeout(channel.snoozeTimer);
+    channel.snoozeTimer = null;
+  }
+}
+
+function syncSnoozeTimer(channel: SharedHealthChannel, nowMs: number): void {
+  clearSnoozeTimer(channel);
+  const until = channel.alertState.snoozedUntilMs;
+  if (until === null || typeof window === "undefined") return;
+  if (nowMs >= until) {
+    channel.alertState = {
+      ...channel.alertState,
+      snoozedUntilMs: null,
+    };
+    channel.alertNowMs = nowMs;
+    return;
+  }
+  const delay = Math.max(0, until - nowMs);
+  channel.snoozeTimer = window.setTimeout(() => {
+    channel.snoozeTimer = null;
+    const now = Date.now();
+    channel.alertNowMs = now;
+    if (
+      channel.alertState.snoozedUntilMs !== null &&
+      now >= channel.alertState.snoozedUntilMs
+    ) {
+      channel.alertState = {
+        ...channel.alertState,
+        snoozedUntilMs: null,
+      };
+      notifyHealthSubscribers(channel);
+    }
+  }, delay);
 }
 
 function fetchSharedHealth(
@@ -72,7 +160,15 @@ function fetchSharedHealth(
   const promise = api
     .getHealth()
     .then((next) => {
+      const nowMs = Date.now();
       channel.health = next;
+      channel.alertNowMs = nowMs;
+      channel.alertState = advanceCriticalMemoryAlert(
+        channel.alertState,
+        next,
+        nowMs,
+      );
+      syncSnoozeTimer(channel, nowMs);
       channel.loaded = true;
       notifyHealthSubscribers(channel);
       return next;
@@ -93,6 +189,12 @@ function startSharedHealthChannel(
   api: WebDesktopResourcesApi,
   channel: SharedHealthChannel,
 ): void {
+  const nowMs = Date.now();
+  const prevSnoozed = channel.alertState.snoozedUntilMs;
+  syncSnoozeTimer(channel, nowMs);
+  if (prevSnoozed !== channel.alertState.snoozedUntilMs) {
+    notifyHealthSubscribers(channel);
+  }
   if (channel.timer !== null) return;
   void fetchSharedHealth(api, channel, false);
   channel.timer = window.setInterval(() => {
@@ -112,11 +214,14 @@ function stopSharedHealthChannel(channel: SharedHealthChannel): void {
     window.clearInterval(channel.timer);
     channel.timer = null;
   }
+  clearSnoozeTimer(channel);
   if (channel.visibilityHandler) {
     document.removeEventListener("visibilitychange", channel.visibilityHandler);
     channel.visibilityHandler = null;
   }
 }
+
+const noopSubscribe = () => () => undefined;
 
 export function useResourceHealth(options?: {
   readonly client?: WebDesktopResourcesApi;
@@ -124,52 +229,70 @@ export function useResourceHealth(options?: {
 }) {
   const api = options?.client ?? getDesktopResourcesApi();
   const enabled = (options?.enabled ?? true) && Boolean(api);
-  const initialChannel = api ? getSharedHealthChannel(api) : null;
-  const [health, setHealth] = useState<ResourceHealth | null>(
-    () => initialChannel?.health ?? null,
+  const channel = enabled && api ? getSharedHealthChannel(api) : null;
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!channel) return noopSubscribe();
+      channel.subscribers.add(onStoreChange);
+      return () => {
+        channel.subscribers.delete(onStoreChange);
+      };
+    },
+    [channel],
   );
-  const [loading, setLoading] = useState<boolean>(
-    () => enabled && !(initialChannel?.loaded ?? false),
+
+  const getSnapshot = useCallback(
+    () => (channel ? channel.view : DISABLED_HEALTH_VIEW),
+    [channel],
+  );
+
+  const view = useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    () => DISABLED_HEALTH_VIEW,
   );
 
   const refresh = useCallback(async () => {
     if (!api) return null;
-    const channel = getSharedHealthChannel(api);
-    const next = await fetchSharedHealth(api, channel, true);
-    setHealth(channel.health);
-    setLoading(false);
-    return next;
+    const targetChannel = getSharedHealthChannel(api);
+    return fetchSharedHealth(api, targetChannel, true);
+  }, [api]);
+
+  const snoozeCriticalAlert = useCallback(() => {
+    if (!api) return;
+    const targetChannel = getSharedHealthChannel(api);
+    const nowMs = Date.now();
+    targetChannel.alertNowMs = nowMs;
+    targetChannel.alertState = snoozeCriticalMemoryAlert(
+      targetChannel.alertState,
+      nowMs,
+    );
+    syncSnoozeTimer(targetChannel, nowMs);
+    notifyHealthSubscribers(targetChannel);
   }, [api]);
 
   useEffect(() => {
-    if (!enabled || !api) {
-      setLoading(false);
+    if (!enabled || !api || !channel) {
       return;
     }
-    const channel = getSharedHealthChannel(api);
-    const sync = () => {
-      setHealth(channel.health);
-      if (channel.loaded) {
-        setLoading(false);
-      }
-    };
-    channel.subscribers.add(sync);
-    sync();
     startSharedHealthChannel(api, channel);
 
     return () => {
-      channel.subscribers.delete(sync);
       if (channel.subscribers.size === 0) {
         stopSharedHealthChannel(channel);
       }
     };
-  }, [api, enabled]);
+  }, [api, channel, enabled]);
 
   return {
     available: Boolean(api),
-    health,
-    loading,
+    alertNowMs: view.alertNowMs,
+    alertState: view.alertState,
+    health: view.health,
+    loading: enabled && !view.loaded,
     refresh,
+    snoozeCriticalAlert,
   };
 }
 

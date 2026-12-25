@@ -22,7 +22,6 @@ import {
 import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
-import { DesktopPowerAwakeIndicator } from "./desktop-power-awake-indicator";
 import { DesktopPowerAwakeSettings } from "./desktop-power-awake-settings";
 import { DesktopPowerAwakeSync } from "./desktop-power-awake-sync";
 
@@ -286,117 +285,6 @@ describe("DesktopPowerAwakeSettings", () => {
     expect(screen.getByTestId("power-awake-mode-hint")).toHaveTextContent(
       /Follow your computer's standard sleep settings at all times/i,
     );
-  });
-});
-
-describe("DesktopPowerAwakeIndicator", () => {
-  it("P2-7: stays completely hidden in pure Web browsers, idle, off, paused_manual, and paused_low_battery", async () => {
-    const { container: webContainer } = render(
-      <MemoryRouter>
-        <DesktopPowerAwakeIndicator tenantId="tenant-1" />
-      </MemoryRouter>,
-    );
-    expect(webContainer).toBeEmptyDOMElement();
-
-    const mock = installDesktopPowerAwake(
-      makeState({ effectiveState: "idle", blocking: false }),
-    );
-    const { container } = render(
-      <MemoryRouter>
-        <DesktopPowerAwakeIndicator tenantId="tenant-1" />
-      </MemoryRouter>,
-    );
-    await waitFor(() => expect(mock.bridge.getState).toHaveBeenCalled());
-    expect(container).toBeEmptyDOMElement();
-
-    for (const hiddenState of [
-      makeState({ mode: "off", effectiveState: "off", blocking: false }),
-      makeState({
-        effectiveState: "paused_manual",
-        blocking: false,
-        activeRunCount: 1,
-        temporarilyPaused: true,
-      }),
-      makeState({
-        effectiveState: "paused_low_battery",
-        blocking: false,
-        activeRunCount: 1,
-        battery: { supported: true, onBattery: true, percent: 15, isLow: true },
-      }),
-    ]) {
-      act(() => mock.push(hiddenState));
-      expect(container).toBeEmptyDOMElement();
-    }
-  });
-
-  it("P2-6, P2-7, P2-8: shows quiet zero-pulse capsule when blocking, links directly to settings/general#power-awake, hides on pause, stops intercepting Escape once hidden, and does not auto-reopen on next run", async () => {
-    const mock = installDesktopPowerAwake(
-      makeState({
-        effectiveState: "blocking",
-        blocking: true,
-        blockingMode: "prevent-app-suspension",
-        activeRunCount: 2,
-      }),
-    );
-
-    const { container } = render(
-      <MemoryRouter>
-        <DesktopPowerAwakeIndicator tenantId="tenant-1" />
-      </MemoryRouter>,
-    );
-
-    const pill = await screen.findByTestId("power-awake-capsule");
-    expect(pill).toHaveTextContent("Running · Awake");
-    // Strictly zero pulse/ping/bounce animations!
-    expect(container.innerHTML).not.toMatch(
-      /animate-pulse|animate-ping|animate-bounce/,
-    );
-
-    // Click to open popover -> link targets /t/tenant-1/settings/general#power-awake directly.
-    fireEvent.click(screen.getByTestId("power-awake-status-trigger"));
-    expect(screen.getByTestId("power-awake-popover")).toBeInTheDocument();
-    expect(
-      screen.getByTestId("power-awake-popover-settings-link"),
-    ).toHaveAttribute("href", "/t/tenant-1/settings/general#power-awake");
-
-    // P2-8: Transition to idle while popover is open -> capsule hides AND Escape is NOT intercepted!
-    act(() =>
-      mock.push(
-        makeState({
-          effectiveState: "idle",
-          blocking: false,
-          activeRunCount: 0,
-        }),
-      ),
-    );
-    expect(screen.queryByTestId("power-awake-capsule")).toBeNull();
-    const docEscapeSpy = vi.fn();
-    document.addEventListener("keydown", docEscapeSpy);
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    document.removeEventListener("keydown", docEscapeSpy);
-    expect(docEscapeSpy).toHaveBeenCalledTimes(1);
-
-    // P2-8: Re-entering blocking state MUST NOT auto-reopen the popover!
-    act(() =>
-      mock.push(
-        makeState({
-          effectiveState: "blocking",
-          blocking: true,
-          blockingMode: "prevent-app-suspension",
-          activeRunCount: 1,
-        }),
-      ),
-    );
-    expect(screen.getByTestId("power-awake-capsule")).toBeInTheDocument();
-    expect(screen.queryByTestId("power-awake-popover")).toBeNull();
-
-    // P2-7: Clicking temporary pause from popover calls bridge and hides the capsule completely.
-    fireEvent.click(screen.getByTestId("power-awake-status-trigger"));
-    fireEvent.click(screen.getByTestId("power-awake-popover-toggle-pause"));
-    await waitFor(() =>
-      expect(mock.setTemporaryPause).toHaveBeenCalledWith(true),
-    );
-    expect(screen.queryByTestId("power-awake-capsule")).toBeNull();
   });
 });
 
