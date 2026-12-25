@@ -160,6 +160,7 @@ describe("Alma A3 composer prompt optimization", () => {
     expect(optimizeButton).toHaveAttribute("aria-label", "Refine wording");
     expect(optimizeButton).not.toHaveAttribute("data-voice-risk");
     expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
 
     fireEvent.click(optimizeButton);
 
@@ -168,6 +169,9 @@ describe("Alma A3 composer prompt optimization", () => {
         "@Reviewer /review Please check @DesignSpec.md and fix the timeout in `auth.ts`.",
       );
     });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Wording refined. Click Undo polish to restore the original.",
+    );
     expect(requests).toEqual([
       { mode: "chat", prompt: initialDraft, room_id: "room-1" },
     ]);

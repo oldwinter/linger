@@ -92,7 +92,11 @@ export function PromptOptimizeControls({
         )}
       </button>
 
-      <span aria-live="polite" className="sr-only" role="status">
+      <span
+        aria-live="polite"
+        className="sr-only"
+        role={liveAnnouncement ? "status" : undefined}
+      >
         {liveAnnouncement}
       </span>
     </div>
