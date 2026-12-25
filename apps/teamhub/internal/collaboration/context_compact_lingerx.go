@@ -10,8 +10,8 @@ import (
 // RoomCompactionTarget is resolved entirely from current membership and
 // placement. Never accept Computer IDs or execution context keys from a client.
 type RoomCompactionTarget struct {
-	AgentID, Runtime, TenantID, SponsorID, ComputerID, Model string
-	Window                                                   int64
+	RoomID, AgentID, Runtime, TenantID, SponsorID, ComputerID, Model string
+	Window                                                           int64
 }
 
 // RoomCompactionTarget resolves the runtime shown in the room gauge only for
@@ -21,6 +21,13 @@ func (s *Service) RoomCompactionTarget(ctx context.Context, accountID, roomID, a
 	room, err := s.AuthorizedRoom(ctx, accountID, roomID)
 	if err != nil {
 		return target, err
+	}
+	archivedAt, err := s.queries.GetEffectiveRoomArchivedAt(ctx, room.ID)
+	if err != nil {
+		return target, err
+	}
+	if archivedAt.Valid {
+		return target, ErrRoomArchived
 	}
 	human, err := s.queries.GetHumanActor(ctx, store.GetHumanActorParams{TenantID: room.TenantID, AccountID: textValue(accountID)})
 	if err != nil {
@@ -43,7 +50,10 @@ func (s *Service) RoomCompactionTarget(ctx context.Context, accountID, roomID, a
 		if entry.AgentActorId != actorID || entry.RuntimeType == nil || string(*entry.RuntimeType) != reg.LocalRuntimeType.String {
 			continue
 		}
-		target = RoomCompactionTarget{AgentID: reg.AgentManagementID.String, Runtime: string(*entry.RuntimeType), TenantID: room.TenantID, SponsorID: human.ID, ComputerID: reg.ComputerID.String}
+		if entry.CanManageCompaction == nil || !*entry.CanManageCompaction {
+			return target, pgx.ErrNoRows
+		}
+		target = RoomCompactionTarget{RoomID: compactionRoomID(room), AgentID: reg.AgentManagementID.String, Runtime: string(*entry.RuntimeType), TenantID: room.TenantID, SponsorID: human.ID, ComputerID: reg.ComputerID.String}
 		if entry.Model != nil {
 			target.Model = *entry.Model
 		}
@@ -53,4 +63,12 @@ func (s *Service) RoomCompactionTarget(ctx context.Context, accountID, roomID, a
 		return target, nil
 	}
 	return target, pgx.ErrNoRows
+}
+
+// Threads share the parent meta context. Side Chats have their own membership.
+func compactionRoomID(room store.Room) string {
+	if room.ParentRoomID.Valid {
+		return room.ParentRoomID.String
+	}
+	return room.ID
 }

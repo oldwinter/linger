@@ -19,7 +19,10 @@ func (r testCompactResolver) RoomCompactionTarget(_ context.Context, account, ro
 	if account != "owner" || room != "room-a" || actor != "actor-a" {
 		return collaboration.RoomCompactionTarget{}, pgx.ErrNoRows
 	}
-	return collaboration.RoomCompactionTarget{AgentID: "agent-a", Runtime: r.runtime, Model: "model-a", Window: 32768}, nil
+	if r.runtime == "archived" {
+		return collaboration.RoomCompactionTarget{}, collaboration.ErrRoomArchived
+	}
+	return collaboration.RoomCompactionTarget{RoomID: "host-room", AgentID: "agent-a", Runtime: r.runtime, Model: "model-a", Window: 32768}, nil
 }
 
 func TestRoomContextCompact(t *testing.T) {
@@ -32,6 +35,9 @@ func TestRoomContextCompact(t *testing.T) {
 	}{
 		{"unauthorized", "other", "codex", compact, "", 404, "NOT_FOUND"},
 		{"wrong agent", "owner", "codex", strings.Replace(compact, "actor-a", "actor-b", 1), "", 404, "NOT_FOUND"},
+		{"archived compact", "owner", "archived", compact, "", 409, "ROOM_ARCHIVED"},
+		{"archived configure", "owner", "archived", configure, "", 409, "ROOM_ARCHIVED"},
+		{"suspended threshold", "owner", "codex", configure, "suspended", 200, "suspended"},
 		{"idle", "owner", "codex", compact, "compacted", 200, "compacted"},
 		{"running", "owner", "claude", compact, "busy", 200, "busy"},
 		{"stale", "owner", "pi", compact, "unavailable", 200, "unavailable"},
@@ -47,7 +53,7 @@ func TestRoomContextCompact(t *testing.T) {
 					t.Error("unexpected dispatch")
 				}
 				var b map[string]any
-				if json.NewDecoder(r.Body).Decode(&b) != nil || b["room_id"] != "room-a" || b["runtime_type"] != tt.runtime {
+				if json.NewDecoder(r.Body).Decode(&b) != nil || b["room_id"] != "host-room" || b["runtime_type"] != tt.runtime {
 					t.Error("invalid routing")
 				}
 				if tt.body == configure && (b["threshold_percent"] != float64(75) || b["context_window"] != float64(32768)) {

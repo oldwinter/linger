@@ -12310,6 +12310,7 @@ const (
 	RoomCompactEmpty       RoomContextCompactResultStatus = "nothing_to_compact"
 	RoomCompactInspected   RoomContextCompactResultStatus = "inspected"
 	RoomCompactInterrupted RoomContextCompactResultStatus = "input_arrived"
+	RoomCompactSuspended   RoomContextCompactResultStatus = "suspended"
 	RoomCompactUnavailable RoomContextCompactResultStatus = "unavailable"
 	RoomCompactUnsupported RoomContextCompactResultStatus = "unsupported"
 )
@@ -12328,6 +12329,8 @@ func (e RoomContextCompactResultStatus) Valid() bool {
 	case RoomCompactInspected:
 		return true
 	case RoomCompactInterrupted:
+		return true
+	case RoomCompactSuspended:
 		return true
 	case RoomCompactUnavailable:
 		return true
@@ -32062,9 +32065,12 @@ type RoomAgentContextTelemetry struct {
 	AgentDisplayName *string `json:"agent_display_name,omitempty"`
 
 	// Availability Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
-	Availability    RoomContextTelemetryAvailability `json:"availability"`
-	CompactionCount int64                            `json:"compaction_count"`
-	CompactionState *RoomContextCompactionState      `json:"compaction_state,omitempty"`
+	Availability RoomContextTelemetryAvailability `json:"availability"`
+
+	// CanManageCompaction The current caller sponsors this active Agent and may request context maintenance in this Room. Absent means read-only.
+	CanManageCompaction *bool                       `json:"can_manage_compaction,omitempty"`
+	CompactionCount     int64                       `json:"compaction_count"`
+	CompactionState     *RoomContextCompactionState `json:"compaction_state,omitempty"`
 
 	// CompactionThresholdTokens Soft or reserve auto-compaction trigger threshold in tokens when lower than context_window.
 	CompactionThresholdTokens *int64 `json:"compaction_threshold_tokens,omitempty"`

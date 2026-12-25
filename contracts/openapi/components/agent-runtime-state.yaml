@@ -2495,6 +2495,16 @@ components:
           minLength: 1
           maxLength: 64
           description: Optional workload classification (for example wiki, memory, compaction, or standalone).
+        compaction_trigger:
+          type: string
+          enum: [manual, auto, periodic]
+          x-enum-varnames:
+            [
+              UsageCompactionManual,
+              UsageCompactionAuto,
+              UsageCompactionPeriodic,
+            ]
+          description: Source of a standalone compaction receipt. Older senders omit this for periodic maintenance.
         compact_id:
           type: string
           minLength: 1

@@ -3116,6 +3116,11 @@ export interface components {
       room_id?: string;
       /** @description Optional workload classification (for example wiki, memory, compaction, or standalone). */
       workload_kind?: string;
+      /**
+       * @description Source of a standalone compaction receipt. Older senders omit this for periodic maintenance.
+       * @enum {string}
+       */
+      compaction_trigger?: "manual" | "auto" | "periodic";
       /** @description Optional compaction receipt identifier used to deduplicate context_compacted Room notices. */
       compact_id?: string;
     };

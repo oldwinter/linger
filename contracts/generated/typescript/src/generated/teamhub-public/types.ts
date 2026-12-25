@@ -19551,6 +19551,7 @@ export interface components {
         | "inspected"
         | "busy"
         | "unavailable"
+        | "suspended"
         | "unsupported"
         | "nothing_to_compact"
         | "input_arrived";
@@ -19665,6 +19666,8 @@ export interface components {
        * @description Resolved effective context window size in tokens; omitted when unknown.
        */
       context_window?: number;
+      /** @description The current caller sponsors this active Agent and may request context maintenance in this Room. Absent means read-only. */
+      can_manage_compaction?: boolean;
       /** @description The model threshold may be inspected on the owning Computer. */
       pi_threshold_control?: boolean;
       threshold_percent?: number;
@@ -34963,6 +34966,7 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };

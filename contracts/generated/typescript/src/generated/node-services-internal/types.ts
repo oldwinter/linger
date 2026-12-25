@@ -3679,6 +3679,7 @@ export interface components {
         | "inspected"
         | "busy"
         | "unavailable"
+        | "suspended"
         | "unsupported"
         | "nothing_to_compact"
         | "input_arrived";

@@ -648,6 +648,7 @@ components:
               inspected,
               busy,
               unavailable,
+              suspended,
               unsupported,
               nothing_to_compact,
               input_arrived,
@@ -659,6 +660,7 @@ components:
               RoomCompactInspected,
               RoomCompactBusy,
               RoomCompactUnavailable,
+              RoomCompactSuspended,
               RoomCompactUnsupported,
               RoomCompactEmpty,
               RoomCompactInterrupted,
@@ -704,6 +706,9 @@ components:
           format: int64
           minimum: 1
           description: Resolved effective context window size in tokens; omitted when unknown.
+        can_manage_compaction:
+          type: boolean
+          description: The current caller sponsors this active Agent and may request context maintenance in this Room. Absent means read-only.
         pi_threshold_control:
           type: boolean
           description: The model threshold may be inspected on the owning Computer.

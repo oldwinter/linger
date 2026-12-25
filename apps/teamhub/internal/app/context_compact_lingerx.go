@@ -36,6 +36,10 @@ func (a *App) handleRoomCompaction(c *gin.Context, resolver compactionResolver, 
 	roomID := c.Param("roomId")
 	ctx := c.Request.Context()
 	target, err := resolver.RoomCompactionTarget(ctx, accountID, roomID, req.AgentActorId)
+	if errors.Is(err, collaboration.ErrRoomArchived) {
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before managing its context.")
+		return
+	}
 	if a.notFoundOrError(c, "authorize Room compaction", err) {
 		return
 	}
@@ -58,7 +62,7 @@ func (a *App) handleRoomCompaction(c *gin.Context, resolver compactionResolver, 
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Only Pi supports model threshold inspection")
 		return
 	}
-	result, err := a.requestContextCompaction(ctx, roomID, target, req)
+	result, err := a.requestContextCompaction(ctx, target, req)
 	if err != nil {
 		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Context maintenance is unavailable")
 		return
@@ -66,13 +70,13 @@ func (a *App) handleRoomCompaction(c *gin.Context, resolver compactionResolver, 
 	c.JSON(http.StatusOK, result)
 }
 
-func (a *App) requestContextCompaction(ctx context.Context, roomID string, target collaboration.RoomCompactionTarget, req httpapi.RoomContextCompactRequest) (httpapi.RoomContextCompactResult, error) {
+func (a *App) requestContextCompaction(ctx context.Context, target collaboration.RoomCompactionTarget, req httpapi.RoomContextCompactRequest) (httpapi.RoomContextCompactResult, error) {
 	var result httpapi.RoomContextCompactResult
 	base := strings.TrimRight(a.cfg.NodeServicesURL, "/")
 	if base == "" || a.cfg.NodeServicesInternalToken == "" {
 		return result, errors.New("agent service unavailable")
 	}
-	payload := map[string]any{"room_id": roomID, "runtime_type": target.Runtime}
+	payload := map[string]any{"room_id": target.RoomID, "runtime_type": target.Runtime}
 	if req.ThresholdPercent != nil {
 		payload["threshold_percent"] = *req.ThresholdPercent
 		payload["context_window"] = target.Window

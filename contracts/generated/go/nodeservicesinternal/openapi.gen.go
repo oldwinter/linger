@@ -2650,6 +2650,7 @@ const (
 	RoomCompactEmpty       RoomContextCompactResultStatus = "nothing_to_compact"
 	RoomCompactInspected   RoomContextCompactResultStatus = "inspected"
 	RoomCompactInterrupted RoomContextCompactResultStatus = "input_arrived"
+	RoomCompactSuspended   RoomContextCompactResultStatus = "suspended"
 	RoomCompactUnavailable RoomContextCompactResultStatus = "unavailable"
 	RoomCompactUnsupported RoomContextCompactResultStatus = "unsupported"
 )
@@ -2668,6 +2669,8 @@ func (e RoomContextCompactResultStatus) Valid() bool {
 	case RoomCompactInspected:
 		return true
 	case RoomCompactInterrupted:
+		return true
+	case RoomCompactSuspended:
 		return true
 	case RoomCompactUnavailable:
 		return true
