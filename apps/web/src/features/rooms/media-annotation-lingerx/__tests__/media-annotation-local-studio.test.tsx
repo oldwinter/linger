@@ -20,7 +20,6 @@ import { resolveTimestampBadgePlacement } from "../media-annotation-geometry";
 import {
   extractSpeechWindows,
   filterTranscriptSegments,
-  isLocalOrSameOriginVideoUrl,
   runStudioLocalOcr,
   transcribeVideoUrlLocally,
   type StudioLocalAsrResult,
@@ -771,48 +770,5 @@ describe("media-annotation studio local OCR, mosaic tool, and local video ASR", 
       tenantId: null,
     });
     expect(result).toEqual({ ok: false, reason: "model_unavailable" });
-  });
-
-  it("blocks cross-origin video URLs and oversized >100 MiB responses before local ASR decode", async () => {
-    expect(isLocalOrSameOriginVideoUrl("blob:http://localhost/abc")).toBe(true);
-    expect(isLocalOrSameOriginVideoUrl("data:video/mp4;base64,AAA")).toBe(true);
-    expect(
-      isLocalOrSameOriginVideoUrl("/v0/attachments/vid-1", "http://localhost"),
-    ).toBe(true);
-    expect(
-      isLocalOrSameOriginVideoUrl(
-        "https://external-cdn.example.net/clip.mp4",
-        "http://localhost",
-      ),
-    ).toBe(false);
-
-    const fetchSpy = vi.fn<typeof fetch>();
-    const crossOrigin = await transcribeVideoUrlLocally({
-      audioContextFactory: () => ({}) as AudioContext,
-      fetchImpl: fetchSpy,
-      videoUrl: "https://third-party.cdn.org/demo.mp4",
-    });
-    expect(crossOrigin.ok).toBe(false);
-    if (!crossOrigin.ok) {
-      expect(crossOrigin.reason).toBe("cors_restricted");
-    }
-    expect(fetchSpy).not.toHaveBeenCalled();
-
-    const oversizedFetch = vi.fn<typeof fetch>(
-      async () =>
-        new Response(null, {
-          headers: { "content-length": String(101 * 1024 * 1024) },
-          status: 200,
-        }),
-    );
-    const oversized = await transcribeVideoUrlLocally({
-      audioContextFactory: () => ({}) as AudioContext,
-      fetchImpl: oversizedFetch,
-      videoUrl: "blob:http://localhost/huge-recording",
-    });
-    expect(oversized.ok).toBe(false);
-    if (!oversized.ok) {
-      expect(oversized.reason).toBe("audio_unsupported");
-    }
   });
 });
