@@ -58,6 +58,7 @@ import {
   builtInAgentSummary,
   displayAgentInstructions,
 } from "../../members/agent-instruction-text";
+import { liveCenterLayoutMessages } from "../../action-center/live-center-layout.messages";
 import { needsYouInboxQueryKey } from "../../action-center/needs-you-query-key";
 import { useNeedsYouInbox } from "../../action-center/use-needs-you-inbox";
 import {
@@ -1285,6 +1286,17 @@ function WorkItemSidebarRow({
         ? `${item.title} — ${t(m.rowNeedsDecision)}`
         : item.title;
 
+  const actionLabel = (action: string) =>
+    t(liveCenterLayoutMessages.rowAction, {
+      action,
+      target: `#${item.number} · ${item.title}`,
+    });
+  // Both actions resolve a work item. Neither dismisses the sidebar.
+  const resolutionTitles = {
+    completed: t(m.rowActionDone),
+    notPlanned: t(m.rowActionClose),
+  };
+
   const snoozeItems: ActionMenuItem[] = [
     {
       label: t(m.snoozeLaterToday),
@@ -1378,10 +1390,11 @@ function WorkItemSidebarRow({
           <span className="inline-flex items-center gap-0.5 rounded-md bg-popover p-px shadow-sm ring-1 ring-border">
             {!isRunningTask ? (
               <button
-                aria-label={t(m.rowActionDone)}
+                aria-label={actionLabel(resolutionTitles.completed)}
                 className="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                data-voice-risk="never"
                 onClick={onDone}
-                title={t(m.rowActionDone)}
+                title={resolutionTitles.completed}
                 type="button"
               >
                 <Icon icon={CheckmarkCircle02Icon} size={13} />
@@ -1390,17 +1403,17 @@ function WorkItemSidebarRow({
             <ActionMenu
               buttonClassName="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               items={snoozeItems}
-              label={t(m.rowActionSnooze)}
+              label={actionLabel(t(m.rowActionSnooze))}
               placement="bottom-end"
               trigger={<Icon icon={AlarmClockIcon} size={13} />}
             />
             {!isRunningTask ? (
               <button
-                aria-label={t(m.rowActionClose)}
+                aria-label={actionLabel(resolutionTitles.notPlanned)}
                 className="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                data-voice-close="true"
+                data-voice-risk="never"
                 onClick={onClose}
-                title={t(m.rowActionClose)}
+                title={resolutionTitles.notPlanned}
                 type="button"
               >
                 <Icon icon={Cancel01Icon} size={13} />
