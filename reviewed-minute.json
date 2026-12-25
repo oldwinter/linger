@@ -1,0 +1,62 @@
+[
+  {
+    "entry": "voice",
+    "scenario": "ready",
+    "mount": {
+      "counts": 1,
+      "refreshes": 0,
+      "actions": []
+    },
+    "idleSeconds": 61.7,
+    "end": {
+      "counts": 7,
+      "refreshes": 0,
+      "actions": []
+    }
+  },
+  {
+    "entry": "voice",
+    "scenario": "repair+engineBusy",
+    "mount": {
+      "counts": 1,
+      "refreshes": 0,
+      "actions": []
+    },
+    "idleSeconds": 61.7,
+    "end": {
+      "counts": 42,
+      "refreshes": 0,
+      "actions": []
+    }
+  },
+  {
+    "entry": "models",
+    "scenario": "ready",
+    "mount": {
+      "counts": 3,
+      "refreshes": 0,
+      "actions": []
+    },
+    "idleSeconds": 61.7,
+    "end": {
+      "counts": 9,
+      "refreshes": 0,
+      "actions": []
+    }
+  },
+  {
+    "entry": "models",
+    "scenario": "repair+engineBusy",
+    "mount": {
+      "counts": 3,
+      "refreshes": 0,
+      "actions": []
+    },
+    "idleSeconds": 61.7,
+    "end": {
+      "counts": 44,
+      "refreshes": 0,
+      "actions": []
+    }
+  }
+]

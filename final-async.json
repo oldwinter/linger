@@ -1,0 +1,1378 @@
+[
+  {
+    "entry": "voice",
+    "role": "asr",
+    "scenario": "stale",
+    "before": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "上次估算还差约 1.8 GB。下载时会重新检查保存位置。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "上次估算还差约 1.8 GB。下载时会重新检查保存位置。",
+      "radio": false
+    },
+    "detail": "这台电脑的可用磁盘空间不足，无法下载该模型。",
+    "statusSteps": [
+      1,
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "tts",
+    "scenario": "stale",
+    "before": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "上次估算还差约 1.4 GB。下载时会重新检查保存位置。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "上次估算还差约 1.4 GB。下载时会重新检查保存位置。",
+      "radio": false
+    },
+    "detail": "这台电脑的可用磁盘空间不足，无法下载该模型。",
+    "statusSteps": [
+      1,
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "asr",
+    "scenario": "repair+low+asyncInstall",
+    "before": {
+      "disabled": false,
+      "name": "重试 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "模型已下载。点「重试」只会补装语音组件。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"重试 Qwen3-ASR 1.7B (8-bit)\": 重试",
+      "description": "模型已下载。点「重试」只会补装语音组件。",
+      "radio": false
+    },
+    "detail": "正在更新语音组件，请稍后重新检查。",
+    "statusSteps": [
+      1,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 1,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "load",
+        "keep_loaded_seconds": 600,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice",
+        "use_gpu": true
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "tts",
+    "scenario": "repair+low+asyncInstall",
+    "before": {
+      "disabled": false,
+      "name": "重试 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "模型已下载。点「重试」只会补装语音组件。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"重试 Qwen3-TTS CustomVoice（8-bit）\": 重试",
+      "description": "模型已下载。点「重试」只会补装语音组件。",
+      "radio": false
+    },
+    "detail": "正在更新语音组件，请稍后重新检查。",
+    "statusSteps": [
+      1,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 1,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "load",
+        "keep_loaded_seconds": 600,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice",
+        "use_gpu": true
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "asr",
+    "scenario": "repair+errInstall",
+    "before": {
+      "disabled": false,
+      "name": "重试 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "模型已下载。点「重试」只会补装语音组件。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"重试 Qwen3-ASR 1.7B (8-bit)\": 重试",
+      "description": "模型已下载。点「重试」只会补装语音组件。",
+      "radio": false
+    },
+    "detail": "语音组件安装失败，请检查连接后重试。",
+    "statusSteps": [
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "load",
+        "keep_loaded_seconds": 600,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice",
+        "use_gpu": true
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "tts",
+    "scenario": "repair+errInstall",
+    "before": {
+      "disabled": false,
+      "name": "重试 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "模型已下载。点「重试」只会补装语音组件。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"重试 Qwen3-TTS CustomVoice（8-bit）\": 重试",
+      "description": "模型已下载。点「重试」只会补装语音组件。",
+      "radio": false
+    },
+    "detail": "语音组件安装失败，请检查连接后重试。",
+    "statusSteps": [
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "load",
+        "keep_loaded_seconds": 600,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice",
+        "use_gpu": true
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "asr",
+    "scenario": "error",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "暂时无法确认这台电脑的语音功能，请检查连接后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "暂时无法确认这台电脑的语音功能，请检查连接后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "tts",
+    "scenario": "error",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "暂时无法确认这台电脑的语音功能，请检查连接后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "暂时无法确认这台电脑的语音功能，请检查连接后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "asr",
+    "scenario": "delayed",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "正在检查这台电脑的语音功能…"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "正在检查这台电脑的语音功能…",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "tts",
+    "scenario": "delayed",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "正在检查这台电脑的语音功能…"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "正在检查这台电脑的语音功能…",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "asr",
+    "scenario": "unknown",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "还没收到这台电脑的芯片信息，请检查连接并稍后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "还没收到这台电脑的芯片信息，请检查连接并稍后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      0,
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "tts",
+    "scenario": "unknown",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "还没收到这台电脑的芯片信息，请检查连接并稍后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "还没收到这台电脑的芯片信息，请检查连接并稍后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      0,
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "asr",
+    "scenario": "windows",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。",
+      "radio": false
+    },
+    "detail": "",
+    "statusSteps": [
+      0
+    ],
+    "counts": 0,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-funasr-nano-int8"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "tts",
+    "scenario": "windows",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。",
+      "radio": false
+    },
+    "detail": "",
+    "statusSteps": [
+      0
+    ],
+    "counts": 0,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-kokoro-v1.1-multi"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "asr",
+    "scenario": "unavailable",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "暂时无法确认这台电脑的语音功能，请检查连接后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "暂时无法确认这台电脑的语音功能，请检查连接后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "voice",
+    "role": "tts",
+    "scenario": "unavailable",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "暂时无法确认这台电脑的语音功能，请检查连接后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "暂时无法确认这台电脑的语音功能，请检查连接后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "asr",
+    "scenario": "stale",
+    "before": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "上次估算还差约 1.8 GB。下载时会重新检查保存位置。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "上次估算还差约 1.8 GB。下载时会重新检查保存位置。",
+      "radio": false
+    },
+    "detail": "这台电脑的可用磁盘空间不足，无法下载该模型。",
+    "statusSteps": [
+      2,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "tts",
+    "scenario": "stale",
+    "before": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "上次估算还差约 1.4 GB。下载时会重新检查保存位置。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "上次估算还差约 1.4 GB。下载时会重新检查保存位置。",
+      "radio": false
+    },
+    "detail": "这台电脑的可用磁盘空间不足，无法下载该模型。",
+    "statusSteps": [
+      2,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "asr",
+    "scenario": "repair+low+asyncInstall",
+    "before": {
+      "disabled": false,
+      "name": "重试 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "模型已下载。点「重试」只会补装语音组件。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"重试 Qwen3-ASR 1.7B (8-bit)\": 重试",
+      "description": "模型已下载。点「重试」只会补装语音组件。",
+      "radio": false
+    },
+    "detail": "正在更新语音组件，请稍后重新检查。",
+    "statusSteps": [
+      2,
+      3
+    ],
+    "counts": 3,
+    "refreshes": 1,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "tts",
+    "scenario": "repair+low+asyncInstall",
+    "before": {
+      "disabled": false,
+      "name": "重试 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "模型已下载。点「重试」只会补装语音组件。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"重试 Qwen3-TTS CustomVoice（8-bit）\": 重试",
+      "description": "模型已下载。点「重试」只会补装语音组件。",
+      "radio": false
+    },
+    "detail": "正在更新语音组件，请稍后重新检查。",
+    "statusSteps": [
+      2,
+      3
+    ],
+    "counts": 3,
+    "refreshes": 1,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "load",
+        "keep_loaded_seconds": 600,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice",
+        "use_gpu": true
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "asr",
+    "scenario": "repair+errInstall",
+    "before": {
+      "disabled": false,
+      "name": "重试 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "模型已下载。点「重试」只会补装语音组件。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"重试 Qwen3-ASR 1.7B (8-bit)\": 重试",
+      "description": "模型已下载。点「重试」只会补装语音组件。",
+      "radio": false
+    },
+    "detail": "语音组件安装失败，请检查连接后重试。",
+    "statusSteps": [
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "tts",
+    "scenario": "repair+errInstall",
+    "before": {
+      "disabled": false,
+      "name": "重试 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "模型已下载。点「重试」只会补装语音组件。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"重试 Qwen3-TTS CustomVoice（8-bit）\": 重试",
+      "description": "模型已下载。点「重试」只会补装语音组件。",
+      "radio": false
+    },
+    "detail": "语音组件安装失败，请检查连接后重试。",
+    "statusSteps": [
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "engine",
+        "target_type": "engine",
+        "target_id": "mlx-audio",
+        "action": "install"
+      },
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "load",
+        "keep_loaded_seconds": 600,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice",
+        "use_gpu": true
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "asr",
+    "scenario": "error",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "暂时无法确认这台电脑的语音功能，请检查连接后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "暂时无法确认这台电脑的语音功能，请检查连接后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "tts",
+    "scenario": "error",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "暂时无法确认这台电脑的语音功能，请检查连接后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "暂时无法确认这台电脑的语音功能，请检查连接后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "asr",
+    "scenario": "delayed",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "正在检查这台电脑的语音功能…"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "正在检查这台电脑的语音功能…",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "tts",
+    "scenario": "delayed",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "正在检查这台电脑的语音功能…"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "正在检查这台电脑的语音功能…",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      1,
+      1
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "asr",
+    "scenario": "unknown",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "还没收到这台电脑的芯片信息，请检查连接并稍后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "还没收到这台电脑的芯片信息，请检查连接并稍后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      2,
+      3
+    ],
+    "counts": 3,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "tts",
+    "scenario": "unknown",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "还没收到这台电脑的芯片信息，请检查连接并稍后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "还没收到这台电脑的芯片信息，请检查连接并稍后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      2,
+      3
+    ],
+    "counts": 3,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "asr",
+    "scenario": "windows",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。",
+      "radio": false
+    },
+    "detail": "",
+    "statusSteps": [
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-funasr-nano-int8"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "tts",
+    "scenario": "windows",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。",
+      "radio": false
+    },
+    "detail": "",
+    "statusSteps": [
+      2
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-kokoro-v1.1-multi"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "asr",
+    "scenario": "unavailable",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [
+        "暂时无法确认这台电脑的语音功能，请检查连接后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+      "description": "暂时无法确认这台电脑的语音功能，请检查连接后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      2,
+      3
+    ],
+    "counts": 3,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      }
+    ]
+  },
+  {
+    "entry": "models",
+    "role": "tts",
+    "scenario": "unavailable",
+    "before": {
+      "disabled": true,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [
+        "暂时无法确认这台电脑的语音功能，请检查连接后重试。"
+      ],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+      "description": "暂时无法确认这台电脑的语音功能，请检查连接后重试。",
+      "radio": false
+    },
+    "detail": "",
+    "recovered": {
+      "disabled": false,
+      "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+      "hint": [],
+      "lightDisabled": false,
+      "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+      "description": "",
+      "radio": false
+    },
+    "statusSteps": [
+      2,
+      3
+    ],
+    "counts": 3,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "mac-demo",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  },
+  {
+    "entry": "shared selector",
+    "scenario": "pc",
+    "rows": [
+      {
+        "disabled": true,
+        "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+        "hint": [
+          "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+        ],
+        "lightDisabled": false,
+        "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+        "description": "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。",
+        "radio": false
+      },
+      {
+        "disabled": true,
+        "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+        "hint": [
+          "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+        ],
+        "lightDisabled": false,
+        "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+        "description": "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。",
+        "radio": false
+      }
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": []
+  },
+  {
+    "entry": "shared selector",
+    "scenario": "tenant",
+    "rows": [
+      {
+        "disabled": true,
+        "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+        "hint": [
+          "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+        ],
+        "lightDisabled": false,
+        "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+        "description": "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。",
+        "radio": false
+      },
+      {
+        "disabled": true,
+        "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+        "hint": [
+          "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+        ],
+        "lightDisabled": false,
+        "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+        "description": "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。",
+        "radio": false
+      }
+    ],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": []
+  },
+  {
+    "entry": "shared selector",
+    "scenario": "blank",
+    "rows": [],
+    "counts": 1,
+    "refreshes": 0,
+    "actions": []
+  },
+  {
+    "entry": "shared selector",
+    "scenario": "late-low",
+    "rows": [
+      {
+        "disabled": false,
+        "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+        "hint": [],
+        "lightDisabled": false,
+        "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\": 下载",
+        "description": "",
+        "radio": false
+      },
+      {
+        "disabled": false,
+        "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+        "hint": [],
+        "lightDisabled": false,
+        "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\": 下载",
+        "description": "",
+        "radio": false
+      }
+    ],
+    "counts": 2,
+    "refreshes": 0,
+    "actions": [
+      {
+        "computer": "other",
+        "key": "local-speech",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-asr-1.7b-8bit"
+      },
+      {
+        "computer": "other",
+        "key": "local-tts",
+        "action": "download",
+        "include_gpu_engine": true,
+        "model_id": "lx-qwen3-tts-0.6b-customvoice"
+      }
+    ]
+  }
+]

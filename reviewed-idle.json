@@ -1,0 +1,40 @@
+[
+  {
+    "entry": "voice",
+    "atMount": {
+      "counts": 1,
+      "refreshes": 0,
+      "actions": []
+    },
+    "afterTabs": {
+      "counts": 1,
+      "refreshes": 0,
+      "actions": []
+    },
+    "idleSeconds": 20.9,
+    "end": {
+      "counts": 3,
+      "refreshes": 0,
+      "actions": []
+    }
+  },
+  {
+    "entry": "models",
+    "atMount": {
+      "counts": 3,
+      "refreshes": 0,
+      "actions": []
+    },
+    "afterTabs": {
+      "counts": 5,
+      "refreshes": 0,
+      "actions": []
+    },
+    "idleSeconds": 20.9,
+    "end": {
+      "counts": 7,
+      "refreshes": 0,
+      "actions": []
+    }
+  }
+]
