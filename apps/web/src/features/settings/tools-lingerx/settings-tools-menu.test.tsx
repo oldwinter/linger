@@ -197,6 +197,7 @@ describe("Settings Extensions & Tools two-level navigation", () => {
       "Knowledge Vaults",
       "Interface widgets",
       "Connectors & Webhooks",
+      "Shared CLI Tools",
       "Credential Vault",
       "DeepSeek Extensions",
     ]);

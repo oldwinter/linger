@@ -1,6 +1,7 @@
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { citationsLingerxMessages } from "@/features/helpers/citations-lingerx/citations-lingerx.messages";
+import { cliToolsNetworkSourceMessages } from "@/features/settings/tools-lingerx/cli-tools-lingerx/cli-tools-network-source.messages";
 import { unifiedGatewayMessages } from "@/features/unified-gateway/unified-gateway.messages";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { useT } from "@/i18n/use-translation";
@@ -37,6 +38,7 @@ const names = {
   world_radio: m.worldRadio,
   atlas_video: m.atlasVideo,
   citation_favicon: citationsLingerxMessages.networkActivitySource,
+  cli_tools: cliToolsNetworkSourceMessages.networkActivitySource,
   query: m.query,
   url: m.url,
   prompt: m.prompt,
