@@ -624,7 +624,7 @@ export function ModelRuntimePresetsPanel({
                   </div>
                   <input
                     className={cn(
-                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-app-placeholder focus:border-ring",
                       isContextOverridden
                         ? "border-primary/50"
                         : "border-border/80",
@@ -763,7 +763,7 @@ export function ModelRuntimePresetsPanel({
                   </div>
                   <input
                     className={cn(
-                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-app-placeholder focus:border-ring",
                       isTemperatureOverridden
                         ? "border-primary/50"
                         : "border-border/80",
@@ -893,7 +893,7 @@ export function ModelRuntimePresetsPanel({
                   </div>
                   <input
                     className={cn(
-                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-app-placeholder focus:border-ring",
                       isMaxTokensOverridden
                         ? "border-primary/50"
                         : "border-border/80",
@@ -1035,7 +1035,7 @@ export function ModelRuntimePresetsPanel({
                         </div>
                         <input
                           className={cn(
-                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-app-placeholder focus:border-ring",
                             isMemoryGuardOverridden
                               ? "border-primary/50"
                               : "border-border/80",
@@ -1115,7 +1115,7 @@ export function ModelRuntimePresetsPanel({
                         </div>
                         <input
                           className={cn(
-                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-app-placeholder focus:border-ring",
                             isHotCacheOverridden
                               ? "border-primary/50"
                               : "border-border/80",
@@ -1238,7 +1238,7 @@ export function ModelRuntimePresetsPanel({
                         </div>
                         <input
                           className={cn(
-                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-app-placeholder focus:border-ring",
                             isSsdCacheOverridden
                               ? "border-primary/50"
                               : "border-border/80",

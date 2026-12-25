@@ -2559,8 +2559,13 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 		nextEngines := make(map[string]string, len(snapshot.Models))
 		for _, row := range snapshot.Models {
 			if row.State == "failed" {
-				l.clearLoadedPresetLocked(row.ID)
-				clearOMLXCtxIDs = append(clearOMLXCtxIDs, row.ID)
+				// Never bump activePresetGen while an active load/recovery is
+				// holding the reservation and a concurrent refresh still observes
+				// the pre-load failed row.
+				if l.jobs[row.ID] == nil && l.loadReservations[row.ID] == nil {
+					l.clearLoadedPresetLocked(row.ID)
+					clearOMLXCtxIDs = append(clearOMLXCtxIDs, row.ID)
+				}
 				continue
 			}
 			if row.State != "loaded" {
