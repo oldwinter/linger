@@ -132,13 +132,15 @@ export function useComposerPicker({
     setSlashCommandQuery(null);
   }
 
+  const normalizedMentionTab: MentionTab =
+    !documentMentionsEnabled && mentionTab === "docs" ? "all" : mentionTab;
   const appDiscoveryRaw = useAtAppDiscovery({
     closePicker,
     draft,
     historyScope,
     open: Boolean(mentionQuery),
     query: mentionQuery?.query ?? "",
-    tab: mentionTab,
+    tab: normalizedMentionTab,
   });
   const availableMentionTabs: readonly MentionTab[] = documentMentionsEnabled
     ? appDiscoveryRaw.enabled
@@ -148,9 +150,9 @@ export function useComposerPicker({
       ? peopleMentionTabsWithApps
       : peopleMentionTabs;
   const effectiveMentionTab: MentionTab = availableMentionTabs.includes(
-    mentionTab,
+    normalizedMentionTab,
   )
-    ? mentionTab
+    ? normalizedMentionTab
     : "all";
   const thisComputerSearchLabel = t(agentComputerMessages.thisComputer);
   const mentionExtraSearchText = useMemo(() => {

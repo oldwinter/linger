@@ -11,16 +11,18 @@ import {
   isEstablishedExternalConnection,
   matchesKnownAppKeyword,
   matchUnconnectedApps,
+  summaryMessageForApp,
 } from "./match-unconnected-apps";
 
 function makeApp(
   key: TeamHubExternalApp["key"],
   displayName: string,
   description = "External app",
+  availability: TeamHubExternalApp["availability"] = "available",
 ): TeamHubExternalApp {
   return {
     allows_multiple_connections: false,
-    availability: "available",
+    availability,
     capabilities: ["connect", "agent_tools"],
     description,
     display_name: displayName,
@@ -119,6 +121,76 @@ describe("match-unconnected-apps", () => {
     ).toEqual(["github", "canva"]);
     expect(matchUnconnectedApps(unconnected, "   ")).toHaveLength(2);
     expect(matchUnconnectedApps(unconnected, "zzzz-no-match")).toEqual([]);
+  });
+
+  it("excludes unavailable apps when providerConfigured is true and excludes non-catalog apps", () => {
+    const appsWithUnavailableAndNonCatalog: TeamHubExternalApp[] = [
+      ...catalog,
+      makeApp(
+        "google_meet",
+        "Google Meet",
+        "Video call records",
+        "unavailable",
+      ),
+      makeApp("facebook", "Facebook", "Connect supported Facebook content"),
+      makeApp("googledrive", "Google Drive", "Drive files"),
+    ];
+
+    const configuredResult = filterUnconnectedApps(
+      appsWithUnavailableAndNonCatalog,
+      [],
+      { providerConfigured: true },
+    );
+    expect(configuredResult.map((app) => app.key)).not.toContain("google_meet");
+    expect(configuredResult.map((app) => app.key)).not.toContain("facebook");
+    expect(configuredResult.map((app) => app.key)).not.toContain("googledrive");
+    expect(configuredResult.map((app) => app.key)).not.toContain("feishu_mail");
+    expect(configuredResult.map((app) => app.key)).toContain("github");
+
+    // When provider is not yet configured, public catalog apps remain discoverable
+    // so users can jump to Connectors to set up the provider key, while non-catalog
+    // apps stay excluded.
+    const unconfiguredResult = filterUnconnectedApps(
+      appsWithUnavailableAndNonCatalog,
+      [],
+      { providerConfigured: false },
+    );
+    expect(unconfiguredResult.map((app) => app.key)).toContain("google_meet");
+    expect(unconfiguredResult.map((app) => app.key)).not.toContain("facebook");
+  });
+
+  it("defends against prototype-key lookups like toString, constructor, and __proto__", () => {
+    for (const protoKey of [
+      "toString",
+      "constructor",
+      "__proto__",
+      "valueOf",
+    ]) {
+      expect(summaryMessageForApp(protoKey)).toBeUndefined();
+    }
+
+    const protoApps = [
+      {
+        description: "Safe custom app",
+        displayName: "Safe",
+        key: "toString" as TeamHubExternalApp["key"],
+      },
+      {
+        description: "Constructor app",
+        displayName: "Builder",
+        key: "constructor" as TeamHubExternalApp["key"],
+      },
+      {
+        description: "Proto app",
+        displayName: "Proto",
+        key: "__proto__" as TeamHubExternalApp["key"],
+      },
+    ];
+    expect(() => matchUnconnectedApps(protoApps, "function")).not.toThrow();
+    expect(matchUnconnectedApps(protoApps, "function")).toEqual([]);
+    expect(
+      matchUnconnectedApps(protoApps, "builder").map((a) => a.key),
+    ).toEqual(["constructor"]);
   });
 
   it("builds encoded Connectors deep links and recognizes known app keywords offline", () => {

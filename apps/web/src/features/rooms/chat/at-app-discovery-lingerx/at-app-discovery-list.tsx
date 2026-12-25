@@ -235,7 +235,7 @@ export function AtAppDiscoveryList({
   // `tab === "all"`: surface matching unconnected apps (or compact offline
   // notice) below existing people/doc options without disrupting their order.
   if (isOffline) {
-    if (!showOfflineNoticeInAll && offset === 0) {
+    if (!showOfflineNoticeInAll) {
       return routerBridge;
     }
     return (

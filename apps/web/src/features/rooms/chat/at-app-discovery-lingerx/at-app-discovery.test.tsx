@@ -153,18 +153,23 @@ function ConnectedAppsDestination() {
 
 function RoomRouteHarness({
   draftScope,
+  documentMentionsEnabled = true,
   everyoneMentionEnabled = false,
   mentionOptions = [ALICE],
   documentOptions = [LAUNCH_DOC],
+  onLoadMoreDocuments,
 }: {
   draftScope: RoomDraftScope;
+  documentMentionsEnabled?: boolean;
   everyoneMentionEnabled?: boolean;
   mentionOptions?: TeamHubActorRef[];
   documentOptions?: MessageDocumentOption[];
+  onLoadMoreDocuments?: () => void;
 }) {
   const initialDraft = readRoomComposerDraft(draftScope);
   return (
     <MessageComposer
+      documentMentionsEnabled={documentMentionsEnabled}
       documentOptions={documentOptions}
       everyoneMentionAgentCount={2}
       everyoneMentionEnabled={everyoneMentionEnabled}
@@ -185,6 +190,7 @@ function RoomRouteHarness({
           voiceMaterials: stored.voiceMaterials,
         });
       }}
+      onLoadMoreDocuments={onLoadMoreDocuments}
       onSend={vi.fn()}
     />
   );
@@ -230,6 +236,9 @@ describe("F8C: Composer @ unconnected app discovery", () => {
     await waitFor(() => {
       expect(listExternalApps).toHaveBeenCalledTimes(1);
       expect(listExternalConnections).toHaveBeenCalledTimes(1);
+    });
+    expect(listExternalConnections).toHaveBeenCalledWith({
+      signal: expect.any(AbortSignal),
     });
     expect(
       await screen.findByTestId("at-app-discovery-option-github"),
@@ -549,6 +558,12 @@ describe("F8C: Composer @ unconnected app discovery", () => {
       // Switching back to All keeps @everyone, @person, and @doc 100% functional.
       fireEvent.click(screen.getByRole("tab", { name: "all" }));
       expect(screen.getByTestId("mention-option-everyone")).toBeVisible();
+      // Typing a person query while offline must NOT append an unrelated cloud-app
+      // offline notice below matching people.
+      fireEvent.change(editor, { target: { selectionStart: 3, value: "@Al" } });
+      expect(
+        screen.queryByTestId("at-app-discovery-offline-notice"),
+      ).not.toBeInTheDocument();
       fireEvent.click(screen.getByRole("option", { name: /Alice/ }));
       expect(editor).toHaveValue("@Alice ");
 
@@ -645,5 +660,125 @@ describe("F8C: Composer @ unconnected app discovery", () => {
     act(() => {
       window.dispatchEvent(new Event("online"));
     });
+  });
+
+  it("keeps the first unconnected app scrolled in view without parent MentionMenu overwriting scrollTop to the container bottom", async () => {
+    const { runtime } = makeRuntime({ connections: [] });
+    const scope: RoomDraftScope = {
+      accountId: "acc-1",
+      roomId: "room-scroll",
+      tenantId: "tenant-1",
+    };
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-1/r/room-scroll"]}>
+            <RoomRouteHarness draftScope={scope} />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+    fireEvent.change(editor, { target: { selectionStart: 1, value: "@" } });
+
+    const githubOption = await screen.findByTestId(
+      "at-app-discovery-option-github",
+    );
+    const listbox = screen.getByRole("listbox");
+    const appContainer = githubOption.parentElement!;
+
+    // Simulate a 200px viewport where the whole multi-row AtAppDiscoveryList
+    // container extends down to 500px, while the first app row (GitHub) ends at
+    // 230px (just 30px past viewport bottom).
+    listbox.scrollTop = 0;
+    vi.spyOn(listbox, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 360, 200),
+    );
+    vi.spyOn(appContainer, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 180, 360, 320),
+    );
+    vi.spyOn(githubOption, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 186, 360, 44),
+    );
+
+    // items.length === 2 (Alice + Launch plan). Move to index 2 (GitHub).
+    fireEvent.keyDown(editor, { key: "ArrowDown" });
+    fireEvent.keyDown(editor, { key: "ArrowDown" });
+
+    expect(githubOption).toHaveAttribute("aria-selected", "true");
+    // Child scrolls just 30px (230 - 200) to reveal GitHub; parent must NOT
+    // overwrite scrollTop to 300px (500 - 200) using the entire container!
+    expect(listbox.scrollTop).toBe(30);
+  });
+
+  it("normalizes docs tab to all when documentMentionsEnabled turns false and suppresses document pagination on apps tab", async () => {
+    const { runtime } = makeRuntime({
+      connections: [makeConnection("slack", "active")],
+    });
+    const onLoadMoreDocuments = vi.fn();
+    const scope: RoomDraftScope = {
+      accountId: "acc-1",
+      roomId: "room-tabs",
+      tenantId: "tenant-1",
+    };
+
+    function ToggleDocsHarness() {
+      const [docsEnabled, setDocsEnabled] = useState(true);
+      return (
+        <div>
+          <button onClick={() => setDocsEnabled(false)} type="button">
+            Disable docs
+          </button>
+          <RoomRouteHarness
+            documentMentionsEnabled={docsEnabled}
+            draftScope={scope}
+            onLoadMoreDocuments={onLoadMoreDocuments}
+          />
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-1/r/room-tabs"]}>
+            <ToggleDocsHarness />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+    fireEvent.change(editor, { target: { selectionStart: 1, value: "@" } });
+    await screen.findByTestId("at-app-discovery-option-github");
+
+    // Scrolling to the bottom on the Apps tab must NOT call onLoadMoreDocuments.
+    fireEvent.click(screen.getByRole("tab", { name: "apps" }));
+    const listbox = screen.getByRole("listbox");
+    Object.defineProperties(listbox, {
+      clientHeight: { configurable: true, value: 400 },
+      scrollHeight: { configurable: true, value: 2000 },
+    });
+    listbox.scrollTop = 1600;
+    fireEvent.scroll(listbox);
+    expect(onLoadMoreDocuments).not.toHaveBeenCalled();
+
+    // Switch to Docs tab, then disable documentMentionsEnabled -> effective tab
+    // normalizes to All in both picker and useAtAppDiscovery so apps reappear.
+    fireEvent.click(screen.getByRole("tab", { name: "docs" }));
+    expect(
+      screen.queryByTestId("at-app-discovery-option-github"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Disable docs" }));
+    expect(screen.getByRole("tab", { name: "all" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      await screen.findByTestId("at-app-discovery-option-github"),
+    ).toBeVisible();
   });
 });

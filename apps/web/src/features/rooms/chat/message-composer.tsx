@@ -1146,7 +1146,11 @@ function ComposerPickerMenus({
           items={atPickerItems}
           listId={mentionListId}
           mentionTokenMap={mentionTokenMap}
-          onReachEnd={mentionTab === "people" ? undefined : onLoadMoreDocuments}
+          onReachEnd={
+            mentionTab === "people" || mentionTab === "apps"
+              ? undefined
+              : onLoadMoreDocuments
+          }
           onSelect={insertAtPickerItem}
           onSelectionChange={setMentionSelection}
           onTabChange={(tab) => {
@@ -2636,7 +2640,8 @@ function MentionMenu({
       list.scrollTop = 0;
       return;
     }
-    if (!activeChanged || items.length === 0) return;
+    if (!activeChanged || items.length === 0 || activeIndex >= items.length)
+      return;
     if (virtualized) {
       const clientHeight = list.clientHeight;
       if (clientHeight <= 0) return;

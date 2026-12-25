@@ -169,9 +169,9 @@ export function useAtAppDiscovery({
   const connectionsQuery = useQuery(
     {
       enabled: shouldFetch,
-      queryFn: async (): Promise<TeamHubExternalConnectionList> => {
+      queryFn: async ({ signal }): Promise<TeamHubExternalConnectionList> => {
         if (!client) return EMPTY_EXTERNAL_CONNECTION_LIST;
-        const result = await client.listExternalConnections();
+        const result = await client.listExternalConnections({ signal });
         return result ?? EMPTY_EXTERNAL_CONNECTION_LIST;
       },
       queryKey: connectionsOptions?.queryKey ?? [
@@ -200,7 +200,9 @@ export function useAtAppDiscovery({
     const rawConnections = Array.isArray(connectionsQuery.data.connections)
       ? connectionsQuery.data.connections
       : [];
-    return filterUnconnectedApps(rawApps, rawConnections);
+    return filterUnconnectedApps(rawApps, rawConnections, {
+      providerConfigured: appsQuery.data.provider_configured === true,
+    });
   }, [appsQuery.data, connectionsQuery.data, shouldFetch]);
 
   const getLocalizedSummary = useCallback(

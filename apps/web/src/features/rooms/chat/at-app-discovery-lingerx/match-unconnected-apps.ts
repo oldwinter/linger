@@ -14,9 +14,13 @@ export interface UnconnectedAppDiscoveryItem {
   readonly logoUrl?: string;
 }
 
-const ANOTHER_ME_ONLY_APP_KEYS: ReadonlySet<string> = new Set(["feishu_mail"]);
-
-const CANONICAL_APP_ORDER: readonly string[] = [
+/**
+ * Public Connectors directory app keys matching `APP_GROUPS` in
+ * `features/apps/app-groups.ts`, in canonical daily-work order. Apps outside
+ * the public directory (e.g. `facebook`, `googledrive`, `feishu_mail`) are
+ * never offered for discovery in the `@` picker.
+ */
+const PUBLIC_CATALOG_APP_ORDER: readonly string[] = [
   "github",
   "notion",
   "linear",
@@ -29,7 +33,6 @@ const CANONICAL_APP_ORDER: readonly string[] = [
   "calendly",
   "granola",
   "google_meet",
-  "googledrive",
   "figma",
   "canva",
   "higgsfield",
@@ -37,7 +40,7 @@ const CANONICAL_APP_ORDER: readonly string[] = [
 ];
 
 const APP_ORDER_RANK = new Map<string, number>(
-  CANONICAL_APP_ORDER.map((key, index) => [key, index]),
+  PUBLIC_CATALOG_APP_ORDER.map((key, index) => [key, index]),
 );
 
 const APP_SUMMARY_MESSAGES: Readonly<Record<string, Message>> = {
@@ -110,7 +113,9 @@ export function isEstablishedExternalConnection(
 }
 
 export function summaryMessageForApp(appKey: string): Message | undefined {
-  return APP_SUMMARY_MESSAGES[appKey];
+  return Object.hasOwn(APP_SUMMARY_MESSAGES, appKey)
+    ? APP_SUMMARY_MESSAGES[appKey]
+    : undefined;
 }
 
 export function connectExternalAppPath(
@@ -174,15 +179,27 @@ function compactIdentifier(value: string): string {
   return out;
 }
 
+export interface FilterUnconnectedAppsOptions {
+  /**
+   * Matches `connect-app-flow.tsx` `canStart`: when the provider is configured,
+   * apps with `availability !== "available"` are unavailable and excluded; when
+   * unconfigured, catalog apps stay discoverable so users can open setup.
+   */
+  readonly providerConfigured?: boolean;
+}
+
 /**
- * Filters the catalog down to genuinely unconnected external apps in stable
- * canonical order, excluding AnotherMe-only apps and any app with an
+ * Filters the catalog down to genuinely unconnected, connectable public-catalog
+ * external apps in stable canonical order, excluding non-catalog apps,
+ * unavailable apps (when provider is configured), and any app with an
  * established connection for the current tenant.
  */
 export function filterUnconnectedApps(
   apps: readonly TeamHubExternalApp[],
   connections: readonly TeamHubExternalConnection[],
+  options?: FilterUnconnectedAppsOptions,
 ): UnconnectedAppDiscoveryItem[] {
+  const providerConfigured = options?.providerConfigured ?? true;
   const connectedProviders = new Set<string>();
   for (const connection of connections) {
     if (connection && isEstablishedExternalConnection(connection)) {
@@ -194,7 +211,8 @@ export function filterUnconnectedApps(
   const unconnected: UnconnectedAppDiscoveryItem[] = [];
   for (const app of apps) {
     if (!app || !app.key || seenKeys.has(app.key)) continue;
-    if (ANOTHER_ME_ONLY_APP_KEYS.has(app.key)) continue;
+    if (!APP_ORDER_RANK.has(app.key)) continue;
+    if (providerConfigured && app.availability !== "available") continue;
     if (connectedProviders.has(app.key)) continue;
     seenKeys.add(app.key);
     unconnected.push({
@@ -205,16 +223,11 @@ export function filterUnconnectedApps(
     });
   }
 
-  unconnected.sort((left, right) => {
-    const leftRank = APP_ORDER_RANK.get(left.key);
-    const rightRank = APP_ORDER_RANK.get(right.key);
-    if (leftRank !== undefined && rightRank !== undefined) {
-      return leftRank - rightRank;
-    }
-    if (leftRank !== undefined) return -1;
-    if (rightRank !== undefined) return 1;
-    return 0;
-  });
+  unconnected.sort(
+    (left, right) =>
+      (APP_ORDER_RANK.get(left.key) ?? Number.MAX_SAFE_INTEGER) -
+      (APP_ORDER_RANK.get(right.key) ?? Number.MAX_SAFE_INTEGER),
+  );
 
   return unconnected;
 }
@@ -244,7 +257,9 @@ export function matchUnconnectedApps(
     const spacedKey = normalizeSlugWords(lowerKey);
     const compactKey = compactIdentifier(lowerKey);
     const compactName = compactIdentifier(lowerName);
-    const aliases = APP_SEARCH_ALIASES[lowerKey] ?? "";
+    const aliases = Object.hasOwn(APP_SEARCH_ALIASES, lowerKey)
+      ? APP_SEARCH_ALIASES[lowerKey]!
+      : "";
     const localizedSummary = getLocalizedSummary
       ? getLocalizedSummary(app).toLowerCase()
       : "";
@@ -280,17 +295,31 @@ export function matchUnconnectedApps(
 }
 
 /**
- * Used while offline/Airgap in the "All" tab to tell whether a zero-result
- * query like `@git` was likely searching for a cloud app so we show the calm
- * offline notice instead of a misleading "No matching results" state.
+ * Used while offline/Airgap in the "All" tab to tell whether a query like
+ * `@git` or `@cal` is targeting a cloud app (matching alias word prefixes so
+ * unrelated person queries such as `@Al` / `@Alice` never trigger a cloud-app
+ * offline notice via mid-word matches like `c[al]endar`).
  */
 export function matchesKnownAppKeyword(rawQuery: string): boolean {
   const tokens = splitSearchTokens(rawQuery);
   if (tokens.length === 0) return true;
-  for (const aliases of Object.values(APP_SEARCH_ALIASES)) {
+  for (const key of PUBLIC_CATALOG_APP_ORDER) {
+    const aliases = Object.hasOwn(APP_SEARCH_ALIASES, key)
+      ? APP_SEARCH_ALIASES[key]!
+      : "";
+    if (!aliases) continue;
+    const words = splitSearchTokens(aliases);
     let allPresent = true;
     for (let i = 0; i < tokens.length; i += 1) {
-      if (!aliases.includes(tokens[i]!)) {
+      const token = tokens[i]!;
+      let wordMatched = false;
+      for (let j = 0; j < words.length; j += 1) {
+        if (words[j]!.startsWith(token)) {
+          wordMatched = true;
+          break;
+        }
+      }
+      if (!wordMatched) {
         allPresent = false;
         break;
       }
