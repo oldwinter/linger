@@ -687,6 +687,7 @@ function AddMemberDialog({
             return (
               <button
                 className="flex min-h-13 w-full items-center gap-3 rounded-lg px-2 text-left transition-colors duration-300 hover:bg-muted/70 focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-50"
+                data-voice-risk="never"
                 disabled={Boolean(pendingId) || added.has(actor.id)}
                 key={actor.id}
                 onClick={() => onAdd(actor)}

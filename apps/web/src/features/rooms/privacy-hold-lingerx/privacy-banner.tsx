@@ -59,12 +59,18 @@ export function PrivacyBanner({
           type="button"
           size="compact"
           tone="secondary"
+          data-voice-risk="never"
           disabled={editDisabled}
           onClick={onEdit}
         >
           {t(m.edit)}
         </Button>
-        <Button type="button" size="compact" onClick={onCancel}>
+        <Button
+          type="button"
+          size="compact"
+          data-voice-risk="never"
+          onClick={onCancel}
+        >
           {t(m.cancel)}
         </Button>
       </div>

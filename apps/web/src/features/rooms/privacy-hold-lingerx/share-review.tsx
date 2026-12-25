@@ -264,6 +264,7 @@ export default function RoomSharing({
               <Button
                 type="button"
                 size="compact"
+                data-voice-risk="never"
                 disabled={!peerId || proposeFile.isPending}
                 onClick={() => void stage()}
               >

@@ -821,6 +821,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                     <Button
                       aria-label={t(m.redeemAction)}
                       title={t(m.redeemAction)}
+                      data-voice-risk="never"
                       disabled={!redeemInput.trim()}
                       size="compact"
                       tone="secondary"
