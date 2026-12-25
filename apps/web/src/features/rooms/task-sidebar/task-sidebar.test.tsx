@@ -296,10 +296,56 @@ describe("TaskSidebar", () => {
     fireEvent.click(await screen.findByTestId("md-unsaved-discard"));
     await waitFor(() => expect(info).toHaveFocus());
     expect(doc).not.toBeInTheDocument();
-    expect(strip).toHaveAttribute("role", "tablist");
-    expect(group.getAllByRole("tab")).toEqual([tasks, info]);
-    expect(info).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tabpanel", { name: "Room info" })).toBeVisible();
+    expect(strip).toHaveAttribute("role", "group");
+    expect([...strip.querySelectorAll("[aria-controls]")]).toEqual([
+      tasks,
+      info,
+    ]);
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
+    const region = screen.getByRole("region", { name: "Room info" });
+    expect(region).toBeVisible();
+    expect(info).toHaveAttribute("aria-controls", region.id);
+    expect(region).toHaveAttribute("aria-labelledby", info.id);
+  });
+
+  it("keeps the empty macOS launcher free of current views", async () => {
+    renderMacSidebar(threadTestRuntime(), []);
+    expect(await screen.findByTestId("panel-launcher")).toBeVisible();
+    expect(screen.queryByRole("group", { name: "Panel tabs" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Panel tabs" })).toBeNull();
+    expect(screen.queryByRole("button", { current: "page" })).toBeNull();
+  });
+
+  it("switches between Terminals and Collaboration on macOS with no file open", async () => {
+    renderMacSidebar(threadTestRuntime(), [
+      { kind: "terminals", title: "Terminals" },
+      { kind: "collaboration", title: "Collaboration" },
+    ]);
+    const strip = await screen.findByRole("group", { name: "Panel tabs" });
+    const group = within(strip);
+    const terminal = group.getByRole("button", { name: "Terminals" });
+    const collab = group.getByRole("button", { name: "Collaboration" });
+    expect(group.queryByRole("tab")).toBeNull();
+    for (const button of [terminal, collab]) {
+      expect(button.tabIndex).toBe(0);
+      expect(button).not.toHaveAttribute("aria-selected");
+      expect(button).not.toHaveAttribute("aria-pressed");
+    }
+    act(() => terminal.focus());
+    expect(terminal).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([collab]);
+    fireEvent.click(terminal);
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([
+      terminal,
+    ]);
+    const region = screen.getByRole("region", { name: "Terminals" });
+    expect(terminal).toHaveAttribute("aria-controls", region.id);
+    expect(region).toHaveAttribute("aria-labelledby", terminal.id);
+    fireEvent.keyDown(terminal, { key: "ArrowRight" });
+    expect(collab).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([collab]);
+    expect(region).not.toBeVisible();
+    expect(screen.getByRole("region", { name: "Collaboration" })).toBeVisible();
   });
 
   it("keeps macOS focus and order when the first Files view opens and the last closes", async () => {
@@ -307,15 +353,21 @@ describe("TaskSidebar", () => {
       { kind: "agentTasks", title: "Tasks" },
       { kind: "roomInfo", title: "Room info" },
     ]);
-    const info = await screen.findByRole("tab", { name: "Room info" });
-    const tasks = screen.getByRole("tab", { name: "Tasks" });
+    const strip = await screen.findByRole("group", { name: "Panel tabs" });
+    const group = within(strip);
+    const info = group.getByRole("button", {
+      name: "Room info",
+      current: "page",
+    });
+    const tasks = group.getByRole("button", { name: "Tasks", current: false });
+    const region = screen.getByRole("region", { name: "Room info" });
+    expect(info).toHaveAttribute("aria-controls", region.id);
     fireEvent.click(screen.getByRole("button", { name: "Add panel view" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Files" }));
-    const group = within(
-      await screen.findByRole("group", { name: "Panel tabs" }),
-    );
+    expect(screen.getByRole("group", { name: "Panel tabs" })).toBe(strip);
     const files = group.getByRole("button", { name: "Files", current: "page" });
     await waitFor(() => expect(files).toHaveFocus());
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([files]);
     fireEvent.keyDown(files, { key: "ArrowLeft" });
     expect(info).toHaveFocus();
     expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
@@ -337,15 +389,15 @@ describe("TaskSidebar", () => {
     expect(files).toHaveFocus();
     fireEvent.click(group.getByRole("button", { name: "Close Files" }));
     await waitFor(() => expect(info).toHaveFocus());
-    expect(screen.getByRole("tab", { selected: true, name: "Room info" })).toBe(
-      info,
-    );
-    expect(screen.getByRole("tabpanel", { name: "Room info" })).toBeVisible();
-    expect(screen.getByRole("tab", { name: "Tasks", selected: false })).toBe(
+    expect(screen.getByRole("group", { name: "Panel tabs" })).toBe(strip);
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
+    expect(screen.getByRole("region", { name: "Room info" })).toBe(region);
+    expect(region).toBeVisible();
+    expect(group.getByRole("button", { name: "Tasks", current: false })).toBe(
       tasks,
     );
-    expect(tasks.tabIndex).toBe(-1);
-    expect(info).not.toHaveAttribute("aria-current");
+    expect(tasks.tabIndex).toBe(0);
+    expect(info).not.toHaveAttribute("aria-selected");
   });
 
   it.each(["win32", "linux", undefined])(

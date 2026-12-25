@@ -262,10 +262,9 @@ export function TaskSidebar({
   const tabsById = Object.fromEntries(tabs.map((tab) => [tab.id, tab]));
   const activeTab = activeTabId ? tabsById[activeTabId] : undefined;
   const launcherOpen = tabs.length === 0;
-  // The macOS Electron Files and document switcher exposed settable inactive
-  // tabs. Keep the group consistent even when another view is selected.
-  const asButtons =
-    desktopPlatform() === "darwin" && tabs.some((tab) => tab.kind === "file");
+  // macOS Electron exposes a writable selection value on inactive tabs.
+  // Keep the button roles stable as views open and close.
+  const asButtons = desktopPlatform() === "darwin";
   const [parkedTerminal, setParkedTerminal] = useState<PanelTab>();
   if (activeTab?.kind === "terminals" && open && !parkedTerminal) {
     setParkedTerminal(activeTab);
