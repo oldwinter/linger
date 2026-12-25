@@ -355,6 +355,20 @@ export function extractCliToolsErrorStatus(error: unknown): number | null {
   return null;
 }
 
+export type CliToolsHttpErrorKind =
+  | "invalid_request"
+  | "airgap_blocked"
+  | "forbidden"
+  | "job_not_found"
+  | "unsupported_daemon"
+  | "job_conflict"
+  | "package_manager_missing"
+  | "unsupported_platform"
+  | "daemon_request_failed"
+  | "computer_offline"
+  | "timeout"
+  | "unknown";
+
 export function isCliToolsUnsupportedError(error: unknown): boolean {
   const code = extractCliToolsErrorCode(error);
   if (
@@ -367,18 +381,48 @@ export function isCliToolsUnsupportedError(error: unknown): boolean {
   }
   const status = extractCliToolsErrorStatus(error);
   if (status === 501) return true;
-  if (status === 404 && code !== "LOCAL_COMPUTER_NOT_FOUND") return true;
+  if (
+    status === 404 &&
+    code !== "LOCAL_COMPUTER_NOT_FOUND" &&
+    code !== "CLI_TOOL_JOB_NOT_FOUND"
+  ) {
+    return true;
+  }
   return false;
 }
 
 export function isCliToolsOfflineError(error: unknown): boolean {
   if (error instanceof TeamHubTransportError) return true;
   const code = extractCliToolsErrorCode(error);
-  return code === "LOCAL_COMPUTER_OFFLINE" || code === "COMPUTER_OFFLINE";
+  if (code === "LOCAL_COMPUTER_OFFLINE" || code === "COMPUTER_OFFLINE") {
+    return true;
+  }
+  return extractCliToolsErrorStatus(error) === 503 && code === "";
 }
 
 export function isCliToolsAirgapError(error: unknown): boolean {
   return extractCliToolsErrorCode(error) === "AIRGAP_BLOCKED";
+}
+
+export function classifyCliToolsHttpError(
+  error: unknown,
+): CliToolsHttpErrorKind {
+  const code = extractCliToolsErrorCode(error);
+  const status = extractCliToolsErrorStatus(error);
+
+  if (code === "AIRGAP_BLOCKED") return "airgap_blocked";
+  if (code === "CLI_TOOL_JOB_NOT_FOUND") return "job_not_found";
+  if (isCliToolsUnsupportedError(error)) return "unsupported_daemon";
+  if (code === "CLI_TOOL_JOB_CONFLICT") return "job_conflict";
+  if (code === "PACKAGE_MANAGER_MISSING") return "package_manager_missing";
+  if (code === "UNSUPPORTED_PLATFORM") return "unsupported_platform";
+  if (code === "DAEMON_REQUEST_FAILED") return "daemon_request_failed";
+  if (code === "LOCAL_AI_CONTROL_TIMEOUT" || status === 504) return "timeout";
+  if (isCliToolsOfflineError(error)) return "computer_offline";
+  if (code === "FORBIDDEN" || status === 403) return "forbidden";
+  if (code === "INVALID_REQUEST" || status === 400) return "invalid_request";
+  if (status === 502) return "daemon_request_failed";
+  return "unknown";
 }
 
 export function isToolReadyForAgents(tool: CliToolEntry): boolean {

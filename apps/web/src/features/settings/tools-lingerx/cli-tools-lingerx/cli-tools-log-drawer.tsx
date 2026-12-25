@@ -6,6 +6,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { CopyValueButton } from "@/features/local-computer/computer-setup-instructions";
 import { SettingsStatusBadge } from "@/features/settings/settings-ui";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
@@ -47,6 +48,19 @@ function statusBadgeTone(
     default:
       return "neutral";
   }
+}
+
+function formatTerminalJobError(
+  job: CliToolJobResponse | null,
+  t: Translate,
+): string {
+  const code = job?.error_code?.trim().toUpperCase();
+  if (code === "AIRGAP_BLOCKED") return t(m.errorAirgapBlocked);
+  if (code === "CLI_TOOL_JOB_TIMEOUT") return t(m.logDrawerErrorTimeout);
+  if (code === "CLI_TOOL_JOB_FAILED") {
+    return job?.error_message?.trim() || t(m.logDrawerErrorFailed);
+  }
+  return job?.error_message?.trim() || t(m.logDrawerFailedFallback);
 }
 
 export function CliToolsLogDrawer({
@@ -248,9 +262,10 @@ export function CliToolsLogDrawer({
         {status === "failed" ? (
           <p
             className="rounded-lg bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-app-danger"
+            data-testid="cli-tools-log-error"
             role="alert"
           >
-            {job?.error_message?.trim() || t(m.logDrawerFailedFallback)}
+            {formatTerminalJobError(job, t)}
           </p>
         ) : null}
 

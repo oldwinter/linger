@@ -28,11 +28,13 @@ import { ToolCliToolsPanel } from "../panels/tool-cli-tools-panel";
 import { ToolConnectorsPanel } from "../panels/tool-connectors-panel";
 import { cliToolsNetworkSourceMessages } from "./cli-tools-network-source.messages";
 import {
+  classifyCliToolsHttpError,
   CLI_TOOL_JOB_POLL_INTERVAL_MS,
   CLI_TOOLS_JOB_CANCEL_PATH,
   CLI_TOOLS_JOB_DETAIL_PATH,
   CLI_TOOLS_JOBS_PATH,
   CLI_TOOLS_STATUS_PATH,
+  isCliToolsUnsupportedError,
   resolveAllowlistedLoginCommand,
   type CliToolEntry,
   type CliToolsStatusResponse,
@@ -588,6 +590,17 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     const installBtn = screen.getByTestId("cli-tool-install-linear");
     expect(installBtn).toBeDisabled();
     expect(installBtn).toHaveAttribute("data-voice-risk", "never");
+
+    // Airgap (Flight Mode) also disables Upgrade and Uninstall in the overflow menu.
+    fireEvent.click(screen.getByTestId("cli-tool-more-rg"));
+    const upgradeItem = await screen.findByRole("menuitem", {
+      name: "Upgrade",
+    });
+    const uninstallItem = screen.getByRole("menuitem", { name: "Uninstall" });
+    expect(upgradeItem).toBeDisabled();
+    expect(uninstallItem).toBeDisabled();
+    expect(uninstallItem).toHaveAttribute("data-voice-risk", "never");
+    expect(uninstallItem.getAttribute("title")).toContain("Flight Mode");
   });
 
   it("shows missing Homebrew/npm warning badges and expands the setup guide", async () => {
@@ -920,28 +933,42 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     expect(screen.queryByTestId("cli-tools-all-cli-badge")).toBeNull();
   });
 
-  it("degrades gracefully on 404 / CLI_TOOLS_UNSUPPORTED_DAEMON and offline computers", async () => {
-    const runtime = createTestTeamHubRuntime();
-    installDefaultHerdrOffline(runtime);
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+  it("degrades gracefully on 409 CLI_TOOLS_UNSUPPORTED_DAEMON, undeployed 404, and offline computers", async () => {
+    // 1. Track B locked 409 CLI_TOOLS_UNSUPPORTED_DAEMON
+    const runtime409 = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime409);
+    runtime409.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
       teamHubErrorResponse(
-        404,
+        409,
         "CLI_TOOLS_UNSUPPORTED_DAEMON",
         "unsupported local daemon",
       ),
     );
 
-    renderCliToolsPanel({ runtime, simple: false });
+    renderCliToolsPanel({ runtime: runtime409, simple: false });
 
-    const unsupportedCard = await screen.findByTestId(
+    const unsupported409Card = await screen.findByTestId(
       "cli-tools-unsupported-card",
     );
-    expect(unsupportedCard).toHaveTextContent("Upgrade LingerX Computer");
-    expect(unsupportedCard).not.toHaveTextContent(
+    expect(unsupported409Card).toHaveTextContent("Upgrade LingerX Computer");
+    expect(unsupported409Card).not.toHaveTextContent(
       "CLI_TOOLS_UNSUPPORTED_DAEMON",
     );
 
-    // Offline computer degrades without calling /cli-tools
+    // 2. Undeployed backend 404 route on status endpoint
+    cleanup();
+    const runtime404 = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime404);
+    runtime404.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+      teamHubErrorResponse(404, "NOT_FOUND", "route not found"),
+    );
+
+    renderCliToolsPanel({ runtime: runtime404, simple: false });
+    expect(
+      await screen.findByTestId("cli-tools-unsupported-card"),
+    ).toHaveTextContent("Upgrade LingerX Computer");
+
+    // 3. Offline computer degrades without calling /cli-tools
     cleanup();
     const offlineRuntime = createTestTeamHubRuntime();
     offlineRuntime.seed.localComputers[0]!.status = "offline";
@@ -956,6 +983,211 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
       await screen.findByTestId("cli-tools-offline-card"),
     ).toHaveTextContent("This computer is offline");
     expect(statusCalled).toBe(0);
+  });
+
+  it("maps every Track B HTTP error code and job terminal error code to clean localized messages", async () => {
+    // Contract classification checks (including keeping 404 CLI_TOOL_JOB_NOT_FOUND distinct from undeployed 404)
+    expect(
+      classifyCliToolsHttpError({ status: 400, code: "INVALID_REQUEST" }),
+    ).toBe("invalid_request");
+    expect(
+      classifyCliToolsHttpError({ status: 403, code: "AIRGAP_BLOCKED" }),
+    ).toBe("airgap_blocked");
+    expect(classifyCliToolsHttpError({ status: 403, code: "FORBIDDEN" })).toBe(
+      "forbidden",
+    );
+    expect(
+      classifyCliToolsHttpError({
+        status: 404,
+        code: "CLI_TOOL_JOB_NOT_FOUND",
+      }),
+    ).toBe("job_not_found");
+    expect(
+      isCliToolsUnsupportedError({
+        status: 404,
+        code: "CLI_TOOL_JOB_NOT_FOUND",
+      }),
+    ).toBe(false);
+    expect(
+      isCliToolsUnsupportedError({
+        status: 409,
+        code: "CLI_TOOLS_UNSUPPORTED_DAEMON",
+      }),
+    ).toBe(true);
+    expect(
+      classifyCliToolsHttpError({ status: 409, code: "CLI_TOOL_JOB_CONFLICT" }),
+    ).toBe("job_conflict");
+    expect(
+      classifyCliToolsHttpError({
+        status: 409,
+        code: "PACKAGE_MANAGER_MISSING",
+      }),
+    ).toBe("package_manager_missing");
+    expect(
+      classifyCliToolsHttpError({ status: 409, code: "UNSUPPORTED_PLATFORM" }),
+    ).toBe("unsupported_platform");
+    expect(
+      classifyCliToolsHttpError({ status: 502, code: "DAEMON_REQUEST_FAILED" }),
+    ).toBe("daemon_request_failed");
+    expect(
+      classifyCliToolsHttpError({ status: 503, code: "COMPUTER_OFFLINE" }),
+    ).toBe("computer_offline");
+    expect(
+      classifyCliToolsHttpError({
+        status: 504,
+        code: "LOCAL_AI_CONTROL_TIMEOUT",
+      }),
+    ).toBe("timeout");
+
+    // Live UI rendering for HTTP start-job errors
+    const httpCases: Array<{
+      readonly status: number;
+      readonly code: string;
+      readonly expectedText: string;
+    }> = [
+      {
+        status: 400,
+        code: "INVALID_REQUEST",
+        expectedText: "could not be validated",
+      },
+      {
+        status: 403,
+        code: "AIRGAP_BLOCKED",
+        expectedText: "Flight Mode is enabled",
+      },
+      {
+        status: 403,
+        code: "FORBIDDEN",
+        expectedText: "do not have permission",
+      },
+      {
+        status: 409,
+        code: "CLI_TOOL_JOB_CONFLICT",
+        expectedText: "already running",
+      },
+      {
+        status: 409,
+        code: "PACKAGE_MANAGER_MISSING",
+        expectedText: "No supported package manager",
+      },
+      {
+        status: 409,
+        code: "UNSUPPORTED_PLATFORM",
+        expectedText: "not available on this computer's operating system",
+      },
+      {
+        status: 502,
+        code: "DAEMON_REQUEST_FAILED",
+        expectedText: "could not complete the request",
+      },
+      {
+        status: 503,
+        code: "COMPUTER_OFFLINE",
+        expectedText: "went offline",
+      },
+      {
+        status: 504,
+        code: "LOCAL_AI_CONTROL_TIMEOUT",
+        expectedText: "took too long to respond",
+      },
+    ];
+
+    for (const item of httpCases) {
+      const runtime = createTestTeamHubRuntime();
+      installDefaultHerdrOffline(runtime);
+      runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+        makeStatusSnapshot(),
+      );
+      runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), () =>
+        teamHubErrorResponse(item.status, item.code, item.code),
+      );
+
+      renderCliToolsPanel({ runtime, simple: false });
+      fireEvent.click(await screen.findByTestId("cli-tool-install-linear"));
+      expect(
+        await screen.findByTestId("cli-tools-action-error"),
+      ).toHaveTextContent(item.expectedText);
+      cleanup();
+    }
+
+    // Live UI rendering for 404 CLI_TOOL_JOB_NOT_FOUND during job polling (must NOT degrade to unsupported)
+    {
+      const runtime = createTestTeamHubRuntime();
+      installDefaultHerdrOffline(runtime);
+      runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+        makeStatusSnapshot(),
+      );
+      runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), () => ({
+        job_id: "job-missing-1",
+        tool_id: "linear",
+        action: "install",
+        command_preview: "brew install schpet/tap/linear",
+        status: "running",
+      }));
+      runtime.server.on("GET", asPath(CLI_TOOLS_JOB_DETAIL_PATH), () =>
+        teamHubErrorResponse(404, "CLI_TOOL_JOB_NOT_FOUND", "job missing"),
+      );
+
+      renderCliToolsPanel({ runtime, simple: false });
+      fireEvent.click(await screen.findByTestId("cli-tool-install-linear"));
+      expect(
+        await screen.findByTestId("cli-tools-action-error"),
+      ).toHaveTextContent("no longer available");
+      expect(screen.queryByTestId("cli-tools-unsupported-card")).toBeNull();
+      cleanup();
+    }
+
+    // Live UI rendering for job terminal error_codes: CLI_TOOL_JOB_TIMEOUT, CLI_TOOL_JOB_FAILED, AIRGAP_BLOCKED
+    const terminalCases: Array<{
+      readonly errorCode: string;
+      readonly expectedText: string;
+    }> = [
+      {
+        errorCode: "CLI_TOOL_JOB_TIMEOUT",
+        expectedText: "timed out before finishing",
+      },
+      {
+        errorCode: "CLI_TOOL_JOB_FAILED",
+        expectedText: "task failed to complete",
+      },
+      {
+        errorCode: "AIRGAP_BLOCKED",
+        expectedText: "Flight Mode is enabled",
+      },
+    ];
+
+    for (const tc of terminalCases) {
+      const runtime = createTestTeamHubRuntime();
+      installDefaultHerdrOffline(runtime);
+      runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+        makeStatusSnapshot(),
+      );
+      runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), () => ({
+        job_id: `job-${tc.errorCode}`,
+        tool_id: "linear",
+        action: "install",
+        command_preview: "brew install schpet/tap/linear",
+        status: "running",
+      }));
+      runtime.server.on("GET", asPath(CLI_TOOLS_JOB_DETAIL_PATH), () => ({
+        job_id: `job-${tc.errorCode}`,
+        tool_id: "linear",
+        action: "install",
+        status: "failed",
+        exit_code: 1,
+        command_preview: "brew install schpet/tap/linear",
+        log_lines: ["fatal: command aborted"],
+        next_cursor: 1,
+        error_code: tc.errorCode,
+      }));
+
+      renderCliToolsPanel({ runtime, simple: false });
+      fireEvent.click(await screen.findByTestId("cli-tool-install-linear"));
+      expect(
+        await screen.findByTestId("cli-tools-log-error"),
+      ).toHaveTextContent(tc.expectedText);
+      cleanup();
+    }
   });
 
   it("shows progressive LingerX Terminal sign-in when herdr-core is online and sends only allowlisted backend login commands", async () => {

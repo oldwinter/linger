@@ -52,6 +52,7 @@ import { CliToolsLogDrawer } from "../cli-tools-lingerx/cli-tools-log-drawer";
 import {
   allocateCliToolsGeneration,
   cancelLocalCliToolJob,
+  classifyCliToolsHttpError,
   CLI_TOOL_CATEGORY_ORDER,
   CLI_TOOL_JOB_POLL_INTERVAL_MS,
   CURATED_CLI_TOOL_COUNT,
@@ -59,7 +60,6 @@ import {
   fetchLocalCliToolJob,
   fetchLocalCliToolsStatus,
   HOMEBREW_INSTALL_COMMAND,
-  isCliToolsAirgapError,
   isCliToolsOfflineError,
   isCliToolsUnsupportedError,
   isTerminalCliToolJobStatus,
@@ -127,11 +127,39 @@ function categoryHeading(category: CliToolCategory, t: Translate): string {
   }
 }
 
-function formatActionError(error: unknown, t: Translate): string {
-  if (isCliToolsAirgapError(error)) return t(m.errorAirgapBlocked);
-  if (isCliToolsUnsupportedError(error)) return t(m.errorUnsupported);
-  if (isCliToolsOfflineError(error)) return t(m.errorOffline);
-  return t(m.errorStartFailed);
+function formatActionError(
+  error: unknown,
+  t: Translate,
+  fallback: "start" | "cancel" = "start",
+): string {
+  switch (classifyCliToolsHttpError(error)) {
+    case "invalid_request":
+      return t(m.errorInvalidRequest);
+    case "airgap_blocked":
+      return t(m.errorAirgapBlocked);
+    case "forbidden":
+      return t(m.errorForbidden);
+    case "job_not_found":
+      return t(m.errorJobNotFound);
+    case "unsupported_daemon":
+      return t(m.errorUnsupported);
+    case "job_conflict":
+      return t(m.errorJobConflict);
+    case "package_manager_missing":
+      return t(m.errorPackageManagerMissing);
+    case "unsupported_platform":
+      return t(m.errorUnsupportedPlatform);
+    case "daemon_request_failed":
+      return t(m.errorComputerRequestFailed);
+    case "computer_offline":
+      return t(m.errorOffline);
+    case "timeout":
+      return t(m.errorRequestTimeout);
+    default:
+      return t(
+        fallback === "cancel" ? m.errorCancelFailed : m.errorStartFailed,
+      );
+  }
 }
 
 export function ToolCliToolsPanel() {
@@ -400,10 +428,13 @@ export function ToolCliToolsPanel() {
         ) {
           return;
         }
-        // Keep polling transiently unless the backend reports unsupported/offline.
+        // Stop polling on terminal transport/contract errors (including 404 job not found).
+        const kind = classifyCliToolsHttpError(error);
         if (
-          isCliToolsUnsupportedError(error) ||
-          isCliToolsOfflineError(error)
+          kind === "unsupported_daemon" ||
+          kind === "computer_offline" ||
+          kind === "job_not_found" ||
+          kind === "forbidden"
         ) {
           reportPollingError(error);
           return;
@@ -538,9 +569,9 @@ export function ToolCliToolsPanel() {
             ? [...prev.log_lines, ...(updated.log_lines ?? [])]
             : (updated.log_lines ?? []),
       }));
-    } catch {
+    } catch (error) {
       if (activeGenRef.current !== gen) return;
-      setCancelError(t(m.errorCancelFailed));
+      setCancelError(formatActionError(error, t, "cancel"));
     } finally {
       if (activeGenRef.current === gen) {
         setCancellingJob(false);
@@ -1244,6 +1275,7 @@ export function ToolCliToolsPanel() {
       {pendingUninstall && pendingUninstall.connectionGen === connectionGen ? (
         <ConfirmDialog
           cancelLabel={t(m.uninstallCancelling)}
+          confirmDisabled={airgapEnabled}
           confirmLabel={t(m.uninstallConfirmAction)}
           confirmTone="danger"
           description={t(m.uninstallConfirmDescription, {

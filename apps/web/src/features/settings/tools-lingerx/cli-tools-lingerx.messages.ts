@@ -123,7 +123,8 @@ export const cliToolsMessages = defineMessages("cliToolsLingerx", {
   installerAuto: "Auto",
   installerBrew: "Homebrew",
   installerNpm: "npm",
-  blockedAirgapReason: "Disabled while Flight Mode is on.",
+  blockedAirgapReason:
+    "Disabled while Flight Mode is on (install, upgrade, and uninstall are paused).",
   blockedMissingInstallerReason:
     "Install Homebrew or npm on this computer first.",
   blockedUnsupportedOsReason:
@@ -148,6 +149,10 @@ export const cliToolsMessages = defineMessages("cliToolsLingerx", {
   logDrawerClose: "Close",
   logDrawerFailedFallback:
     "The command did not finish cleanly. Check the output above for details.",
+  logDrawerErrorTimeout:
+    "The task timed out before finishing. Check the output above and try again.",
+  logDrawerErrorFailed:
+    "The task failed to complete. Check the output above for details.",
 
   // Uninstall confirm dialog
   uninstallConfirmTitle: "Uninstall {name}?",
@@ -163,8 +168,24 @@ export const cliToolsMessages = defineMessages("cliToolsLingerx", {
   harnessesRedirectAction: "Computer Settings",
 
   // Inline action errors
+  errorInvalidRequest:
+    "That tool action could not be validated. Refresh the list and try again.",
   errorAirgapBlocked:
-    "Flight Mode is enabled on this computer. Turn off Flight Mode to install or upgrade tools.",
+    "Flight Mode is enabled on this computer. Turn off Flight Mode to install, upgrade, or uninstall tools.",
+  errorForbidden:
+    "You do not have permission to change shared CLI tools on this computer.",
+  errorJobNotFound:
+    "This task is no longer available. Refresh to inspect the latest tool status.",
+  errorJobConflict:
+    "Another tool installation or update is already running on this computer. Wait for it to finish and try again.",
+  errorPackageManagerMissing:
+    "No supported package manager was found on this computer. Install Homebrew or npm first using the setup guide above.",
+  errorUnsupportedPlatform:
+    "One-click management for this tool is not available on this computer's operating system.",
+  errorComputerRequestFailed:
+    "This computer could not complete the request. Try again in a moment.",
+  errorRequestTimeout:
+    "This computer took too long to respond. Try refreshing in a moment.",
   errorUnsupported:
     "Please upgrade LingerX Computer on this computer\u2014this feature activates automatically once supported.",
   errorOffline:
