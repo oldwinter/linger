@@ -194,16 +194,49 @@ public struct RunWatchView: View {
                         }
 
                         if currentModel.isLive {
-                            TownDestructiveButton(
-                                label: TownL10n.string("runwatch_stop_run", language: language),
-                                loading: isBusy
-                            ) {
-                                guard let workspace, workspace === store.currentWorkspace else { return }
-                                stopConfirm = RunWatchStopConfirmation(
-                                    roomId: roomId,
-                                    runId: runId,
-                                    workspace: workspace
+                            let matchedStop = store.runStopRetryState.matchesRun(roomId: roomId, runId: runId)
+                                ? store.runStopRetryState
+                                : nil
+                            let stopPhase = matchedStop?.phase ?? .idle
+                            if stopPhase == .retryRequired {
+                                let reasonKey: String = {
+                                    switch matchedStop?.failureReason {
+                                    case .offline:
+                                        return "run_stop_offline_hint"
+                                    case .timeout:
+                                        return "run_stop_timeout_hint"
+                                    default:
+                                        return "run_stop_not_delivered"
+                                    }
+                                }()
+                                TownNoticeBanner(
+                                    message: TownL10n.string(reasonKey, table: "StopRetry", language: language),
+                                    isError: true
                                 )
+                            }
+                            TownDestructiveButton(
+                                label: {
+                                    switch stopPhase {
+                                    case .stopping:
+                                        return TownL10n.string("run_stop_stopping", table: "StopRetry", language: language)
+                                    case .retryRequired:
+                                        return TownL10n.string("run_stop_retry_action", table: "StopRetry", language: language)
+                                    case .idle, .stopped:
+                                        return TownL10n.string("runwatch_stop_run", language: language)
+                                    }
+                                }(),
+                                loading: isBusy || stopPhase == .stopping
+                            ) {
+                                guard stopPhase != .stopping, let workspace, workspace === store.currentWorkspace else { return }
+                                if stopPhase == .retryRequired {
+                                    Task { await store.cancelRun(roomId: roomId, runId: runId, workspace: workspace) }
+                                } else {
+                                    stopConfirm = RunWatchStopConfirmation(
+                                        roomId: roomId,
+                                        runId: runId,
+                                        workspace: workspace
+                                    )
+                                }
                             }
                         }
 

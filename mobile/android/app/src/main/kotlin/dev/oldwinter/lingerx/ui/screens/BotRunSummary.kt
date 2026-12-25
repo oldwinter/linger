@@ -8,6 +8,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.*
+import dev.oldwinter.lingerx.ui.components.RoomStopControlState
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import java.time.Duration
 
@@ -34,24 +35,60 @@ internal fun BotRunSummary(runs: List<RoomRunStatusDto>, open: (String) -> Unit)
 }
 
 @Composable
-internal fun rememberRunStop(
-    detail: RoomDetailScopeDto, state: LingerUiState, vm: LingerAppViewModel,
-): (() -> Unit)? {
-    val run = detail.runStatuses.singleOrNull { it.isActive && it.roomId == detail.roomId && it.runId.isNotBlank() }
-        ?: return null
-    if (!state.canStopRun(state, detail.roomId, run.runId)) return null
+internal fun rememberRunStopControl(
+    detail: RoomDetailScopeDto,
+    state: LingerUiState,
+    vm: LingerAppViewModel,
+): RoomStopControlState? {
+    val run = selectActiveStopTargetRun(detail.runStatuses, detail.roomId) ?: return null
+    val canControl = state.canStopRun(state, detail.roomId, run.runId) ||
+        (!state.core.online && state.canWriteRoom(detail.roomId) && !state.core.suspended)
+    if (!canControl) return null
+
+    val stopRetry by vm.runStopRetryState.collectAsState()
+    val matchedRetry = stopRetry.takeIf { it.matchesRun(detail.roomId, run.runId) }
+    val phase = matchedRetry?.phase ?: RunStopPhase.IDLE
+
     var confirm by remember(state.identityKey(), detail.roomId, run.runId) { mutableStateOf<LingerUiState?>(null) }
-    var busy by remember(state.identityKey(), detail.roomId, run.runId) { mutableStateOf(false) }
     val origin = confirm
-    if (origin != null && state.canStopRun(origin, detail.roomId, run.runId)) RunStopConfirmSheet(
-        body = stringResource(R.string.runwatch_stop_body_named, run.agent.displayName, detail.room?.title().orEmpty()),
-        onDismiss = { confirm = null }, onConfirm = {
-            if (!busy && confirm === origin) {
-                confirm = null
-                busy = true
-                vm.stopRoomRun(origin, detail.roomId, run.runId) { busy = false }
+    if (origin != null && (state.canStopRun(origin, detail.roomId, run.runId) || !state.core.online)) {
+        RunStopConfirmSheet(
+            body = stringResource(R.string.runwatch_stop_body_named, run.agent.displayName, detail.room?.title().orEmpty()),
+            onDismiss = { confirm = null },
+            onConfirm = {
+                if (confirm === origin && phase != RunStopPhase.STOPPING) {
+                    confirm = null
+                    vm.stopRoomRun(origin, detail.roomId, run.runId)
+                }
+            },
+        )
+    }
+
+    return RoomStopControlState(
+        runId = run.runId,
+        phase = phase,
+        failureReason = matchedRetry?.failureReason,
+        onRequestStop = {
+            if (phase == RunStopPhase.IDLE) {
+                confirm = state
+            }
+        },
+        onRetryStop = {
+            if (phase == RunStopPhase.RETRY_REQUIRED) {
+                vm.stopRoomRun(state, detail.roomId, run.runId)
             }
         },
     )
-    return if (busy) null else ({ confirm = state })
+}
+
+@Composable
+internal fun rememberRunStop(
+    detail: RoomDetailScopeDto, state: LingerUiState, vm: LingerAppViewModel,
+): (() -> Unit)? {
+    val control = rememberRunStopControl(detail, state, vm) ?: return null
+    return when (control.phase) {
+        RunStopPhase.STOPPING, RunStopPhase.STOPPED -> null
+        RunStopPhase.RETRY_REQUIRED -> control.onRetryStop
+        RunStopPhase.IDLE -> control.onRequestStop
+    }
 }

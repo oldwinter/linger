@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="run_stop_stopping">Stopping…</string>
+    <string name="run_stop_not_delivered">Stop didn\'t go through</string>
+    <string name="run_stop_timeout_hint">No stop confirmation yet</string>
+    <string name="run_stop_offline_hint">Offline — stop didn\'t go through</string>
+    <string name="run_stop_retry_action">Retry stop</string>
+    <string name="run_stop_stopping_a11y">Stopping current run</string>
+    <string name="run_stop_retry_a11y">Retry stopping current run</string>
+</resources>

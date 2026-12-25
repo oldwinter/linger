@@ -320,6 +320,10 @@ export function projectRuntimeChatPresentation(
         selected.stage = currentStage;
         selected.queueAhead = currentQueueAhead;
         selected.title = currentTitle;
+        // A resumed or post-compaction live phase in the same segment supersedes
+        // any prior stopped marker so Stop stays reachable.
+        selected.terminalOutcome = undefined;
+        selected.failure = undefined;
         if (event.status === "thinking") {
           selected.marks.push({
             key: `thinking:${record.event_ordinal}`,

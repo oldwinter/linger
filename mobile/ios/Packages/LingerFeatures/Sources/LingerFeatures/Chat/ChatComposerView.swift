@@ -89,8 +89,20 @@ public struct ChatComposerView: View {
         return SkillPickerLogic.filterSkills(skills, query: q.query)
     }
 
+    private var matchedStopRetryState: RunStopRetryState? {
+        guard let activeRun = store.activeStopTargetRun(forRoomId: roomId) else { return nil }
+        let current = store.runStopRetryState
+        return current.matchesRun(roomId: roomId, runId: activeRun.runId) ? current : nil
+    }
+
     public var body: some View {
         VStack(spacing: 6) {
+            if let stopState = matchedStopRetryState,
+               stopState.phase == .stopping || stopState.phase == .retryRequired
+            {
+                runStopFeedbackStrip(stopState)
+            }
+
             if let replyTarget {
                 replyPreviewBanner(replyTarget)
             }
@@ -147,18 +159,32 @@ public struct ChatComposerView: View {
     }
 
     private var primaryActionButton: some View {
-        Group {
+        let stopPhase = matchedStopRetryState?.phase ?? .idle
+        return Group {
             if isStreaming {
-                Button(action: onStopGenerating) {
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(colors.onPrimary)
-                        .frame(width: 13, height: 13)
+                if stopPhase == .stopping {
+                    ProgressView()
+                        .tint(colors.onPrimary)
                         .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.danger))
+                        .background(Circle().fill(colors.danger.opacity(0.65)))
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                        .accessibilityLabel(TownL10n.string("run_stop_stopping_a11y", table: "StopRetry", language: language))
+                } else {
+                    Button(action: onStopGenerating) {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(colors.onPrimary)
+                            .frame(width: 13, height: 13)
+                            .frame(width: 40, height: 40)
+                            .background(Circle().fill(colors.danger))
+                            .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        stopPhase == .retryRequired
+                            ? TownL10n.string("run_stop_retry_a11y", table: "StopRetry", language: language)
+                            : TownL10n.string("ios_chat_stop_a11y", language: language)
+                    )
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(TownL10n.string("ios_chat_stop_a11y", language: language))
             } else if canSend {
                 sendButton
             } else {
@@ -171,6 +197,56 @@ public struct ChatComposerView: View {
                 .accessibilityLabel(TownL10n.string("chat_voice_a11y", language: language))
             }
         }
+    }
+
+    private func runStopFeedbackStrip(_ stopState: RunStopRetryState) -> some View {
+        let isRetry = stopState.phase == .retryRequired
+        let labelKey: String = {
+            if !isRetry { return "run_stop_stopping" }
+            switch stopState.failureReason {
+            case .offline:
+                return "run_stop_offline_hint"
+            case .timeout:
+                return "run_stop_timeout_hint"
+            default:
+                return "run_stop_not_delivered"
+            }
+        }()
+        return HStack(spacing: 8) {
+            if !isRetry {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(colors.inkMuted)
+            }
+            Text(TownL10n.string(labelKey, table: "StopRetry", language: language))
+                .font(TownTypography.meta)
+                .foregroundStyle(isRetry ? colors.danger : colors.inkSecondary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            if isRetry {
+                Button(action: onStopGenerating) {
+                    Text(TownL10n.string("run_stop_retry_action", table: "StopRetry", language: language))
+                        .font(TownTypography.badge.weight(.semibold))
+                        .foregroundStyle(colors.onPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(colors.danger))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(TownL10n.string("run_stop_retry_a11y", table: "StopRetry", language: language))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(isRetry ? colors.dangerSoft : colors.surfaceElevated)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(isRetry ? colors.danger.opacity(0.35) : colors.borderHairline, lineWidth: 0.75)
+                )
+        )
+        .padding(.horizontal, 12)
     }
 
     private var sendButton: some View {

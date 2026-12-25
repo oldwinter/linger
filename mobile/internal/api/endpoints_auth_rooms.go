@@ -453,10 +453,45 @@ func (c *Client) ListRoomRuntimePresentationEvents(ctx context.Context, roomID, 
 
 // CancelRoomRun cancels an active Agent Run via POST /v0/rooms/:roomId/runs/:runId/cancel.
 func (c *Client) CancelRoomRun(ctx context.Context, roomID, runID string) error {
-	reqID := fmt.Sprintf("cancel_%s_%d", runID, time.Now().UnixNano())
-	return c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/rooms/%s/runs/%s/cancel", url.PathEscape(roomID), url.PathEscape(runID)), map[string]string{
+	_, err := c.CancelRoomRunWithRequestID(ctx, roomID, runID, "")
+	return err
+}
+
+// CancelRoomRunWithRequestID requests cancellation of an active Agent Run via
+// POST /v0/rooms/:roomId/runs/:runId/cancel using the caller-provided idempotent
+// request_id and returns the server's receipt without assuming termination.
+func (c *Client) CancelRoomRunWithRequestID(ctx context.Context, roomID, runID, requestID string) (RoomRunCancelResult, error) {
+	roomID = strings.TrimSpace(roomID)
+	runID = strings.TrimSpace(runID)
+	if roomID == "" || runID == "" {
+		return RoomRunCancelResult{}, errors.New("api: room_id and run_id are required")
+	}
+	reqID := strings.TrimSpace(requestID)
+	if reqID == "" {
+		reqID = fmt.Sprintf("cancel_%s_%d", runID, time.Now().UnixNano())
+	}
+	var raw json.RawMessage
+	err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/rooms/%s/runs/%s/cancel", url.PathEscape(roomID), url.PathEscape(runID)), map[string]string{
 		"request_id": reqID,
-	}, nil)
+	}, &raw)
+	if err != nil {
+		return RoomRunCancelResult{}, err
+	}
+	var out RoomRunCancelResult
+	if trimmed := strings.TrimSpace(string(raw)); trimmed != "" && trimmed != "null" {
+		if uErr := json.Unmarshal(raw, &out); uErr != nil {
+			return RoomRunCancelResult{}, fmt.Errorf("api: decode cancel run result: %w", uErr)
+		}
+	}
+	out.RunID = strings.TrimSpace(out.RunID)
+	if out.RunID == "" {
+		out.RunID = runID
+	}
+	out.Status = strings.TrimSpace(out.Status)
+	if out.Status == "" {
+		out.Status = "cancel_requested"
+	}
+	return out, nil
 }
 
 // RedeliverRoomRunUnconfirmedInputs retries unconfirmed inputs via POST /v0/rooms/:roomId/runs/:runId/redeliver-unconfirmed-inputs.

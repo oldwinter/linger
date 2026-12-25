@@ -34,11 +34,14 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
 import java.time.Instant
@@ -86,6 +89,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val dirtyScopes: SharedFlow<List<String>> = _dirtyScopes.asSharedFlow()
 
+    private val _runStopRetryState = MutableStateFlow(RunStopRetryState())
+    val runStopRetryState: StateFlow<RunStopRetryState> = _runStopRetryState.asStateFlow()
+    private var runStopTimeoutJob: Job? = null
+    private var runStopIdentityKey: Any? = null
+
     val voicePack: VoicePackManager = VoicePackManager(application.applicationContext, viewModelScope) { _uiState.value }
     private val voiceClient = VoiceClient(
         disconnect = ::disconnectMedia,
@@ -128,6 +136,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         // without going through the voice screen's Back handler.
         viewModelScope.launch {
             _uiState.collect { current ->
+                reconcileRunStopState(current)
                 val session = current.activeVoiceSession ?: return@collect
                 if (!current.hasVoiceSurface(session)) voiceClient.endCall()
             }
@@ -1632,20 +1641,155 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         dispatchAsync("rooms.markRead", buildJsonObject { put("room_id", roomId) }, listOf("core", "rooms"))
     }
 
-    internal fun stopRoomRun(origin: LingerUiState, roomId: String, runId: String, done: () -> Unit) {
+    internal fun clearRunStopRetryState() {
+        runStopTimeoutJob?.cancel()
+        runStopTimeoutJob = null
+        runStopIdentityKey = null
+        _runStopRetryState.value = RunStopRetryState()
+    }
+
+    private fun reconcileRunStopState(current: LingerUiState) {
+        val currentStop = _runStopRetryState.value
+        if (currentStop.phase == RunStopPhase.IDLE) return
+        val identity = current.identityKey()
+        if (current.core.biometricLocked || current.workspaceBlocked ||
+            (runStopIdentityKey != null && runStopIdentityKey != identity)
+        ) {
+            clearRunStopRetryState()
+            return
+        }
+        val activeRoomId = (current.route as? AppRoute.RoomChat)?.roomId
+            ?: current.activeRoomDetail?.roomId
+        val detail = current.activeRoomDetail?.takeIf { it.roomId == currentStop.roomId }
+        val activeTarget = detail?.let { selectActiveStopTargetRun(it.runStatuses, it.roomId) }
+        val trackedRun = detail?.runStatuses?.firstOrNull { it.runId == currentStop.runId }
+        val isTerminal = trackedRun != null && !trackedRun.isActive
+        val reconciled = currentStop.reconcileActiveRun(
+            activeRoomId = activeRoomId,
+            activeRunId = activeTarget?.runId,
+            activeRunIsTerminal = isTerminal,
+        )
+        if (reconciled != currentStop) {
+            if (reconciled.phase == RunStopPhase.IDLE) {
+                runStopTimeoutJob?.cancel()
+                runStopTimeoutJob = null
+                runStopIdentityKey = null
+            }
+            _runStopRetryState.value = reconciled
+        }
+    }
+
+    internal fun stopRoomRun(origin: LingerUiState, roomId: String, runId: String, done: () -> Unit = {}) {
+        val cleanRoom = roomId.trim()
+        val cleanRun = runId.trim()
+        if (cleanRoom.isEmpty() || cleanRun.isEmpty()) {
+            done()
+            return
+        }
+        val startedAt = System.currentTimeMillis()
+        val nextState = _runStopRetryState.value.beginStop(
+            roomId = cleanRoom,
+            runId = cleanRun,
+            nowMs = startedAt,
+        )
+        if (nextState == _runStopRetryState.value && nextState.phase == RunStopPhase.STOPPING) {
+            done()
+            return
+        }
+        val requestId = nextState.requestId
+        runStopIdentityKey = origin.identityKey()
+        _runStopRetryState.value = nextState
+
+        if (!_uiState.value.core.online && !_uiState.value.core.demoMode) {
+            runStopTimeoutJob?.cancel()
+            runStopTimeoutJob = null
+            _runStopRetryState.update {
+                it.onCancelFailure(
+                    roomId = cleanRoom,
+                    runId = cleanRun,
+                    requestId = requestId,
+                    reason = RunStopFailureReason.OFFLINE,
+                )
+            }
+            showToast(appString(R.string.run_stop_offline_hint), isError = true)
+            done()
+            return
+        }
+
+        runStopTimeoutJob?.cancel()
+        runStopTimeoutJob = viewModelScope.launch {
+            delay(RUN_STOP_TIMEOUT_MS)
+            val nowMs = System.currentTimeMillis()
+            val timedOut = _runStopRetryState.value.onTimeout(
+                roomId = cleanRoom,
+                runId = cleanRun,
+                requestId = requestId,
+                nowMs = nowMs,
+            )
+            if (timedOut != _runStopRetryState.value) {
+                _runStopRetryState.value = timedOut
+                showToast(appString(R.string.run_stop_not_delivered), isError = true)
+            }
+        }
+
         val ticket = hostRequest.get()
         workspaceJobs.launch {
             try {
                 val result = voiceClient.start {
-                    if (ticket != hostRequest.get() || !_uiState.value.canStopRun(origin, roomId, runId)) return@start null
+                    if (ticket != hostRequest.get() || !_uiState.value.canStopRun(origin, cleanRoom, cleanRun)) return@start null
                     CoreBridge.dispatch("runs.cancel", buildJsonObject {
-                        put("room_id", roomId)
-                        put("run_id", runId)
+                        put("room_id", cleanRoom)
+                        put("run_id", cleanRun)
+                        put("request_id", requestId)
                     })
-                } ?: return@launch
-                if (ticket == hostRequest.get() && _uiState.value.canActOn(origin)) {
-                    showToast(appString(if (result.ok) R.string.runwatch_stop_requested_toast else R.string.bot_failed),
-                        isError = !result.ok)
+                }
+                if (result == null) {
+                    if (ticket == hostRequest.get() && _runStopRetryState.value.matchesRequest(cleanRoom, cleanRun, requestId)) {
+                        runStopTimeoutJob?.cancel()
+                        runStopTimeoutJob = null
+                        val reason = if (!_uiState.value.core.online) RunStopFailureReason.OFFLINE else RunStopFailureReason.SERVER_UNCONFIRMED
+                        _runStopRetryState.update {
+                            it.onCancelFailure(cleanRoom, cleanRun, requestId, reason)
+                        }
+                        showToast(appString(R.string.run_stop_not_delivered), isError = true)
+                    }
+                    return@launch
+                }
+                if (ticket != hostRequest.get() || !_uiState.value.canActOn(origin)) {
+                    return@launch
+                }
+                if (result.ok) {
+                    val dataObj = result.data?.jsonObject
+                    val status = dataObj?.get("status")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val confirmedTerminal = dataObj?.get("confirmed_terminal")?.jsonPrimitive?.booleanOrNull == true
+                    val updated = _runStopRetryState.value.onCancelAck(
+                        roomId = cleanRoom,
+                        runId = cleanRun,
+                        requestId = requestId,
+                        status = status,
+                        confirmedTerminal = confirmedTerminal,
+                    )
+                    _runStopRetryState.value = updated
+                    if (updated.phase == RunStopPhase.STOPPED) {
+                        runStopTimeoutJob?.cancel()
+                        runStopTimeoutJob = null
+                    }
+                    showToast(appString(R.string.runwatch_stop_requested_toast), isError = false)
+                } else {
+                    if (_runStopRetryState.value.matchesRequest(cleanRoom, cleanRun, requestId)) {
+                        runStopTimeoutJob?.cancel()
+                        runStopTimeoutJob = null
+                        _runStopRetryState.update {
+                            it.onCancelFailure(
+                                roomId = cleanRoom,
+                                runId = cleanRun,
+                                requestId = requestId,
+                                reason = RunStopFailureReason.SERVER_UNCONFIRMED,
+                                errorMessage = result.message,
+                            )
+                        }
+                        showToast(appString(R.string.run_stop_not_delivered), isError = true)
+                    }
                 }
             } finally {
                 done()
@@ -2313,6 +2457,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun revokeHostWork(clearQueued: Boolean = true, keepApproval: Boolean = false) {
         if (!keepApproval) startupHost.set(null)
         pendingPush = null
+        clearRunStopRetryState()
         hostRequest.incrementAndGet()
         lockGeneration.incrementAndGet()
         deepLinks.revoke(clearQueued)

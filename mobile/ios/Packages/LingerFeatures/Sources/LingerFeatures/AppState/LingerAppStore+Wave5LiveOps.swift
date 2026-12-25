@@ -574,39 +574,9 @@ extension LingerAppStore {
     }
 
     func cancelRun(roomId: String, runId: String, workspace: WorkspaceLease) async {
-        guard !runId.isEmpty, workspace === currentWorkspace, canUseWorkspaceNetwork else { return }
-        runWatchBusyByRunId[runId] = true
+        guard !runId.isEmpty, workspace === currentWorkspace else { return }
         clearLiveStopRunTarget()
-        defer {
-            if workspace === currentWorkspace { runWatchBusyByRunId[runId] = false }
-        }
-
-        if core.demoMode {
-            demoStoppedRunIds.insert(runId)
-            liveScope = enrichWave5LiveScope(liveScope)
-            showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
-            return
-        }
-
-        let resp = await dispatchWorkspace(
-            type: "runs.cancel",
-            payload: .object([
-                "room_id": .string(roomId),
-                "run_id": .string(runId),
-            ]),
-            workspace: workspace
-        )
-        guard workspace === currentWorkspace else { return }
-        if resp.ok {
-            showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
-            await syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
-            guard workspace === currentWorkspace else { return }
-            await refreshAllScopes(scopes: ["core", "live", "rooms"])
-        } else {
-            let msg = CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference)
-            runWatchErrorByRunId[runId] = msg
-            showToast(msg, isError: true)
-        }
+        _ = await requestStopRun(roomId: roomId, runId: runId, workspace: workspace, refreshLive: true)
     }
 
     public func redeliverRunInputs(roomId: String, runId: String) async {
@@ -880,6 +850,7 @@ extension LingerAppStore {
         runWatchSyncingByRunId.removeAll()
         runWatchBusyByRunId.removeAll()
         runWatchErrorByRunId.removeAll()
+        clearRunStopRetryState()
         liveTerminalBusySessionIds.removeAll()
         liveSnoozeTargetDecision = nil
         liveStopRunTarget = nil

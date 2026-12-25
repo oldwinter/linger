@@ -146,8 +146,8 @@ internal fun LingerUiState.canMarkAllRead(origin: LingerUiState): Boolean {
 
 internal fun LingerUiState.canStopRun(origin: LingerUiState, roomId: String, runId: String): Boolean =
     canActOn(origin) && canWriteRoom(roomId) && activeRoomDetail?.roomId == roomId &&
-        activeRoomDetail.runStatuses.singleOrNull { it.roomId == roomId && it.isActive }?.runId == runId &&
-        runId.isNotBlank()
+        runId.isNotBlank() &&
+        activeRoomDetail.runStatuses.any { it.roomId == roomId && it.isActive && it.runId == runId }
 
 internal fun LingerUiState.canWriteRoom(id: String): Boolean {
     if (busy || restricted || core.biometricLocked) return false

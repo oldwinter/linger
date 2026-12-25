@@ -45,6 +45,10 @@ public enum TownL10n {
         bundle(for: language).localizedString(forKey: key, value: key, table: "Localizable")
     }
 
+    public static func string(_ key: String, table: String, language: AppLanguagePreference = .system) -> String {
+        bundle(for: language).localizedString(forKey: key, value: key, table: table)
+    }
+
     public static func format(_ key: String, language: AppLanguagePreference = .system, _ args: CVarArg...) -> String {
         let template = string(key, language: language)
         return String(format: template, locale: language.locale, arguments: args)

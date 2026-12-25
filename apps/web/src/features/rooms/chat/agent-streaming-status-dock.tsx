@@ -289,9 +289,22 @@ export type AgentRunStatusView = AgentRuntimeStatusSegment & {
   history: readonly AgentRuntimeStatusSegment[];
 };
 
+function hasOpenContextCompaction(runtimeStatus: AgentRunStatusView): boolean {
+  return runtimeStatus.activities.some(
+    (activity) =>
+      activity.kind === "recovery" &&
+      activity.title === "context_compaction" &&
+      activity.outcome === undefined,
+  );
+}
+
 export function isLiveAgentRunStatus(runtimeStatus: AgentRunStatusView) {
+  const activeRun =
+    isRunWorking(runtimeStatus.runStatus) ||
+    (runtimeStatus.runStatus.status === "active" &&
+      hasOpenContextCompaction(runtimeStatus));
   return (
-    isRunWorking(runtimeStatus.runStatus) &&
+    activeRun &&
     runtimeStatus.state !== "Canceled" &&
     runtimeStatus.state !== "Completed" &&
     runtimeStatus.state !== "Failed" &&
@@ -1978,10 +1991,13 @@ function ForegroundExecutionSection({
       ? m.openAgentStatusActivity
       : m.openAgentsWorkingActivity,
   );
-  const shownEntry = entries.find(
-    (entry) =>
-      entry.key === line.current?.id && entry.runKey === line.current.runKey,
-  );
+  const shownEntry =
+    entries.find(
+      (entry) =>
+        entry.key === line.current?.id && entry.runKey === line.current.runKey,
+    ) ??
+    entries.find((entry) => entry.key === line.current?.id) ??
+    workingEntries[0];
   const shownLiveRun =
     shownEntry?.runtimeStatus && isLiveAgentRunStatus(shownEntry.runtimeStatus)
       ? shownEntry.runtimeStatus.runStatus

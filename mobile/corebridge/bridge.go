@@ -1124,17 +1124,45 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	case "runs.cancel":
 		var p struct {
-			RoomID string `json:"room_id"`
-			RunID  string `json:"run_id"`
+			RoomID    string `json:"room_id"`
+			RunID     string `json:"run_id"`
+			RequestID string `json:"request_id"`
 		}
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		if err := r.store.CancelRun(ctx, p.RoomID, p.RunID); err != nil {
-			return nil, "", err
+		roomID := strings.TrimSpace(p.RoomID)
+		runID := strings.TrimSpace(p.RunID)
+		if roomID == "" || runID == "" {
+			return nil, "INVALID_PAYLOAD", errors.New("room_id and run_id are required")
 		}
-		r.coalescer.MarkDirty("live", "room:"+p.RoomID)
-		return map[string]any{"canceled": true}, "", nil
+		reqID := strings.TrimSpace(p.RequestID)
+		if reqID == "" {
+			reqID = fmt.Sprintf("cancel_%s_%d", runID, time.Now().UnixNano())
+		}
+		res, err := r.store.CancelRunWithRequestID(ctx, roomID, runID, reqID)
+		if err != nil {
+			return map[string]any{
+				"room_id":            roomID,
+				"run_id":             runID,
+				"request_id":         reqID,
+				"status":             "delivery_failed",
+				"canceled":           false,
+				"cancel_requested":   false,
+				"confirmed_terminal": false,
+			}, "", err
+		}
+		confirmedTerminal := res.Status == "canceled" || res.Status == "already_terminal"
+		r.coalescer.MarkDirty("live", "room:"+roomID)
+		return map[string]any{
+			"room_id":            roomID,
+			"run_id":             res.RunID,
+			"request_id":         reqID,
+			"status":             res.Status,
+			"canceled":           confirmedTerminal,
+			"cancel_requested":   res.Status == "cancel_requested",
+			"confirmed_terminal": confirmedTerminal,
+		}, "", nil
 
 	case "runs.redeliver":
 		var p struct {

@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,7 +41,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
@@ -50,6 +55,8 @@ import dev.oldwinter.lingerx.core.CoreBridgeJson
 import dev.oldwinter.lingerx.core.RoomAgentContextTelemetryDto
 import dev.oldwinter.lingerx.core.RoomContextTelemetryResponseDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
+import dev.oldwinter.lingerx.core.RunStopFailureReason
+import dev.oldwinter.lingerx.core.RunStopPhase
 import dev.oldwinter.lingerx.core.TelemetryPreviewFixtures
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import kotlinx.coroutines.Dispatchers
@@ -140,6 +147,14 @@ fun RoomContextSheet(
     }
 }
 
+data class RoomStopControlState(
+    val runId: String,
+    val phase: RunStopPhase,
+    val failureReason: RunStopFailureReason? = null,
+    val onRequestStop: () -> Unit,
+    val onRetryStop: () -> Unit,
+)
+
 @Composable
 fun DesktopMinimalComposer(
     draft: String,
@@ -154,104 +169,229 @@ fun DesktopMinimalComposer(
     onOpenContextSheet: (() -> Unit)? = null,
     focusRequester: FocusRequester? = null,
     onStop: (() -> Unit)? = null,
+    stopControl: RoomStopControlState? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    Row(modifier = modifier.fillMaxWidth().background(colors.muted, RoundedCornerShape(26.dp))
-        .padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
-        ComposerCircleButton(
-            iconRes = R.drawable.ic_town_plus,
-            contentDescription = stringResource(R.string.chat_attach_a11y),
-            containerColor = colors.muted,
-            tint = colors.ink,
-            onClick = onOpenAttach,
-        )
-        Box(
-            modifier = Modifier.weight(1f)
-                .heightIn(min = TownTheme.spacing.touchTarget)
-                .padding(horizontal = 6.dp),
-            contentAlignment = Alignment.CenterStart,
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (stopControl != null &&
+            (stopControl.phase == RunStopPhase.STOPPING || stopControl.phase == RunStopPhase.RETRY_REQUIRED)
         ) {
-            if (draft.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.chat_composer_placeholder),
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    style = TownTheme.typography.body,
-                    color = colors.inkSubtle,
-                )
-            }
-            BasicTextField(
-                value = draft,
-                onValueChange = onDraftChange,
-                textStyle = TownTheme.typography.body.copy(color = colors.ink),
-                cursorBrush = SolidColor(colors.focus),
-                maxLines = 5,
-                // Return sends only when the user opted in (prefs.composer_return_sends);
-                // otherwise Return inserts a newline and the send button sends.
-                keyboardOptions = KeyboardOptions(
-                    imeAction = if (returnKeySends) ImeAction.Send else ImeAction.Default,
-                ),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        if (canSend) {
-                            haptics?.tick()
-                            onSend()
-                        }
-                    },
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 10.dp)
-                    .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
-            )
+            RunStopStatusStrip(stopControl = stopControl)
         }
-
-        if (contextGauge != null && onOpenContextSheet != null) {
-            ContextRingComposerPill(
-                presentation = contextGauge,
-                onClick = onOpenContextSheet,
-            )
-        }
-
-        if (onStop != null) {
-            ComposerCircleButton(R.drawable.ic_town_stop, stringResource(R.string.bot_stop),
-                colors.ink, colors.canvasChat, onStop)
-        }
-        Box(
+        Row(
             modifier = Modifier
-                .size(48.dp)
-                .clip(CircleShape)
-                .clickable(role = Role.Button) {
-                    haptics?.tick()
-                    if (canSend) onSend() else onStartVoice()
-                },
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .background(colors.muted, RoundedCornerShape(26.dp))
+                .padding(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            ComposerCircleButton(
+                iconRes = R.drawable.ic_town_plus,
+                contentDescription = stringResource(R.string.chat_attach_a11y),
+                containerColor = colors.muted,
+                tint = colors.ink,
+                onClick = onOpenAttach,
+            )
             Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(if (canSend) Color(0xFF176EE7) else colors.muted),
-                contentAlignment = Alignment.Center,
+                modifier = Modifier.weight(1f)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.CenterStart,
             ) {
-                AnimatedContent(
-                    targetState = canSend,
-                    transitionSpec = {
-                        (fadeIn(tween(130)) + scaleIn(initialScale = 0.82f, animationSpec = tween(130)))
-                            .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.82f, animationSpec = tween(100)))
-                    },
-                    label = "composer_primary_action",
-                ) { sending ->
-                    TownIcon(
-                        resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_mic,
-                        contentDescription = stringResource(
-                            if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
-                        ),
-                        size = 17.dp,
-                        tint = if (sending) Color.White else colors.ink,
+                if (draft.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.chat_composer_placeholder),
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        style = TownTheme.typography.body,
+                        color = colors.inkSubtle,
                     )
                 }
+                BasicTextField(
+                    value = draft,
+                    onValueChange = onDraftChange,
+                    textStyle = TownTheme.typography.body.copy(color = colors.ink),
+                    cursorBrush = SolidColor(colors.focus),
+                    maxLines = 5,
+                    // Return sends only when the user opted in (prefs.composer_return_sends);
+                    // otherwise Return inserts a newline and the send button sends.
+                    keyboardOptions = KeyboardOptions(
+                        imeAction = if (returnKeySends) ImeAction.Send else ImeAction.Default,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (canSend) {
+                                haptics?.tick()
+                                onSend()
+                            }
+                        },
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp)
+                        .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+                )
+            }
+
+            if (contextGauge != null && onOpenContextSheet != null) {
+                ContextRingComposerPill(
+                    presentation = contextGauge,
+                    onClick = onOpenContextSheet,
+                )
+            }
+
+            if (stopControl != null) {
+                when (stopControl.phase) {
+                    RunStopPhase.STOPPING -> {
+                        val stoppingA11y = stringResource(R.string.run_stop_stopping_a11y)
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .semantics {
+                                    contentDescription = stoppingA11y
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.ink.copy(alpha = 0.65f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.canvasChat,
+                                )
+                            }
+                        }
+                    }
+                    RunStopPhase.RETRY_REQUIRED -> {
+                        ComposerCircleButton(
+                            iconRes = R.drawable.ic_town_stop,
+                            contentDescription = stringResource(R.string.run_stop_retry_a11y),
+                            containerColor = colors.danger,
+                            tint = Color.White,
+                            onClick = stopControl.onRetryStop,
+                        )
+                    }
+                    RunStopPhase.IDLE -> {
+                        ComposerCircleButton(
+                            iconRes = R.drawable.ic_town_stop,
+                            contentDescription = stringResource(R.string.bot_stop),
+                            containerColor = colors.ink,
+                            tint = colors.canvasChat,
+                            onClick = stopControl.onRequestStop,
+                        )
+                    }
+                    RunStopPhase.STOPPED -> Unit
+                }
+            } else if (onStop != null) {
+                ComposerCircleButton(
+                    R.drawable.ic_town_stop,
+                    stringResource(R.string.bot_stop),
+                    colors.ink,
+                    colors.canvasChat,
+                    onStop,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        if (canSend) onSend() else onStartVoice()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (canSend) Color(0xFF176EE7) else colors.muted),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AnimatedContent(
+                        targetState = canSend,
+                        transitionSpec = {
+                            (fadeIn(tween(130)) + scaleIn(initialScale = 0.82f, animationSpec = tween(130)))
+                                .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.82f, animationSpec = tween(100)))
+                        },
+                        label = "composer_primary_action",
+                    ) { sending ->
+                        TownIcon(
+                            resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_mic,
+                            contentDescription = stringResource(
+                                if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
+                            ),
+                            size = 17.dp,
+                            tint = if (sending) Color.White else colors.ink,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RunStopStatusStrip(stopControl: RoomStopControlState) {
+    val colors = TownTheme.colors
+    val isRetry = stopControl.phase == RunStopPhase.RETRY_REQUIRED
+    val label = when {
+        !isRetry -> stringResource(R.string.run_stop_stopping)
+        stopControl.failureReason == RunStopFailureReason.OFFLINE ->
+            stringResource(R.string.run_stop_offline_hint)
+        stopControl.failureReason == RunStopFailureReason.TIMEOUT ->
+            stringResource(R.string.run_stop_timeout_hint)
+        else -> stringResource(R.string.run_stop_not_delivered)
+    }
+    val surfaceColor = if (isRetry) colors.dangerSoft else colors.surfaceElevated
+    val borderColor = if (isRetry) colors.danger.copy(alpha = 0.35f) else colors.borderHairline
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(surfaceColor)
+            .border(0.75.dp, borderColor, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (!isRetry) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(13.dp),
+                strokeWidth = 1.75.dp,
+                color = colors.inkMuted,
+            )
+        }
+        Text(
+            text = label,
+            style = TownTheme.typography.meta,
+            color = if (isRetry) colors.danger else colors.inkSecondary,
+            modifier = Modifier.weight(1f),
+        )
+        if (isRetry) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.danger)
+                    .clickable(role = Role.Button, onClick = stopControl.onRetryStop)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.run_stop_retry_action),
+                    style = TownTheme.typography.badge,
+                    color = Color.White,
+                )
             }
         }
     }
