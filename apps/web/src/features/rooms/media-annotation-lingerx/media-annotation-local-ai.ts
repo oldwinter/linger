@@ -19,8 +19,8 @@ import {
 } from "./media-annotation-model";
 import { isCanvasSecurityError } from "./media-annotation-video-capture";
 
-const DEFAULT_OCR_MODEL_ID = "pp-ocrv6-medium";
 const MAX_OCR_CROP_EDGE_PX = 2048;
+const MAX_VIDEO_ASR_FETCH_BYTES = 100 * 1024 * 1024; // 100 MiB renderer safety cap
 const TARGET_ASR_SAMPLE_RATE_HZ = 16_000;
 const MAX_ASR_WINDOW_SEC = 8;
 const MAX_ASR_WINDOWS = 60;
@@ -140,7 +140,7 @@ export function resolveLocalModelsSettingsHref(
 ): string | null {
   const trimmed = tenantId?.trim();
   if (!trimmed) return null;
-  return `/t/${encodeURIComponent(trimmed)}/settings/models`;
+  return `/t/${encodeURIComponent(trimmed)}/settings/models?tab=local`;
 }
 
 function extractBase64FromDataUrl(dataUrl: string): string {
@@ -190,7 +190,7 @@ export function cropNormalizedBoxToPngBase64(input: {
     Math.min(safeH - sy, Math.ceil(clamped.height * safeH)),
   );
 
-  const edgeLimits = [MAX_OCR_CROP_EDGE_PX, 1280, 768] as const;
+  const edgeLimits = [MAX_OCR_CROP_EDGE_PX, 1280, 768, 512] as const;
 
   for (const maxEdge of edgeLimits) {
     const { height, width } = computeScaledDimensions(sw, sh, maxEdge);
@@ -209,10 +209,7 @@ export function cropNormalizedBoxToPngBase64(input: {
         return { ok: false, reason: "crop_failed" };
       }
       const base64 = extractBase64FromDataUrl(dataUrl);
-      if (
-        estimateBase64ByteLength(base64) <= MAX_LIVE_OCR_FILE_BYTES ||
-        maxEdge === edgeLimits[edgeLimits.length - 1]
-      ) {
+      if (estimateBase64ByteLength(base64) <= MAX_LIVE_OCR_FILE_BYTES) {
         return {
           base64,
           height,
@@ -320,7 +317,6 @@ export async function runStudioLocalOcr(
       {
         image_base64: cropped.base64,
         mime_type: cropped.mimeType,
-        model: DEFAULT_OCR_MODEL_ID,
       },
       input.signal,
     );
@@ -480,15 +476,119 @@ export function extractSpeechWindows(
 }
 
 /**
+ * Ensures local video ASR indexing only reads `blob:`, `data:`, or same-origin
+ * media URLs so the "Local-only · 0 cloud upload" guarantee never triggers an
+ * outbound HTTP fetch to an external domain.
+ */
+export function isLocalOrSameOriginVideoUrl(
+  rawUrl: string,
+  currentOrigin?: string,
+): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("blob:")) return true;
+  if (lower.startsWith("data:")) {
+    return (
+      lower.startsWith("data:video/") ||
+      lower.startsWith("data:audio/") ||
+      lower.startsWith("data:application/octet-stream")
+    );
+  }
+  const baseOrigin =
+    currentOrigin ??
+    (typeof window !== "undefined" &&
+    window.location?.origin &&
+    window.location.origin !== "null"
+      ? window.location.origin
+      : "http://127.0.0.1");
+  try {
+    const parsed = new URL(trimmed, baseOrigin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return parsed.origin === new URL(baseOrigin).origin;
+  } catch {
+    return false;
+  }
+}
+
+async function readResponseArrayBufferWithLimit(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<
+  | { readonly ok: true; readonly buffer: ArrayBuffer }
+  | { readonly ok: false; readonly reason: "aborted" | "too_large" }
+> {
+  const rawLength = response.headers?.get?.("content-length");
+  if (rawLength) {
+    const declared = Number(rawLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      return { ok: false, reason: "too_large" };
+    }
+  }
+
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const buffer = await response.arrayBuffer();
+    if (signal?.aborted) return { ok: false, reason: "aborted" };
+    if (buffer.byteLength > maxBytes) {
+      return { ok: false, reason: "too_large" };
+    }
+    return { buffer, ok: true };
+  }
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: "aborted" };
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: "too_large" };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { buffer: merged.buffer, ok: true };
+}
+
+/**
  * Extracts and transcribes a video's audio track strictly through the local
  * loopback ASR service (`/v1/voice-companion/audio/transcribe`). Never routes
- * audio bytes to cloud services.
+ * audio bytes to cloud services or fetches cross-origin external video URLs.
  */
 export async function transcribeVideoUrlLocally(
   input: TranscribeVideoLocallyInput,
 ): Promise<StudioLocalAsrResult> {
   if (input.signal?.aborted) {
     return { ok: false, reason: "aborted" };
+  }
+
+  if (!isLocalOrSameOriginVideoUrl(input.videoUrl)) {
+    return {
+      detail: "Cross-origin remote video URLs are blocked for local ASR.",
+      ok: false,
+      reason: "cors_restricted",
+    };
   }
 
   const AudioCtx =
@@ -516,7 +616,21 @@ export async function transcribeVideoUrlLocally(
         reason: "cors_restricted",
       };
     }
-    arrayBuffer = await response.arrayBuffer();
+    const readOutcome = await readResponseArrayBufferWithLimit(
+      response,
+      MAX_VIDEO_ASR_FETCH_BYTES,
+      input.signal,
+    );
+    if (!readOutcome.ok) {
+      return readOutcome.reason === "aborted"
+        ? { ok: false, reason: "aborted" }
+        : {
+            detail: "Video exceeds the 100 MiB local audio indexing limit.",
+            ok: false,
+            reason: "audio_unsupported",
+          };
+    }
+    arrayBuffer = readOutcome.buffer;
   } catch (error) {
     if (input.signal?.aborted) {
       return { ok: false, reason: "aborted" };
@@ -535,7 +649,7 @@ export async function transcribeVideoUrlLocally(
   let windows: SpeechAudioWindow[];
   const audioContext = AudioCtx();
   try {
-    const decoded = await audioContext.decodeAudioData(arrayBuffer.slice(0));
+    const decoded = await audioContext.decodeAudioData(arrayBuffer);
     const mono = mixAudioBufferToMono(decoded);
     const pcm16k = resampleMonoPcmTo16k(mono, decoded.sampleRate);
     windows = extractSpeechWindows(pcm16k, TARGET_ASR_SAMPLE_RATE_HZ);
@@ -559,7 +673,8 @@ export async function transcribeVideoUrlLocally(
     readonly mime_type: string;
   }) => Promise<StudioLocalAsrClipResponse> =
     input.transcribeClip ??
-    ((clipInput) => createVoiceCompanionClient().transcribeAudio(clipInput));
+    ((clipInput) =>
+      createVoiceCompanionClient().transcribeAudio(clipInput, input.signal));
 
   const segments: VideoTranscriptSegment[] = [];
   let segSeq = 0;

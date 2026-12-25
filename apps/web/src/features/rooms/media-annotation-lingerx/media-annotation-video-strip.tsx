@@ -274,6 +274,8 @@ function VideoLocalAsrDrawer({
             <a
               className="font-medium text-primary underline-offset-2 hover:underline"
               href={localModelsHref}
+              rel="noopener noreferrer"
+              target="_blank"
             >
               {t(m.openLocalModels)}
             </a>

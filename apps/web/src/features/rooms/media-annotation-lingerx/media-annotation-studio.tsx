@@ -966,6 +966,8 @@ export function MediaAnnotationStudio({
                 className="shrink-0 font-medium text-primary underline-offset-2 hover:underline"
                 data-testid="media-annotation-open-local-models"
                 href={localModelsHref}
+                rel="noopener noreferrer"
+                target="_blank"
               >
                 {t(m.openLocalModels)}
               </a>
