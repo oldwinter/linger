@@ -7,27 +7,40 @@ import type { TeamHubSkillManifestContent } from "@/features/teamhub/teamhub-typ
 export type Files = ReadonlyMap<string, Uint8Array<ArrayBuffer>>;
 export const textAsset = /\.(txt|md|csv|tsv|json|ya?ml|toml|xml)$/i;
 const binaryAsset = /\.(png|jpe?g|webp|gif|pdf)$/i;
-const sensitive =
-  /(^|[._ -])(env|key|pem|p12|pfx|jks|keystore|kdbx|ppk|id_(rsa|ed25519|ecdsa|dsa)|credentials?|secrets?|passwords?|tokens?|private[-_ ]?key|api[-_ ]?key|auth|netrc|npmrc|ssh|aws)([._ -]|$)/i;
+export const maxArchiveBytes = 16 * 1024 * 1024;
+export class SkillArchiveTooLargeError extends Error {}
+
+// Keep the package boundary aligned with TeamHub's internal/skill/asset_path.go.
+// Reference titles like auth-and-config.md are ordinary documentation.
+const credentialName =
+  /^(id_(rsa|ed25519|ecdsa|dsa)|credentials?|secrets?|passwords?|tokens?|private[-_ ]?key|api[-_ ]?key|client[-_ ]?secret|netrc|npmrc)(\.|$)/i;
+const keyExtension = /\.(key|pem|p12|pfx|jks|keystore|kdbx|ppk)(\.|$)/i;
 
 function safePath(path: string) {
+  if (
+    path.length > 1024 ||
+    !/^[ -~]+$/.test(path) ||
+    path.includes("\\") ||
+    path.includes("..")
+  )
+    return false;
+  const parts = path.split("/");
+  const base = parts[parts.length - 1]!;
   return (
-    path.length <= 1024 &&
-    /^[ -~]+$/.test(path) &&
-    !/[\\:]/.test(path) &&
-    !path.includes("..") &&
-    path
-      .split("/")
-      .every(
-        (part) =>
-          part.length > 0 &&
-          !part.startsWith(".") &&
-          !part.endsWith(".") &&
-          part.trim() === part &&
-          !sensitive.test(part),
-      )
+    !credentialName.test(base) &&
+    !keyExtension.test(base) &&
+    parts.every(
+      (part, index) =>
+        part.length > 0 &&
+        !part.startsWith(".") &&
+        !part.endsWith(".") &&
+        part.trim() === part &&
+        (!part.includes(":") ||
+          (index < parts.length - 1 && /^[0-9]+:$/.test(part))),
+    )
   );
 }
+
 export function validAsset(path: string, existing: Iterable<string>) {
   if (
     !path.startsWith("assets/") ||
@@ -128,6 +141,8 @@ export async function packSkill(markdown: string, files: Files) {
     type: "arraybuffer",
     compression: "STORE",
   });
+  // The archive limit includes ZIP headers, filenames and the central directory.
+  if (bytes.byteLength > maxArchiveBytes) throw new SkillArchiveTooLargeError();
   return new File([bytes], "skill.zip", { type: "application/zip" });
 }
 

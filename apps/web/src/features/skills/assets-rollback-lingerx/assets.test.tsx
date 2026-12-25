@@ -15,7 +15,8 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { SkillContentViewer } from "../skill-content-viewer";
-import { snapshotsKey, validAsset } from "./package-files";
+import { skillManifestContentQueryKey } from "../skills-queries";
+import { packSkill, snapshotsKey, validAsset } from "./package-files";
 
 afterEach(() => {
   cleanup();
@@ -41,14 +42,14 @@ const content = {
   ],
   created_at: "2026-12-24T09:00:00Z",
 };
-function mount() {
+function mount(source = content) {
   const runtime = createTestTeamHubRuntime();
   const cache = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   const published = vi.fn();
   runtime.server
-    .on("GET", `${version}/content`, () => content)
+    .on("GET", `${version}/content`, () => source)
     .on("GET", `${version}/file`, ({ query }) => ({
       content_base64: btoa(
         query.get("path") === "assets/report.txt" ? "Plan" : "\x00\xff",
@@ -69,20 +70,26 @@ function mount() {
     .on("POST", `${version}/restore`, () => ({
       manifest: { ...content, manifest_version: "1.0.2" },
     }));
-  render(
+  const viewer = (skillId: string) => (
     <QueryClientProvider client={cache}>
       <TeamHubRuntimeProvider runtime={runtime}>
         <SkillContentViewer
           allowStandalonePublish
-          manifestVersion="1.0.1"
+          manifestVersion={source.manifest_version}
           tenantId="tenant"
-          skillId="brief"
+          skillId={skillId}
           onManifestPublished={published}
         />
       </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { runtime, cache, published };
+  const { rerender } = render(viewer(source.skill_id));
+  return {
+    runtime,
+    cache,
+    published,
+    switchSkill: (id: string) => rerender(viewer(id)),
+  };
 }
 it("rejects unsafe or colliding asset names", () => {
   for (const path of [
@@ -175,11 +182,153 @@ it("offers a local download when history cannot be loaded", async () => {
 });
 
 it("round trips a local snapshot as a standard zip", async () => {
-  const { packSkill } = await import("./package-files");
   const file = await packSkill(
     markdown,
     new Map([["assets/notes.md", new TextEncoder().encode("Notes")]]),
   );
   const zip = await JSZip.loadAsync(file);
   expect(await zip.file("assets/notes.md")?.async("string")).toBe("Notes");
+});
+
+it("rejects credentials and hidden paths anywhere in the ZIP", async () => {
+  for (const path of [
+    ".env",
+    ".env.local",
+    "secrets/.env",
+    "config/.keys/info.txt",
+    "references/id_rsa",
+    "examples/id_ed25519",
+    "config/server.pem",
+    "config/credentials.json",
+    "mycert.pfx",
+    "server.key",
+    "keys/store.jks",
+    "db.kdbx",
+    "private.ppk",
+    "client.p12",
+    "server.keystore",
+    "config/cert.PEM.bak",
+    "C:/drive.txt",
+    "dir/../outside.txt",
+  ]) {
+    await expect(
+      packSkill(markdown, new Map([[path, new Uint8Array()]])),
+    ).rejects.toThrow("Invalid Skill file");
+  }
+  const zip = await JSZip.loadAsync(
+    await packSkill(markdown, new Map([["1:/notes.md", new Uint8Array()]])),
+  );
+  expect(zip.file("1:/notes.md")).not.toBeNull();
+});
+
+it("keeps lev8-search references when editing instructions in a personal copy", async () => {
+  const skill = markdown.replace("brief", "lev8-search");
+  const docs = ["references/auth-and-config.md", "references/token-budget.md"];
+  const { runtime, published } = mount({
+    ...content,
+    skill_id: "simplexai_lev8_search",
+    package_name: "lev8-search",
+    skill_md: skill,
+    access_scope: "platform",
+    files: [
+      { path: "SKILL.md", size_bytes: skill.length },
+      ...docs.map((path) => ({ path, size_bytes: 4 })),
+    ],
+  });
+  runtime.server.on("GET", `${version}/file`, () => ({
+    content_base64: btoa("Docs"),
+  }));
+  const append = vi.spyOn(FormData.prototype, "append");
+  fireEvent.click(await screen.findByRole("button", { name: "Edit SKILL.md" }));
+  const draft = skill + "\nUpdated";
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: draft } });
+  fireEvent.click(screen.getByRole("button", { name: "Publish new version" }));
+  await waitFor(() => expect(published).toHaveBeenCalled());
+  const file = append.mock.calls.find(
+    ([key]) => key === "package",
+  )?.[1] as File;
+  const zip = await JSZip.loadAsync(file);
+  expect(await zip.file("SKILL.md")?.async("string")).toBe(draft);
+  for (const path of docs)
+    expect(await zip.file(path)?.async("string")).toBe("Docs");
+});
+
+it("reports the 16 MiB package limit for large selections and for ZIP overhead before upload", async () => {
+  const { cache, runtime } = mount();
+  const maxFileBytes = 8 * 1024 * 1024;
+  cache.setQueryData(
+    ["teamhub", "tenant", "skill-files", "brief", "1.0.1"],
+    new Map([
+      ["assets/a.pdf", new Uint8Array(maxFileBytes)],
+      ["assets/b.pdf", new Uint8Array(maxFileBytes - 256)],
+      ["assets/report.txt", new TextEncoder().encode("Plan")],
+    ]),
+  );
+  fireEvent.click(await screen.findByText("Manage files"));
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  fireEvent.change(input, {
+    target: { files: [new File(["x".repeat(512)], "notes.txt")] },
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent("16 MiB");
+  fireEvent.click(screen.getByText("report.txt"));
+  fireEvent.change(screen.getByDisplayValue("Plan"), {
+    target: { value: "Edited" },
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(screen.getByText("Save files"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("16 MiB");
+  expect(runtime.server.requestsTo("POST", catalog)).toHaveLength(0);
+});
+
+it("breaks timestamp ties by numeric version and only offers restoration for older entries", async () => {
+  const latest = { ...content, manifest_version: "1.0.10" };
+  const { runtime } = mount(latest);
+  runtime.server.on("GET", catalog, () => ({
+    items: [
+      { ...latest, manifest_version: "1.0.9" },
+      latest,
+      {
+        ...latest,
+        created_at: "2026-12-22T10:00:00Z",
+        manifest_version: "2.0.0",
+      },
+    ],
+    page: { has_more: false },
+  }));
+  fireEvent.click(await screen.findByText("Version history"));
+  const dialog = within(await screen.findByRole("dialog"));
+  await dialog.findByText("Version 1.0.10");
+  const rows = dialog.getAllByRole("listitem");
+  expect(rows[0]).toHaveTextContent("Version 1.0.10");
+  expect(rows[0]).not.toHaveTextContent("Restore this version");
+  expect(rows[1]).toHaveTextContent("Version 1.0.9");
+  expect(rows[1]).toHaveTextContent("Restore this version");
+  expect(rows[2]).toHaveTextContent("Version 2.0.0");
+});
+
+it("shows a neutral empty state for a read-only skill", async () => {
+  mount({
+    ...content,
+    access_scope: "workspace",
+    file_count: 1,
+    files: content.files.slice(0, 1),
+  });
+  expect(
+    await screen.findByText("This skill has no additional files."),
+  ).toBeVisible();
+  expect(screen.queryByText("Manage files")).toBeNull();
+  expect(screen.queryByText(/Add templates/)).toBeNull();
+});
+
+it("closes history when switching between cached skills with the same version", async () => {
+  const { cache, switchSkill } = mount();
+  fireEvent.click(await screen.findByText("Version history"));
+  expect(await screen.findByRole("dialog")).toBeVisible();
+  cache.setQueryData(skillManifestContentQueryKey("tenant", "other", "1.0.1"), {
+    ...content,
+    skill_id: "other",
+  });
+  switchSkill("other");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText("Version history")).toBeVisible();
 });

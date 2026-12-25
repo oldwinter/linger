@@ -84,7 +84,11 @@ export function AssetsPanel({
           </>
         )}
       </div>
-      {!count && !managing && <p className="text-app-muted">{t(m.empty)}</p>}
+      {!count && !managing && (
+        <p className="text-app-muted">
+          {t(canEdit ? m.empty : m.emptyReadOnly)}
+        </p>
+      )}
       {managing && (
         <AssetEditor
           content={content}

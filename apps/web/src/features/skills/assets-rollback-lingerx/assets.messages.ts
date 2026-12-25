@@ -12,6 +12,9 @@ export const assetMessages = defineMessages("skillAssetsRollback", {
   add: "New text file",
   upload: "Add local files",
   empty: "Add templates, examples or images for this skill to use.",
+  emptyReadOnly: "This skill has no additional files.",
+  archiveTooLarge:
+    "The complete ZIP must be 16 MiB or smaller. Remove or reduce files and try again.",
   formats:
     "Text, images and PDF. Use simple English file names without private keys or credentials.",
   unsafe:

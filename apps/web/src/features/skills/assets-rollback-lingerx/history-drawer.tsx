@@ -63,7 +63,13 @@ export function HistoryDrawer({
   });
   const items = (list.data ?? [])
     .filter((item) => item?.skill_id === skillId)
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    .sort(
+      (a, b) =>
+        Date.parse(b.created_at) - Date.parse(a.created_at) ||
+        b.manifest_version.localeCompare(a.manifest_version, "en", {
+          numeric: true,
+        }),
+    );
   const snapshots =
     cache.getQueryData<Snapshot[]>(snapshotsKey(tenantId, skillId)) ?? [];
   const offline =

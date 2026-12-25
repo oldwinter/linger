@@ -30,6 +30,7 @@ import {
   packageFiles,
   packSkill,
   rememberVersion,
+  SkillArchiveTooLargeError,
   type Files,
 } from "./assets-rollback-lingerx/package-files";
 import type { Target } from "./rehearsal/cases";
@@ -184,8 +185,12 @@ export function SkillContentViewer({
           );
           rememberVersion(queryClient, tenantId, source, original);
           file = await packSkill(nextMarkdown, assets ?? original);
-        } catch {
-          throw new Error(t(assetMessages.unavailable));
+        } catch (error) {
+          const message =
+            error instanceof SkillArchiveTooLargeError
+              ? assetMessages.archiveTooLarge
+              : assetMessages.unavailable;
+          throw new Error(t(message), { cause: error });
         }
       } else {
         rememberVersion(queryClient, tenantId, source, new Map());
@@ -554,7 +559,7 @@ export function SkillContentViewer({
         (!content.is_default ||
           files.some((file) => file.path.startsWith("assets/"))) && (
           <AssetsPanel
-            key={manifestVersion}
+            key={`${skillId}@${manifestVersion}`}
             content={content}
             tenantId={tenantId}
             agentId={editableAgentId}

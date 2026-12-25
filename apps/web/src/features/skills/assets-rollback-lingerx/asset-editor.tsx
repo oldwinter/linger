@@ -15,6 +15,7 @@ import { useT } from "@/i18n/use-translation";
 import { formatSkillBytes } from "../skill-frontmatter";
 import { assetMessages as m } from "./assets.messages";
 import {
+  maxArchiveBytes,
   packageFiles,
   textAsset,
   textPreview,
@@ -44,7 +45,7 @@ export function AssetEditor({
   const [edited, setEdited] = useState<Files>();
   const [name, setName] = useState("");
   const [selected, setSelected] = useState("");
-  const [invalid, setInvalid] = useState(false);
+  const [issue, setIssue] = useState<"unsafe" | "archiveTooLarge">();
   const [reading, setReading] = useState(false);
   const files = edited ?? query.data;
   if (query.isError)
@@ -78,12 +79,12 @@ export function AssetEditor({
       !validAsset(path, files.keys()) ||
       files.size >= 255
     ) {
-      setInvalid(true);
+      setIssue("unsafe");
       return;
     }
     setEdited(new Map(files).set(path, new Uint8Array()));
     setSelected(path);
-    setInvalid(false);
+    setIssue(undefined);
     setName("");
   }
   async function upload(local: File[]) {
@@ -93,11 +94,12 @@ export function AssetEditor({
       new TextEncoder().encode(content.skill_md).length,
     );
     const addedSize = local.reduce((size, file) => size + file.size, 0);
-    if (
-      files.size + local.length > 255 ||
-      currentSize + addedSize > 32 * 1024 * 1024
-    ) {
-      setInvalid(true);
+    if (currentSize + addedSize > maxArchiveBytes) {
+      setIssue("archiveTooLarge");
+      return;
+    }
+    if (files.size + local.length > 255) {
+      setIssue("unsafe");
       return;
     }
     const next = new Map(files);
@@ -106,16 +108,16 @@ export function AssetEditor({
       for (const file of local) {
         const path = "assets/" + file.name;
         if (!validAsset(path, next.keys()) || file.size > 8 * 1024 * 1024) {
-          setInvalid(true);
+          setIssue("unsafe");
           return;
         }
         next.set(path, new Uint8Array(await file.arrayBuffer()));
       }
       setEdited(next);
-      setInvalid(false);
+      setIssue(undefined);
       setSelected("assets/" + local[0]!.name);
     } catch {
-      setInvalid(true);
+      setIssue("unsafe");
     } finally {
       setReading(false);
     }
@@ -131,7 +133,7 @@ export function AssetEditor({
               placeholder={t(m.example)}
               value={name}
               onChange={(e) => {
-                setInvalid(false);
+                setIssue(undefined);
                 setName(e.target.value);
               }}
             />
@@ -163,9 +165,9 @@ export function AssetEditor({
             </Button>
           </div>
           <p className="text-app-muted">{t(m.formats)}</p>
-          {invalid && (
+          {issue && (
             <p role="alert" className="text-app-danger">
-              {t(m.unsafe)}
+              {t(m[issue])}
             </p>
           )}
         </>
@@ -204,7 +206,7 @@ export function AssetEditor({
                   const next = new Map(files);
                   next.delete(path);
                   setEdited(next);
-                  setInvalid(false);
+                  setIssue(undefined);
                 }}
               >
                 <Icon icon={Cancel01Icon} size={14} />
@@ -226,11 +228,11 @@ export function AssetEditor({
             onChange={(event) => {
               const bytes = new TextEncoder().encode(event.target.value);
               if (bytes.length > 256 * 1024 || bytes.includes(0)) {
-                setInvalid(true);
+                setIssue("unsafe");
                 return;
               }
               setEdited(new Map(files).set(active, bytes));
-              setInvalid(false);
+              setIssue(undefined);
             }}
           />
         ))}
