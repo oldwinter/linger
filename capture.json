@@ -1,0 +1,487 @@
+{
+  "repository": "oldwinter/linger",
+  "pullRequest": 2134,
+  "startedUtc": "2026-12-25T03:15:23.289Z",
+  "browser": "Offline Playwright Chromium 149.0.7827.55",
+  "scene": "Room sidebar, two non-file views or the same pair with Files and one Markdown preview, in-memory synthetic uploads, simulated darwin Desktop platform",
+  "viewportCSS": [
+    1080,
+    460
+  ],
+  "deviceScaleFactor": 1.5,
+  "productCssSha256": "f3c9c5ebbdd006827b570762a6e0e29a8610f50db81aac417dbdcd6f106b174f",
+  "productCssChunks": [
+    "index",
+    "room-chat-deps",
+    "room-document-blocknote"
+  ],
+  "inputs": {
+    "before": {
+      "commit": "93a58dc5ee31514879e1047bc8034155f5b759c9",
+      "bundleSha256": "5120375f5949e978536e3d267b66f87b147461c1027bf5b4b257ec23c69df9e1",
+      "trackedGitBlobs": {
+        "panel-tab-strip.tsx": "cd53687d34683e09b40bb336e98f83a1dd3284a9",
+        "task-sidebar.tsx": "fed6aeb674cb8a9d43cf5abe487641985985c08e",
+        "voice-ui-bridge.ts": "d16647f662a6d92995446a306dff05e0a91faf4e"
+      }
+    },
+    "after": {
+      "commit": "73d679052fbd5f6fe00c8182ca3f483dd0175121",
+      "bundleSha256": "573f1a551692e040c605e6dbae97ca6ce192fb403d9712dc87405cb2d7aa51a9",
+      "trackedGitBlobs": {
+        "panel-tab-strip.tsx": "39234347d63b66d7583c6481319d9bd795bb72de",
+        "task-sidebar.tsx": "8d9aaa876a3a69bbd4b5007f8f95c4ee32aef9e1",
+        "voice-ui-bridge.ts": "862ccb972b73df5d2ee05ab4bbe8ed407529e34d"
+      }
+    }
+  },
+  "images": [
+    {
+      "file": "pair-light-before.png",
+      "capturedUtc": "2026-12-25T03:15:24.391Z",
+      "source": "before",
+      "scene": "pair",
+      "layout": "full",
+      "theme": "light",
+      "width": 855,
+      "height": 690,
+      "bytes": 65934,
+      "sha256": "d808d8f3b5e84466dfb147a5ac5b7c305c338ab85a1743e398c9b5a88a115a3e",
+      "observed": {
+        "role": "tablist",
+        "controls": 2,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      }
+    },
+    {
+      "file": "pair-light-after.png",
+      "capturedUtc": "2026-12-25T03:15:25.349Z",
+      "source": "after",
+      "scene": "pair",
+      "layout": "full",
+      "theme": "light",
+      "width": 855,
+      "height": 690,
+      "bytes": 65934,
+      "sha256": "d808d8f3b5e84466dfb147a5ac5b7c305c338ab85a1743e398c9b5a88a115a3e",
+      "observed": {
+        "role": "group",
+        "controls": 2,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      },
+      "matchesBeforeBytes": true
+    },
+    {
+      "file": "pair-dark-before.png",
+      "capturedUtc": "2026-12-25T03:15:25.971Z",
+      "source": "before",
+      "scene": "pair",
+      "layout": "full",
+      "theme": "dark",
+      "width": 855,
+      "height": 690,
+      "bytes": 68611,
+      "sha256": "d9159f119363c0069d2dcd516dac077f1a54f32269dc8b58cc3815a7df596321",
+      "observed": {
+        "role": "tablist",
+        "controls": 2,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      }
+    },
+    {
+      "file": "pair-dark-after.png",
+      "capturedUtc": "2026-12-25T03:15:26.550Z",
+      "source": "after",
+      "scene": "pair",
+      "layout": "full",
+      "theme": "dark",
+      "width": 855,
+      "height": 690,
+      "bytes": 68611,
+      "sha256": "d9159f119363c0069d2dcd516dac077f1a54f32269dc8b58cc3815a7df596321",
+      "observed": {
+        "role": "group",
+        "controls": 2,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      },
+      "matchesBeforeBytes": true
+    },
+    {
+      "file": "mixed-light-before.png",
+      "capturedUtc": "2026-12-25T03:15:28.054Z",
+      "source": "before",
+      "scene": "mixed",
+      "layout": "full",
+      "theme": "light",
+      "width": 855,
+      "height": 690,
+      "bytes": 57858,
+      "sha256": "a76a8909310e995ff2314b3845e78dd19fac21afe822d20c63304c44da3dab80",
+      "observed": {
+        "role": "tablist",
+        "controls": 4,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      }
+    },
+    {
+      "file": "mixed-light-after.png",
+      "capturedUtc": "2026-12-25T03:15:29.526Z",
+      "source": "after",
+      "scene": "mixed",
+      "layout": "full",
+      "theme": "light",
+      "width": 855,
+      "height": 690,
+      "bytes": 57858,
+      "sha256": "a76a8909310e995ff2314b3845e78dd19fac21afe822d20c63304c44da3dab80",
+      "observed": {
+        "role": "group",
+        "controls": 4,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      },
+      "matchesBeforeBytes": true
+    },
+    {
+      "file": "mixed-dark-before.png",
+      "capturedUtc": "2026-12-25T03:15:31.073Z",
+      "source": "before",
+      "scene": "mixed",
+      "layout": "full",
+      "theme": "dark",
+      "width": 855,
+      "height": 690,
+      "bytes": 60939,
+      "sha256": "a833f59b137a1b28082c92a5cb47972be2e72b05ad24126e95b99a5775c4512f",
+      "observed": {
+        "role": "tablist",
+        "controls": 4,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      }
+    },
+    {
+      "file": "mixed-dark-after.png",
+      "capturedUtc": "2026-12-25T03:15:32.558Z",
+      "source": "after",
+      "scene": "mixed",
+      "layout": "full",
+      "theme": "dark",
+      "width": 855,
+      "height": 690,
+      "bytes": 60939,
+      "sha256": "a833f59b137a1b28082c92a5cb47972be2e72b05ad24126e95b99a5775c4512f",
+      "observed": {
+        "role": "group",
+        "controls": 4,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      },
+      "matchesBeforeBytes": true
+    },
+    {
+      "file": "icon-light-before.png",
+      "capturedUtc": "2026-12-25T03:15:34.081Z",
+      "source": "before",
+      "scene": "icon",
+      "layout": "icon",
+      "theme": "light",
+      "width": 408,
+      "height": 690,
+      "bytes": 43943,
+      "sha256": "3542f1b34a1a3a5d7d8ca2c6bc532580426235434409996db367fb0aa617cf8b",
+      "observed": {
+        "role": "tablist",
+        "controls": 4,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      }
+    },
+    {
+      "file": "icon-light-after.png",
+      "capturedUtc": "2026-12-25T03:15:35.569Z",
+      "source": "after",
+      "scene": "icon",
+      "layout": "icon",
+      "theme": "light",
+      "width": 408,
+      "height": 690,
+      "bytes": 43943,
+      "sha256": "3542f1b34a1a3a5d7d8ca2c6bc532580426235434409996db367fb0aa617cf8b",
+      "observed": {
+        "role": "group",
+        "controls": 4,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      },
+      "matchesBeforeBytes": true
+    },
+    {
+      "file": "icon-dark-before.png",
+      "capturedUtc": "2026-12-25T03:15:37.101Z",
+      "source": "before",
+      "scene": "icon",
+      "layout": "icon",
+      "theme": "dark",
+      "width": 408,
+      "height": 690,
+      "bytes": 46882,
+      "sha256": "f391cb8a945bb40e9c966d04f6f21bd15b24589d0b8e40bd279da409385080a5",
+      "observed": {
+        "role": "tablist",
+        "controls": 4,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      }
+    },
+    {
+      "file": "icon-dark-after.png",
+      "capturedUtc": "2026-12-25T03:15:38.615Z",
+      "source": "after",
+      "scene": "icon",
+      "layout": "icon",
+      "theme": "dark",
+      "width": 408,
+      "height": 690,
+      "bytes": 46882,
+      "sha256": "f391cb8a945bb40e9c966d04f6f21bd15b24589d0b8e40bd279da409385080a5",
+      "observed": {
+        "role": "group",
+        "controls": 4,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinked": true,
+        "headingChecked": true,
+        "allImagesDecoded": true
+      },
+      "matchesBeforeBytes": true
+    }
+  ],
+  "finishedUtc": "2026-12-25T03:15:38.621Z",
+  "validation": {
+    "head": "73d679052fbd5f6fe00c8182ca3f483dd0175121",
+    "baseline": "93a58dc5ee31514879e1047bc8034155f5b759c9",
+    "environment": "macOS arm64, Electron 44.7.2, fresh sandboxed renderer and in-memory synthetic backend, network denied. Top-level controls only. Per-checkpoint AXValue writability queries, no AXValue writes.",
+    "counts": {
+      "matched": {
+        "before docs full 3": {
+          "observations": 5,
+          "inactive": 10,
+          "writableInactive": 10,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "before docs icon 3": {
+          "observations": 4,
+          "inactive": 8,
+          "writableInactive": 8,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "before docs active 3": {
+          "observations": 1,
+          "inactive": 2,
+          "writableInactive": 2,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "before pair full 2": {
+          "observations": 3,
+          "inactive": 3,
+          "writableInactive": 3,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "after docs full 3": {
+          "observations": 5,
+          "inactive": 10,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "presses": {
+          "switch": 10
+        },
+        "after docs icon 3": {
+          "observations": 4,
+          "inactive": 8,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "after docs active 3": {
+          "observations": 1,
+          "inactive": 2,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "after pair full 2": {
+          "observations": 3,
+          "inactive": 3,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        }
+      },
+      "extended": {
+        "after docs full 3": {
+          "observations": 13,
+          "inactive": 26,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "presses": {
+          "switch": 19,
+          "repeat": 9
+        },
+        "passed": {
+          "draft retained after AXPress round trip and canceled close": 2,
+          "explicitly discarded synthetic edit and returned focus to the neighboring view": 2,
+          "no-files, mixed, last Files closed, both directions, repeats": 1,
+          "focus, mouse and keyboard": 1
+        },
+        "after docs icon 3": {
+          "observations": 11,
+          "inactive": 22,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "after docs active 3": {
+          "observations": 2,
+          "inactive": 4,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "after pair full 2": {
+          "observations": 14,
+          "inactive": 14,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        },
+        "after pair full 3": {
+          "observations": 6,
+          "inactive": 12,
+          "writableInactive": 0,
+          "writableActive": 0,
+          "writableClose": 0
+        }
+      },
+      "voice": {
+        "full": {
+          "fileListSwitch": 4,
+          "repeat": 3,
+          "blocked": 2,
+          "documentSwitch": 2
+        },
+        "icon": {
+          "fileListSwitch": 4,
+          "repeat": 3,
+          "blocked": 2,
+          "documentSwitch": 2
+        },
+        "web": {
+          "fileListSwitch": 4,
+          "repeat": 3,
+          "blocked": 2,
+          "documentSwitch": 2
+        }
+      },
+      "voicepair": {
+        "darwin": {
+          "nonFileSwitch": 2,
+          "repeat": 2,
+          "blocked": 2
+        },
+        "web": {
+          "nonFileSwitch": 2,
+          "repeat": 2,
+          "blocked": 2
+        }
+      }
+    }
+  },
+  "video": {
+    "source": "after",
+    "startedUtc": "2026-12-25T03:15:42Z",
+    "finishedUtc": "2026-12-25T03:15:59Z",
+    "scene": "Light, full width. Start with Collaboration and Terminals. Switch both ways, add Files, open a Markdown preview, switch to Collaboration and back, close the preview and Files, switch both ways again. Pointer overlay. Each switch checked against the selected control, linked visible region and expected content.",
+    "deviceScaleFactor": 1,
+    "artifacts": [
+      {
+        "file": "switch.mp4",
+        "bytes": 334881,
+        "sha256": "7f6171c042bd0c6e4d1d563a35cf9b2fc06ccf9c03f6840143b66f2314246812",
+        "codec_name": "h264",
+        "width": 570,
+        "height": 460,
+        "duration": "14.840000",
+        "nb_frames": "371"
+      },
+      {
+        "file": "switch.gif",
+        "bytes": 916394,
+        "sha256": "27535289e372280f76c05702f791cca9a4651eff8f7110b8cffc221117cb41ad",
+        "codec_name": "gif",
+        "width": 514,
+        "height": 414,
+        "duration": "14.890000",
+        "nb_frames": "134"
+      }
+    ]
+  }
+}
