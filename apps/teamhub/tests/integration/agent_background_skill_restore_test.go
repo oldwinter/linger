@@ -138,3 +138,58 @@ func TestSkillAssetsReadAndRestoreOwnedVersion(t *testing.T) {
 		t.Fatalf("lost intermediate version: %d", status)
 	}
 }
+
+func TestSkillAssetsLev8ReferencesSurviveEditAndRestore(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice, _ := newSkillLifecycleEnv(t, &stubLocalSkillComputers{})
+	catalog := "/v0/tenants/" + acmeTenant + "/skill-manifests"
+	const reference = "references/auth-and-config.md"
+	read := func(id, version string) string {
+		t.Helper()
+		status, _, body := env.request(alice, http.MethodGet, catalog+"/"+id+"/versions/"+version+"/file?path="+reference, nil, "")
+		if status != http.StatusOK {
+			t.Fatalf("read %s@%s: %d %s", id, version, status, body)
+		}
+		var file httpapi.SkillManifestFileContent
+		decode(t, body, &file)
+		data, err := base64.StdEncoding.DecodeString(file.ContentBase64)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("missing reference: %v", err)
+		}
+		return string(data)
+	}
+	const builtin = "simplexai_lev8_search"
+	doc := read(builtin, "1.0.1")
+	publish := func(id, description, text string) httpapi.SkillManifest {
+		t.Helper()
+		pkg := makeIntegrationSkillZIP(t, "lev8-search", description, true, map[string]string{
+			reference:                    text,
+			"references/token-budget.md": "Limits",
+			"assets/example.txt":         "Example",
+		})
+		status, _, body := env.uploadAgentSkillPackage(alice, catalog+"?skill_id="+id, pkg, "lev8-search.zip", "lev8-"+id)
+		if status != http.StatusCreated {
+			t.Fatalf("publish %s: %d %s", id, status, body)
+		}
+		var manifest httpapi.SkillManifest
+		decode(t, body, &manifest)
+		return manifest
+	}
+	first := publish(builtin, "Private instructions", doc)
+	if first.SkillId == builtin || read(first.SkillId, first.ManifestVersion) != doc {
+		t.Fatal("editing must preserve the reference in a personal copy")
+	}
+	updated := publish(first.SkillId, "Updated instructions", "New reference")
+	if read(updated.SkillId, updated.ManifestVersion) != "New reference" {
+		t.Fatal("missing updated reference")
+	}
+	status, _, body := env.request(alice, http.MethodPost, catalog+"/"+first.SkillId+"/versions/"+first.ManifestVersion+"/restore", map[string]any{}, "lev8-restore")
+	if status != http.StatusCreated {
+		t.Fatalf("restore: %d %s", status, body)
+	}
+	var restored httpapi.SkillRestoreResult
+	decode(t, body, &restored)
+	if restored.Manifest.ManifestVersion == updated.ManifestVersion || read(first.SkillId, restored.Manifest.ManifestVersion) != doc {
+		t.Fatal("restoring the personal copy must bring back its original reference")
+	}
+}
