@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -13,6 +14,18 @@ import (
 	"time"
 )
 
+func warmCursorFixture(t *testing.T, executable string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, executable, "--fixture-warmup").Run(); err != nil {
+		t.Fatalf("warm cursor fixture %s: %v", executable, err)
+	}
+}
+
 func writeCursorDiscoveryFixture(t *testing.T, path, version, counter string, versionDelay time.Duration) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -20,16 +33,17 @@ func writeCursorDiscoveryFixture(t *testing.T, path, version, counter string, ve
 	}
 	delay := ""
 	if versionDelay > 0 {
-		delay = fmt.Sprintf("/bin/sleep %.3f\n", versionDelay.Seconds())
+		delay = fmt.Sprintf("trap 'kill \"$sleep_pid\" 2>/dev/null; exit 143' TERM INT\n/bin/sleep %.3f &\nsleep_pid=$!\nwait \"$sleep_pid\"\n", versionDelay.Seconds())
 	}
 	counterScript := ""
 	if counter != "" {
 		counterScript = fmt.Sprintf("printf '1\\n' >> %q\n", counter)
 	}
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n%s%sprintf '%%s\n' %q\nexit 0\nfi\nif [ \"$1\" != \"acp\" ]; then exit 2; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *'\"method\":\"session/new\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"m1\",\"availableModels\":[{\"modelId\":\"m1\",\"name\":\"Fixture\"}]}}}' ;;\n  esac\ndone\n", counterScript, delay, version)
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then\n%s%sprintf '%%s\n' %q\nexit 0\nfi\nif [ \"$1\" != \"acp\" ]; then exit 2; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *'\"method\":\"session/new\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"m1\",\"availableModels\":[{\"modelId\":\"m1\",\"name\":\"Fixture\"}]}}}' ;;\n  esac\ndone\n", counterScript, delay, version)
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	warmCursorFixture(t, path)
 }
 
 func writeCursorSessionTimeoutFixture(t *testing.T, path, version string, sessionDelay time.Duration) {
@@ -37,10 +51,11 @@ func writeCursorSessionTimeoutFixture(t *testing.T, path, version string, sessio
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\nprintf '%%s\n' %q\nexit 0\nfi\nif [ \"$1\" != \"acp\" ]; then exit 2; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *'\"method\":\"session/new\"'*) /bin/sleep %.3f ;;\n  esac\ndone\n", version, sessionDelay.Seconds())
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then\nprintf '%%s\n' %q\nexit 0\nfi\nif [ \"$1\" != \"acp\" ]; then exit 2; fi\ntrap 'kill \"$sleep_pid\" 2>/dev/null; exit 143' TERM INT\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *'\"method\":\"session/new\"'*) /bin/sleep %.3f & sleep_pid=$!; wait \"$sleep_pid\" ;;\n  esac\ndone\n", version, sessionDelay.Seconds())
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	warmCursorFixture(t, path)
 }
 
 func readProbeCount(t *testing.T, counter string) int {
@@ -332,13 +347,13 @@ func TestCursorExplicitConfiguredTimeoutAndCancelNotIncompatible(t *testing.T) {
 	binDir := filepath.Join(root, "bin")
 	homeDir := filepath.Join(root, "home")
 	slowCursor := filepath.Join(binDir, "cursor-agent")
-	writeCursorDiscoveryFixture(t, slowCursor, "2026.12.02-5c6ebdc", "", 2*time.Second)
+	writeCursorDiscoveryFixture(t, slowCursor, "2026.12.02-5c6ebdc", "", 3*time.Second)
 
 	t.Run("Discover reports diagnostic failure on version timeout", func(t *testing.T) {
 		diagnostic := discoverCursorFixture(t, map[string]string{"PATH": binDir, "HOME": homeDir}, DiscoveryOptions{
 			ConfiguredPaths:  map[string]string{"cursor": slowCursor},
 			SkipModelCatalog: true,
-			Timeout:          200 * time.Millisecond,
+			Timeout:          350 * time.Millisecond,
 		})
 		if diagnostic.Status != "error" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_DIAGNOSTIC_FAILED" {
 			t.Fatalf("configured Cursor timeout diagnostic = %+v error=%+v, want error/RUNTIME_DIAGNOSTIC_FAILED", diagnostic, diagnostic.Error)
@@ -352,7 +367,7 @@ func TestCursorExplicitConfiguredTimeoutAndCancelNotIncompatible(t *testing.T) {
 		_, err := ResolveExecutable(context.Background(), "cursor", DiscoveryOptions{
 			ConfiguredPaths: map[string]string{"cursor": slowCursor},
 			Environment:     map[string]string{"PATH": binDir, "HOME": homeDir},
-			Timeout:         200 * time.Millisecond,
+			Timeout:         350 * time.Millisecond,
 		})
 		if err == nil {
 			t.Fatal("ResolveExecutable succeeded on timed-out configured Cursor, want timeout error")
@@ -415,7 +430,7 @@ func TestCursorDiscoveryRetainsTimeoutAfterProtocolVerified(t *testing.T) {
 	earlyDir, lateDir := filepath.Join(root, "early"), filepath.Join(root, "late")
 	firstCursor := filepath.Join(earlyDir, "cursor-agent")
 	secondCursor := filepath.Join(lateDir, "cursor-agent")
-	writeCursorSessionTimeoutFixture(t, firstCursor, "2026.12.02-5c6ebdc", 2*time.Second)
+	writeCursorSessionTimeoutFixture(t, firstCursor, "2026.12.02-5c6ebdc", 3*time.Second)
 	writeCursorDiscoveryFixture(t, secondCursor, "2026.12.02-5c6ebdc", "", 0)
 	canonicalFirst, err := filepath.EvalSymlinks(firstCursor)
 	if err != nil {
@@ -424,7 +439,7 @@ func TestCursorDiscoveryRetainsTimeoutAfterProtocolVerified(t *testing.T) {
 	diagnostic := discoverCursorFixture(t, map[string]string{
 		"PATH": earlyDir + string(os.PathListSeparator) + lateDir,
 		"HOME": filepath.Join(root, "home"),
-	}, DiscoveryOptions{SkipModelCatalog: true, Timeout: 400 * time.Millisecond})
+	}, DiscoveryOptions{SkipModelCatalog: true, Timeout: 600 * time.Millisecond})
 	if diagnostic.Status != "error" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_DIAGNOSTIC_FAILED" {
 		t.Fatalf("protocol-verified timeout diagnostic = %+v error=%+v, want error/RUNTIME_DIAGNOSTIC_FAILED", diagnostic, diagnostic.Error)
 	}
@@ -603,7 +618,7 @@ func TestCursorDiscoveryFallbackAgentTimeoutDoesNotRetryTwice(t *testing.T) {
 	cursorDir := filepath.Join(root, ".cursor", "bin")
 	realDir := filepath.Join(root, "real")
 	counter := filepath.Join(root, "hanging-agent-probes")
-	writeCursorDiscoveryFixture(t, filepath.Join(cursorDir, "agent"), "2026.12.02-5c6ebdc", counter, 2*time.Second)
+	writeCursorDiscoveryFixture(t, filepath.Join(cursorDir, "agent"), "2026.12.02-5c6ebdc", counter, 3*time.Second)
 	realCursor := filepath.Join(realDir, "cursor-agent")
 	writeCursorDiscoveryFixture(t, realCursor, "2026.12.02-5c6ebdc", "", 0)
 	canonicalReal, err := filepath.EvalSymlinks(realCursor)
@@ -617,7 +632,7 @@ func TestCursorDiscoveryFallbackAgentTimeoutDoesNotRetryTwice(t *testing.T) {
 	}, DiscoveryOptions{
 		ManagedPaths:     map[string]string{"cursor": realCursor},
 		SkipModelCatalog: true,
-		Timeout:          600 * time.Millisecond,
+		Timeout:          800 * time.Millisecond,
 	})
 	if diagnostic.Status != "ready" || diagnostic.ExecutablePath != canonicalReal {
 		t.Fatalf("fallback after hanging agent diagnostic = %+v error=%+v, want ready %q", diagnostic, diagnostic.Error, canonicalReal)
@@ -646,7 +661,7 @@ func TestCursorDiscoverySkipsBrokenNonExecutableAndTimeoutCandidates(t *testing.
 	if err := os.WriteFile(filepath.Join(badDir, "agent"), []byte("not executable\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	writeCursorDiscoveryFixture(t, filepath.Join(badDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 2*time.Second)
+	writeCursorDiscoveryFixture(t, filepath.Join(badDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 3*time.Second)
 	realCursor := filepath.Join(realDir, "cursor-agent")
 	writeCursorDiscoveryFixture(t, realCursor, "2026.12.02-5c6ebdc", "", 0)
 	canonicalRealCursor, err := filepath.EvalSymlinks(realCursor)
@@ -778,11 +793,18 @@ func TestCursorUsernameDoesNotQualifyGenericAgent(t *testing.T) {
 		}
 	}
 
-	// Genuine Cursor install layouts remain eligible even inside a user home named "cursor".
+	// Genuine Cursor install layouts remain eligible even inside user homes
+	// named "cursor", "users", or "home".
 	accepted := []struct {
 		entry, canonical string
 	}{
 		{entry: "/Users/cursor/.cursor/bin/agent", canonical: "/Users/cursor/.cursor/bin/agent"},
+		{entry: "/Users/users/.cursor/bin/agent", canonical: "/Users/users/.cursor/bin/agent"},
+		{entry: "/home/home/.cursor/bin/agent", canonical: "/home/home/.cursor/bin/agent"},
+		{entry: "/Users/home/.cursor/bin/agent", canonical: "/Users/home/.cursor/bin/agent"},
+		{entry: "/home/users/.cursor/bin/agent", canonical: "/home/users/.cursor/bin/agent"},
+		{entry: "/Users/users/cursor/bin/agent", canonical: "/Users/users/cursor/bin/agent"},
+		{entry: "/home/home/cursor/bin/agent", canonical: "/home/home/cursor/bin/agent"},
 		{entry: "/Users/cursor/Applications/Cursor.app/Contents/Resources/app/bin/agent", canonical: "/Users/cursor/Applications/Cursor.app/Contents/Resources/app/bin/agent"},
 		{entry: "/Applications/Cursor.app/Contents/Resources/app/bin/agent", canonical: "/Applications/Cursor.app/Contents/Resources/app/bin/agent"},
 		{entry: "/Users/cursor/.local/share/cursor-agent/versions/2026.12.02/agent", canonical: "/Users/cursor/.local/share/cursor-agent/versions/2026.12.02/agent"},
@@ -837,16 +859,16 @@ func TestCursorResolveExecutableDoesNotReturnOutdatedOnWalkExpiry(t *testing.T) 
 		root := t.TempDir()
 		oldDir, slowDir := filepath.Join(root, "old"), filepath.Join(root, "slow")
 		writeCursorDiscoveryFixture(t, filepath.Join(oldDir, "cursor-agent"), "2024.12.01-abcdef1", "", 0)
-		writeCursorDiscoveryFixture(t, filepath.Join(slowDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 2*time.Second)
+		writeCursorDiscoveryFixture(t, filepath.Join(slowDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 3*time.Second)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 		defer cancel()
 		resolved, err := ResolveExecutable(ctx, "cursor", DiscoveryOptions{
 			Environment: map[string]string{
 				"PATH": oldDir + string(os.PathListSeparator) + slowDir,
 				"HOME": filepath.Join(root, "home"),
 			},
-			Timeout: 2 * time.Second,
+			Timeout: 3 * time.Second,
 		})
 		if err == nil || resolved != "" {
 			t.Fatalf("ResolveExecutable outdated+slow (caller deadline) = %q, err=%v, want non-nil context error and empty path", resolved, err)
@@ -865,7 +887,7 @@ func TestCursorResolveExecutableDoesNotReturnOutdatedOnWalkExpiry(t *testing.T) 
 		// exceed cursorCandidateWalkStages*budget (6*budget) without a caller deadline.
 		for i := 0; i < 4; i++ {
 			slowDir := filepath.Join(root, fmt.Sprintf("slow-%d", i))
-			writeCursorDiscoveryFixture(t, filepath.Join(slowDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 2*time.Second)
+			writeCursorDiscoveryFixture(t, filepath.Join(slowDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 3*time.Second)
 			dirs = append(dirs, slowDir)
 		}
 
@@ -874,7 +896,7 @@ func TestCursorResolveExecutableDoesNotReturnOutdatedOnWalkExpiry(t *testing.T) 
 				"PATH": strings.Join(dirs, string(os.PathListSeparator)),
 				"HOME": filepath.Join(root, "home"),
 			},
-			Timeout: 150 * time.Millisecond,
+			Timeout: 200 * time.Millisecond,
 		})
 		if err == nil || resolved != "" {
 			t.Fatalf("ResolveExecutable outdated+slow (walk deadline) = %q, err=%v, want non-nil context error and empty path", resolved, err)
@@ -937,7 +959,7 @@ func TestCursorDiscoveryFallbackAgentTimeoutDoesNotMaskOutdatedCLI(t *testing.T)
 	root := t.TempDir()
 	cursorDir := filepath.Join(root, ".cursor", "bin")
 	managedDir := filepath.Join(root, "managed")
-	writeCursorDiscoveryFixture(t, filepath.Join(cursorDir, "agent"), "2026.12.02-5c6ebdc", "", 2*time.Second)
+	writeCursorDiscoveryFixture(t, filepath.Join(cursorDir, "agent"), "2026.12.02-5c6ebdc", "", 3*time.Second)
 	outdatedCursor := filepath.Join(managedDir, "cursor-agent")
 	writeCursorDiscoveryFixture(t, outdatedCursor, "2024.12.01-abcdef1", "", 0)
 
@@ -947,11 +969,121 @@ func TestCursorDiscoveryFallbackAgentTimeoutDoesNotMaskOutdatedCLI(t *testing.T)
 	}, DiscoveryOptions{
 		ManagedPaths:     map[string]string{"cursor": outdatedCursor},
 		SkipModelCatalog: true,
-		Timeout:          600 * time.Millisecond,
+		Timeout:          800 * time.Millisecond,
 	})
 	if diagnostic.Status != "incompatible" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_INCOMPATIBLE" || !strings.Contains(diagnostic.Error.Message, "below minimum") {
 		t.Fatalf("hanging fallback agent + genuine outdated cursor-agent diagnostic = %+v error=%+v, want incompatible/RUNTIME_INCOMPATIBLE below minimum", diagnostic, diagnostic.Error)
 	}
+}
+
+func TestCursorResolveExecutableExplicitOutdatedRespectsDeadlines(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts")
+	}
+	writePipeHoldingOutdatedCursor := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Exit 0 after printing an outdated Cursor version while a redirected
+		// background child holds stdout and stderr open past the deadline.
+		script := "#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then\n  printf '2024.12.01-abcdef1\\n'\n  /bin/sleep 3 </dev/null &\n  exit 0\nfi\nexit 2\n"
+		if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		warmCursorFixture(t, path)
+	}
+
+	t.Run("caller context deadline expiry returns DeadlineExceeded", func(t *testing.T) {
+		root := t.TempDir()
+		binDir := filepath.Join(root, "bin")
+		outdatedCursor := filepath.Join(binDir, "cursor-agent")
+		writePipeHoldingOutdatedCursor(t, outdatedCursor)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		resolved, err := ResolveExecutable(ctx, "cursor", DiscoveryOptions{
+			ConfiguredPaths: map[string]string{"cursor": outdatedCursor},
+			Environment:     map[string]string{"PATH": binDir, "HOME": filepath.Join(root, "home")},
+			Timeout:         2 * time.Second,
+		})
+		if err == nil || resolved != "" {
+			t.Fatalf("ResolveExecutable explicit outdated (caller deadline) = %q, err=%v, want empty path and context.DeadlineExceeded", resolved, err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ResolveExecutable err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("walk deadline expiry returns DeadlineExceeded", func(t *testing.T) {
+		root := t.TempDir()
+		binDir := filepath.Join(root, "bin")
+		outdatedCursor := filepath.Join(binDir, "cursor-agent")
+		writePipeHoldingOutdatedCursor(t, outdatedCursor)
+
+		resolved, err := ResolveExecutable(context.Background(), "cursor", DiscoveryOptions{
+			ConfiguredPaths: map[string]string{"cursor": outdatedCursor},
+			Environment:     map[string]string{"PATH": binDir, "HOME": filepath.Join(root, "home")},
+			Timeout:         120 * time.Millisecond,
+		})
+		if err == nil || resolved != "" {
+			t.Fatalf("ResolveExecutable explicit outdated (walk deadline) = %q, err=%v, want empty path and context.DeadlineExceeded", resolved, err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ResolveExecutable err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+func TestCursorDiscoveryRetainsKnownOutdatedManagedOnWalkExhaustion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts")
+	}
+	root := t.TempDir()
+	const hangingShimCount = 7
+	pathDirs := make([]string, hangingShimCount)
+	for i := 0; i < hangingShimCount; i++ {
+		cursorDir := filepath.Join(root, fmt.Sprintf("shim-%d", i), ".cursor", "bin")
+		writeCursorDiscoveryFixture(t, filepath.Join(cursorDir, "agent"), "2026.12.02-5c6ebdc", "", 3*time.Second)
+		pathDirs[i] = cursorDir
+	}
+	outdatedManaged := filepath.Join(root, "managed", "cursor-agent")
+	writeCursorDiscoveryFixture(t, outdatedManaged, "2024.12.01-abcdef1", "", 0)
+	canonicalManaged, err := filepath.EvalSymlinks(outdatedManaged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"PATH": strings.Join(pathDirs, string(os.PathListSeparator)),
+		"HOME": filepath.Join(root, "home"),
+	}
+
+	t.Run("walk exhaustion retains known incompatible managed Cursor CLI", func(t *testing.T) {
+		diagnostic := discoverCursorFixture(t, env, DiscoveryOptions{
+			ManagedPaths:     map[string]string{"cursor": outdatedManaged},
+			SkipModelCatalog: true,
+			Timeout:          300 * time.Millisecond,
+		})
+		if diagnostic.Status != "incompatible" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_INCOMPATIBLE" || !strings.Contains(diagnostic.Error.Message, "below minimum") {
+			t.Fatalf("walk-exhausted hanging agents + outdated managed diagnostic = %+v error=%+v, want incompatible/RUNTIME_INCOMPATIBLE below minimum", diagnostic, diagnostic.Error)
+		}
+		if diagnostic.ExecutablePath != canonicalManaged || diagnostic.Version != "2024.12.01-abcdef1" {
+			t.Fatalf("retained outdated diagnostic = %+v, want executable %q version 2024.12.01-abcdef1", diagnostic, canonicalManaged)
+		}
+	})
+
+	t.Run("caller context cancellation still reports diagnostic error", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		diagnostic := discoverCursorFixtureWithContext(t, ctx, env, DiscoveryOptions{
+			ManagedPaths:     map[string]string{"cursor": outdatedManaged},
+			SkipModelCatalog: true,
+			Timeout:          2 * time.Second,
+		})
+		if diagnostic.Status != "error" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_DIAGNOSTIC_FAILED" {
+			t.Fatalf("caller-canceled discovery diagnostic = %+v error=%+v, want error/RUNTIME_DIAGNOSTIC_FAILED", diagnostic, diagnostic.Error)
+		}
+	})
 }
 
 func TestDiscoveryNonCursorManagedClaudeSurvivesOver64HostPATHCandidates(t *testing.T) {

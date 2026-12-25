@@ -226,27 +226,24 @@ func resolveCursorExecutable(ctx, walk context.Context, candidates []executableC
 		}
 		if !candidate.versionChecked {
 			if err := ctx.Err(); err != nil {
-				if explicit {
-					return "", err
-				}
-				break
+				return "", err
 			}
-			if walk.Err() != nil {
-				if explicit {
-					return "", walk.Err()
-				}
-				break
+			if err := walk.Err(); err != nil {
+				return "", err
 			}
 			command := native.NewInvocation(candidate.canonical, nil).WithEnvironment(options.Environment)
 			candidate.probedVersion, candidate.versionErr = discoverCandidateVersion(walk, "cursor", candidate, options, command, budget)
 			candidate.versionChecked = true
 		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := walk.Err(); err != nil {
+			return "", err
+		}
 		if candidate.versionErr != nil {
-			if explicit {
+			if explicit || errors.Is(candidate.versionErr, context.Canceled) {
 				return "", candidate.versionErr
-			}
-			if ctx.Err() != nil || walk.Err() != nil {
-				break
 			}
 			continue
 		}
@@ -255,6 +252,12 @@ func resolveCursorExecutable(ctx, walk context.Context, candidates []executableC
 				return "", errors.New("Configured Cursor executable is not a supported Cursor CLI binary")
 			}
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := walk.Err(); err != nil {
+			return "", err
 		}
 		if native.RequireVersion("cursor", candidate.probedVersion) == nil {
 			if candidate.entry != "" {
@@ -271,9 +274,6 @@ func resolveCursorExecutable(ctx, walk context.Context, candidates []executableC
 		if fallback == nil {
 			copyCandidate := candidate
 			fallback = &copyCandidate
-		}
-		if ctx.Err() != nil || walk.Err() != nil {
-			break
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -422,6 +422,29 @@ func diagnose(ctx context.Context, kind, executable, protocol string, options Di
 	walk, cancel := context.WithTimeout(ctx, candidateWalkBudget(kind, budget))
 	defer cancel()
 	candidates = prioritizeNewerManagedCandidate(walk, kind, candidates, options, budget)
+	var knownOutdatedCursor *RuntimeDiagnostic
+	if kind == "cursor" {
+		for _, candidate := range candidates {
+			if !candidate.versionChecked || candidate.versionErr != nil {
+				continue
+			}
+			if cursorExecutablePathLooksForeign(candidate.entry) || cursorExecutablePathLooksForeign(candidate.canonical) {
+				continue
+			}
+			if !cursorExecutableIdentity(candidate, candidate.probedVersion) {
+				continue
+			}
+			var old *native.VersionTooOldError
+			if err := native.RequireVersion(kind, candidate.probedVersion); errors.As(err, &old) {
+				diagnostic, _ := diagnoseCandidate(walk, kind, protocol, candidate, options, budget)
+				diagnostic.searchPath = base.searchPath
+				diagnostic.candidatePaths = candidatePaths
+				diagnostic.candidateInfos = candidateInfos
+				knownOutdatedCursor = &diagnostic
+				break
+			}
+		}
+	}
 	var firstFailure *RuntimeDiagnostic
 	firstFailureIsUnverifiedFallbackAgent := false
 	for index, candidate := range candidates {
@@ -471,6 +494,10 @@ func diagnose(ctx context.Context, kind, executable, protocol string, options Di
 			"reason", reason,
 			"remaining_candidates", len(candidates)-index-1,
 		)
+	}
+	if kind == "cursor" && ctx.Err() == nil && knownOutdatedCursor != nil &&
+		(firstFailure == nil || firstFailureIsUnverifiedFallbackAgent) {
+		return *knownOutdatedCursor
 	}
 	if firstFailure != nil {
 		return *firstFailure
@@ -920,7 +947,11 @@ func discoverCandidateVersion(ctx context.Context, kind string, candidate execut
 	if kind == "cursor" && !cursorCandidateIsExplicit(candidate, options) && isGenericCursorAgentName(candidate.entry) {
 		probe, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
-		return native.ProbeVersion(probe, command)
+		version, err := native.ProbeVersion(probe, command)
+		if err == nil && probe.Err() != nil {
+			return "", probe.Err()
+		}
+		return version, err
 	}
 	return discoverRuntimeVersion(ctx, command, budget)
 }
@@ -932,6 +963,9 @@ func discoverRuntimeVersion(ctx context.Context, command native.Invocation, budg
 	for attempt := 0; ; attempt++ {
 		probe, cancel := context.WithTimeout(ctx, budget)
 		version, err := native.ProbeVersion(probe, command)
+		if err == nil && probe.Err() != nil {
+			version, err = "", probe.Err()
+		}
 		cancel()
 		if err == nil || attempt == 1 || ctx.Err() != nil || !versionProbeTimedOut(err) {
 			return version, err
@@ -1218,6 +1252,20 @@ func isGenericCursorAgentName(entry string) bool {
 	return stripWindowsExecutableExt(base) == "agent"
 }
 
+func isUserHomeSegment(parts []string, index int) bool {
+	if index <= 0 || index >= len(parts)-1 {
+		return false
+	}
+	parent := parts[index-1]
+	if parent != "users" && parent != "home" {
+		return false
+	}
+	if index >= 2 && (parts[index-2] == "users" || parts[index-2] == "home") {
+		return false
+	}
+	return true
+}
+
 func cursorPathIdentifiesCursor(path string) bool {
 	normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(path), "\\", "/"))
 	if normalized == "" {
@@ -1225,14 +1273,17 @@ func cursorPathIdentifiesCursor(path string) bool {
 	}
 	parts := strings.FieldsFunc(normalized, func(r rune) bool { return r == '/' })
 	for i, part := range parts {
+		stem := stripWindowsExecutableExt(part)
+		if stem == ".cursor" || stem == "cursor.app" ||
+			strings.HasPrefix(stem, "cursor-agent") || strings.HasPrefix(stem, "cursor-cli") {
+			return true
+		}
 		// Never treat an OS user-home directory segment (/Users/cursor/...,
 		// /home/cursor/..., C:\Users\cursor\...) as Cursor installation evidence.
-		if i > 0 && i < len(parts)-1 && (parts[i-1] == "users" || parts[i-1] == "home") {
-			continue
-		}
-		stem := stripWindowsExecutableExt(part)
-		if stem == "cursor" || stem == ".cursor" || stem == "cursor.app" ||
-			strings.HasPrefix(stem, "cursor-agent") || strings.HasPrefix(stem, "cursor-cli") {
+		if stem == "cursor" {
+			if isUserHomeSegment(parts, i) {
+				continue
+			}
 			return true
 		}
 	}
@@ -1266,7 +1317,7 @@ func cursorExecutablePathLooksForeign(path string) bool {
 		// Skip user home directory names such as /home/grok/... or
 		// /Users/grok/... so a username matching a foreign CLI never triggers a
 		// false positive on a genuine Cursor installation.
-		if i > 0 && (parts[i-1] == "home" || parts[i-1] == "users") {
+		if isUserHomeSegment(parts, i) {
 			continue
 		}
 		if strings.HasPrefix(part, "grok-") {
