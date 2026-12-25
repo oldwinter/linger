@@ -9,6 +9,7 @@ import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { truncateUnicode } from "@/lib/unicode-slice";
 
 import {
   keepMeetingDefaultTitle,
@@ -131,7 +132,7 @@ export function KeepMeetingPage() {
       {words ? (
         <>
           <blockquote className="rounded-r-xl border-l-2 border-border bg-card py-3 pl-4 pr-4 text-sm leading-6 text-foreground">
-            {words.length > 280 ? `${words.slice(0, 280)}...` : words}
+            {truncateUnicode(words, 280)}
           </blockquote>
           <form onSubmit={submit}>
             <label className="block" htmlFor={titleId}>

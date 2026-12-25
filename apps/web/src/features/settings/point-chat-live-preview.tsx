@@ -8,6 +8,7 @@ import { useMemo, useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { firstUnicodeChar } from "@/lib/unicode-slice";
 
 import {
   QUICK_ACTION_ICON_MAP,
@@ -93,7 +94,7 @@ export function PointChatLivePreview({
       : t(m.defaultAgentAnotherMe));
   const agentInitial = agentUnavailable
     ? "!"
-    : agentName.trim().charAt(0).toUpperCase() || "A";
+    : firstUnicodeChar(agentName.trim()).toUpperCase() || "A";
   const textOnly = selectedAgent?.supportsVision === false;
   const showScreenshotOn = settings.includeScreenshot && !textOnly;
   const airgapBlocked =

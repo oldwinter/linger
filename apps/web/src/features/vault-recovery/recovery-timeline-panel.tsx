@@ -210,14 +210,14 @@ function SnapshotSummaryCard({
           <StatusPill tone={triggerTone(snapshot.trigger)}>
             {triggerLabel(snapshot.trigger, t)}
           </StatusPill>
-          <span className="shrink-0 text-[11px] text-app-muted">
+          <span className="shrink-0 text-[11px] text-app-muted tabular-nums">
             {formatSnapshotTime(snapshot.created_at, locale)}
           </span>
         </div>
         <p className="mt-1.5 font-medium text-app-ink">
           {snapshotDisplayTitle(snapshot, t)}
         </p>
-        <p className="mt-0.5 text-[11px] text-app-muted">
+        <p className="mt-0.5 text-[11px] text-app-muted tabular-nums">
           {t(m.snapshotAssetsCount, { count: snapshot.asset_count })}
           {isExpert ? ` · ${snapshot.id}` : ""}
         </p>
@@ -350,7 +350,7 @@ export function RecoveryTimelinePanel({
                                 size={13}
                               />
                             ) : null}
-                            <span className="text-[11px] text-app-muted">
+                            <span className="text-[11px] text-app-muted tabular-nums">
                               {formatSnapshotTime(snap.created_at, language)}
                             </span>
                           </div>
@@ -360,7 +360,7 @@ export function RecoveryTimelinePanel({
                             {cardSubtitle}
                           </div>
                         ) : null}
-                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-app-muted">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-app-muted tabular-nums">
                           <span className="shrink-0 whitespace-nowrap">
                             {t(m.snapshotAssetsCount, {
                               count: snap.asset_count,
@@ -421,7 +421,7 @@ export function RecoveryTimelinePanel({
                       <StatusPill tone="info">{t(m.snapshotPinned)}</StatusPill>
                     ) : null}
                   </div>
-                  <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-app-muted">
+                  <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-app-muted tabular-nums">
                     <span>
                       {formatSnapshotTime(
                         selectedSnapshot.created_at,

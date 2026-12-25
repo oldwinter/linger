@@ -123,7 +123,7 @@ export function LocalVaultSearchBox({
         </div>
         {result ? (
           <span
-            className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+            className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums"
             data-local-vault-search-latency="true"
           >
             {t(m.searchLatency, {

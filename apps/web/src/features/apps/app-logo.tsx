@@ -2,6 +2,7 @@ import { PlugSocketIcon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { firstUnicodeChar } from "@/lib/unicode-slice";
 import { useCallback, useState } from "react";
 
 import {
@@ -59,7 +60,7 @@ function isMonochromeDarkBrandLogo(
 function appMonogram(name: string) {
   const trimmed = name.trim();
   if (!trimmed) return "";
-  return trimmed.charAt(0).toUpperCase();
+  return firstUnicodeChar(trimmed).toUpperCase();
 }
 
 export function AppLogo({

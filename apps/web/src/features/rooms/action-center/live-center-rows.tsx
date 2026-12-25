@@ -35,6 +35,7 @@ import { formatDateTime } from "@/lib/date-format";
 import { safeDecodeURIComponent } from "@/lib/safe-decode-uri-component";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { SourceJumpLink } from "../source-jump-link";
 import { RuntimeFailureDiagnosticsDetails } from "../runtime-status/failure-diagnostics-card";
 import { AgentTaskDecisionCard } from "../task-sidebar/agent-task-sidebar/agent-task-decision-card";
@@ -384,14 +385,14 @@ export function LiveCenterWorkItemRow({
       data-testid={`live-center-work-item-execution-${item.id}`}
       title={liveExecutionTooltip}
     >
-      <span
-        aria-hidden="true"
-        className={cn(
-          "size-1.5 shrink-0 rounded-full motion-safe:animate-pulse",
+      <CalmStatusDot
+        halo={false}
+        size="xs"
+        tone={
           liveExecutionState === "waiting_for_approval"
-            ? "bg-app-warning"
-            : "bg-app-success",
-        )}
+            ? "attention"
+            : "running"
+        }
       />
       <span>
         {liveExecutionState === "waiting_for_approval"
@@ -965,12 +966,10 @@ export function LiveCenterRunningTaskRow({
       role="listitem"
     >
       <div className="flex items-start gap-2">
-        <span
-          aria-hidden="true"
-          className={cn(
-            "mt-1.5 size-1.5 shrink-0 rounded-full motion-safe:animate-pulse",
-            waitingApproval ? "bg-app-warning" : "bg-app-success",
-          )}
+        <CalmStatusDot
+          className="mt-1.5"
+          size="xs"
+          tone={waitingApproval ? "attention" : "running"}
         />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">

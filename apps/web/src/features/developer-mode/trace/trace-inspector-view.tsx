@@ -711,7 +711,7 @@ export function TraceInspectorView({
               <p className="truncate text-xs font-semibold text-foreground">
                 {formatSpanTitle(selectedSpan)}
               </p>
-              <p className="text-[11px] text-muted-foreground">
+              <p className="text-[11px] text-muted-foreground tabular-nums">
                 {spanKindLabel(selectedSpan.kind)} · {selectedSpan.status}
                 {selectedSpan.durationMs !== undefined
                   ? ` · ${formatDurationMs(selectedSpan.durationMs)}`

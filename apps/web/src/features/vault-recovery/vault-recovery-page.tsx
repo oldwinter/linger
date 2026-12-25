@@ -588,7 +588,7 @@ export function VaultRecoveryPage({
 
         {/* Live Status Strip */}
         {status ? (
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs tabular-nums">
             <StatusPill tone="neutral">
               {t(m.statFiles, { count: status.file_count })} ·{" "}
               {formatBytes(status.total_mirror_bytes)}

@@ -759,7 +759,7 @@ export function DebugPanelDrawer() {
     >
       <button
         aria-label={t(m.closeDrawer)}
-        className="fixed inset-0 cursor-default bg-black/35 backdrop-blur-[1px]"
+        className="fixed inset-0 cursor-default bg-(--app-overlay) backdrop-blur-[2px]"
         data-voice-close=""
         onClick={closeDebugPanel}
         tabIndex={-1}

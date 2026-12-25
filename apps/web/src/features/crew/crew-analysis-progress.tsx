@@ -6,6 +6,7 @@ import {
 import { useEffect, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -47,7 +48,6 @@ function computeElapsedSeconds(
 
 export function CrewAnalysisProgressCard({
   job,
-  reducedMotion = false,
 }: {
   readonly job: CrewDiagnosisJob | null;
   readonly reducedMotion?: boolean;
@@ -91,6 +91,7 @@ export function CrewAnalysisProgressCard({
           className="inline-flex items-center gap-1.5 text-xs font-semibold"
           style={CREW_JADE_TEXT_STYLE}
         >
+          <CalmStatusDot size="xs" tone="running" />
           <Icon icon={SparklesIcon} size={14} />
           <span>{t(m.analysisProgressHeading)}</span>
         </div>
@@ -112,10 +113,7 @@ export function CrewAnalysisProgressCard({
         >
           <span
             aria-hidden="true"
-            className={cn(
-              "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
-              !step1Done && !reducedMotion && "motion-safe:animate-pulse",
-            )}
+            className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
             style={
               step1Done ? CREW_JADE_BADGE_STYLE : CREW_STEP_ACTIVE_RING_STYLE
             }
@@ -153,7 +151,6 @@ export function CrewAnalysisProgressCard({
             className={cn(
               "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
               !step2Done && !step2Active && "bg-muted text-muted-foreground",
-              step2Active && !reducedMotion && "motion-safe:animate-pulse",
             )}
             style={
               step2Done
@@ -208,7 +205,6 @@ export function CrewAnalysisProgressCard({
             className={cn(
               "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
               !step3Active && "bg-muted text-muted-foreground",
-              step3Active && !reducedMotion && "motion-safe:animate-pulse",
             )}
             style={step3Active ? CREW_STEP_ACTIVE_RING_STYLE : undefined}
           >
