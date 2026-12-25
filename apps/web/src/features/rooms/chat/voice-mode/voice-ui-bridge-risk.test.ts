@@ -187,17 +187,19 @@ describe("voice-ui-bridge EN + ZH high-risk fallback heuristics", () => {
       "Unclear status",
       "Clear search",
       "Clear filters",
+      "Clear country filter (JP)",
       "Reset zoom",
       "Exit Voice Mode",
       "Copy link",
       "Expand details",
-      // Chinese: Close, Cancel, Search, Settings, Clear search, Clear filters
+      // Chinese: Close, Cancel, Search, Settings, Clear search, Clear filters, Clear country filter
       "\u5173\u95ED",
       "\u53D6\u6D88",
       "\u641C\u7D22",
       "\u8BBE\u7F6E",
       "\u6E05\u9664\u641C\u7D22",
       "\u6E05\u9664\u7B5B\u9009",
+      "\u6E05\u9664\u65E5\u672C\uFF08JP\uFF09\u7B5B\u9009",
     ];
     mountButtons(safeLabels);
     expect(collectVoiceElements().map((item) => item.name)).toEqual(safeLabels);

@@ -190,9 +190,13 @@ const zhHighRiskName =
   /\u5220\u9664|\u79FB\u9664|\u6E05\u9664|\u6E05\u7A7A|\u91CD\u7F6E|\u56DE\u6EDA|\u6062\u590D|\u8FD8\u539F|\u65AD\u5F00|\u89E3\u9664|\u64A4\u9500|\u540A\u9500|\u505C\u6B62|\u7EC8\u6B62|\u5F3A\u5236|\u8986\u76D6|\u53D1\u5E03|\u516C\u5F00|\u91CD\u542F|\u9000\u51FA\u767B\u5F55|\u6CE8\u9500|\u62C9\u9ED1|\u5C4F\u853D|\u663E\u793A\u5BC6\u94A5|\u67E5\u770B\u5BC6\u94A5|\u663E\u793A\u5BC6\u7801|\u67E5\u770B\u5BC6\u7801|\u663E\u793A\u52A9\u8BB0\u8BCD|\u6279\u51C6|\u53D1\u9001|\u8F6C\u53D1|\u5B89\u88C5|\u5378\u8F7D/u;
 /** Leaving Voice Mode itself is never confirmed. */
 const leavesVoiceMode = /^(?:exit|leave|end|close) voice(?: mode)?$/iu;
-/** Pure read-only search, filter, or view resets are not high-risk actions. */
+/**
+ * Pure read-only search, filter, or view resets are not high-risk actions,
+ * including scoped filter chips such as "Clear country filter (JP)" and its
+ * Simplified Chinese counterpart.
+ */
 const safeReadOnlyName =
-  /^(?:clear (?:search|filters?|query)|reset (?:filters?|zoom|view)|\u6E05\u9664(?:\u641C\u7D22|\u7B5B\u9009|\u8FC7\u6EE4)|\u91CD\u7F6E(?:\u7B5B\u9009|\u8FC7\u6EE4|\u7F29\u653E|\u89C6\u56FE))$/iu;
+  /^(?:clear (?:search|query|(?:[a-z0-9-]+ )?filters?(?: \([^)]{1,24}\))?)|reset (?:filters?|zoom|view)|\u6E05\u9664.{0,24}(?:\u641C\u7D22|\u7B5B\u9009|\u8FC7\u6EE4)|\u91CD\u7F6E(?:\u7B5B\u9009|\u8FC7\u6EE4|\u7F29\u653E|\u89C6\u56FE))$/iu;
 
 function markedRisk(element: HTMLElement | undefined): VoiceRisk | undefined {
   const risk = element?.dataset.voiceRisk;
