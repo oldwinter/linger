@@ -13,7 +13,11 @@ import {
   dreamSlotAt,
   inspectMemoryMetrics,
 } from "../../../../src/agent/agent-features/agent-memory/dream-schedule.js";
-import { buildBoundedAnnotatedMemory } from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
+import {
+  buildBoundedAnnotatedMemory,
+  makeRetiredMemoryEntry,
+} from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
+import { MemoryTurnGuard } from "../../../../src/agent/agent-features/agent-memory/guardrail.js";
 import { encodeExecutionContextRef } from "../../../../src/agent/executor/context-ref.js";
 import {
   createRuntimeModelCall,
@@ -33,6 +37,7 @@ function createDreamFixture(options: {
   readonly startNow: number;
   readonly hasPendingWork?: () => boolean;
   readonly contextWindow?: () => number | undefined;
+  readonly memoryTurnGuard?: MemoryTurnGuard;
   readonly dream?: Parameters<
     typeof AgentMemoryDreamScheduler extends new (c?: infer C) => unknown
       ? (c?: C) => void
@@ -127,6 +132,9 @@ function createDreamFixture(options: {
     logger,
     canReadHistory: () => false,
     now: () => clock.now,
+    ...(options.memoryTurnGuard
+      ? { memoryTurnGuard: options.memoryTurnGuard }
+      : {}),
     ...(options.dream ? { dream: options.dream } : {}),
   });
   return {
@@ -2060,6 +2068,765 @@ describe("Orca-aligned daily Dream scheduling and pruning", () => {
       );
     } finally {
       await f2.coordinator.close();
+    }
+  });
+
+  it("preserves both merge source lines and guard baseline across two-turn Consolidate when merged_text hits retired ledger (R4 P1-1)", async () => {
+    const start = new Date(2026, 11, 25, 10, 0, 0).getTime();
+    const initialDoc = [
+      "## Notes",
+      "",
+      "- north orchard uses terracotta",
+      "",
+      "## Other",
+      "",
+      "- north orchard uses terracotta pots",
+      "- north orchard uses terracotta pots.",
+      "- [pinned] separate rule",
+      "- other fact",
+      "",
+    ].join("\n");
+    const guard = new MemoryTurnGuard();
+    guard.captureBaseline("A", initialDoc);
+
+    const f = createDreamFixture({ startNow: start, memoryTurnGuard: guard });
+    f.documents.set("A", {
+      revision: 1,
+      summary: "Initial orchard notes",
+      memory: initialDoc,
+      sessions: {
+        s1: {
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: "A",
+            roomId: "room-A",
+          }),
+          thread_id: "thread-1",
+          through: 1,
+          summary: "Forget Notes section",
+          raw_memory: "- User asked to forget Notes section",
+          updated_revision: 1,
+        },
+      },
+      cursors: {},
+    });
+
+    const publishedDocs: MemoryDocument[] = [];
+    const baseCommit = f.memory.commit;
+    f.memory.commit = vi.fn(async (id, nextDoc, signal) => {
+      if (!nextDoc.pending) {
+        publishedDocs.push(structuredClone(nextDoc));
+      }
+      return baseCommit(id, nextDoc, signal);
+    });
+
+    let turn = 0;
+    f.respond.mockImplementation(async (req) => {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          summary: "Forgot Notes section",
+          edits: [{ op: "forget", heading: "Notes", content: "*" }],
+          ops: [],
+        };
+      }
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refFor = (raw: string): string => {
+        const line = parsed.annotated_memory
+          .split("\n")
+          .find((l) => l.endsWith(` ${raw}`));
+        return line!.match(/^\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+      };
+      return {
+        summary: "Merged pots lines",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: refFor("- north orchard uses terracotta pots"),
+            drop: [refFor("- north orchard uses terracotta pots.")],
+            merged_text: "- North orchard uses terracotta pots.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      };
+    });
+
+    try {
+      // Turn 1: whole-section forget Notes.
+      expect(f.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.documents.get("A")!.sessions.s1?.raw_memory).toBe(""),
+      );
+      expect(f.documents.get("A")!.retired_entries).toHaveLength(1);
+
+      // Turn 2: no fresh grounding for terracotta; model emits resurrecting merge.
+      const afterTurn1 = f.documents.get("A")!;
+      f.documents.set("A", {
+        ...afterTurn1,
+        sessions: {
+          ...afterTurn1.sessions,
+          s2: {
+            context_key: encodeExecutionContextRef({
+              kind: "meta",
+              agentId: "A",
+              roomId: "room-A",
+            }),
+            thread_id: "thread-2",
+            through: 1,
+            summary: "Unrelated chat",
+            raw_memory: "- Checked weather forecast for Friday",
+            updated_revision: afterTurn1.revision,
+          },
+        },
+      });
+      f.advance(60_000);
+      expect(f.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.documents.get("A")!.sessions.s2?.raw_memory).toBe(""),
+      );
+
+      const finalPublished = publishedDocs.at(-1)!;
+      expect(finalPublished.memory.split("\n")).toContain(
+        "- north orchard uses terracotta pots",
+      );
+      expect(finalPublished.memory.split("\n")).toContain(
+        "- north orchard uses terracotta pots.",
+      );
+      expect(finalPublished.memory).not.toContain(
+        "- North orchard uses terracotta pots.",
+      );
+      expect(guard.getBaseline("A")).toBe(finalPublished.memory);
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.anti_resurrection_blocked",
+        expect.objectContaining({ agentId: "A", blockedCount: 1 }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+
+    // Also verify double-space source lines merged into a just-forgotten single-space variant end-to-end.
+    const spacingInitial = [
+      "## Notes",
+      "",
+      "- `alpha beta`",
+      "- `alpha  beta`",
+      "- `alpha  beta`.",
+      "- [pinned] keep rule",
+      "- unrelated line",
+      "",
+    ].join("\n");
+    const spacingGuard = new MemoryTurnGuard();
+    spacingGuard.captureBaseline("A", spacingInitial);
+    const fSpace = createDreamFixture({
+      startNow: start,
+      memoryTurnGuard: spacingGuard,
+    });
+    fSpace.documents.set("A", {
+      revision: 1,
+      summary: "Spacing notes",
+      memory: spacingInitial,
+      sessions: {
+        s1: {
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: "A",
+            roomId: "room-A",
+          }),
+          thread_id: "thread-s1",
+          through: 1,
+          summary: "Forget single-space variant",
+          raw_memory: "- Forget single-space alpha beta",
+          updated_revision: 1,
+        },
+      },
+      cursors: {},
+    });
+    const spacingPublished: MemoryDocument[] = [];
+    const baseSpaceCommit = fSpace.memory.commit;
+    fSpace.memory.commit = vi.fn(async (id, nextDoc, signal) => {
+      if (!nextDoc.pending) {
+        spacingPublished.push(structuredClone(nextDoc));
+      }
+      return baseSpaceCommit(id, nextDoc, signal);
+    });
+    let spaceTurn = 0;
+    fSpace.respond.mockImplementation(async (req) => {
+      spaceTurn += 1;
+      if (spaceTurn === 1) {
+        return {
+          summary: "Forgot single-space variant",
+          edits: [
+            { op: "forget", heading: "Notes", content: "- `alpha beta`" },
+          ],
+          ops: [],
+        };
+      }
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refFor = (raw: string): string => {
+        const line = parsed.annotated_memory
+          .split("\n")
+          .find((l) => l.endsWith(` ${raw}`));
+        return line!.match(/^\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+      };
+      return {
+        summary: "Merged double-space variants",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: refFor("- `alpha  beta`"),
+            drop: [refFor("- `alpha  beta`.")],
+            merged_text: "- `alpha beta`",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      };
+    });
+    try {
+      expect(fSpace.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(fSpace.documents.get("A")!.sessions.s1?.raw_memory).toBe(""),
+      );
+      const afterSpaceTurn1 = fSpace.documents.get("A")!;
+      fSpace.documents.set("A", {
+        ...afterSpaceTurn1,
+        sessions: {
+          ...afterSpaceTurn1.sessions,
+          s2: {
+            context_key: encodeExecutionContextRef({
+              kind: "meta",
+              agentId: "A",
+              roomId: "room-A",
+            }),
+            thread_id: "thread-s2",
+            through: 1,
+            summary: "Unrelated chat",
+            raw_memory: "- Discussed lunch menu",
+            updated_revision: afterSpaceTurn1.revision,
+          },
+        },
+      });
+      fSpace.advance(60_000);
+      expect(fSpace.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(fSpace.documents.get("A")!.sessions.s2?.raw_memory).toBe(""),
+      );
+      const finalSpacePublished = spacingPublished.at(-1)!;
+      expect(finalSpacePublished.memory.split("\n")).toContain(
+        "- `alpha  beta`",
+      );
+      expect(finalSpacePublished.memory.split("\n")).toContain(
+        "- `alpha  beta`.",
+      );
+      expect(finalSpacePublished.memory.split("\n")).not.toContain(
+        "- `alpha beta`",
+      );
+      expect(spacingGuard.getBaseline("A")).toBe(finalSpacePublished.memory);
+    } finally {
+      await fSpace.coordinator.close();
+    }
+  });
+
+  it("blocks resurrecting merges in automatic Dream on both normal path and final-attempt protected-violation salvage path (R4 P2-1)", async () => {
+    const start = new Date(2026, 11, 25, 10, 0, 0).getTime();
+    const forgottenLine = "- north orchard uses terracotta";
+    const baseMemory = [
+      "## Other",
+      "",
+      "- north orchard uses terracotta pots",
+      "- north orchard uses terracotta pots.",
+      "- [pinned] separate rule",
+      "- other fact",
+      ...Array.from({ length: 12 }, (_, i) => `- steady item ${i}`),
+      "",
+    ].join("\n");
+
+    // 1. Normal automatic Dream path (bloat-triggered 60s after Turn 1 forget).
+    const fNormal = createDreamFixture({
+      startNow: start,
+      dream: {
+        bloatBytesThreshold: 100,
+        bloatLinesThreshold: 5,
+        bloatCooldownMs: 0,
+      },
+    });
+    fNormal.documents.set("A", {
+      revision: 2,
+      summary: "After Turn 1 forget",
+      memory: baseMemory,
+      retired_entries: [
+        makeRetiredMemoryEntry(forgottenLine, "forgotten", start),
+      ],
+      sessions: {},
+      cursors: {},
+    });
+    const normalCommits: MemoryDocument[] = [];
+    const baseNormalCommit = fNormal.memory.commit;
+    fNormal.memory.commit = vi.fn(async (id, nextDoc, signal) => {
+      normalCommits.push(structuredClone(nextDoc));
+      return baseNormalCommit(id, nextDoc, signal);
+    });
+    fNormal.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refFor = (raw: string): string => {
+        const line = parsed.annotated_memory
+          .split("\n")
+          .find((l) => l.endsWith(` ${raw}`));
+        return line!.match(/^\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+      };
+      return {
+        summary: "Dream normal pass",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: refFor("- north orchard uses terracotta pots"),
+            drop: [refFor("- north orchard uses terracotta pots.")],
+            merged_text: forgottenLine,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("- other fact"),
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+      };
+    });
+    try {
+      await fNormal.coordinator.reconcile(); // observe bloated
+      fNormal.advance(60_000);
+      await fNormal.coordinator.reconcile(); // automatic Dream runs
+      expect(fNormal.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.anti_resurrection_blocked",
+        expect.objectContaining({ agentId: "A", blockedCount: 1 }),
+      );
+      expect(fNormal.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.dream_completed",
+        expect.objectContaining({
+          agentId: "A",
+          mergedOrRetiredCount: 0,
+          demotedCount: 1,
+        }),
+      );
+      expect(normalCommits).toHaveLength(1);
+      const publishedNormal = normalCommits[0]!.memory.split("\n");
+      expect(publishedNormal).not.toContain(forgottenLine);
+      expect(publishedNormal).toContain("- north orchard uses terracotta pots");
+      expect(publishedNormal).toContain(
+        "- north orchard uses terracotta pots.",
+      );
+      expect(publishedNormal).not.toContain("- other fact");
+    } finally {
+      await fNormal.coordinator.close();
+    }
+
+    // 2. Final-attempt protected-violation salvage Dream path:
+    //    protected demote + resurrecting merge + valid ordinary demote.
+    const fSalvage = createDreamFixture({
+      startNow: start,
+      dream: {
+        bloatBytesThreshold: 100,
+        bloatLinesThreshold: 5,
+        bloatCooldownMs: 0,
+      },
+    });
+    fSalvage.documents.set("A", {
+      revision: 2,
+      summary: "After Turn 1 forget",
+      memory: baseMemory,
+      retired_entries: [
+        makeRetiredMemoryEntry(forgottenLine, "forgotten", start),
+      ],
+      sessions: {},
+      cursors: {},
+    });
+    const salvageCommits: MemoryDocument[] = [];
+    const baseSalvageCommit = fSalvage.memory.commit;
+    fSalvage.memory.commit = vi.fn(async (id, nextDoc, signal) => {
+      salvageCommits.push(structuredClone(nextDoc));
+      return baseSalvageCommit(id, nextDoc, signal);
+    });
+    fSalvage.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refFor = (raw: string): string => {
+        const line = parsed.annotated_memory
+          .split("\n")
+          .find((l) => l.endsWith(` ${raw}`));
+        return line!.match(/^\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+      };
+      return {
+        summary: "Dream mixed protected + resurrecting merge",
+        edits: [],
+        ops: [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("- [pinned] separate rule"),
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "merge",
+            keep: refFor("- north orchard uses terracotta pots"),
+            drop: [refFor("- north orchard uses terracotta pots.")],
+            merged_text: forgottenLine,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("- other fact"),
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+      };
+    });
+    try {
+      await fSalvage.coordinator.reconcile(); // observe bloated
+      fSalvage.advance(60_000);
+      await fSalvage.coordinator.reconcile(); // automatic Dream -> final-attempt salvage
+      expect(fSalvage.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.dream_protected_ops_skipped",
+        expect.objectContaining({
+          agentId: "A",
+          skippedOpsCount: 1,
+          survivingOpsCount: 1,
+        }),
+      );
+      expect(fSalvage.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.anti_resurrection_blocked",
+        expect.objectContaining({ agentId: "A", blockedCount: 1 }),
+      );
+      expect(salvageCommits).toHaveLength(1);
+      const publishedSalvage = salvageCommits[0]!.memory.split("\n");
+      expect(publishedSalvage).not.toContain(forgottenLine);
+      expect(publishedSalvage).toContain("- [pinned] separate rule");
+      expect(publishedSalvage).toContain(
+        "- north orchard uses terracotta pots",
+      );
+      expect(publishedSalvage).toContain(
+        "- north orchard uses terracotta pots.",
+      );
+      expect(publishedSalvage).not.toContain("- other fact");
+    } finally {
+      await fSalvage.coordinator.close();
+    }
+  });
+
+  it("aligns outboundRetiredCount with actual HTTP retired_entries.length alongside newlyRetiredCount when pre-existing active retired entries exist (R4 P3-1)", async () => {
+    const start = new Date(2026, 11, 25, 10, 0, 0).getTime();
+    const existingActive = makeRetiredMemoryEntry(
+      "- pre-existing active retired entry",
+      "retired",
+      start - 60_000,
+    );
+    const doc = [
+      "## Notes",
+      "",
+      "- note",
+      "* note",
+      ...Array.from({ length: 10 }, (_, i) => `- stable fact ${i}`),
+      "",
+    ].join("\n");
+    let stored: MemoryDocument = {
+      revision: 2,
+      summary: "Notes",
+      memory: doc,
+      retired_entries: [existingActive],
+      sessions: {},
+      cursors: {},
+    };
+    const committedBodies: MemoryDocument[] = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_url, init) => {
+        if (!init?.method || init.method === "GET") {
+          return Response.json(stored);
+        }
+        const body = JSON.parse(
+          typeof init.body === "string" ? init.body : "{}",
+        ) as MemoryDocument;
+        committedBodies.push(structuredClone(body));
+        stored = { ...body, revision: body.revision + 1 };
+        return Response.json(stored);
+      });
+
+    const realClient = createMemoryClient({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "token-1",
+    });
+    const logger = { log: vi.fn() };
+    const coordinator = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "codex",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: realClient,
+      modelCall: stubModelCall({
+        call: async (req) => {
+          const parsed = JSON.parse(req.input) as { annotated_memory: string };
+          const refFor = (raw: string): string => {
+            const line = parsed.annotated_memory
+              .split("\n")
+              .find((l) => l.endsWith(` ${raw}`));
+            return line!.match(/^\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+          };
+          const output = {
+            summary: "Demoted mixed note bullets",
+            edits: [],
+            ops: [
+              {
+                op: "demote",
+                keep: null,
+                drop: null,
+                merged_text: null,
+                target: refFor("- note"),
+                reason: null,
+                month_key: "2026-12",
+              },
+              {
+                op: "demote",
+                keep: null,
+                drop: null,
+                merged_text: null,
+                target: refFor("* note"),
+                reason: null,
+                month_key: "2026-12",
+              },
+            ],
+          };
+          const problem = await req.validate?.(output);
+          if (problem !== undefined) {
+            throw new ModelCallError("invalid_output", problem);
+          }
+          return { output, model: "codex" };
+        },
+      }),
+      logger,
+      canReadHistory: () => false,
+      now: () => start,
+    });
+
+    try {
+      expect(coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.dream_completed",
+          expect.objectContaining({
+            agentId: "A",
+            demotedCount: 2,
+            outboundJournalCount: 1,
+            newlyRetiredCount: 2,
+            outboundRetiredCount: 3,
+          }),
+        ),
+      );
+      expect(committedBodies).toHaveLength(1);
+      expect(committedBodies[0]!.retired_entries).toHaveLength(3);
+      expect(committedBodies[0]!.salvaged_journals).toHaveLength(1);
+      expect(coordinator.lastDreamSummary("A")).toMatchObject({
+        demotedCount: 2,
+        outboundJournalCount: 1,
+        newlyRetiredCount: 2,
+        outboundRetiredCount: 3,
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      await coordinator.close();
+    }
+  });
+
+  it("salvages final-attempt protected violations by structured candidate identity under real createRuntimeModelCall even with >8 violations and <think> wrappers (R4 P3-2)", async () => {
+    const clock = new Date(2026, 11, 25, 10, 0, 0).getTime();
+    const memory = [
+      "## Standing Rules",
+      "",
+      ...Array.from(
+        { length: 10 },
+        (_, i) =>
+          `- [permanent] Standing policy rule number ${i} must never be dropped.`,
+      ),
+      "",
+      "## Work Log",
+      "",
+      "- 2026-12-01 transient log line to demote",
+      "",
+    ].join("\n");
+    const documents = new Map<string, MemoryDocument>([
+      [
+        "A",
+        {
+          revision: 3,
+          summary: "Rules and log",
+          memory,
+          sessions: {},
+          cursors: {},
+        },
+      ],
+    ]);
+    const commitSpy = vi.fn(
+      async (id: string, doc: MemoryDocument): Promise<MemoryDocument> => {
+        const next = structuredClone({ ...doc, revision: doc.revision + 1 });
+        documents.set(id, next);
+        return next;
+      },
+    );
+    const memoryClient: MemoryClient = {
+      read: vi.fn(async (id: string) => structuredClone(documents.get(id)!)),
+      commit: commitSpy,
+    };
+
+    const gateway: RuntimeModelGateway = {
+      supportsModelInvoke: () => true,
+      runtimeModels: () => [],
+      acquireModelCall: async () => ({
+        borrow: () => ({ release: () => {} }),
+        suspend: () => {},
+        resume: async () => {},
+        release: () => {},
+      }),
+      invokeModel: async (_computerId, { input }) => {
+        const jsonPart = input.split("\n\n## Required Correction")[0]!;
+        const parsed = JSON.parse(jsonPart) as { annotated_memory: string };
+        const lines = parsed.annotated_memory.split("\n");
+        const protectedRefs = lines
+          .filter((l) => l.includes("[PROTECTED]"))
+          .map((l) => l.match(/\[(L\d+#[a-f0-9]{4})\]/u)![1]!);
+        const logRef = lines
+          .find((l) => l.includes("transient log line"))!
+          .match(/\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+        const payload = {
+          summary: "Rules and log pruned",
+          edits: [],
+          ops: [
+            ...protectedRefs.map((target) => ({
+              op: "retire",
+              keep: null,
+              drop: null,
+              merged_text: null,
+              target,
+              reason: "stale",
+              month_key: null,
+            })),
+            {
+              op: "demote",
+              keep: null,
+              drop: null,
+              merged_text: null,
+              target: logRef,
+              reason: null,
+              month_key: "2026-12",
+            },
+          ],
+        };
+        return {
+          outcome: "completed",
+          duration_ms: 5,
+          model: "codex",
+          text: `<think>evaluating 10 rules</think>\n${JSON.stringify(payload)}`,
+        };
+      },
+    };
+    const logger = { log: vi.fn() };
+    const modelCall = createRuntimeModelCall({
+      gateway,
+      placements: async () => [
+        {
+          ...OWNER,
+          agentId: "A",
+          computerId: "computer-1",
+          runtimeType: "codex",
+        },
+      ],
+      logger,
+      now: () => clock,
+    });
+    const coordinator = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "codex",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: memoryClient,
+      modelCall,
+      logger,
+      canReadHistory: () => false,
+      now: () => clock,
+    });
+
+    try {
+      expect(coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.dream_protected_ops_skipped",
+          expect.objectContaining({
+            agentId: "A",
+            skippedOpsCount: 10,
+            survivingOpsCount: 1,
+          }),
+        ),
+      );
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+      const after = documents.get("A")!.memory;
+      expect(after).not.toContain("transient log line to demote");
+      for (let i = 0; i < 10; i += 1) {
+        expect(after).toContain(
+          `- [permanent] Standing policy rule number ${i} must never be dropped.`,
+        );
+      }
+    } finally {
+      await coordinator.close();
     }
   });
 });

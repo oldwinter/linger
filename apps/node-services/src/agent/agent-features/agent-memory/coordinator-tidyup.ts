@@ -173,6 +173,7 @@ export interface Stage0RunOutcome<TDoc extends TidyupMemoryDocument> {
   readonly salvagedCount: number;
   readonly dedupedCount: number;
   readonly outboundJournalCount: number;
+  readonly newlyRetiredCount: number;
   readonly outboundRetiredCount: number;
   readonly bytesSaved: number;
 }
@@ -218,6 +219,7 @@ export async function runStage0SalvageWithStats<
       salvagedCount: 0,
       dedupedCount: 0,
       outboundJournalCount: 0,
+      newlyRetiredCount: 0,
       outboundRetiredCount: 0,
       bytesSaved: 0,
     };
@@ -230,6 +232,7 @@ export async function runStage0SalvageWithStats<
       salvagedCount: 0,
       dedupedCount: 0,
       outboundJournalCount: 0,
+      newlyRetiredCount: 0,
       outboundRetiredCount: 0,
       bytesSaved: 0,
     };
@@ -241,13 +244,14 @@ export async function runStage0SalvageWithStats<
   const newlyRetired = salvageResult.salvaged.map((item) =>
     makeRetiredMemoryEntry(item.rawLine, "salvaged", nowMs),
   );
-  const outboundRetiredCount = new Set(
+  const newlyRetiredCount = new Set(
     newlyRetired.map((entry) => entry.fingerprint),
   ).size;
   const mergedRetired =
     newlyRetired.length > 0
       ? mergeRetiredEntries(document.retired_entries, newlyRetired, nowMs)
       : undefined;
+  const outboundRetiredCount = mergedRetired?.length ?? 0;
   const outboundJournals = deduplicateOutboundJournals(
     salvageResult.salvaged.map((item) => ({
       monthKey: item.monthKey,
@@ -280,6 +284,7 @@ export async function runStage0SalvageWithStats<
     salvagedCount: salvageResult.salvaged.length,
     dedupedCount: salvageResult.dedupedCount,
     outboundJournalCount: outboundJournals.length,
+    newlyRetiredCount,
     outboundRetiredCount,
     bytesSaved,
   });
@@ -288,6 +293,7 @@ export async function runStage0SalvageWithStats<
     salvagedCount: salvageResult.salvaged.length,
     dedupedCount: salvageResult.dedupedCount,
     outboundJournalCount: outboundJournals.length,
+    newlyRetiredCount,
     outboundRetiredCount,
     bytesSaved,
   };
@@ -455,6 +461,10 @@ export function verifyConsolidateCandidate(options: {
       ? { expectedMemorySha256: promptMeta.baseMemorySha256 }
       : {}),
     nowMs,
+    antiResurrection: {
+      retiredEntries,
+      freshEvidenceTexts: promptMeta?.evidenceTexts ?? [],
+    },
   });
   const edited = applyMemoryEdits(appliedOps.markdown, candidate.edits);
   const explicitForgets = extractExplicitForgetsFromEdits(candidate.edits);
@@ -527,7 +537,7 @@ export function verifyConsolidateCandidate(options: {
     markdown: finalMarkdown,
     guarded,
     ops: appliedOps,
-    blocked: antiRes.blocked,
+    blocked: [...appliedOps.blockedMergeResurrections, ...antiRes.blocked],
     forgottenLines,
   };
 }
@@ -1403,21 +1413,25 @@ export function buildDreamShell(options: {
 export interface VerifiedDreamOutput {
   readonly markdown: string;
   readonly ops: ApplyMemoryLineOpsResult;
+  readonly blocked: readonly BlockedResurrection[];
 }
 
 /**
  * Validates and applies an ops-only Dream model response:
  * - `edits` must be empty (ops-only mode prevents section rewrites and silent deletes)
  * - applies validated `L<n>#<hash>` merge/retire/demote ops with optimistic concurrency
+ * - enforces 14-day anti-resurrection on `merge.merged_text` rewrites atomically
  * - enforces monotonic non-growth (`afterBytes <= beforeBytes`)
  */
 export function verifyDreamCandidate(options: {
   readonly previous: string;
   readonly candidate: Record<string, unknown>;
   readonly expectedMemorySha256: string;
+  readonly retiredEntries?: readonly RetiredMemoryEntry[];
   readonly nowMs: number;
 }): VerifiedDreamOutput {
-  const { previous, candidate, expectedMemorySha256, nowMs } = options;
+  const { previous, candidate, expectedMemorySha256, retiredEntries, nowMs } =
+    options;
   if (!Array.isArray(candidate.edits) || candidate.edits.length > 0) {
     throw new InvalidMemoryOutputError(
       "Dream pruning pass is ops-only; edits must be empty",
@@ -1427,6 +1441,10 @@ export function verifyDreamCandidate(options: {
     expectedMemorySha256,
     nowMs,
     protectPermanentRules: true,
+    antiResurrection: {
+      retiredEntries,
+      freshEvidenceTexts: [],
+    },
   });
   if (
     !verifyProtectedRulesPreserved(
@@ -1447,6 +1465,7 @@ export function verifyDreamCandidate(options: {
   return {
     markdown: appliedOps.markdown,
     ops: appliedOps,
+    blocked: appliedOps.blockedMergeResurrections,
   };
 }
 
@@ -1458,17 +1477,20 @@ export function verifyDreamCandidate(options: {
  *   unknown/stale line refs, malformed op fields, duplicate targets on
  *   surviving ops, `> 25%` merge+retire cap, or concurrent SHA mismatch) by
  *   returning `undefined` so genuine failures still trip backoff/circuit break.
- * - Atomically skips ONLY ops that violate protected permanent rules, applies
- *   all remaining valid non-protected ops, and asserts both protected-rule
+ * - Atomically skips ONLY ops that violate protected permanent rules, enforces
+ *   14-day anti-resurrection on `merge.merged_text` rewrites, applies all
+ *   remaining valid non-protected ops, and asserts both protected-rule
  *   preservation and monotonic non-growth (`afterBytes <= beforeBytes`).
  */
 export function salvageDreamProtectedOps(options: {
   readonly previous: string;
   readonly candidate: Record<string, unknown> | undefined;
   readonly expectedMemorySha256: string;
+  readonly retiredEntries?: readonly RetiredMemoryEntry[];
   readonly nowMs: number;
 }): VerifiedDreamOutput | undefined {
-  const { previous, candidate, expectedMemorySha256, nowMs } = options;
+  const { previous, candidate, expectedMemorySha256, retiredEntries, nowMs } =
+    options;
   if (!candidate) return undefined;
   if (!Array.isArray(candidate.edits) || candidate.edits.length > 0) {
     return undefined;
@@ -1488,6 +1510,10 @@ export function salvageDreamProtectedOps(options: {
       nowMs,
       protectPermanentRules: true,
       onProtectedViolation: "skip",
+      antiResurrection: {
+        retiredEntries,
+        freshEvidenceTexts: [],
+      },
     });
     if (appliedOps.skippedProtectedOps.length === 0) {
       return undefined;
@@ -1507,6 +1533,7 @@ export function salvageDreamProtectedOps(options: {
     return {
       markdown: appliedOps.markdown,
       ops: appliedOps,
+      blocked: appliedOps.blockedMergeResurrections,
     };
   } catch {
     return undefined;
@@ -1525,6 +1552,7 @@ export interface ConsolidateCommitExtras {
 export interface CommitSidecarsWithStats {
   readonly extras: ConsolidateCommitExtras;
   readonly outboundJournalCount: number;
+  readonly newlyRetiredCount: number;
   readonly outboundRetiredCount: number;
 }
 
@@ -1586,13 +1614,14 @@ export function buildCommitSidecarsWithStats(options: {
       `Commit produced ${opsResult.demotedJournals.length} demoted journals, exceeding the per-commit limit (${MAX_SALVAGED_JOURNALS_PER_COMMIT})`,
     );
   }
-  const outboundRetiredCount = new Set(
+  const newlyRetiredCount = new Set(
     newlyRetired.map((entry) => entry.fingerprint),
   ).size;
   const nextRetiredEntries =
     newlyRetired.length > 0
       ? mergeRetiredEntries(existingRetired, newlyRetired, nowMs)
       : undefined;
+  const outboundRetiredCount = nextRetiredEntries?.length ?? 0;
   const occurredIso = new Date(nowMs).toISOString();
   const dedupedJournals =
     opsResult && opsResult.demotedJournals.length > 0
@@ -1606,6 +1635,7 @@ export function buildCommitSidecarsWithStats(options: {
       ...(demotedJournals ? { salvaged_journals: demotedJournals } : {}),
     },
     outboundJournalCount: dedupedJournals.length,
+    newlyRetiredCount,
     outboundRetiredCount,
   };
 }

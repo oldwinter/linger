@@ -2937,7 +2937,277 @@ describe("Agent memory coordinator tidy-up and concurrency", () => {
     });
     expect(demoteSidecars.outboundJournalCount).toBe(1);
     expect(demoteSidecars.extras.salvaged_journals).toHaveLength(1);
+    expect(demoteSidecars.newlyRetiredCount).toBe(2);
     expect(demoteSidecars.outboundRetiredCount).toBe(2);
     expect(demoteSidecars.extras.retired_entries).toHaveLength(2);
+  });
+
+  it("atomically rolls back resurrecting merge ops in verifyConsolidateCandidate while keeping normal and grounded merges working (R4 P1-1)", () => {
+    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const turn1Doc = [
+      "## Notes",
+      "",
+      "- north orchard uses terracotta",
+      "",
+      "## Other",
+      "",
+      "- north orchard uses terracotta pots",
+      "- north orchard uses terracotta pots.",
+      "- [pinned] separate rule",
+      "- other fact",
+      "",
+    ].join("\n");
+
+    // Turn 1: whole-section forget Notes -> retires `- north orchard uses terracotta`.
+    const turn1 = verifyConsolidateCandidate({
+      previous: turn1Doc,
+      candidate: {
+        summary: "Forgot Notes section",
+        edits: [{ op: "forget", heading: "Notes", content: "*" }],
+        ops: [],
+      },
+      promptMeta: { evidenceTexts: [], rawMemoryTexts: [], extractions: [] },
+      retiredEntries: undefined,
+      memoryLimit: 16_000,
+      nowMs: now,
+    });
+    const turn1Extras = buildConsolidateCommitExtras({
+      existingRetired: undefined,
+      opsResult: turn1.ops,
+      explicitForgetLines: turn1.forgottenLines,
+      nowMs: now,
+    });
+    expect(turn1Extras.retired_entries).toHaveLength(1);
+
+    // Turn 2 (no fresh evidence): model merges the two `pots` lines into
+    // `- North orchard uses terracotta pots.` (similarity 0.889 to retired line).
+    // Entire merge must roll back atomically: both source lines stay intact.
+    const ann2 = annotateMemoryLines(turn1.markdown);
+    const keepPots = ann2.lines.find(
+      (l) => l.rawLine === "- north orchard uses terracotta pots",
+    )!;
+    const dropPots = ann2.lines.find(
+      (l) => l.rawLine === "- north orchard uses terracotta pots.",
+    )!;
+    const turn2Blocked = verifyConsolidateCandidate({
+      previous: turn1.markdown,
+      candidate: {
+        summary: "Attempted merge of terracotta pots",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: keepPots.ref,
+            drop: [dropPots.ref],
+            merged_text: "- North orchard uses terracotta pots.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: ann2.memorySha256,
+        evidenceTexts: [],
+        rawMemoryTexts: [],
+        extractions: [],
+      },
+      retiredEntries: turn1Extras.retired_entries,
+      memoryLimit: 16_000,
+      nowMs: now + 60_000,
+    });
+    expect(turn2Blocked.blocked).toHaveLength(1);
+    expect(turn2Blocked.ops.mergeAndRetireCount).toBe(0);
+    expect(turn2Blocked.ops.appliedOpsCount).toBe(0);
+    expect(turn2Blocked.ops.authorizedRemovedSectionLines).toHaveLength(0);
+    expect(turn2Blocked.markdown.split("\n")).toContain(
+      "- north orchard uses terracotta pots",
+    );
+    expect(turn2Blocked.markdown.split("\n")).toContain(
+      "- north orchard uses terracotta pots.",
+    );
+    expect(turn2Blocked.markdown).not.toContain(
+      "- North orchard uses terracotta pots.",
+    );
+
+    // Double-space lines merged into just-forgotten single-space variant also roll back atomically.
+    const spacingDoc = [
+      "## Notes",
+      "",
+      "- `alpha  beta`",
+      "- `alpha  beta`.",
+      "- [pinned] rule",
+      "- unrelated line",
+      "",
+    ].join("\n");
+    const annSpacing = annotateMemoryLines(spacingDoc);
+    const spacingRetired = [
+      makeRetiredMemoryEntry("- `alpha beta`", "forgotten", now),
+    ];
+    const spacingBlocked = verifyConsolidateCandidate({
+      previous: spacingDoc,
+      candidate: {
+        summary: "Attempted merge into forgotten single-space variant",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: annSpacing.lines.find((l) => l.rawLine === "- `alpha  beta`")!
+              .ref,
+            drop: [
+              annSpacing.lines.find((l) => l.rawLine === "- `alpha  beta`.")!
+                .ref,
+            ],
+            merged_text: "- `alpha beta`",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: annSpacing.memorySha256,
+        evidenceTexts: [],
+        rawMemoryTexts: [],
+        extractions: [],
+      },
+      retiredEntries: spacingRetired,
+      memoryLimit: 16_000,
+      nowMs: now + 60_000,
+    });
+    expect(spacingBlocked.blocked).toHaveLength(1);
+    expect(spacingBlocked.markdown.split("\n")).toContain("- `alpha  beta`");
+    expect(spacingBlocked.markdown.split("\n")).toContain("- `alpha  beta`.");
+    expect(spacingBlocked.markdown.split("\n")).not.toContain("- `alpha beta`");
+
+    // Control 1: merge whose merged_text does NOT hit retired ledger succeeds normally.
+    const controlUnrelated = verifyConsolidateCandidate({
+      previous: turn1.markdown,
+      candidate: {
+        summary: "Merged into unrelated text",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: keepPots.ref,
+            drop: [dropPots.ref],
+            merged_text: "- South garden uses glazed ceramic planters.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: ann2.memorySha256,
+        evidenceTexts: [],
+        rawMemoryTexts: [],
+        extractions: [],
+      },
+      retiredEntries: turn1Extras.retired_entries,
+      memoryLimit: 16_000,
+      nowMs: now + 60_000,
+    });
+    expect(controlUnrelated.blocked).toHaveLength(0);
+    expect(controlUnrelated.ops.mergeAndRetireCount).toBe(1);
+    expect(controlUnrelated.markdown).toContain(
+      "- South garden uses glazed ceramic planters.",
+    );
+    expect(controlUnrelated.markdown).not.toContain(
+      "- north orchard uses terracotta pots.",
+    );
+
+    // Control 2: merge hitting retired ledger WITH strong fresh evidence succeeds normally.
+    const controlGrounded = verifyConsolidateCandidate({
+      previous: turn1.markdown,
+      candidate: {
+        summary: "Merged with fresh grounding",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: keepPots.ref,
+            drop: [dropPots.ref],
+            merged_text: "- North orchard uses terracotta pots.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: ann2.memorySha256,
+        evidenceTexts: ["User confirmed North orchard uses terracotta pots."],
+        rawMemoryTexts: [],
+        extractions: [],
+      },
+      retiredEntries: turn1Extras.retired_entries,
+      memoryLimit: 16_000,
+      nowMs: now + 60_000,
+    });
+    expect(controlGrounded.blocked).toHaveLength(0);
+    expect(controlGrounded.ops.mergeAndRetireCount).toBe(1);
+    expect(controlGrounded.markdown).toContain(
+      "- North orchard uses terracotta pots.",
+    );
+    expect(controlGrounded.markdown).not.toContain(
+      "- north orchard uses terracotta pots.",
+    );
+  });
+
+  it("reports newlyRetiredCount separately from total outboundRetiredCount matching retired_entries.length (R4 P3-1)", () => {
+    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const existingActive = makeRetiredMemoryEntry(
+      "- pre-existing active retired fact",
+      "retired",
+      now - 60_000,
+    );
+    const doc = [
+      "## Notes",
+      "",
+      "- note",
+      "* note",
+      ...Array.from({ length: 10 }, (_, i) => `- filler ${i}`),
+      "",
+    ].join("\n");
+    const ann = annotateMemoryLines(doc);
+    const refFor = (raw: string) =>
+      ann.lines.find((l) => l.rawLine === raw)!.ref;
+
+    const demoteOps = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: refFor("- note"),
+          reason: null,
+          month_key: "2026-12",
+        },
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: refFor("* note"),
+          reason: null,
+          month_key: "2026-12",
+        },
+      ],
+      { expectedMemorySha256: ann.memorySha256, nowMs: now },
+    );
+    const sidecars = buildCommitSidecarsWithStats({
+      existingRetired: [existingActive],
+      opsResult: demoteOps,
+      explicitForgetLines: [],
+      nowMs: now,
+    });
+    expect(sidecars.outboundJournalCount).toBe(1);
+    expect(sidecars.extras.salvaged_journals).toHaveLength(1);
+    expect(sidecars.newlyRetiredCount).toBe(2);
+    expect(sidecars.outboundRetiredCount).toBe(3);
+    expect(sidecars.extras.retired_entries).toHaveLength(3);
   });
 });

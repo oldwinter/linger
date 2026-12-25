@@ -176,6 +176,94 @@ export function memoryLineFingerprint(line: string): string {
   return sha256Hex(exact || line);
 }
 
+/**
+ * Computes the legacy pre-exact semantic fingerprint (`origin/main` formula:
+ * punctuation-stripped NFKC canonical text SHA-256) for read-side
+ * compatibility with persisted retired entries written by older versions.
+ */
+export function legacyMemoryLineFingerprint(line: string): string {
+  return sha256Hex(canonicalSimilarityText(line) || normalizeMemoryLine(line));
+}
+
+const LEADING_BULLET = /^([ \t]*)(?:([-*•])([ \t]+))?(.*)$/u;
+
+function candidateMatchFingerprints(line: string): Set<string> {
+  const exact = exactPreservedLineKey(line);
+  const base = exact || line;
+  const fps = new Set<string>([
+    memoryLineFingerprint(base),
+    legacyMemoryLineFingerprint(line),
+  ]);
+  const match = LEADING_BULLET.exec(base);
+  if (match) {
+    const indent = match[1] ?? "";
+    const sep = match[3] ?? " ";
+    const body = match[4] ?? "";
+    if (body.length > 0) {
+      const prefixes = indent ? [indent, ""] : [""];
+      const seps = sep === " " ? [" "] : [sep, " "];
+      for (const prefix of prefixes) {
+        fps.add(memoryLineFingerprint(`${prefix}${body}`));
+        for (const s of seps) {
+          fps.add(memoryLineFingerprint(`${prefix}-${s}${body}`));
+          fps.add(memoryLineFingerprint(`${prefix}*${s}${body}`));
+          fps.add(memoryLineFingerprint(`${prefix}•${s}${body}`));
+        }
+      }
+    }
+  }
+  return fps;
+}
+
+/**
+ * Evaluates a single newly introduced durable line against active retired
+ * entries. Returns a `BlockedResurrection` when the candidate matches an
+ * active retired entry (via exact, bullet-marker-equivalent, legacy semantic
+ * fingerprint, or token similarity) without sufficient fresh grounding.
+ */
+export function matchResurrectedMemoryLine(
+  line: string,
+  section: string,
+  activeEntries: readonly RetiredMemoryEntry[],
+  freshEvidenceTexts: readonly string[],
+  options: {
+    readonly similarityThreshold?: number;
+    readonly groundingThreshold?: number;
+  } = {},
+): BlockedResurrection | undefined {
+  if (activeEntries.length === 0) return undefined;
+  const simThreshold =
+    options.similarityThreshold ?? RETIRED_SIMILARITY_THRESHOLD;
+  const groundThreshold =
+    options.groundingThreshold ?? GROUNDING_EVIDENCE_THRESHOLD;
+
+  const candidateFps = candidateMatchFingerprints(line);
+  let bestMatch:
+    | { readonly entry: RetiredMemoryEntry; readonly similarity: number }
+    | undefined;
+  for (const entry of activeEntries) {
+    const similarity = candidateFps.has(entry.fingerprint)
+      ? 1
+      : memoryLineSimilarity(line, entry.normalized_text);
+    if (similarity >= simThreshold) {
+      if (!bestMatch || similarity > bestMatch.similarity) {
+        bestMatch = { entry, similarity };
+      }
+    }
+  }
+  if (!bestMatch) return undefined;
+  const groundingScore = evidenceGroundingScore(line, freshEvidenceTexts);
+  if (groundingScore >= groundThreshold) return undefined;
+  return {
+    section,
+    line,
+    matchedRetiredText: bestMatch.entry.normalized_text,
+    similarity: bestMatch.similarity,
+    groundingScore,
+    reason: bestMatch.entry.reason,
+  };
+}
+
 function similarityTokens(raw: string): Set<string> {
   const canonical = canonicalSimilarityText(raw);
   const tokens = new Set<string>();
@@ -472,38 +560,19 @@ export function filterResurrectedMemoryLines(
       continue;
     }
 
-    const candidateFp = memoryLineFingerprint(item.exactKey);
-    let bestMatch:
-      | { readonly entry: RetiredMemoryEntry; readonly similarity: number }
-      | undefined;
-    for (const entry of active) {
-      const similarity =
-        entry.fingerprint === candidateFp
-          ? 1
-          : memoryLineSimilarity(item.line, entry.normalized_text);
-      if (similarity >= simThreshold) {
-        if (!bestMatch || similarity > bestMatch.similarity) {
-          bestMatch = { entry, similarity };
-        }
-      }
-    }
-
-    if (bestMatch) {
-      const groundingScore = evidenceGroundingScore(
-        item.line,
-        freshEvidenceTexts,
-      );
-      if (groundingScore < groundThreshold) {
-        blocked.push({
-          section: item.section,
-          line: item.line,
-          matchedRetiredText: bestMatch.entry.normalized_text,
-          similarity: bestMatch.similarity,
-          groundingScore,
-          reason: bestMatch.entry.reason,
-        });
-        continue;
-      }
+    const blockedEntry = matchResurrectedMemoryLine(
+      item.line,
+      item.section,
+      active,
+      freshEvidenceTexts,
+      {
+        similarityThreshold: simThreshold,
+        groundingThreshold: groundThreshold,
+      },
+    );
+    if (blockedEntry) {
+      blocked.push(blockedEntry);
+      continue;
     }
     kept.push(item.line);
   }

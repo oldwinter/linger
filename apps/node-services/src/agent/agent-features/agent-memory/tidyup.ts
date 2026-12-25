@@ -1,9 +1,13 @@
 import { sha256Hex } from "@linger/service-kit/node";
 import {
+  activeRetiredEntries,
   exactPreservedLineKey,
+  matchResurrectedMemoryLine,
   memoryLineFingerprint,
   nextFenceState,
   normalizeMemoryLine,
+  type BlockedResurrection,
+  type RetiredMemoryEntry,
 } from "./anti-resurrection.js";
 import { InvalidMemoryOutputError } from "./sections.js";
 
@@ -15,7 +19,9 @@ export {
   canonicalSimilarityText,
   evidenceGroundingScore,
   filterResurrectedMemoryLines,
+  legacyMemoryLineFingerprint,
   makeRetiredMemoryEntry,
+  matchResurrectedMemoryLine,
   memoryLineFingerprint,
   memoryLineSimilarity,
   type AntiResurrectionResult,
@@ -235,6 +241,7 @@ export interface ApplyMemoryLineOpsResult {
   /** Number of surviving valid ops applied (1 merge with 2 drops counts as 1). */
   readonly appliedOpsCount: number;
   readonly skippedProtectedOps: readonly ProtectedMemoryOpViolation[];
+  readonly blockedMergeResurrections: readonly BlockedResurrection[];
   readonly authorizedProtectedDrops: ReadonlyMap<string, number>;
 }
 
@@ -811,6 +818,19 @@ export function applyMemoryLineOps(
      *   applies all remaining valid ops (structural errors still throw).
      */
     readonly onProtectedViolation?: "throw" | "skip";
+    /**
+     * Optional 14-day anti-resurrection guard for `merge.merged_text` rewrites.
+     * When a merge rewrites `keep` to a line matching an active retired entry
+     * without sufficient fresh evidence, the entire `merge` op is atomically
+     * rolled back: `merged_text` is never written, and neither `keep` nor any
+     * `drop` is modified, deleted, or authorized for deletion.
+     */
+    readonly antiResurrection?: {
+      readonly retiredEntries: readonly RetiredMemoryEntry[] | undefined;
+      readonly freshEvidenceTexts: readonly string[];
+      readonly similarityThreshold?: number;
+      readonly groundingThreshold?: number;
+    };
     /** @deprecated alias for protectPermanentRules */
     readonly protectPermanentOnRetire?: boolean;
   } = {},
@@ -828,6 +848,7 @@ export function applyMemoryLineOps(
       demoteCount: 0,
       appliedOpsCount: 0,
       skippedProtectedOps: [],
+      blockedMergeResurrections: [],
       authorizedProtectedDrops: new Map(),
     };
   }
@@ -844,6 +865,7 @@ export function applyMemoryLineOps(
       demoteCount: 0,
       appliedOpsCount: 0,
       skippedProtectedOps: [],
+      blockedMergeResurrections: [],
       authorizedProtectedDrops: new Map(),
     };
   }
@@ -861,6 +883,9 @@ export function applyMemoryLineOps(
   const fallbackMonth = formatUtcMonthKey(nowMs);
   const fallbackDate = formatUtcDate(nowMs);
   const maxRatio = options.maxMergeRetireRatio ?? MAX_OPS_MERGE_RETIRE_RATIO;
+  const activeRetired = options.antiResurrection
+    ? activeRetiredEntries(options.antiResurrection.retiredEntries, nowMs)
+    : [];
 
   const claimedLines = new Set<number>();
   const removals = new Set<number>();
@@ -881,6 +906,7 @@ export function applyMemoryLineOps(
     readonly line: string;
   }[] = [];
   const skippedProtectedOps: ProtectedMemoryOpViolation[] = [];
+  const blockedMergeResurrections: BlockedResurrection[] = [];
   const strictProtectedViolations: ProtectedMemoryOpViolation[] = [];
   const protectedViolationMessages: string[] = [];
   const authorizedProtectedDrops = new Map<string, number>();
@@ -1013,6 +1039,53 @@ export function applyMemoryLineOps(
       }
 
       if (opProtectedDetails.length > 0) {
+        if (
+          keepRewritten &&
+          replacementMergedText !== undefined &&
+          activeRetired.length > 0
+        ) {
+          const exactMergedKey = exactPreservedLineKey(replacementMergedText);
+          const reusesSourceLine =
+            exactMergedKey === exactPreservedLineKey(keepEntry.rawLine) ||
+            dropEntries.some(
+              (dropEntry) =>
+                exactPreservedLineKey(dropEntry.rawLine) === exactMergedKey,
+            );
+          if (!reusesSourceLine) {
+            const blockedMerge = matchResurrectedMemoryLine(
+              replacementMergedText,
+              keepEntry.section,
+              activeRetired,
+              options.antiResurrection?.freshEvidenceTexts ?? [],
+              {
+                ...(options.antiResurrection?.similarityThreshold !== undefined
+                  ? {
+                      similarityThreshold:
+                        options.antiResurrection.similarityThreshold,
+                    }
+                  : {}),
+                ...(options.antiResurrection?.groundingThreshold !== undefined
+                  ? {
+                      groundingThreshold:
+                        options.antiResurrection.groundingThreshold,
+                    }
+                  : {}),
+              },
+            );
+            if (blockedMerge) {
+              // Atomically roll back the entire merge op: do not write the
+              // blocked merged_text and do not delete or authorize deleting keep
+              // or any drop source lines.
+              claim(keepEntry, "merge.keep");
+              for (const dropEntry of dropEntries) {
+                claim(dropEntry, "merge.drop");
+              }
+              blockedMergeResurrections.push(blockedMerge);
+              continue;
+            }
+          }
+        }
+
         claim(keepEntry, "merge.keep");
         for (const dropEntry of dropEntries) {
           claim(dropEntry, "merge.drop");
@@ -1035,6 +1108,53 @@ export function applyMemoryLineOps(
           protectedViolationMessages.push(detail.message);
         }
         continue;
+      }
+
+      if (
+        keepRewritten &&
+        replacementMergedText !== undefined &&
+        activeRetired.length > 0
+      ) {
+        const exactMergedKey = exactPreservedLineKey(replacementMergedText);
+        const reusesSourceLine =
+          exactMergedKey === exactPreservedLineKey(keepEntry.rawLine) ||
+          dropEntries.some(
+            (dropEntry) =>
+              exactPreservedLineKey(dropEntry.rawLine) === exactMergedKey,
+          );
+        if (!reusesSourceLine) {
+          const blockedMerge = matchResurrectedMemoryLine(
+            replacementMergedText,
+            keepEntry.section,
+            activeRetired,
+            options.antiResurrection?.freshEvidenceTexts ?? [],
+            {
+              ...(options.antiResurrection?.similarityThreshold !== undefined
+                ? {
+                    similarityThreshold:
+                      options.antiResurrection.similarityThreshold,
+                  }
+                : {}),
+              ...(options.antiResurrection?.groundingThreshold !== undefined
+                ? {
+                    groundingThreshold:
+                      options.antiResurrection.groundingThreshold,
+                  }
+                : {}),
+            },
+          );
+          if (blockedMerge) {
+            // Atomically roll back the entire merge op: do not write the
+            // blocked merged_text and do not delete or authorize deleting keep
+            // or any drop source lines.
+            claim(keepEntry, "merge.keep");
+            for (const dropEntry of dropEntries) {
+              claim(dropEntry, "merge.drop");
+            }
+            blockedMergeResurrections.push(blockedMerge);
+            continue;
+          }
+        }
       }
 
       claim(keepEntry, "merge.keep");
@@ -1278,6 +1398,7 @@ export function applyMemoryLineOps(
     demoteCount,
     appliedOpsCount,
     skippedProtectedOps,
+    blockedMergeResurrections,
     authorizedProtectedDrops,
   };
 }

@@ -82,6 +82,7 @@ export interface DreamRunSummary {
   readonly mergedOrRetiredCount: number;
   readonly demotedCount: number;
   readonly outboundJournalCount: number;
+  readonly newlyRetiredCount: number;
   readonly outboundRetiredCount: number;
   readonly skippedProtectedOpsCount?: number;
 }

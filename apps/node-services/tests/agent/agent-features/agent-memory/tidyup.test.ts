@@ -14,6 +14,7 @@ import {
   filterResurrectedMemoryLines,
   isEphemeralStatusLine,
   isProtectedPermanentMemoryLine,
+  legacyMemoryLineFingerprint,
   makeRetiredMemoryEntry,
   MAX_SALVAGED_JOURNAL_ENTRY_BYTES,
   memoryLineSimilarity,
@@ -26,6 +27,7 @@ import {
   applyExplicitForget,
   MemoryTurnGuard,
   nextFenceState,
+  normalizeMemoryLine,
   reconcileSilentMemoryDeletions,
 } from "../../../../src/agent/agent-features/agent-memory/guardrail.js";
 import { InvalidMemoryOutputError } from "../../../../src/agent/agent-features/agent-memory/sections.js";
@@ -2382,5 +2384,160 @@ describe("14-day retired-line anti-resurrection guard", () => {
     );
     expect(multiDropMerge.appliedOpsCount).toBe(1);
     expect(multiDropMerge.mergeAndRetireCount).toBe(2);
+  });
+
+  it("blocks >2,000 B retired lines across bullet swaps and origin/main legacy fingerprints without merging C vs C++ or false-blocking distinct endings (R4 P2-2)", () => {
+    // 1. Storage fingerprints for C vs C++ stay distinct (2 separate entries).
+    const entryC = makeRetiredMemoryEntry("- compiled using C", "retired", NOW);
+    const entryCpp = makeRetiredMemoryEntry(
+      "- compiled using C++",
+      "retired",
+      NOW,
+    );
+    expect(entryC.fingerprint).not.toBe(entryCpp.fingerprint);
+
+    const baseline = "## Notes\n\n- unrelated baseline fact\n";
+
+    // 2. 2,003 B URL line written by HEAD: bullet swap `- ` <-> `* ` is blocked;
+    //    same 2,000 B prefix with a different last character is allowed.
+    const longUrlDash = `- https://example.test/${"z".repeat(1980)}`;
+    const longUrlStar = `* https://example.test/${"z".repeat(1980)}`;
+    const longUrlDiffEnd = `* https://example.test/${"z".repeat(1979)}y`;
+    expect(Buffer.byteLength(longUrlDash, "utf8")).toBe(2_003);
+
+    const headUrlRetired = [
+      makeRetiredMemoryEntry(longUrlDash, "forgotten", NOW),
+    ];
+    const swapDashToStar = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longUrlStar}\n`,
+      headUrlRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(swapDashToStar.blocked).toHaveLength(1);
+    expect(swapDashToStar.markdown).not.toContain(longUrlStar);
+
+    const headUrlStarRetired = [
+      makeRetiredMemoryEntry(longUrlStar, "forgotten", NOW),
+    ];
+    const swapStarToDash = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longUrlDash}\n`,
+      headUrlStarRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(swapStarToDash.blocked).toHaveLength(1);
+    expect(swapStarToDash.markdown).not.toContain(longUrlDash);
+
+    const urlDiffEndingAllowed = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longUrlDiffEnd}\n`,
+      headUrlRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(urlDiffEndingAllowed.blocked).toHaveLength(0);
+    expect(urlDiffEndingAllowed.markdown).toContain(longUrlDiffEnd);
+
+    // 3. 3,671 B space-separated line written by HEAD: verbatim and bullet-swap
+    //    are both blocked, while same >2,000 B prefix + different substantive
+    //    ending is NOT falsely blocked.
+    const labelsAll = Array.from({ length: 420 }, (_, i) => `label${i}`);
+    const longSpacedDash = `- ${labelsAll.join(" ")}`;
+    const longSpacedStar = `* ${labelsAll.join(" ")}`;
+    const longSpacedDiffEnd = `- ${[
+      ...labelsAll.slice(0, 230),
+      ...Array.from({ length: 190 }, (_, i) => `other${230 + i}`),
+    ].join(" ")}`;
+    expect(Buffer.byteLength(longSpacedDash, "utf8")).toBe(3_671);
+
+    const headSpacedRetired = [
+      makeRetiredMemoryEntry(longSpacedDash, "forgotten", NOW),
+    ];
+    const spacedVerbatim = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedDash}\n`,
+      headSpacedRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(spacedVerbatim.blocked).toHaveLength(1);
+    expect(spacedVerbatim.markdown).not.toContain(longSpacedDash);
+
+    const spacedSwapped = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedStar}\n`,
+      headSpacedRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(spacedSwapped.blocked).toHaveLength(1);
+    expect(spacedSwapped.markdown).not.toContain(longSpacedStar);
+
+    const spacedDiffEndAllowed = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedDiffEnd}\n`,
+      headSpacedRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(spacedDiffEndAllowed.blocked).toHaveLength(0);
+    expect(spacedDiffEndAllowed.markdown).toContain(longSpacedDiffEnd);
+
+    // 4. Legacy origin/main-format retired entries (semantic fingerprint +
+    //    2,000-char truncated text) replayed to HEAD still block verbatim and
+    //    bullet-swapped re-adds while permitting different endings.
+    const makeLegacyEntry = (line: string) => ({
+      normalized_text: normalizeMemoryLine(line).slice(0, 2_000),
+      fingerprint: legacyMemoryLineFingerprint(line),
+      reason: "forgotten" as const,
+      retired_at: new Date(NOW).toISOString(),
+      expires_at: new Date(NOW + ANTI_RESURRECTION_WINDOW_MS).toISOString(),
+    });
+    const legacyRetired = [
+      makeLegacyEntry(longUrlDash),
+      makeLegacyEntry(longSpacedDash),
+    ];
+
+    const legacyUrlVerbatim = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longUrlDash}\n`,
+      legacyRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(legacyUrlVerbatim.blocked).toHaveLength(1);
+    expect(legacyUrlVerbatim.markdown).not.toContain(longUrlDash);
+
+    const legacySpacedVerbatim = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedDash}\n`,
+      legacyRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(legacySpacedVerbatim.blocked).toHaveLength(1);
+    expect(legacySpacedVerbatim.markdown).not.toContain(longSpacedDash);
+
+    const legacySpacedSwapped = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedStar}\n`,
+      legacyRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(legacySpacedSwapped.blocked).toHaveLength(1);
+
+    const legacyDiffEndAllowed = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedDiffEnd}\n`,
+      legacyRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(legacyDiffEndAllowed.blocked).toHaveLength(0);
+    expect(legacyDiffEndAllowed.markdown).toContain(longSpacedDiffEnd);
   });
 });
