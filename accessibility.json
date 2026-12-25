@@ -1,0 +1,1540 @@
+{
+  "base": "0d47c40d9f73404e5614652c4705c58b66d8aa15",
+  "reviewedHead": "aa69f6ec44094fe4c7557ae359567f13d046e9ee",
+  "head": "8da83288e578f0bf1c1cd1f587d0df08a769bddb",
+  "source": "Isolated Chromium, synthetic Desktop bridge. mock:0 is one simulated call with zero arguments. DEMO_ERROR is a synthetic marker. No real rollback.",
+  "before": [
+    {
+      "prefix": "before-zh-CN-light-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n\n当前版本\n0.13.0\n上一版本\n0.8.0\n版本回滚\n\n本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n- term: 当前版本\n- definition: 0.13.0\n- term: 上一版本\n- definition: 0.8.0\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "版本回滚",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-zh-CN-dark-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n\n当前版本\n0.13.0\n上一版本\n0.8.0\n版本回滚\n\n本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n- term: 当前版本\n- definition: 0.13.0\n- term: 上一版本\n- definition: 0.8.0\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "版本回滚",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-en-light-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nReturn to the verified previous release stored on this computer if an upgrade affects your workflow.\n\nCurrent\n0.13.0\nPrevious\n0.8.0\nVersion Rollback\n\nDatabase schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: Return to the verified previous release stored on this computer if an upgrade affects your workflow.\n- term: Current\n- definition: 0.13.0\n- term: Previous\n- definition: 0.8.0\n- button \"Version Rollback\" [disabled]\n- paragraph: Database schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Version Rollback",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-en-dark-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nReturn to the verified previous release stored on this computer if an upgrade affects your workflow.\n\nCurrent\n0.13.0\nPrevious\n0.8.0\nVersion Rollback\n\nDatabase schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: Return to the verified previous release stored on this computer if an upgrade affects your workflow.\n- term: Current\n- definition: 0.13.0\n- term: Previous\n- definition: 0.8.0\n- button \"Version Rollback\" [disabled]\n- paragraph: Database schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Version Rollback",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-en-light-360",
+      "rect": {
+        "x": 41,
+        "y": 50.09375,
+        "width": 278,
+        "height": 719.5
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nReturn to the verified previous release stored on this computer if an upgrade affects your workflow.\n\nCurrent\n0.13.0\nPrevious\n0.8.0\nVersion Rollback\n\nDatabase schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: Return to the verified previous release stored on this computer if an upgrade affects your workflow.\n- term: Current\n- definition: 0.13.0\n- term: Previous\n- definition: 0.8.0\n- button \"Version Rollback\" [disabled]\n- paragraph: Database schema version differs from the previous release. Automatic rollback is disabled to protect local data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Version Rollback",
+        "disabled": true
+      }
+    },
+    {
+      "prefix": "before-zh-CN-dark-360",
+      "rect": {
+        "x": 41,
+        "y": 118.59375,
+        "width": 278,
+        "height": 583.5
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n\n当前版本\n0.13.0\n上一版本\n0.8.0\n版本回滚\n\n本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 若新版本影响日常使用，可回滚至本机已校验的上一个版本。\n- term: 当前版本\n- definition: 0.13.0\n- term: 上一版本\n- definition: 0.8.0\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "版本回滚",
+        "disabled": true
+      }
+    }
+  ],
+  "after": [
+    {
+      "prefix": "after-zh-CN-light-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n本机保留的回滚版本与升级前的版本不同。\n\n当前版本\n0.13.0\n本机回滚候选\n0.8.0\n回滚至 0.8.0\n\n本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 本机保留的回滚版本与升级前的版本不同。\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 0.8.0\n- button \"回滚至 0.8.0\" [disabled]\n- paragraph: 本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    },
+    {
+      "prefix": "after-zh-CN-dark-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n本机保留的回滚版本与升级前的版本不同。\n\n当前版本\n0.13.0\n本机回滚候选\n0.8.0\n回滚至 0.8.0\n\n本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 本机保留的回滚版本与升级前的版本不同。\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 0.8.0\n- button \"回滚至 0.8.0\" [disabled]\n- paragraph: 本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    },
+    {
+      "prefix": "after-en-light-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nThe version kept on this computer differs from the one you upgraded from.\n\nCurrent\n0.13.0\nLocal rollback candidate\n0.8.0\nRoll back to 0.8.0\n\nThe local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: The version kept on this computer differs from the one you upgraded from.\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: 0.8.0\n- button \"Roll back to 0.8.0\" [disabled]\n- paragraph: The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "prefix": "after-en-dark-1573",
+      "rect": {
+        "x": 395.5,
+        "y": 203.09375,
+        "width": 782,
+        "height": 413
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nThe version kept on this computer differs from the one you upgraded from.\n\nCurrent\n0.13.0\nLocal rollback candidate\n0.8.0\nRoll back to 0.8.0\n\nThe local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: The version kept on this computer differs from the one you upgraded from.\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: 0.8.0\n- button \"Roll back to 0.8.0\" [disabled]\n- paragraph: The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "prefix": "after-en-light-360",
+      "rect": {
+        "x": 41,
+        "y": 61.09375,
+        "width": 278,
+        "height": 698.5
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "What's New Highlight\nUpgraded from 0.12.0 to 0.13.0\n\nReview the top highlights from 0.13.0 anytime.\n\nView highlight\nGuard report: the last upgrade completed cleanly with local data intact.\nVersion Rollback\nRollback unavailable\n\nThe version kept on this computer differs from the one you upgraded from.\n\nCurrent\n0.13.0\nLocal rollback candidate\n0.8.0\nRoll back to 0.8.0\n\nThe local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n\nUpdate health & rollback history\n\nNo automatic rollbacks recorded.",
+      "ax": "- text: What's New Highlight Upgraded from 0.12.0 to 0.13.0\n- paragraph: Review the top highlights from 0.13.0 anytime.\n- button \"View highlight\"\n- status: \"Guard report: the last upgrade completed cleanly with local data intact.\"\n- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- paragraph: The version kept on this computer differs from the one you upgraded from.\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: 0.8.0\n- button \"Roll back to 0.8.0\" [disabled]\n- paragraph: The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.\n- heading \"Update health & rollback history\" [level=3]\n- paragraph: No automatic rollbacks recorded.",
+      "overflow": [],
+      "details": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "prefix": "after-zh-CN-dark-360",
+      "rect": {
+        "x": 41,
+        "y": 127.59375,
+        "width": 278,
+        "height": 564
+      },
+      "calls": [
+        "report",
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "text": "新版本亮点\n已从 0.12.0 升级至 0.13.0\n\n随时回顾 0.13.0 的核心更新亮点。\n\n查看亮点\n守护战报：上次升级已平稳完成，本地数据完好。\n版本回滚\n暂不可回滚\n\n本机保留的回滚版本与升级前的版本不同。\n\n当前版本\n0.13.0\n本机回滚候选\n0.8.0\n回滚至 0.8.0\n\n本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n\n更新健康与回滚记录\n\n暂无自动回滚记录。",
+      "ax": "- text: 新版本亮点 已从 0.12.0 升级至 0.13.0\n- paragraph: 随时回顾 0.13.0 的核心更新亮点。\n- button \"查看亮点\"\n- status: 守护战报：上次升级已平稳完成，本地数据完好。\n- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- paragraph: 本机保留的回滚版本与升级前的版本不同。\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 0.8.0\n- button \"回滚至 0.8.0\" [disabled]\n- paragraph: 本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。\n- heading \"更新健康与回滚记录\" [level=3]\n- paragraph: 暂无自动回滚记录。",
+      "overflow": [],
+      "details": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    }
+  ],
+  "reviewedErrors": [
+    {
+      "prefix": "reviewed-schema_incompatible-zh-CN-light-1000",
+      "scenario": "schema_incompatible",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": false,
+      "message": "未能完成回滚：本地数据库与 此版本 不兼容。为保护本地数据，已禁用自动回滚。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚：本地数据库与 此版本 不兼容。为保护本地数据，已禁用自动回滚。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 303.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-schema_incompatible-en-dark-1000",
+      "scenario": "schema_incompatible",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": false,
+      "message": "Could not roll back: The local database is incompatible with this version. Automatic rollback is disabled to protect your data.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: \"Could not roll back: The local database is incompatible with this version. Automatic rollback is disabled to protect your data.\"\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 341.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-schema_incompatible-zh-CN-dark-360",
+      "scenario": "schema_incompatible",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": false,
+      "message": "未能完成回滚：本地数据库与 此版本 不兼容。为保护本地数据，已禁用自动回滚。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚：本地数据库与 此版本 不兼容。为保护本地数据，已禁用自动回滚。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 315.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-schema_incompatible-en-light-360",
+      "scenario": "schema_incompatible",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": false,
+      "message": "Could not roll back: The local database is incompatible with this version. Automatic rollback is disabled to protect your data.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: \"Could not roll back: The local database is incompatible with this version. Automatic rollback is disabled to protect your data.\"\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 353.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-shell_incompatible-zh-CN-light-1000",
+      "scenario": "shell_incompatible",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": false,
+      "message": "未能完成回滚：此版本与当前的 LingerX 桌面端不兼容，请从官方发布页下载匹配的安装包。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚：此版本与当前的 LingerX 桌面端不兼容，请从官方发布页下载匹配的安装包。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 303.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-shell_incompatible-en-dark-1000",
+      "scenario": "shell_incompatible",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": false,
+      "message": "Could not roll back: This version is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: \"Could not roll back: This version is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.\"\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 341.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-shell_incompatible-zh-CN-dark-360",
+      "scenario": "shell_incompatible",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": false,
+      "message": "未能完成回滚：此版本与当前的 LingerX 桌面端不兼容，请从官方发布页下载匹配的安装包。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚：此版本与当前的 LingerX 桌面端不兼容，请从官方发布页下载匹配的安装包。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 315.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-shell_incompatible-en-light-360",
+      "scenario": "shell_incompatible",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": false,
+      "message": "Could not roll back: This version is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: \"Could not roll back: This version is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.\"\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 371.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-previous_denylisted-zh-CN-light-1000",
+      "scenario": "previous_denylisted",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": false,
+      "message": "未能完成回滚：此版本未通过启动检查。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚：此版本未通过启动检查。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 285.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-previous_denylisted-en-dark-1000",
+      "scenario": "previous_denylisted",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": false,
+      "message": "Could not roll back: This version failed a startup check.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: \"Could not roll back: This version failed a startup check.\"\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 305.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-previous_denylisted-zh-CN-dark-360",
+      "scenario": "previous_denylisted",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": false,
+      "message": "未能完成回滚：此版本未通过启动检查。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚：此版本未通过启动检查。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 297.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-previous_denylisted-en-light-360",
+      "scenario": "previous_denylisted",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": false,
+      "message": "Could not roll back: This version failed a startup check.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: \"Could not roll back: This version failed a startup check.\"\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 335.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-future_code-zh-CN-light-1000",
+      "scenario": "future_code",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": false,
+      "message": "未能完成回滚：DEMO_ERROR",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚：DEMO_ERROR\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 285.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-future_code-en-dark-1000",
+      "scenario": "future_code",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": false,
+      "message": "Could not roll back: DEMO_ERROR",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: \"Could not roll back: DEMO_ERROR\"\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 305.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-future_code-zh-CN-dark-360",
+      "scenario": "future_code",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": false,
+      "message": "未能完成回滚：DEMO_ERROR",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚：DEMO_ERROR\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 297.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-future_code-en-light-360",
+      "scenario": "future_code",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": false,
+      "message": "Could not roll back: DEMO_ERROR",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: \"Could not roll back: DEMO_ERROR\"\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 317.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "reviewed-missing-schema_incompatible-zh-CN-light-1000",
+      "scenario": "missing-schema_incompatible",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": true,
+      "message": "本地数据库与 此版本 不兼容。为保护本地数据，已禁用自动回滚。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无记录\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库与 此版本 不兼容。为保护本地数据，已禁用自动回滚。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-schema_incompatible-en-dark-1000",
+      "scenario": "missing-schema_incompatible",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": true,
+      "message": "The local database is incompatible with this version. Automatic rollback is disabled to protect your data.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None listed\n- button \"Version Rollback\" [disabled]\n- paragraph: The local database is incompatible with this version. Automatic rollback is disabled to protect your data.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-schema_incompatible-zh-CN-dark-360",
+      "scenario": "missing-schema_incompatible",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": true,
+      "message": "本地数据库与 此版本 不兼容。为保护本地数据，已禁用自动回滚。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无记录\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库与 此版本 不兼容。为保护本地数据，已禁用自动回滚。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 251,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-schema_incompatible-en-light-360",
+      "scenario": "missing-schema_incompatible",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": true,
+      "message": "The local database is incompatible with this version. Automatic rollback is disabled to protect your data.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None listed\n- button \"Version Rollback\" [disabled]\n- paragraph: The local database is incompatible with this version. Automatic rollback is disabled to protect your data.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 317.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-shell_incompatible-zh-CN-light-1000",
+      "scenario": "missing-shell_incompatible",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": true,
+      "message": "此版本与当前的 LingerX 桌面端不兼容，请从官方发布页下载匹配的安装包。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无记录\n- button \"版本回滚\" [disabled]\n- paragraph: 此版本与当前的 LingerX 桌面端不兼容，请从官方发布页下载匹配的安装包。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-shell_incompatible-en-dark-1000",
+      "scenario": "missing-shell_incompatible",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": true,
+      "message": "This version is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None listed\n- button \"Version Rollback\" [disabled]\n- paragraph: This version is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 195,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-shell_incompatible-zh-CN-dark-360",
+      "scenario": "missing-shell_incompatible",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": true,
+      "message": "此版本与当前的 LingerX 桌面端不兼容，请从官方发布页下载匹配的安装包。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无记录\n- button \"版本回滚\" [disabled]\n- paragraph: 此版本与当前的 LingerX 桌面端不兼容，请从官方发布页下载匹配的安装包。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 270.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-shell_incompatible-en-light-360",
+      "scenario": "missing-shell_incompatible",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": true,
+      "message": "This version is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None listed\n- button \"Version Rollback\" [disabled]\n- paragraph: This version is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 337,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-previous_denylisted-zh-CN-light-1000",
+      "scenario": "missing-previous_denylisted",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": true,
+      "message": "此版本未通过启动检查。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无记录\n- button \"版本回滚\" [disabled]\n- paragraph: 此版本未通过启动检查。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-previous_denylisted-en-dark-1000",
+      "scenario": "missing-previous_denylisted",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": true,
+      "message": "This version failed a startup check.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None listed\n- button \"Version Rollback\" [disabled]\n- paragraph: This version failed a startup check.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-previous_denylisted-zh-CN-dark-360",
+      "scenario": "missing-previous_denylisted",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": true,
+      "message": "此版本未通过启动检查。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无记录\n- button \"版本回滚\" [disabled]\n- paragraph: 此版本未通过启动检查。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 231.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "reviewed-missing-previous_denylisted-en-light-360",
+      "scenario": "missing-previous_denylisted",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": true,
+      "message": "This version failed a startup check.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None listed\n- button \"Version Rollback\" [disabled]\n- paragraph: This version failed a startup check.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 278.5,
+      "visible": true,
+      "overflow": []
+    }
+  ],
+  "revisedErrors": [
+    {
+      "prefix": "revised-schema_incompatible-zh-CN-light-1000",
+      "scenario": "schema_incompatible",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": false,
+      "message": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 303.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-schema_incompatible-en-dark-1000",
+      "scenario": "schema_incompatible",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": false,
+      "message": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 341.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-schema_incompatible-zh-CN-dark-360",
+      "scenario": "schema_incompatible",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": false,
+      "message": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 315.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-schema_incompatible-en-light-360",
+      "scenario": "schema_incompatible",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": false,
+      "message": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 371.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-shell_incompatible-zh-CN-light-1000",
+      "scenario": "shell_incompatible",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": false,
+      "message": "本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 303.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-shell_incompatible-en-dark-1000",
+      "scenario": "shell_incompatible",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": false,
+      "message": "The version saved for rollback on this computer is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: The version saved for rollback on this computer is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 341.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-shell_incompatible-zh-CN-dark-360",
+      "scenario": "shell_incompatible",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": false,
+      "message": "本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 315.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-shell_incompatible-en-light-360",
+      "scenario": "shell_incompatible",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": false,
+      "message": "The version saved for rollback on this computer is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: The version saved for rollback on this computer is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 371.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-previous_denylisted-zh-CN-light-1000",
+      "scenario": "previous_denylisted",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": false,
+      "message": "本机保留的回滚版本未通过启动检查。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 本机保留的回滚版本未通过启动检查。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 285.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-previous_denylisted-en-dark-1000",
+      "scenario": "previous_denylisted",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": false,
+      "message": "The version saved for rollback on this computer failed a startup check.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: The version saved for rollback on this computer failed a startup check.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 323.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-previous_denylisted-zh-CN-dark-360",
+      "scenario": "previous_denylisted",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": false,
+      "message": "本机保留的回滚版本未通过启动检查。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 本机保留的回滚版本未通过启动检查。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 297.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-previous_denylisted-en-light-360",
+      "scenario": "previous_denylisted",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": false,
+      "message": "The version saved for rollback on this computer failed a startup check.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: The version saved for rollback on this computer failed a startup check.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 335.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-future_code-zh-CN-light-1000",
+      "scenario": "future_code",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": false,
+      "message": "未能完成回滚。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 285.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-future_code-en-dark-1000",
+      "scenario": "future_code",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": false,
+      "message": "Could not complete the rollback.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: Could not complete the rollback.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 400,
+      "h": 305.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-future_code-zh-CN-dark-360",
+      "scenario": "future_code",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": false,
+      "message": "未能完成回滚。",
+      "ax": "- dialog \"确认版本回滚\":\n  - banner:\n    - heading \"确认版本回滚\" [level=2]\n    - button \"关闭\"\n    - paragraph: 将从 LingerX 0.13.0 回滚至 0.8.0。\n  - text: 回滚后本地数据与对话记录保持不变。\n  - checkbox \"我已知晓本地服务将短暂重启以恢复至 0.8.0。\" [checked]\n  - text: 我已知晓本地服务将短暂重启以恢复至 0.8.0。\n  - alert: 未能完成回滚。\n  - contentinfo:\n    - button \"取消\"\n    - button \"确认回滚\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 297.796875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-future_code-en-light-360",
+      "scenario": "future_code",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": false,
+      "message": "Could not complete the rollback.",
+      "ax": "- dialog \"Confirm Version Rollback\":\n  - banner:\n    - heading \"Confirm Version Rollback\" [level=2]\n    - button \"Close\"\n    - paragraph: Switch from LingerX 0.13.0 back to 0.8.0.\n  - text: Your local data and conversation history remain unchanged after rolling back.\n  - checkbox \"I understand local services will briefly restart to restore 0.8.0.\" [checked]\n  - text: I understand local services will briefly restart to restore 0.8.0.\n  - alert: Could not complete the rollback.\n  - contentinfo:\n    - button \"Cancel\"\n    - button \"Confirm rollback\"",
+      "calls": [
+        "report",
+        "mock:0"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 326,
+      "h": 317.296875,
+      "visible": true,
+      "overflow": [
+        [
+          "app-dialog-title-row",
+          6
+        ]
+      ]
+    },
+    {
+      "prefix": "revised-missing-schema_incompatible-zh-CN-light-1000",
+      "scenario": "missing-schema_incompatible",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": true,
+      "message": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-schema_incompatible-en-dark-1000",
+      "scenario": "missing-schema_incompatible",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": true,
+      "message": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None\n- button \"Version Rollback\" [disabled]\n- paragraph: The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 195,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-schema_incompatible-zh-CN-dark-360",
+      "scenario": "missing-schema_incompatible",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": true,
+      "message": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无\n- button \"版本回滚\" [disabled]\n- paragraph: 本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 270.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-schema_incompatible-en-light-360",
+      "scenario": "missing-schema_incompatible",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": true,
+      "message": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None\n- button \"Version Rollback\" [disabled]\n- paragraph: The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 337,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-shell_incompatible-zh-CN-light-1000",
+      "scenario": "missing-shell_incompatible",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": true,
+      "message": "本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无\n- button \"版本回滚\" [disabled]\n- paragraph: 本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-shell_incompatible-en-dark-1000",
+      "scenario": "missing-shell_incompatible",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": true,
+      "message": "The version saved for rollback on this computer is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None\n- button \"Version Rollback\" [disabled]\n- paragraph: The version saved for rollback on this computer is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 195,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-shell_incompatible-zh-CN-dark-360",
+      "scenario": "missing-shell_incompatible",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": true,
+      "message": "本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无\n- button \"版本回滚\" [disabled]\n- paragraph: 本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 270.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-shell_incompatible-en-light-360",
+      "scenario": "missing-shell_incompatible",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": true,
+      "message": "The version saved for rollback on this computer is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None\n- button \"Version Rollback\" [disabled]\n- paragraph: The version saved for rollback on this computer is incompatible with the installed LingerX desktop app. Download the matching installer from the official release page.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 356.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-previous_denylisted-zh-CN-light-1000",
+      "scenario": "missing-previous_denylisted",
+      "lang": "zh-CN",
+      "theme": "light",
+      "width": 1000,
+      "missing": true,
+      "message": "本机保留的回滚版本未通过启动检查。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无\n- button \"版本回滚\" [disabled]\n- paragraph: 本机保留的回滚版本未通过启动检查。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-previous_denylisted-en-dark-1000",
+      "scenario": "missing-previous_denylisted",
+      "lang": "en",
+      "theme": "dark",
+      "width": 1000,
+      "missing": true,
+      "message": "The version saved for rollback on this computer failed a startup check.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None\n- button \"Version Rollback\" [disabled]\n- paragraph: The version saved for rollback on this computer failed a startup check.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 782,
+      "h": 175.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-previous_denylisted-zh-CN-dark-360",
+      "scenario": "missing-previous_denylisted",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "width": 360,
+      "missing": true,
+      "message": "本机保留的回滚版本未通过启动检查。",
+      "ax": "- heading \"版本回滚\" [level=3]\n- text: 暂不可回滚\n- term: 当前版本\n- definition: 0.13.0\n- term: 本机回滚候选\n- definition: 暂无\n- button \"版本回滚\" [disabled]\n- paragraph: 本机保留的回滚版本未通过启动检查。",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 231.5,
+      "visible": true,
+      "overflow": []
+    },
+    {
+      "prefix": "revised-missing-previous_denylisted-en-light-360",
+      "scenario": "missing-previous_denylisted",
+      "lang": "en",
+      "theme": "light",
+      "width": 360,
+      "missing": true,
+      "message": "The version saved for rollback on this computer failed a startup check.",
+      "ax": "- heading \"Version Rollback\" [level=3]\n- text: Rollback unavailable\n- term: Current\n- definition: 0.13.0\n- term: Local rollback candidate\n- definition: None\n- button \"Version Rollback\" [disabled]\n- paragraph: The version saved for rollback on this computer failed a startup check.",
+      "calls": [
+        "report"
+      ],
+      "errors": [],
+      "denied": [],
+      "w": 278,
+      "h": 298,
+      "visible": true,
+      "overflow": []
+    }
+  ]
+}
