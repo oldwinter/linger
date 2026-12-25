@@ -186,6 +186,7 @@ import {
 } from "./updater.js";
 import { applyDesktopAboutPanelOptions } from "./upstream-attribution.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
+import { WatchPipModule } from "./watch-pip-lingerx/module.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
 import { WorldRadioModule } from "./world-radio/index.js";
 import { leaveInstallDir } from "./working-directory.js";
@@ -1477,6 +1478,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       sessionCookie: webSessionCookie,
       userDataDir: userData,
       homeDir: app.getPath("home"),
+    }),
+    new WatchPipModule({
+      preload: path.join(here, "../preload/watch-pip-lingerx.cjs"),
+      ...(localVaultsHost.openKitchen
+        ? { openKitchen: localVaultsHost.openKitchen }
+        : {}),
+      windows,
     }),
     new GlobalShortcutModule(),
     updater,

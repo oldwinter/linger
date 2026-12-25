@@ -109,6 +109,15 @@ import {
   type AgentStatusLineItem,
   type AgentStatusLineShown,
 } from "./agent-status-line";
+import type {
+  LocalPrefillContextInput,
+  LocalPrefillRunInput,
+} from "./local-prefill-progress-lingerx/local-prefill-progress-model";
+import { localPrefillProgressMessages } from "./local-prefill-progress-lingerx/local-prefill-progress.messages";
+import {
+  LocalPrefillProgressPill,
+  useLocalPrefillProgress,
+} from "./local-prefill-progress-lingerx/local-prefill-progress-pill";
 import { TerminalRunNoticeRows } from "./terminal-run-notice-rows";
 
 const LiveRunDetailsPanel = lazy(async () => ({
@@ -1035,6 +1044,8 @@ export interface RoomExecutionDockProps {
   ) => Promise<TeamHubRoomRunCancelResult>;
   /** Enables the in-place expandable plan checklist and quick steer drawer. */
   liveRunControls?: AgentStreamingLiveRunControls;
+  /** Read-only local model & input length hints for >10s silent reading feedback. */
+  localPrefillContext?: LocalPrefillContextInput;
   /** Optional clock override (unix ms) for deterministic wait-duration tests. */
   now?: number;
   /** Resends a finished Run's unconfirmed follow-ups to its Agent. */
@@ -1079,6 +1090,7 @@ export function RoomExecutionDock({
   cache,
   cancelRoomRun,
   liveRunControls,
+  localPrefillContext,
   now,
   runStatuses = EMPTY_RUN_STATUSES,
   onViewActivity,
@@ -1264,6 +1276,7 @@ export function RoomExecutionDock({
           cancelRoomRun={cancelRoomRun}
           entries={entries}
           liveRunControls={liveRunControls}
+          localPrefillContext={localPrefillContext}
           nowOverride={now ?? backgroundTaskControls?.now}
           onCancelTask={handleCancelTask}
           onOpenTask={handleOpenTask}
@@ -1290,6 +1303,7 @@ function RoomExecutionDockBody({
   cancelRoomRun,
   entries,
   liveRunControls,
+  localPrefillContext,
   nowOverride,
   onCancelTask,
   onOpenTask,
@@ -1307,6 +1321,7 @@ function RoomExecutionDockBody({
   ) => Promise<TeamHubRoomRunCancelResult>;
   entries: readonly AgentStreamingDockEntry[];
   liveRunControls?: AgentStreamingLiveRunControls;
+  localPrefillContext?: LocalPrefillContextInput;
   nowOverride?: number;
   onCancelTask?: (task: TenantRunningTask) => Promise<void>;
   onOpenTask?: (task: TenantRunningTask) => void;
@@ -1528,6 +1543,7 @@ function RoomExecutionDockBody({
             entries={entries}
             hasBackground={hasBackground}
             liveRunControls={liveRunControls}
+            localPrefillContext={localPrefillContext}
             onToggleDetails={toggleDetailsPanel}
             onViewActivity={onViewActivity}
             pauseRotation={hovered || tasksPopoverVisible}
@@ -1780,6 +1796,7 @@ function ForegroundExecutionSection({
   entries,
   hasBackground,
   liveRunControls,
+  localPrefillContext,
   onToggleDetails,
   onViewActivity,
   pauseRotation,
@@ -1798,6 +1815,7 @@ function ForegroundExecutionSection({
   entries: readonly AgentStreamingDockEntry[];
   hasBackground: boolean;
   liveRunControls?: AgentStreamingLiveRunControls;
+  localPrefillContext?: LocalPrefillContextInput;
   onToggleDetails: () => void;
   onViewActivity?: (
     runStatusId: string,
@@ -2021,6 +2039,53 @@ function ForegroundExecutionSection({
     shownEntry?.runtimeStatus && isLiveAgentRunStatus(shownEntry.runtimeStatus)
       ? shownEntry.runtimeStatus.runStatus
       : undefined;
+  const scopeKeySignature = scopeKey.join("\u001f");
+  const localPrefillRuns = useMemo<readonly LocalPrefillRunInput[]>(
+    () =>
+      entries.flatMap((entry) => {
+        if (!entry.runtimeStatus || !entry.runKey) return [];
+        return [
+          {
+            activities: entry.runtimeStatus.activities,
+            outputsCount: entry.runtimeStatus.outputs.length,
+            records:
+              runtimePresentationEventsByRunStatusId[
+                entry.runtimeStatus.runStatus.id
+              ],
+            runKey: entry.runKey,
+            runStatus: entry.runtimeStatus.runStatus,
+            state: entry.runtimeStatus.state,
+            waitingForDecision: entry.waitingForDecision,
+          },
+        ];
+      }),
+    [entries, runtimePresentationEventsByRunStatusId],
+  );
+  const localPrefillView = useLocalPrefillProgress({
+    clockNowOverride,
+    localPrefillContext,
+    runs: localPrefillRuns,
+    scopeSignature: scopeKeySignature,
+    shownRunKey: shownEntry?.runKey,
+  });
+  const lineCurrent = line.current;
+  const displayLineCurrent = useMemo<AgentStatusLineShown | undefined>(() => {
+    if (
+      !localPrefillView ||
+      !lineCurrent ||
+      lineCurrent.content.tone !== "live" ||
+      !lineCurrent.content.progressKey?.startsWith("prefilling_context:")
+    ) {
+      return lineCurrent;
+    }
+    return {
+      ...lineCurrent,
+      content: {
+        ...lineCurrent.content,
+        text: t(localPrefillProgressMessages.readingShortLabel),
+      },
+    };
+  }, [lineCurrent, localPrefillView, t]);
   const planSteps = shownEntry?.runtimeStatus?.plan?.steps ?? [];
   const completedPlanSteps = planSteps.filter(
     (step) => step.status === "completed",
@@ -2079,8 +2144,8 @@ function ForegroundExecutionSection({
     }
   };
   const statusButtonTitle = (() => {
-    if (!shownEntry || !line.current) return undefined;
-    const baseText = statusLineText(line.current.content, t);
+    if (!shownEntry || !displayLineCurrent) return undefined;
+    const baseText = statusLineText(displayLineCurrent.content, t);
     const parts: string[] = [
       t(m.labeled, {
         label: shownEntry.agent.display_name,
@@ -2176,7 +2241,7 @@ function ForegroundExecutionSection({
           />
           <StatusLineTextRoll
             className="h-[21px] min-w-0 flex-1"
-            current={line.current}
+            current={displayLineCurrent}
             live
             previous={line.previous}
           />
@@ -2279,6 +2344,9 @@ function ForegroundExecutionSection({
           ) : null}
         </div>
       </div>
+      {localPrefillView ? (
+        <LocalPrefillProgressPill view={localPrefillView} />
+      ) : null}
       {detailsVisible && liveRunControls && shownLiveRun ? (
         <Suspense fallback={null}>
           <LiveRunDetailsPanel

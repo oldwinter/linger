@@ -1756,9 +1756,7 @@ function RoomHeader({
           compact ? "gap-1" : "gap-2",
         )}
       >
-        {layoutPolicy.showTopbarResourceCapsule ? (
-          <RoomResourceCapsule compact={compact} tenantId={tenantId} />
-        ) : null}
+        <RoomResourceCapsule compact={compact} tenantId={tenantId} />
         {!simple && offerSideChat ? (
           <SideChatHeaderButton
             archivedSideChats={archivedSideChatOptions}

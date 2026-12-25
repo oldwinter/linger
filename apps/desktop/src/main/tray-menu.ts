@@ -6,6 +6,7 @@ import type {
   DesktopInterfaceMode,
   DesktopResourceHealth,
   DesktopSettings,
+  PowerAwakeMode,
   PowerAwakeStateSnapshot,
   UpdateScope,
   WorldRadioDesktopState,
@@ -156,6 +157,8 @@ export type TrayAction =
   | "reset-hud-island-position"
   | "toggle-prevent-sleep"
   | "toggle-power-awake-pause"
+  | "set-power-awake-mode"
+  | "toggle-power-awake-low-battery"
   | "open-power-awake-settings"
   | "set-interface-mode"
   | "enter-gateway-mode"
@@ -203,11 +206,13 @@ export type TrayMenuItem =
       readonly badge?: TrayMenuBadge;
       readonly checked?: boolean;
       readonly radio?: boolean;
+      readonly disabled?: boolean;
       readonly app?: ComputerUseApp;
       readonly computerId?: string;
       readonly roomId?: string;
       readonly terminal?: TrayTerminalTarget;
       readonly interfaceMode?: DesktopInterfaceMode;
+      readonly powerAwakeMode?: PowerAwakeMode;
     }
   | {
       readonly kind: "submenu";
@@ -645,9 +650,23 @@ function privacyNetworkItem(
   };
 }
 
-function formatTrayGb(bytes: number): string {
+function formatTrayGbValue(bytes: number): string {
   const gb = sanitizeNonNegativeNumber(bytes) / 1024 ** 3;
-  return `${gb.toFixed(1)} GB`;
+  return gb.toFixed(1);
+}
+
+function formatTrayGb(bytes: number): string {
+  return `${formatTrayGbValue(bytes)} GB`;
+}
+
+export function formatTrayMemorySize(bytes: number): string {
+  const safe = sanitizeNonNegativeNumber(bytes);
+  if (safe <= 0) return "0 MB";
+  const gib = safe / 1024 ** 3;
+  if (gib >= 1) return `${gib.toFixed(1)} GB`;
+  const mib = safe / 1024 ** 2;
+  if (mib >= 1) return `${Math.round(mib)} MB`;
+  return "< 1 MB";
 }
 
 function resourceManagerItem(
@@ -656,51 +675,272 @@ function resourceManagerItem(
   t: Translate,
 ): TrayMenuItem {
   const health = state.resourceHealth;
+  if (!health) {
+    return {
+      kind: "submenu",
+      icon: "resources",
+      label: t(m.resourcesMenu),
+      items: [
+        {
+          kind: "action",
+          action: "run-resource-relief",
+          icon: "reconnect",
+          label: t(m.resourcesQuickRelief),
+        },
+        {
+          kind: "action",
+          action: "open-resource-manager",
+          icon: "resources",
+          label: t(m.resourcesOpenManager),
+        },
+      ],
+    };
+  }
+
+  const used = formatTrayGbValue(health.hostRamUsedBytes);
+  const total = formatTrayGb(health.hostRamTotalBytes);
+  const swap = formatTrayGb(health.hostSwapUsedBytes);
+  const lingerX = formatTrayMemorySize(health.totalLingerXMemoryBytes);
+  const reclaimableBytes = sanitizeNonNegativeNumber(
+    health.reclaimableEstimateBytes,
+  );
+  const orphans = sanitizeNonNegativeInt(health.knownOrphanCount);
+  const activeOps = sanitizeNonNegativeInt(health.activeOperationsCount);
+  const loadedModels = sanitizeNonNegativeInt(health.loadedModelsCount);
+
   const subItems: TrayMenuItem[] = [
+    {
+      kind: "label",
+      label: t(m.resourcesSummaryHost, { used, total, swap }),
+      sublabel: t(m.resourcesSummaryLingerX, {
+        lingerX,
+        activeOps,
+        loadedModels,
+      }),
+    },
+    { kind: "separator" },
+    {
+      kind: "action",
+      action: "run-resource-relief",
+      icon: "reconnect",
+      label:
+        reclaimableBytes > 0
+          ? t(m.resourcesQuickReliefWithSize, {
+              size: formatTrayMemorySize(reclaimableBytes),
+            })
+          : t(m.resourcesQuickRelief),
+    },
     {
       kind: "action",
       action: "open-resource-manager",
       icon: "resources",
       label: t(m.resourcesOpenManager),
     },
-    {
-      kind: "action",
-      action: "run-resource-relief",
-      icon: "reconnect",
-      label: t(m.resourcesQuickRelief),
-    },
   ];
-  if (!health) {
+
+  const isCritical = health.hostMemoryPressure === "critical";
+  const isWarning = health.hostMemoryPressure === "warning";
+  const elevated = isCritical || isWarning || orphans > 0;
+
+  if (isCritical) {
     return {
       kind: "submenu",
-      icon: "resources",
-      label: t(m.resourcesMenu),
+      icon: "resources-alert",
+      label: t(m.resourcesMenuCritical, { used, total }),
+      sublabel: t(m.resourcesSublabelCritical, { swap }),
+      ...(isMac
+        ? { badge: { type: "alerts" as const, count: Math.max(1, orphans) } }
+        : {}),
       items: subItems,
     };
   }
-  const used = formatTrayGb(health.hostRamUsedBytes);
-  const orphans = sanitizeNonNegativeInt(health.knownOrphanCount);
-  const elevated = health.hostMemoryPressure !== "normal" || orphans > 0;
+
   if (elevated) {
     return {
       kind: "submenu",
       icon: "resources-alert",
-      label: t(m.resourcesMenuHigh, { used }),
+      label: t(m.resourcesMenuTight, { used, total }),
       sublabel:
         orphans > 0
           ? t(m.resourcesSublabelOrphans, { count: orphans })
-          : t(m.resourcesSublabelPressure),
+          : reclaimableBytes > 0
+            ? t(m.resourcesSublabelReclaimable, {
+                size: formatTrayMemorySize(reclaimableBytes),
+              })
+            : t(m.resourcesSublabelPressure),
       ...(isMac && orphans > 0
         ? { badge: { type: "alerts" as const, count: orphans } }
         : {}),
       items: subItems,
     };
   }
+
   return {
     kind: "submenu",
     icon: "resources",
-    label: t(m.resourcesMenuNormal, { used }),
+    label: isMac
+      ? t(m.resourcesMenuNormalMac, { used, total })
+      : t(m.resourcesMenuNormalFull, { used, total }),
+    sublabel: t(m.resourcesSublabelNormal, { lingerX }),
     items: subItems,
+  };
+}
+
+function powerAwakeSubmenu(state: TrayMenuState, t: Translate): TrayMenuItem {
+  const powerAwake = state.powerAwake;
+  const effectiveState = powerAwake?.effectiveState ?? "idle";
+  const mode: PowerAwakeMode = powerAwake?.mode ?? "prevent-app-suspension";
+  const pauseOnLowBattery = powerAwake?.pauseOnLowBattery ?? true;
+  const keepOnlineActive = Boolean(
+    powerAwake?.keepOnlineActive || state.preventSleep,
+  );
+
+  let icon: TrayMenuIconName = "power-awake-active";
+  let label = t(m.powerAwakeMenuIdle);
+  let sublabel: string | undefined = t(m.powerAwakeSublabelIdle);
+
+  switch (effectiveState) {
+    case "blocking":
+      icon = "power-awake-active";
+      label = t(m.powerAwakeMenuActive);
+      sublabel =
+        powerAwake?.blockingMode === "prevent-display-sleep"
+          ? t(m.powerAwakeSublabelBlockingDisplay)
+          : t(m.powerAwakeSublabelBlockingSleep);
+      break;
+    case "paused_manual":
+      icon = "power-awake-paused";
+      label = t(m.powerAwakeMenuPaused);
+      sublabel = keepOnlineActive
+        ? t(m.powerAwakePausedKeepOnline)
+        : t(m.powerAwakeClickToResume);
+      break;
+    case "paused_low_battery":
+      icon = "power-awake-low-battery";
+      label = t(m.powerAwakeMenuLowBattery);
+      sublabel = keepOnlineActive ? t(m.powerAwakePausedKeepOnline) : undefined;
+      break;
+    case "off":
+      if (keepOnlineActive) {
+        icon = "keep-online";
+        label = t(m.powerAwakeMenuKeepOnline);
+        sublabel = undefined;
+      } else {
+        icon = "power-awake-paused";
+        label = t(m.powerAwakeMenuOff);
+        sublabel = undefined;
+      }
+      break;
+    case "idle":
+      if (keepOnlineActive) {
+        icon = "keep-online";
+        label = t(m.powerAwakeMenuKeepOnline);
+        sublabel = t(m.preventSleepSublabel);
+      } else {
+        icon = "power-awake-active";
+        label = t(m.powerAwakeMenuIdle);
+        sublabel = t(m.powerAwakeSublabelIdle);
+      }
+      break;
+  }
+
+  const activePauseSection: TrayMenuItem[] =
+    effectiveState === "blocking" || effectiveState === "paused_manual"
+      ? [
+          {
+            kind: "action",
+            action: "toggle-power-awake-pause",
+            icon:
+              effectiveState === "blocking"
+                ? "power-awake-paused"
+                : "power-awake-active",
+            label:
+              effectiveState === "blocking"
+                ? t(m.powerAwakeActionPauseRun)
+                : t(m.powerAwakeActionResumeRun),
+          },
+        ]
+      : [];
+
+  const modeSection: TrayMenuItem[] = [
+    {
+      kind: "action",
+      action: "set-power-awake-mode",
+      icon: "power-awake-active",
+      label: t(m.powerAwakeModeSleep),
+      radio: true,
+      checked: mode === "prevent-app-suspension",
+      powerAwakeMode: "prevent-app-suspension",
+    },
+    {
+      kind: "action",
+      action: "set-power-awake-mode",
+      icon: "power-awake-active",
+      label: t(m.powerAwakeModeDisplay),
+      radio: true,
+      checked: mode === "prevent-display-sleep",
+      powerAwakeMode: "prevent-display-sleep",
+    },
+    {
+      kind: "action",
+      action: "set-power-awake-mode",
+      icon: "power-awake-paused",
+      label: t(m.powerAwakeModeOff),
+      radio: true,
+      checked: mode === "off",
+      powerAwakeMode: "off",
+    },
+  ];
+
+  const optionsSection: TrayMenuItem[] = [
+    {
+      kind: "action",
+      action: "toggle-power-awake-low-battery",
+      icon: "power-awake-low-battery",
+      label: t(m.powerAwakeLowBatteryToggle),
+      checked: pauseOnLowBattery,
+      ...(mode === "off" ? { disabled: true } : {}),
+    },
+    {
+      kind: "action",
+      action: "toggle-prevent-sleep",
+      icon: "keep-online",
+      label: t(
+        state.closedLid === "failed"
+          ? state.preventSleep
+            ? m.closedLidFailed
+            : m.powerRestoreFailed
+          : state.closedLid === "starting"
+            ? m.closedLidStarting
+            : state.closedLid
+              ? m.closedLid
+              : m.preventSleep,
+      ),
+      sublabel: t(m.preventSleepSublabel),
+      checked: state.preventSleep,
+    },
+  ];
+
+  const settingsSection: TrayMenuItem[] = [
+    {
+      kind: "action",
+      action: "open-power-awake-settings",
+      icon: "settings",
+      label: t(m.powerAwakeSettingsLink),
+    },
+  ];
+
+  return {
+    kind: "submenu",
+    icon,
+    label,
+    ...(sublabel ? { sublabel } : {}),
+    items: joinMenuSections([
+      activePauseSection,
+      modeSection,
+      optionsSection,
+      settingsSection,
+    ]),
   };
 }
 
@@ -984,6 +1224,13 @@ function liveStatusSublabel(
         ? t(m.deferredEnginePending, { version, count: activeCount })
         : t(m.deferredEngineIdlePending, { version });
   }
+  const health = state.resourceHealth;
+  if (health?.hostMemoryPressure === "critical") {
+    return t(m.liveStatusMemoryCritical, {
+      used: formatTrayGbValue(health.hostRamUsedBytes),
+      total: formatTrayGb(health.hostRamTotalBytes),
+    });
+  }
   if (state.powerAwake?.effectiveState === "blocking") {
     return t(m.powerAwakeRunning);
   }
@@ -992,6 +1239,12 @@ function liveStatusSublabel(
   }
   if (state.powerAwake?.effectiveState === "paused_low_battery") {
     return t(m.powerAwakeLowBattery);
+  }
+  if (health) {
+    return t(m.liveStatusMemoryNormal, {
+      used: formatTrayGbValue(health.hostRamUsedBytes),
+      total: formatTrayGb(health.hostRamTotalBytes),
+    });
   }
   return undefined;
 }
@@ -1208,9 +1461,13 @@ function safetyAndModesSubmenu(
   const resourceOrphans = health
     ? sanitizeNonNegativeInt(health.knownOrphanCount)
     : 0;
+  const resourceCritical = health?.hostMemoryPressure === "critical";
   const resourceElevated = Boolean(
     health && (health.hostMemoryPressure !== "normal" || resourceOrphans > 0),
   );
+  const resourceAlertCount = resourceCritical
+    ? Math.max(1, resourceOrphans)
+    : resourceOrphans;
   const checkup = state.activity?.localModelCheckup;
   const checkupUrgentCount =
     checkup?.severity === "regressed"
@@ -1219,7 +1476,7 @@ function safetyAndModesSubmenu(
         ? Math.max(1, sanitizeNonNegativeInt(checkup.actionableCount))
         : 0;
   const urgentAlertCount =
-    privacyPending + resourceOrphans + checkupUrgentCount;
+    privacyPending + resourceAlertCount + checkupUrgentCount;
 
   const icon: TrayMenuIconName =
     privacyPending > 0
@@ -1237,41 +1494,29 @@ function safetyAndModesSubmenu(
         ? airgapBlocked > 0
           ? t(m.airgapSublabelBlocked, { count: airgapBlocked })
           : t(m.airgapSublabelActive)
-        : resourceElevated
-          ? resourceOrphans > 0
-            ? t(m.resourcesSublabelOrphans, { count: resourceOrphans })
-            : t(m.resourcesSublabelPressure)
-          : checkup?.severity === "regressed"
-            ? t(m.localModelCheckupSublabelRegressed)
-            : checkup?.severity === "critical"
-              ? t(m.localModelCheckupSublabelCritical)
-              : undefined;
+        : resourceCritical && health
+          ? t(m.resourcesSublabelCritical, {
+              swap: formatTrayGb(health.hostSwapUsedBytes),
+            })
+          : resourceElevated
+            ? resourceOrphans > 0
+              ? t(m.resourcesSublabelOrphans, { count: resourceOrphans })
+              : t(m.resourcesSublabelPressure)
+            : checkup?.severity === "regressed"
+              ? t(m.localModelCheckupSublabelRegressed)
+              : checkup?.severity === "critical"
+                ? t(m.localModelCheckupSublabelCritical)
+                : undefined;
 
   const safetySection: TrayMenuItem[] = [
     airgapModeItem(state, t),
     privacyNetworkItem(state, isMac, t),
     resourceManagerItem(state, isMac, t),
+    powerAwakeSubmenu(state, t),
     ...(checkupItem ? [checkupItem] : []),
   ];
 
   const devicesAndSurfacesSection: TrayMenuItem[] = [
-    {
-      kind: "action",
-      action: "toggle-prevent-sleep",
-      icon: "keep-online",
-      label: t(
-        state.closedLid === "failed"
-          ? state.preventSleep
-            ? m.closedLidFailed
-            : m.powerRestoreFailed
-          : state.closedLid === "starting"
-            ? m.closedLidStarting
-            : state.closedLid
-              ? m.closedLid
-              : m.preventSleep,
-      ),
-      checked: state.preventSleep,
-    },
     ...(!disabled.has("hud-island")
       ? [
           {
@@ -1566,6 +1811,15 @@ function gatewayModeTrayMenu(
 
   const airgapEnabled = Boolean(state.airgapEnabled);
   const airgapBlocked = sanitizeNonNegativeInt(state.airgapBlockedCount);
+  const gatewayHealth = state.resourceHealth;
+  const gatewayOrphans = gatewayHealth
+    ? sanitizeNonNegativeInt(gatewayHealth.knownOrphanCount)
+    : 0;
+  const gatewayResourceCritical =
+    gatewayHealth?.hostMemoryPressure === "critical";
+  const gatewayResourceAlertCount = gatewayResourceCritical
+    ? Math.max(1, gatewayOrphans)
+    : gatewayOrphans;
   const gatewayAwakeItem = powerAwakeMenuItem(
     state.powerAwake,
     t,
@@ -1573,7 +1827,11 @@ function gatewayModeTrayMenu(
   );
   const modesSubmenu: TrayMenuItem = {
     kind: "submenu",
-    icon: airgapEnabled ? "airgap" : "gateway-mode",
+    icon: airgapEnabled
+      ? "airgap"
+      : gatewayResourceCritical || gatewayOrphans > 0
+        ? "resources-alert"
+        : "gateway-mode",
     label: t(m.safetyAndModes),
     ...(airgapEnabled
       ? {
@@ -1582,16 +1840,27 @@ function gatewayModeTrayMenu(
               ? t(m.airgapSublabelBlocked, { count: airgapBlocked })
               : t(m.airgapSublabelActive),
         }
-      : state.powerAwake?.effectiveState === "blocking"
-        ? { sublabel: t(m.powerAwakeRunning) }
-        : state.powerAwake?.effectiveState === "paused_manual"
-          ? { sublabel: t(m.powerAwakePaused) }
-          : state.powerAwake?.effectiveState === "paused_low_battery"
-            ? { sublabel: t(m.powerAwakeLowBattery) }
-            : {}),
+      : gatewayResourceCritical && gatewayHealth
+        ? {
+            sublabel: t(m.resourcesSublabelCritical, {
+              swap: formatTrayGb(gatewayHealth.hostSwapUsedBytes),
+            }),
+          }
+        : state.powerAwake?.effectiveState === "blocking"
+          ? { sublabel: t(m.powerAwakeRunning) }
+          : state.powerAwake?.effectiveState === "paused_manual"
+            ? { sublabel: t(m.powerAwakePaused) }
+            : state.powerAwake?.effectiveState === "paused_low_battery"
+              ? { sublabel: t(m.powerAwakeLowBattery) }
+              : {}),
+    ...(isMac && gatewayResourceAlertCount > 0
+      ? { badge: { type: "alerts" as const, count: gatewayResourceAlertCount } }
+      : {}),
     items: joinMenuSections([
       [
         airgapModeItem(state, t),
+        resourceManagerItem(state, isMac, t),
+        powerAwakeSubmenu(state, t),
         ...(gatewayAwakeItem ? [gatewayAwakeItem] : []),
       ],
       [

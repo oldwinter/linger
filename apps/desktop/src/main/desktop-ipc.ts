@@ -55,6 +55,8 @@ import {
   type DockVisibilityLingerxModule,
   registerDockVisibilityIpc,
 } from "./dock-visibility-lingerx.js";
+import { registerWatchPipIpc } from "./watch-pip-lingerx/ipc.js";
+import type { WatchPipModule } from "./watch-pip-lingerx/module.js";
 import {
   type HapticsLingerxModule,
   registerHapticsIpc,
@@ -516,6 +518,7 @@ export class DesktopIpcModule implements Module {
     "HerdrCoreBridge",
     "PinnedCards",
     "WorldRadio",
+    "WatchPip",
   ];
   readonly #badge: DesktopBadgeHost | undefined;
   readonly #defaultDisplayName: string;
@@ -628,6 +631,7 @@ export class DesktopIpcModule implements Module {
     const haptics = optionalModule<HapticsLingerxModule>("Haptics");
     const powerAwake =
       optionalModule<PowerAwakeLingerxModule>("PowerAwakeGuard");
+    const watchPip = optionalModule<WatchPipModule>("WatchPip");
     const localServer = optionalModule<LocalServerModule>("LocalServer");
     const updater = ctx.get<UpdaterModule>("Updater");
     const language = ctx.get<LanguageModule>("Language");
@@ -1917,6 +1921,13 @@ export class DesktopIpcModule implements Module {
         haptics,
         handleMainFrame,
         sendToWindow,
+      }),
+      registerWatchPipIpc({
+        ctx,
+        watchPip,
+        handleMainFrame,
+        sendToWindow,
+        rejectForbiddenKeys,
       }),
     );
   }

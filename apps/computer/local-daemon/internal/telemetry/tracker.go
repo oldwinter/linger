@@ -13,7 +13,28 @@ import (
 const (
 	ttftRingCapacity       = 64
 	recentRequestsCapacity = 24
+	minThroughputWindowMs  = 5.0
 )
+
+// ModelResponseRecord carries structured timing, token, and optional engine
+// metadata for one finalized model inference request.
+type ModelResponseRecord struct {
+	ID                  string
+	Client              string
+	ModelID             string
+	ModelName           string
+	Engine              string
+	StartedAt           time.Time
+	FirstItemAt         time.Time
+	CompletedAt         time.Time
+	PromptTokens        int64
+	CachedTokens        int64
+	OutputTokens        int64
+	ContextPromptTokens int64
+	ContextOutputTokens int64
+	GatewayMs           float64
+	ContextWindow       uint64
+}
 
 type trackedRequest struct {
 	id                 string
@@ -224,9 +245,45 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 	gatewayMs float64,
 	contextWindow uint64,
 ) {
+	t.RecordModelResponseDetail(ModelResponseRecord{
+		ID:                  id,
+		Client:              client,
+		ModelID:             modelID,
+		ModelName:           modelName,
+		StartedAt:           startedAt,
+		FirstItemAt:         firstItemAt,
+		CompletedAt:         completedAt,
+		PromptTokens:        promptTokens,
+		CachedTokens:        cachedTokens,
+		OutputTokens:        outputTokens,
+		ContextPromptTokens: contextPromptTokens,
+		ContextOutputTokens: contextOutputTokens,
+		GatewayMs:           gatewayMs,
+		ContextWindow:       contextWindow,
+	})
+}
+
+// RecordModelResponseDetail records a completed model request with optional
+// structured engine metadata for persistent rollup attribution.
+func (t *Tracker) RecordModelResponseDetail(rec ModelResponseRecord) {
 	if t == nil {
 		return
 	}
+	id := rec.ID
+	client := rec.Client
+	modelID := rec.ModelID
+	modelName := rec.ModelName
+	startedAt := rec.StartedAt
+	firstItemAt := rec.FirstItemAt
+	completedAt := rec.CompletedAt
+	promptTokens := rec.PromptTokens
+	cachedTokens := rec.CachedTokens
+	outputTokens := rec.OutputTokens
+	contextPromptTokens := rec.ContextPromptTokens
+	contextOutputTokens := rec.ContextOutputTokens
+	gatewayMs := rec.GatewayMs
+	contextWindow := rec.ContextWindow
+
 	now := t.now()
 	if completedAt.IsZero() {
 		completedAt = now
@@ -244,7 +301,7 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 	if modelName == "" {
 		modelName = modelID
 	}
-	if gatewayMs < 0 {
+	if math.IsNaN(gatewayMs) || math.IsInf(gatewayMs, 0) || gatewayMs < 0 {
 		gatewayMs = 0
 	}
 	inTok := uint64(max(promptTokens, 0))
@@ -264,11 +321,6 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 		decodeMs = round1(max(float64(completedAt.Sub(firstItemAt).Milliseconds()), 0))
 	} else {
 		decodeMs = round1(max(totalMs-gatewayMs, 0))
-	}
-	var decodeTokS *float64
-	if outTok > 0 && decodeMs > 0 {
-		rate := round1(float64(outTok) / (decodeMs / 1000.0))
-		decodeTokS = &rate
 	}
 	var ctxPct *float64
 	if contextWindow > 0 && (ctxInTok+ctxOutTok) > 0 {
@@ -291,21 +343,20 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 			totalMs = float64(max(completedAt.Sub(startedAt).Milliseconds(), 0))
 			if ttftMs == nil && existing.ttftMs == nil {
 				decodeMs = round1(max(totalMs-gatewayMs, 0))
-				if outTok > 0 && decodeMs > 0 {
-					rate := round1(float64(outTok) / (decodeMs / 1000.0))
-					decodeTokS = &rate
-				}
 			}
 		}
 		if ttftMs == nil && existing.ttftMs != nil {
 			ttftMs = existing.ttftMs
 			prefillMs = existing.prefillMs
 			decodeMs = round1(max(totalMs-*ttftMs, 0))
-			if outTok > 0 && decodeMs > 0 {
-				rate := round1(float64(outTok) / (decodeMs / 1000.0))
-				decodeTokS = &rate
-			}
 		}
+	}
+	isCumulativePrompt := (ctxInTok > 0 && inTok > ctxInTok) ||
+		(contextWindow > 0 && inTok > contextWindow+max(contextWindow/20, 4096))
+	isCumulativeOutput := ctxOutTok > 0 && outTok > ctxOutTok
+	var decodeTokS *float64
+	if !isCumulativeOutput {
+		decodeTokS = computeBoundedTokS(outTok, decodeMs, maxRollupDecodeTokS)
 	}
 	if ttftMs != nil {
 		t.recordTTFTLocked(*ttftMs)
@@ -351,16 +402,16 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 
 	if onCompleted != nil {
 		var prefillTokS *float64
-		freshPrompt := inTok
-		if cacheTok < inTok {
-			freshPrompt = inTok - cacheTok
-		}
-		if freshPrompt > 0 && prefillMs > 0 {
-			rate := round1(float64(freshPrompt) / (prefillMs / 1000.0))
-			prefillTokS = &rate
+		// Subtract cached prompt tokens even on a 100% cache hit (cacheTok == inTok -> 0 fresh tokens),
+		// and omit prefill rate when no output tokens were decoded or prompt tokens are cumulative.
+		freshPrompt := inTok - cacheTok
+		if outTok > 0 && !isCumulativePrompt {
+			prefillTokS = computeBoundedTokS(freshPrompt, prefillMs, maxRollupPrefillTokS)
 		}
 		onCompleted(CompletedRequestMetric{
 			ModelID:          entry.modelID,
+			Engine:           strings.TrimSpace(rec.Engine),
+			Client:           entry.client,
 			Timestamp:        completedAt,
 			PromptTokens:     inTok,
 			CompletionTokens: outTok,
@@ -370,6 +421,17 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 			TTFTMs:           cloneFloatPtr(ttftMs),
 		})
 	}
+}
+
+func computeBoundedTokS(tokens uint64, durationMs, maxRate float64) *float64 {
+	if tokens == 0 || durationMs < minThroughputWindowMs || math.IsNaN(durationMs) || math.IsInf(durationMs, 0) {
+		return nil
+	}
+	rate := round1(float64(tokens) / (durationMs / 1000.0))
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 || rate > maxRate {
+		return nil
+	}
+	return &rate
 }
 
 // FinishRequest removes an in-flight call that ended without emitting a model response.

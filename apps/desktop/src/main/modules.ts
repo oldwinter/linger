@@ -8,6 +8,7 @@ import type {
   HapticsStateSnapshot,
   IMessageStatus,
   PowerAwakeStateSnapshot,
+  WatchPipDesktopState,
 } from "../shared/api.js";
 import type { TeachTaskSessionSnapshot } from "../shared/teach-task.js";
 import type {
@@ -153,6 +154,7 @@ export interface BusEvents {
   "world-radio.state-changed": [state: WorldRadioDesktopState];
   "world-radio.command": [command: WorldRadioCommand];
   "world-radio.power": [event: WorldRadioPowerEvent];
+  "watch-pip.changed": [state: WatchPipDesktopState];
 }
 
 export class EventBus {
