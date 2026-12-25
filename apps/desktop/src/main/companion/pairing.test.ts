@@ -1,4 +1,12 @@
-import { chmodSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -668,37 +676,67 @@ describe("PairingManager", () => {
       reloaded.flush();
     };
 
-    // Case 1: device-only write failure (devices.json blocked, sessions succeed) -> retry revokeAllDevices repairs disk.
+    // Case 1: device-only write failure (devices.json blocked while original
+    // populated snapshot is preserved, sessions succeed) -> retry revokeAllDevices repairs disk.
     {
       const { dir, manager } = createManager();
       const { first, second } = await pairTwo(manager);
       const devicesPath = path.join(dir, "devices.json");
-      rmSync(devicesPath, { force: true });
+      const backupDevicesPath = path.join(dir, "devices.json.bak");
+      const originalDevicesRaw = readFileSync(devicesPath, "utf8");
+      renameSync(devicesPath, backupDevicesPath);
       mkdirSync(devicesPath);
       try {
         expect(() => manager.revokeAllDevices()).toThrow();
         expect(manager.deviceCount()).toBe(0);
+        // Retry while still blocked must continue surfacing the persistence error.
+        expect(() => manager.revokeAllDevices()).toThrow();
       } finally {
         rmSync(devicesPath, { recursive: true, force: true });
+        renameSync(backupDevicesPath, devicesPath);
       }
+      expect(existsSync(devicesPath)).toBe(true);
+      expect(readFileSync(devicesPath, "utf8")).toBe(originalDevicesRaw);
+      expect(readFileSync(devicesPath, "utf8")).toContain(first.device_id);
+      expect(readFileSync(devicesPath, "utf8")).toContain(second.device_id);
+
       expect(manager.revokeAllDevices()).toBe(0);
+      expect(existsSync(devicesPath)).toBe(true);
+      expect(JSON.parse(readFileSync(devicesPath, "utf8"))).toEqual({
+        devices: [],
+      });
       assertZeroOnDisk(dir, [first.device_id, second.device_id]);
     }
 
-    // Case 2: session-only write failure (devices.json succeeds, device-sessions.json blocked) -> flush() repairs disk.
+    // Case 2: session-only write failure (devices.json succeeds, device-sessions.json
+    // blocked while original populated snapshot is preserved) -> flush() repairs disk.
     {
       const { dir, manager } = createManager();
       const { first, second } = await pairTwo(manager);
       const sessionsPath = path.join(dir, "device-sessions.json");
-      rmSync(sessionsPath, { force: true });
+      const backupSessionsPath = path.join(dir, "device-sessions.json.bak");
+      const originalSessionsRaw = readFileSync(sessionsPath, "utf8");
+      renameSync(sessionsPath, backupSessionsPath);
       mkdirSync(sessionsPath);
       try {
         expect(() => manager.revokeAllDevices()).toThrow();
         expect(manager.deviceCount()).toBe(0);
+        // Flush while still blocked must continue surfacing the persistence error.
+        expect(() => manager.flush()).toThrow();
       } finally {
         rmSync(sessionsPath, { recursive: true, force: true });
+        renameSync(backupSessionsPath, sessionsPath);
       }
+      expect(existsSync(sessionsPath)).toBe(true);
+      expect(readFileSync(sessionsPath, "utf8")).toBe(originalSessionsRaw);
+      expect(readFileSync(sessionsPath, "utf8")).toContain(first.device_id);
+      expect(readFileSync(sessionsPath, "utf8")).toContain(second.device_id);
+
       manager.flush();
+      expect(existsSync(sessionsPath)).toBe(true);
+      expect(JSON.parse(readFileSync(sessionsPath, "utf8"))).toEqual({
+        sessions: {},
+      });
       assertZeroOnDisk(dir, [first.device_id, second.device_id]);
     }
 
@@ -710,10 +748,25 @@ describe("PairingManager", () => {
       try {
         expect(() => manager.revokeAllDevices()).toThrow();
         expect(manager.deviceCount()).toBe(0);
+        expect(() => manager.revokeAllDevices()).toThrow();
       } finally {
         chmodSync(dir, 0o700);
       }
+      expect(readFileSync(path.join(dir, "devices.json"), "utf8")).toContain(
+        first.device_id,
+      );
+      expect(
+        readFileSync(path.join(dir, "device-sessions.json"), "utf8"),
+      ).toContain(second.device_id);
       expect(manager.revokeAllDevices()).toBe(0);
+      expect(
+        JSON.parse(readFileSync(path.join(dir, "devices.json"), "utf8")),
+      ).toEqual({ devices: [] });
+      expect(
+        JSON.parse(
+          readFileSync(path.join(dir, "device-sessions.json"), "utf8"),
+        ),
+      ).toEqual({ sessions: {} });
       assertZeroOnDisk(dir, [first.device_id, second.device_id]);
     }
 
@@ -725,10 +778,25 @@ describe("PairingManager", () => {
       try {
         expect(() => manager.revokeAllDevices()).toThrow();
         expect(manager.deviceCount()).toBe(0);
+        expect(() => manager.flush()).toThrow();
       } finally {
         chmodSync(dir, 0o700);
       }
+      expect(readFileSync(path.join(dir, "devices.json"), "utf8")).toContain(
+        first.device_id,
+      );
+      expect(
+        readFileSync(path.join(dir, "device-sessions.json"), "utf8"),
+      ).toContain(second.device_id);
       manager.flush();
+      expect(
+        JSON.parse(readFileSync(path.join(dir, "devices.json"), "utf8")),
+      ).toEqual({ devices: [] });
+      expect(
+        JSON.parse(
+          readFileSync(path.join(dir, "device-sessions.json"), "utf8"),
+        ),
+      ).toEqual({ sessions: {} });
       assertZeroOnDisk(dir, [first.device_id, second.device_id]);
     }
 
@@ -749,6 +817,146 @@ describe("PairingManager", () => {
       expect(reloaded.getDevice(first.device_id)).toBeUndefined();
       expect(reloaded.getDeviceSession(first.device_id)).toBeUndefined();
       expect(reloaded.getDevice(second.device_id)).toBeDefined();
+      reloaded.flush();
+    }
+  });
+
+  it("rolls back failed pair() persistence without leaking undelivered devices on flush/retry or sticking completing state", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+
+    // 1a. Full read-only 0500 dir -> pair() throws EACCES -> restore 0700 ->
+    // flush() never persists the failed pairing, completing state clears, and
+    // a subsequent valid pair() succeeds.
+    {
+      const logoutDedicatedSession = vi.fn(async () => {});
+      const { dir, manager } = createManager({ logoutDedicatedSession });
+      const w1 = manager.openPairingWindow();
+      chmodSync(dir, 0o500);
+      try {
+        await expect(
+          manager.pair({
+            pin: w1.pin,
+            device_name: "Failed Phone",
+            platform: "ios",
+          }),
+        ).rejects.toThrow();
+        expect(manager.isPairingCompleting()).toBe(false);
+        expect(manager.deviceCount()).toBe(0);
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+
+      manager.flush();
+      const reloadedAfterFlush = createManager({ dir }).manager;
+      expect(reloadedAfterFlush.deviceCount()).toBe(0);
+      expect(logoutDedicatedSession).toHaveBeenCalledTimes(1);
+
+      const w2 = manager.openPairingWindow();
+      const okPair = await manager.pair({
+        pin: w2.pin,
+        device_name: "Recovered Phone",
+        platform: "ios",
+      });
+      expect(okPair.ok).toBe(true);
+      expect(manager.isPairingCompleting()).toBe(false);
+      expect(manager.deviceCount()).toBe(1);
+    }
+
+    // 1b. Prior failed revoke stays pending across a failed pair() under 0500;
+    // restoring 0700 and retrying revokeAllDevices() repairs the prior removal
+    // without ever persisting the failed pairing addition.
+    {
+      const { dir, manager } = createManager();
+      const w0 = manager.openPairingWindow();
+      const initial = await manager.pair({
+        pin: w0.pin,
+        device_name: "Original Phone",
+        platform: "ios",
+      });
+      if (!initial.ok) throw new Error("expected initial pair success");
+
+      const wFail = manager.openPairingWindow();
+      chmodSync(dir, 0o500);
+      try {
+        expect(() => manager.revokeAllDevices()).toThrow();
+        await expect(
+          manager.pair({
+            pin: wFail.pin,
+            device_name: "Failed New Phone",
+            platform: "android",
+          }),
+        ).rejects.toThrow();
+        expect(manager.isPairingCompleting()).toBe(false);
+        expect(manager.deviceCount()).toBe(0);
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+
+      expect(manager.revokeAllDevices()).toBe(0);
+      const reloaded = createManager({ dir }).manager;
+      expect(reloaded.deviceCount()).toBe(0);
+      expect(reloaded.getDevice(initial.payload.device_id)).toBeUndefined();
+      expect(
+        reloaded.getDeviceSession(initial.payload.device_id),
+      ).toBeUndefined();
+      reloaded.flush();
+    }
+
+    // 2a. Partial write failure: devices.json write succeeds, device-sessions.json
+    // write fails -> devices.json rolls back cleanly, restore + flush() leaves
+    // 0 orphan devices and 0 orphan sessions.
+    {
+      const { dir, manager } = createManager();
+      const sessionsPath = path.join(dir, "device-sessions.json");
+      mkdirSync(sessionsPath);
+      const w = manager.openPairingWindow();
+      try {
+        await expect(
+          manager.pair({
+            pin: w.pin,
+            device_name: "Partial Sessions Fail Phone",
+            platform: "ios",
+          }),
+        ).rejects.toThrow();
+        expect(manager.isPairingCompleting()).toBe(false);
+        expect(manager.deviceCount()).toBe(0);
+      } finally {
+        rmSync(sessionsPath, { recursive: true, force: true });
+      }
+      manager.flush();
+      const reloaded = createManager({ dir }).manager;
+      expect(reloaded.deviceCount()).toBe(0);
+      expect(
+        JSON.parse(readFileSync(path.join(dir, "devices.json"), "utf8")),
+      ).toEqual({ devices: [] });
+      reloaded.flush();
+    }
+
+    // 2b. Partial write failure in opposite order: devices.json blocked while
+    // device-sessions.json is writable -> fails before writing session, restore
+    // + flush() leaves 0 orphan devices and 0 orphan sessions.
+    {
+      const { dir, manager } = createManager();
+      const devicesPath = path.join(dir, "devices.json");
+      mkdirSync(devicesPath);
+      const w = manager.openPairingWindow();
+      try {
+        await expect(
+          manager.pair({
+            pin: w.pin,
+            device_name: "Partial Devices Fail Phone",
+            platform: "android",
+          }),
+        ).rejects.toThrow();
+        expect(manager.isPairingCompleting()).toBe(false);
+        expect(manager.deviceCount()).toBe(0);
+      } finally {
+        rmSync(devicesPath, { recursive: true, force: true });
+      }
+      manager.flush();
+      const reloaded = createManager({ dir }).manager;
+      expect(reloaded.deviceCount()).toBe(0);
+      expect(existsSync(path.join(dir, "device-sessions.json"))).toBe(false);
       reloaded.flush();
     }
   });
