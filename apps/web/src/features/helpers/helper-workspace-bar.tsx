@@ -23,6 +23,7 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import {
   summarizeHelperGoals,
@@ -61,7 +62,8 @@ export function parseHelperMaterialEntries({
     entries.push({
       id: `ks:${source.id}`,
       knowledgeSourceId: source.id,
-      preview: source.content?.trim().slice(0, 120) || undefined,
+      preview:
+        sliceUnicodeCodePoints(source.content?.trim() ?? "", 120) || undefined,
       provenance: source.provenance_label?.trim() || undefined,
       title: source.title,
     });
@@ -77,11 +79,13 @@ export function parseHelperMaterialEntries({
     const [firstLine, ...rest] = raw.split("\n");
     const heading = firstLine?.trim();
     if (!heading) continue;
-    const preview = rest
-      .map((line) => line.trim())
-      .filter((line) => line && !line.startsWith("Source:"))
-      .join(" ")
-      .slice(0, 120);
+    const preview = sliceUnicodeCodePoints(
+      rest
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("Source:"))
+        .join(" "),
+      120,
+    );
     entries.push({
       id: `mem:${index}:${heading}`,
       preview: preview || undefined,

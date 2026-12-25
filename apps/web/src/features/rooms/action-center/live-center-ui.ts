@@ -1,6 +1,8 @@
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
+import { resolveCalmStatusClassName } from "../calm-status-lingerx/calm-status-model";
+
 export { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 export { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 export { collectTeamHubCursorPages } from "@/features/teamhub/teamhub-cursor-pages";
@@ -34,8 +36,7 @@ export const LIVE_CENTER_TOOLBAR_ICON_BTN = [
   "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
 ].join(" ");
 
-export const LIVE_CENTER_LIVE_DOT =
-  "size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse";
+export const LIVE_CENTER_LIVE_DOT = resolveCalmStatusClassName("running", "xs");
 
 export const LIVE_CENTER_FILTER_ITEM_BTN = [
   "flex h-7 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-xs",

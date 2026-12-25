@@ -272,11 +272,11 @@ export function SecureFormDecision({
   return (
     <CardBox heading={decisionCardHeading(card, t)} label={t(m.cardLabel)}>
       <div
-        className="flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-3 py-2.5 text-xs"
+        className="flex items-start gap-2.5 rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-2.5 text-xs"
         data-secure-form-trust-banner="true"
       >
         <Icon
-          className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+          className="mt-0.5 shrink-0 text-(--app-status-success-text)"
           icon={ShieldCheckIcon}
           size={16}
         />

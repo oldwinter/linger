@@ -535,7 +535,7 @@ function renderMetaLine({
 
   return (
     <>
-      <span aria-live="off">
+      <span aria-live="off" className="tabular-nums">
         {paused
           ? t(unreachableSurfaceMessages.autoRetryPaused)
           : t(unreachableSurfaceMessages.retryingIn, {

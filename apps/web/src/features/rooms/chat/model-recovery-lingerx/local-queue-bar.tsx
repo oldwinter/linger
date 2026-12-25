@@ -3023,7 +3023,7 @@ export function LocalQueueBar({
                     data-testid={`local-queue-item-${item.id}`}
                     key={item.id}
                   >
-                    <span className="shrink-0 font-mono text-[10px] text-app-muted">
+                    <span className="shrink-0 font-mono text-[10px] text-app-muted tabular-nums">
                       #{index + 1}
                     </span>
                     <span

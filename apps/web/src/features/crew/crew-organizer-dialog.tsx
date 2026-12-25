@@ -780,7 +780,7 @@ export function CrewOrganizerDialog({
 
   const dialogFooter = isDiagnosing ? (
     <div
-      className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-3"
+      className="flex w-full flex-wrap items-center justify-between gap-2"
       data-testid="crew-analyzing-footer"
     >
       <Button
@@ -805,7 +805,7 @@ export function CrewOrganizerDialog({
     </div>
   ) : isPreviewMode ? (
     <div
-      className="flex w-full flex-col gap-2.5 border-t border-border/80 pt-3 sm:flex-row sm:items-center sm:justify-between"
+      className="flex w-full flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between"
       data-testid="crew-preview-footer"
     >
       <div className="min-w-0 flex-1 space-y-0.5">

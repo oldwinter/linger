@@ -81,7 +81,7 @@ export function BatchResults({
         </Button>
       </div>
       <div className="grid gap-2">
-        <p role="status" className="text-sm font-medium">
+        <p role="status" className="text-sm font-medium tabular-nums">
           {progress}
         </p>
         <progress

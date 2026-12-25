@@ -479,7 +479,7 @@ export function EvolutionGenesisStrip({
                           <circle
                             cx={tick.x + 6}
                             cy="32"
-                            fill="#34D399"
+                            fill="var(--app-status-success-text)"
                             r="2.4"
                             stroke="var(--app-surface)"
                             strokeWidth="0.9"
@@ -537,7 +537,7 @@ export function EvolutionGenesisStrip({
                           r="5.5"
                           stroke={
                             isVideoUpdateRequired
-                              ? "#F59E0B"
+                              ? "var(--app-status-warning-text)"
                               : "var(--app-muted)"
                           }
                           strokeDasharray="2 2"
@@ -889,11 +889,11 @@ function SpineVideoPreviewPopover({
               className="size-1.5 shrink-0 rounded-full"
               style={{
                 backgroundColor: isUpdateRequired
-                  ? "#F59E0B"
+                  ? "var(--app-status-warning-text)"
                   : !isReady
                     ? "var(--app-muted)"
                     : cached
-                      ? "#34D399"
+                      ? "var(--app-status-success-text)"
                       : entry.accentHex,
               }}
             />
