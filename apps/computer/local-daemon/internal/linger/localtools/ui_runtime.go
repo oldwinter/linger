@@ -147,21 +147,27 @@ type uiExecution struct {
 	noActionStreak   int
 	lastNoActionHash string
 	// Lazy first-call OS-scoped playbook state (reset by ui_reset).
-	guideInjected        bool
-	injectedAppHints     map[string]bool
-	lastAppHintKey       string
-	pendingAppHints      []string
-	appHintPIDLookup     func(context.Context, int) (string, string, bool)
-	features             computerconfig.UIFeatures
-	saveReceipts         saveReceiptTracker
-	ledger               uiStateLedger
-	pauseGate            *pauseGate
-	lastPauseRev         uint64
-	humanTakeover        *uiruntime.HumanTakeoverController
-	humanTakeoverOp      *operation
-	lastHumanTakeoverRev uint64
-	onPauseResumed       func()
-	progressPublisher    *progressScreenshotPublisher
+	guideInjected             bool
+	injectedAppHints          map[string]bool
+	lastAppHintKey            string
+	pendingAppHints           []string
+	appHintPIDLookup          func(context.Context, int) (string, string, bool)
+	manager                   *Manager
+	takeoverHintsWorkspaceDir string
+	injectedTakeoverHints     map[string]bool
+	lastTakeoverHintBundle    string
+	lastTakeoverHintWindow    string
+	pendingTakeoverHints      []string
+	features                  computerconfig.UIFeatures
+	saveReceipts              saveReceiptTracker
+	ledger                    uiStateLedger
+	pauseGate                 *pauseGate
+	lastPauseRev              uint64
+	humanTakeover             *uiruntime.HumanTakeoverController
+	humanTakeoverOp           *operation
+	lastHumanTakeoverRev      uint64
+	onPauseResumed            func()
+	progressPublisher         *progressScreenshotPublisher
 	// goos overrides runtime.GOOS in tests.
 	goos string
 }
@@ -178,7 +184,14 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), humanTakeover: m.humanTakeover, progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
+	wsDir := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
+		OperationID:  strings.TrimSpace(identity.OperationID),
+		RoomID:       strings.TrimSpace(spec.ScopeID),
+		RunRef:       strings.TrimSpace(spec.ExecutionRunRef),
+		AgentID:      strings.TrimSpace(spec.AgentID),
+		WorkspaceDir: strings.TrimSpace(spec.ContextWorkspaceDir()),
+	})
+	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), manager: m, takeoverHintsWorkspaceDir: wsDir, humanTakeover: m.humanTakeover, progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
 	if op := m.operationForIdentity(identity); op != nil {
 		u.humanTakeoverOp = op
 		u.phoneBrowser = m.takeover != nil && op.userChrome == nil && !op.live && op.spec.ExecutionRunRef != ""
@@ -218,10 +231,11 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		Features:         flags,
 		HumanTakeover:    m.humanTakeover,
 		Operation: uiruntime.HumanTakeoverOperation{
-			OperationID: strings.TrimSpace(identity.OperationID),
-			RoomID:      strings.TrimSpace(spec.ScopeID),
-			RunRef:      strings.TrimSpace(spec.ExecutionRunRef),
-			AgentID:     strings.TrimSpace(spec.AgentID),
+			OperationID:  strings.TrimSpace(identity.OperationID),
+			RoomID:       strings.TrimSpace(spec.ScopeID),
+			RunRef:       strings.TrimSpace(spec.ExecutionRunRef),
+			AgentID:      strings.TrimSpace(spec.AgentID),
+			WorkspaceDir: wsDir,
 		},
 		Dispatch: u.dispatch,
 		ValidateHumanSession: func(ctx context.Context, session uiruntime.HumanSession) bool {
@@ -519,33 +533,6 @@ func (u *uiExecution) playbook() string {
 	return buildUIPlaybookForSession(u.targetOS(), hasBrowser, hasComputer, u.phoneBrowser)
 }
 
-func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.RawMessage) {
-	if !u.features.AppHints {
-		return
-	}
-	resolver := u.appHintPIDLookup
-	if resolver == nil {
-		resolver = pidAppIdentity
-	}
-	canonicalID := extractCanonicalAppID(ctx, u.targetOS(), callArgs, result, resolver)
-	if canonicalID == "" {
-		return
-	}
-	key, hint, ok := lookupAppHint(u.targetOS(), canonicalID)
-	if !ok {
-		return
-	}
-	u.lastAppHintKey = key
-	if u.injectedAppHints == nil {
-		u.injectedAppHints = map[string]bool{}
-	}
-	if u.injectedAppHints[key] {
-		return
-	}
-	u.injectedAppHints[key] = true
-	u.pendingAppHints = append(u.pendingAppHints, hint)
-}
-
 func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 	if !u.set.ToolReviewerReady() {
 		return nil, fmt.Errorf("UI action reviewer is not ready for this Operation: %w", errNotSent)
@@ -572,6 +559,10 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		u.injectedAppHints = nil
 		u.lastAppHintKey = ""
 		u.pendingAppHints = nil
+		u.injectedTakeoverHints = nil
+		u.lastTakeoverHintBundle = ""
+		u.lastTakeoverHintWindow = ""
+		u.pendingTakeoverHints = nil
 		u.saveReceipts.Reset()
 		u.ledger.Reset()
 		u.pendingInvalidateAllWindows = false
@@ -624,6 +615,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	defer stop()
 	u.receipts = nil
 	u.pendingAppHints = nil
+	u.pendingTakeoverHints = nil
 	u.helpCalled = false
 	u.driverFailed = false
 	u.lastDriverCallID = 0
@@ -695,6 +687,9 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	}
 	if u.features.AppHints && len(u.pendingAppHints) > 0 {
 		summary["app_hint"] = strings.Join(u.pendingAppHints, "\n")
+	}
+	if len(u.pendingTakeoverHints) > 0 {
+		summary["cua_takeover_hints"] = strings.Join(u.pendingTakeoverHints, "\n")
 	}
 	if len(u.unknown) > 0 {
 		summary["unknown_actions"] = u.unknown
@@ -2839,11 +2834,15 @@ func (u *uiExecution) helpWithArgs(ctx context.Context, topic string, rawArgs js
 		// Reset injected hints so reloading the guide after compaction/masking
 		// re-emits the active canonical app hint once.
 		u.injectedAppHints = nil
+		u.injectedTakeoverHints = nil
 		if u.features.AppHints && u.lastAppHintKey != "" {
 			if hint, ok := lookupAppHintByKey(u.targetOS(), u.lastAppHintKey); ok {
 				resp["app_hint"] = hint
 				u.injectedAppHints = map[string]bool{u.lastAppHintKey: true}
 			}
+		}
+		if hints := u.reloadTakeoverWorkspaceHintsAfterGuide(); hints != "" {
+			resp["cua_takeover_hints"] = hints
 		}
 		return json.Marshal(resp)
 	}

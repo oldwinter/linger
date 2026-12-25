@@ -62,6 +62,14 @@ type Options struct {
 	// HumanTakeoverMonitor optionally overrides the platform physical input
 	// monitor (used by tests to inject deterministic or no-op monitors).
 	HumanTakeoverMonitor uiruntime.InputMonitor
+	// HumanTakeoverBoundarySnapshotter optionally overrides read-only boundary
+	// AX snapshot capture for takeover demonstration capsules.
+	HumanTakeoverBoundarySnapshotter func(ctx context.Context, op uiruntime.HumanTakeoverOperation) (uiruntime.TakeoverBoundarySnapshot, error)
+	// HumanTakeoverCapsuleSummarizer optionally supplies a local background
+	// small-model summarizer for privacy-cleared AX diffs.
+	HumanTakeoverCapsuleSummarizer func(ctx context.Context, req uiruntime.TakeoverSummaryRequest) (string, error)
+	// HumanTakeoverPrivacyExclusions seeds #1952 Privacy Shield exclusions.
+	HumanTakeoverPrivacyExclusions []uiruntime.PrivacyExclusionRule
 }
 
 // defaultHumanTakeoverMonitorFn is nil in production binaries (using the real
@@ -193,6 +201,8 @@ type Manager struct {
 	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
 	humanTakeover      *uiruntime.HumanTakeoverController
 	humanTakeoverUnsub func()
+	takeoverBoundaryMu sync.Mutex
+	takeoverBoundaries map[string]uiruntime.TakeoverBoundarySnapshot
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.
@@ -232,6 +242,10 @@ func New(options Options) (*Manager, error) {
 		Monitor:             htMonitor,
 		OnStopControl:       m.handleHumanTakeoverStop,
 		OnStopControlTarget: m.handleHumanTakeoverStopTarget,
+		BoundarySnapshotter: m.captureTakeoverBoundarySnapshot,
+		CapsuleSummarizer:   options.HumanTakeoverCapsuleSummarizer,
+		PrivacyExclusions:   options.HumanTakeoverPrivacyExclusions,
+		WorkspaceResolver:   m.resolveTakeoverHintsWorkspaceDir,
 	})
 	initSucceeded := false
 	defer func() {
@@ -629,10 +643,11 @@ func (op *operation) ensureHumanTakeoverActive() string {
 			opID = strings.TrimSpace(op.label)
 		}
 		meta := uiruntime.HumanTakeoverOperation{
-			OperationID: opID,
-			RoomID:      strings.TrimSpace(op.spec.ScopeID),
-			RunRef:      strings.TrimSpace(op.spec.ExecutionRunRef),
-			AgentID:     strings.TrimSpace(op.spec.AgentID),
+			OperationID:  opID,
+			RoomID:       strings.TrimSpace(op.spec.ScopeID),
+			RunRef:       strings.TrimSpace(op.spec.ExecutionRunRef),
+			AgentID:      strings.TrimSpace(op.spec.AgentID),
+			WorkspaceDir: strings.TrimSpace(op.spec.ContextWorkspaceDir()),
 		}
 		op.mu.Unlock()
 

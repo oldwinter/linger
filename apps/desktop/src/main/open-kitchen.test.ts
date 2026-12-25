@@ -1171,4 +1171,136 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       cleanup();
     }
   });
+
+  it("normalizes pending takeover hint capsules fail-closed and forwards hint actions over IPC", async () => {
+    const cleanSnap = normalizeOpenKitchenSnapshot({
+      available: true,
+      updated_at: "2026-12-25T14:00:00Z",
+      sessions: [],
+      human_takeover: {
+        status: "monitoring",
+        paused: false,
+        manual_hold: false,
+        remaining_ms: 0,
+        resume_delay_ms: 3000,
+        active_operations: 1,
+        updated_at: "2026-12-25T14:00:00Z",
+        pending_capsule: {
+          capsule_id: "cap-1",
+          pause_id: "pause-1",
+          room_id: "room-bi",
+          app_bundle_id: "com.acme.bi",
+          app_name: "BI Studio",
+          window_title_pattern: "Quarterly*",
+          summary: "In BI Studio: opened Last Month",
+          sensitive_skipped: false,
+        },
+        last_capsule_outcome: {
+          pause_id: "pause-1",
+          room_id: "room-bi",
+          sensitive_skipped: false,
+          has_capsule: true,
+        },
+      },
+    });
+    expect(cleanSnap.humanTakeover?.pendingCapsule).toMatchObject({
+      capsuleId: "cap-1",
+      roomId: "room-bi",
+      appBundleId: "com.acme.bi",
+      summary: "In BI Studio: opened Last Month",
+      sensitiveSkipped: false,
+    });
+
+    // Fail-closed: if daemon marks sensitive_skipped=true, pendingCapsule is dropped.
+    const sensitiveSnap = normalizeOpenKitchenSnapshot({
+      available: true,
+      updated_at: "2026-12-25T14:00:00Z",
+      sessions: [],
+      human_takeover: {
+        status: "monitoring",
+        paused: false,
+        manual_hold: false,
+        remaining_ms: 0,
+        resume_delay_ms: 3000,
+        active_operations: 1,
+        updated_at: "2026-12-25T14:00:00Z",
+        pending_capsule: {
+          capsule_id: "cap-secret",
+          summary: "Should never pass",
+          sensitive_skipped: true,
+        },
+        last_capsule_outcome: {
+          pause_id: "pause-2",
+          room_id: "room-sec",
+          sensitive_skipped: true,
+          has_capsule: false,
+        },
+      },
+    });
+    expect(sensitiveSnap.humanTakeover?.pendingCapsule).toBeUndefined();
+    expect(
+      sensitiveSnap.humanTakeover?.lastCapsuleOutcome?.sensitiveSkipped,
+    ).toBe(true);
+
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (method, reqPath, body) => {
+        calls.push({ method, path: reqPath, body });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              hint: {
+                id: "hint-1",
+                app_bundle_id: "com.acme.bi",
+                window_title_pattern: "Quarterly*",
+                concise_hint: "In BI Studio: opened Last Month",
+                created_at: "2026-12-25T14:00:00Z",
+                last_used_at: "2026-12-25T14:00:00Z",
+                use_count: 1,
+              },
+              snapshot: {
+                available: true,
+                updated_at: "2026-12-25T14:00:01Z",
+                sessions: [],
+              },
+            },
+          },
+        };
+      },
+    });
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const cleanup = registerOpenKitchenIpcHandlers(
+      (channel, handler) => handlers.set(channel, handler),
+      () => true,
+      rejectForbiddenKeys,
+      bridge,
+    );
+    try {
+      const sendInput = handlers.get(IPC.openKitchenSendInput);
+      expect(sendInput).toBeDefined();
+      const res = (await sendInput!({
+        sessionId: "cua:human-takeover",
+        input: {
+          type: "human_takeover_hint_action",
+          action: "remember",
+          capsuleId: "cap-1",
+          roomId: "room-bi",
+        },
+      })) as { ok: boolean; hint?: { id: string } };
+      expect(res.ok).toBe(true);
+      expect(res.hint?.id).toBe("hint-1");
+      expect(calls).toEqual([
+        {
+          method: "POST",
+          path: "/open-kitchen/human-takeover/hints/remember",
+          body: { capsule_id: "cap-1", room_id: "room-bi" },
+        },
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
 });

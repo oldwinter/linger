@@ -1,0 +1,174 @@
+package localtools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
+)
+
+func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	var calls atomic.Int32
+	m, err := New(Options{
+		StateDirectory:       stateDir,
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+		HumanTakeoverBoundarySnapshotter: func(_ context.Context, _ uiruntime.HumanTakeoverOperation) (uiruntime.TakeoverBoundarySnapshot, error) {
+			if calls.Add(1) == 1 {
+				return uiruntime.TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Quarterly Report",
+					Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+				}, nil
+			}
+			return uiruntime.TakeoverBoundarySnapshot{
+				AppBundleID: "com.acme.bi",
+				AppName:     "BI Studio",
+				WindowTitle: "Quarterly Report",
+				Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Last Month", State: "selected"}},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Manager New failed: %v", err)
+	}
+	defer m.Close()
+
+	ht := m.HumanTakeover()
+	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID:  "op-http-1",
+		RoomID:       "room-1",
+		AgentID:      "agent-1",
+		WorkspaceDir: wsDir,
+	})
+	defer release()
+
+	ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindKeyboard})
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatalf("WaitCapsuleIdle after pause: %v", err)
+	}
+	ht.ResumeNow()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatalf("WaitCapsuleIdle after resume: %v", err)
+	}
+
+	snap := ht.Snapshot()
+	if snap.PendingCapsule == nil {
+		t.Fatalf("expected pending capsule after non-sensitive resume")
+	}
+	capsuleID := snap.PendingCapsule.CapsuleID
+
+	// Zero silent writes before explicit remember POST.
+	hintsFile := filepath.Join(wsDir, uiruntime.CUAHintsFileName)
+	if _, err := os.Stat(hintsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected no hints file before remember, err=%v", err)
+	}
+
+	handler := m.OpenKitchenHTTPHandler()
+
+	// Explicit POST /open-kitchen/human-takeover/hints/remember.
+	remBody, _ := json.Marshal(map[string]any{
+		"capsule_id": capsuleID,
+		"room_id":    "room-1",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/remember", bytes.NewReader(remBody))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on remember, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var remEnv struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Hint uiruntime.CUAHintEntry `json:"hint"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &remEnv); err != nil || !remEnv.OK || remEnv.Data.Hint.ID == "" {
+		t.Fatalf("unexpected remember response: %s", rec.Body.String())
+	}
+
+	// GET /open-kitchen/human-takeover/hints lists the persisted entry.
+	listReq := httptest.NewRequest(http.MethodGet, "/open-kitchen/human-takeover/hints?agent_id=agent-1&workspace_dir="+url.QueryEscape(wsDir), nil)
+	listRec := httptest.NewRecorder()
+	handler.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on list, got %d: %s", listRec.Code, listRec.Body.String())
+	}
+	if !strings.Contains(listRec.Body.String(), remEnv.Data.Hint.ID) {
+		t.Fatalf("expected saved hint in list response: %s", listRec.Body.String())
+	}
+
+	// Verify uiExecution window-entry recall injects prompt-isolated hints once per window.
+	u := &uiExecution{
+		manager:                   m,
+		humanTakeover:             ht,
+		takeoverHintsWorkspaceDir: wsDir,
+		goos:                      "darwin",
+	}
+	callArgs := json.RawMessage(`{"bundle_id":"com.acme.bi","window_title":"Quarterly Report"}`)
+	obsResult := json.RawMessage(`{"text":"Window \"Quarterly Report\"\n[1] AXButton \"Gear\""}`)
+	u.observeAppHint(context.Background(), callArgs, obsResult)
+	if len(u.pendingTakeoverHints) != 1 {
+		t.Fatalf("expected 1 recalled takeover hint block on window entry, got %d", len(u.pendingTakeoverHints))
+	}
+	if !strings.Contains(u.pendingTakeoverHints[0], "historical_reference_not_hard_instruction") {
+		t.Fatalf("expected prompt isolation wrapper, got: %s", u.pendingTakeoverHints[0])
+	}
+	// Second observation of the exact same window is deduplicated.
+	u.pendingTakeoverHints = nil
+	u.observeAppHint(context.Background(), callArgs, obsResult)
+	if len(u.pendingTakeoverHints) != 0 {
+		t.Fatalf("expected duplicate window recall to be suppressed, got %d", len(u.pendingTakeoverHints))
+	}
+
+	// Sync #1952 privacy shield exclusions via HTTP PUT and verify recall stops immediately.
+	privBody := []byte(`{"exclusions":[{"id":"p1","pattern":"com.acme.bi","policy":"block_all"}]}`)
+	privReq := httptest.NewRequest(http.MethodPut, "/open-kitchen/human-takeover/privacy-exclusions", bytes.NewReader(privBody))
+	privRec := httptest.NewRecorder()
+	handler.ServeHTTP(privRec, privReq)
+	if privRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on privacy-exclusions PUT, got %d: %s", privRec.Code, privRec.Body.String())
+	}
+	u.injectedTakeoverHints = nil
+	u.observeAppHint(context.Background(), callArgs, obsResult)
+	if len(u.pendingTakeoverHints) != 0 {
+		t.Fatalf("expected 0 hints recalled after Privacy Shield exclusion, got %d", len(u.pendingTakeoverHints))
+	}
+
+	// Explicit DELETE via POST /open-kitchen/human-takeover/hints/delete removes the hint.
+	delBody, _ := json.Marshal(map[string]any{
+		"hint_id":       remEnv.Data.Hint.ID,
+		"workspace_dir": wsDir,
+	})
+	delReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/delete", bytes.NewReader(delBody))
+	delRec := httptest.NewRecorder()
+	handler.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on delete, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	remaining, err := uiruntime.NewCUAHintsStore(wsDir).List()
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining hints after delete, got %d (err=%v)", len(remaining), err)
+	}
+}
+
+type noopTakeoverMonitor struct{}
+
+func (noopTakeoverMonitor) Start(func(uiruntime.InputSignal)) (bool, error) { return true, nil }
+func (noopTakeoverMonitor) Stop()                                           {}

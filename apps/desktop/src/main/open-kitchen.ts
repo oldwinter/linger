@@ -1,6 +1,8 @@
 import http from "node:http";
 
 import type {
+  CuaHumanTakeoverCapsuleOutcome,
+  CuaHumanTakeoverHintCapsule,
   CuaHumanTakeoverInputKind,
   CuaHumanTakeoverListenerHealth,
   CuaHumanTakeoverPreferences,
@@ -8,6 +10,7 @@ import type {
   CuaHumanTakeoverRoomState,
   CuaHumanTakeoverState,
   CuaHumanTakeoverStatus,
+  CuaTakeoverHintEntry,
   OpenKitchenActionResult,
   OpenKitchenBlocker,
   OpenKitchenBlockerKind,
@@ -245,6 +248,81 @@ function asStringRecord(value: unknown): Record<string, string> | undefined {
   return count > 0 ? out : undefined;
 }
 
+function normalizeHumanTakeoverHintCapsule(
+  value: unknown,
+): CuaHumanTakeoverHintCapsule | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const sensitiveSkipped = Boolean(obj.sensitive_skipped);
+  if (sensitiveSkipped) {
+    // Fail-closed: never forward any metadata when sensitive_skipped is true.
+    return undefined;
+  }
+  const capsuleId = asString(obj.capsule_id);
+  const summary = asString(obj.summary);
+  if (!capsuleId || !summary) return undefined;
+  const pauseId = asString(obj.pause_id);
+  const roomId = asString(obj.room_id);
+  const agentId = asString(obj.agent_id);
+  const appBundleId = asString(obj.app_bundle_id);
+  const appName = asString(obj.app_name);
+  const windowTitlePattern = asString(obj.window_title_pattern);
+  const createdAt = asString(obj.created_at);
+  const expiresAt = asString(obj.expires_at);
+  return {
+    capsuleId,
+    ...(pauseId ? { pauseId } : {}),
+    ...(roomId ? { roomId } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(appBundleId ? { appBundleId } : {}),
+    ...(appName ? { appName } : {}),
+    ...(windowTitlePattern ? { windowTitlePattern } : {}),
+    summary,
+    sensitiveSkipped: false,
+    ...(createdAt ? { createdAt } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+  };
+}
+
+function normalizeHumanTakeoverCapsuleOutcome(
+  value: unknown,
+): CuaHumanTakeoverCapsuleOutcome | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const pauseId = asString(obj.pause_id);
+  const roomId = asString(obj.room_id);
+  const updatedAt = asString(obj.updated_at);
+  return {
+    ...(pauseId ? { pauseId } : {}),
+    ...(roomId ? { roomId } : {}),
+    sensitiveSkipped: Boolean(obj.sensitive_skipped),
+    hasCapsule: Boolean(obj.has_capsule),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function normalizeTakeoverHintEntry(
+  value: unknown,
+): CuaTakeoverHintEntry | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const id = asString(obj.id);
+  const appBundleId = asString(obj.app_bundle_id);
+  const conciseHint = asString(obj.concise_hint);
+  if (!id || !appBundleId || !conciseHint) return undefined;
+  const appName = asString(obj.app_name);
+  return {
+    id,
+    appBundleId,
+    ...(appName ? { appName } : {}),
+    windowTitlePattern: asString(obj.window_title_pattern) ?? "",
+    conciseHint,
+    createdAt: asString(obj.created_at) ?? "",
+    lastUsedAt: asString(obj.last_used_at) ?? "",
+    useCount: Math.max(0, Math.floor(asNumber(obj.use_count) ?? 0)),
+  };
+}
+
 function normalizeHumanTakeoverRoomStates(
   value: unknown,
 ): Record<string, CuaHumanTakeoverRoomState> | undefined {
@@ -272,6 +350,12 @@ function normalizeHumanTakeoverRoomStates(
         : undefined;
     const pauseId = asString(entry.pause_id);
     const faultStopToken = asString(entry.fault_stop_token);
+    const pendingCapsule = normalizeHumanTakeoverHintCapsule(
+      entry.pending_capsule,
+    );
+    const lastCapsuleOutcome = normalizeHumanTakeoverCapsuleOutcome(
+      entry.last_capsule_outcome,
+    );
     out[roomId] = {
       status,
       paused: Boolean(entry.paused),
@@ -284,6 +368,8 @@ function normalizeHumanTakeoverRoomStates(
         0,
         Math.floor(asNumber(entry.active_operations) ?? 0),
       ),
+      ...(pendingCapsule ? { pendingCapsule } : {}),
+      ...(lastCapsuleOutcome ? { lastCapsuleOutcome } : {}),
     };
     count += 1;
   }
@@ -325,6 +411,10 @@ function normalizeHumanTakeoverState(
   const activeOperationIds = asStringArray(obj.active_operation_ids);
   const monitorGeneration = asNumber(obj.monitor_generation);
   const listenerDegradedReason = asString(obj.listener_degraded_reason);
+  const pendingCapsule = normalizeHumanTakeoverHintCapsule(obj.pending_capsule);
+  const lastCapsuleOutcome = normalizeHumanTakeoverCapsuleOutcome(
+    obj.last_capsule_outcome,
+  );
   const pausedAt = asString(obj.paused_at);
   return {
     ...(daemonInstanceId ? { daemonInstanceId } : {}),
@@ -354,6 +444,8 @@ function normalizeHumanTakeoverState(
     ...(listenerHealth ? { listenerHealth } : {}),
     ...(obj.listener_degraded ? { listenerDegraded: true } : {}),
     ...(listenerDegradedReason ? { listenerDegradedReason } : {}),
+    ...(pendingCapsule ? { pendingCapsule } : {}),
+    ...(lastCapsuleOutcome ? { lastCapsuleOutcome } : {}),
     ...(pausedAt ? { pausedAt } : {}),
     updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
   };
@@ -769,10 +861,94 @@ export class OpenKitchenBridge {
     }
   }
 
+  async #requestHumanTakeoverHints(
+    method: "GET" | "POST",
+    subpath: string,
+    payload?: Record<string, unknown>,
+  ): Promise<OpenKitchenActionResult> {
+    const reqEpoch = this.#connectionEpoch;
+    const reqAppliedVersion = this.#appliedVersion;
+    const enrichment = this.#syncEnrichment();
+    try {
+      const res = await this.#options.requestDaemon(
+        method,
+        `/open-kitchen/human-takeover/${subpath}`,
+        payload,
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const dataObj = asRecord(env.data);
+        const rawSnapshot = dataObj?.snapshot;
+        const snapshot = rawSnapshot
+          ? normalizeOpenKitchenSnapshot(rawSnapshot, enrichment)
+          : undefined;
+        const accepted =
+          snapshot !== undefined &&
+          this.#acceptSnapshotOrder(snapshot, {
+            reqEpoch,
+            reqAppliedVersion,
+            source: "mutation",
+          });
+        const hint = normalizeTakeoverHintEntry(dataObj?.hint);
+        const rawHints = Array.isArray(dataObj?.hints)
+          ? dataObj.hints
+          : undefined;
+        const hints = rawHints
+          ? rawHints
+              .map(normalizeTakeoverHintEntry)
+              .filter((v): v is CuaTakeoverHintEntry => v !== undefined)
+          : undefined;
+        return {
+          ok: true,
+          ...(accepted ? { snapshot } : {}),
+          ...(hint ? { hint } : {}),
+          ...(hints ? { hints } : {}),
+        };
+      }
+      const err = extractError(res);
+      return {
+        ok: false,
+        code: err.code,
+        error: err.message,
+      };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
   sendTakeoverInput(
     sessionId: string,
     input: OpenKitchenTakeoverInput,
   ): Promise<OpenKitchenActionResult> {
+    if (input.type === "human_takeover_hint_action") {
+      if (input.action === "list") {
+        const qs = input.agentId
+          ? `?agent_id=${encodeURIComponent(input.agentId)}`
+          : "";
+        return this.#requestHumanTakeoverHints("GET", `hints${qs}`);
+      }
+      if (input.action === "remember") {
+        return this.#requestHumanTakeoverHints("POST", "hints/remember", {
+          ...(input.capsuleId ? { capsule_id: input.capsuleId } : {}),
+          ...(input.roomId ? { room_id: input.roomId } : {}),
+        });
+      }
+      if (input.action === "dismiss") {
+        return this.#requestHumanTakeoverHints("POST", "hints/dismiss", {
+          ...(input.capsuleId ? { capsule_id: input.capsuleId } : {}),
+          ...(input.roomId ? { room_id: input.roomId } : {}),
+        });
+      }
+      return this.#requestHumanTakeoverHints("POST", "hints/delete", {
+        ...(input.hintId ? { hint_id: input.hintId } : {}),
+        ...(input.action === "clear_all" ? { clear_all: true } : {}),
+        ...(input.agentId ? { agent_id: input.agentId } : {}),
+      });
+    }
     if (input.type === "human_takeover_prefs") {
       const wire: Record<string, unknown> = {};
       if (input.enabled !== undefined) wire.enabled = input.enabled;

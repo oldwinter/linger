@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -89,10 +87,11 @@ var AllowedResumeDelaySeconds = []int{0, 2, 3, 5, 10}
 // HumanTakeoverOperation identifies one active Computer Use operation owned by
 // a specific room and execution run.
 type HumanTakeoverOperation struct {
-	OperationID string
-	RoomID      string
-	RunRef      string
-	AgentID     string
+	OperationID  string
+	RoomID       string
+	RunRef       string
+	AgentID      string
+	WorkspaceDir string
 }
 
 // HumanTakeoverLeaseRef uniquely identifies one acquired Computer Use lease.
@@ -121,137 +120,6 @@ type HumanTakeoverStopEvent struct {
 	RoomID       string
 	OperationIDs []string
 	Leases       []HumanTakeoverLeaseRef
-}
-
-// HumanTakeoverPrefs holds the user's local-only auto-pause configuration.
-type HumanTakeoverPrefs struct {
-	Enabled            bool `json:"enabled"`
-	ResumeDelaySeconds int  `json:"resume_delay_seconds"`
-}
-
-// DefaultHumanTakeoverPrefs returns the default configuration (auto-pause ON,
-// 3-second hands-off auto-resume).
-func DefaultHumanTakeoverPrefs() HumanTakeoverPrefs {
-	return HumanTakeoverPrefs{
-		Enabled:            true,
-		ResumeDelaySeconds: DefaultHumanTakeoverResumeDelaySec,
-	}
-}
-
-// IsValidResumeDelaySeconds reports whether seconds is one of the allowed
-// presets (0 = manual only, 2, 3, 5, 10).
-func IsValidResumeDelaySeconds(seconds int) bool {
-	return slices.Contains(AllowedResumeDelaySeconds, seconds)
-}
-
-// NormalizeHumanTakeoverPrefs clamps invalid delay values back to the default.
-func NormalizeHumanTakeoverPrefs(p HumanTakeoverPrefs) HumanTakeoverPrefs {
-	if !IsValidResumeDelaySeconds(p.ResumeDelaySeconds) {
-		p.ResumeDelaySeconds = DefaultHumanTakeoverResumeDelaySec
-	}
-	return p
-}
-
-// HumanTakeoverPrefsPatch describes a partial update to HumanTakeoverPrefs.
-type HumanTakeoverPrefsPatch struct {
-	Enabled            *bool `json:"enabled,omitempty"`
-	ResumeDelaySeconds *int  `json:"resume_delay_seconds,omitempty"`
-}
-
-// HumanTakeoverPrefsStore persists HumanTakeoverPrefs atomically on local disk
-// with 0600 permissions and zero network calls.
-type HumanTakeoverPrefsStore struct {
-	path string
-	mu   sync.Mutex
-}
-
-// NewHumanTakeoverPrefsStore creates a local JSON preference store at path.
-func NewHumanTakeoverPrefsStore(path string) *HumanTakeoverPrefsStore {
-	return &HumanTakeoverPrefsStore{path: path}
-}
-
-// Load reads persisted preferences from disk, returning defaults when the file
-// is missing or corrupted.
-func (s *HumanTakeoverPrefsStore) Load() HumanTakeoverPrefs {
-	if s == nil || s.path == "" {
-		return DefaultHumanTakeoverPrefs()
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	raw, err := os.ReadFile(s.path)
-	if err != nil {
-		return DefaultHumanTakeoverPrefs()
-	}
-	var disk struct {
-		Version            int   `json:"version"`
-		Enabled            *bool `json:"enabled"`
-		ResumeDelaySeconds *int  `json:"resume_delay_seconds"`
-	}
-	if json.Unmarshal(raw, &disk) != nil {
-		return DefaultHumanTakeoverPrefs()
-	}
-	prefs := DefaultHumanTakeoverPrefs()
-	if disk.Enabled != nil {
-		prefs.Enabled = *disk.Enabled
-	}
-	if disk.ResumeDelaySeconds != nil {
-		prefs.ResumeDelaySeconds = *disk.ResumeDelaySeconds
-	}
-	return NormalizeHumanTakeoverPrefs(prefs)
-}
-
-// Save writes preferences atomically to disk with 0600 permissions.
-func (s *HumanTakeoverPrefsStore) Save(prefs HumanTakeoverPrefs) error {
-	if s == nil || s.path == "" {
-		return nil
-	}
-	prefs = NormalizeHumanTakeoverPrefs(prefs)
-	payload, err := json.MarshalIndent(map[string]any{
-		"version":              1,
-		"enabled":              prefs.Enabled,
-		"resume_delay_seconds": prefs.ResumeDelaySeconds,
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	payload = append(payload, '\n')
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), "cua-takeover-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }
 
 // MonotonicTimer abstracts a stoppable monotonic timer for deterministic tests.
@@ -303,18 +171,20 @@ func (c *realMonoClock) NewTimer(d time.Duration) MonotonicTimer {
 // HumanTakeoverRoomState describes one room's independent human-takeover state
 // so manual hold in room A and countdown in room B never bleed across rooms.
 type HumanTakeoverRoomState struct {
-	Status           HumanTakeoverStatus `json:"status"`
-	Paused           bool                `json:"paused"`
-	ManualHold       bool                `json:"manual_hold"`
-	PauseID          string              `json:"pause_id,omitempty"`
-	FaultStopToken   string              `json:"fault_stop_token,omitempty"`
-	RemainingMs      int64               `json:"remaining_ms"`
-	LastInputKind    InputKind           `json:"last_input_kind,omitempty"`
-	ActiveOperations int                 `json:"active_operations"`
+	Status             HumanTakeoverStatus     `json:"status"`
+	Paused             bool                    `json:"paused"`
+	ManualHold         bool                    `json:"manual_hold"`
+	PauseID            string                  `json:"pause_id,omitempty"`
+	FaultStopToken     string                  `json:"fault_stop_token,omitempty"`
+	RemainingMs        int64                   `json:"remaining_ms"`
+	LastInputKind      InputKind               `json:"last_input_kind,omitempty"`
+	ActiveOperations   int                     `json:"active_operations"`
+	PendingCapsule     *TakeoverHintCapsule    `json:"pending_capsule,omitempty"`
+	LastCapsuleOutcome *TakeoverCapsuleOutcome `json:"last_capsule_outcome,omitempty"`
 }
 
 // HumanTakeoverSnapshot is the UI-safe state published over SSE and HTTP.
-// It contains zero keystroke content, coordinates, or window titles.
+// It contains zero keystroke content, coordinates, or raw sensitive window text.
 type HumanTakeoverSnapshot struct {
 	DaemonInstanceID       string                            `json:"daemon_instance_id,omitempty"`
 	StateSeq               uint64                            `json:"state_seq"`
@@ -336,22 +206,30 @@ type HumanTakeoverSnapshot struct {
 	ListenerHealth         MonitorHealth                     `json:"listener_health,omitempty"`
 	ListenerDegraded       bool                              `json:"listener_degraded,omitempty"`
 	ListenerDegradedReason string                            `json:"listener_degraded_reason,omitempty"`
+	PendingCapsule         *TakeoverHintCapsule              `json:"pending_capsule,omitempty"`
+	LastCapsuleOutcome     *TakeoverCapsuleOutcome           `json:"last_capsule_outcome,omitempty"`
 	PausedAt               string                            `json:"paused_at,omitempty"`
 	UpdatedAt              string                            `json:"updated_at"`
 }
 
 // HumanTakeoverOptions configures a HumanTakeoverController.
 type HumanTakeoverOptions struct {
-	DaemonInstanceID      string
-	Store                 *HumanTakeoverPrefsStore
-	Monitor               InputMonitor
-	Clock                 MonotonicClock
-	PointerJitterPx       float64
-	CountdownTickInterval time.Duration
-	MonitorRestartBackoff []time.Duration
-	MonitorStableDuration time.Duration
-	OnStopControl         func()
-	OnStopControlTarget   func(HumanTakeoverStopEvent)
+	DaemonInstanceID          string
+	Store                     *HumanTakeoverPrefsStore
+	Monitor                   InputMonitor
+	Clock                     MonotonicClock
+	PointerJitterPx           float64
+	CountdownTickInterval     time.Duration
+	MonitorRestartBackoff     []time.Duration
+	MonitorStableDuration     time.Duration
+	OnStopControl             func()
+	OnStopControlTarget       func(HumanTakeoverStopEvent)
+	BoundarySnapshotter       func(ctx context.Context, op HumanTakeoverOperation) (TakeoverBoundarySnapshot, error)
+	CapsuleSummarizer         func(ctx context.Context, req TakeoverSummaryRequest) (string, error)
+	PrivacyExclusions         []PrivacyExclusionRule
+	PrivacyExclusionsProvider func() []PrivacyExclusionRule
+	WorkspaceResolver         func(op HumanTakeoverOperation) string
+	CapsuleTTL                time.Duration
 }
 
 type activeOpLease struct {
@@ -382,17 +260,25 @@ func (l *activeOpLease) isPaused() bool {
 // persistent per-operation/per-target fresh-observation enforcement, and
 // explicit user ResumeNow / KeepControl / StopControl actions.
 type HumanTakeoverController struct {
-	daemonInstanceID      string
-	faultStopSecret       string
-	store                 *HumanTakeoverPrefsStore
-	monitor               InputMonitor
-	clock                 MonotonicClock
-	jitterPx              float64
-	tickInterval          time.Duration
-	monitorRestartBackoff []time.Duration
-	monitorStableDuration time.Duration
-	onStopControl         func()
-	onStopControlTarget   func(HumanTakeoverStopEvent)
+	daemonInstanceID          string
+	faultStopSecret           string
+	store                     *HumanTakeoverPrefsStore
+	monitor                   InputMonitor
+	clock                     MonotonicClock
+	jitterPx                  float64
+	tickInterval              time.Duration
+	monitorRestartBackoff     []time.Duration
+	monitorStableDuration     time.Duration
+	onStopControl             func()
+	onStopControlTarget       func(HumanTakeoverStopEvent)
+	boundarySnapshotter       func(ctx context.Context, op HumanTakeoverOperation) (TakeoverBoundarySnapshot, error)
+	capsuleSummarizer         func(ctx context.Context, req TakeoverSummaryRequest) (string, error)
+	privacyExclusionsProvider func() []PrivacyExclusionRule
+	workspaceResolver         func(op HumanTakeoverOperation) string
+	capsuleTTL                time.Duration
+	capsuleCtx                context.Context
+	capsuleCancel             context.CancelFunc
+	capsuleWG                 sync.WaitGroup
 
 	// prefsMu serializes UpdatePrefs read -> merge -> persist -> apply.
 	// Lock order: prefsMu -> mu (never reversed).
@@ -465,6 +351,15 @@ type HumanTakeoverController struct {
 	revision        atomic.Uint64
 	freshObsPending atomic.Bool
 	waiters         atomic.Int32
+
+	// Co-driving takeover demonstration capsule state (guarded by mu).
+	privacyExclusions     []PrivacyExclusionRule
+	pauseCaptures         map[string]*pauseCaptureSlot
+	pendingCapsule        *pendingCapsuleRecord
+	roomPendingCapsules   map[string]*pendingCapsuleRecord
+	lastCapsuleOutcome    *TakeoverCapsuleOutcome
+	roomCapsuleOutcomes   map[string]*TakeoverCapsuleOutcome
+	sensitiveSkippedCount uint64
 }
 
 // NewHumanTakeoverController constructs a HumanTakeoverController with
@@ -498,34 +393,43 @@ func NewHumanTakeoverController(opts HumanTakeoverOptions) *HumanTakeoverControl
 	if opts.Store != nil {
 		prefs = opts.Store.Load()
 	}
+	capsuleCtx, capsuleCancel := context.WithCancel(context.Background())
 	c := &HumanTakeoverController{
-		daemonInstanceID:      instanceID,
-		faultStopSecret:       rand.Text(),
-		store:                 opts.Store,
-		monitor:               opts.Monitor,
-		clock:                 clk,
-		jitterPx:              jitter,
-		tickInterval:          tick,
-		monitorRestartBackoff: backoff,
-		monitorStableDuration: stableDur,
-		onStopControl:         opts.OnStopControl,
-		onStopControlTarget:   opts.OnStopControlTarget,
-		prefs:                 prefs,
-		status:                HumanTakeoverStatusIdle,
-		currentEpoch:          1,
-		leasesByToken:         map[uint64]*activeOpLease{},
-		activeOpMap:           map[string]*activeOpLease{},
-		anonObservedTargets:   map[string]uint64{},
-		updatedAtWall:         clk.NowWall(),
-		selfPIDs:              map[int]int{},
-		listenerHealth:        MonitorHealthIdle,
-		monitorWakeCh:         make(chan struct{}, 1),
-		monitorRetryCh:        make(chan struct{}, 1),
-		countdownWake:         make(chan struct{}, 1),
-		closeCh:               make(chan struct{}),
-		notifyWakeCh:          make(chan struct{}, 1),
-		subscribers:           map[uint64]func(HumanTakeoverSnapshot){},
-		pauseSigCh:            make(chan struct{}),
+		daemonInstanceID:          instanceID,
+		faultStopSecret:           rand.Text(),
+		store:                     opts.Store,
+		monitor:                   opts.Monitor,
+		clock:                     clk,
+		jitterPx:                  jitter,
+		tickInterval:              tick,
+		monitorRestartBackoff:     backoff,
+		monitorStableDuration:     stableDur,
+		onStopControl:             opts.OnStopControl,
+		onStopControlTarget:       opts.OnStopControlTarget,
+		boundarySnapshotter:       opts.BoundarySnapshotter,
+		capsuleSummarizer:         opts.CapsuleSummarizer,
+		privacyExclusionsProvider: opts.PrivacyExclusionsProvider,
+		workspaceResolver:         opts.WorkspaceResolver,
+		capsuleTTL:                opts.CapsuleTTL,
+		capsuleCtx:                capsuleCtx,
+		capsuleCancel:             capsuleCancel,
+		privacyExclusions:         slices.Clone(opts.PrivacyExclusions),
+		prefs:                     prefs,
+		status:                    HumanTakeoverStatusIdle,
+		currentEpoch:              1,
+		leasesByToken:             map[uint64]*activeOpLease{},
+		activeOpMap:               map[string]*activeOpLease{},
+		anonObservedTargets:       map[string]uint64{},
+		updatedAtWall:             clk.NowWall(),
+		selfPIDs:                  map[int]int{},
+		listenerHealth:            MonitorHealthIdle,
+		monitorWakeCh:             make(chan struct{}, 1),
+		monitorRetryCh:            make(chan struct{}, 1),
+		countdownWake:             make(chan struct{}, 1),
+		closeCh:                   make(chan struct{}),
+		notifyWakeCh:              make(chan struct{}, 1),
+		subscribers:               map[uint64]func(HumanTakeoverSnapshot){},
+		pauseSigCh:                make(chan struct{}),
 	}
 	if c.monitor == nil {
 		c.monitor = newPlatformInputMonitor(c.isSelfPID)
@@ -946,6 +850,9 @@ func mergeOpMeta(prev, next HumanTakeoverOperation) HumanTakeoverOperation {
 	}
 	if prev.AgentID == "" {
 		prev.AgentID = next.AgentID
+	}
+	if prev.WorkspaceDir == "" {
+		prev.WorkspaceDir = next.WorkspaceDir
 	}
 	return prev
 }
@@ -1444,6 +1351,7 @@ func (c *HumanTakeoverController) HandleSignal(sig InputSignal) {
 			lease.pauseID = wavePauseID
 			lease.pausedAtWall = nowWall
 			lease.lastInputKind = sig.Kind
+			c.scheduleBeforeBoundaryCaptureLocked(wavePauseID, lease.meta)
 			if lease.resumeCh == nil {
 				lease.resumeCh = make(chan struct{})
 			}
@@ -1538,6 +1446,7 @@ func (c *HumanTakeoverController) countdownLoop(done chan struct{}) {
 			}
 		}
 		if len(expired) > 0 {
+			resumeJobs := c.collectResumeCaptureJobsLocked(expired)
 			toClose := c.resumeLeasesLocked(expired)
 			stillHasCountdown := c.status == HumanTakeoverStatusPausedCountdown
 			if !stillHasCountdown {
@@ -1548,6 +1457,7 @@ func (c *HumanTakeoverController) countdownLoop(done chan struct{}) {
 			for _, ch := range toClose {
 				close(ch)
 			}
+			c.launchResumeCaptureJobs(resumeJobs)
 			if !stillHasCountdown {
 				return
 			}
@@ -1790,6 +1700,7 @@ func (c *HumanTakeoverController) resumeWithTarget(target HumanTakeoverControlTa
 		return HumanTakeoverSnapshot{Status: HumanTakeoverStatusIdle}, nil
 	}
 	var toClose []chan struct{}
+	var resumeJobs []takeoverResumeCaptureJob
 	var wakeCountdown bool
 
 	c.mu.Lock()
@@ -1808,6 +1719,7 @@ func (c *HumanTakeoverController) resumeWithTarget(target HumanTakeoverControlTa
 			}
 		}
 		if len(pausedToResume) > 0 {
+			resumeJobs = c.collectResumeCaptureJobsLocked(pausedToResume)
 			toClose = c.resumeLeasesLocked(pausedToResume)
 			wakeCountdown = true
 			c.enqueueNotifyLocked()
@@ -1819,6 +1731,7 @@ func (c *HumanTakeoverController) resumeWithTarget(target HumanTakeoverControlTa
 	for _, ch := range toClose {
 		close(ch)
 	}
+	c.launchResumeCaptureJobs(resumeJobs)
 	if wakeCountdown {
 		c.signalCountdownWake()
 	}
@@ -3014,6 +2927,12 @@ func (c *HumanTakeoverController) Close() {
 	}
 	c.closed = true
 	close(c.closeCh)
+	if c.capsuleCancel != nil {
+		c.capsuleCancel()
+	}
+	c.pendingCapsule = nil
+	clear(c.roomPendingCapsules)
+	clear(c.pauseCaptures)
 	c.closeMonitorReadyLocked()
 	c.status = HumanTakeoverStatusIdle
 	c.pauseID = ""
@@ -3065,6 +2984,7 @@ func (c *HumanTakeoverController) Close() {
 	if notifyDone != nil {
 		<-notifyDone
 	}
+	c.capsuleWG.Wait()
 }
 
 func (c *HumanTakeoverController) isPausedLocked() bool {
@@ -3079,6 +2999,7 @@ func (c *HumanTakeoverController) activeStatusLocked() HumanTakeoverStatus {
 }
 
 func (c *HumanTakeoverController) snapshotLocked(nowMono time.Duration) HumanTakeoverSnapshot {
+	c.pruneExpiredCapsulesLocked(nowMono)
 	var remainingMs int64
 	if c.status == HumanTakeoverStatusPausedCountdown && c.resumeAtMono > nowMono {
 		remainingMs = (c.resumeAtMono - nowMono).Milliseconds()
@@ -3185,8 +3106,37 @@ func (c *HumanTakeoverController) snapshotLocked(nowMono time.Duration) HumanTak
 			} else if listenerUnhealthy && len(acc.activeLeases) > 0 {
 				rs.FaultStopToken = c.computeFaultStopTokenLocked("room", rid, acc.activeLeases)
 			}
+			if rec := c.roomPendingCapsules[rid]; rec != nil {
+				cp := rec.capsule
+				rs.PendingCapsule = &cp
+			}
+			if out := c.roomCapsuleOutcomes[rid]; out != nil {
+				cp := *out
+				rs.LastCapsuleOutcome = &cp
+			}
 			roomStates[rid] = rs
 		}
+	}
+	for rid, rec := range c.roomPendingCapsules {
+		if rec == nil {
+			continue
+		}
+		if _, exists := roomStates[rid]; exists {
+			continue
+		}
+		if roomStates == nil {
+			roomStates = make(map[string]HumanTakeoverRoomState, len(c.roomPendingCapsules))
+		}
+		cp := rec.capsule
+		rs := HumanTakeoverRoomState{
+			Status:         HumanTakeoverStatusIdle,
+			PendingCapsule: &cp,
+		}
+		if out := c.roomCapsuleOutcomes[rid]; out != nil {
+			ocp := *out
+			rs.LastCapsuleOutcome = &ocp
+		}
+		roomStates[rid] = rs
 	}
 	if len(roomPauseIDs) == 0 {
 		roomPauseIDs = nil
@@ -3195,6 +3145,17 @@ func (c *HumanTakeoverController) snapshotLocked(nowMono time.Duration) HumanTak
 	var deviceFaultStopToken string
 	if !c.isPausedLocked() && listenerUnhealthy && len(allActiveLeases) > 0 {
 		deviceFaultStopToken = c.computeFaultStopTokenLocked("device", "", allActiveLeases)
+	}
+
+	var pendingCapsule *TakeoverHintCapsule
+	if c.pendingCapsule != nil {
+		cp := c.pendingCapsule.capsule
+		pendingCapsule = &cp
+	}
+	var lastCapsuleOutcome *TakeoverCapsuleOutcome
+	if c.lastCapsuleOutcome != nil {
+		cp := *c.lastCapsuleOutcome
+		lastCapsuleOutcome = &cp
 	}
 
 	return HumanTakeoverSnapshot{
@@ -3218,6 +3179,8 @@ func (c *HumanTakeoverController) snapshotLocked(nowMono time.Duration) HumanTak
 		ListenerHealth:         listenerHealth,
 		ListenerDegraded:       listenerDegraded,
 		ListenerDegradedReason: listenerReason,
+		PendingCapsule:         pendingCapsule,
+		LastCapsuleOutcome:     lastCapsuleOutcome,
 		PausedAt:               pausedAt,
 		UpdatedAt:              updatedAt.UTC().Format(time.RFC3339),
 	}
