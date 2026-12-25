@@ -10,6 +10,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { useCoreModules } from "@/features/core-modules/core-modules-context";
+import {
+  canViewEnterpriseConsole,
+  enterpriseQueryKeys,
+  type EnterpriseStatusResponse,
+} from "@/features/enterprise/enterprise-discovery";
 import { archivedHelpersQueryOptions } from "@/features/helpers/helper-contract";
 import { HELPER_PURPOSE_META } from "@/features/helpers/helper-purpose-badge";
 import { resolveHelperProfile } from "@/features/helpers/profile";
@@ -63,6 +68,13 @@ import {
   type TargetContext,
 } from "./global-search-model";
 import { searchMessages as m } from "./global-search.messages";
+import { useCommandPalettePins } from "./command-palette-lingerx/command-palette-pins-storage";
+import { buildDerivedSettingsPlaces } from "./command-palette-lingerx/derived-settings-places";
+import { buildPinnedResultSection } from "./command-palette-lingerx/pinned-section";
+import {
+  aliasesForItemId,
+  meetsBackendQueryLength,
+} from "./command-palette-lingerx/pinyin-matcher";
 import { matchesSearchQuery, normalizeSearchQuery } from "./search-text";
 
 const EMPTY_MEETINGS: readonly TeamHubMemoryEntry[] = [];
@@ -151,13 +163,24 @@ export function useSearchGroups({
         : undefined,
     [mode, onboarding],
   );
-  const backendQuery =
-    debouncedQuery.length >= MIN_BACKEND_QUERY_LENGTH ? debouncedQuery : "";
+  const backendQuery = meetsBackendQueryLength(
+    debouncedQuery,
+    MIN_BACKEND_QUERY_LENGTH,
+  )
+    ? debouncedQuery
+    : "";
+  const browserOffline =
+    typeof navigator !== "undefined" && navigator.onLine === false;
   const roomScoped = roomId !== undefined;
   const wantsMessages = roomScoped || tab === "all" || tab === "messages";
   const wantsDocs = !roomScoped && (tab === "all" || tab === "docs");
 
   const queryClient = useQueryClient();
+  const enterpriseStatus =
+    queryClient.getQueryData<EnterpriseStatusResponse | null>(
+      enterpriseQueryKeys.status(tenantId),
+    );
+  const showEnterprise = canViewEnterpriseConsole(enterpriseStatus);
   const agents = useQuery(tenantAgentsQueryOptions(client, tenantId));
   const archivedAgents = useQuery({
     ...archivedHelpersQueryOptions(client, tenantId),
@@ -177,7 +200,7 @@ export function useSearchGroups({
   // Each search runs only where its group shows, and its signal cancels the
   // request once a newer query replaces it.
   const messageSearch = useQuery({
-    enabled: backendQuery !== "" && wantsMessages,
+    enabled: backendQuery !== "" && wantsMessages && !browserOffline,
     queryFn: ({ signal }) =>
       teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/messages/search", {
@@ -201,7 +224,7 @@ export function useSearchGroups({
     ],
   });
   const documentSearch = useQuery({
-    enabled: backendQuery !== "" && wantsDocs,
+    enabled: backendQuery !== "" && wantsDocs && !browserOffline,
     queryFn: ({ signal }) =>
       teamHubData(
         client.api.GET("/v0/library/documents/search", {
@@ -444,17 +467,50 @@ export function useSearchGroups({
       .map(
         (hit): SearchResult => ({ hit, id: hit.message.id, kind: "message" }),
       );
-    const placeEntries = buildSearchPlaces(tenantId, cachedMeetings, t)
+    const rawCommands = buildSearchCommands(tenantId, t, {
+      airgapAvailable: airgap.available,
+      airgapEnabled: airgap.enabled,
+      interfaceMode: interfaceModeContext,
+    });
+    const existingCommandPaths = new Set(
+      rawCommands.flatMap((command) => (command.path ? [command.path] : [])),
+    );
+    const basePlaces = buildSearchPlaces(tenantId, cachedMeetings, t);
+    const visibleBasePlaces = basePlaces.filter(
+      (place) => !mode?.simple || isSearchPlaceVisibleInSimpleMode(place.id),
+    );
+    const derivedSettingsPlaces = buildDerivedSettingsPlaces({
+      existingCommandPaths,
+      existingPlaces: basePlaces,
+      isCoreModuleEnabled: coreModules.isEnabled,
+      isJumpPlaceVisible: (placeId) =>
+        labs.isJumpPlaceVisible(placeId) &&
+        coreModules.isJumpPlaceVisible(placeId),
+      isSimpleMode: Boolean(mode?.simple),
+      showEnterprise,
+      t,
+      tenantId,
+    });
+    const placeEntries = [...visibleBasePlaces, ...derivedSettingsPlaces]
       .filter(
         (place) =>
-          (!mode?.simple || isSearchPlaceVisibleInSimpleMode(place.id)) &&
           labs.isJumpPlaceVisible(place.id) &&
           coreModules.isJumpPlaceVisible(place.id) &&
-          matches([place.title, place.detail, ...(place.keywords ?? [])]),
+          matches([
+            place.title,
+            place.detail,
+            ...(place.keywords ?? []),
+            ...aliasesForItemId(place.id),
+          ]),
       )
       .map((place, index) => ({
         index,
-        rank: matchRank(debouncedQuery, place.title),
+        rank:
+          matchRank(debouncedQuery, place.title) === 0 ||
+          (debouncedQuery !== "" &&
+            matchesSearchQuery(debouncedQuery, [place.title]))
+            ? 0
+            : 1,
         result: {
           id: `place:${place.id}`,
           kind: "place" as const,
@@ -462,21 +518,27 @@ export function useSearchGroups({
         },
       }));
     const commandOffset = placeEntries.length;
-    const commandEntries = buildSearchCommands(tenantId, t, {
-      airgapAvailable: airgap.available,
-      airgapEnabled: airgap.enabled,
-      interfaceMode: interfaceModeContext,
-    })
+    const commandEntries = rawCommands
       .filter(
         (command) =>
           coreModules.isSearchCommandVisible(command.id) &&
           (!command.experimentalFeatureId ||
             labs.isEffectiveEnabled(command.experimentalFeatureId)) &&
-          matches([command.title, command.detail, ...(command.keywords ?? [])]),
+          matches([
+            command.title,
+            command.detail,
+            ...(command.keywords ?? []),
+            ...aliasesForItemId(command.id),
+          ]),
       )
       .map((command, index) => ({
         index: commandOffset + index,
-        rank: matchRank(debouncedQuery, command.title),
+        rank:
+          matchRank(debouncedQuery, command.title) === 0 ||
+          (debouncedQuery !== "" &&
+            matchesSearchQuery(debouncedQuery, [command.title]))
+            ? 0
+            : 1,
         result: {
           command,
           id: `command:${command.id}`,
@@ -517,6 +579,7 @@ export function useSearchGroups({
     messageSearch.data,
     mode?.simple,
     roomItems,
+    showEnterprise,
     t,
     tenantId,
   ]);
@@ -574,6 +637,7 @@ export function useResultSections({
   const labs = useExperimentalFeaturesControl();
   const mode = useInterfaceMode();
   const onboarding = useOptionalOnboardingLx();
+  const pinnedIds = useCommandPalettePins(tenantId);
   const interfaceModeContext = useMemo(
     () =>
       mode
@@ -644,6 +708,17 @@ export function useResultSections({
             (!command.experimentalFeatureId ||
               labs.isEffectiveEnabled(command.experimentalFeatureId)),
         );
+        const pinnedSection = buildPinnedResultSection({
+          pinnedIds,
+          t,
+          visiblePlacesGroupItems:
+            groups.find((group) => group.tab === "places")?.items ?? [],
+          visibleStartActions: visibleActions,
+          visibleStartNavigation: visibleNavigation,
+        });
+        if (pinnedSection) {
+          startSections.unshift(pinnedSection);
+        }
         if (visibleNavigation.length > 0) {
           startSections.push({
             items: visibleNavigation.map(
@@ -695,6 +770,7 @@ export function useResultSections({
     kind,
     labs,
     messagesLoading,
+    pinnedIds,
     roomScoped,
     setStore,
     showingStart,

@@ -98,6 +98,10 @@ import {
   clearReadAloudRate,
   hasReadAloudRate,
 } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
+import {
+  clearCommandPalettePins,
+  hasCommandPalettePins,
+} from "@/features/search/command-palette-lingerx/command-palette-pins-storage";
 
 export type BrowserActors = readonly TeamHubActor[] | undefined;
 
@@ -279,5 +283,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasChatUxPreferences,
     label: "Chat streaming scroll and input height",
     module: "features/rooms/chat/chat-ux-lingerx/chat-ux-preferences.ts",
+  },
+  {
+    clear: clearCommandPalettePins,
+    hasAnything: hasCommandPalettePins,
+    label: "Pinned command palette actions",
+    module:
+      "features/search/command-palette-lingerx/command-palette-pins-storage.ts",
   },
 ];
