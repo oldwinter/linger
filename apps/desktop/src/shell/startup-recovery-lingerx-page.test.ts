@@ -111,6 +111,21 @@ describe("startup-recovery-lingerx.html (standalone recovery shell page)", () =>
             : zhCnCatalog.startupRecovery.descriptionDiskFull,
         );
         expect(document.getElementById("reset-btn")?.hidden).toBe(true);
+        expect(
+          document.getElementById("emblem-alert")?.hasAttribute("hidden"),
+        ).toBe(false);
+        expect(
+          document.getElementById("emblem-clock")?.hasAttribute("hidden"),
+        ).toBe(true);
+        for (const id of ["reset-btn", "replan-setup-btn", "reset-confirm"]) {
+          document.getElementById(id)?.dispatchEvent(new MouseEvent("click"));
+          expect(
+            document
+              .getElementById("reset-backdrop")
+              ?.classList.contains("open"),
+          ).toBe(false);
+        }
+        expect(page.submitted).toEqual([]);
         expect(document.getElementById("safe-strip")?.dataset.kind).toBe(
           "caution",
         );

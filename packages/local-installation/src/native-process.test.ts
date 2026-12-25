@@ -917,6 +917,61 @@ test("preserves PostgreSQL disk exhaustion across the crash limit until one manu
   expect(await postgresSpaceBlocked(root)).toBe(false);
 });
 
+test.for(["crash", "survive", "clean"])(
+  "keeps the original PostgreSQL cause during short retries (%s)",
+  async (mode, context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    await startNativeProcess({
+      root,
+      name: "postgres",
+      cwd: root,
+      executable: process.execPath,
+      args: [
+        "-e",
+        `const fs = require("node:fs");
+         const dir = "native/processes/";
+         if (!fs.existsSync("first")) {
+           fs.writeFileSync("first", String(fs.existsSync(dir + "postgres.disk-okay")));
+           setTimeout(() => {
+             console.error("[linger-pg:53100] PANIC checkpoint");
+             process.exitCode = 1;
+           }, 1200);
+         } else {
+           fs.appendFileSync("retries", fs.existsSync(dir + "postgres.disk-full") ? "y" : "n");
+           if ("${mode}" === "survive") setInterval(() => {}, 1000);
+           if ("${mode}" === "crash") {
+             console.error("[linger-pg:58030] secondary failure");
+             process.exitCode = 1;
+           }
+         }`,
+      ],
+      env: process.env,
+      restartOnExit: {
+        ...SERVICE_RESTART_POLICY,
+        armAfterMs: 1000,
+        delaysMs: [50],
+        limit: 3,
+      },
+    });
+    const attempts = () =>
+      readFile(path.join(root, "retries"), "utf8").catch(() => "");
+    await expect.poll(attempts).toHaveLength(mode === "survive" ? 1 : 2);
+    expect(await attempts()).toBe(
+      mode === "crash" ? "yy" : mode === "clean" ? "yn" : "y",
+    );
+    expect(await readFile(path.join(root, "first"), "utf8")).toBe("true");
+    if (mode !== "survive") {
+      await expect
+        .poll(
+          async () => (await inspectNativeProcess(root, "postgres")).running,
+        )
+        .toBe(false);
+    }
+    await expect.poll(() => postgresSpaceBlocked(root)).toBe(mode === "crash");
+  },
+);
+
 test("ignores PostgreSQL prose and stdout when attributing an unrelated exit", async (context) => {
   const { expect } = context;
   const root = await fixture(context);

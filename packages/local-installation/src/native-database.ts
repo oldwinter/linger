@@ -218,6 +218,9 @@ export async function prepareNativeDatabase(options: {
         "jit=off",
         "-c",
         `log_line_prefix=${POSTGRES_LOG_PREFIX}`,
+        // The supervisor bounds retries, including crash recovery after a PANIC.
+        "-c",
+        "restart_after_crash=off",
       ],
       cwd: instance.root,
       env,

@@ -150,9 +150,9 @@ try {
   // Reserve an empty directory entry while there is space. Publishing the
   // cause must not depend on appending to postgres.log or allocating data.
   const marker = path.join(jobDir, POSTGRES_DISK_FULL);
-  const reserve = path.join(jobDir, "postgres.space-ok");
+  // Keep the two names the same byte length even on a completely full volume.
+  const reserve = path.join(jobDir, "postgres.disk-okay");
   const resetSpaceMarker = async () => {
-    diskFullAt = undefined;
     try {
       await renameRetrying(marker, reserve, { timeoutMs: 100 });
     } catch {
@@ -328,6 +328,7 @@ try {
   const policy = job.restart;
   const exits = [];
   let armed = false;
+  let spaceBlocked = false;
   let stopDone;
   let stopReason;
   const killDirectChild = (child) => {
@@ -420,7 +421,22 @@ try {
       }, 250);
       stopPoll.unref();
     }
+    // A short-lived retry may fail for a secondary reason. Keep the original
+    // marker visible until a replacement survives the startup window.
+    let resetTimer;
+    let resetting;
+    if (spaceBlocked && policy) {
+      resetTimer = setTimeout(() => {
+        if (diskFullAt === undefined) {
+          spaceBlocked = false;
+          resetting = resetSpaceMarker();
+        }
+      }, policy.armAfterMs);
+      resetTimer.unref();
+    }
     const { code, signal } = await run.exited;
+    clearTimeout(resetTimer);
+    if (resetting) await resetting;
     if (stopPoll) clearInterval(stopPoll);
     if (stopDone) await stopDone;
     for (const stream of streams) stream.flush();
@@ -434,7 +450,11 @@ try {
       diskFullAt !== undefined &&
       now - diskFullAt <= (policy?.windowMs ?? 60_000);
     if (diskFull) {
+      spaceBlocked = true;
       await renameRetrying(reserve, marker, { timeoutMs: 100 }).catch(() => {});
+    } else if (code === 0 && spaceBlocked) {
+      spaceBlocked = false;
+      await resetSpaceMarker();
     }
     const exit = `exited code=${code} signal=${signal} uptime_ms=${now - run.startedAt}${diskFull ? " cause=ENOSPC" : ""}`;
     // A service that never came up is a startup failure the installer
@@ -490,7 +510,7 @@ try {
     }
     // What the exited service started would hold its port and files.
     await endLeftovers(lease);
-    if (job.name === "postgres") await resetSpaceMarker();
+    diskFullAt = undefined;
     if (termRequested || stopRequested()) {
       stopReason = "stop_requested";
       note("restart cancelled reason=stop_requested");

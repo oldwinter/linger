@@ -847,6 +847,8 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 				Reason: "An event conflicts with its activity lifecycle",
 			}}
 		}
+	case a.writeDatabaseFailure(c, operation, err):
+		return true
 	case errors.Is(err, agentruntimestate.ErrDependency):
 		status, code, message = http.StatusServiceUnavailable, "AGENT_RUNTIME_DEPENDENCY_FAILED", "Agent Runtime State dependency is unavailable"
 	default:

@@ -104,7 +104,20 @@ func (a *App) reportVoiceObservation(c *gin.Context, request teamhubinternal.Voi
 	})
 }
 
+func writeVoiceDatabaseFailure(c *gin.Context, err error) bool {
+	if databaseFailureCode(err) == "" {
+		return false
+	}
+	c.JSON(http.StatusServiceUnavailable, teamhubinternal.VoiceError{
+		Code: "DEPENDENCY_UNAVAILABLE", Message: "Voice dependency is unavailable",
+	})
+	return true
+}
+
 func (a *App) internalVoiceRuntimeError(c *gin.Context, operation string, err error) {
+	if writeVoiceDatabaseFailure(c, err) {
+		return
+	}
 	a.logger.Error(operation, "error", err)
 	c.JSON(http.StatusInternalServerError, teamhubinternal.VoiceError{
 		Code: "INTERNAL_ERROR", Message: "Voice observation could not be processed",

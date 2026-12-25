@@ -1010,6 +1010,8 @@ describe("LocalServerModule resume coordination", () => {
         expect(f.logs.map((log) => log.event)).not.toContain(
           "local_server.resume_auto_retry_scheduled",
         );
+        expect(await f.module.requestRecoveryReset()).toBe(false);
+        expect(f.module.coldStartRecoveryState()?.reason).toBe("disk-full");
         for (let i = 0; i < 5; i++) f.bus.emit("local-server.retry");
         await waitForInstaller(() =>
           expect(f.module.status().phase).toBe("ready"),

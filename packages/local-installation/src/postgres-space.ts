@@ -12,11 +12,21 @@ export async function postgresSpaceBlocked(root: string): Promise<boolean> {
   if (info?.isFile() && info.size === 0) return true;
   // The volume may be too full even to rename the supervisor's marker.
   const space = await statfs(root).catch(() => undefined);
-  return space?.bavail === 0;
+  return (
+    !!space && (space.bavail === 0 || (space.files > 0 && space.ffree === 0))
+  );
 }
 
 export function isDiskFullError(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | undefined)?.code === "ENOSPC";
+  for (
+    let depth = 0;
+    depth < 5 && error && typeof error === "object";
+    depth++
+  ) {
+    if ("code" in error && error.code === "ENOSPC") return true;
+    error = "cause" in error ? error.cause : undefined;
+  }
+  return false;
 }
 
 export function diskFullOutcome() {

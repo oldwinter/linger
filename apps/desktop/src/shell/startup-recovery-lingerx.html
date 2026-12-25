@@ -1402,8 +1402,14 @@
             : "warn";
         card.dataset.tone = tone;
 
-        $("emblem-clock").toggleAttribute("hidden", tone !== "warn");
-        $("emblem-alert").toggleAttribute("hidden", tone !== "danger");
+        $("emblem-clock").toggleAttribute(
+          "hidden",
+          tone !== "warn" || diskFull,
+        );
+        $("emblem-alert").toggleAttribute(
+          "hidden",
+          tone !== "danger" && (busy || !diskFull),
+        );
         $("emblem-spinner").toggleAttribute("hidden", tone !== "progress");
 
         const badgeKey =
@@ -1645,8 +1651,12 @@
         );
       };
 
+      const resetBlocked = () =>
+        retryLocked ||
+        isBusyState(currentState) ||
+        currentState.reason === "disk-full";
       const openResetModal = () => {
-        if (retryLocked || isBusyState(currentState)) return;
+        if (resetBlocked()) return;
         const stage = $("stage");
         stage.inert = true;
         stage.setAttribute("inert", "");
@@ -1687,7 +1697,7 @@
         if (event.target === $("reset-backdrop")) closeResetModal(true);
       });
       $("reset-confirm").addEventListener("click", () => {
-        if (retryLocked || isBusyState(currentState)) {
+        if (resetBlocked()) {
           closeResetModal(false);
           return;
         }
