@@ -58,7 +58,7 @@ export function AssetEditor({
         >
           {t(m.retry)}
         </Button>
-        <Button tone="ghost" size="compact" onClick={close}>
+        <Button tone="ghost" size="compact" data-voice-close="" onClick={close}>
           {t(m.hide)}
         </Button>
       </p>
@@ -198,6 +198,7 @@ export function AssetEditor({
               <Button
                 size="compactIcon"
                 tone="ghost"
+                data-voice-risk="never"
                 aria-label={t(m.remove, { name: path.slice(7) })}
                 onClick={() => {
                   const next = new Map(files);
@@ -235,7 +236,7 @@ export function AssetEditor({
         ))}
       <div className="flex flex-wrap items-center justify-end gap-2">
         {edited && <span className="mr-auto text-app-muted">{t(m.draft)}</span>}
-        <Button size="compact" tone="ghost" onClick={close}>
+        <Button size="compact" tone="ghost" data-voice-close="" onClick={close}>
           {t(edited ? m.cancel : m.hide)}
         </Button>
         {canEdit && (
@@ -243,6 +244,7 @@ export function AssetEditor({
             size="compact"
             tone="primary"
             disabled={!edited}
+            data-voice-risk="never"
             onClick={() => save(files)}
           >
             {t(pending ? m.saving : m.save)}

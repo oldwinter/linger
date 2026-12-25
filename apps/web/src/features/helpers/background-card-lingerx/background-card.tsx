@@ -92,6 +92,7 @@ export default function BackgroundCard({
         type="button"
         aria-controls={id}
         aria-expanded={open}
+        data-voice-close={open ? "" : undefined}
         onClick={() => setOpen(!open)}
         className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-app-ink hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring"
       >
@@ -183,6 +184,7 @@ export default function BackgroundCard({
                           save.isPending ||
                           draft.content.trim() === card.data.content
                         }
+                        data-voice-risk="never"
                         onClick={() => save.mutate(draft)}
                       >
                         {t(

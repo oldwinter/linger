@@ -199,6 +199,7 @@ export function HistoryDrawer({
                           offline ||
                           (Boolean(agentId) && bindings.isPending)
                         }
+                        data-voice-risk="never"
                         onClick={() => restore.mutate(item.manifest_version)}
                       >
                         {t(
