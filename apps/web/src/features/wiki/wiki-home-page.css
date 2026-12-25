@@ -280,11 +280,14 @@
   }
 
   /* A cover fills the card's top edge in its own background, whole at any
-     card width. The covers are onboarding art and keep their own colors. */
+     card width. Dark & Pure Black OLED calibrate cover tint and luminance so
+     illustrations sit harmoniously on dark cards without glaring. */
   .wiki-card-cover {
+    position: relative;
     display: block;
     height: 112px;
     flex-shrink: 0;
+    overflow: hidden;
   }
   .wiki-card-cover[data-kind="daily"] {
     height: 148px;
@@ -307,6 +310,35 @@
     width: 100%;
     height: 100%;
     object-fit: contain;
+    filter: var(--app-guide-art-filter);
+  }
+  :root[data-theme="dark"] .wiki-card-cover {
+    border-bottom: 1px solid hsl(var(--town-border) / 0.5);
+  }
+  :root[data-theme="dark"] .wiki-card-cover::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: var(--app-guide-art-scrim);
+  }
+  :root[data-theme="dark"] .wiki-card-cover[data-kind="daily"] {
+    background: #23201b;
+  }
+  :root[data-theme="dark"] .wiki-card-cover[data-kind="projects"] {
+    background: #1b2128;
+  }
+  :root[data-theme="dark"] .wiki-card-cover[data-kind="topics"] {
+    background: #1b231d;
+  }
+  :root[data-theme="dark"] .wiki-card-cover[data-kind="contacts"] {
+    background: #261f1a;
+  }
+  :root[data-theme="dark"] .wiki-card-cover[data-kind="clients"] {
+    background: #1f201e;
+  }
+  :root[data-theme="dark"][data-theme-variant="black"] .wiki-card-cover {
+    background: var(--app-guide-art-bg);
   }
 
   @media (max-width: 860px) {

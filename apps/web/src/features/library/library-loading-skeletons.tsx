@@ -51,7 +51,7 @@ export function LibraryOverviewSkeleton() {
   return (
     <main
       aria-hidden="true"
-      className="workspace-content-viewport workspace-scrollbar min-w-0 flex-1 overflow-y-auto bg-app-surface [scrollbar-gutter:stable]"
+      className="workspace-content-viewport workspace-scrollbar min-w-0 flex-1 overflow-y-auto bg-app-canvas [scrollbar-gutter:stable]"
     >
       <div className="workspace-file-browser">
         <header className="workspace-files-heading">

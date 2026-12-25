@@ -179,7 +179,7 @@ export function DesktopUpdatesSettings() {
   return (
     <section
       aria-labelledby={headingId}
-      className="rounded-2xl border border-border bg-background p-6"
+      className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
     >
       <h2 className="text-sm font-medium text-app-ink" id={headingId}>
         {t(m.title)}

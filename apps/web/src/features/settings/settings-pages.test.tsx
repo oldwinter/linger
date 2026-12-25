@@ -1003,7 +1003,9 @@ describe("Browser preferences", () => {
       "min-w-0",
       "flex-1",
       "overflow-y-auto",
+      "bg-app-canvas",
     );
+    expect(viewport).not.toHaveClass("bg-app-surface");
     expect(viewport).not.toHaveClass("flex");
     expect(viewport).not.toHaveClass("flex-col");
   });

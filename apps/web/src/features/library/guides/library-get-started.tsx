@@ -81,7 +81,9 @@ export function LibraryGuideRecentCards({ tenantId }: { tenantId: string }) {
         className="workspace-recent-link workspace-recent-guide"
         to={libraryGuidePath(tenantId, guide.id)}
       >
-        <img alt="" src={guide.cover} />
+        <span className="workspace-recent-guide-media">
+          <img alt="" src={guide.cover} />
+        </span>
         <span className="flex min-w-0 flex-col gap-1 px-4 py-3">
           <span className="truncate text-sm font-medium text-app-ink">
             {t(guide.title)}

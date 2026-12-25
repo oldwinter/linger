@@ -67,7 +67,7 @@ export function WorkItemPairPage() {
     : undefined;
 
   return (
-    <main className="min-h-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7 md:px-10">
+    <main className="min-h-0 flex-1 overflow-y-auto bg-app-canvas px-5 py-7 md:px-10">
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6">
         <header>
           <h1 className="text-xl text-foreground">{t(m.sideBySideTitle)}</h1>

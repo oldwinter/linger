@@ -2084,9 +2084,12 @@ a[href][aria-disabled="true"],
 }
 
 .app-work-surface,
-.app-room-surface,
-.work-items-surface {
+.app-room-surface {
   background: var(--app-work-surface);
+}
+
+.work-items-surface {
+  background: var(--app-canvas);
 }
 
 @media (prefers-reduced-motion: reduce) {
