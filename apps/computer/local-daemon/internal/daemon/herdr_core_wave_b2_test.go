@@ -146,3 +146,73 @@ func TestHerdrCoreWaveB2StatusAdvertisesConversationV2AndOwnerTools(t *testing.T
 		t.Fatal("expected at least 1 conversation stream event")
 	}
 }
+
+func TestHerdrCoreWaveB2ConversationAndStreamRedactToolInputs(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	cwd := filepath.Join(home, "repo-b2-redact")
+	proj := strings.NewReplacer("/", "-", "\\", "-", ":", "-", ".", "-", "_", "-").Replace(cwd)
+	sid := "2ce5e415-0000-4000-8000-00000000b299"
+	sessionFile := filepath.Join(home, ".claude", "projects", proj, sid+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(sessionFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"type":"assistant","sessionId":"` + sid + `","message":{"content":[{"type":"tool_use","id":"toolu_auth","name":"http_request","input":{"password":"hunter2","token":902104,"pin":7319,"auth":{"secret":"daemon-nested-secret"},"headers":{"Authorization":"daemon-bearer-secret","Accept":"application/json"}}}]}}` + "\n"
+	if err := os.WriteFile(sessionFile, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newFakeHerdrCoreServer(t)
+	srv.terminals["t1"] = herdrcore.Terminal{
+		Address:   "t1",
+		State:     herdrcore.TerminalStateLive,
+		Cwd:       cwd,
+		Argv:      []string{"claude", "--session-id", sid},
+		CreatedMS: 1000,
+		Status:    &herdrcore.Status{State: herdrcore.StatusIdle, App: "claude"},
+	}
+
+	eng := transcript.NewEngine(transcript.EngineOptions{
+		HomeDir:  home,
+		StateDir: stateDir,
+	})
+	d := &Daemon{
+		computerID:          "comp-b2",
+		stateDirectory:      stateDir,
+		herdrCore:           srv.client(),
+		herdrCoreTranscript: eng,
+		herdrCoreStreams:    make(map[string]*herdrCoreAttachBridge),
+	}
+	d.herdrCoreV1.Store(true)
+
+	secrets := []string{"hunter2", "902104", "7319", "daemon-nested-secret", "daemon-bearer-secret"}
+
+	convRes, err := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "conversation", json.RawMessage(`{"address":"t1","limit":60}`))
+	if err != nil {
+		t.Fatalf("conversation error: %v", err)
+	}
+	convJSON, _ := json.Marshal(convRes)
+	for _, secret := range secrets {
+		if strings.Contains(string(convJSON), secret) {
+			t.Fatalf("daemon conversation leaked %q: %s", secret, string(convJSON))
+		}
+	}
+
+	streamCtx, cancel := context.WithCancel(t.Context())
+	var streamJSON []byte
+	_ = d.StreamTerminalConversation(streamCtx, "t1", 0, false, func(eventType string, data any) error {
+		if eventType == transcript.StreamEventItems {
+			streamJSON, _ = json.Marshal(data)
+			cancel()
+		}
+		return nil
+	})
+	if len(streamJSON) == 0 {
+		t.Fatal("expected items event from StreamTerminalConversation")
+	}
+	for _, secret := range secrets {
+		if strings.Contains(string(streamJSON), secret) {
+			t.Fatalf("daemon stream leaked %q: %s", secret, string(streamJSON))
+		}
+	}
+}

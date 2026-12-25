@@ -14,6 +14,8 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+const herdrCoreMaxImageBytes = 8 << 20 // 8 MiB independent image decode cap
+
 var (
 	herdrCoreImageNameRe = regexp.MustCompile(`^[0-9a-f]{32}\.(png|jpg|jpeg|webp|gif)$`)
 	herdrCoreToolIDRe    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -240,14 +242,35 @@ func (a *App) getHerdrCoreImage(c *gin.Context) {
 		a.writeError(c, http.StatusBadGateway, "HERDR_CORE_ERROR", "Computer returned invalid image payload")
 		return
 	}
+	if herdrCoreBase64ExceedsMaxImage(b64) {
+		a.writeError(c, http.StatusBadGateway, "HERDR_CORE_ERROR", "Computer returned oversized image payload")
+		return
+	}
 	decoded, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil || len(decoded) == 0 {
 		a.writeError(c, http.StatusBadGateway, "HERDR_CORE_ERROR", "Computer returned malformed image data")
 		return
 	}
+	if len(decoded) > herdrCoreMaxImageBytes {
+		a.writeError(c, http.StatusBadGateway, "HERDR_CORE_ERROR", "Computer returned oversized image payload")
+		return
+	}
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Cache-Control", "private, max-age=3600")
 	c.Data(http.StatusOK, mime, decoded)
+}
+
+func herdrCoreBase64ExceedsMaxImage(raw string) bool {
+	if len(raw) > base64.StdEncoding.EncodedLen(herdrCoreMaxImageBytes) {
+		return true
+	}
+	decodedLen := base64.StdEncoding.DecodedLen(len(raw))
+	if strings.HasSuffix(raw, "==") {
+		decodedLen -= 2
+	} else if strings.HasSuffix(raw, "=") {
+		decodedLen--
+	}
+	return decodedLen > herdrCoreMaxImageBytes
 }
 
 func isAllowedHerdrCoreImageMIME(mime string) bool {

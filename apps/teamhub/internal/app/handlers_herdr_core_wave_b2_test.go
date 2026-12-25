@@ -219,6 +219,44 @@ func TestHerdrCoreWaveB2ConversationSubagentImageAndStream(t *testing.T) {
 		if okRec.Body.String() != string(wantBytes) {
 			t.Fatalf("image bytes mismatch")
 		}
+
+		// Independent 8 MiB decode limit: reject payloads exceeding 8 MiB before decoding,
+		// while permitting an exact 8 MiB payload.
+		oversizedOneByte := base64.StdEncoding.EncodeToString(make([]byte, herdrCoreMaxImageBytes+1))
+		caller.result = map[string]any{
+			"name":        validImageName,
+			"mime":        "image/png",
+			"data_base64": oversizedOneByte,
+		}
+		overRec := httptest.NewRecorder()
+		engineOwner.ServeHTTP(overRec, httptest.NewRequest(http.MethodGet, "/api/v1/computers/comp-1/herdr-core/image/"+validImageName, nil))
+		if overRec.Code != http.StatusBadGateway {
+			t.Fatalf("oversized image (+1B) status=%d, want 502 body=%s", overRec.Code, overRec.Body.String())
+		}
+
+		hugeRaw := strings.Repeat("A", base64.StdEncoding.EncodedLen(herdrCoreMaxImageBytes)+4)
+		caller.result = map[string]any{
+			"name":        validImageName,
+			"mime":        "image/png",
+			"data_base64": hugeRaw,
+		}
+		hugeRec := httptest.NewRecorder()
+		engineOwner.ServeHTTP(hugeRec, httptest.NewRequest(http.MethodGet, "/api/v1/computers/comp-1/herdr-core/image/"+validImageName, nil))
+		if hugeRec.Code != http.StatusBadGateway {
+			t.Fatalf("huge oversized image status=%d, want 502 body=%s", hugeRec.Code, hugeRec.Body.String())
+		}
+
+		exactLimit := base64.StdEncoding.EncodeToString(make([]byte, herdrCoreMaxImageBytes))
+		caller.result = map[string]any{
+			"name":        validImageName,
+			"mime":        "image/png",
+			"data_base64": exactLimit,
+		}
+		exactRec := httptest.NewRecorder()
+		engineOwner.ServeHTTP(exactRec, httptest.NewRequest(http.MethodGet, "/api/v1/computers/comp-1/herdr-core/image/"+validImageName, nil))
+		if exactRec.Code != http.StatusOK || exactRec.Body.Len() != herdrCoreMaxImageBytes {
+			t.Fatalf("exact 8 MiB image status=%d len=%d, want 200 and %d", exactRec.Code, exactRec.Body.Len(), herdrCoreMaxImageBytes)
+		}
 	})
 
 	t.Run("conversation SSE stream forwards ordered frames from upstream WS relay", func(t *testing.T) {

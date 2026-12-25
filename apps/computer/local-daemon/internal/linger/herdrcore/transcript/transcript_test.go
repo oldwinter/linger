@@ -773,6 +773,252 @@ func TestMultiInstanceSameCWDDisambiguation(t *testing.T) {
 	}
 }
 
+func TestToolInputRedactionAcrossConversationAndStream(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	cwd := filepath.Join(home, "redact-repo")
+	proj := claudeProjectUnsafeRe.ReplaceAllString(cwd, "-")
+	sid := "2ce5e415-0000-4000-8000-000000000777"
+	file := filepath.Join(home, ".claude", "projects", proj, sid+".jsonl")
+
+	initialLine := `{"type":"assistant","sessionId":"` + sid + `","message":{"content":[{"type":"tool_use","id":"toolu_sec_1","name":"custom_api","input":{"password":"hunter2","token":987654321,"pin":432199,"secret":true,"auth":{"secret":"nested-auth-secret-999"},"headers":{"Authorization":"raw-header-secret-888","X-Safe":"visible-header"},"nested":{"config":{"secret":"deep-nested-secret-666","pin":654321}},"entries":[{"password":"slice-secret-555","pin":112233,"note":"Bearer slice-bearer-secret-444"}],"note":"free text sk-ant-api03-1234567890abcdefghij1234567890","host":"api.example.test","port":443}}]}}` + "\n"
+	writeTestFixture(t, file, []byte(initialLine))
+
+	eng := NewEngine(EngineOptions{HomeDir: home, StateDir: stateDir})
+	term := TerminalContext{Address: "t-sec", Cwd: cwd, Argv: []string{"claude", "--session-id", sid}}
+
+	forbiddenLeaks := []string{
+		"hunter2",
+		"987654321",
+		"432199",
+		"nested-auth-secret-999",
+		"raw-header-secret-888",
+		"deep-nested-secret-666",
+		"654321",
+		"slice-secret-555",
+		"112233",
+		"slice-bearer-secret-444",
+		"1234567890abcdefghij1234567890",
+		"incremental-pw-333",
+		"889900",
+		"inc-auth-secret-222",
+		"inc-header-secret-111",
+	}
+
+	assertNoLeaks := func(label string, payload []byte) {
+		t.Helper()
+		s := string(payload)
+		for _, secret := range forbiddenLeaks {
+			if strings.Contains(s, secret) {
+				t.Fatalf("%s leaked secret %q in payload: %s", label, secret, s)
+			}
+		}
+	}
+
+	// 1. Conversation API path must redact all top-level and nested secrets.
+	page, err := eng.ReadConversation(t.Context(), term, PageOptions{Limit: 60})
+	if err != nil || !page.Supported || len(page.Items) != 1 || page.Items[0].Tool == nil {
+		t.Fatalf("ReadConversation failed: err=%v page=%+v", err, page)
+	}
+	rawPage, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoLeaks("ReadConversation", rawPage)
+
+	inp := page.Items[0].Tool.Input
+	for _, key := range []string{"password", "token", "pin", "secret", "auth"} {
+		if inp[key] != "[REDACTED]" {
+			t.Fatalf("expected input[%q] == [REDACTED], got %#v", key, inp[key])
+		}
+	}
+	headers, _ := inp["headers"].(map[string]any)
+	if headers["Authorization"] != "[REDACTED]" || headers["X-Safe"] != "visible-header" {
+		t.Fatalf("unexpected headers redaction: %#v", headers)
+	}
+	nested, _ := inp["nested"].(map[string]any)
+	cfg, _ := nested["config"].(map[string]any)
+	if cfg["secret"] != "[REDACTED]" || cfg["pin"] != "[REDACTED]" {
+		t.Fatalf("unexpected nested config redaction: %#v", cfg)
+	}
+	entries, _ := inp["entries"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry in slice, got %#v", entries)
+	}
+	entry0, _ := entries[0].(map[string]any)
+	if entry0["password"] != "[REDACTED]" || entry0["pin"] != "[REDACTED]" {
+		t.Fatalf("unexpected slice entry redaction: %#v", entry0)
+	}
+	if inp["host"] != "api.example.test" || inp["port"] != float64(443) {
+		t.Fatalf("safe fields should survive redaction: host=%#v port=%#v", inp["host"], inp["port"])
+	}
+
+	// 2. Stream SSE path (initial catch-up + incremental append) must never leak secrets.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	gotInitial := make(chan struct{}, 1)
+	gotIncremental := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var streamPayloads [][]byte
+
+	done := make(chan error, 1)
+	go func() {
+		done <- eng.Stream(ctx, term, StreamOptions{Interval: 20 * time.Millisecond}, func(ev StreamEvent) error {
+			raw, _ := json.Marshal(ev)
+			mu.Lock()
+			streamPayloads = append(streamPayloads, raw)
+			mu.Unlock()
+			if ev.Type == StreamEventItems {
+				if strings.Contains(string(raw), "toolu_sec_1") {
+					select {
+					case gotInitial <- struct{}{}:
+					default:
+					}
+				}
+				if strings.Contains(string(raw), "toolu_sec_2") {
+					select {
+					case gotIncremental <- struct{}{}:
+					default:
+					}
+				}
+			}
+			return nil
+		})
+	}()
+
+	select {
+	case <-gotInitial:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial redacted stream event")
+	}
+
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incLine := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sec_2","name":"custom_api","input":{"password":"incremental-pw-333","token":889900,"auth":{"secret":"inc-auth-secret-222"},"headers":{"Authorization":"inc-header-secret-111"}}}]}}` + "\n"
+	_, _ = f.WriteString(incLine)
+	_ = f.Close()
+
+	select {
+	case <-gotIncremental:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for incremental redacted stream event")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stream did not exit after cancel")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(streamPayloads) < 2 {
+		t.Fatalf("expected at least 2 stream events, got %d", len(streamPayloads))
+	}
+	for i, payload := range streamPayloads {
+		assertNoLeaks(fmt.Sprintf("StreamEvent[%d]", i), payload)
+	}
+}
+
+func TestRemoteMirrorEvictionAndPruneRemoveDiskFiles(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	remotePathByAddr := map[string]string{
+		"vps/t1": "/home/vps/.claude/projects/-srv/s1.jsonl",
+		"vps/t2": "/home/vps/.claude/projects/-srv/s2.jsonl",
+		"vps/t3": "/home/vps/.claude/projects/-srv/s3.jsonl",
+	}
+	source := remoteSourceFunc(func(_ context.Context, _ string, term TerminalContext, _ int64, _ int64) (RemoteChunk, error) {
+		return RemoteChunk{
+			Agent:      AgentClaude,
+			SessionID:  "sid-" + term.Address,
+			RemotePath: remotePathByAddr[term.Address],
+			Offset:     0,
+			TotalSize:  48,
+			Data:       []byte(`{"type":"user","message":{"content":"hello"}}` + "\n"),
+		}, nil
+	})
+
+	mirror := NewRemoteMirror(stateDir, source, func() time.Time { return now })
+	mirror.maxEntries = 2
+
+	ref1, err := mirror.Sync(t.Context(), TerminalContext{Address: "vps/t1", Cwd: "/srv"})
+	if err != nil || ref1 == nil {
+		t.Fatalf("sync t1 failed: err=%v ref=%+v", err, ref1)
+	}
+	if _, err := os.Stat(ref1.FullPath); err != nil {
+		t.Fatalf("expected t1 mirror file on disk: %v", err)
+	}
+
+	now = now.Add(time.Second)
+	ref2, err := mirror.Sync(t.Context(), TerminalContext{Address: "vps/t2", Cwd: "/srv"})
+	if err != nil || ref2 == nil {
+		t.Fatalf("sync t2 failed: err=%v ref=%+v", err, ref2)
+	}
+	if _, err := os.Stat(ref2.FullPath); err != nil {
+		t.Fatalf("expected t2 mirror file on disk: %v", err)
+	}
+
+	// Syncing a 3rd address with maxEntries=2 must LRU-evict vps/t1 AND delete its file on disk.
+	now = now.Add(time.Second)
+	ref3, err := mirror.Sync(t.Context(), TerminalContext{Address: "vps/t3", Cwd: "/srv"})
+	if err != nil || ref3 == nil {
+		t.Fatalf("sync t3 failed: err=%v ref=%+v", err, ref3)
+	}
+	if _, err := os.Stat(ref1.FullPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected evicted mirror file %s to be deleted, stat err=%v", ref1.FullPath, err)
+	}
+	if _, err := os.Stat(ref2.FullPath); err != nil {
+		t.Fatalf("expected live mirror file t2 to remain: %v", err)
+	}
+	if _, err := os.Stat(ref3.FullPath); err != nil {
+		t.Fatalf("expected live mirror file t3 to remain: %v", err)
+	}
+
+	// Session switch on vps/t2 must remove the previous mirror file on disk.
+	now = now.Add(time.Second)
+	remotePathByAddr["vps/t2"] = "/home/vps/.claude/projects/-srv/s2-next.jsonl"
+	ref2Next, err := mirror.Sync(t.Context(), TerminalContext{Address: "vps/t2", Cwd: "/srv"})
+	if err != nil || ref2Next == nil || ref2Next.FullPath == ref2.FullPath {
+		t.Fatalf("session switch sync t2 failed: err=%v ref=%+v", err, ref2Next)
+	}
+	if _, err := os.Stat(ref2.FullPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected old session mirror file %s to be deleted, stat err=%v", ref2.FullPath, err)
+	}
+	if _, err := os.Stat(ref2Next.FullPath); err != nil {
+		t.Fatalf("expected new session mirror file %s to exist: %v", ref2Next.FullPath, err)
+	}
+
+	// Guard check: an entry pointing outside mirrorRoot must never be deleted on Prune.
+	outsideFile := filepath.Join(stateDir, "outside-keep.jsonl")
+	if err := os.WriteFile(outsideFile, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mirror.mu.Lock()
+	mirror.entries["vps/escape"] = &remoteMirrorEntry{
+		localPath:  outsideFile,
+		lastSyncAt: now.Add(-time.Hour),
+	}
+	mirror.mu.Unlock()
+
+	// Prune keeping only vps/t3 must remove vps/t2's file and leave both vps/t3 and outsideFile intact.
+	mirror.Prune(map[string]struct{}{"vps/t3": {}})
+	if _, err := os.Stat(ref2Next.FullPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected pruned mirror file %s to be deleted, stat err=%v", ref2Next.FullPath, err)
+	}
+	if _, err := os.Stat(ref3.FullPath); err != nil {
+		t.Fatalf("expected live mirror file t3 to remain after prune: %v", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("expected file outside mirrorRoot to never be deleted: %v", err)
+	}
+}
+
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

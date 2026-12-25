@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1228,28 +1229,171 @@ func loadAgyFullTranscriptLines(fullPath string) map[int]jsonObj {
 	return out
 }
 
+const (
+	maxInputMapKeys   = 12
+	maxInputSliceLen  = 16
+	maxInputStringLen = 2000
+	maxInputDepth     = 12
+)
+
 func redactInputMap(input jsonObj) map[string]any {
 	if len(input) == 0 {
 		return nil
 	}
-	out := make(map[string]any, min(len(input), 12))
-	count := 0
-	for k, v := range input {
-		if count >= 12 {
-			break
-		}
-		switch tv := v.(type) {
-		case string:
-			out[k] = clipText(redact.Text(tv), 2000)
-		case bool, float64, int, int64:
-			out[k] = tv
-		}
-		count++
-	}
-	if len(out) == 0 {
+	normalized, ok := normalizeJSONValue(map[string]any(input), 0).(map[string]any)
+	if !ok || len(normalized) == 0 {
 		return nil
 	}
-	return out
+	redacted := redact.InputMap(normalized)
+	bounded, _ := sanitizeAndBoundInputValue(redacted, 0).(map[string]any)
+	if len(bounded) == 0 {
+		return nil
+	}
+	return bounded
+}
+
+func normalizeJSONValue(v any, depth int) any {
+	if depth >= maxInputDepth {
+		return "[REDACTED DEPTH LIMIT]"
+	}
+	switch tv := v.(type) {
+	case jsonObj:
+		if tv == nil {
+			return nil
+		}
+		out := make(map[string]any, len(tv))
+		for k, item := range tv {
+			out[k] = normalizeJSONValue(item, depth+1)
+		}
+		return out
+	case map[string]any:
+		if tv == nil {
+			return nil
+		}
+		out := make(map[string]any, len(tv))
+		for k, item := range tv {
+			out[k] = normalizeJSONValue(item, depth+1)
+		}
+		return out
+	case []any:
+		if tv == nil {
+			return nil
+		}
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = normalizeJSONValue(item, depth+1)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func sanitizeAndBoundInputValue(v any, depth int) any {
+	if depth >= maxInputDepth {
+		return "[REDACTED DEPTH LIMIT]"
+	}
+	switch tv := v.(type) {
+	case string:
+		return clipText(tv, maxInputStringLen)
+	case bool, float64, int, int64, uint64, json.Number, nil:
+		return tv
+	case map[string]any:
+		if len(tv) == 0 {
+			return nil
+		}
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		limit := min(len(keys), maxInputMapKeys)
+		out := make(map[string]any, limit)
+		for _, k := range keys[:limit] {
+			item := tv[k]
+			if isExtraSensitiveInputKey(k) {
+				out[k] = maskExtraSensitiveValue(item)
+				continue
+			}
+			sanitized := sanitizeAndBoundInputValue(item, depth+1)
+			if sanitized != nil || item == nil {
+				out[k] = sanitized
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	case map[string]string:
+		if len(tv) == 0 {
+			return nil
+		}
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		limit := min(len(keys), maxInputMapKeys)
+		out := make(map[string]any, limit)
+		for _, k := range keys[:limit] {
+			item := tv[k]
+			if isExtraSensitiveInputKey(k) {
+				out[k] = maskExtraSensitiveValue(item)
+				continue
+			}
+			out[k] = clipText(item, maxInputStringLen)
+		}
+		return out
+	case []any:
+		if len(tv) == 0 {
+			return nil
+		}
+		limit := min(len(tv), maxInputSliceLen)
+		out := make([]any, 0, limit)
+		for _, item := range tv[:limit] {
+			out = append(out, sanitizeAndBoundInputValue(item, depth+1))
+		}
+		return out
+	case []string:
+		if len(tv) == 0 {
+			return nil
+		}
+		limit := min(len(tv), maxInputSliceLen)
+		out := make([]any, 0, limit)
+		for _, item := range tv[:limit] {
+			out = append(out, clipText(item, maxInputStringLen))
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func isExtraSensitiveInputKey(name string) bool {
+	normalized := strings.ToLower(strings.NewReplacer("-", "_", ".", "_").Replace(strings.TrimSpace(name)))
+	switch normalized {
+	case "pin", "pin_code", "pincode", "passcode", "passphrase", "otp", "otp_code", "mfa_code":
+		return true
+	}
+	prefixed := "_" + normalized
+	for _, suffix := range []string{"_pin", "_pin_code", "_pincode", "_passcode", "_passphrase", "_otp", "_otp_code", "_mfa_code", "_authorization"} {
+		if strings.HasSuffix(prefixed, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskExtraSensitiveValue(v any) any {
+	if s, ok := v.(string); ok {
+		if s == "" {
+			return ""
+		}
+		if strings.HasPrefix(s, "[REDACTED") && strings.IndexByte(s, ']') == len(s)-1 {
+			return s
+		}
+	}
+	return "[REDACTED]"
 }
 
 func boundRedact(text string, maxBytes int) string {

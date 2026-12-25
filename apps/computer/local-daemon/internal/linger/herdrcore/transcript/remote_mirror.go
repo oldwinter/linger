@@ -118,7 +118,7 @@ func (m *RemoteMirror) Sync(ctx context.Context, term TerminalContext) (*Session
 		chunk.Data = chunk.Data[:m.maxChunk]
 	}
 
-	mirrorRoot := filepath.Join(m.stateDir, "remote-mirror")
+	mirrorRoot := m.mirrorRoot()
 	if err := os.MkdirAll(mirrorRoot, 0700); err != nil {
 		return nil, err
 	}
@@ -136,10 +136,13 @@ func (m *RemoteMirror) Sync(ctx context.Context, term TerminalContext) (*Session
 		if err := WriteFileAtomic(localPath, chunk.Data); err != nil {
 			return nil, err
 		}
+		oldLocalPath := ""
 		if entry == nil {
 			m.evictOneLRULocked()
 			entry = &remoteMirrorEntry{}
 			m.entries[key] = entry
+		} else if entry.localPath != "" && filepath.Clean(entry.localPath) != filepath.Clean(localPath) {
+			oldLocalPath = entry.localPath
 		}
 		entry.agent = normalizeAgentName(chunk.Agent)
 		if entry.agent == "" {
@@ -150,6 +153,9 @@ func (m *RemoteMirror) Sync(ctx context.Context, term TerminalContext) (*Session
 		entry.localPath = localPath
 		entry.localOffset = int64(len(chunk.Data))
 		entry.lastSyncAt = now
+		if oldLocalPath != "" {
+			m.removeMirrorFileLocked(oldLocalPath)
+		}
 		return m.refFromEntry(machine, entry), nil
 	}
 
@@ -179,18 +185,49 @@ func (m *RemoteMirror) Sync(ctx context.Context, term TerminalContext) (*Session
 	return m.refFromEntry(machine, entry), nil
 }
 
-// Prune evicts remote mirror entries for addresses no longer live.
+// Prune evicts remote mirror entries for addresses no longer live and removes
+// their backing local mirror files.
 func (m *RemoteMirror) Prune(liveAddresses map[string]struct{}) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
-	for addr := range m.entries {
+	for addr, entry := range m.entries {
 		if _, alive := liveAddresses[addr]; !alive {
 			delete(m.entries, addr)
+			if entry != nil {
+				m.removeMirrorFileLocked(entry.localPath)
+			}
 		}
 	}
 	m.mu.Unlock()
+}
+
+func (m *RemoteMirror) mirrorRoot() string {
+	return filepath.Join(m.stateDir, "remote-mirror")
+}
+
+func (m *RemoteMirror) removeMirrorFileLocked(localPath string) {
+	if localPath == "" || m.stateDir == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(m.mirrorRoot())
+	cleanPath := filepath.Clean(localPath)
+	rel, err := filepath.Rel(cleanRoot, cleanPath)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return
+	}
+	for _, entry := range m.entries {
+		if entry != nil && entry.localPath != "" && filepath.Clean(entry.localPath) == cleanPath {
+			return
+		}
+	}
+	root, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	_ = root.Remove(rel)
 }
 
 func (m *RemoteMirror) refFromEntry(machine string, entry *remoteMirrorEntry) *SessionRef {
@@ -223,6 +260,10 @@ func (m *RemoteMirror) evictOneLRULocked() {
 		}
 	}
 	if !first {
+		evicted := m.entries[oldestKey]
 		delete(m.entries, oldestKey)
+		if evicted != nil {
+			m.removeMirrorFileLocked(evicted.localPath)
+		}
 	}
 }
