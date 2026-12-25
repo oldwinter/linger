@@ -1,6 +1,7 @@
 import { isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 import {
+  applyExplicitForget,
   nextFenceState,
   normalizeMemoryLine,
   reconcileSilentMemoryDeletions,
@@ -171,6 +172,8 @@ export interface Stage0RunOutcome<TDoc extends TidyupMemoryDocument> {
   readonly document: TDoc;
   readonly salvagedCount: number;
   readonly dedupedCount: number;
+  readonly outboundJournalCount: number;
+  readonly outboundRetiredCount: number;
   readonly bytesSaved: number;
 }
 
@@ -214,6 +217,8 @@ export async function runStage0SalvageWithStats<
       document,
       salvagedCount: 0,
       dedupedCount: 0,
+      outboundJournalCount: 0,
+      outboundRetiredCount: 0,
       bytesSaved: 0,
     };
   }
@@ -224,6 +229,8 @@ export async function runStage0SalvageWithStats<
       document,
       salvagedCount: 0,
       dedupedCount: 0,
+      outboundJournalCount: 0,
+      outboundRetiredCount: 0,
       bytesSaved: 0,
     };
   }
@@ -231,29 +238,30 @@ export async function runStage0SalvageWithStats<
   const afterBytes = utf8Bytes(salvageResult.cleanedMemory);
   const bytesSaved = Math.max(0, beforeBytes - afterBytes);
   const occurredIso = new Date(nowMs).toISOString();
+  const newlyRetired = salvageResult.salvaged.map((item) =>
+    makeRetiredMemoryEntry(item.rawLine, "salvaged", nowMs),
+  );
+  const outboundRetiredCount = new Set(
+    newlyRetired.map((entry) => entry.fingerprint),
+  ).size;
   const mergedRetired =
-    salvageResult.salvaged.length > 0
-      ? mergeRetiredEntries(
-          document.retired_entries,
-          salvageResult.salvaged.map((item) =>
-            makeRetiredMemoryEntry(item.normalizedLine, "salvaged", nowMs),
-          ),
-          nowMs,
-        )
+    newlyRetired.length > 0
+      ? mergeRetiredEntries(document.retired_entries, newlyRetired, nowMs)
       : undefined;
+  const outboundJournals = deduplicateOutboundJournals(
+    salvageResult.salvaged.map((item) => ({
+      monthKey: item.monthKey,
+      entryLine: item.journalLine,
+    })),
+    occurredIso,
+  );
   const updated = await memory.commit(
     agentId,
     {
       ...document,
       memory: salvageResult.cleanedMemory,
-      ...(salvageResult.salvaged.length > 0
-        ? {
-            salvaged_journals: salvageResult.salvaged.map((item) => ({
-              month_key: item.monthKey,
-              entry_line: item.journalLine,
-              occurred_at: occurredIso,
-            })),
-          }
+      ...(outboundJournals.length > 0
+        ? { salvaged_journals: outboundJournals }
         : {}),
       ...(mergedRetired ? { retired_entries: mergedRetired } : {}),
       revision_source: "salvage",
@@ -271,12 +279,16 @@ export async function runStage0SalvageWithStats<
     agentId,
     salvagedCount: salvageResult.salvaged.length,
     dedupedCount: salvageResult.dedupedCount,
+    outboundJournalCount: outboundJournals.length,
+    outboundRetiredCount,
     bytesSaved,
   });
   return {
     document: updated,
     salvagedCount: salvageResult.salvaged.length,
     dedupedCount: salvageResult.dedupedCount,
+    outboundJournalCount: outboundJournals.length,
+    outboundRetiredCount,
     bytesSaved,
   };
 }
@@ -446,7 +458,13 @@ export function verifyConsolidateCandidate(options: {
   });
   const edited = applyMemoryEdits(appliedOps.markdown, candidate.edits);
   const explicitForgets = extractExplicitForgetsFromEdits(candidate.edits);
-  const forgottenLines = collectExplicitForgottenTexts(explicitForgets);
+  // Derive retired lines strictly from durable lines actually removed by
+  // explicit `forget` edits (including whole-section `content: "*"` forgets,
+  // while never charging unmatched named targets against the 500-entry cap).
+  const forgottenLines = applyExplicitForget(
+    appliedOps.markdown,
+    explicitForgets,
+  ).removedEntries.map((entry) => entry.line);
   if (
     appliedOps.retiredLines.length + forgottenLines.length >
     MAX_RETIRED_ENTRIES_PER_COMMIT
@@ -459,7 +477,7 @@ export function verifyConsolidateCandidate(options: {
     explicitForgets,
     appliedOps.authorizedRemovedSectionLines,
   );
-  const guarded = reconcileSilentMemoryDeletions(
+  let guarded = reconcileSilentMemoryDeletions(
     previous,
     edited,
     combinedForgets,
@@ -471,14 +489,42 @@ export function verifyConsolidateCandidate(options: {
     promptMeta?.evidenceTexts ?? [],
     { nowMs },
   );
-  const actualBytes = utf8Bytes(antiRes.markdown);
+  let finalMarkdown = antiRes.markdown;
+  if (antiRes.blocked.length > 0) {
+    // If anti-resurrection stripped a bullet-equivalent rewrite (e.g. `- foo`
+    // replacing baseline `* foo`), restore the exact baseline line so no
+    // non-forgotten baseline entry can ever be lost.
+    const postBlockedGuard = reconcileSilentMemoryDeletions(
+      previous,
+      finalMarkdown,
+      combinedForgets,
+    );
+    if (postBlockedGuard.restored) {
+      finalMarkdown = postBlockedGuard.markdown;
+      guarded = {
+        markdown: finalMarkdown,
+        restored: true,
+        restoredEntries: [
+          ...guarded.restoredEntries,
+          ...postBlockedGuard.restoredEntries,
+        ],
+        restoredHeadings: [
+          ...new Set([
+            ...guarded.restoredHeadings,
+            ...postBlockedGuard.restoredHeadings,
+          ]),
+        ],
+      };
+    }
+  }
+  const actualBytes = utf8Bytes(finalMarkdown);
   if (actualBytes > memoryLimit) {
     throw new InvalidMemoryOutputError(
       `Memory exceeds its limit (${actualBytes} > ${memoryLimit} UTF-8 bytes; over by ${actualBytes - memoryLimit} bytes) — shorten newly added text or use ops (demote/merge) to stay within max_memory_bytes (${memoryLimit})`,
     );
   }
   return {
-    markdown: antiRes.markdown,
+    markdown: finalMarkdown,
     guarded,
     ops: appliedOps,
     blocked: antiRes.blocked,
@@ -1467,23 +1513,61 @@ export function salvageDreamProtectedOps(options: {
   }
 }
 
-export function buildConsolidateCommitExtras(options: {
-  readonly existingRetired: readonly RetiredMemoryEntry[] | undefined;
-  readonly opsResult: ApplyMemoryLineOpsResult | undefined;
-  readonly explicitForgetLines: readonly string[];
-  readonly nowMs: number;
-}): {
+export interface ConsolidateCommitExtras {
   readonly retired_entries?: RetiredMemoryEntry[];
   readonly salvaged_journals?: {
     readonly month_key: string;
     readonly entry_line: string;
     readonly occurred_at: string;
   }[];
-} {
+}
+
+export interface CommitSidecarsWithStats {
+  readonly extras: ConsolidateCommitExtras;
+  readonly outboundJournalCount: number;
+  readonly outboundRetiredCount: number;
+}
+
+function deduplicateOutboundJournals(
+  entries: readonly {
+    readonly monthKey: string;
+    readonly entryLine: string;
+  }[],
+  occurredIso: string,
+): {
+  readonly month_key: string;
+  readonly entry_line: string;
+  readonly occurred_at: string;
+}[] {
+  const out: {
+    readonly month_key: string;
+    readonly entry_line: string;
+    readonly occurred_at: string;
+  }[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const key = `${entry.monthKey}\u0000${normalizeMemoryLine(entry.entryLine)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      month_key: entry.monthKey,
+      entry_line: entry.entryLine,
+      occurred_at: occurredIso,
+    });
+  }
+  return out;
+}
+
+export function buildCommitSidecarsWithStats(options: {
+  readonly existingRetired: readonly RetiredMemoryEntry[] | undefined;
+  readonly opsResult: ApplyMemoryLineOpsResult | undefined;
+  readonly explicitForgetLines: readonly string[];
+  readonly nowMs: number;
+}): CommitSidecarsWithStats {
   const { existingRetired, opsResult, explicitForgetLines, nowMs } = options;
   const newlyRetired: RetiredMemoryEntry[] = [
     ...(opsResult?.retiredLines ?? []).map((item) =>
-      makeRetiredMemoryEntry(item.normalizedLine, item.reason, nowMs),
+      makeRetiredMemoryEntry(item.rawLine, item.reason, nowMs),
     ),
     ...explicitForgetLines.map((line) =>
       makeRetiredMemoryEntry(line, "forgotten", nowMs),
@@ -1502,22 +1586,37 @@ export function buildConsolidateCommitExtras(options: {
       `Commit produced ${opsResult.demotedJournals.length} demoted journals, exceeding the per-commit limit (${MAX_SALVAGED_JOURNALS_PER_COMMIT})`,
     );
   }
+  const outboundRetiredCount = new Set(
+    newlyRetired.map((entry) => entry.fingerprint),
+  ).size;
   const nextRetiredEntries =
     newlyRetired.length > 0
       ? mergeRetiredEntries(existingRetired, newlyRetired, nowMs)
       : undefined;
-  const demotedJournals =
+  const occurredIso = new Date(nowMs).toISOString();
+  const dedupedJournals =
     opsResult && opsResult.demotedJournals.length > 0
-      ? opsResult.demotedJournals.map((entry) => ({
-          month_key: entry.monthKey,
-          entry_line: entry.entryLine,
-          occurred_at: new Date(nowMs).toISOString(),
-        }))
-      : undefined;
+      ? deduplicateOutboundJournals(opsResult.demotedJournals, occurredIso)
+      : [];
+  const demotedJournals =
+    dedupedJournals.length > 0 ? dedupedJournals : undefined;
   return {
-    ...(nextRetiredEntries ? { retired_entries: nextRetiredEntries } : {}),
-    ...(demotedJournals ? { salvaged_journals: demotedJournals } : {}),
+    extras: {
+      ...(nextRetiredEntries ? { retired_entries: nextRetiredEntries } : {}),
+      ...(demotedJournals ? { salvaged_journals: demotedJournals } : {}),
+    },
+    outboundJournalCount: dedupedJournals.length,
+    outboundRetiredCount,
   };
+}
+
+export function buildConsolidateCommitExtras(options: {
+  readonly existingRetired: readonly RetiredMemoryEntry[] | undefined;
+  readonly opsResult: ApplyMemoryLineOpsResult | undefined;
+  readonly explicitForgetLines: readonly string[];
+  readonly nowMs: number;
+}): ConsolidateCommitExtras {
+  return buildCommitSidecarsWithStats(options).extras;
 }
 
 export function parseConsolidatePromptMetadata(
@@ -1565,14 +1664,6 @@ export function parseConsolidatePromptMetadata(
   }
 }
 
-function isScopedLineMap(
-  values:
-    | readonly ScopedForgottenLine[]
-    | ReadonlyMap<string, ReadonlySet<string>>,
-): values is ReadonlyMap<string, ReadonlySet<string>> {
-  return !Array.isArray(values);
-}
-
 function combineExplicitForgetOptions(
   fromEdits: ExplicitForgetOptions,
   fromOps: readonly ScopedForgottenLine[],
@@ -1593,25 +1684,6 @@ function combineExplicitForgetOptions(
       ...fromOps,
     ],
   };
-}
-
-function collectExplicitForgottenTexts(
-  forgets: ExplicitForgetOptions,
-): string[] {
-  const out: string[] = [];
-  if (forgets.forgottenLines) {
-    for (const line of forgets.forgottenLines) out.push(line);
-  }
-  if (forgets.forgottenSectionLines) {
-    if (isScopedLineMap(forgets.forgottenSectionLines)) {
-      for (const lines of forgets.forgottenSectionLines.values()) {
-        for (const line of lines) out.push(line);
-      }
-    } else {
-      for (const entry of forgets.forgottenSectionLines) out.push(entry.line);
-    }
-  }
-  return out;
 }
 
 function mergeRetiredEntries(

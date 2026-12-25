@@ -100,6 +100,16 @@ export function nextFenceState(
   return { fence: marker, isFenceLine: true };
 }
 
+/**
+ * Exact line key preserving leading indentation, exact bullet marker, and all
+ * internal whitespace (including consecutive spaces inside inline code). Only
+ * strips trailing CR and trailing horizontal whitespace.
+ */
+export function exactPreservedLineKey(line: string): string {
+  const withoutTrailing = line.replace(/\r$/u, "").replace(/[ \t]+$/u, "");
+  return withoutTrailing.trim().length > 0 ? withoutTrailing : "";
+}
+
 /** Normalizes a durable memory line for resilient identity comparison. */
 export function normalizeMemoryLine(line: string): string {
   return line.trim().replace(/\s+/gu, " ");
@@ -156,9 +166,14 @@ export function canonicalSimilarityText(raw: string): string {
     .trim();
 }
 
-/** Computes a stable 64-char SHA-256 fingerprint for a normalized memory line. */
+/**
+ * Computes a stable 64-char SHA-256 persistence fingerprint for a durable
+ * memory line, preserving punctuation, symbols, bullet markers, indentation,
+ * and internal whitespace so distinct facts (e.g. `C` vs `C++`) never collide.
+ */
 export function memoryLineFingerprint(line: string): string {
-  return sha256Hex(canonicalSimilarityText(line) || normalizeMemoryLine(line));
+  const exact = exactPreservedLineKey(line);
+  return sha256Hex(exact || line);
 }
 
 function similarityTokens(raw: string): Set<string> {
@@ -275,13 +290,14 @@ export function makeRetiredMemoryEntry(
   reason: RetiredMemoryEntry["reason"],
   nowMs = Date.now(),
 ): RetiredMemoryEntry {
-  const normalized = normalizeMemoryLine(line);
+  const exact = exactPreservedLineKey(line);
+  const storedText = exact.trim() || line.trim();
   return {
     normalized_text: truncateUtf8Bytes(
-      normalized,
+      storedText,
       MAX_RETIRED_ENTRY_TEXT_BYTES,
     ),
-    fingerprint: memoryLineFingerprint(normalized),
+    fingerprint: memoryLineFingerprint(exact || storedText),
     reason,
     retired_at: new Date(nowMs).toISOString(),
     expires_at: new Date(nowMs + ANTI_RESURRECTION_WINDOW_MS).toISOString(),
@@ -291,9 +307,12 @@ export function makeRetiredMemoryEntry(
 /**
  * 14-day Anti-Resurrection Guard:
  * Inspects durable lines newly added in `candidateMarkdown` (absent from
- * `baselineMarkdown`). If a new line closely matches (`similarity >= 0.8`) any
- * line retired, forgotten, or salvaged within the last 14 days AND lacks strong
- * fresh grounding (`grounding < 0.5`) in `freshEvidenceTexts`, the line is
+ * `baselineMarkdown`). Uses a two-phase exact-key reservation pass first so
+ * unchanged (or guardrail-restored) baseline lines always keep their 1-for-1
+ * slot and can never be stolen by an earlier modified or resurrected variant.
+ * Any remaining unreserved line that closely matches (`similarity >= 0.8`) a
+ * line retired, forgotten, or salvaged within the last 14 days AND lacks
+ * strong fresh grounding (`grounding < 0.5`) in `freshEvidenceTexts` is
  * automatically stripped so retired memory never creeps back in.
  */
 export function filterResurrectedMemoryLines(
@@ -316,52 +335,144 @@ export function filterResurrectedMemoryLines(
   const groundThreshold =
     options.groundingThreshold ?? GROUNDING_EVIDENCE_THRESHOLD;
 
-  // Existing baseline lines are never blocked by the anti-resurrection guard;
-  // it only guards against newly introduced lines re-adding retired entries.
-  const baselineCounts = new Map<string, number>();
+  // Count exact baseline durable lines per section (preserving indentation,
+  // bullet marker, and internal whitespace).
+  const baselineBySection = new Map<string, Map<string, number>>();
   {
     let fence: string | undefined;
+    let section = "";
     for (const line of baselineMarkdown.split("\n")) {
       const state = nextFenceState(line, fence);
       fence = state.fence;
       if (state.isFenceLine || fence !== undefined) continue;
+      const headingMatch = HEADING.exec(line);
+      if (headingMatch?.[1]) {
+        section = headingMatch[1].trim();
+        continue;
+      }
       if (!isDurableLine(line, false)) continue;
-      const key = normalizeMemoryLine(line);
-      baselineCounts.set(key, (baselineCounts.get(key) ?? 0) + 1);
+      const key = exactPreservedLineKey(line);
+      if (!key) continue;
+      let bucket = baselineBySection.get(section);
+      if (!bucket) {
+        bucket = new Map<string, number>();
+        baselineBySection.set(section, bucket);
+      }
+      bucket.set(key, (bucket.get(key) ?? 0) + 1);
     }
   }
 
+  interface CandidateLineInfo {
+    readonly index: number;
+    readonly line: string;
+    readonly section: string;
+    readonly durable: boolean;
+    readonly exactKey: string;
+  }
+  const candidateLines = candidateMarkdown.split("\n");
+  const parsedCandidate: CandidateLineInfo[] = [];
+  {
+    let fence: string | undefined;
+    let section = "";
+    for (let i = 0; i < candidateLines.length; i += 1) {
+      const line = candidateLines[i]!;
+      const state = nextFenceState(line, fence);
+      fence = state.fence;
+      if (state.isFenceLine || fence !== undefined) {
+        parsedCandidate.push({
+          index: i,
+          line,
+          section,
+          durable: false,
+          exactKey: "",
+        });
+        continue;
+      }
+      const headingMatch = HEADING.exec(line);
+      if (headingMatch?.[1]) {
+        section = headingMatch[1].trim();
+        parsedCandidate.push({
+          index: i,
+          line,
+          section,
+          durable: false,
+          exactKey: "",
+        });
+        continue;
+      }
+      if (!isDurableLine(line, false)) {
+        parsedCandidate.push({
+          index: i,
+          line,
+          section,
+          durable: false,
+          exactKey: "",
+        });
+        continue;
+      }
+      parsedCandidate.push({
+        index: i,
+        line,
+        section,
+        durable: true,
+        exactKey: exactPreservedLineKey(line),
+      });
+    }
+  }
+
+  // Phase 1A: reserve exact same-section baseline lines 1-for-1 before
+  // inspecting any modified or resurrected variants.
+  const reservedAsBaseline = new Set<number>();
+  for (const item of parsedCandidate) {
+    if (!item.durable || !item.exactKey) continue;
+    const bucket = baselineBySection.get(item.section);
+    const remaining = bucket?.get(item.exactKey) ?? 0;
+    if (remaining > 0) {
+      bucket!.set(item.exactKey, remaining - 1);
+      reservedAsBaseline.add(item.index);
+    }
+  }
+
+  // Phase 1B: reserve exact cross-section moves from any unconsumed baseline slots.
+  const remainingBaselineGlobal = new Map<string, number>();
+  for (const bucket of baselineBySection.values()) {
+    for (const [key, count] of bucket.entries()) {
+      if (count > 0) {
+        remainingBaselineGlobal.set(
+          key,
+          (remainingBaselineGlobal.get(key) ?? 0) + count,
+        );
+      }
+    }
+  }
+  if (remainingBaselineGlobal.size > 0) {
+    for (const item of parsedCandidate) {
+      if (
+        !item.durable ||
+        !item.exactKey ||
+        reservedAsBaseline.has(item.index)
+      ) {
+        continue;
+      }
+      const remaining = remainingBaselineGlobal.get(item.exactKey) ?? 0;
+      if (remaining > 0) {
+        remainingBaselineGlobal.set(item.exactKey, remaining - 1);
+        reservedAsBaseline.add(item.index);
+      }
+    }
+  }
+
+  // Phase 2: evaluate ONLY unreserved lines against the retired ledger.
   const kept: string[] = [];
   const blocked: BlockedResurrection[] = [];
-  let fence: string | undefined;
-  let section = "";
 
-  for (const line of candidateMarkdown.split("\n")) {
-    const state = nextFenceState(line, fence);
-    fence = state.fence;
-    if (state.isFenceLine || fence !== undefined) {
-      kept.push(line);
-      continue;
-    }
-    const headingMatch = HEADING.exec(line);
-    if (headingMatch?.[1]) {
-      section = headingMatch[1].trim();
-      kept.push(line);
-      continue;
-    }
-    if (!isDurableLine(line, false)) {
-      kept.push(line);
-      continue;
-    }
-    const key = normalizeMemoryLine(line);
-    const existingCount = baselineCounts.get(key) ?? 0;
-    if (existingCount > 0) {
-      baselineCounts.set(key, existingCount - 1);
-      kept.push(line);
+  for (const item of parsedCandidate) {
+    if (!item.durable || reservedAsBaseline.has(item.index)) {
+      kept.push(item.line);
       continue;
     }
 
-    const candidateFp = memoryLineFingerprint(key);
+    const candidateFp = memoryLineFingerprint(item.exactKey);
     let bestMatch:
       | { readonly entry: RetiredMemoryEntry; readonly similarity: number }
       | undefined;
@@ -369,7 +480,7 @@ export function filterResurrectedMemoryLines(
       const similarity =
         entry.fingerprint === candidateFp
           ? 1
-          : memoryLineSimilarity(key, entry.normalized_text);
+          : memoryLineSimilarity(item.line, entry.normalized_text);
       if (similarity >= simThreshold) {
         if (!bestMatch || similarity > bestMatch.similarity) {
           bestMatch = { entry, similarity };
@@ -378,11 +489,14 @@ export function filterResurrectedMemoryLines(
     }
 
     if (bestMatch) {
-      const groundingScore = evidenceGroundingScore(key, freshEvidenceTexts);
+      const groundingScore = evidenceGroundingScore(
+        item.line,
+        freshEvidenceTexts,
+      );
       if (groundingScore < groundThreshold) {
         blocked.push({
-          section,
-          line,
+          section: item.section,
+          line: item.line,
           matchedRetiredText: bestMatch.entry.normalized_text,
           similarity: bestMatch.similarity,
           groundingScore,
@@ -391,7 +505,7 @@ export function filterResurrectedMemoryLines(
         continue;
       }
     }
-    kept.push(line);
+    kept.push(item.line);
   }
 
   if (blocked.length === 0) {

@@ -2153,4 +2153,234 @@ describe("14-day retired-line anti-resurrection guard", () => {
       );
     expect(dreamOverhead).toBeLessThanOrEqual(2_700);
   });
+
+  it("preserves ordinary indented, bullet, and inline-space variants in Stage-0 while deduplicating truly identical lines (R3 P1-A)", () => {
+    // Child before top-level and top-level before child must both stay intact.
+    const childFirst = "## Notes\n\n- Parent\n  - note\n- note\n";
+    const childFirstRes = salvageEphemeralStatusLines(childFirst, {
+      nowMs: NOW,
+    });
+    expect(childFirstRes.dedupedCount).toBe(0);
+    expect(childFirstRes.salvaged).toHaveLength(0);
+    expect(childFirstRes.cleanedMemory).toBe(childFirst);
+
+    const topFirst = "## Notes\n\n- Parent\n- note\n  - note\n";
+    const topFirstRes = salvageEphemeralStatusLines(topFirst, { nowMs: NOW });
+    expect(topFirstRes.dedupedCount).toBe(0);
+    expect(topFirstRes.salvaged).toHaveLength(0);
+    expect(topFirstRes.cleanedMemory).toBe(topFirst);
+
+    // Inline consecutive spaces and distinct bullet markers must not collide.
+    const spaceAndBullet = [
+      "## Notes",
+      "",
+      "- `\u03b1 \u03b2`",
+      "- `\u03b1  \u03b2`",
+      "- note",
+      "* note",
+      "",
+    ].join("\n");
+    const spaceRes = salvageEphemeralStatusLines(spaceAndBullet, {
+      nowMs: NOW,
+    });
+    expect(spaceRes.dedupedCount).toBe(0);
+    expect(spaceRes.cleanedMemory).toBe(spaceAndBullet);
+
+    // Truly exact duplicate ordinary lines (ignoring trailing horizontal spaces) dedupe normally.
+    const exactDup = [
+      "## Notes",
+      "",
+      "- Keep workspace clean   ",
+      "- Keep workspace clean",
+      "  - Keep workspace clean",
+      "",
+    ].join("\n");
+    const exactDupRes = salvageEphemeralStatusLines(exactDup, { nowMs: NOW });
+    expect(exactDupRes.dedupedCount).toBe(1);
+    expect(exactDupRes.cleanedMemory.split("\n")).toContain(
+      "  - Keep workspace clean",
+    );
+    expect(
+      exactDupRes.cleanedMemory
+        .split("\n")
+        .filter((l) => l.trimEnd() === "- Keep workspace clean"),
+    ).toHaveLength(1);
+  });
+
+  it("rejects indented unbulleted prompt annotation prefixes across strict and skip modes while keeping mid-line brackets and indented merges intact (R3 P2-A)", () => {
+    const doc = [
+      "## Notes",
+      "",
+      "  - Indented ordinary line A",
+      "- Ordinary duplicate B",
+      "- [permanent] Keep secrets private.",
+      "- Ordinary context line C",
+      "- Ordinary context line D",
+      "",
+    ].join("\n");
+    const ann = annotateMemoryLines(doc);
+    const keepRef = ann.lines.find(
+      (l) => l.rawLine === "  - Indented ordinary line A",
+    )!.ref;
+    const dropRef = ann.lines.find(
+      (l) => l.rawLine === "- Ordinary duplicate B",
+    )!.ref;
+    const protRef = ann.lines.find(
+      (l) => l.rawLine === "- [permanent] Keep secrets private.",
+    )!.ref;
+
+    for (const badMergedText of [
+      "  [PROTECTED] note",
+      "  [L3#23c1] note",
+      "\t[protected] note",
+      `\t[${keepRef}] note`,
+    ]) {
+      const badMergeOp = {
+        op: "merge",
+        keep: keepRef,
+        drop: [dropRef],
+        merged_text: badMergedText,
+        target: null,
+        reason: null,
+        month_key: null,
+      };
+      // 1. Normal mode (protectPermanentRules: false)
+      expect(() =>
+        applyMemoryLineOps(doc, [badMergeOp], {
+          expectedMemorySha256: ann.memorySha256,
+          nowMs: NOW,
+        }),
+      ).toThrow(/prompt annotation prefixes/iu);
+
+      // 2. Mixed fallback mode (protectPermanentRules: true, onProtectedViolation: "skip")
+      expect(() =>
+        applyMemoryLineOps(
+          doc,
+          [
+            {
+              op: "retire",
+              keep: null,
+              drop: null,
+              merged_text: null,
+              target: protRef,
+              reason: "should skip",
+              month_key: null,
+            },
+            badMergeOp,
+          ],
+          {
+            expectedMemorySha256: ann.memorySha256,
+            nowMs: NOW,
+            protectPermanentRules: true,
+            onProtectedViolation: "skip",
+          },
+        ),
+      ).toThrow(/prompt annotation prefixes/iu);
+    }
+
+    // Positive: mid-line [brackets] and indented keep retain exact leading indentation.
+    const valid = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "merge",
+          keep: keepRef,
+          drop: [dropRef],
+          merged_text: "  - Indented ordinary line [brackets] kept",
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      { expectedMemorySha256: ann.memorySha256, nowMs: NOW },
+    );
+    expect(valid.markdown.split("\n")).toContain(
+      "  - Indented ordinary line [brackets] kept",
+    );
+    expect(valid.appliedOpsCount).toBe(1);
+  });
+
+  it("preserves distinct retired fingerprints for punctuation-sensitive facts (C vs C++) and counts multi-drop merge as 1 applied op (R3 P2-C, P3-A)", () => {
+    const doc = [
+      "## Build",
+      "",
+      "- compiled using C",
+      "- compiled using C++",
+      "- keep merged summary",
+      "- redundant copy 1",
+      "- redundant copy 2",
+      "- unrelated line 1",
+      "- unrelated line 2",
+      "- unrelated line 3",
+      "- unrelated line 4",
+      "- unrelated line 5",
+      "- unrelated line 6",
+      "- unrelated line 7",
+      "- unrelated line 8",
+      "- unrelated line 9",
+      "- unrelated line 10",
+      "- unrelated line 11",
+      "- unrelated line 12",
+      "- unrelated line 13",
+      "",
+    ].join("\n");
+    const ann = annotateMemoryLines(doc);
+    const refFor = (raw: string) =>
+      ann.lines.find((l) => l.rawLine === raw)!.ref;
+
+    const retiredBoth = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "retire",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: refFor("- compiled using C"),
+          reason: "obsolete",
+          month_key: null,
+        },
+        {
+          op: "retire",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: refFor("- compiled using C++"),
+          reason: "obsolete",
+          month_key: null,
+        },
+      ],
+      { expectedMemorySha256: ann.memorySha256, nowMs: NOW },
+    );
+    expect(retiredBoth.retiredLines).toHaveLength(2);
+    expect(retiredBoth.retiredLines[0]!.fingerprint).not.toBe(
+      retiredBoth.retiredLines[1]!.fingerprint,
+    );
+    const entryC = makeRetiredMemoryEntry("- compiled using C", "retired", NOW);
+    const entryCpp = makeRetiredMemoryEntry(
+      "- compiled using C++",
+      "retired",
+      NOW,
+    );
+    expect(entryC.fingerprint).not.toBe(entryCpp.fingerprint);
+
+    // P3-A: 1 merge with 2 drops -> appliedOpsCount=1, mergeAndRetireCount=2.
+    const multiDropMerge = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "merge",
+          keep: refFor("- keep merged summary"),
+          drop: [refFor("- redundant copy 1"), refFor("- redundant copy 2")],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      { expectedMemorySha256: ann.memorySha256, nowMs: NOW },
+    );
+    expect(multiDropMerge.appliedOpsCount).toBe(1);
+    expect(multiDropMerge.mergeAndRetireCount).toBe(2);
+  });
 });

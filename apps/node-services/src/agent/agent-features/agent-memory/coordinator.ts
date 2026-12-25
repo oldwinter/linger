@@ -45,6 +45,7 @@ import {
 } from "./guardrail.js";
 import {
   abortStaleConsolidateCheckpoint,
+  buildCommitSidecarsWithStats,
   buildConsolidateBaseShell,
   buildConsolidateCommitExtras,
   buildDreamShell,
@@ -2464,6 +2465,8 @@ export class AgentMemoryCoordinator {
           salvagedCount: stage0.salvagedCount,
           mergedOrRetiredCount: 0,
           demotedCount: 0,
+          outboundJournalCount: stage0.outboundJournalCount,
+          outboundRetiredCount: stage0.outboundRetiredCount,
         };
         this.#dream.recordSucceeded(
           agentId,
@@ -2484,6 +2487,8 @@ export class AgentMemoryCoordinator {
           salvagedCount: summary.salvagedCount,
           mergedOrRetiredCount: 0,
           demotedCount: 0,
+          outboundJournalCount: summary.outboundJournalCount,
+          outboundRetiredCount: summary.outboundRetiredCount,
         });
       } else {
         this.#dream.recordChecked(agentId, slot, document.revision);
@@ -2662,9 +2667,7 @@ export class AgentMemoryCoordinator {
           skippedRefCount: skippedRefs.length,
           skippedKinds,
           skippedRefs,
-          survivingOpsCount:
-            salvagedDream.ops.mergeAndRetireCount +
-            salvagedDream.ops.demoteCount,
+          survivingOpsCount: salvagedDream.ops.appliedOpsCount,
         });
       }
 
@@ -2676,14 +2679,18 @@ export class AgentMemoryCoordinator {
       const summaryChanged =
         nextSummary.trim().length > 0 && nextSummary !== document.summary;
 
+      let dreamOutboundJournalCount = 0;
+      let dreamOutboundRetiredCount = 0;
       if (opsChanged || summaryChanged) {
         const { pending: _dropped, ...published } = document;
-        const commitExtras = buildConsolidateCommitExtras({
+        const sidecars = buildCommitSidecarsWithStats({
           existingRetired: document.retired_entries,
           opsResult: verified.ops,
           explicitForgetLines: [],
           nowMs: this.#now(),
         });
+        dreamOutboundJournalCount = sidecars.outboundJournalCount;
+        dreamOutboundRetiredCount = sidecars.outboundRetiredCount;
         document = await memory.commit(
           agentId,
           {
@@ -2691,7 +2698,7 @@ export class AgentMemoryCoordinator {
             summary:
               nextSummary.trim().length > 0 ? nextSummary : document.summary,
             memory: verified.markdown,
-            ...commitExtras,
+            ...sidecars.extras,
           },
           signal,
         );
@@ -2720,6 +2727,10 @@ export class AgentMemoryCoordinator {
         salvagedCount: stage0.salvagedCount,
         mergedOrRetiredCount: verified.ops.mergeAndRetireCount,
         demotedCount: verified.ops.demoteCount,
+        outboundJournalCount:
+          stage0.outboundJournalCount + dreamOutboundJournalCount,
+        outboundRetiredCount:
+          stage0.outboundRetiredCount + dreamOutboundRetiredCount,
         ...(skippedProtectedOpsCount > 0 ? { skippedProtectedOpsCount } : {}),
       };
       this.#dream.recordSucceeded(
@@ -2742,6 +2753,8 @@ export class AgentMemoryCoordinator {
         salvagedCount: summary.salvagedCount,
         mergedOrRetiredCount: summary.mergedOrRetiredCount,
         demotedCount: summary.demotedCount,
+        outboundJournalCount: summary.outboundJournalCount,
+        outboundRetiredCount: summary.outboundRetiredCount,
         skippedProtectedOpsCount,
       });
       return true;

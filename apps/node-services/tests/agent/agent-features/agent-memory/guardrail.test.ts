@@ -697,4 +697,118 @@ describe("Agent memory anti-silent-delete guardrail", () => {
       ).toHaveLength(1);
     }
   });
+
+  it("reserves exact baseline lines before anti-resurrection so forgotten spacing/indent/bullet variants never evict surviving baseline lines in MemoryTurnGuard (R3 P1-B)", async () => {
+    const { makeRetiredMemoryEntry } =
+      await import("../../../../src/agent/agent-features/agent-memory/anti-resurrection.js");
+    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+
+    // 1. Double-space baseline survives when forgotten single-space variant appears first.
+    const spaceBaseline = [
+      "## Notes",
+      "",
+      "- Parent",
+      "- [pinned] Keep `\u03b1  \u03b2`",
+      "- [pinned] Keep `\u03b1 \u03b2`",
+      "",
+    ].join("\n");
+    const guard1 = new MemoryTurnGuard();
+    guard1.captureBaseline("agent-space", spaceBaseline);
+    guard1.recordExplicitForget("agent-space", {
+      forgottenSectionLines: [
+        { section: "Notes", line: "- [pinned] Keep `\u03b1 \u03b2`" },
+      ],
+    });
+    guard1.recordRetiredEntries("agent-space", [
+      makeRetiredMemoryEntry(
+        "- [pinned] Keep `\u03b1 \u03b2`",
+        "forgotten",
+        now,
+      ),
+    ]);
+    const afterForget1 = guard1.reconcileTurn(
+      "agent-space",
+      "## Notes\n\n- Parent\n- [pinned] Keep `\u03b1  \u03b2`\n",
+      { nowMs: now },
+    );
+    expect(afterForget1.restored).toBe(false);
+    expect(afterForget1.markdown.split("\n")).toContain(
+      "- [pinned] Keep `\u03b1  \u03b2`",
+    );
+    expect(afterForget1.markdown.split("\n")).not.toContain(
+      "- [pinned] Keep `\u03b1 \u03b2`",
+    );
+
+    // Turn 2: replace drops double-space and puts forgotten single-space first.
+    const turn2Space = guard1.reconcileTurn(
+      "agent-space",
+      "## Notes\n\n- Parent\n- [pinned] Keep `\u03b1 \u03b2`\n",
+      { freshEvidence: [], nowMs: now + 60_000 },
+    );
+    expect(turn2Space.restored).toBe(true);
+    expect(turn2Space.blockedResurrections).toHaveLength(1);
+    expect(turn2Space.markdown.split("\n")).toContain(
+      "- [pinned] Keep `\u03b1  \u03b2`",
+    );
+    expect(turn2Space.markdown.split("\n")).not.toContain(
+      "- [pinned] Keep `\u03b1 \u03b2`",
+    );
+
+    // 2. Indented vs top-level child swap in both directions.
+    for (const { forgottenLine, survivingLine } of [
+      {
+        forgottenLine: "- [pinned] child",
+        survivingLine: "  - [pinned] child",
+      },
+      {
+        forgottenLine: "  - [pinned] child",
+        survivingLine: "- [pinned] child",
+      },
+    ]) {
+      const initial = `## Notes\n\n- Parent\n${survivingLine}\n${forgottenLine}\n`;
+      const guard = new MemoryTurnGuard();
+      guard.captureBaseline("agent-indent", initial);
+      guard.recordExplicitForget("agent-indent", {
+        forgottenSectionLines: [{ section: "Notes", line: forgottenLine }],
+      });
+      guard.recordRetiredEntries("agent-indent", [
+        makeRetiredMemoryEntry(forgottenLine, "forgotten", now),
+      ]);
+      const t1 = guard.reconcileTurn(
+        "agent-indent",
+        `## Notes\n\n- Parent\n${survivingLine}\n`,
+        { nowMs: now },
+      );
+      expect(t1.restored).toBe(false);
+
+      const t2 = guard.reconcileTurn(
+        "agent-indent",
+        `## Notes\n\n- Parent\n${forgottenLine}\n`,
+        { freshEvidence: [], nowMs: now + 60_000 },
+      );
+      expect(t2.blockedResurrections).toHaveLength(1);
+      expect(t2.markdown.split("\n")).toContain(survivingLine);
+      expect(t2.markdown.split("\n")).not.toContain(forgottenLine);
+    }
+
+    // 3. Bullet-equivalent rewrite to a forgotten bullet variant still keeps baseline intact.
+    const bulletGuard = new MemoryTurnGuard();
+    bulletGuard.captureBaseline(
+      "agent-bullet",
+      "## Notes\n\n- Parent\n* [pinned] Keep foo\n",
+    );
+    bulletGuard.captureRetiredEntries("agent-bullet", [
+      makeRetiredMemoryEntry("- [pinned] Keep foo", "forgotten", now),
+    ]);
+    const bulletTurn = bulletGuard.reconcileTurn(
+      "agent-bullet",
+      "## Notes\n\n- Parent\n- [pinned] Keep foo\n",
+      { freshEvidence: [], nowMs: now + 60_000 },
+    );
+    expect(bulletTurn.blockedResurrections).toHaveLength(1);
+    expect(bulletTurn.markdown.split("\n")).toContain("* [pinned] Keep foo");
+    expect(bulletTurn.markdown.split("\n")).not.toContain(
+      "- [pinned] Keep foo",
+    );
+  });
 });

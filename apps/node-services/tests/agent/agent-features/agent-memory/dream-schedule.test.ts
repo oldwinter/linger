@@ -1595,4 +1595,471 @@ describe("Orca-aligned daily Dream scheduling and pruning", () => {
       await f2.coordinator.close();
     }
   });
+
+  it("does not drop ordinary indented or double-space sibling lines in Stage-0 during consolidation forget or 205-line bad-JSON Dream (R3 P1-A)", async () => {
+    const start = new Date(2026, 11, 25, 10, 0, 0).getTime();
+
+    // 1. Coordinator consolidation: forget only `"  - note"` when `- Parent`, `  - note`, `- note` coexist.
+    const nestedInitial = "## Notes\n\n- Parent\n  - note\n- note\n";
+    const f1 = createDreamFixture({ startNow: start });
+    f1.documents.set("A", {
+      revision: 1,
+      summary: "Notes",
+      memory: nestedInitial,
+      sessions: {
+        s1: {
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: "A",
+            roomId: "room-A",
+          }),
+          thread_id: "thread-1",
+          through: 1,
+          summary: "Forget nested note",
+          raw_memory: "- User asked to forget nested note",
+          updated_revision: 1,
+        },
+      },
+      cursors: {},
+    });
+    f1.respond.mockResolvedValue({
+      summary: "Forgot nested note",
+      edits: [{ op: "forget", heading: "Notes", content: "  - note" }],
+      ops: [],
+    });
+    try {
+      expect(f1.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f1.documents.get("A")!.sessions.s1?.raw_memory).toBe(""),
+      );
+      // Stage-0 must NOT have committed a salvage pass that deleted `- note`.
+      const commitCalls = (f1.memory.commit as ReturnType<typeof vi.fn>).mock
+        .calls;
+      expect(
+        commitCalls.some(
+          ([, doc]) =>
+            (doc as { revision_source?: string }).revision_source === "salvage",
+        ),
+      ).toBe(false);
+      expect(f1.documents.get("A")!.memory.split("\n")).toContain("- Parent");
+      expect(f1.documents.get("A")!.memory.split("\n")).toContain("- note");
+      expect(f1.documents.get("A")!.memory.split("\n")).not.toContain(
+        "  - note",
+      );
+    } finally {
+      await f1.coordinator.close();
+    }
+
+    // 2. Coordinator consolidation: forget only single-space `` - `α β` `` keeps `` - `α  β` ``.
+    const spaceInitial = "## Notes\n\n- `\u03b1 \u03b2`\n- `\u03b1  \u03b2`\n";
+    const f2 = createDreamFixture({ startNow: start });
+    f2.documents.set("A", {
+      revision: 1,
+      summary: "Space notes",
+      memory: spaceInitial,
+      sessions: {
+        s1: {
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: "A",
+            roomId: "room-A",
+          }),
+          thread_id: "thread-1",
+          through: 1,
+          summary: "Forget single space",
+          raw_memory: "- Forget single-space variant",
+          updated_revision: 1,
+        },
+      },
+      cursors: {},
+    });
+    f2.respond.mockResolvedValue({
+      summary: "Forgot single space",
+      edits: [{ op: "forget", heading: "Notes", content: "- `\u03b1 \u03b2`" }],
+      ops: [],
+    });
+    try {
+      expect(f2.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f2.documents.get("A")!.sessions.s1?.raw_memory).toBe(""),
+      );
+      expect(f2.documents.get("A")!.memory.split("\n")).toContain(
+        "- `\u03b1  \u03b2`",
+      );
+      expect(f2.documents.get("A")!.memory.split("\n")).not.toContain(
+        "- `\u03b1 \u03b2`",
+      );
+    } finally {
+      await f2.coordinator.close();
+    }
+
+    // 3. Dream mode with 205 ordinary lines including single & double space + bad JSON twice -> 0 commits, 0 deletions.
+    const bloatedOrdinary = [
+      "## Notes",
+      "",
+      "- `\u03b1 \u03b2`",
+      "- `\u03b1  \u03b2`",
+      ...Array.from({ length: 203 }, (_, i) => `- ordinary durable fact ${i}`),
+      "",
+    ].join("\n");
+    const f3 = createDreamFixture({ startNow: start });
+    f3.documents.set("A", {
+      revision: 5,
+      summary: "205 ordinary lines",
+      memory: bloatedOrdinary,
+      sessions: {},
+      cursors: {},
+    });
+    f3.respond.mockRejectedValue(
+      new ModelCallError("invalid_output", "malformed JSON"),
+    );
+    try {
+      expect(f3.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f3.logger.log).toHaveBeenCalledWith(
+          "warn",
+          "agent_memory.reconcile_failed",
+          expect.objectContaining({ agentId: "A" }),
+        ),
+      );
+      expect(f3.memory.commit).not.toHaveBeenCalled();
+      expect(f3.documents.get("A")!.memory).toBe(bloatedOrdinary);
+    } finally {
+      await f3.coordinator.close();
+    }
+  });
+
+  it("blocks forgotten spacing/indent variants and whole-section forgotten lines across two real AgentMemoryCoordinator turns while keeping exact surviving baseline lines (R3 P1-B, P2-B)", async () => {
+    const start = new Date(2026, 11, 25, 10, 0, 0).getTime();
+
+    // 1. Two-turn coordinator test for double-space vs single-space pinned variants.
+    const f = createDreamFixture({ startNow: start });
+    const initialDoc = [
+      "## Notes",
+      "",
+      "- Parent",
+      "- [pinned] Keep `\u03b1  \u03b2`",
+      "- [pinned] Keep `\u03b1 \u03b2`",
+      "- [pinned] child",
+      "  - [pinned] child",
+      "",
+      "## Legacy",
+      "",
+      "- Deprecated legacy webhook secret",
+      "",
+    ].join("\n");
+    f.documents.set("A", {
+      revision: 1,
+      summary: "Initial",
+      memory: initialDoc,
+      sessions: {
+        s1: {
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: "A",
+            roomId: "room-A",
+          }),
+          thread_id: "thread-1",
+          through: 1,
+          summary: "Forget single-space, top-level child, and Legacy section",
+          raw_memory:
+            "- Forget single-space variant, top-level child, and Legacy section",
+          updated_revision: 1,
+        },
+      },
+      cursors: {},
+    });
+    let callCount = 0;
+    f.respond.mockImplementation(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          summary: "Turn 1 forgot single-space, top-level child, and Legacy",
+          edits: [
+            {
+              op: "forget",
+              heading: "Notes",
+              content: "- [pinned] Keep `\u03b1 \u03b2`\n- [pinned] child",
+            },
+            { op: "forget", heading: "Legacy", content: "*" },
+          ],
+          ops: [],
+        };
+      }
+      return {
+        summary: "Turn 2 attempts ungrounded resurrection",
+        edits: [
+          {
+            op: "replace",
+            heading: "Notes",
+            content:
+              "- Parent\n- [pinned] Keep `\u03b1 \u03b2`\n- [pinned] child",
+          },
+          {
+            op: "add",
+            heading: "Legacy",
+            content: "- Deprecated legacy webhook secret",
+          },
+        ],
+        ops: [],
+      };
+    });
+
+    try {
+      expect(f.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.documents.get("A")!.sessions.s1?.raw_memory).toBe(""),
+      );
+      const afterTurn1 = f.documents.get("A")!;
+      expect(afterTurn1.memory.split("\n")).toContain(
+        "- [pinned] Keep `\u03b1  \u03b2`",
+      );
+      expect(afterTurn1.memory.split("\n")).not.toContain(
+        "- [pinned] Keep `\u03b1 \u03b2`",
+      );
+      expect(afterTurn1.memory.split("\n")).toContain("  - [pinned] child");
+      expect(afterTurn1.memory.split("\n")).not.toContain("- [pinned] child");
+      expect(afterTurn1.memory).not.toContain(
+        "Deprecated legacy webhook secret",
+      );
+      expect(afterTurn1.retired_entries).toHaveLength(3);
+
+      // Turn 2: advance clock by 1 minute with unrelated waiting extraction (no fresh evidence).
+      f.setNow(start + 60_000);
+      f.documents.set("A", {
+        ...afterTurn1,
+        sessions: {
+          ...afterTurn1.sessions,
+          s2: {
+            context_key: encodeExecutionContextRef({
+              kind: "meta",
+              agentId: "A",
+              roomId: "room-A",
+            }),
+            thread_id: "thread-2",
+            through: 1,
+            summary: "Unrelated topic",
+            raw_memory: "- Discussed lunch menu",
+            updated_revision: afterTurn1.revision,
+          },
+        },
+      });
+      expect(f.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.documents.get("A")!.sessions.s2?.raw_memory).toBe(""),
+      );
+      const afterTurn2 = f.documents.get("A")!;
+      expect(afterTurn2.memory.split("\n")).toContain(
+        "- [pinned] Keep `\u03b1  \u03b2`",
+      );
+      expect(afterTurn2.memory.split("\n")).not.toContain(
+        "- [pinned] Keep `\u03b1 \u03b2`",
+      );
+      expect(afterTurn2.memory.split("\n")).toContain("  - [pinned] child");
+      expect(afterTurn2.memory.split("\n")).not.toContain("- [pinned] child");
+      expect(afterTurn2.memory).not.toContain(
+        "Deprecated legacy webhook secret",
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("reports distinct source-line vs outbound-record telemetry on `- note`/`* note` demote and preserves C vs C++ retired entries, plus accurate survivingOpsCount for multi-drop merge (R3 P2-C, P3-A)", async () => {
+    const start = new Date(2026, 11, 25, 10, 0, 0).getTime();
+
+    // 1. P2-C: `- note` and `* note` simultaneously demoted + `C` and `C++` simultaneously retired.
+    const doc = [
+      "## Notes",
+      "",
+      "- note",
+      "* note",
+      "- compiled using C",
+      "- compiled using C++",
+      ...Array.from({ length: 16 }, (_, i) => `- filler fact ${i}`),
+      "",
+    ].join("\n");
+    const f = createDreamFixture({ startNow: start });
+    f.documents.set("A", {
+      revision: 2,
+      summary: "Notes",
+      memory: doc,
+      sessions: {},
+      cursors: {},
+    });
+    const committedPayloads: MemoryDocument[] = [];
+    const baseCommit = f.memory.commit;
+    f.memory.commit = vi.fn(async (id, nextDoc, signal) => {
+      committedPayloads.push(structuredClone(nextDoc));
+      return baseCommit(id, nextDoc, signal);
+    });
+    f.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refFor = (raw: string): string => {
+        const line = parsed.annotated_memory
+          .split("\n")
+          .find((l) => l.endsWith(` ${raw}`));
+        return line!.match(/^\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+      };
+      return {
+        summary: "Pruned C/C++ and demoted note bullets",
+        edits: [],
+        ops: [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("- note"),
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("* note"),
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "retire",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("- compiled using C"),
+            reason: "obsolete",
+            month_key: null,
+          },
+          {
+            op: "retire",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("- compiled using C++"),
+            reason: "obsolete",
+            month_key: null,
+          },
+        ],
+      };
+    });
+    try {
+      expect(f.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.dream_completed",
+          expect.objectContaining({
+            agentId: "A",
+            demotedCount: 2,
+            mergedOrRetiredCount: 2,
+            outboundJournalCount: 1,
+            outboundRetiredCount: 4,
+          }),
+        ),
+      );
+      expect(committedPayloads).toHaveLength(1);
+      expect(committedPayloads[0]!.salvaged_journals).toHaveLength(1);
+      expect(committedPayloads[0]!.retired_entries).toHaveLength(4);
+      expect(
+        committedPayloads[0]!.retired_entries!.map((e) => e.normalized_text),
+      ).toEqual(
+        expect.arrayContaining([
+          "- compiled using C",
+          "- compiled using C++",
+          "- note",
+          "* note",
+        ]),
+      );
+      expect(f.coordinator.lastDreamSummary("A")).toMatchObject({
+        demotedCount: 2,
+        mergedOrRetiredCount: 2,
+        outboundJournalCount: 1,
+        outboundRetiredCount: 4,
+      });
+    } finally {
+      await f.coordinator.close();
+    }
+
+    // 2. P3-A: 1 skipped protected op + 1 surviving merge with 2 drops -> survivingOpsCount=1, mergedOrRetiredCount=2.
+    const mergeDoc = [
+      "## Standing Rules",
+      "",
+      "- [permanent] Keep secrets private.",
+      "- Keep merged summary",
+      "- Duplicate note one",
+      "- Duplicate note two",
+      ...Array.from({ length: 12 }, (_, i) => `- ordinary fact ${i}`),
+      "",
+    ].join("\n");
+    const f2 = createDreamFixture({ startNow: start });
+    f2.documents.set("A", {
+      revision: 3,
+      summary: "Merge test",
+      memory: mergeDoc,
+      sessions: {},
+      cursors: {},
+    });
+    f2.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refFor = (needle: string): string => {
+        const line = parsed.annotated_memory
+          .split("\n")
+          .find((l) => l.includes(needle));
+        return line!.match(/^\[(L\d+#[a-f0-9]{4})\]/u)![1]!;
+      };
+      return {
+        summary: "Mixed protected retire + 2-drop merge",
+        edits: [],
+        ops: [
+          {
+            op: "retire",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refFor("Keep secrets private."),
+            reason: "should skip",
+            month_key: null,
+          },
+          {
+            op: "merge",
+            keep: refFor("Keep merged summary"),
+            drop: [refFor("Duplicate note one"), refFor("Duplicate note two")],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      };
+    });
+    try {
+      expect(f2.coordinator.tidy("A").status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f2.logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.dream_protected_ops_skipped",
+          expect.objectContaining({
+            agentId: "A",
+            skippedOpsCount: 1,
+            survivingOpsCount: 1,
+          }),
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(f2.logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.dream_completed",
+          expect.objectContaining({
+            agentId: "A",
+            mergedOrRetiredCount: 2,
+            skippedProtectedOpsCount: 1,
+          }),
+        ),
+      );
+    } finally {
+      await f2.coordinator.close();
+    }
+  });
 });

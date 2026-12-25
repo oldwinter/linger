@@ -1,4 +1,4 @@
-import { nextFenceState, normalizeMemoryLine } from "./anti-resurrection.js";
+import { exactPreservedLineKey, nextFenceState } from "./anti-resurrection.js";
 
 /** Default local wall-clock time (`HH:MM`) for nightly Dream pruning (Orca-aligned). */
 export const DREAM_DEFAULT_AT = "03:00";
@@ -81,6 +81,8 @@ export interface DreamRunSummary {
   readonly salvagedCount: number;
   readonly mergedOrRetiredCount: number;
   readonly demotedCount: number;
+  readonly outboundJournalCount: number;
+  readonly outboundRetiredCount: number;
   readonly skippedProtectedOpsCount?: number;
 }
 
@@ -187,16 +189,16 @@ export function inspectMemoryMetrics(
     const t = line.trim();
     if (!t || DOC_TITLE.test(line)) continue;
     durableLines += 1;
-    const normalized = normalizeMemoryLine(line);
+    const exactKey = exactPreservedLineKey(line);
     let bucket = seenBySection.get(section);
     if (!bucket) {
       bucket = new Set<string>();
       seenBySection.set(section, bucket);
     }
-    if (bucket.has(normalized)) {
+    if (bucket.has(exactKey)) {
       duplicateDurableLines += 1;
     } else {
-      bucket.add(normalized);
+      bucket.add(exactKey);
     }
   }
   return {

@@ -1,5 +1,6 @@
 import { sha256Hex } from "@linger/service-kit/node";
 import {
+  exactPreservedLineKey,
   memoryLineFingerprint,
   nextFenceState,
   normalizeMemoryLine,
@@ -55,15 +56,15 @@ export class ProtectedRuleViolationError extends InvalidMemoryOutputError {
 }
 
 const PROMPT_LINE_REF_PREFIX =
-  /^(?:[ \t]*[-*][ \t]+)?\[\s*l[1-9]\d*#[0-9a-f]{4}\s*\]/iu;
-const PROMPT_PROTECTED_PREFIX = /^(?:[ \t]*[-*][ \t]+)?\[\s*protected\s*\]/iu;
+  /^(?:[-*][ \t]+)?\[\s*l[1-9]\d*#[0-9a-f]{4}\s*\]/iu;
+const PROMPT_PROTECTED_PREFIX = /^(?:[-*][ \t]+)?\[\s*protected\s*\]/iu;
 
 function hasPromptLineRefPrefix(line: string): boolean {
-  return PROMPT_LINE_REF_PREFIX.test(line);
+  return PROMPT_LINE_REF_PREFIX.test(line.trimStart());
 }
 
 function hasPromptProtectedPrefix(line: string): boolean {
-  return PROMPT_PROTECTED_PREFIX.test(line);
+  return PROMPT_PROTECTED_PREFIX.test(line.trimStart());
 }
 
 const HEADING = /^## +(.*\S)\s*$/u;
@@ -231,6 +232,8 @@ export interface ApplyMemoryLineOpsResult {
   }[];
   readonly mergeAndRetireCount: number;
   readonly demoteCount: number;
+  /** Number of surviving valid ops applied (1 merge with 2 drops counts as 1). */
+  readonly appliedOpsCount: number;
   readonly skippedProtectedOps: readonly ProtectedMemoryOpViolation[];
   readonly authorizedProtectedDrops: ReadonlyMap<string, number>;
 }
@@ -489,18 +492,21 @@ export function salvageEphemeralStatusLines(
         kept.push(line);
         continue;
       }
-      const normalizedLine = normalizeMemoryLine(line);
+      // Preserve leading indentation, bullet marker, and internal consecutive
+      // whitespace when deciding whether two ordinary lines are duplicates.
+      const exactKey = exactPreservedLineKey(line);
       let sectionSet = seenInSection.get(section);
       if (!sectionSet) {
         sectionSet = new Set<string>();
         seenInSection.set(section, sectionSet);
       }
-      if (sectionSet.has(normalizedLine)) {
+      if (sectionSet.has(exactKey)) {
         dedupedCount += 1;
         continue;
       }
       if (salvaged.length < maxLines && isEphemeralStatusLine(line)) {
-        sectionSet.add(normalizedLine);
+        sectionSet.add(exactKey);
+        const normalizedLine = normalizeMemoryLine(line);
         const monthKey = extractMonthKey(normalizedLine, fallbackMonth);
         const journalLine = formatSalvagedJournalLine(
           normalizedLine,
@@ -512,12 +518,12 @@ export function salvageEphemeralStatusLines(
           normalizedLine,
           monthKey,
           journalLine,
-          fingerprint: memoryLineFingerprint(normalizedLine),
+          fingerprint: memoryLineFingerprint(line),
           markerCount: countEphemeralStatusMarkers(normalizedLine),
         });
         continue;
       }
-      sectionSet.add(normalizedLine);
+      sectionSet.add(exactKey);
     }
     kept.push(line);
   }
@@ -820,6 +826,7 @@ export function applyMemoryLineOps(
       authorizedRemovedSectionLines: [],
       mergeAndRetireCount: 0,
       demoteCount: 0,
+      appliedOpsCount: 0,
       skippedProtectedOps: [],
       authorizedProtectedDrops: new Map(),
     };
@@ -835,6 +842,7 @@ export function applyMemoryLineOps(
       authorizedRemovedSectionLines: [],
       mergeAndRetireCount: 0,
       demoteCount: 0,
+      appliedOpsCount: 0,
       skippedProtectedOps: [],
       authorizedProtectedDrops: new Map(),
     };
@@ -879,6 +887,7 @@ export function applyMemoryLineOps(
 
   let mergeAndRetireCount = 0;
   let demoteCount = 0;
+  let appliedOpsCount = 0;
 
   const claim = (entry: AnnotatedMemoryLine, label: string): void => {
     if (claimedLines.has(entry.lineNumber)) {
@@ -1055,6 +1064,7 @@ export function applyMemoryLineOps(
           );
         }
       }
+      appliedOpsCount += 1;
       continue;
     }
     if (op === "retire") {
@@ -1115,6 +1125,7 @@ export function applyMemoryLineOps(
       claim(targetEntry, "retire.target");
       removals.add(targetEntry.lineNumber);
       mergeAndRetireCount += 1;
+      appliedOpsCount += 1;
       authorizedRemovedSectionLines.push({
         section: targetEntry.section,
         line: targetEntry.rawLine,
@@ -1123,7 +1134,7 @@ export function applyMemoryLineOps(
         section: targetEntry.section,
         rawLine: targetEntry.rawLine,
         normalizedLine: targetEntry.normalizedLine,
-        fingerprint: memoryLineFingerprint(targetEntry.normalizedLine),
+        fingerprint: memoryLineFingerprint(targetEntry.rawLine),
         reason: "retired",
       });
       continue;
@@ -1186,6 +1197,7 @@ export function applyMemoryLineOps(
       claim(targetEntry, "demote.target");
       removals.add(targetEntry.lineNumber);
       demoteCount += 1;
+      appliedOpsCount += 1;
       authorizedRemovedSectionLines.push({
         section: targetEntry.section,
         line: targetEntry.rawLine,
@@ -1201,7 +1213,7 @@ export function applyMemoryLineOps(
         section: targetEntry.section,
         rawLine: targetEntry.rawLine,
         normalizedLine: targetEntry.normalizedLine,
-        fingerprint: memoryLineFingerprint(targetEntry.normalizedLine),
+        fingerprint: memoryLineFingerprint(targetEntry.rawLine),
         reason: "salvaged",
       });
       continue;
@@ -1264,6 +1276,7 @@ export function applyMemoryLineOps(
     authorizedRemovedSectionLines,
     mergeAndRetireCount,
     demoteCount,
+    appliedOpsCount,
     skippedProtectedOps,
     authorizedProtectedDrops,
   };

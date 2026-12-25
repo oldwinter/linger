@@ -1,5 +1,6 @@
 import type { AgentLogger } from "../../observability/agent-log.js";
 import {
+  exactPreservedLineKey,
   filterResurrectedMemoryLines,
   nextFenceState,
   normalizeMemoryLine,
@@ -7,7 +8,7 @@ import {
   type RetiredMemoryEntry,
 } from "./anti-resurrection.js";
 
-export { nextFenceState, normalizeMemoryLine };
+export { exactPreservedLineKey, nextFenceState, normalizeMemoryLine };
 
 const HEADING = /^## +(.*\S)\s*$/u;
 
@@ -121,16 +122,6 @@ function collectDurableLines(lines: readonly string[]): string[] {
     }
   }
   return durable;
-}
-
-/**
- * Exact line key preserving leading indentation, exact bullet marker, and all
- * internal whitespace (including consecutive spaces inside inline code). Only
- * strips trailing CR and trailing horizontal whitespace.
- */
-export function exactPreservedLineKey(line: string): string {
-  const withoutTrailing = line.replace(/\r$/u, "").replace(/[ \t]+$/u, "");
-  return withoutTrailing.trim().length > 0 ? withoutTrailing : "";
 }
 
 /**
@@ -642,11 +633,16 @@ export class MemoryTurnGuard {
     const approved = this.#explicitForgets.get(agentId);
     this.#explicitForgets.delete(agentId);
 
-    const result = reconcileSilentMemoryDeletions(baseline, currentMarkdown, {
+    const forgetOptions: ExplicitForgetOptions = {
       forgottenLines: approved?.lines,
       forgottenSectionLines: approved?.sectionLines,
       forgottenHeadings: approved?.headings,
-    });
+    };
+    let result = reconcileSilentMemoryDeletions(
+      baseline,
+      currentMarkdown,
+      forgetOptions,
+    );
     const retired = this.#retiredEntries.get(agentId);
     const antiRes = filterResurrectedMemoryLines(
       baseline,
@@ -655,7 +651,31 @@ export class MemoryTurnGuard {
       options.freshEvidence ?? [],
       options.nowMs !== undefined ? { nowMs: options.nowMs } : {},
     );
-    const finalMarkdown = antiRes.markdown;
+    let finalMarkdown = antiRes.markdown;
+    if (antiRes.blocked.length > 0) {
+      const postBlockedGuard = reconcileSilentMemoryDeletions(
+        baseline,
+        finalMarkdown,
+        forgetOptions,
+      );
+      if (postBlockedGuard.restored) {
+        finalMarkdown = postBlockedGuard.markdown;
+        result = {
+          markdown: finalMarkdown,
+          restored: true,
+          restoredEntries: [
+            ...result.restoredEntries,
+            ...postBlockedGuard.restoredEntries,
+          ],
+          restoredHeadings: [
+            ...new Set([
+              ...result.restoredHeadings,
+              ...postBlockedGuard.restoredHeadings,
+            ]),
+          ],
+        };
+      }
+    }
     this.#baselines.set(agentId, finalMarkdown);
 
     if (result.restored) {
