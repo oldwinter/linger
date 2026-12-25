@@ -72,6 +72,10 @@ describe("LibrarySidebar", () => {
       "href",
       "/t/tenant-northstar/library?tab=meetings",
     );
+    expect(screen.getByRole("link", { name: "Image gallery" })).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/library?tab=gallery",
+    );
     expect(
       screen.queryByRole("link", { name: "Open Memory" }),
     ).not.toBeInTheDocument();
