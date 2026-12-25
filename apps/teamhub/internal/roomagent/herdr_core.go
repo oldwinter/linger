@@ -107,7 +107,7 @@ func ClassifyHerdrCoreResult(result map[string]any) error {
 		"not_found", "terminal_not_found", "doc_not_found",
 		"version_conflict", "conflict", "invalid_request", "invalid_arguments", "invalid_answer",
 		"terminal_closed", "terminal_not_blocked", "forbidden",
-		"pty_exhausted", "non_gui_session", "cooldown":
+		"pty_exhausted", "non_gui_session", "cooldown", "unsupported_platform":
 		detail, _ := result["detail"].(string)
 		if detail == "" {
 			detail, _ = result["message"].(string)

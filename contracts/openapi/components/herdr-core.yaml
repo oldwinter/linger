@@ -879,6 +879,9 @@ components:
           type: string
           maxLength: 8000
           description: Last lines of the terminal with obvious secrets redacted on the Computer.
+        suppress_phone_push:
+          type: boolean
+          description: Set by the Local Computer PhoneAlertGate to suppress mobile push delivery while preserving TeamHub state sync and Needs-You Inbox updates.
     LocalComputerHerdrCoreCallRequest:
       type: object
       additionalProperties: false

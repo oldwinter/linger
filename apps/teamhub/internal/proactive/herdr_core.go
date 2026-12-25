@@ -65,20 +65,21 @@ type HerdrCoreTerminalRef struct {
 // HerdrCoreReport is what a Local Computer reported about one of its herdr-core
 // terminals via runner.herdr_core_event.
 type HerdrCoreReport struct {
-	ComputerID string
-	Kind       string
-	Address    string
-	Machine    string
-	Turn       int64
-	StatusMs   int64
-	Status     *HerdrCoreStatus
-	Name       string
-	Cwd        string
-	Title      string
-	Template   string
-	Parent     string
-	Labels     map[string]string
-	Tail       string
+	ComputerID        string
+	Kind              string
+	Address           string
+	Machine           string
+	Turn              int64
+	StatusMs          int64
+	Status            *HerdrCoreStatus
+	Name              string
+	Cwd               string
+	Title             string
+	Template          string
+	Parent            string
+	Labels            map[string]string
+	Tail              string
+	SuppressPhonePush bool
 }
 
 // App returns the OSC 7501 app name when present, falling back to template.
@@ -377,7 +378,7 @@ func (s *Service) EnqueueHerdrCoreEvent(ctx context.Context, report HerdrCoreRep
 	if err != nil {
 		return err
 	}
-	if enqueuer := s.blockedPushEnqueuer(); enteredBlocked && enqueuer != nil {
+	if enqueuer := s.blockedPushEnqueuer(); enteredBlocked && !report.SuppressPhonePush && enqueuer != nil {
 		if err := enqueuer(ctx, tx, HerdrCoreBlockedPushArgs(computer.OwnerTenantID, report)); err != nil {
 			return err
 		}

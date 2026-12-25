@@ -117,6 +117,12 @@ sessionRepair:
           application/json:
             schema:
               $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+      "501":
+        description: Session repair is only supported on macOS hosts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
       "502":
         $ref: "../components/common.yaml#/components/responses/BadGateway"
       "503":

@@ -43316,6 +43316,15 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+      /** @description Session repair is only supported on macOS hosts. */
+      501: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
       /** @description The Computer did not answer within the request deadline. */

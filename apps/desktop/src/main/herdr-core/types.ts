@@ -79,7 +79,7 @@ export interface HerdrCoreSessionRepairResult {
   readonly handed_off_holders?: number;
   readonly reason?: string;
   readonly message?: string;
-  readonly login_session: HerdrCoreLoginSession;
+  readonly login_session?: HerdrCoreLoginSession;
 }
 
 export interface HerdrCoreTerminal {

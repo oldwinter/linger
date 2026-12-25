@@ -94,7 +94,10 @@ info:
     for SSE invalidation and proactive judgment. Optional OSC 7501
     status.kind (permission, question, auth) travels on runner.herdr_core_event
     only after service_features names herdr_core_status_kind, so older Agent
-    Services that do not decode kind remain compatible. Interactive PTY attach runs
+    Services that do not decode kind remain compatible. Optional
+    suppress_phone_push travels on runner.herdr_core_event only after
+    service_features names herdr_core_phone_alert_gate so TeamHub still syncs
+    Needs-You Inbox and realtime state while gating mobile push delivery. Interactive PTY attach runs
     on a separate WebSocket channel (/v1/runner-gateway/herdr-core-stream for
     daemon stream sessions initiated via computer_tool attach, bridged to
     /v1/herdr-core/attach for clients holding a TeamHub-signed attach token)

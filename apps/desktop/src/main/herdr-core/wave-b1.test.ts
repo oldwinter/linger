@@ -9,12 +9,16 @@ import WebSocket from "ws";
 import {
   detectHerdrCore,
   parseHerdrCoreConfigToml,
+  probeHerdrCoreFast,
   resolveHerdrCoreSession,
   resolveHerdrCoreSocketPath,
 } from "./detector.js";
+import { mapRpcError } from "./events-sse.js";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
 import {
   applyPaneHealthToTerminal,
+  classifyPaneHealthText,
+  evaluateTerminalsBounded,
   FEATURE_HERDR_CORE_PANE_HEALTH_V1,
   PaneHealthEvaluator,
 } from "./pane-health.js";
@@ -26,6 +30,7 @@ import {
 } from "./protocol.js";
 import {
   computePtyReserve,
+  handoffRetiredHoldersVerified,
   HerdrCoreSessionRepairer,
   isPtyExhaustedError,
   PTY_EXHAUSTED_CODE,
@@ -113,9 +118,9 @@ socket = "~/custom/hc.sock"
 
 describe("Wave B1 Deliverable 2: macOS Aqua login_session & POST /session/repair", () => {
   it("enforces fail-closed non-Aqua refusal, healthy no-op, singleflight, handoff, and 60s cooldown", async () => {
-    let nowMs = 1_700_000_000_000;
+    let nowMs = 0; // Explicitly verify monotonic clock starting at 0 works.
     let hostIsGui = false;
-    let coreIsGui = false;
+    let phase = 0; // 0=Background+2 holders, 1=Aqua+2 still retired, 2=Aqua+0 holders
     let restarts = 0;
     let handoffs = 0;
     let releaseRestart: (() => void) | undefined;
@@ -124,30 +129,59 @@ describe("Wave B1 Deliverable 2: macOS Aqua login_session & POST /session/repair
       platform: "darwin",
       now: () => nowMs,
       cooldownMs: 60_000,
-      detect: async () => ({
-        status: {
-          gui: coreIsGui,
-          manager_name: coreIsGui ? "Aqua" : "Background",
-          retired_ssh_holders: coreIsGui ? 0 : 2,
-        },
-        hostManagerName: hostIsGui ? "Aqua" : "Background",
-        hostIsGui,
-        retiredHolderPids: coreIsGui ? [] : [3001, 3002],
-      }),
+      verifyAttempts: 2,
+      detect: async () => {
+        if (phase === 2) {
+          return {
+            status: { gui: true, manager_name: "Aqua", retired_ssh_holders: 0 },
+            hostManagerName: hostIsGui ? "Aqua" : "Background",
+            hostIsGui,
+            coreConfirmed: true,
+            retiredHolders: [],
+          };
+        }
+        if (phase === 1) {
+          return {
+            status: { gui: true, manager_name: "Aqua", retired_ssh_holders: 2 },
+            hostManagerName: hostIsGui ? "Aqua" : "Background",
+            hostIsGui,
+            coreConfirmed: true,
+            retiredHolders: [
+              { pid: 3001, instance: "inst-1", terminals: 1 },
+              { pid: 3002, instance: "inst-2", terminals: 1 },
+            ],
+          };
+        }
+        return {
+          status: {
+            gui: false,
+            manager_name: "Background",
+            retired_ssh_holders: 2,
+          },
+          hostManagerName: hostIsGui ? "Aqua" : "Background",
+          hostIsGui,
+          coreConfirmed: true,
+          retiredHolders: [
+            { pid: 3001, instance: "inst-1", terminals: 1 },
+            { pid: 3002, instance: "inst-2", terminals: 1 },
+          ],
+        };
+      },
       restart: async () => {
         restarts += 1;
         await new Promise<void>((resolve) => {
           releaseRestart = resolve;
         });
-        coreIsGui = true;
+        phase = 1;
       },
-      handoff: async (pids) => {
+      handoff: async (targets) => {
         handoffs += 1;
-        return pids.length;
+        phase = 2;
+        return targets.length;
       },
     });
 
-    // Headless Background host refuses fail-closed without restarting.
+    // Headless Background host refuses fail-closed without restarting or arming cooldown.
     await expect(repairer.repair({})).rejects.toMatchObject({
       status: 409,
       code: "HERDR_CORE_NON_GUI_SESSION",
@@ -174,7 +208,7 @@ describe("Wave B1 Deliverable 2: macOS Aqua login_session & POST /session/repair
     });
     expect(r2).toEqual(r1);
 
-    // Within 60s cooldown -> 429 refusal.
+    // Within 60s cooldown (even when first repair ran at monotonic t=0) -> 429 refusal.
     nowMs += 30_000;
     await expect(repairer.repair({})).rejects.toBeInstanceOf(
       SessionRepairError,
@@ -190,6 +224,155 @@ describe("Wave B1 Deliverable 2: macOS Aqua login_session & POST /session/repair
     expect(healthy.repaired).toBe(false);
     expect(healthy.already_healthy).toBe(true);
     expect(restarts).toBe(1);
+  });
+
+  it("verifies holder identity before SIGHUP, refuses unconfirmed recovery, arms cooldown on partial failure, and omits login_session on non-macOS", async () => {
+    // P1-1: PID bounds, UID, comm, and start-time verification.
+    const signaled: number[] = [];
+    const handedOff = await handoffRetiredHoldersVerified(
+      [
+        { pid: 0, terminals: 1 },
+        { pid: 1, terminals: 1 },
+        { pid: 9999, terminals: 1 }, // self
+        { pid: 0x80000000, terminals: 1 }, // overflow
+        { pid: 1001, terminals: 1, startTime: "Fri Dec 25 00:00:00 2026" }, // valid
+        { pid: 1002, terminals: 1, startTime: "Fri Dec 25 00:00:00 2026" }, // wrong UID
+        { pid: 1003, terminals: 1, startTime: "Fri Dec 25 00:00:00 2026" }, // wrong comm
+        { pid: 1004, terminals: 1, startTime: "Fri Dec 25 00:00:00 2026" }, // reused PID (new start time)
+      ],
+      {
+        selfPid: 9999,
+        selfUid: 501,
+        inspectProcess: async (pid) => {
+          if (pid === 1001)
+            return {
+              uid: 501,
+              startTime: "Fri Dec 25 00:00:00 2026",
+              comm: "/usr/local/bin/herdr-core",
+            };
+          if (pid === 1002)
+            return {
+              uid: 502,
+              startTime: "Fri Dec 25 00:00:00 2026",
+              comm: "herdr-core",
+            };
+          if (pid === 1003)
+            return {
+              uid: 501,
+              startTime: "Fri Dec 25 00:00:00 2026",
+              comm: "bash",
+            };
+          if (pid === 1004)
+            return {
+              uid: 501,
+              startTime: "Fri Dec 25 01:00:00 2026",
+              comm: "herdr-core",
+            };
+          return null;
+        },
+        signalHup: (pid) => {
+          signaled.push(pid);
+        },
+      },
+    );
+    expect(handedOff).toBe(1);
+    expect(signaled).toEqual([1001]);
+
+    // P1-2 + P1-3: Partial repair (restart ok, handoff fails) must immediately arm cooldown
+    // so an immediate retry cannot restart a second time; failed verification never fabricates Aqua.
+    const nowMs = 100;
+    let restarts = 0;
+    let restarted = false;
+    const partialRepairer = new HerdrCoreSessionRepairer({
+      platform: "darwin",
+      now: () => nowMs,
+      cooldownMs: 60_000,
+      verifyAttempts: 2,
+      detect: async () =>
+        restarted
+          ? {
+              status: {
+                gui: true,
+                manager_name: "Aqua",
+                retired_ssh_holders: 1,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              retiredHolders: [{ pid: 4001, instance: "old", terminals: 1 }],
+            }
+          : {
+              status: {
+                gui: false,
+                manager_name: "Background",
+                retired_ssh_holders: 1,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              retiredHolders: [{ pid: 4001, instance: "old", terminals: 1 }],
+            },
+      restart: async () => {
+        restarts += 1;
+        restarted = true;
+      },
+      handoff: async () => {
+        throw new Error("EPERM");
+      },
+    });
+    await expect(partialRepairer.repair({})).rejects.toThrow("EPERM");
+    await expect(partialRepairer.repair({})).rejects.toMatchObject({
+      status: 429,
+      code: "HERDR_CORE_REPAIR_COOLDOWN",
+    });
+    expect(restarts).toBe(1);
+
+    // P1-2: Unconfirmed post-restart probe returns repaired: false without fabricating Aqua.
+    let unconfirmedRestarted = false;
+    const unconfirmedRepairer = new HerdrCoreSessionRepairer({
+      platform: "darwin",
+      now: () => nowMs,
+      verifyAttempts: 2,
+      detect: async () =>
+        unconfirmedRestarted
+          ? {
+              status: {
+                gui: false,
+                manager_name: "unknown",
+                retired_ssh_holders: 0,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: false,
+              retiredHolders: [],
+            }
+          : {
+              status: {
+                gui: false,
+                manager_name: "Background",
+                retired_ssh_holders: 0,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              retiredHolders: [],
+            },
+      restart: async () => {
+        unconfirmedRestarted = true;
+      },
+    });
+    const unconfirmedRes = await unconfirmedRepairer.repair({});
+    expect(unconfirmedRes.repaired).toBe(false);
+    expect(unconfirmedRes.reason).toBe("verification_failed");
+    expect(unconfirmedRes.login_session).toBeUndefined();
+
+    // P2-10: Non-macOS omits login_session and refuses repair with 501.
+    const linuxRepairer = new HerdrCoreSessionRepairer({ platform: "linux" });
+    expect(await linuxRepairer.detect({})).toBeUndefined();
+    await expect(linuxRepairer.repair({})).rejects.toMatchObject({
+      status: 501,
+      code: "HERDR_CORE_SESSION_REPAIR_UNSUPPORTED",
+    });
   });
 });
 
@@ -308,7 +491,8 @@ describe("Wave B1 Deliverable 4A & 5 & 4B: Bridge resume, PTY quota, and >512 Ki
           status: { gui: true, manager_name: "Aqua", retired_ssh_holders: 0 },
           hostManagerName: "Aqua",
           hostIsGui: true,
-          retiredHolderPids: [],
+          coreConfirmed: true,
+          retiredHolders: [],
         }),
       },
       detectorDeps: {
@@ -585,5 +769,326 @@ describe("Wave B1 Deliverable 4A & 5 & 4B: Bridge resume, PTY quota, and >512 Ki
     const full = await runCase(true);
     expect(full.data.length).toBeGreaterThan(WINDOW_BYTES);
     expect(full.data.equals(expected)).toBe(true);
+  });
+});
+
+describe("Wave B1 Round 1 Blind Review Regression Locks", () => {
+  it("P1-4 & P2-9: previous idle prompt never clears a new blocked approval; outer log timestamp is not reset_at; secrets are redacted", async () => {
+    let nowMs = 10_000;
+    const evaluator = new PaneHealthEvaluator({
+      now: () => nowMs,
+      homeDir: "/nonexistent",
+      screenIntervalMs: 4_000,
+    });
+
+    const idlePane: HerdrCoreTerminal = {
+      address: "t-turn",
+      state: "live",
+      cwd: "/repo",
+      argv: ["zsh"],
+      labels: {},
+      cols: 100,
+      rows: 30,
+      created_ms: 500,
+      turn: 1,
+      status_ms: 1000,
+      status: { state: "idle" },
+      foreground: { name: "zsh", pid: 400 },
+    };
+    await evaluator.evaluate(idlePane, async () => "user@mac repo % \n");
+
+    // 100ms later, new blocked turn starts -> must NOT reuse idle shell prompt.
+    nowMs += 100;
+    const approvalPane: HerdrCoreTerminal = {
+      ...idlePane,
+      turn: 2,
+      status_ms: 1100,
+      status: { state: "blocked", msg: "Approve bash?" },
+    };
+    let readCount = 0;
+    const evalApproval = await evaluator.evaluate(approvalPane, async () => {
+      readCount += 1;
+      return "Do you want to proceed?\n1. Allow once\n> ";
+    });
+    expect(readCount).toBe(1);
+    expect(evalApproval.clearedBlocked).toBe(false);
+
+    // Failed screen refresh on a new blocked turn must NEVER fall back to stale prompt.
+    const approvalPane3: HerdrCoreTerminal = {
+      ...approvalPane,
+      turn: 3,
+      status_ms: 1200,
+    };
+    const evalFailed = await evaluator.evaluate(approvalPane3, async () => {
+      throw new Error("timeout");
+    });
+    expect(evalFailed.clearedBlocked).toBe(false);
+
+    // P2-9: Outer log timestamp is not reset_at, and API secrets in message are redacted.
+    const classified = classifyPaneHealthText(
+      '{"timestamp":"2026-12-25T10:00:00Z","error":"usage limit reached for Bearer sk-ant-secret1234567890abcd"}',
+    );
+    expect(classified.kind).toBe("usage_limit");
+    expect(classified.reset_at).toBeUndefined();
+    expect(classified.message).not.toContain("sk-ant-secret1234567890abcd");
+    expect(classified.message).toContain("[REDACTED]");
+  });
+
+  it("P1-6 & P2-1 & P2-2: Desktop SSE drains final event arriving with CLOSE, aborts in-flight handshake on OS resume, and enriches created/status events", async () => {
+    // Part A: final event + CLOSE in the same chunk must both be delivered cleanly.
+    const bridgeClose = new HerdrCoreLocalBridge({
+      dialTargetOverride: () => ({
+        connectTransport: async () => {
+          const clientToServer = new PassThrough();
+          const serverToClient = new PassThrough();
+          const decoder = new FrameDecoder();
+          let framed = false;
+          let handshake = Buffer.alloc(0);
+          clientToServer.on("data", (chunk: Buffer) => {
+            if (!framed) {
+              handshake = Buffer.concat([handshake, chunk]);
+              const nl = handshake.indexOf(0x0a);
+              if (nl === -1) return;
+              const req = JSON.parse(
+                handshake.subarray(0, nl).toString("utf8"),
+              ) as { id: number };
+              framed = true;
+              serverToClient.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { framed: true } })}\n`,
+              );
+              const trailing = handshake.subarray(nl + 1);
+              handshake = Buffer.alloc(0);
+              if (trailing.length > 0) clientToServer.emit("data", trailing);
+              return;
+            }
+            for (const frame of decoder.push(chunk)) {
+              if (frame.channel === 0 && frame.kind === FrameKind.DATA) {
+                const rpc = JSON.parse(frame.payload.toString("utf8")) as {
+                  id: number;
+                  method: string;
+                };
+                if (rpc.method === "events.subscribe") {
+                  const reply = Buffer.from(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: rpc.id,
+                      result: { channel: 9, seq: 1, terminals: [] },
+                    }),
+                  );
+                  serverToClient.write(encodeFrame(0, FrameKind.DATA, reply));
+                  setTimeout(() => {
+                    const evLine = `${JSON.stringify({
+                      jsonrpc: "2.0",
+                      method: "event",
+                      params: {
+                        seq: 2,
+                        type: "created",
+                        terminal: "t-final",
+                        data: {
+                          address: "t-final",
+                          state: "live",
+                          cwd: "/tmp",
+                          argv: ["zsh"],
+                          labels: {},
+                          cols: 80,
+                          rows: 24,
+                          created_ms: 100,
+                        },
+                      },
+                    })}\n`;
+                    // Deliver DATA + CLOSE together in one write.
+                    serverToClient.write(
+                      Buffer.concat([
+                        encodeFrame(
+                          9,
+                          FrameKind.DATA,
+                          Buffer.from(evLine, "utf8"),
+                        ),
+                        encodeFrame(9, FrameKind.CLOSE),
+                      ]),
+                    );
+                  }, 15);
+                } else if (rpc.method === "terminal.read") {
+                  const reply = Buffer.from(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: rpc.id,
+                      result: {
+                        text: "5-hour usage limit reached; resets at 2026-12-25T18:00:00Z\n",
+                      },
+                    }),
+                  );
+                  serverToClient.write(encodeFrame(0, FrameKind.DATA, reply));
+                }
+              }
+            }
+          });
+          return {
+            readable: serverToClient,
+            writable: clientToServer,
+            close: () => {
+              clientToServer.destroy();
+              serverToClient.destroy();
+            },
+          };
+        },
+      }),
+    });
+    const portClose = await bridgeClose.start();
+    try {
+      const resp = await fetch(
+        `http://127.0.0.1:${portClose}/herdr-core/events`,
+        {
+          headers: { authorization: `Bearer ${bridgeClose.token()}` },
+        },
+      );
+      const body = await resp.text();
+      expect(resp.status).toBe(200);
+      expect(body).toContain("t-final");
+      expect(body).toContain('"usage_limit"');
+    } finally {
+      await bridgeClose.stop();
+    }
+
+    // Part B (P2-1): OS resume during in-flight hello handshake must terminate pending HTTP request cleanly.
+    const pm = new EventEmitter();
+    let transportClosed = false;
+    const bridgeHang = new HerdrCoreLocalBridge({
+      powerMonitor: pm,
+      dialTargetOverride: () => ({
+        connectTransport: async () => {
+          const clientToServer = new PassThrough();
+          const serverToClient = new PassThrough();
+          // Intentionally never reply to hello handshake.
+          return {
+            readable: serverToClient,
+            writable: clientToServer,
+            close: () => {
+              transportClosed = true;
+              clientToServer.destroy();
+              serverToClient.destroy();
+            },
+          };
+        },
+      }),
+    });
+    const portHang = await bridgeHang.start();
+    try {
+      const fetchPromise = fetch(
+        `http://127.0.0.1:${portHang}/herdr-core/events`,
+        {
+          headers: { authorization: `Bearer ${bridgeHang.token()}` },
+        },
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      pm.emit("resume");
+      const resp = await fetchPromise;
+      expect(resp.status).toBe(503);
+      expect(transportClosed).toBe(true);
+    } finally {
+      await bridgeHang.stop();
+    }
+  });
+
+  it("P1-7: evaluateTerminalsBounded caps total wall time for many slow panes", async () => {
+    const evaluator = new PaneHealthEvaluator({ homeDir: "/nonexistent" });
+    const terminals: HerdrCoreTerminal[] = Array.from(
+      { length: 11 },
+      (_, i) => ({
+        address: `t-${i}`,
+        state: "live",
+        cwd: "/tmp",
+        argv: ["zsh"],
+        labels: {},
+        cols: 80,
+        rows: 24,
+        created_ms: 100 + i,
+      }),
+    );
+    const start = Date.now();
+    const enriched = await evaluateTerminalsBounded({
+      terminals,
+      paneHealth: evaluator,
+      readScreen: async () => {
+        await new Promise((r) => setTimeout(r, 400));
+        return "ok\n";
+      },
+      totalBudgetMs: 120,
+      maxConcurrency: 4,
+    });
+    expect(enriched).toHaveLength(11);
+    expect(Date.now() - start).toBeLessThan(600);
+  });
+
+  it("P2-5, P2-7 & P2-8: exact errno boundaries, non-PTY ENOSPC isolation, fast discovery login env, and strict TOML rejection", async () => {
+    // P2-5: connection refused (os error 61) must NOT match os error 6.
+    expect(
+      isPtyExhaustedError(
+        new HerdrCoreRpcError({
+          code: -32000,
+          kind: "io",
+          message: "connection refused (os error 61)",
+        }),
+      ),
+    ).toBe(false);
+    // Ordinary disk ENOSPC on non-PTY route maps to HERDR_CORE_UNAVAILABLE, not pty_exhausted.
+    const nonPtyMapped = mapRpcError(
+      Object.assign(new Error("write failed: no space left on device"), {
+        code: "ENOSPC",
+      }),
+    );
+    expect(nonPtyMapped.code).not.toBe(PTY_EXHAUSTED_CODE);
+    const ptyMapped = mapRpcError(
+      new HerdrCoreRpcError({
+        code: -32000,
+        kind: "spawn_failed",
+        message: "openpty failed (os error 6)",
+      }),
+      {
+        allowPtyExhausted: true,
+        ptyUsage: { used: 430, max: 511, reserve: 102 },
+      },
+    );
+    expect(ptyMapped.status).toBe(503);
+    expect(ptyMapped.code).toBe(PTY_EXHAUSTED_CODE);
+
+    // P2-7: probeHerdrCoreFast inherits injected loginShellEnv once settled.
+    const loginPromise = Promise.resolve({
+      HC_SOCKET: "/Users/alice/custom-login/default.sock",
+      HC_SESSION: "login-sess",
+    });
+    const bridge = new HerdrCoreLocalBridge({
+      detectorDeps: {
+        platform: "darwin",
+        env: { HOME: "/Users/alice" },
+        homeDir: "/Users/alice",
+        loginShellEnv: loginPromise,
+        isSocket: (p) => p === "/Users/alice/custom-login/default.sock",
+        readFile: () => null,
+      },
+    });
+    await loginPromise;
+    await new Promise((r) => setTimeout(r, 10));
+    const fast = probeHerdrCoreFast({
+      platform: "darwin",
+      env: { HOME: "/Users/alice" },
+      homeDir: "/Users/alice",
+      loginShellEnv: loginPromise,
+      isSocket: (p) => p === "/Users/alice/custom-login/default.sock",
+      readFile: () => null,
+    });
+    expect(fast.socketPath).toBe("/Users/alice/custom-login/default.sock");
+    expect(fast.session).toBe("login-sess");
+    expect(fast.running).toBe(true);
+    await bridge.stop();
+
+    // P2-8: Oversized (>64 KiB) and malformed TOML both return {} cleanly.
+    const oversized = `session = "huge"\n# ${"a".repeat(64 * 1024 + 10)}`;
+    expect(parseHerdrCoreConfigToml(oversized)).toEqual({});
+    expect(parseHerdrCoreConfigToml('session = "ok"\n[broken\n')).toEqual({});
+    expect(parseHerdrCoreConfigToml("session = unquoted_bad\n")).toEqual({});
+    expect(parseHerdrCoreConfigToml('session = "a"\nsession = "b"\n')).toEqual(
+      {},
+    );
   });
 });

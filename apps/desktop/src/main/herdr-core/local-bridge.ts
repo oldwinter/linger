@@ -16,8 +16,10 @@ import { handleHerdrCoreEventsSse, mapRpcError } from "./events-sse.js";
 import { enrichMachinesWithTerminalCounts } from "./machine-counts.js";
 import {
   detectHerdrCore,
+  mergeHerdrCoreLoginShellEnv,
   probeHerdrCoreFast,
   startHerdrCoreServer,
+  trackHerdrCoreLoginShellEnv,
   type HerdrCoreDetectorDeps,
 } from "./detector.js";
 import {
@@ -34,6 +36,7 @@ import {
 } from "./protocol.js";
 import {
   applyPaneHealthToTerminal,
+  evaluateTerminalsBounded,
   FEATURE_HERDR_CORE_PANE_HEALTH_V1,
   PaneHealthEvaluator,
   type PaneHealthEvaluatorOptions,
@@ -733,6 +736,7 @@ export class HerdrCoreLocalBridge {
   #server: http.Server | undefined;
   #listenPort: number | undefined;
   #lastDetection: HerdrCoreDetection | undefined;
+  #resolvedLoginShellEnv: Readonly<Record<string, string>> | undefined;
   #resumeListener: (() => void) | undefined;
 
   constructor(options: HerdrCoreLocalBridgeOptions = {}) {
@@ -748,6 +752,15 @@ export class HerdrCoreLocalBridge {
     this.#sessionRepairer = new HerdrCoreSessionRepairer(
       options.sessionRepairerDeps,
     );
+    this.#resolvedLoginShellEnv = options.detectorDeps?.resolvedLoginShellEnv;
+    if (options.detectorDeps?.loginShellEnv) {
+      trackHerdrCoreLoginShellEnv(options.detectorDeps.loginShellEnv);
+      void options.detectorDeps.loginShellEnv
+        .then((resolved) => {
+          if (resolved) this.#resolvedLoginShellEnv = resolved;
+        })
+        .catch(() => undefined);
+    }
   }
 
   running(): boolean {
@@ -762,14 +775,51 @@ export class HerdrCoreLocalBridge {
     return this.#token;
   }
 
+  #effectiveDetectorDeps(): HerdrCoreDetectorDeps | undefined {
+    if (!this.#options.detectorDeps && !this.#resolvedLoginShellEnv) {
+      return undefined;
+    }
+    return {
+      ...this.#options.detectorDeps,
+      ...(this.#resolvedLoginShellEnv
+        ? { resolvedLoginShellEnv: this.#resolvedLoginShellEnv }
+        : {}),
+    };
+  }
+
+  #effectiveDialEnv(platform: NodeJS.Platform): NodeJS.ProcessEnv | undefined {
+    const baseEnv = this.#options.detectorDeps?.env;
+    if (!this.#resolvedLoginShellEnv) return baseEnv;
+    return mergeHerdrCoreLoginShellEnv(
+      baseEnv ?? process.env,
+      this.#resolvedLoginShellEnv,
+      platform,
+    );
+  }
+
   async detect(): Promise<HerdrCoreDetection> {
-    const detection = await detectHerdrCore(this.#options.detectorDeps);
+    if (
+      this.#options.detectorDeps?.loginShellEnv &&
+      !this.#resolvedLoginShellEnv
+    ) {
+      const resolved = await Promise.race([
+        this.#options.detectorDeps.loginShellEnv.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          const timer = setTimeout(() => resolve(undefined), 2_500);
+          timer.unref?.();
+        }),
+      ]);
+      if (resolved) {
+        this.#resolvedLoginShellEnv = resolved;
+      }
+    }
+    const detection = await detectHerdrCore(this.#effectiveDetectorDeps());
     this.#lastDetection = detection;
     return detection;
   }
 
   async startServer(): Promise<HerdrCoreStartServerResult> {
-    const result = await startHerdrCoreServer(this.#options.detectorDeps);
+    const result = await startHerdrCoreServer(this.#effectiveDetectorDeps());
     this.#lastDetection = result.detection;
     return result;
   }
@@ -1174,7 +1224,7 @@ export class HerdrCoreLocalBridge {
       return { target, detection };
     }
     const detection = probeHerdrCoreFast(
-      this.#options.detectorDeps,
+      this.#effectiveDetectorDeps(),
       this.#lastDetection,
     );
     return {
@@ -1184,7 +1234,7 @@ export class HerdrCoreLocalBridge {
         binaryPath: detection.binaryPath,
         session: detection.session,
         platform: detection.platform,
-        env: this.#options.detectorDeps?.env,
+        env: this.#effectiveDialEnv(detection.platform),
       },
     };
   }
@@ -1216,7 +1266,7 @@ export class HerdrCoreLocalBridge {
         binaryPath: detection.binaryPath,
         session: detection.session,
         platform: detection.platform,
-        env: this.#options.detectorDeps?.env,
+        env: this.#effectiveDialEnv(detection.platform),
       },
     };
   }
@@ -1286,30 +1336,30 @@ export class HerdrCoreLocalBridge {
         );
         const rawTerminals = list.terminals ?? [];
         const liveAddresses = new Set<string>();
-        const enrichedTerminals: HerdrCoreTerminal[] = [];
         for (const term of rawTerminals) {
           if (term.state === "live") {
             liveAddresses.add(term.address);
-            const evaluation = await this.#paneHealth.evaluate(
-              term,
-              async (address, lines) => {
-                const readRes = await callHerdrCoreRpc<{
-                  readonly text?: string;
-                }>(
-                  target,
-                  "terminal.read",
-                  { terminal: address, lines },
-                  3_000,
-                ).catch(() => null);
-                return typeof readRes?.text === "string" ? readRes.text : null;
-              },
-            );
-            enrichedTerminals.push(applyPaneHealthToTerminal(term, evaluation));
-          } else {
-            enrichedTerminals.push(term);
           }
         }
+        // terminal.list is an authoritative unfiltered view; prune even when empty.
         this.#paneHealth.prune(liveAddresses);
+        const enrichedTerminals = await evaluateTerminalsBounded({
+          terminals: rawTerminals,
+          paneHealth: this.#paneHealth,
+          readScreen: async (address, lines) => {
+            const readRes = await callHerdrCoreRpc<{
+              readonly text?: string;
+            }>(
+              target,
+              "terminal.read",
+              { terminal: address, lines },
+              2_000,
+            ).catch(() => null);
+            return typeof readRes?.text === "string" ? readRes.text : null;
+          },
+          totalBudgetMs: 3_000,
+          maxConcurrency: 4,
+        });
         const terminals = filterTerminalsList(enrichedTerminals, query);
         writeJson(
           res,
@@ -1494,7 +1544,21 @@ export class HerdrCoreLocalBridge {
               })
               .catch(() => undefined);
           }
-          throw runError;
+          const ptyUsage = await readHostPtyUsage(
+            this.#options.ptyUsageDeps,
+          ).catch(() => null);
+          const mapped = mapRpcError(runError, {
+            allowPtyExhausted: true,
+            ptyUsage,
+          });
+          writeError(
+            res,
+            mapped.status,
+            mapped.code,
+            mapped.message,
+            extraHeaders,
+          );
+          return;
         }
         if (createdWorktree && created.address && this.#worktreeService) {
           const bound = await this.#worktreeService.bindTerminal(
@@ -2044,10 +2108,7 @@ export class HerdrCoreLocalBridge {
 
       writeError(res, 404, "NOT_FOUND", "Not found.", extraHeaders);
     } catch (error) {
-      const ptyUsage = await readHostPtyUsage(this.#options.ptyUsageDeps).catch(
-        () => null,
-      );
-      const mapped = mapRpcError(error, ptyUsage);
+      const mapped = mapRpcError(error);
       writeError(res, mapped.status, mapped.code, mapped.message, extraHeaders);
     }
   }
@@ -2589,7 +2650,16 @@ export class HerdrCoreLocalBridge {
         }),
         this.#sessionRepairer.detect(target).catch(() => undefined),
       ]);
-      const terminals = listResult.terminals ?? [];
+      const rawTerminals = listResult.terminals ?? [];
+      const liveSet = new Set<string>();
+      const terminals = rawTerminals.map((term) => {
+        if (term.state === "live") {
+          liveSet.add(term.address);
+          return this.#paneHealth.applyCached(term);
+        }
+        return term;
+      });
+      this.#paneHealth.prune(liveSet);
       let liveCount = 0;
       let finishedCount = 0;
       let blockedCount = 0;

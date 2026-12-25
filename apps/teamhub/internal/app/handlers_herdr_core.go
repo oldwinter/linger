@@ -162,21 +162,26 @@ func herdrCoreReportFromRequest(request teamhubinternal.HerdrCoreEventReport) pr
 	if request.Labels != nil {
 		labels = *request.Labels
 	}
+	suppressPhonePush := false
+	if request.SuppressPhonePush != nil {
+		suppressPhonePush = *request.SuppressPhonePush
+	}
 	return proactive.HerdrCoreReport{
-		ComputerID: request.ComputerId,
-		Kind:       string(request.Kind),
-		Address:    request.Address,
-		Machine:    optionalString(request.Machine),
-		Turn:       request.Turn,
-		StatusMs:   request.StatusMs,
-		Status:     status,
-		Name:       optionalString(request.Name),
-		Cwd:        optionalString(request.Cwd),
-		Title:      optionalString(request.Title),
-		Template:   optionalString(request.Template),
-		Parent:     optionalString(request.Parent),
-		Labels:     labels,
-		Tail:       optionalString(request.Tail),
+		ComputerID:        request.ComputerId,
+		Kind:              string(request.Kind),
+		Address:           request.Address,
+		Machine:           optionalString(request.Machine),
+		Turn:              request.Turn,
+		StatusMs:          request.StatusMs,
+		Status:            status,
+		Name:              optionalString(request.Name),
+		Cwd:               optionalString(request.Cwd),
+		Title:             optionalString(request.Title),
+		Template:          optionalString(request.Template),
+		Parent:            optionalString(request.Parent),
+		Labels:            labels,
+		Tail:              optionalString(request.Tail),
+		SuppressPhonePush: suppressPhonePush,
 	}
 }
 
@@ -284,6 +289,8 @@ func (a *App) writeHerdrCoreGatewayError(c *gin.Context, operation string, err e
 			a.writeError(c, http.StatusConflict, "HERDR_CORE_NON_GUI_SESSION", toolErr.Message)
 		case "cooldown":
 			a.writeError(c, http.StatusTooManyRequests, "HERDR_CORE_REPAIR_COOLDOWN", toolErr.Message)
+		case "unsupported_platform":
+			a.writeError(c, http.StatusNotImplemented, "HERDR_CORE_SESSION_REPAIR_UNSUPPORTED", toolErr.Message)
 		case "unavailable", "herdr_core_unavailable", "computer_unavailable":
 			a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", toolErr.Message)
 		default:

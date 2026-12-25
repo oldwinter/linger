@@ -1,5 +1,15 @@
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  statSync,
+} from "node:fs";
+import { open as openFileAsync } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -20,9 +30,11 @@ export interface HerdrCoreDetectorDeps {
   readonly isSocket?: (candidate: string) => boolean;
   readonly isExecutable?: (candidate: string) => boolean;
   readonly readFile?: (candidate: string) => string | null;
+  readonly readFileAsync?: (candidate: string) => Promise<string | null>;
   readonly loginShellEnv?: Promise<
     Readonly<Record<string, string>> | undefined
   >;
+  readonly resolvedLoginShellEnv?: Readonly<Record<string, string>>;
   readonly readLoginShellEnv?: (
     timeoutMs: number,
   ) => Promise<Readonly<Record<string, string>> | undefined>;
@@ -54,13 +66,68 @@ export interface HerdrCoreConfigToml {
   readonly runtimeDir?: string;
 }
 
+function configOpenFlags(): number {
+  let flags = fsConstants.O_RDONLY;
+  if (
+    process.platform !== "win32" &&
+    typeof fsConstants.O_NONBLOCK === "number"
+  ) {
+    flags |= fsConstants.O_NONBLOCK;
+  }
+  return flags;
+}
+
 function defaultReadConfigFile(candidate: string): string | null {
+  let fd: number | undefined;
   try {
-    const info = statSync(candidate);
+    fd = openSync(candidate, configOpenFlags());
+    const info = fstatSync(fd);
     if (!info.isFile() || info.size > MAX_CONFIG_TOML_BYTES) return null;
-    return readFileSync(candidate, "utf8");
+    const buf = Buffer.allocUnsafe(MAX_CONFIG_TOML_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total > MAX_CONFIG_TOML_BYTES) return null;
+    return buf.subarray(0, total).toString("utf8");
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+async function defaultReadConfigFileAsync(
+  candidate: string,
+): Promise<string | null> {
+  let fh: Awaited<ReturnType<typeof openFileAsync>> | undefined;
+  try {
+    fh = await openFileAsync(candidate, configOpenFlags());
+    const info = await fh.stat();
+    if (!info.isFile() || info.size > MAX_CONFIG_TOML_BYTES) return null;
+    const buf = Buffer.allocUnsafe(MAX_CONFIG_TOML_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const { bytesRead } = await fh.read(buf, total, buf.length - total, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_CONFIG_TOML_BYTES) return null;
+    return buf.subarray(0, total).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => undefined);
+    }
   }
 }
 
@@ -83,24 +150,118 @@ function expandHomeDir(
   return trimmed;
 }
 
-function unquoteTomlString(raw: string): string | undefined {
-  const trimmed = raw.trim();
-  if (trimmed.length < 2) return undefined;
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      return typeof parsed === "string" ? parsed : undefined;
-    } catch {
-      return trimmed.slice(1, -1);
+const TOML_BARE_KEY_PART = /^[A-Za-z0-9_-]+$/u;
+const TOML_NUMBER_PATTERN =
+  /^[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?|inf|nan)$/u;
+const TOML_DATETIME_PATTERN =
+  /^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?$/u;
+
+function parseTomlKeyPath(rawKey: string): string[] | null {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return null;
+  const parts: string[] = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) {
+      i += 1;
+    }
+    if (i >= trimmed.length) return null;
+    if (trimmed[i] === '"' || trimmed[i] === "'") {
+      const quote = trimmed[i]!;
+      let j = i + 1;
+      let escaped = false;
+      while (j < trimmed.length) {
+        const ch = trimmed[j]!;
+        if (escaped) {
+          escaped = false;
+        } else if (quote === '"' && ch === "\\") {
+          escaped = true;
+        } else if (ch === quote) {
+          break;
+        }
+        j += 1;
+      }
+      if (j >= trimmed.length || trimmed[j] !== quote) return null;
+      const token = trimmed.slice(i, j + 1);
+      if (quote === '"') {
+        try {
+          const parsed = JSON.parse(token) as unknown;
+          if (typeof parsed !== "string") return null;
+          parts.push(parsed);
+        } catch {
+          return null;
+        }
+      } else {
+        parts.push(token.slice(1, -1));
+      }
+      i = j + 1;
+    } else {
+      let j = i;
+      while (
+        j < trimmed.length &&
+        trimmed[j] !== "." &&
+        trimmed[j] !== " " &&
+        trimmed[j] !== "\t"
+      ) {
+        j += 1;
+      }
+      const seg = trimmed.slice(i, j);
+      if (!TOML_BARE_KEY_PART.test(seg)) return null;
+      parts.push(seg);
+      i = j;
+    }
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) {
+      i += 1;
+    }
+    if (i < trimmed.length) {
+      if (trimmed[i] !== ".") return null;
+      i += 1;
+      if (i >= trimmed.length) return null;
     }
   }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1);
-  }
-  return undefined;
+  return parts.length > 0 ? parts : null;
 }
 
-function stripTomlInlineComment(value: string): string {
+function parseStrictTomlValue(
+  raw: string,
+): { readonly ok: true; readonly str?: string } | { readonly ok: false } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false };
+  if (trimmed.startsWith('"')) {
+    if (trimmed.length < 2 || !trimmed.endsWith('"')) return { ok: false };
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed !== "string") return { ok: false };
+      return { ok: true, str: parsed };
+    } catch {
+      return { ok: false };
+    }
+  }
+  if (trimmed.startsWith("'")) {
+    if (trimmed.length < 2 || !trimmed.endsWith("'")) return { ok: false };
+    // Literal strings cannot contain unescaped single quotes inside.
+    if (trimmed.slice(1, -1).includes("'")) return { ok: false };
+    return { ok: true, str: trimmed.slice(1, -1) };
+  }
+  if (trimmed === "true" || trimmed === "false") return { ok: true };
+  if (
+    TOML_NUMBER_PATTERN.test(trimmed) ||
+    TOML_DATETIME_PATTERN.test(trimmed)
+  ) {
+    return { ok: true };
+  }
+  if (
+    (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+    (trimmed.startsWith("{") && trimmed.endsWith("}"))
+  ) {
+    return { ok: true };
+  }
+  return { ok: false };
+}
+
+function stripTomlInlineComment(
+  value: string,
+): { readonly ok: true; readonly text: string } | { readonly ok: false } {
   let quote: '"' | "'" | null = null;
   let escaped = false;
   for (let i = 0; i < value.length; i += 1) {
@@ -120,40 +281,76 @@ function stripTomlInlineComment(value: string): string {
     if (ch === '"' || ch === "'") {
       quote = ch;
     } else if (ch === "#") {
-      return value.slice(0, i).trim();
+      return { ok: true, text: value.slice(0, i).trim() };
     }
   }
-  return value.trim();
+  if (quote !== null || escaped) return { ok: false };
+  return { ok: true, text: value.trim() };
 }
 
 /**
- * Parses herdr-core's config.toml read-only for custom session, socket,
- * state_dir, and runtime_dir overrides across top-level, [server], and [client].
+ * Strictly parses herdr-core's config.toml read-only for custom session,
+ * socket, state_dir, and runtime_dir overrides across top-level, [server],
+ * and [client]. Rejects oversized (>64 KiB) or malformed TOML cleanly with {}
+ * so Go and Desktop always select identical fallback sessions.
  */
 export function parseHerdrCoreConfigToml(raw: string): HerdrCoreConfigToml {
-  const sections: Record<string, Record<string, string>> = {
+  if (Buffer.byteLength(raw, "utf8") > MAX_CONFIG_TOML_BYTES) {
+    return {};
+  }
+  const sections: Record<string, Record<string, string | null>> = {
     "": {},
     server: {},
     client: {},
   };
   let currentSection = "";
-  for (const line of raw.slice(0, MAX_CONFIG_TOML_BYTES).split(/\r?\n/u)) {
+  for (const line of raw.split(/\r?\n/u)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
-    const sectionMatch = /^\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$/u.exec(trimmed);
-    if (sectionMatch) {
-      currentSection = sectionMatch[1]!.toLowerCase();
+
+    if (trimmed.startsWith("[")) {
+      const stripped = stripTomlInlineComment(trimmed);
+      if (!stripped.ok) return {};
+      const header = stripped.text;
+      let inner: string;
+      if (header.startsWith("[[") && header.endsWith("]]")) {
+        inner = header.slice(2, -2);
+      } else if (header.endsWith("]")) {
+        inner = header.slice(1, -1);
+      } else {
+        return {};
+      }
+      const keyParts = parseTomlKeyPath(inner);
+      if (!keyParts) return {};
+      currentSection = keyParts.map((part) => part.toLowerCase()).join(".");
       sections[currentSection] ??= {};
       continue;
     }
+
     const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim().toLowerCase();
-    const rawVal = stripTomlInlineComment(trimmed.slice(eq + 1));
-    const parsedVal = unquoteTomlString(rawVal);
-    if (parsedVal !== undefined && sections[currentSection]) {
-      sections[currentSection]![key] = parsedVal;
+    if (eq <= 0) return {};
+    const keyParts = parseTomlKeyPath(trimmed.slice(0, eq));
+    if (!keyParts) return {};
+    const strippedVal = stripTomlInlineComment(trimmed.slice(eq + 1));
+    if (!strippedVal.ok) return {};
+    const parsedVal = parseStrictTomlValue(strippedVal.text);
+    if (!parsedVal.ok) return {};
+
+    const targetSection =
+      keyParts.length > 1
+        ? [currentSection, ...keyParts.slice(0, -1).map((p) => p.toLowerCase())]
+            .filter(Boolean)
+            .join(".")
+        : currentSection;
+    const leafKey = keyParts[keyParts.length - 1]!.toLowerCase();
+    sections[targetSection] ??= {};
+    if (
+      Object.prototype.hasOwnProperty.call(sections[targetSection], leafKey)
+    ) {
+      // Duplicate key in the same table is invalid TOML.
+      return {};
     }
+    sections[targetSection][leafKey] = parsedVal.str ?? null;
   }
   const pick = (...keys: readonly string[]): string | undefined => {
     for (const section of ["client", "server", ""]) {
@@ -202,6 +399,25 @@ export function resolveHerdrCoreConfigPath(options: {
   return pathApi.join(homeDir, ".config", "herdr-core", "config.toml");
 }
 
+function expandParsedConfigToml(
+  parsed: HerdrCoreConfigToml,
+  homeDir: string,
+  platform: NodeJS.Platform,
+): HerdrCoreConfigToml {
+  return {
+    ...(parsed.session ? { session: parsed.session } : {}),
+    ...(parsed.socket
+      ? { socket: expandHomeDir(parsed.socket, homeDir, platform) }
+      : {}),
+    ...(parsed.stateDir
+      ? { stateDir: expandHomeDir(parsed.stateDir, homeDir, platform) }
+      : {}),
+    ...(parsed.runtimeDir
+      ? { runtimeDir: expandHomeDir(parsed.runtimeDir, homeDir, platform) }
+      : {}),
+  };
+}
+
 export function readHerdrCoreConfigToml(options: {
   readonly platform: NodeJS.Platform;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -212,37 +428,36 @@ export function readHerdrCoreConfigToml(options: {
   if (!configPath) return {};
   const raw = (options.readFile ?? defaultReadConfigFile)(configPath);
   if (!raw) return {};
-  const parsed = parseHerdrCoreConfigToml(raw);
-  return {
-    ...(parsed.session ? { session: parsed.session } : {}),
-    ...(parsed.socket
-      ? {
-          socket: expandHomeDir(
-            parsed.socket,
-            options.homeDir,
-            options.platform,
-          ),
-        }
-      : {}),
-    ...(parsed.stateDir
-      ? {
-          stateDir: expandHomeDir(
-            parsed.stateDir,
-            options.homeDir,
-            options.platform,
-          ),
-        }
-      : {}),
-    ...(parsed.runtimeDir
-      ? {
-          runtimeDir: expandHomeDir(
-            parsed.runtimeDir,
-            options.homeDir,
-            options.platform,
-          ),
-        }
-      : {}),
-  };
+  return expandParsedConfigToml(
+    parseHerdrCoreConfigToml(raw),
+    options.homeDir,
+    options.platform,
+  );
+}
+
+export async function readHerdrCoreConfigTomlAsync(options: {
+  readonly platform: NodeJS.Platform;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir: string;
+  readonly readFile?: (candidate: string) => string | null;
+  readonly readFileAsync?: (candidate: string) => Promise<string | null>;
+}): Promise<HerdrCoreConfigToml> {
+  const configPath = resolveHerdrCoreConfigPath(options);
+  if (!configPath) return {};
+  let raw: string | null;
+  if (options.readFileAsync) {
+    raw = await options.readFileAsync(configPath).catch(() => null);
+  } else if (options.readFile) {
+    raw = options.readFile(configPath);
+  } else {
+    raw = await defaultReadConfigFileAsync(configPath);
+  }
+  if (!raw) return {};
+  return expandParsedConfigToml(
+    parseHerdrCoreConfigToml(raw),
+    options.homeDir,
+    options.platform,
+  );
 }
 
 const LOGIN_SHELL_ENV_KEYS = new Set([
@@ -260,7 +475,7 @@ function isRelevantHerdrEnvKey(key: string): boolean {
   return LOGIN_SHELL_ENV_KEYS.has(key) || key.startsWith("HERDR_SOCKET");
 }
 
-function mergeLoginShellEnv(
+export function mergeHerdrCoreLoginShellEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   loginEnv: Readonly<Record<string, string>> | undefined,
   platform: NodeJS.Platform,
@@ -284,6 +499,33 @@ function mergeLoginShellEnv(
   return merged;
 }
 
+const settledLoginShellEnvByPromise = new WeakMap<
+  Promise<Readonly<Record<string, string>> | undefined>,
+  Readonly<Record<string, string>> | undefined
+>();
+const trackedLoginShellEnvPromises = new WeakSet<
+  Promise<Readonly<Record<string, string>> | undefined>
+>();
+
+/**
+ * Attaches a non-blocking settlement listener so synchronous fast probes
+ * (`probeHerdrCoreFast`) immediately inherit the same injected login shell
+ * environment as `detectHerdrCore`.
+ */
+export function trackHerdrCoreLoginShellEnv(
+  promise: Promise<Readonly<Record<string, string>> | undefined> | undefined,
+): void {
+  if (!promise || trackedLoginShellEnvPromises.has(promise)) return;
+  trackedLoginShellEnvPromises.add(promise);
+  void promise
+    .then((resolved) => {
+      settledLoginShellEnvByPromise.set(promise, resolved);
+    })
+    .catch(() => {
+      settledLoginShellEnvByPromise.set(promise, undefined);
+    });
+}
+
 let cachedDefaultDarwinLoginEnv: Readonly<Record<string, string>> | undefined;
 let defaultDarwinLoginEnvSettled = false;
 let defaultDarwinLoginEnvPromise: Promise<
@@ -294,7 +536,12 @@ async function resolveBoundedLoginShellEnv(
   deps: HerdrCoreDetectorDeps,
   platform: NodeJS.Platform,
 ): Promise<Readonly<Record<string, string>> | undefined> {
-  if (platform !== "darwin") return undefined;
+  if (deps.resolvedLoginShellEnv) {
+    return deps.resolvedLoginShellEnv;
+  }
+  if (platform !== "darwin" && !deps.loginShellEnv && !deps.readLoginShellEnv) {
+    return undefined;
+  }
   const timeoutMs = deps.loginShellTimeoutMs ?? LOGIN_SHELL_ENV_TIMEOUT_MS;
   const raceWithTimeout = async (
     source: Promise<Readonly<Record<string, string>> | undefined>,
@@ -314,7 +561,12 @@ async function resolveBoundedLoginShellEnv(
   };
 
   if (deps.loginShellEnv) {
-    return raceWithTimeout(deps.loginShellEnv);
+    trackHerdrCoreLoginShellEnv(deps.loginShellEnv);
+    const resolved = await raceWithTimeout(deps.loginShellEnv);
+    if (resolved) {
+      settledLoginShellEnvByPromise.set(deps.loginShellEnv, resolved);
+    }
+    return resolved;
   }
   if (deps.readLoginShellEnv) {
     return raceWithTimeout(deps.readLoginShellEnv(timeoutMs));
@@ -667,12 +919,18 @@ export function probeHerdrCoreFast(
 ): HerdrCoreDetection {
   const platform = deps.platform ?? process.platform;
   const baseEnv = deps.env ?? process.env;
-  const env =
-    platform === "darwin" &&
-    deps.env === undefined &&
-    cachedDefaultDarwinLoginEnv
-      ? mergeLoginShellEnv(baseEnv, cachedDefaultDarwinLoginEnv, platform)
-      : baseEnv;
+  if (deps.loginShellEnv) {
+    trackHerdrCoreLoginShellEnv(deps.loginShellEnv);
+  }
+  const loginEnv =
+    deps.resolvedLoginShellEnv ??
+    (deps.loginShellEnv
+      ? settledLoginShellEnvByPromise.get(deps.loginShellEnv)
+      : undefined) ??
+    (platform === "darwin" && deps.env === undefined
+      ? cachedDefaultDarwinLoginEnv
+      : undefined);
+  const env = mergeHerdrCoreLoginShellEnv(baseEnv, loginEnv, platform);
   const homeDir = deps.homeDir ?? os.homedir();
   const exists = deps.exists ?? existsSync;
   const isSocket = deps.isSocket ?? defaultIsSocket;
@@ -723,16 +981,17 @@ export async function detectHerdrCore(
   const platform = deps.platform ?? process.platform;
   const baseEnv = deps.env ?? process.env;
   const loginEnv = await resolveBoundedLoginShellEnv(deps, platform);
-  const env = mergeLoginShellEnv(baseEnv, loginEnv, platform);
+  const env = mergeHerdrCoreLoginShellEnv(baseEnv, loginEnv, platform);
   const homeDir = deps.homeDir ?? os.homedir();
   const exists = deps.exists ?? existsSync;
   const isSocket = deps.isSocket ?? defaultIsSocket;
   const runCommand = deps.runCommand ?? defaultRunCommand;
-  const config = readHerdrCoreConfigToml({
+  const config = await readHerdrCoreConfigTomlAsync({
     platform,
     env,
     homeDir,
     readFile: deps.readFile,
+    readFileAsync: deps.readFileAsync,
   });
 
   const session = resolveHerdrCoreSession(env, config);

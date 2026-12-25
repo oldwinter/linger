@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -38,21 +39,33 @@ const serviceFeatureHerdrCoreStream = "herdr_core_stream"
 // the Agent Service decodes status.kind on runner.herdr_core_event frames.
 const serviceFeatureHerdrCoreStatusKind = "herdr_core_status_kind"
 
+// serviceFeatureHerdrCorePhoneAlertGate in runner.welcome's service_features
+// says the Agent Service decodes suppress_phone_push on runner.herdr_core_event.
+const serviceFeatureHerdrCorePhoneAlertGate = "herdr_core_phone_alert_gate"
+
 // ownerHerdrCoreAgentID is the wire sentinel Agent ID Node Services sends for
 // owner-scoped herdr_core REST and attach calls that do not require an Agent
 // placement on this Computer.
 const ownerHerdrCoreAgentID = "herdr-core"
 
 const (
-	herdrCoreMaxPutBytes       = 8 << 20
-	herdrCoreMaxPutBase64Bytes = ((herdrCoreMaxPutBytes + 2) / 3) * 4
-	herdrCoreMaxReadLines      = 5000
-	herdrCoreMaxKeys           = 128
-	herdrCoreMaxLabels         = 32
-	herdrCoreMaxCols           = 500
-	herdrCoreMaxRows           = 200
-	herdrCoreProbeInterval     = 30 * time.Second
+	herdrCoreMaxPutBytes          = 8 << 20
+	herdrCoreMaxPutBase64Bytes    = ((herdrCoreMaxPutBytes + 2) / 3) * 4
+	herdrCoreMaxReadLines         = 5000
+	herdrCoreMaxKeys              = 128
+	herdrCoreMaxLabels            = 32
+	herdrCoreMaxCols              = 500
+	herdrCoreMaxRows              = 200
+	herdrCoreProbeInterval        = 30 * time.Second
+	herdrCoreSnapshotHealthBudget = 2 * time.Second
+	herdrCoreListHealthBudget     = 3 * time.Second
+	herdrCoreHealthConcurrency    = 4
 )
+
+type herdrCoreProbeFlight struct {
+	done   chan struct{}
+	client HerdrCoreClient
+}
 
 // HerdrCoreClient is the subset of *herdrcore.Client the Local Computer Daemon
 // uses for control-plane RPCs, answer delivery, and binary PTY attach streams.
@@ -118,6 +131,7 @@ func (d *Daemon) PublishHerdrCoreEvent(ctx context.Context, event herdrcore.Even
 	stream := d.diagnosticsStream
 	enabled := d.herdrCoreV1.Load()
 	includeStatusKind := d.herdrCoreStatusKind.Load()
+	includePhoneAlertGate := d.herdrCorePhoneAlertGate.Load()
 	d.connectionMu.Unlock()
 	if stream == nil {
 		return errors.New("Runner Gateway is not connected")
@@ -125,7 +139,7 @@ func (d *Daemon) PublishHerdrCoreEvent(ctx context.Context, event herdrcore.Even
 	if !enabled {
 		return nil
 	}
-	wireEvent, ok := toWireHerdrCoreEvent(event, includeStatusKind)
+	wireEvent, ok := toWireHerdrCoreEvent(event, includeStatusKind, includePhoneAlertGate)
 	if !ok {
 		return errors.New("invalid herdr-core event")
 	}
@@ -151,7 +165,7 @@ func (d *Daemon) PublishHerdrCoreEvent(ctx context.Context, event herdrcore.Even
 	})
 }
 
-func toWireHerdrCoreEvent(event herdrcore.Event, includeStatusKind bool) (wire.HerdrCoreEvent, bool) {
+func toWireHerdrCoreEvent(event herdrcore.Event, includeStatusKind, includePhoneAlertGate bool) (wire.HerdrCoreEvent, bool) {
 	switch event.Kind {
 	case herdrcore.EventBlocked, herdrcore.EventFinished, herdrcore.EventError, herdrcore.EventTerminalChanged:
 	default:
@@ -169,20 +183,26 @@ func toWireHerdrCoreEvent(event herdrcore.Event, includeStatusKind bool) (wire.H
 	if tail != "" {
 		tail = clipRunes(herdrcore.Redact(tail), 8000)
 	}
+	var suppressPhonePush *bool
+	if includePhoneAlertGate && event.SuppressPhonePush {
+		v := true
+		suppressPhonePush = &v
+	}
 	return wire.HerdrCoreEvent{
-		Kind:     event.Kind,
-		Address:  address,
-		Machine:  clipRunes(machineFromAddress(address), 128),
-		Turn:     event.Turn,
-		StatusMs: statusMS,
-		Status:   toWireHerdrCoreStatus(event.Status, includeStatusKind),
-		Name:     clipRunes(event.Name, 256),
-		Cwd:      clipRunes(event.Cwd, 4096),
-		Title:    clipRunes(event.Title, 500),
-		Template: clipRunes(event.Template, 120),
-		Parent:   clipRunes(event.Parent, 256),
-		Labels:   encodeWireHerdrCoreLabels(event.Labels),
-		Tail:     tail,
+		Kind:              event.Kind,
+		Address:           address,
+		Machine:           clipRunes(machineFromAddress(address), 128),
+		Turn:              event.Turn,
+		StatusMs:          statusMS,
+		Status:            toWireHerdrCoreStatus(event.Status, includeStatusKind),
+		Name:              clipRunes(event.Name, 256),
+		Cwd:               clipRunes(event.Cwd, 4096),
+		Title:             clipRunes(event.Title, 500),
+		Template:          clipRunes(event.Template, 120),
+		Parent:            clipRunes(event.Parent, 256),
+		Labels:            encodeWireHerdrCoreLabels(event.Labels),
+		Tail:              tail,
+		SuppressPhonePush: suppressPhonePush,
 	}, true
 }
 
@@ -351,47 +371,70 @@ func (d *Daemon) daemonClock() time.Time {
 }
 
 // resolveHerdrCoreClient returns the active HerdrCoreClient, performing
-// singleflight-serialized hot re-discovery when previously unavailable or
-// explicitly forced (for example on GET .../herdr-core/status). Non-forced
-// probes are throttled to once per herdrCoreProbeInterval (30s).
+// singleflight-deduplicated hot re-discovery without holding any mutex during
+// I/O when previously unavailable or explicitly forced (for example on
+// GET .../herdr-core/status). Non-forced probes are throttled to once per
+// herdrCoreProbeInterval (30s).
 func (d *Daemon) resolveHerdrCoreClient(forceProbe bool) HerdrCoreClient {
 	d.herdrCoreMu.Lock()
 	current := d.herdrCore
 	discover := d.herdrCoreDiscover
-	d.herdrCoreMu.Unlock()
-
 	if current != nil && !forceProbe {
+		d.herdrCoreMu.Unlock()
 		return current
 	}
 	if discover == nil {
+		d.herdrCoreMu.Unlock()
 		return current
 	}
-
-	d.herdrCoreProbeMu.Lock()
-	defer d.herdrCoreProbeMu.Unlock()
-
-	d.herdrCoreMu.Lock()
-	current = d.herdrCore
-	lastProbe := d.herdrCoreLastProbe
-	d.herdrCoreMu.Unlock()
-
-	if current != nil && !forceProbe {
-		return current
+	if flight := d.herdrCoreProbeFlight; flight != nil {
+		d.herdrCoreMu.Unlock()
+		<-flight.done
+		return flight.client
 	}
 	now := d.daemonClock()
-	if !forceProbe && !lastProbe.IsZero() && now.Sub(lastProbe) < herdrCoreProbeInterval {
+	if !forceProbe && !d.herdrCoreLastProbe.IsZero() && now.Sub(d.herdrCoreLastProbe) < herdrCoreProbeInterval {
+		d.herdrCoreMu.Unlock()
 		return current
 	}
+	flight := &herdrCoreProbeFlight{done: make(chan struct{})}
+	d.herdrCoreProbeFlight = flight
+	d.herdrCoreMu.Unlock()
 
 	discovered, ok := discover()
+
 	d.herdrCoreMu.Lock()
-	d.herdrCoreLastProbe = now
+	d.herdrCoreLastProbe = d.daemonClock()
 	if ok && discovered != nil {
 		d.herdrCore = discovered
 		current = discovered
+	} else {
+		current = d.herdrCore
 	}
+	flight.client = current
+	if d.herdrCoreProbeFlight == flight {
+		d.herdrCoreProbeFlight = nil
+	}
+	close(flight.done)
 	d.herdrCoreMu.Unlock()
 	return current
+}
+
+// ResolveHerdrCoreWatchClient returns the current *herdrcore.Client for the
+// background watcher, allowing reconnect loops to pick up newly discovered
+// sockets instead of staying pinned to a stale socket.
+func (d *Daemon) ResolveHerdrCoreWatchClient() *herdrcore.Client {
+	client := d.resolveHerdrCoreClient(false)
+	if concrete, ok := client.(*herdrcore.Client); ok {
+		return concrete
+	}
+	return nil
+}
+
+func (d *Daemon) currentHerdrCoreClient() HerdrCoreClient {
+	d.herdrCoreMu.Lock()
+	defer d.herdrCoreMu.Unlock()
+	return d.herdrCore
 }
 
 func (d *Daemon) invalidateHerdrCoreClient(failed HerdrCoreClient) {
@@ -443,7 +486,7 @@ func herdrCoreStatusFeatures() []string {
 }
 
 func (d *Daemon) herdrCoreStatus(ctx context.Context) map[string]any {
-	client := d.resolveHerdrCoreClient(false)
+	client := d.currentHerdrCoreClient()
 	if client == nil {
 		client = d.resolveHerdrCoreClient(true)
 	}
@@ -465,7 +508,18 @@ func (d *Daemon) herdrCoreStatus(ctx context.Context) map[string]any {
 	workingCount := 0
 	machines := []map[string]any{}
 	if listed, listErr := client.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); listErr == nil {
-		counts := countHerdrCoreMachineTerminals(listed.Terminals)
+		evaluator := d.getHerdrCorePaneHealth()
+		liveSet := make(map[string]struct{}, len(listed.Terminals))
+		applied := make([]herdrcore.Terminal, len(listed.Terminals))
+		for i, term := range listed.Terminals {
+			if term.State == herdrcore.TerminalStateLive {
+				liveSet[term.Address] = struct{}{}
+				term = evaluator.ApplyCached(term)
+			}
+			applied[i] = term
+		}
+		evaluator.Prune(liveSet)
+		counts := countHerdrCoreMachineTerminals(applied)
 		blockedCount = counts.totalBlocked
 		workingCount = counts.totalWorking
 		machines = serializeHerdrCoreMachines(listed.Machines, counts)
@@ -509,12 +563,20 @@ func (d *Daemon) herdrCoreSessionRepair(ctx context.Context) map[string]any {
 	res, err := d.getHerdrCoreSessionRepairer().Repair(ctx, sessionClient)
 	if err != nil {
 		switch {
-		case errors.Is(err, herdrcore.ErrNonGUISession):
+		case errors.Is(err, herdrcore.ErrSessionRepairUnsupported):
 			return map[string]any{
-				"status":        "non_gui_session",
-				"detail":        res.Message,
-				"login_session": res.LoginSession,
+				"status": "unsupported_platform",
+				"detail": res.Message,
 			}
+		case errors.Is(err, herdrcore.ErrNonGUISession):
+			out := map[string]any{
+				"status": "non_gui_session",
+				"detail": res.Message,
+			}
+			if res.LoginSession != nil {
+				out["login_session"] = res.LoginSession
+			}
+			return out
 		case errors.Is(err, herdrcore.ErrSessionRepairCooldown):
 			return map[string]any{
 				"status": "cooldown",
@@ -528,8 +590,10 @@ func (d *Daemon) herdrCoreSessionRepair(ctx context.Context) map[string]any {
 		}
 	}
 	out := map[string]any{
-		"repaired":      res.Repaired,
-		"login_session": res.LoginSession,
+		"repaired": res.Repaired,
+	}
+	if res.LoginSession != nil {
+		out["login_session"] = res.LoginSession
 	}
 	if res.AlreadyHealthy {
 		out["already_healthy"] = true
@@ -574,6 +638,61 @@ func (d *Daemon) evaluateHerdrCoreTerminalHealth(
 	return term, health
 }
 
+// evaluateHerdrCoreTerminalsBatch evaluates pane health across terminals with
+// bounded concurrency and a strict total wall-clock budget so initial SSE
+// snapshots and list calls never stall behind serial per-pane read timeouts.
+func (d *Daemon) evaluateHerdrCoreTerminalsBatch(
+	ctx context.Context,
+	client HerdrCoreClient,
+	terminals []herdrcore.Terminal,
+	totalBudget time.Duration,
+) []herdrcore.Terminal {
+	out := make([]herdrcore.Terminal, len(terminals))
+	copy(out, terminals)
+	if len(terminals) == 0 || client == nil {
+		return out
+	}
+	budgetCtx := ctx
+	var cancel context.CancelFunc
+	if totalBudget > 0 {
+		budgetCtx, cancel = context.WithTimeout(ctx, totalBudget)
+		defer cancel()
+	}
+	evaluator := d.getHerdrCorePaneHealth()
+	var liveIndices []int
+	for i, term := range terminals {
+		if term.State == herdrcore.TerminalStateLive {
+			liveIndices = append(liveIndices, i)
+		}
+	}
+	if len(liveIndices) == 0 {
+		return out
+	}
+	workers := min(herdrCoreHealthConcurrency, len(liveIndices))
+	jobs := make(chan int, len(liveIndices))
+	for _, idx := range liveIndices {
+		jobs <- idx
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if budgetCtx.Err() != nil {
+					out[idx] = evaluator.ApplyCached(terminals[idx])
+					continue
+				}
+				evaluated, _ := d.evaluateHerdrCoreTerminalHealth(budgetCtx, client, terminals[idx])
+				out[idx] = evaluated
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
 func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) map[string]any {
 	client := d.resolveHerdrCoreClient(false)
 	if client == nil {
@@ -616,18 +735,23 @@ func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) m
 		}
 		return herdrCoreErrorResult(err, false)
 	}
-	liveAddresses := make(map[string]struct{}, len(listed.Terminals))
-	for _, t := range listed.Terminals {
-		if t.State == herdrcore.TerminalStateLive {
-			liveAddresses[t.Address] = struct{}{}
+	// Only prune the global pane health cache when the TerminalList response is
+	// an authoritative unfiltered view of all live terminals (including empty).
+	if len(labelFilter) == 0 {
+		liveAddresses := make(map[string]struct{}, len(listed.Terminals))
+		for _, t := range listed.Terminals {
+			if t.State == herdrcore.TerminalStateLive {
+				liveAddresses[t.Address] = struct{}{}
+			}
 		}
+		d.getHerdrCorePaneHealth().Prune(liveAddresses)
 	}
-	d.getHerdrCorePaneHealth().Prune(liveAddresses)
+	evaluated := d.evaluateHerdrCoreTerminalsBatch(ctx, client, listed.Terminals, herdrCoreListHealthBudget)
 	machineFilter := strings.TrimSpace(req.Machine)
 	statusFilter := strings.TrimSpace(req.Status)
-	counts := countHerdrCoreMachineTerminals(listed.Terminals)
-	terminals := make([]map[string]any, 0, len(listed.Terminals))
-	for _, t := range listed.Terminals {
+	counts := countHerdrCoreMachineTerminals(evaluated)
+	terminals := make([]map[string]any, 0, len(evaluated))
+	for _, t := range evaluated {
 		machine := machineFromAddress(t.Address)
 		if machineFilter != "" {
 			if strings.EqualFold(machineFilter, "local") {
@@ -638,7 +762,6 @@ func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) m
 				continue
 			}
 		}
-		t, _ = d.evaluateHerdrCoreTerminalHealth(ctx, client, t)
 		if statusFilter != "" {
 			statusState := ""
 			if t.Status != nil {

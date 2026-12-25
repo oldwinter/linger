@@ -53,6 +53,30 @@ socket = %q
 	if got := SocketPath(env); got != overrideSock {
 		t.Fatalf("SocketPath with HC_SOCKET = %q, want %q", got, overrideSock)
 	}
+
+	// Oversized (>64 KiB) and malformed config.toml must be rejected rather than truncated.
+	oversized := append([]byte(`session = "huge"`+"\n# "), bytes.Repeat([]byte("a"), maxConfigTOMLBytes+10)...)
+	if _, err := ParseConfigTOML(oversized); !errors.Is(err, ErrConfigTOMLTooLarge) {
+		t.Fatalf("expected ErrConfigTOMLTooLarge for >64 KiB config, got %v", err)
+	}
+	oversizedPath := filepath.Join(home, "oversized.toml")
+	if err := os.WriteFile(oversizedPath, oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadConfigTOML("darwin", map[string]string{"HOME": home, "HC_CONFIG": oversizedPath}); got.Session != "" {
+		t.Fatalf("oversized config.toml must return empty ConfigTOML, got %+v", got)
+	}
+	malformedPath := filepath.Join(home, "malformed.toml")
+	if err := os.WriteFile(malformedPath, []byte("session = \"good\"\n[broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadConfigTOML("darwin", map[string]string{"HOME": home, "HC_CONFIG": malformedPath}); got.Session != "" {
+		t.Fatalf("malformed config.toml must return empty ConfigTOML, got %+v", got)
+	}
+	// Directory (non-regular) at HC_CONFIG must be rejected cleanly via fstat.
+	if got := ReadConfigTOML("darwin", map[string]string{"HOME": home, "HC_CONFIG": cfgDir}); got.Session != "" {
+		t.Fatalf("non-regular HC_CONFIG must return empty ConfigTOML, got %+v", got)
+	}
 }
 
 func TestSessionRepairerPolicies(t *testing.T) {
@@ -67,13 +91,14 @@ func TestSessionRepairerPolicies(t *testing.T) {
 					Status:          LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 0},
 					HostManagerName: "Aqua",
 					HostIsGUI:       true,
+					CoreConfirmed:   true,
 				}, nil
 			},
 			Restart: func(context.Context, SessionClient) error {
 				restarts.Add(1)
 				return nil
 			},
-			Handoff: func(context.Context, []uint32) (int, error) { return 0, nil },
+			Handoff: func(context.Context, []RetiredHolderTarget) (int, error) { return 0, nil },
 		})
 
 		res, err := repairer.Repair(t.Context(), nil)
@@ -85,22 +110,23 @@ func TestSessionRepairerPolicies(t *testing.T) {
 		}
 	})
 
-	t.Run("headless non-Aqua host refuses fail-closed without restarting", func(t *testing.T) {
+	t.Run("headless non-Aqua host refuses fail-closed without restarting or arming cooldown", func(t *testing.T) {
 		var restarts atomic.Int32
 		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{
 			Detect: func(context.Context, SessionClient) (SessionProbeResult, error) {
 				return SessionProbeResult{
-					Status:           LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
-					HostManagerName:  "Background",
-					HostIsGUI:        false,
-					RetiredHolderPID: []uint32{4242},
+					Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
+					HostManagerName: "Background",
+					HostIsGUI:       false,
+					CoreConfirmed:   true,
+					RetiredHolders:  []RetiredHolderTarget{{PID: 4242, Instance: "h1", Terminals: 1}},
 				}, nil
 			},
 			Restart: func(context.Context, SessionClient) error {
 				restarts.Add(1)
 				return nil
 			},
-			Handoff: func(context.Context, []uint32) (int, error) { return 0, nil },
+			Handoff: func(context.Context, []RetiredHolderTarget) (int, error) { return 0, nil },
 		})
 
 		res, err := repairer.Repair(t.Context(), nil)
@@ -110,39 +136,166 @@ func TestSessionRepairerPolicies(t *testing.T) {
 		if res.Repaired || restarts.Load() != 0 {
 			t.Fatalf("must not restart in Background host session: res=%+v restarts=%d", res, restarts.Load())
 		}
+		// Second immediate call must still return ErrNonGUISession (not cooldown).
+		if _, err := repairer.Repair(t.Context(), nil); !errors.Is(err, ErrNonGUISession) {
+			t.Fatalf("non-GUI refusal must not arm cooldown, got %v", err)
+		}
 	})
 
-	t.Run("Background core in Aqua host restarts, hands off retired holders, deduplicates singleflight, enforces 60s cooldown", func(t *testing.T) {
-		var restarts atomic.Int32
-		var handoffCalls atomic.Int32
-		var repaired atomic.Bool
-		gate := make(chan struct{})
-
+	t.Run("unconfirmed or failed post-repair verification never fabricates repaired=true", func(t *testing.T) {
+		var afterErr atomic.Bool
+		var stillBg atomic.Bool
+		var restarted atomic.Bool
 		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{
+			VerifyAttempts: 2,
 			Detect: func(context.Context, SessionClient) (SessionProbeResult, error) {
-				if repaired.Load() {
+				if !restarted.Load() {
 					return SessionProbeResult{
-						Status:          LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 0},
+						Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
 						HostManagerName: "Aqua",
 						HostIsGUI:       true,
+						CoreConfirmed:   true,
+						RetiredHolders:  []RetiredHolderTarget{{PID: 4001, Instance: "old", Terminals: 1}},
+					}, nil
+				}
+				if afterErr.Load() {
+					return SessionProbeResult{}, errors.New("probe failed")
+				}
+				if stillBg.Load() {
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+					}, nil
+				}
+				return SessionProbeResult{}, nil
+			},
+			Restart: func(context.Context, SessionClient) error {
+				restarted.Store(true)
+				return nil
+			},
+			Handoff: func(context.Context, []RetiredHolderTarget) (int, error) { return 0, nil },
+		})
+
+		afterErr.Store(true)
+		res, err := repairer.Repair(t.Context(), nil)
+		if err != nil || res.Repaired || res.Reason != "verification_failed" || res.LoginSession != nil {
+			t.Fatalf("failed verification must not fabricate Aqua/repaired: res=%+v err=%v", res, err)
+		}
+		// Partial/unconfirmed mutation MUST immediately arm cooldown.
+		if _, err := repairer.Repair(t.Context(), nil); !errors.Is(err, ErrSessionRepairCooldown) {
+			t.Fatalf("expected cooldown immediately after mutated repair, got %v", err)
+		}
+
+		// After cooldown expires, still-Background core must report still_background, not repaired=true.
+		now = now.Add(61 * time.Second)
+		restarted.Store(false)
+		afterErr.Store(false)
+		stillBg.Store(true)
+		res2, err2 := repairer.Repair(t.Context(), nil)
+		if err2 != nil || res2.Repaired || res2.Reason != "still_background" || res2.LoginSession == nil || res2.LoginSession.GUI {
+			t.Fatalf("still Background core must report still_background: res=%+v err=%v", res2, err2)
+		}
+	})
+
+	t.Run("partial handoff failure arms cooldown so immediate retry cannot restart twice", func(t *testing.T) {
+		var restarts atomic.Int32
+		var restarted atomic.Bool
+		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{
+			VerifyAttempts: 2,
+			Detect: func(context.Context, SessionClient) (SessionProbeResult, error) {
+				if !restarted.Load() {
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+						RetiredHolders:  []RetiredHolderTarget{{PID: 5001, Instance: "old-1", Terminals: 1}},
 					}, nil
 				}
 				return SessionProbeResult{
-					Status:           LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 2},
-					HostManagerName:  "Aqua",
-					HostIsGUI:        true,
-					RetiredHolderPID: []uint32{2001, 2002},
+					Status:          LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 1},
+					HostManagerName: "Aqua",
+					HostIsGUI:       true,
+					CoreConfirmed:   true,
+					RetiredHolders:  []RetiredHolderTarget{{PID: 5001, Instance: "old-1", Terminals: 1}},
 				}, nil
 			},
 			Restart: func(context.Context, SessionClient) error {
 				restarts.Add(1)
-				<-gate
-				repaired.Store(true)
+				restarted.Store(true)
 				return nil
 			},
-			Handoff: func(_ context.Context, pids []uint32) (int, error) {
+			Handoff: func(context.Context, []RetiredHolderTarget) (int, error) {
+				return 0, errors.New("EPERM")
+			},
+		})
+
+		res, err := repairer.Repair(t.Context(), nil)
+		if err == nil || res.Repaired || res.Reason != "handoff_partial" {
+			t.Fatalf("expected handoff_partial error, got res=%+v err=%v", res, err)
+		}
+		// Immediate retry must hit cooldown and NEVER restart a second time.
+		if _, err := repairer.Repair(t.Context(), nil); !errors.Is(err, ErrSessionRepairCooldown) {
+			t.Fatalf("expected cooldown after partial handoff failure, got %v", err)
+		}
+		if restarts.Load() != 1 {
+			t.Fatalf("partial repair must not allow second restart, got restarts=%d", restarts.Load())
+		}
+	})
+
+	t.Run("Background core in Aqua host restarts, hands off still-retired holders, deduplicates singleflight, enforces 60s cooldown", func(t *testing.T) {
+		var restarts atomic.Int32
+		var handoffCalls atomic.Int32
+		var phase atomic.Int32 // 0=before, 1=after restart (2 still retired), 2=after handoff (0 retired)
+		gate := make(chan struct{})
+
+		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{
+			VerifyAttempts: 2,
+			Detect: func(context.Context, SessionClient) (SessionProbeResult, error) {
+				switch phase.Load() {
+				case 2:
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 0},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+					}, nil
+				case 1:
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 2},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+						RetiredHolders: []RetiredHolderTarget{
+							{PID: 2001, Instance: "inst-1", Terminals: 1},
+							{PID: 2002, Instance: "inst-2", Terminals: 1},
+						},
+					}, nil
+				default:
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 2},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+						RetiredHolders: []RetiredHolderTarget{
+							{PID: 2001, Instance: "inst-1", Terminals: 1},
+							{PID: 2002, Instance: "inst-2", Terminals: 1},
+						},
+					}, nil
+				}
+			},
+			Restart: func(context.Context, SessionClient) error {
+				restarts.Add(1)
+				<-gate
+				phase.Store(1)
+				return nil
+			},
+			Handoff: func(_ context.Context, targets []RetiredHolderTarget) (int, error) {
 				handoffCalls.Add(1)
-				return len(pids), nil
+				phase.Store(2)
+				return len(targets), nil
 			},
 		})
 
@@ -165,14 +318,14 @@ func TestSessionRepairerPolicies(t *testing.T) {
 			t.Fatalf("expected singleflight (1 restart, 1 handoff), got restarts=%d handoffs=%d", restarts.Load(), handoffCalls.Load())
 		}
 		for i := 0; i < callers; i++ {
-			if errs[i] != nil || !results[i].Repaired || results[i].HandedOffHolders != 2 || !results[i].LoginSession.GUI {
+			if errs[i] != nil || !results[i].Repaired || results[i].HandedOffHolders != 2 || results[i].LoginSession == nil || !results[i].LoginSession.GUI {
 				t.Fatalf("caller %d got res=%+v err=%v", i, results[i], errs[i])
 			}
 		}
 
 		// Cooldown active at +30s.
 		now = now.Add(30 * time.Second)
-		repaired.Store(false)
+		phase.Store(0)
 		if _, err := repairer.Repair(t.Context(), nil); !errors.Is(err, ErrSessionRepairCooldown) {
 			t.Fatalf("expected ErrSessionRepairCooldown at +30s, got %v", err)
 		}
@@ -295,6 +448,73 @@ func TestPaneHealthDualChannelRateLimitStaleBlockedAndLRU(t *testing.T) {
 	eval.Prune(map[string]struct{}{"t4": {}})
 	if got := eval.CacheLen(); got != 1 {
 		t.Fatalf("expected 1 cached entry after Prune, got %d", got)
+	}
+	eval.Remove("t4")
+	if got := eval.CacheLen(); got != 0 {
+		t.Fatalf("expected 0 cached entries after Remove, got %d", got)
+	}
+
+	// P1-4: Cached bare shell prompt from an earlier idle turn must NEVER clear
+	// a real blocked approval that starts 100ms later on a new turn/status, and
+	// a failed screen refresh must NEVER fall back to stale prompt text.
+	statusMS1 := uint64(1000)
+	idlePane := Terminal{
+		Address:    "t-approval",
+		State:      TerminalStateLive,
+		Cwd:        cwd,
+		CreatedMS:  5000,
+		Turn:       1,
+		StatusMS:   &statusMS1,
+		Status:     &Status{State: StatusIdle},
+		Foreground: &Foreground{Name: "zsh", Cwd: cwd, PID: 700},
+	}
+	_ = eval.Evaluate(t.Context(), idlePane, func(context.Context, string, uint) (string, error) {
+		return "user@mac repo % \n", nil
+	})
+
+	now = now.Add(100 * time.Millisecond)
+	statusMS2 := uint64(1100)
+	approvalPane := Terminal{
+		Address:    "t-approval",
+		State:      TerminalStateLive,
+		Cwd:        cwd,
+		CreatedMS:  5000,
+		Turn:       2,
+		StatusMS:   &statusMS2,
+		Status:     &Status{State: StatusBlocked, Msg: "Allow running rm?"},
+		Foreground: &Foreground{Name: "zsh", Cwd: cwd, PID: 700},
+	}
+	var refreshedForApproval int
+	approvalRes := eval.Evaluate(t.Context(), approvalPane, func(context.Context, string, uint) (string, error) {
+		refreshedForApproval++
+		return "Do you want to proceed?\n1. Allow once\n> ", nil
+	})
+	if refreshedForApproval != 1 || approvalRes.ClearedBlocked {
+		t.Fatalf("expected fresh read on turn change and blocked preserved, got refreshed=%d res=%+v", refreshedForApproval, approvalRes)
+	}
+
+	// If refresh fails on a new blocked turn, must NEVER reuse old idle prompt.
+	statusMS3 := uint64(1200)
+	approvalPane3 := approvalPane
+	approvalPane3.Turn = 3
+	approvalPane3.StatusMS = &statusMS3
+	failedRefreshRes := eval.Evaluate(t.Context(), approvalPane3, func(context.Context, string, uint) (string, error) {
+		return "", errors.New("read timed out")
+	})
+	if failedRefreshRes.ClearedBlocked {
+		t.Fatalf("failed screen refresh must never clear blocked status")
+	}
+
+	// P2-9: Outer JSONL log timestamp must NEVER be picked as reset_at.
+	logWithOuterTS := `{"timestamp":"2026-12-25T10:00:00Z","type":"error","message":"usage limit reached"}`
+	h := classifyHealthText(logWithOuterTS, "")
+	if h.Kind != PaneHealthUsageLimit || h.ResetAt != "" {
+		t.Fatalf("outer log timestamp must not be used as reset_at, got %+v", h)
+	}
+	logWithResetField := `{"timestamp":"2026-12-25T10:00:00Z","reset_at":"2026-12-25T15:00:00Z","message":"usage limit reached"}`
+	h2 := classifyHealthText(logWithResetField, "")
+	if h2.Kind != PaneHealthUsageLimit || h2.ResetAt != "2026-12-25T15:00:00Z" {
+		t.Fatalf("explicit reset_at field should be extracted, got %+v", h2)
 	}
 }
 

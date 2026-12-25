@@ -97,6 +97,18 @@ func TestHerdrCoreWaveB1SessionRepairAndPtyExhausted(t *testing.T) {
 		}
 	})
 
+	t.Run("session repair maps unsupported_platform to 501 HERDR_CORE_SESSION_REPAIR_UNSUPPORTED", func(t *testing.T) {
+		caller := &fakeOwnerHerdrCoreCaller{
+			err: &roomagent.LocalComputerToolError{Code: "unsupported_platform", Message: "macOS only"},
+		}
+		engine := makeEngine(caller)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/computers/comp-1/herdr-core/session/repair", nil))
+		if rec.Code != http.StatusNotImplemented || !strings.Contains(rec.Body.String(), `"HERDR_CORE_SESSION_REPAIR_UNSUPPORTED"`) {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
 	t.Run("create terminal maps pty_exhausted to 503 pty_exhausted", func(t *testing.T) {
 		caller := &fakeOwnerHerdrCoreCaller{
 			err: &roomagent.LocalComputerToolError{

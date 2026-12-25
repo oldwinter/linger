@@ -63,8 +63,10 @@ type PaneScreenReader func(ctx context.Context, address string, lines uint) (str
 //   - Channel A: bounded 64 KiB read of a locally resolvable agent transcript tail (no lsof/ps/pgrep fork).
 //   - Channel B: 4s rate-limited screen text inspection using herdr-core's read path.
 //
-// Cache entries are pruned by live terminal sets and bounded by single-entry
-// LRU eviction (never cliff-cleared).
+// Cache entries are keyed by terminal address and validated against the full
+// terminal revision (created_ms, turn, status_ms, status.state, foreground),
+// pruned only by authoritative full live sets or explicit per-terminal removal,
+// and bounded by single-entry LRU eviction (never cliff-cleared).
 type PaneHealthEvaluator struct {
 	mu             sync.Mutex
 	now            func() time.Time
@@ -74,14 +76,49 @@ type PaneHealthEvaluator struct {
 	cache          map[string]*paneHealthCacheEntry
 }
 
+type paneHealthRevision struct {
+	createdMS   uint64
+	turn        uint64
+	statusMS    uint64
+	statusState string
+	fgPID       int32
+	fgName      string
+}
+
 type paneHealthCacheEntry struct {
-	createdMS       uint64
-	turn            uint64
-	statusMS        uint64
+	revision        paneHealthRevision
 	lastScreenCheck time.Time
 	lastAccess      time.Time
 	screenText      string
 	hasScreen       bool
+	health          PaneHealth
+	clearedBlocked  bool
+	hasEval         bool
+}
+
+func terminalRevision(term Terminal) paneHealthRevision {
+	var statusMS uint64
+	if term.StatusMS != nil {
+		statusMS = *term.StatusMS
+	}
+	var statusState string
+	if term.Status != nil {
+		statusState = term.Status.State
+	}
+	var fgPID int32
+	var fgName string
+	if term.Foreground != nil {
+		fgPID = term.Foreground.PID
+		fgName = strings.TrimSpace(term.Foreground.Name)
+	}
+	return paneHealthRevision{
+		createdMS:   term.CreatedMS,
+		turn:        term.Turn,
+		statusMS:    statusMS,
+		statusState: statusState,
+		fgPID:       fgPID,
+		fgName:      fgName,
+	}
 }
 
 // PaneHealthOptions configures PaneHealthEvaluator dependencies and limits.
@@ -121,7 +158,8 @@ func NewPaneHealthEvaluator(opts PaneHealthOptions) *PaneHealthEvaluator {
 	}
 }
 
-// Prune removes cached entries for terminals that are no longer live.
+// Prune removes cached entries for terminals that are no longer in the
+// authoritative unfiltered live set (including an empty live set).
 func (e *PaneHealthEvaluator) Prune(liveAddresses map[string]struct{}) {
 	if e == nil {
 		return
@@ -135,6 +173,17 @@ func (e *PaneHealthEvaluator) Prune(liveAddresses map[string]struct{}) {
 	e.mu.Unlock()
 }
 
+// Remove evicts a single terminal's cached health state when it finishes or is
+// removed.
+func (e *PaneHealthEvaluator) Remove(address string) {
+	if e == nil || address == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.cache, address)
+	e.mu.Unlock()
+}
+
 // CacheLen returns the current number of cached terminal entries.
 func (e *PaneHealthEvaluator) CacheLen() int {
 	if e == nil {
@@ -145,8 +194,46 @@ func (e *PaneHealthEvaluator) CacheLen() int {
 	return len(e.cache)
 }
 
+// ApplyCached applies an already-evaluated cached health result (including any
+// stale blocked clearing) to term when the cached revision matches exactly.
+// It performs zero I/O and is safe on hot status-counting paths.
+func (e *PaneHealthEvaluator) ApplyCached(term Terminal) Terminal {
+	if e == nil || term.State != TerminalStateLive {
+		return term
+	}
+	rev := terminalRevision(term)
+	e.mu.Lock()
+	entry := e.cache[term.Address]
+	var eval PaneHealthEvaluation
+	matched := false
+	if entry != nil && entry.hasEval && entry.revision == rev {
+		entry.lastAccess = e.now()
+		eval = PaneHealthEvaluation{
+			Health:         entry.health,
+			ClearedBlocked: entry.clearedBlocked,
+		}
+		matched = true
+	}
+	e.mu.Unlock()
+	if !matched {
+		return term
+	}
+	if eval.ClearedBlocked && term.Status != nil && term.Status.State == StatusBlocked {
+		cleared := *term.Status
+		cleared.State = StatusIdle
+		cleared.Kind = nil
+		cleared.Msg = ""
+		term.Status = &cleared
+	}
+	health := eval.Health
+	term.Health = &health
+	return term
+}
+
 // Evaluate computes the dual-channel health state for term. It never forks
-// subprocesses (no ps/pgrep/lsof) and rate-limits screen reads to 4s per pane.
+// subprocesses (no ps/pgrep/lsof), rate-limits screen reads to 4s per unchanged
+// terminal revision, and never uses stale cached screen text from an earlier
+// turn/status or a failed screen read to clear a live blocked status.
 func (e *PaneHealthEvaluator) Evaluate(
 	ctx context.Context,
 	term Terminal,
@@ -166,23 +253,26 @@ func (e *PaneHealthEvaluator) Evaluate(
 	}
 	transcriptHealth := classifyHealthText(transcriptTail, resumeCmd)
 
-	// Channel B: 4s rate-limited screen text inspection via herdr-core read path.
-	screenText := e.readRateLimitedScreen(ctx, term, readScreen)
+	// Channel B: revision-aware, 4s rate-limited screen text inspection.
+	screenText, freshForRevision := e.readRateLimitedScreen(ctx, term, readScreen)
 	screenHealth := classifyHealthText(screenText, resumeCmd)
 
 	// Prefer usage_limit over disconnected over ok; Channel B reflects live
 	// screen banners while Channel A captures structured transcript errors.
 	health := mergePaneHealth(screenHealth, transcriptHealth)
 
-	// Stale blocked clearing: when OSC 7501 still reports blocked, confirm via
-	// both channels that the pane is cleanly back at a bare interactive shell
-	// prompt with no active waiting agent dialog.
+	// Stale blocked clearing: require a fresh screen read for THIS exact
+	// (created_ms, turn, status_ms, status.state, foreground) revision before
+	// clearing blocked so a cached prompt from a prior idle shell turn or a
+	// failed refresh can never hide a real approval prompt.
 	clearedBlocked := false
-	if term.Status != nil && term.Status.State == StatusBlocked {
+	if freshForRevision && term.Status != nil && term.Status.State == StatusBlocked {
 		if isBareShellConfirm(term, screenText, transcriptTail) {
 			clearedBlocked = true
 		}
 	}
+
+	e.recordEvaluation(term, health, clearedBlocked)
 
 	return PaneHealthEvaluation{
 		Health:         health,
@@ -190,25 +280,41 @@ func (e *PaneHealthEvaluator) Evaluate(
 	}
 }
 
+func (e *PaneHealthEvaluator) recordEvaluation(term Terminal, health PaneHealth, clearedBlocked bool) {
+	rev := terminalRevision(term)
+	now := e.now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	entry, ok := e.cache[term.Address]
+	if !ok {
+		e.evictOneLRULocked()
+		entry = &paneHealthCacheEntry{revision: rev}
+		e.cache[term.Address] = entry
+	}
+	if entry.revision == rev {
+		entry.lastAccess = now
+		entry.health = health
+		entry.clearedBlocked = clearedBlocked
+		entry.hasEval = true
+	}
+}
+
 func (e *PaneHealthEvaluator) readRateLimitedScreen(
 	ctx context.Context,
 	term Terminal,
 	readScreen PaneScreenReader,
-) string {
+) (string, bool) {
 	now := e.now()
-	var statusMS uint64
-	if term.StatusMS != nil {
-		statusMS = *term.StatusMS
-	}
+	rev := terminalRevision(term)
 
 	e.mu.Lock()
 	entry := e.cache[term.Address]
-	if entry != nil && entry.createdMS == term.CreatedMS {
+	if entry != nil && entry.revision == rev {
 		entry.lastAccess = now
 		if entry.hasScreen && now.Sub(entry.lastScreenCheck) < e.screenInterval {
 			cached := entry.screenText
 			e.mu.Unlock()
-			return cached
+			return cached, true
 		}
 	}
 	e.mu.Unlock()
@@ -228,22 +334,33 @@ func (e *PaneHealthEvaluator) readRateLimitedScreen(
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if existing, ok := e.cache[term.Address]; ok {
-		existing.createdMS = term.CreatedMS
-		existing.turn = term.Turn
-		existing.statusMS = statusMS
+		sameRev := existing.revision == rev
 		existing.lastAccess = now
 		if fetched {
+			existing.revision = rev
 			existing.lastScreenCheck = now
 			existing.screenText = screenText
 			existing.hasScreen = true
+			return screenText, true
 		}
-		return existing.screenText
+		if !sameRev {
+			// Revision changed (new turn/status/foreground) and refresh failed:
+			// invalidate stale screen text so it can never be reused for the new turn.
+			existing.revision = rev
+			existing.screenText = ""
+			existing.hasScreen = false
+			existing.hasEval = false
+			existing.clearedBlocked = false
+			return "", false
+		}
+		// Same revision refresh failed after interval elapsed: never mark fresh
+		// for blocked clearing and do not fabricate an updated check.
+		return "", false
 	}
+
 	e.evictOneLRULocked()
 	newEntry := &paneHealthCacheEntry{
-		createdMS:  term.CreatedMS,
-		turn:       term.Turn,
-		statusMS:   statusMS,
+		revision:   rev,
 		lastAccess: now,
 	}
 	if fetched {
@@ -252,7 +369,10 @@ func (e *PaneHealthEvaluator) readRateLimitedScreen(
 		newEntry.hasScreen = true
 	}
 	e.cache[term.Address] = newEntry
-	return newEntry.screenText
+	if !fetched {
+		return "", false
+	}
+	return screenText, true
 }
 
 // evictOneLRULocked enforces bounded cache capacity by evicting only the single
@@ -384,10 +504,11 @@ var (
 		regexp.MustCompile(`(?i)\b(?:connection\s+lost|disconnected\s+from\s+(?:server|host|session|api)|api\s+connection\s+error|reconnection\s+failed|stream\s+disconnected|websocket\s+(?:closed|disconnected)|remote\s+host\s+closed\s+connection)\b`),
 		regexp.MustCompile(`(?i)\b(?:ECONNRESET|EPIPE|ETIMEDOUT|session_disconnected)\b`),
 	}
-	isoTimestampPattern = regexp.MustCompile(`\b20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b`)
-	resetTimePattern    = regexp.MustCompile(`(?i)\bresets?\s+(?:at|in)\s+([A-Za-z0-9:.,+\-/ ]{2,40})`)
-	resumeCmdPattern    = regexp.MustCompile(`(?m)\b((?:claude|codex|pi)\s+(?:--resume|resume|--session)\s+[A-Za-z0-9._:-]+)\b`)
-	bareShellPromptRe   = regexp.MustCompile(`^[^\n]{0,120}(?:[$%#❯➜>])\s*$`)
+	resetJSONFieldPattern = regexp.MustCompile(`(?i)"(?:resets?_at|resetAt|retry_after)"\s*:\s*"([^"\r\n]{2,64})"`)
+	resetPhraseISOPattern = regexp.MustCompile(`(?i)\bresets?\s+(?:at|in|on)\s+(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))`)
+	resetTimePattern      = regexp.MustCompile(`(?i)\bresets?\s+(?:at|in|on)\s+([A-Za-z0-9:.,+\-/ ]{2,40})`)
+	resumeCmdPattern      = regexp.MustCompile(`(?m)\b((?:claude|codex|pi)\s+(?:--resume|resume|--session)\s+[A-Za-z0-9._:-]+)\b`)
+	bareShellPromptRe     = regexp.MustCompile(`^[^\n]{0,120}(?:[$%#❯➜>])\s*$`)
 )
 
 func classifyHealthText(raw, defaultResumeCmd string) PaneHealth {
@@ -431,9 +552,15 @@ func classifyHealthText(raw, defaultResumeCmd string) PaneHealth {
 	return PaneHealth{Kind: PaneHealthOK}
 }
 
+// extractResetAt extracts ONLY time values explicitly tied to reset semantics
+// (structured reset_at/resets_at/retry_after fields or "resets at/in/on ..."
+// phrases) so outer JSONL log timestamps are never mistaken for quota resets.
 func extractResetAt(text string) string {
-	if match := isoTimestampPattern.FindString(text); match != "" {
-		return match
+	if match := resetJSONFieldPattern.FindStringSubmatch(text); len(match) >= 2 {
+		return strings.TrimSpace(match[1])
+	}
+	if match := resetPhraseISOPattern.FindStringSubmatch(text); len(match) >= 2 {
+		return strings.TrimSpace(match[1])
 	}
 	if match := resetTimePattern.FindStringSubmatch(text); len(match) >= 2 {
 		return strings.TrimRight(strings.TrimSpace(match[1]), ".)];,")

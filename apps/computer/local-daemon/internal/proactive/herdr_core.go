@@ -173,12 +173,28 @@ func (g *PhoneAlertGate) Allow(event herdrcore.Event) (bool, string) {
 	now := g.now()
 
 	if event.Kind == herdrcore.EventTerminalChanged {
-		if address != "" {
-			if event.Status != nil {
-				g.observeStatusLocked(address, event.Status.State, now)
-			} else {
-				delete(g.terminals, address)
+		isBlocked := event.Status != nil && strings.EqualFold(strings.TrimSpace(event.Status.State), herdrcore.StatusBlocked)
+		if !isBlocked {
+			if address != "" {
+				if event.Status != nil {
+					g.observeStatusLocked(address, event.Status.State, now)
+				} else {
+					delete(g.terminals, address)
+				}
 			}
+			return true, ""
+		}
+		// A terminal_changed carrying status=blocked can enter the mobile blocked
+		// push sink in TeamHub; gate it identically to agent_blocked.
+		if now.Sub(g.startedAt) < g.startupQuietWindow {
+			return false, GateReasonStartupQuietWindow
+		}
+		if address == "" {
+			return true, ""
+		}
+		st := g.ensureStateLocked(address)
+		if st.workingSince.IsZero() || now.Sub(st.workingSince) < g.workingGateDuration {
+			return false, GateReasonWorkingGate
 		}
 		return true, ""
 	}

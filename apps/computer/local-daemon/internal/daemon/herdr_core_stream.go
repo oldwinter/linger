@@ -386,21 +386,25 @@ func (b *herdrCoreAttachBridge) runEvents(events *herdrcore.EventStream) {
 }
 
 func (b *herdrCoreAttachBridge) enrichEventSnapshot(snapshot herdrcore.SubscribeResult) herdrcore.SubscribeResult {
+	live := make(map[string]struct{}, len(snapshot.Terminals))
+	for _, term := range snapshot.Terminals {
+		if term.State == herdrcore.TerminalStateLive {
+			live[term.Address] = struct{}{}
+		}
+	}
+	// EventsSubscribe on the daemon bridge always subscribes unfiltered; prune
+	// even when the authoritative snapshot is empty so dead entries are cleared.
+	b.daemon.getHerdrCorePaneHealth().Prune(live)
 	client := b.daemon.resolveHerdrCoreClient(false)
 	if client == nil || len(snapshot.Terminals) == 0 {
 		return snapshot
 	}
-	live := make(map[string]struct{}, len(snapshot.Terminals))
-	enriched := make([]herdrcore.Terminal, len(snapshot.Terminals))
-	for i, term := range snapshot.Terminals {
-		if term.State == herdrcore.TerminalStateLive {
-			live[term.Address] = struct{}{}
-			term, _ = b.daemon.evaluateHerdrCoreTerminalHealth(b.ctx, client, term)
-		}
-		enriched[i] = term
-	}
-	b.daemon.getHerdrCorePaneHealth().Prune(live)
-	snapshot.Terminals = enriched
+	snapshot.Terminals = b.daemon.evaluateHerdrCoreTerminalsBatch(
+		b.ctx,
+		client,
+		snapshot.Terminals,
+		herdrCoreSnapshotHealthBudget,
+	)
 	return snapshot
 }
 
@@ -408,22 +412,24 @@ func (b *herdrCoreAttachBridge) enrichMissedNotification(missed *herdrcore.Misse
 	if missed == nil {
 		return nil
 	}
+	live := make(map[string]struct{}, len(missed.Terminals))
+	for _, term := range missed.Terminals {
+		if term.State == herdrcore.TerminalStateLive {
+			live[term.Address] = struct{}{}
+		}
+	}
+	b.daemon.getHerdrCorePaneHealth().Prune(live)
 	client := b.daemon.resolveHerdrCoreClient(false)
 	if client == nil || len(missed.Terminals) == 0 {
 		return missed
 	}
 	cloned := *missed
-	live := make(map[string]struct{}, len(missed.Terminals))
-	enriched := make([]herdrcore.Terminal, len(missed.Terminals))
-	for i, term := range missed.Terminals {
-		if term.State == herdrcore.TerminalStateLive {
-			live[term.Address] = struct{}{}
-			term, _ = b.daemon.evaluateHerdrCoreTerminalHealth(b.ctx, client, term)
-		}
-		enriched[i] = term
-	}
-	b.daemon.getHerdrCorePaneHealth().Prune(live)
-	cloned.Terminals = enriched
+	cloned.Terminals = b.daemon.evaluateHerdrCoreTerminalsBatch(
+		b.ctx,
+		client,
+		missed.Terminals,
+		herdrCoreSnapshotHealthBudget,
+	)
 	return &cloned
 }
 
@@ -432,6 +438,7 @@ func (b *herdrCoreAttachBridge) enrichEventNotification(ev *herdrcore.EventNotif
 		return ev
 	}
 	if ev.Type == "removed" || ev.Type == "finished" {
+		b.daemon.getHerdrCorePaneHealth().Remove(ev.Terminal)
 		return ev
 	}
 	if ev.Type != "status" && ev.Type != "turn" && ev.Type != "created" {

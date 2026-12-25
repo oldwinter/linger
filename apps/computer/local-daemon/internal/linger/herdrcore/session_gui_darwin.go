@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"strings"
 	"time"
@@ -29,23 +30,28 @@ func defaultSessionRepairOps() SessionRepairOps {
 
 // DetectLoginSession inspects macOS launchctl managername, herdr-core hello
 // login_session metadata, and retired SSH holders without mutating core state.
+// Returns nil when herdr-core does not explicitly confirm login_session data.
 func DetectLoginSession(ctx context.Context, client SessionClient) (*LoginSessionStatus, error) {
 	probe, err := detectLoginSessionDarwin(ctx, client)
 	if err != nil {
 		return nil, err
+	}
+	if !probe.CoreConfirmed {
+		return nil, nil
 	}
 	status := probe.Status
 	return &status, nil
 }
 
 func detectLoginSessionDarwin(ctx context.Context, client SessionClient) (SessionProbeResult, error) {
-	return detectLoginSessionDarwinWith(ctx, client, runLaunchctlManagerName)
+	return detectLoginSessionDarwinWith(ctx, client, runLaunchctlManagerName, inspectDarwinProcess)
 }
 
 func detectLoginSessionDarwinWith(
 	ctx context.Context,
 	client SessionClient,
 	queryManagerName func(context.Context) (string, error),
+	inspectProc func(pid int) (darwinProcessIdentity, error),
 ) (SessionProbeResult, error) {
 	hostManager, err := queryManagerName(ctx)
 	hostManager = strings.TrimSpace(hostManager)
@@ -54,47 +60,49 @@ func detectLoginSessionDarwinWith(
 	}
 	hostIsGUI := strings.EqualFold(hostManager, "Aqua")
 
-	coreGUI := hostIsGUI
-	effectiveManager := hostManager
-	var retiredPIDs []uint32
+	hasCoreGUI := false
+	hasCoreStatus := false
+	coreGUI := false
+	effectiveManager := ""
+	var retiredHolders []RetiredHolderTarget
 
 	if client != nil {
 		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		if hello, helloErr := client.Hello(probeCtx, HelloParams{}); helloErr == nil {
 			if hello.LoginSession != nil && hello.LoginSession.GUI != nil {
+				hasCoreGUI = true
 				coreGUI = *hello.LoginSession.GUI
 				if coreGUI {
-					if effectiveManager == "" || strings.EqualFold(effectiveManager, "Background") {
-						effectiveManager = "Aqua"
-					}
+					effectiveManager = "Aqua"
 				} else {
 					effectiveManager = "Background"
 				}
 			}
 		}
 		if status, statusErr := client.ServerStatus(probeCtx); statusErr == nil {
-			retiredPIDs = collectRetiredHolderPIDs(coreGUI, status)
+			hasCoreStatus = true
+			if hasCoreGUI {
+				retiredHolders = collectRetiredHolderTargets(coreGUI, status, inspectProc)
+			}
 		}
 	}
 
+	coreConfirmed := hasCoreGUI && hasCoreStatus
 	if effectiveManager == "" {
-		if coreGUI {
-			effectiveManager = "Aqua"
-		} else {
-			effectiveManager = "Background"
-		}
+		effectiveManager = "unknown"
 	}
 
 	return SessionProbeResult{
 		Status: LoginSessionStatus{
 			GUI:               coreGUI,
 			ManagerName:       effectiveManager,
-			RetiredSSHHolders: len(retiredPIDs),
+			RetiredSSHHolders: len(retiredHolders),
 		},
-		HostManagerName:  hostManager,
-		HostIsGUI:        hostIsGUI,
-		RetiredHolderPID: retiredPIDs,
+		HostManagerName: hostManager,
+		HostIsGUI:       hostIsGUI,
+		CoreConfirmed:   coreConfirmed,
+		RetiredHolders:  retiredHolders,
 	}, nil
 }
 
@@ -123,32 +131,48 @@ func restartHerdrCoreServer(ctx context.Context, client SessionClient) error {
 	return nil
 }
 
-// collectRetiredHolderPIDs identifies non-current PTY holders that still own
+// collectRetiredHolderTargets identifies non-current PTY holders that still own
 // live terminals, plus the current holder when the core itself is running in a
 // non-GUI session so its terminals are handed off after restart.
-func collectRetiredHolderPIDs(coreGUI bool, status StatusResult) []uint32 {
+func collectRetiredHolderTargets(
+	coreGUI bool,
+	status StatusResult,
+	inspectProc func(pid int) (darwinProcessIdentity, error),
+) []RetiredHolderTarget {
 	seen := make(map[uint32]struct{})
-	var pids []uint32
-	addPID := func(pid uint32) {
-		if pid <= 1 {
+	var targets []RetiredHolderTarget
+	addHolder := func(holder HolderInfo) {
+		if holder.PID <= 1 || holder.PID > math.MaxInt32 {
 			return
 		}
-		if _, exists := seen[pid]; exists {
+		if _, exists := seen[holder.PID]; exists {
 			return
 		}
-		seen[pid] = struct{}{}
-		pids = append(pids, pid)
+		seen[holder.PID] = struct{}{}
+		target := RetiredHolderTarget{
+			PID:       holder.PID,
+			Instance:  strings.TrimSpace(holder.Instance),
+			Terminals: holder.Terminals,
+		}
+		if inspectProc != nil {
+			if ident, err := inspectProc(int(holder.PID)); err == nil && ident.HasStartTime {
+				target.StartTimeSec = ident.StartTimeSec
+				target.StartTimeUsec = ident.StartTimeUsec
+				target.HasStartTime = true
+			}
+		}
+		targets = append(targets, target)
 	}
 	for _, holder := range status.Holders {
 		if holder.Terminals == 0 {
 			continue
 		}
 		if !holder.Current || !coreGUI {
-			addPID(holder.PID)
+			addHolder(holder)
 		}
 	}
 	if !coreGUI && status.Holder != nil && status.Holder.Terminals > 0 {
-		addPID(status.Holder.PID)
+		addHolder(*status.Holder)
 	}
-	return pids
+	return targets
 }

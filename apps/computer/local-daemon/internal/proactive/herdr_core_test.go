@@ -151,6 +151,40 @@ func TestPhoneAlertGateThreeStagesAndCleanup(t *testing.T) {
 	}
 }
 
+func TestPhoneAlertGateGatesTerminalChangedBlockedConsistently(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	gate := NewPhoneAlertGate(PhoneAlertGateOptions{Now: func() time.Time { return now }})
+
+	blockedChanged := herdrcore.Event{
+		Kind:    herdrcore.EventTerminalChanged,
+		Address: "t1",
+		Status:  &herdrcore.Status{State: herdrcore.StatusBlocked},
+	}
+
+	// Suppressed during 20s startup quiet window.
+	if allowed, reason := gate.Allow(blockedChanged); allowed || reason != GateReasonStartupQuietWindow {
+		t.Fatalf("terminal_changed(blocked) must respect startup quiet window, got allowed=%v reason=%q", allowed, reason)
+	}
+
+	// Past startup quiet window, suppressed when working < 120s.
+	now = now.Add(25 * time.Second)
+	_, _ = gate.Allow(herdrcore.Event{
+		Kind:    herdrcore.EventTerminalChanged,
+		Address: "t1",
+		Status:  &herdrcore.Status{State: herdrcore.StatusWorking},
+	})
+	now = now.Add(5 * time.Second)
+	if allowed, reason := gate.Allow(blockedChanged); allowed || reason != GateReasonWorkingGate {
+		t.Fatalf("terminal_changed(blocked) must respect 120s working gate, got allowed=%v reason=%q", allowed, reason)
+	}
+
+	// Allowed once working >= 120s.
+	now = now.Add(120 * time.Second)
+	if allowed, reason := gate.Allow(blockedChanged); !allowed || reason != "" {
+		t.Fatalf("terminal_changed(blocked) should be allowed after 120s working, got allowed=%v reason=%q", allowed, reason)
+	}
+}
+
 func TestPhoneAlertGateConcurrentRace(t *testing.T) {
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)

@@ -5,6 +5,7 @@ package lifecycle
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -17,6 +18,13 @@ const PTYExhaustedCode = "pty_exhausted"
 
 // MinPTYReserve is the minimum headroom reserve below kernel PTY max.
 const MinPTYReserve = 96
+
+var (
+	osError6Pattern = regexp.MustCompile(`(?i)\b(?:os\s+error\s+6|errno\s*=?\s*6)\b`)
+	enxioPattern    = regexp.MustCompile(`(?i)\benxio\b`)
+	enospcPattern   = regexp.MustCompile(`(?i)\b(?:enospc|os\s+error\s+28|errno\s*=?\s*28)\b`)
+	ptyContextRe    = regexp.MustCompile(`(?i)\b(?:pty|ptys|ptmx|tty|openpty|pseudoterminal)\b`)
+)
 
 // PTYUsage summarizes host PTY allocation against kernel limits.
 type PTYUsage struct {
@@ -41,13 +49,16 @@ func ComputePTYReserve(maxPTYs int) int {
 	return reserve
 }
 
-// IsPTYExhaustedError reports whether err represents host PTY exhaustion
-// (ENXIO, ENOSPC, or upstream herdr-core os error 6 / openpty failure).
+// IsPTYExhaustedError reports whether err from a PTY allocation path
+// (terminal.run) represents host PTY exhaustion (structured pty_exhausted,
+// ENXIO, PTY-scoped ENOSPC, or exact errno 6 / openpty exhaustion).
+// It uses word-boundary errno matching so unrelated errors such as
+// "connection refused (os error 61)" are never misclassified.
 func IsPTYExhaustedError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.ENOSPC) {
+	if errors.Is(err, syscall.ENXIO) {
 		return true
 	}
 	var hcErr *herdrcore.Error
@@ -58,6 +69,10 @@ func IsPTYExhaustedError(err error) bool {
 		if matchesPTYExhaustedSignature(hcErr.Message) || matchesPTYExhaustedSignature(hcErr.Hint) {
 			return true
 		}
+		return false
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return true
 	}
 	return matchesPTYExhaustedSignature(err.Error())
 }
@@ -67,16 +82,15 @@ func matchesPTYExhaustedSignature(raw string) bool {
 		return false
 	}
 	lower := strings.ToLower(raw)
-	if strings.Contains(lower, "pty_exhausted") ||
-		strings.Contains(lower, "os error 6") ||
-		strings.Contains(lower, "enxio") ||
+	if strings.Contains(lower, PTYExhaustedCode) ||
 		strings.Contains(lower, "out of ptys") ||
 		strings.Contains(lower, "no more ptys") ||
-		strings.Contains(lower, "all ptys in use") {
+		strings.Contains(lower, "all ptys in use") ||
+		enxioPattern.MatchString(raw) ||
+		osError6Pattern.MatchString(raw) {
 		return true
 	}
-	if (strings.Contains(lower, "os error 28") || strings.Contains(lower, "enospc")) &&
-		(strings.Contains(lower, "pty") || strings.Contains(lower, "ptmx") || strings.Contains(lower, "tty")) {
+	if enospcPattern.MatchString(raw) && ptyContextRe.MatchString(raw) {
 		return true
 	}
 	return false

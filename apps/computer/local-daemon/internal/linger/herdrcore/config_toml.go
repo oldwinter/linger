@@ -1,8 +1,8 @@
 package herdrcore
 
 import (
+	"errors"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -10,6 +10,9 @@ import (
 )
 
 const maxConfigTOMLBytes = 64 << 10
+
+// ErrConfigTOMLTooLarge indicates herdr-core config.toml exceeds the 64 KiB cap.
+var ErrConfigTOMLTooLarge = errors.New("herdr-core config.toml exceeds 64 KiB limit")
 
 // ConfigTOML holds the subset of herdr-core config.toml fields relevant to
 // read-only socket and session discovery.
@@ -67,10 +70,11 @@ func ConfigPath(goos string, environment map[string]string) string {
 }
 
 // ParseConfigTOML parses herdr-core config.toml bytes into normalized discovery
-// fields. Unrecognized keys are ignored for forward compatibility.
+// fields. Oversized (>64 KiB) or malformed TOML is rejected so Go and Desktop
+// always select identical fallback sessions.
 func ParseConfigTOML(data []byte) (ConfigTOML, error) {
 	if len(data) > maxConfigTOMLBytes {
-		data = data[:maxConfigTOMLBytes]
+		return ConfigTOML{}, ErrConfigTOMLTooLarge
 	}
 	var raw rawConfigTOML
 	if err := toml.Unmarshal(data, &raw); err != nil {
@@ -85,23 +89,24 @@ func ParseConfigTOML(data []byte) (ConfigTOML, error) {
 }
 
 // ReadConfigTOML reads and parses the user's herdr-core config.toml if present.
-// Missing or unreadable files return an empty ConfigTOML without failing.
+// It opens the file descriptor first and fstats the open FD to avoid TOCTOU
+// symlink/FIFO races, and rejects files larger than 64 KiB.
 func ReadConfigTOML(goos string, environment map[string]string) ConfigTOML {
 	path := ConfigPath(goos, environment)
 	if path == "" {
 		return ConfigTOML{}
 	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return ConfigTOML{}
-	}
-	f, err := os.Open(path)
+	f, err := openConfigFileNonBlocking(path)
 	if err != nil {
 		return ConfigTOML{}
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxConfigTOMLBytes))
-	if err != nil {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxConfigTOMLBytes {
+		return ConfigTOML{}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigTOMLBytes+1))
+	if err != nil || len(data) > maxConfigTOMLBytes {
 		return ConfigTOML{}
 	}
 	parsed, err := ParseConfigTOML(data)

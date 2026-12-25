@@ -52,7 +52,11 @@ func TestIsPTYExhaustedError(t *testing.T) {
 		nil,
 		errors.New("permission denied"),
 		&herdrcore.Error{Code: -32602, Kind: herdrcore.ErrKindInvalidParams, Message: "invalid cols"},
+		&herdrcore.Error{Code: -32000, Kind: herdrcore.ErrKindIO, Message: "connection refused (os error 61)"},
+		&herdrcore.Error{Code: -32000, Kind: herdrcore.ErrKindIO, Message: "operation timed out (os error 60)"},
+		errors.New("connect unix /tmp/hc.sock: connection refused (os error 61)"),
 		errors.New("disk full: os error 28"),
+		errors.New("write file failed: ENOSPC"),
 	}
 	for _, err := range nonExhausted {
 		if IsPTYExhaustedError(err) {

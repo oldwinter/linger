@@ -1209,35 +1209,33 @@ func run(args []string) (resultErr error) {
 		go func() {
 			defer fullSubsystemsWG.Done()
 			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{})
-			client := herdrCoreClient
-			if client == nil {
-				ticker := time.NewTicker(30 * time.Second)
-				defer ticker.Stop()
-				for client == nil {
-					if discovered, ok := discoverHerdrCore(); ok {
-						client = discovered
-						break
-					}
-					select {
-					case <-subCtx.Done():
-						return
-					case <-ticker.C:
-					}
+			resolveWatchClient := func() *herdrcore.Client {
+				if current := localDaemon.ResolveHerdrCoreWatchClient(); current != nil {
+					return current
 				}
+				if discovered, ok := discoverHerdrCore(); ok {
+					return discovered
+				}
+				return nil
+			}
+			initialClient := herdrCoreClient
+			if initialClient == nil {
+				initialClient = resolveWatchClient()
 			}
 			_ = herdrcore.WatchWithOptions(
 				subCtx,
-				client,
+				initialClient,
 				herdrcore.WatchOptions{
 					EmitTerminalChanges: true,
+					ResolveClient:       resolveWatchClient,
 					OnSnapshot:          phoneAlertGate.ResetSnapshot,
 					OnRemoved:           phoneAlertGate.Remove,
 				},
 				func(emitCtx context.Context, event herdrcore.Event) error {
 					allowed, reason := phoneAlertGate.Allow(event)
 					if !allowed {
+						event.SuppressPhonePush = true
 						slog.Debug("herdrcore.phone_alert_suppressed", "address", event.Address, "kind", event.Kind, "reason", reason)
-						return nil
 					}
 					return localDaemon.PublishHerdrCoreEvent(emitCtx, event)
 				},

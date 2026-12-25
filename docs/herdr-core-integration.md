@@ -264,7 +264,7 @@ Because macOS Transparency, Consent, and Control (TCC) associates privacy permis
 
 1. **Privacy grants belong to `Herdr Core.app`**, not `LingerX.app` or `Herdr.app`.
 2. **Linger MUST NOT bundle a private copy of `herdr-core`** inside `LingerX.app` or spawn a shadow core owned by `LingerX.app`. Doing so splits TCC grants, breaks user terminals' permissions, and causes terminals to terminate when `LingerX.app` quits.
-3. **Linger connects strictly as a client** to the user's shared `herdr-core` socket (`~/.local/state/herdr-core/default/default.sock`, or `$HC_SOCKET` / `$HC_SESSION`), and NEVER runs `server.stop` or `server.restart` against the user's core.
+3. **Linger connects strictly as a client** to the user's shared `herdr-core` socket (`~/.local/state/herdr-core/default/default.sock`, or `$HC_SOCKET` / `$HC_SESSION`), and **NEVER autonomously starts, stops, or restarts** the user's core in the background. The sole owner-approved exception is the explicit, user-triggered `POST .../herdr-core/session/repair` action on macOS, which runs only on direct owner invocation, refuses fail-closed unless the host is in an `Aqua` GUI login session, enforces singleflight + a 60-second cooldown, verifies retired holder identity before handoff, and confirms recovery from live `herdr-core` state.
 
 ## 12. Phased Delivery Roadmap
 

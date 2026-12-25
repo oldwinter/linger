@@ -4470,19 +4470,20 @@ func (HerdrCoreTerminalStatus) RequiredFields() []string { return []string{"stat
 
 // HerdrCoreEvent mirrors the HerdrCoreEvent schema shape.
 type HerdrCoreEvent struct {
-	Kind     string                   `json:"kind"`
-	Address  string                   `json:"address"`
-	Machine  string                   `json:"machine,omitempty"`
-	Turn     uint64                   `json:"turn"`
-	StatusMs uint64                   `json:"status_ms"`
-	Status   *HerdrCoreTerminalStatus `json:"status,omitempty"`
-	Name     string                   `json:"name,omitempty"`
-	Cwd      string                   `json:"cwd,omitempty"`
-	Title    string                   `json:"title,omitempty"`
-	Template string                   `json:"template,omitempty"`
-	Parent   string                   `json:"parent,omitempty"`
-	Labels   json.RawMessage          `json:"labels,omitempty"`
-	Tail     string                   `json:"tail,omitempty"`
+	Kind              string                   `json:"kind"`
+	Address           string                   `json:"address"`
+	Machine           string                   `json:"machine,omitempty"`
+	Turn              uint64                   `json:"turn"`
+	StatusMs          uint64                   `json:"status_ms"`
+	Status            *HerdrCoreTerminalStatus `json:"status,omitempty"`
+	Name              string                   `json:"name,omitempty"`
+	Cwd               string                   `json:"cwd,omitempty"`
+	Title             string                   `json:"title,omitempty"`
+	Template          string                   `json:"template,omitempty"`
+	Parent            string                   `json:"parent,omitempty"`
+	Labels            json.RawMessage          `json:"labels,omitempty"`
+	Tail              string                   `json:"tail,omitempty"`
+	SuppressPhonePush *bool                    `json:"suppress_phone_push,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a HerdrCoreEvent.

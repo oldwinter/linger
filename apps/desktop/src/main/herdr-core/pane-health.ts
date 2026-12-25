@@ -25,16 +25,44 @@ const DISCONNECTED_PATTERNS: readonly RegExp[] = [
   /\b(?:connection\s+lost|disconnected\s+from\s+(?:server|host|session|api)|api\s+connection\s+error|reconnection\s+failed|stream\s+disconnected|websocket\s+(?:closed|disconnected)|remote\s+host\s+closed\s+connection)\b/iu,
   /\b(?:ECONNRESET|EPIPE|ETIMEDOUT|session_disconnected)\b/iu,
 ];
-const ISO_TIMESTAMP_PATTERN =
-  /\b20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b/u;
+const RESET_JSON_FIELD_PATTERN =
+  /"(?:resets?_at|resetAt|retry_after)"\s*:\s*"([^"\r\n]{2,64})"/iu;
+const RESET_PHRASE_ISO_PATTERN =
+  /\bresets?\s+(?:at|in|on)\s+(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))/iu;
 const RESET_TIME_PATTERN =
-  /\bresets?\s+(?:at|in)\s+([A-Za-z0-9:.,+\-/ ]{2,40})/iu;
+  /\bresets?\s+(?:at|in|on)\s+([A-Za-z0-9:.,+\-/ ]{2,40})/iu;
 const RESUME_CMD_PATTERN =
   /\b((?:claude|codex|pi)\s+(?:--resume|resume|--session)\s+[A-Za-z0-9._:-]+)\b/u;
 const ANSI_ESCAPE_PATTERN =
   // eslint-disable-next-line no-control-regex
   /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu;
 const BARE_SHELL_PROMPT_PATTERN = /^[^\n]{0,120}(?:[$%#❯➜>])\s*$/u;
+
+const REDACT_PATTERNS: readonly {
+  readonly re: RegExp;
+  readonly rep: string;
+}[] = [
+  {
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/giu,
+    rep: "[REDACTED]",
+  },
+  {
+    re: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/giu,
+    rep: "$1[REDACTED]",
+  },
+  {
+    re: /\b(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/gu,
+    rep: "[REDACTED]",
+  },
+  {
+    re: /(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/giu,
+    rep: "$1[REDACTED]$3",
+  },
+  {
+    re: /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|authorization|cookie)\s*[:=]\s*["']?)([^\s"',;}{]{4,})/giu,
+    rep: "$1[REDACTED]",
+  },
+];
 
 const KNOWN_INTERACTIVE_SHELLS = new Set([
   "sh",
@@ -64,20 +92,46 @@ export interface PaneHealthEvaluatorOptions {
 }
 
 interface CacheEntry {
-  createdMs: number;
+  revisionKey: string;
   lastScreenCheckMs: number;
   lastAccessMs: number;
   screenText: string;
   hasScreen: boolean;
+  health?: HerdrCoreTerminalHealth;
+  clearedBlocked: boolean;
+  hasEval: boolean;
 }
 
 export type PaneScreenReader = (
   address: string,
   lines: number,
+  signal?: AbortSignal,
 ) => Promise<string | null>;
+
+function terminalRevisionKey(term: HerdrCoreTerminal): string {
+  const statusState = term.status?.state ?? term.status?.status ?? "";
+  const statusMs =
+    typeof term.status_ms === "number" && Number.isFinite(term.status_ms)
+      ? term.status_ms
+      : 0;
+  const turn =
+    typeof term.turn === "number" && Number.isFinite(term.turn) ? term.turn : 0;
+  const fgPid =
+    typeof term.foreground?.pid === "number" ? term.foreground.pid : 0;
+  const fgName = term.foreground?.name?.trim() ?? "";
+  return `${term.created_ms}:${turn}:${statusMs}:${statusState}:${fgPid}:${fgName}`;
+}
 
 function stripAnsi(raw: string): string {
   return raw.replace(ANSI_ESCAPE_PATTERN, "");
+}
+
+export function redactHealthMessage(raw: string): string {
+  let clean = stripAnsi(raw);
+  for (const { re, rep } of REDACT_PATTERNS) {
+    clean = clean.replace(re, rep);
+  }
+  return clean.trim();
 }
 
 function nonEmptyLines(text: string): string[] {
@@ -99,9 +153,16 @@ function extractLineContaining(text: string, index: number): string {
   return text.slice(start, end === -1 ? text.length : end).trim();
 }
 
+/**
+ * Extracts ONLY time values explicitly tied to reset semantics (structured
+ * reset_at/resets_at/retry_after fields or "resets at/in/on ..." phrases) so
+ * outer JSONL log timestamps are never mistaken for quota reset times.
+ */
 function extractResetAt(text: string): string | undefined {
-  const iso = ISO_TIMESTAMP_PATTERN.exec(text);
-  if (iso?.[0]) return iso[0];
+  const jsonField = RESET_JSON_FIELD_PATTERN.exec(text);
+  if (jsonField?.[1]) return jsonField[1].trim();
+  const isoReset = RESET_PHRASE_ISO_PATTERN.exec(text);
+  if (isoReset?.[1]) return isoReset[1].trim();
   const reset = RESET_TIME_PATTERN.exec(text);
   if (reset?.[1]) return reset[1].trim().replace(/[.)\];,]+$/u, "");
   return undefined;
@@ -309,7 +370,9 @@ export function classifyPaneHealthText(
     if (match) {
       const resetAt = extractResetAt(tail);
       const windowKind = extractWindowKind(tail);
-      const message = extractLineContaining(tail, match.index).slice(0, 500);
+      const message = redactHealthMessage(
+        extractLineContaining(tail, match.index),
+      ).slice(0, 500);
       return {
         kind: "usage_limit",
         ...(resetAt ? { reset_at: resetAt } : {}),
@@ -323,7 +386,9 @@ export function classifyPaneHealthText(
   for (const pattern of DISCONNECTED_PATTERNS) {
     const match = pattern.exec(tail);
     if (match) {
-      const message = extractLineContaining(tail, match.index).slice(0, 500);
+      const message = redactHealthMessage(
+        extractLineContaining(tail, match.index),
+      ).slice(0, 500);
       return {
         kind: "disconnected",
         ...(resumeCmd ? { resume_cmd: resumeCmd } : {}),
@@ -406,8 +471,9 @@ function isBareShellConfirm(
 
 /**
  * Dual-channel pane health evaluator (bounded 64 KiB transcript tail +
- * 4s rate-limited screen inspection) with live-set pruning and single-entry
- * LRU eviction (never cliff-clearing) and zero subprocess forks.
+ * revision-aware 4s rate-limited screen inspection) with authoritative
+ * live-set pruning, explicit per-terminal removal, single-entry LRU eviction
+ * (never cliff-clearing), and zero subprocess forks.
  */
 export class PaneHealthEvaluator {
   readonly #now: () => number;
@@ -441,9 +507,38 @@ export class PaneHealthEvaluator {
     }
   }
 
+  remove(address: string): void {
+    if (!address) return;
+    this.#cache.delete(address);
+  }
+
+  /**
+   * Applies an already-cached health evaluation (including cleared stale
+   * blocked status) when the terminal revision matches exactly. Zero I/O.
+   */
+  applyCached(term: HerdrCoreTerminal): HerdrCoreTerminal {
+    if (term.state !== "live") return term;
+    const revKey = terminalRevisionKey(term);
+    const entry = this.#cache.get(term.address);
+    if (
+      !entry ||
+      !entry.hasEval ||
+      !entry.health ||
+      entry.revisionKey !== revKey
+    ) {
+      return term;
+    }
+    entry.lastAccessMs = this.#now();
+    return applyPaneHealthToTerminal(term, {
+      health: entry.health,
+      clearedBlocked: entry.clearedBlocked,
+    });
+  }
+
   async evaluate(
     term: HerdrCoreTerminal,
     readScreen?: PaneScreenReader,
+    signal?: AbortSignal,
   ): Promise<PaneHealthEvaluation> {
     if (term.state !== "live") {
       return { health: { kind: "ok" }, clearedBlocked: false };
@@ -462,68 +557,121 @@ export class PaneHealthEvaluator {
       defaultResumeCmd,
     );
 
-    const screenText = await this.#readRateLimitedScreen(term, readScreen);
+    const { screenText, freshForRevision } = await this.#readRateLimitedScreen(
+      term,
+      readScreen,
+      signal,
+    );
     const screenHealth = classifyPaneHealthText(screenText, defaultResumeCmd);
 
     const health = mergeHealth(screenHealth, transcriptHealth);
     const statusState = term.status?.state ?? term.status?.status;
     const clearedBlocked =
+      freshForRevision &&
       statusState === "blocked" &&
       isBareShellConfirm(term, screenText, transcriptTail);
 
+    this.#recordEvaluation(term, health, clearedBlocked);
+
     return { health, clearedBlocked };
+  }
+
+  #recordEvaluation(
+    term: HerdrCoreTerminal,
+    health: HerdrCoreTerminalHealth,
+    clearedBlocked: boolean,
+  ): void {
+    const revKey = terminalRevisionKey(term);
+    const now = this.#now();
+    let entry = this.#cache.get(term.address);
+    if (!entry) {
+      this.#evictOneLruIfNeeded();
+      entry = {
+        revisionKey: revKey,
+        lastScreenCheckMs: 0,
+        lastAccessMs: now,
+        screenText: "",
+        hasScreen: false,
+        clearedBlocked: false,
+        hasEval: false,
+      };
+      this.#cache.set(term.address, entry);
+    }
+    if (entry.revisionKey === revKey) {
+      entry.lastAccessMs = now;
+      entry.health = health;
+      entry.clearedBlocked = clearedBlocked;
+      entry.hasEval = true;
+    }
   }
 
   async #readRateLimitedScreen(
     term: HerdrCoreTerminal,
     readScreen?: PaneScreenReader,
-  ): Promise<string> {
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly screenText: string;
+    readonly freshForRevision: boolean;
+  }> {
     const now = this.#now();
+    const revKey = terminalRevisionKey(term);
     const existing = this.#cache.get(term.address);
-    if (existing && existing.createdMs === term.created_ms) {
+    if (existing && existing.revisionKey === revKey) {
       existing.lastAccessMs = now;
       if (
         existing.hasScreen &&
         now - existing.lastScreenCheckMs < this.#screenIntervalMs
       ) {
-        return existing.screenText;
+        return { screenText: existing.screenText, freshForRevision: true };
       }
     }
 
     let screenText = "";
     let fetched = false;
-    if (readScreen) {
+    if (readScreen && !signal?.aborted) {
       try {
-        const text = await readScreen(term.address, 60);
+        const text = await readScreen(term.address, 60, signal);
         if (typeof text === "string") {
           screenText = text;
           fetched = true;
         }
       } catch {
-        // Keep cached screen text on transient read failure.
+        // Never reuse a previous turn's cached prompt on read failure.
       }
     }
 
-    if (existing) {
-      existing.createdMs = term.created_ms;
-      existing.lastAccessMs = now;
+    const current = this.#cache.get(term.address);
+    if (current) {
+      const sameRev = current.revisionKey === revKey;
+      current.lastAccessMs = now;
       if (fetched) {
-        existing.lastScreenCheckMs = now;
-        existing.screenText = screenText;
-        existing.hasScreen = true;
+        current.revisionKey = revKey;
+        current.lastScreenCheckMs = now;
+        current.screenText = screenText;
+        current.hasScreen = true;
+        return { screenText, freshForRevision: true };
       }
-      return existing.screenText;
+      if (!sameRev) {
+        current.revisionKey = revKey;
+        current.screenText = "";
+        current.hasScreen = false;
+        current.hasEval = false;
+        current.clearedBlocked = false;
+      }
+      return { screenText: "", freshForRevision: false };
     }
 
     this.#evictOneLruIfNeeded();
     this.#cache.set(term.address, {
-      createdMs: term.created_ms,
+      revisionKey: revKey,
       lastScreenCheckMs: fetched ? now : 0,
       lastAccessMs: now,
       screenText: fetched ? screenText : "",
       hasScreen: fetched,
+      clearedBlocked: false,
+      hasEval: false,
     });
-    return fetched ? screenText : "";
+    return { screenText: fetched ? screenText : "", freshForRevision: fetched };
   }
 
   #evictOneLruIfNeeded(): void {
@@ -562,4 +710,74 @@ export function applyPaneHealthToTerminal(
     status: clearedStatus,
     health: evaluation.health,
   };
+}
+
+/**
+ * Evaluates pane health across terminals with bounded concurrency and a strict
+ * total wall-clock budget so initial SSE snapshots and terminal lists never
+ * stall behind serial per-pane timeouts.
+ */
+export async function evaluateTerminalsBounded(options: {
+  readonly terminals: readonly HerdrCoreTerminal[];
+  readonly paneHealth: PaneHealthEvaluator;
+  readonly readScreen?: PaneScreenReader;
+  readonly totalBudgetMs: number;
+  readonly maxConcurrency?: number;
+}): Promise<HerdrCoreTerminal[]> {
+  const { terminals, paneHealth, readScreen, totalBudgetMs } = options;
+  const result = [...terminals];
+  const liveIndices: number[] = [];
+  for (let i = 0; i < terminals.length; i += 1) {
+    if (terminals[i]!.state === "live") {
+      liveIndices.push(i);
+    }
+  }
+  if (liveIndices.length === 0) return result;
+
+  const controller = new AbortController();
+  const budgetTimer =
+    totalBudgetMs > 0
+      ? setTimeout(() => controller.abort(), totalBudgetMs)
+      : undefined;
+  budgetTimer?.unref?.();
+
+  let cursor = 0;
+  const workers = Math.min(options.maxConcurrency ?? 4, liveIndices.length);
+  const runWorker = async (): Promise<void> => {
+    while (cursor < liveIndices.length) {
+      const idx = liveIndices[cursor]!;
+      cursor += 1;
+      const term = terminals[idx]!;
+      if (controller.signal.aborted) {
+        result[idx] = paneHealth.applyCached(term);
+        continue;
+      }
+      const evalPromise = paneHealth
+        .evaluate(term, readScreen, controller.signal)
+        .then((evaluation) => applyPaneHealthToTerminal(term, evaluation))
+        .catch(() => paneHealth.applyCached(term));
+      const raceResult = await Promise.race([
+        evalPromise,
+        new Promise<HerdrCoreTerminal>((resolve) => {
+          if (controller.signal.aborted) {
+            resolve(paneHealth.applyCached(term));
+            return;
+          }
+          controller.signal.addEventListener(
+            "abort",
+            () => resolve(paneHealth.applyCached(term)),
+            { once: true },
+          );
+        }),
+      ]);
+      result[idx] = raceResult;
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: workers }, () => runWorker()));
+  } finally {
+    if (budgetTimer) clearTimeout(budgetTimer);
+  }
+  return result;
 }

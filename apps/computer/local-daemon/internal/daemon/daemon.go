@@ -282,7 +282,7 @@ type Daemon struct {
 	localVaults           *localVaultService
 	herdrPanes            HerdrPanes
 	herdrCoreMu           sync.Mutex
-	herdrCoreProbeMu      sync.Mutex
+	herdrCoreProbeFlight  *herdrCoreProbeFlight
 	herdrCoreLastProbe    time.Time
 	herdrCore             HerdrCoreClient
 	herdrCoreDiscover     func() (HerdrCoreClient, bool)
@@ -445,7 +445,10 @@ type Daemon struct {
 	// herdrCoreStatusKind holds whether the current Agent Service declared
 	// serviceFeatureHerdrCoreStatusKind in its welcome.
 	herdrCoreStatusKind atomic.Bool
-	herdrCoreViewer     atomic.Bool
+	// herdrCorePhoneAlertGate holds whether the current Agent Service declared
+	// serviceFeatureHerdrCorePhoneAlertGate in its welcome.
+	herdrCorePhoneAlertGate atomic.Bool
+	herdrCoreViewer         atomic.Bool
 	// windowsGitBashFeature holds whether the current Agent Service declared
 	// serviceFeatureWindowsGitBash in its welcome.
 	windowsGitBashFeature atomic.Bool

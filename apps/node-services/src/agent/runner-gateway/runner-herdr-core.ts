@@ -216,15 +216,28 @@ export class RunnerHerdrCore {
       if (
         error instanceof TeamHubRuntimeStateError &&
         error.status === 400 &&
-        event.status?.kind !== undefined
+        (event.status?.kind !== undefined ||
+          event.suppress_phone_push !== undefined)
       ) {
-        // Older TeamHub releases reject unknown status.kind with HTTP 400;
-        // drop only kind and retry once so status.msg and the event still land.
-        const { kind: _droppedKind, ...legacyStatus } = event.status;
+        // Older TeamHub releases reject unknown status.kind or suppress_phone_push
+        // with HTTP 400; drop only those optional fields and retry once so state still lands.
+        const {
+          suppress_phone_push: _droppedSuppress,
+          status: rawStatus,
+          ...restEvent
+        } = event;
+        let legacyStatus = rawStatus;
+        if (rawStatus?.kind !== undefined) {
+          const { kind: _droppedKind, ...strippedStatus } = rawStatus;
+          legacyStatus = strippedStatus;
+        }
         try {
           await this.#context.computerRegistry?.reportHerdrCoreEvent?.(
             connection.runnerId,
-            { ...event, status: legacyStatus },
+            {
+              ...restEvent,
+              ...(legacyStatus === undefined ? {} : { status: legacyStatus }),
+            },
           );
           return;
         } catch (retryError) {

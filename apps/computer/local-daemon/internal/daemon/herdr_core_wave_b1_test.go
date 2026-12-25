@@ -38,6 +38,7 @@ func TestHerdrCoreHotRediscoveryAndStatusFields(t *testing.T) {
 				},
 				HostManagerName: "Aqua",
 				HostIsGUI:       true,
+				CoreConfirmed:   true,
 			}, nil
 		},
 	})
@@ -58,17 +59,17 @@ func TestHerdrCoreHotRediscoveryAndStatusFields(t *testing.T) {
 	}
 	d.herdrCoreV1.Store(true)
 
-	// Before herdr-core is available: non-status call probes once and throttles for 30s.
-	res, err := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "list", nil)
-	if err != nil || res["status"] != herdrcore.AnswerUnavailable {
-		t.Fatalf("expected unavailable before install, got res=%+v err=%v", res, err)
+	// Cold-start unavailable status call must probe ONCE (never twice back-to-back).
+	statusUnavail, err := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "status", nil)
+	if err != nil || statusUnavail["status"] != herdrcore.AnswerUnavailable {
+		t.Fatalf("expected unavailable status before install, got res=%+v err=%v", statusUnavail, err)
 	}
 	if probeCalls.Load() != 1 {
-		t.Fatalf("expected 1 probe call, got %d", probeCalls.Load())
+		t.Fatalf("expected 1 probe call on cold-start unavailable status, got %d", probeCalls.Load())
 	}
 
 	now = now.Add(10 * time.Second)
-	res, _ = d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "list", nil)
+	res, _ := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "list", nil)
 	if res["status"] != herdrcore.AnswerUnavailable || probeCalls.Load() != 1 {
 		t.Fatalf("expected 30s throttle to avoid second probe, got probes=%d res=%+v", probeCalls.Load(), res)
 	}
@@ -101,37 +102,50 @@ func TestHerdrCoreSessionRepairOwnerOnlyAndGuards(t *testing.T) {
 	srv := newFakeHerdrCoreServer(t)
 	now := time.Date(2026, 12, 25, 14, 30, 0, 0, time.UTC)
 	hostIsGUI := false
-	coreIsGUI := false
+	phase := 0 // 0=Background+1 holder, 1=Aqua+1 retired holder, 2=Aqua+0 holders
 	restarts := 0
 
 	repairer := herdrcore.NewSessionRepairer(func() time.Time { return now }, 60*time.Second, herdrcore.SessionRepairOps{
+		VerifyAttempts: 2,
 		Detect: func(context.Context, herdrcore.SessionClient) (herdrcore.SessionProbeResult, error) {
-			mgr := "Background"
-			if coreIsGUI {
-				mgr = "Aqua"
-			}
 			hostMgr := "Background"
 			if hostIsGUI {
 				hostMgr = "Aqua"
 			}
-			var pids []uint32
-			if !coreIsGUI {
-				pids = []uint32{5555}
+			switch phase {
+			case 2:
+				return herdrcore.SessionProbeResult{
+					Status:          herdrcore.LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 0},
+					HostManagerName: hostMgr,
+					HostIsGUI:       hostIsGUI,
+					CoreConfirmed:   true,
+				}, nil
+			case 1:
+				return herdrcore.SessionProbeResult{
+					Status:          herdrcore.LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 1},
+					HostManagerName: hostMgr,
+					HostIsGUI:       hostIsGUI,
+					CoreConfirmed:   true,
+					RetiredHolders:  []herdrcore.RetiredHolderTarget{{PID: 5555, Instance: "old", Terminals: 1}},
+				}, nil
+			default:
+				return herdrcore.SessionProbeResult{
+					Status:          herdrcore.LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
+					HostManagerName: hostMgr,
+					HostIsGUI:       hostIsGUI,
+					CoreConfirmed:   true,
+					RetiredHolders:  []herdrcore.RetiredHolderTarget{{PID: 5555, Instance: "old", Terminals: 1}},
+				}, nil
 			}
-			return herdrcore.SessionProbeResult{
-				Status:           herdrcore.LoginSessionStatus{GUI: coreIsGUI, ManagerName: mgr, RetiredSSHHolders: len(pids)},
-				HostManagerName:  hostMgr,
-				HostIsGUI:        hostIsGUI,
-				RetiredHolderPID: pids,
-			}, nil
 		},
 		Restart: func(context.Context, herdrcore.SessionClient) error {
 			restarts++
-			coreIsGUI = true
+			phase = 1
 			return nil
 		},
-		Handoff: func(_ context.Context, pids []uint32) (int, error) {
-			return len(pids), nil
+		Handoff: func(_ context.Context, targets []herdrcore.RetiredHolderTarget) (int, error) {
+			phase = 2
+			return len(targets), nil
 		},
 	})
 
@@ -409,5 +423,137 @@ func TestHerdrCoreStreamOver512KiBClientCreditRegressionLock(t *testing.T) {
 	gotFull, _ := runStreamCase(t, true)
 	if !bytes.Equal(gotFull, expected.Bytes()) {
 		t.Fatalf("stream byte mismatch: got %d bytes, want %d bytes", len(gotFull), expected.Len())
+	}
+}
+
+type slowHealthStubClient struct {
+	HerdrCoreClient
+	terminals []herdrcore.Terminal
+	readDelay time.Duration
+	readText  string
+	readCalls atomic.Int32
+}
+
+func (s *slowHealthStubClient) ServerStatus(context.Context) (herdrcore.StatusResult, error) {
+	return herdrcore.StatusResult{Version: "0.1.21", Live: uint(len(s.terminals))}, nil
+}
+
+func (s *slowHealthStubClient) TerminalList(_ context.Context, params herdrcore.TerminalListParams) (herdrcore.ListResult, error) {
+	if len(params.Labels) > 0 {
+		var filtered []herdrcore.Terminal
+		for _, term := range s.terminals {
+			match := true
+			for k, v := range params.Labels {
+				if term.Labels[k] != v {
+					match = false
+					break
+				}
+			}
+			if match {
+				filtered = append(filtered, term)
+			}
+		}
+		return herdrcore.ListResult{Terminals: filtered}, nil
+	}
+	return herdrcore.ListResult{Terminals: s.terminals}, nil
+}
+
+func (s *slowHealthStubClient) TerminalRead(ctx context.Context, _ herdrcore.TerminalReadParams) (herdrcore.ReadResult, error) {
+	s.readCalls.Add(1)
+	if s.readDelay > 0 {
+		timer := time.NewTimer(s.readDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return herdrcore.ReadResult{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return herdrcore.ReadResult{Text: s.readText}, nil
+}
+
+func TestHerdrCoreSnapshotBudgetAndCachePruningAndStatusParity(t *testing.T) {
+	// P1-7: 11 slow terminals with 500ms reads must complete within a tight 250ms total budget.
+	slowTerms := make([]herdrcore.Terminal, 11)
+	for i := range slowTerms {
+		slowTerms[i] = herdrcore.Terminal{
+			Address:   fmt.Sprintf("t%d", i+1),
+			State:     herdrcore.TerminalStateLive,
+			CreatedMS: uint64(1000 + i),
+		}
+	}
+	slowStub := &slowHealthStubClient{terminals: slowTerms, readDelay: 500 * time.Millisecond, readText: "ok\n"}
+	dSlow := &Daemon{herdrCore: slowStub}
+	start := time.Now()
+	gotBatch := dSlow.evaluateHerdrCoreTerminalsBatch(t.Context(), slowStub, slowTerms, 250*time.Millisecond)
+	elapsed := time.Since(start)
+	if len(gotBatch) != 11 {
+		t.Fatalf("expected 11 terminals, got %d", len(gotBatch))
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("batch health enrichment exceeded bounded budget: elapsed=%v", elapsed)
+	}
+
+	// P2-3 & P2-4: Filtered room list must NOT prune other rooms from global cache,
+	// and status blocked_count must match list after stale blocked clearing (zero extra reads).
+	statusMS := uint64(2000)
+	roomA := herdrcore.Terminal{
+		Address:    "t-room-a",
+		State:      herdrcore.TerminalStateLive,
+		CreatedMS:  100,
+		Turn:       1,
+		StatusMS:   &statusMS,
+		Status:     &herdrcore.Status{State: herdrcore.StatusBlocked, Msg: "stale"},
+		Foreground: &herdrcore.Foreground{Name: "zsh", PID: 100},
+		Labels:     map[string]string{"linger.room": "room-a"},
+	}
+	roomB := herdrcore.Terminal{
+		Address:   "t-room-b",
+		State:     herdrcore.TerminalStateLive,
+		CreatedMS: 200,
+		Turn:      1,
+		Labels:    map[string]string{"linger.room": "room-b"},
+	}
+	parityStub := &slowHealthStubClient{
+		terminals: []herdrcore.Terminal{roomA, roomB},
+		readText:  "user@mac repo % \n",
+	}
+	d := &Daemon{herdrCore: parityStub}
+	d.herdrCoreV1.Store(true)
+
+	// Unfiltered list populates cache and clears stale blocked on roomA.
+	listRes, err := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "list", nil)
+	if err != nil {
+		t.Fatalf("unfiltered list error: %v", err)
+	}
+	if d.getHerdrCorePaneHealth().CacheLen() != 2 {
+		t.Fatalf("expected 2 cached terminals, got %d", d.getHerdrCorePaneHealth().CacheLen())
+	}
+	listTerms := listRes["terminals"].([]map[string]any)
+	roomAStatus := listTerms[0]["status"].(map[string]any)["state"]
+	if roomAStatus != herdrcore.StatusIdle {
+		t.Fatalf("expected stale blocked cleared to idle in list, got %v", roomAStatus)
+	}
+
+	// Filtered list for room-b must NOT prune room-a from global cache.
+	_, err = d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "list", json.RawMessage(`{"room_id":"room-b"}`))
+	if err != nil {
+		t.Fatalf("filtered list error: %v", err)
+	}
+	if d.getHerdrCorePaneHealth().CacheLen() != 2 {
+		t.Fatalf("filtered room list must not prune global cache, got len=%d", d.getHerdrCorePaneHealth().CacheLen())
+	}
+
+	// Status must agree with list (blocked_count == 0) with ZERO extra TerminalRead calls.
+	readsBeforeStatus := parityStub.readCalls.Load()
+	statusRes, err := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "status", nil)
+	if err != nil {
+		t.Fatalf("status error: %v", err)
+	}
+	if statusRes["blocked_count"] != 0 {
+		t.Fatalf("status blocked_count=%v must agree with cleared list row (0)", statusRes["blocked_count"])
+	}
+	if parityStub.readCalls.Load() != readsBeforeStatus {
+		t.Fatalf("status must not issue extra screen reads: before=%d after=%d", readsBeforeStatus, parityStub.readCalls.Load())
 	}
 }
