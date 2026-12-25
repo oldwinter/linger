@@ -295,6 +295,77 @@ func TestRollupEngineClassificationLocalVsCloudAndProxy(t *testing.T) {
 			snap:     nil,
 			want:     "codex",
 		},
+		{
+			name:     "reserved codex namespace overrides conflicting llama.cpp token",
+			modelID:  "codex/gpt-6.3-astra",
+			explicit: "llama.cpp",
+			snap:     nil,
+			want:     "codex",
+		},
+		{
+			name:     "reserved codex namespace overrides uppercase/whitespace LLAMA.CPP token",
+			modelID:  "codex/gpt-6.3-astra",
+			explicit: " LLAMA.CPP ",
+			snap:     nil,
+			want:     "codex",
+		},
+		{
+			name:     "reserved openai namespace overrides conflicting omlx token",
+			modelID:  "openai/gpt-4o",
+			explicit: "omlx",
+			snap:     nil,
+			want:     "openai",
+		},
+		{
+			name:     "reserved openai namespace overrides uppercase/whitespace OMLX token",
+			modelID:  "openai/gpt-4o",
+			explicit: " OMLX ",
+			snap:     nil,
+			want:     "openai",
+		},
+		{
+			name:     "reserved anthropic namespace overrides conflicting mlx token",
+			modelID:  "anthropic/claude-4-sonnet",
+			explicit: "mlx",
+			snap:     nil,
+			want:     "anthropic",
+		},
+		{
+			name:     "reserved deepseek-official namespace overrides conflicting llama.cpp token",
+			modelID:  "deepseek-official/deepseek-r1",
+			explicit: "llama.cpp",
+			snap:     nil,
+			want:     "deepseek",
+		},
+		{
+			name:     "reserved auto proxy namespace overrides conflicting omlx token",
+			modelID:  "auto/deepseek-v4.1-flash[1m]",
+			explicit: "omlx",
+			snap:     nil,
+			want:     "proxy",
+		},
+		{
+			name:     "reserved gemini family overrides conflicting llama.cpp and uses Antigravity client",
+			modelID:  "gemini-4-neon",
+			explicit: "llama.cpp",
+			client:   "Antigravity",
+			snap:     nil,
+			want:     "antigravity",
+		},
+		{
+			name:     "reserved claude family overrides conflicting omlx token",
+			modelID:  "claude-sonnet-4-6",
+			explicit: "omlx",
+			snap:     nil,
+			want:     "claude",
+		},
+		{
+			name:     "snapshot-registered local model preserves concrete local engine",
+			modelID:  "qwen3-8b-mlx",
+			explicit: "omlx",
+			snap:     snap,
+			want:     "omlx",
+		},
 	}
 
 	for _, tc := range cases {
@@ -894,7 +965,9 @@ INSERT INTO model_perf_daily (
 	('codex/gpt-6.3-astra', 'cloud', '2026-12-25', 5, 9223372036854775807, 9223372036854775807, 9223372036854775807, 0, 0, 0, 0, 0, 0, 0, 0, 1798161600000),
 	('codex/gpt-6.3-astra', 'codex', '2026-12-24', 2, 2.7670116110564327e+19, 2.7670116110564327e+19, 2.7670116110564327e+19, 0, 0, 0, 0, 0, 0, 0, 0, 1798075200000),
 	('localmodels-lib/foo', 'cloud', '2026-12-25', 4, 1000, 200, 100, 200.0, 4, 1600.0, 4, 400.0, 4, 0, 0, 1798161600000),
-	('unknown-legacy-model', 'weird!!/bad', '2026-12-25', 2, 500, 50, 0, 100.0, 2, 500.0, 2, 200.0, 2, 0, 0, 1798161600000);
+	('unknown-legacy-model', 'weird!!/bad', '2026-12-25', 2, 500, 50, 0, 100.0, 2, 500.0, 2, 200.0, 2, 0, 0, 1798161600000),
+	('codex/gpt-6.3-astra', 'llama.cpp', '2026-12-23', 1, 1000, 100, 0, 80.0, 1, 800.0, 1, 200.0, 1, 0, 0, 1797988800000),
+	('openai/gpt-4o', 'omlx', '2026-12-25', 3, 3000, 300, 0, 240.0, 3, 2400.0, 3, 600.0, 3, 0, 0, 1798161600000);
 `
 	if _, err := rawDB.Exec(overflowSQL); err != nil {
 		_ = rawDB.Close()
@@ -920,8 +993,8 @@ INSERT INTO model_perf_daily (
 	}
 
 	codex := byModel["codex/gpt-6.3-astra"]
-	if codex.Engine != "codex" || codex.RequestCount != 10 {
-		t.Fatalf("merged overflow codex = %+v, want engine=codex req=10", codex)
+	if codex.Engine != "codex" || codex.RequestCount != 11 {
+		t.Fatalf("merged overflow codex = %+v, want engine=codex req=11", codex)
 	}
 	if codex.PromptTokens != math.MaxInt64 || codex.CompletionTokens != math.MaxInt64 || codex.CachedTokens != math.MaxInt64 {
 		t.Fatalf("overflow codex totals = (%d,%d,%d), want saturated MaxInt64",
@@ -932,5 +1005,8 @@ INSERT INTO model_perf_daily (
 	}
 	if unk := byModel["unknown-legacy-model"]; unk.Engine != "proxy" {
 		t.Fatalf("legacy malformed engine row = %+v, want engine=proxy", unk)
+	}
+	if openai := byModel["openai/gpt-4o"]; openai.Engine != "openai" || openai.RequestCount != 3 {
+		t.Fatalf("conflicted legacy openai/gpt-4o row = %+v, want engine=openai req=3", openai)
 	}
 }

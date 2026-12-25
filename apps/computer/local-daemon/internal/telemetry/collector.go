@@ -343,20 +343,14 @@ func (c *Collector) resolveModelEngineForRollup(modelID, explicitEngine, client 
 }
 
 func resolveModelEngineWithSnapshot(snap *wire.LocalModelsSnapshot, modelID, explicitEngine, client string) string {
-	if localEng := canonicalizeKnownLocalEngine(explicitEngine); localEng != "" {
-		return localEng
-	}
-	if isByokModelID(modelID) {
-		return "byok"
-	}
-	if isExternalGatewayModelID(modelID) {
-		return "proxy"
-	}
-	if snap != nil {
+	if snap != nil && !isByokModelID(modelID) && !isExternalGatewayModelID(modelID) {
 		needle := strings.TrimSpace(modelID)
 		targetKey := normalizeTelemetryModelKey(modelID)
 		for _, m := range snap.Models {
 			if matchesLocalModelForRollup(m, needle, targetKey) {
+				if localEng := canonicalizeKnownLocalEngine(explicitEngine); localEng != "" {
+					return localEng
+				}
 				if localEng := canonicalizeKnownLocalEngine(m.Engine); localEng != "" {
 					return localEng
 				}

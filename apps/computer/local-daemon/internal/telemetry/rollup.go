@@ -469,7 +469,7 @@ WHERE day >= ?
 		} else {
 			r.resolved = normalizeRollupEngine(r.modelID, r.storedEngine, "")
 		}
-		r.legacyProxy = !isConcreteRollupEngine(r.storedEngine) && r.resolved == "proxy"
+		r.legacyProxy = r.resolved == "proxy" && canonicalizeKnownProviderEngine(r.storedEngine) == ""
 		if !r.legacyProxy && isConcreteRollupEngine(r.resolved) {
 			if concreteEngines[r.modelID] == nil {
 				concreteEngines[r.modelID] = make(map[string]struct{})
@@ -764,29 +764,48 @@ func isLocalLibraryModelID(modelID string) bool {
 		strings.HasPrefix(lower, "localmodels/")
 }
 
-func classifyRollupEngineFromModelID(modelID string) string {
+// ResolveExplicitRollupEngine returns the canonical rollup engine implied by
+// explicitEngine for modelID, rejecting generic/malformed tokens and rejecting
+// conflicting local engines on reserved cloud/BYOR/proxy model namespaces.
+// Returns "" when caller fallback (such as runtimeType or catalog lookup)
+// should continue.
+func ResolveExplicitRollupEngine(modelID, explicitEngine string) string {
+	reservedEng, isReservedNonLocal := reservedNonLocalEngineFromModelID(modelID)
+	if isReservedNonLocal {
+		if providerEng := canonicalizeKnownProviderEngine(explicitEngine); providerEng != "" {
+			return providerEng
+		}
+		return reservedEng
+	}
+	return CanonicalConcreteEngine(explicitEngine)
+}
+
+func reservedNonLocalEngineFromModelID(modelID string) (engine string, reserved bool) {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
-	if lower == "" {
-		return ""
+	if lower == "" || isLocalLibraryModelID(lower) || isByokModelID(lower) {
+		return "", false
 	}
-	switch {
-	case isByokModelID(lower):
-		return "byok"
-	case isExternalGatewayModelID(lower):
-		return "proxy"
-	case strings.HasPrefix(lower, "codex/") || lower == "codex":
-		return "codex"
-	case strings.HasPrefix(lower, "antigravity/") || lower == "antigravity":
-		return "antigravity"
-	case strings.HasPrefix(lower, "claude/") || lower == "claude":
-		return "claude"
-	case strings.HasPrefix(lower, "auto/") || strings.HasPrefix(lower, "group/"):
-		return "proxy"
-	case isLocalLibraryModelID(lower):
-		return "local"
-	default:
-		return ""
+	if isExternalGatewayModelID(lower) || strings.HasPrefix(lower, "auto/") || strings.HasPrefix(lower, "group/") {
+		return "proxy", true
 	}
+	if prefix, _, hasSlash := strings.Cut(lower, "/"); hasSlash {
+		if prefix == "deepseek-official" {
+			return "deepseek", true
+		}
+		if provider := canonicalizeKnownProviderEngine(prefix); provider != "" {
+			return provider, true
+		}
+	}
+	if provider := canonicalizeKnownProviderEngine(lower); provider != "" {
+		return provider, true
+	}
+	if strings.HasPrefix(lower, "gemini-") {
+		return "", true
+	}
+	if strings.HasPrefix(lower, "claude-") {
+		return "claude", true
+	}
+	return "", false
 }
 
 func classifyRollupEngineFromClient(client string) string {
@@ -807,23 +826,29 @@ func isConcreteRollupEngine(engine string) bool {
 }
 
 func normalizeRollupEngine(modelID, engine, client string) string {
+	if reservedEng, isReservedNonLocal := reservedNonLocalEngineFromModelID(modelID); isReservedNonLocal {
+		if providerEng := canonicalizeKnownProviderEngine(engine); providerEng != "" {
+			return providerEng
+		}
+		if reservedEng != "" {
+			return reservedEng
+		}
+		if fromClient := classifyRollupEngineFromClient(client); fromClient != "" {
+			return fromClient
+		}
+		return "proxy"
+	}
 	if localEng := canonicalizeKnownLocalEngine(engine); localEng != "" {
 		return localEng
 	}
 	if isByokModelID(modelID) {
 		return "byok"
 	}
-	if isExternalGatewayModelID(modelID) {
-		return "proxy"
-	}
 	if isLocalLibraryModelID(modelID) {
 		return "local"
 	}
 	if providerEng := canonicalizeKnownProviderEngine(engine); providerEng != "" {
 		return providerEng
-	}
-	if fromID := classifyRollupEngineFromModelID(modelID); fromID != "" {
-		return fromID
 	}
 	if fromClient := classifyRollupEngineFromClient(client); fromClient != "" {
 		return fromClient

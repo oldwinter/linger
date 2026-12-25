@@ -393,7 +393,7 @@ func (d *Daemon) resolveTelemetryRollupEngine(runtimeType, modelID, explicitEngi
 	if localEngine := telemetry.CanonicalConcreteEngine(d.resolveLocalPiEngine(runtimeType, modelID)); localEngine != "" {
 		return localEngine
 	}
-	if eng := telemetry.CanonicalConcreteEngine(explicitEngine); eng != "" {
+	if eng := telemetry.ResolveExplicitRollupEngine(modelID, explicitEngine); eng != "" {
 		return eng
 	}
 	if rt := telemetry.CanonicalConcreteEngine(runtimeType); rt != "" {

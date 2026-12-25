@@ -788,4 +788,52 @@ func TestObserveOperationTelemetryPropagatesStructuredEngineToPerfRollup(t *test
 	if got := d.resolveTelemetryRollupEngine("antigravity", "gemini-4-neon", "weird!!/bad"); got != "antigravity" {
 		t.Fatalf("resolveTelemetryRollupEngine(antigravity, gemini-4-neon, weird!!/bad) = %q, want antigravity", got)
 	}
+
+	// 9. Conflicting concrete local engine tokens on reserved cloud/BYOR namespaces must
+	// resolve to the cloud/BYOR provider engine, never llama.cpp / omlx.
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-codex-conflict",
+		RuntimeType: "pi",
+	}, mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "codex/gpt-6.3-astra",
+		"engine":                "llama.cpp",
+		"started_at_unix_ms":    now.Add(-2 * time.Second).UnixMilli(),
+		"first_item_at_unix_ms": now.Add(-1500 * time.Millisecond).UnixMilli(),
+		"responded_at_unix_ms":  now.UnixMilli(),
+		"usage":                 map[string]any{"input": 1_000, "cache_read": 0, "cache_write": 0, "output": 100},
+	}))
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-openai-conflict",
+		RuntimeType: "pi",
+	}, mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "openai/gpt-4o",
+		"engine":                "omlx",
+		"started_at_unix_ms":    now.Add(-2 * time.Second).UnixMilli(),
+		"first_item_at_unix_ms": now.Add(-1500 * time.Millisecond).UnixMilli(),
+		"responded_at_unix_ms":  now.UnixMilli(),
+		"usage":                 map[string]any{"input": 1_000, "cache_read": 0, "cache_write": 0, "output": 100},
+	}))
+
+	afterConflict, err := collector.PerfRollupSummary(7)
+	if err != nil {
+		t.Fatalf("PerfRollupSummary(afterConflict): %v", err)
+	}
+	conflictByModel := make(map[string]telemetry.ModelPerfRollup, len(afterConflict.Models))
+	for _, m := range afterConflict.Models {
+		if m.ModelID == "codex/gpt-6.3-astra" && m.Engine != "codex" {
+			t.Fatalf("conflicted codex row leaked non-codex engine: %+v", m)
+		}
+		if m.ModelID == "openai/gpt-4o" && m.Engine != "openai" {
+			t.Fatalf("conflicted openai row leaked non-openai engine: %+v", m)
+		}
+		conflictByModel[m.ModelID] = m
+	}
+	if openaiRow, ok := conflictByModel["openai/gpt-4o"]; !ok || openaiRow.Engine != "openai" || openaiRow.RequestCount != 1 {
+		t.Fatalf("openai/gpt-4o row = %+v (ok=%v), want engine=openai req=1", openaiRow, ok)
+	}
+	if codexRow := conflictByModel["codex/gpt-6.3-astra"]; codexRow.Engine != "codex" || codexRow.RequestCount != 2 {
+		t.Fatalf("codex/gpt-6.3-astra row = %+v, want engine=codex req=2", codexRow)
+	}
 }
