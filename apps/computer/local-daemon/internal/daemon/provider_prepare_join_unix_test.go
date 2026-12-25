@@ -26,7 +26,7 @@ import (
 // joinProviderFixture runs the real provider.Executor with a runtime home root and
 // a fake Codex app-server or Claude CLI. Every spawn appends to launchLog.
 // Codex thread/resume blocks until the release file exists, so a test decides
-// when an in-flight prepare finishes. The fake Claude answers initialize only.
+// when an in-flight prepare finishes. The fake Claude answers initialize and user turns.
 type joinProviderFixture struct {
 	daemon    *Daemon
 	stream    *fakeStream
@@ -155,6 +155,10 @@ while IFS= read -r line; do
  *'"subtype":"initialize"'*)
    rid=$(printf '%s' "$line" | "$LINGER_TEST_SED" 's/.*"request_id":"\([^"]*\)".*/\1/')
    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid" ;;
+ *'"type":"user"'*)
+   uuid=$(printf '%s' "$line" | "$LINGER_TEST_SED" 's/.*"uuid":"\([^"]*\)".*/\1/')
+   printf '{"type":"user","isReplay":true,"uuid":"%s","session_id":"12345678-1234-4234-8234-123456789012"}\n' "$uuid"
+   printf '{"type":"result","subtype":"success","is_error":false,"session_id":"12345678-1234-4234-8234-123456789012","result":"done","terminal_reason":"completed","user_message_uuid":"%s"}\n' "$uuid" ;;
  esac
 done
 `
