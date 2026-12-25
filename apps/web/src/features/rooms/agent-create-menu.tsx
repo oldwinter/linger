@@ -3,6 +3,7 @@ import {
   BotIcon,
   FolderAddIcon,
   PlusSignIcon,
+  Shield01Icon,
   SparklesIcon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
@@ -17,6 +18,7 @@ import { crewEntryMessages as cm } from "@/features/crew/crew-entry.messages";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { temporaryChatMessages as temporary } from "@/features/rooms/ephemeral-chat-lingerx/ephemeral-chat-lingerx.messages";
 import { roomListMessages } from "./room-list.messages";
 
 /** The 32px plus beside a navigation group title (AGENTS and ROOMS). */
@@ -27,12 +29,14 @@ export function AgentCreateMenu({
   onCreateAgent,
   onCreateHelper,
   onCreateRoom,
+  onTemporaryChat,
   onCreateSection,
   onOrganizeCrew,
 }: {
   onCreateAgent: () => void;
   onCreateHelper?: () => void;
   onCreateRoom: () => void;
+  onTemporaryChat?: () => void;
   onCreateSection?: () => void;
   onOrganizeCrew?: () => void;
 }) {
@@ -63,6 +67,17 @@ export function AgentCreateMenu({
       label: t(roomListMessages.createRoom),
       onSelect: onCreateRoom,
     },
+    ...(onTemporaryChat
+      ? [
+          {
+            description: t(temporary.detail),
+            icon: <Icon icon={Shield01Icon} size={14} />,
+            id: "temporary-chat",
+            label: t(temporary.start),
+            onSelect: onTemporaryChat,
+          },
+        ]
+      : []),
   ];
 
   const organizeItems: ActionMenuItem[] = [

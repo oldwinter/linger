@@ -1163,7 +1163,8 @@ describe("Global search dialog", () => {
     expect(readGlobalSearchStore(TENANT).queries).toEqual([]);
     expect(screen.queryByText("Recent")).toBeNull();
     const options = results().getAllByRole("option");
-    expect(options).toHaveLength(20);
+    expect(results().getByText("Start a temporary chat")).toBeVisible();
+    expect(options).toHaveLength(21);
     // The highlight advances onto the next option (first quick navigation item).
     expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
   });

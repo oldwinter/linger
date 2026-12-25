@@ -1867,6 +1867,12 @@ export function RoomSecondaryNavigation({
                     </Button>
                   ) : null}
                   <AgentCreateMenu
+                    onTemporaryChat={() => {
+                      onCloseMobile();
+                      void navigate(
+                        `/t/${encodeURIComponent(tenant.id)}/temporary-chat`,
+                      );
+                    }}
                     onCreateHelper={() => {
                       sidebarHelpers.setHelperDialogIntent({ mode: "create" });
                       onCloseMobile();

@@ -534,6 +534,12 @@ export function createAppRoutes(
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
+          lazy: () =>
+            import("@/features/rooms/ephemeral-chat-lingerx/ephemeral-chat-view"),
+          path: "temporary-chat",
+        },
+        {
+          ErrorBoundary: PanelRouteErrorSurface,
           lazy: lazySecondaryRoute("wrapped"),
           path: "wrapped",
         },
