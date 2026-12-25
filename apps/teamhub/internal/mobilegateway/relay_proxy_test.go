@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
 	"strings"
 	"sync"
@@ -91,15 +92,17 @@ func generateTestRelayCert(t *testing.T, dnsNames []string) (tls.Certificate, *x
 }
 
 type testConnectProxy struct {
-	addr          string
-	acceptHits    atomic.Int32
-	connectHits   atomic.Int32
-	mu            sync.Mutex
-	lastAuth      string
-	lastTarget    string
-	customStatus  string
-	customHeaders string
-	beforeConnect func(host string)
+	addr                   string
+	acceptHits             atomic.Int32
+	connectHits            atomic.Int32
+	postReleaseClientBytes atomic.Int64
+	mu                     sync.Mutex
+	lastAuth               string
+	lastTarget             string
+	customStatus           string
+	customHeaders          string
+	beforeConnect          func(host string)
+	onConnDone             func()
 }
 
 func startTestConnectProxy(t *testing.T, targetMap map[string]string) *testConnectProxy {
@@ -119,7 +122,15 @@ func startTestConnectProxy(t *testing.T, targetMap map[string]string) *testConne
 			}
 			p.acceptHits.Add(1)
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() {
+					_ = c.Close()
+					p.mu.Lock()
+					onDone := p.onConnDone
+					p.mu.Unlock()
+					if onDone != nil {
+						onDone()
+					}
+				}()
 				br := bufio.NewReader(c)
 				req, err := http.ReadRequest(br)
 				if err != nil {
@@ -158,7 +169,11 @@ func startTestConnectProxy(t *testing.T, targetMap map[string]string) *testConne
 				defer upConn.Close()
 				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
 				done := make(chan struct{}, 2)
-				go func() { _, _ = io.Copy(upConn, br); done <- struct{}{} }()
+				go func() {
+					n, _ := io.Copy(upConn, br)
+					p.postReleaseClientBytes.Add(n)
+					done <- struct{}{}
+				}()
 				go func() { _, _ = io.Copy(c, upConn); done <- struct{}{} }()
 				<-done
 			}(clientConn)
@@ -777,8 +792,11 @@ func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
 
 			connectEntered := make(chan struct{}, 1)
 			releaseProxy := make(chan struct{})
-			defer close(releaseProxy)
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseProxy) }) }
+			defer release()
 
+			proxyHandlerDone := make(chan struct{}, 1)
 			inFlightProxy := startTestConnectProxy(t, map[string]string{
 				"relay.test.example:443": backendAddr,
 			})
@@ -789,6 +807,12 @@ func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
 				default:
 				}
 				<-releaseProxy
+			}
+			inFlightProxy.onConnDone = func() {
+				select {
+				case proxyHandlerDone <- struct{}{}:
+				default:
+				}
 			}
 			inFlightProxy.mu.Unlock()
 
@@ -847,8 +871,24 @@ func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
 				t.Fatalf("%s: in-flight CONNECT did not abort promptly on Air-Gapped toggle", tc.name)
 			}
 
+			// Release the CONNECT barrier and join the proxy handler BEFORE
+			// asserting post-release client payload and backend request counts.
+			release()
+			select {
+			case <-proxyHandlerDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: timed out waiting for proxy connection handler to finish after release", tc.name)
+			}
+
+			if inFlightProxy.acceptHits.Load() != 1 || inFlightProxy.connectHits.Load() != 1 {
+				t.Fatalf("%s: expected 1 proxy TCP accept and 1 CONNECT, got accept=%d connect=%d",
+					tc.name, inFlightProxy.acceptHits.Load(), inFlightProxy.connectHits.Load())
+			}
+			if gotBytes := inFlightProxy.postReleaseClientBytes.Load(); gotBytes != 0 {
+				t.Fatalf("%s: proxy forwarded %d client byte(s) after Air-Gapped toggle, want 0", tc.name, gotBytes)
+			}
 			if backendHits.Load() != 0 {
-				t.Fatalf("%s: relay backend received %d hit(s) after mid-dial Air-Gapped toggle, want 0", tc.name, backendHits.Load())
+				t.Fatalf("%s: relay backend received %d HTTP/WS request(s) after mid-dial Air-Gapped toggle, want 0", tc.name, backendHits.Load())
 			}
 			if gotBlocked := countBlockedRelayEvents(subLedger); gotBlocked < 1 {
 				t.Fatalf("%s: expected >= 1 blocked relay ledger event, got %d", tc.name, gotBlocked)
@@ -1328,6 +1368,10 @@ func TestRelayDirectDualStackHappyEyeballsFallback(t *testing.T) {
 			if firstDialed != tc.wantFirstHost {
 				t.Fatalf("first dialed target = %q, want %q (preserve resolver order)", firstDialed, tc.wantFirstHost)
 			}
+			cleanupDeadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(cleanupDeadline) && (!stalledCancel.Load() || inFlight.Load() != 0) {
+				time.Sleep(5 * time.Millisecond)
+			}
 			if !stalledCancel.Load() {
 				t.Fatal("stalled primary family dial was not cancelled after fallback won")
 			}
@@ -1405,6 +1449,314 @@ func TestRelayDirectDualStackHappyEyeballsFallback(t *testing.T) {
 		}
 		if dialAttempts.Load() != 0 {
 			t.Fatalf("mixed public+Fake-IP attempted %d dial(s), want 0", dialAttempts.Load())
+		}
+	})
+
+	// Non-cooperative losing racer regression test: primary ignores ctx.Done()
+	// and blocks past the dial budget until released AFTER secondary completes
+	// full TLS WSS ready. Winner must be handed off immediately without waiting
+	// on the blocked primary, and the late losing conn must be closed cleanly.
+	for _, tc := range cases {
+		t.Run("non_cooperative_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			idPub, idPriv, keyErr := ed25519.GenerateKey(rand.Reader)
+			if keyErr != nil {
+				t.Fatal(keyErr)
+			}
+			idPubB64 := base64.RawURLEncoding.EncodeToString(idPub)
+			relaySrv := &testRelayServer{identityPub: idPub, identityPriv: idPriv, sign: true}
+			readyMux := http.NewServeMux()
+			readyMux.HandleFunc("/v1/host", relaySrv.handleHost)
+			readyBackend := startTestTLSRelayServer(t, cert, readyMux)
+
+			var (
+				inFlight         atomic.Int32
+				primaryEntered   = make(chan struct{}, 1)
+				releasePrimary   = make(chan struct{})
+				releaseOnce      sync.Once
+				release          = func() { releaseOnce.Do(func() { close(releasePrimary) }) }
+				losingCloseCount atomic.Int32
+			)
+			defer release()
+
+			gwKey, err := NewStaticKey(make([]byte, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := New(Config{
+				Key:          gwKey,
+				ComputerName: "NonCoopDualStack",
+			}, http.NotFoundHandler(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			gw.relayDialOpts = func(opts relayDialOptions) relayDialOptions {
+				opts.rootCAs = pool
+				opts.getenv = emptyEnv
+				opts.sysProxy = emptySystemProxyResolver()
+				opts.directLookup = func(context.Context, string, string) ([]netip.Addr, error) {
+					return tc.resolved, nil
+				}
+				opts.directDial = func(ctx context.Context, _ string, addr string) (net.Conn, error) {
+					inFlight.Add(1)
+					defer inFlight.Add(-1)
+					if addr == tc.stalledTarget {
+						select {
+						case primaryEntered <- struct{}{}:
+						default:
+						}
+						// Intentionally ignore ctx.Done() to simulate a non-cooperative
+						// kernel connect or blocking httptrace callback.
+						<-releasePrimary
+						c1, c2 := net.Pipe()
+						_ = c2.Close()
+						return &closeCountingConn{Conn: c1, closes: &losingCloseCount}, nil
+					}
+					if addr == tc.healthyTarget {
+						return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", readyBackend)
+					}
+					return nil, errors.New("unexpected target: " + addr)
+				}
+				return opts
+			}
+
+			link := &relayLink{
+				url:             "wss://relay.test.example",
+				publicOnly:      true,
+				staticPublicKey: idPubB64,
+			}
+			ctrlCtx, ctrlCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer ctrlCancel()
+			errCh := make(chan error, 1)
+			start := time.Now()
+			go func() { errCh <- gw.relayControl(ctrlCtx, link) }()
+
+			<-primaryEntered
+			readyDeadline := time.Now().Add(650 * time.Millisecond)
+			for time.Now().Before(readyDeadline) && !link.ready.Load() {
+				time.Sleep(10 * time.Millisecond)
+			}
+			elapsed := time.Since(start)
+			if !link.ready.Load() {
+				release()
+				ctrlCancel()
+				t.Fatalf("%s: secondary did not reach WSS ready while primary was blocked (elapsed=%v, err=%v)", tc.name, elapsed, <-errCh)
+			}
+			if inFlight.Load() != 1 {
+				release()
+				ctrlCancel()
+				t.Fatalf("%s: expected non-cooperative primary still blocked when secondary reached ready, got inFlight=%d", tc.name, inFlight.Load())
+			}
+
+			// Now release the non-cooperative primary and verify its late conn is closed cleanly.
+			release()
+			drainDeadline := time.Now().Add(time.Second)
+			for time.Now().Before(drainDeadline) && (inFlight.Load() != 0 || losingCloseCount.Load() != 1) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if inFlight.Load() != 0 {
+				t.Fatalf("%s: leaked %d in-flight dial goroutine(s) after releasing primary", tc.name, inFlight.Load())
+			}
+			if got := losingCloseCount.Load(); got != 1 {
+				t.Fatalf("%s: losing conn close count = %d, want 1", tc.name, got)
+			}
+
+			ctrlCancel()
+			<-errCh
+		})
+	}
+}
+
+type closeCountingConn struct {
+	net.Conn
+	closes *atomic.Int32
+}
+
+func (c *closeCountingConn) Close() error {
+	n := c.closes.Add(1)
+	err := c.Conn.Close()
+	if n > 1 && err == nil {
+		return net.ErrClosed
+	}
+	return err
+}
+
+func TestAirgapGuardedConnSingleCloseAndHookCleanup(t *testing.T) {
+	_, _ = airgap.SetEnabled(false, "test", false)
+	t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "test", false) })
+
+	t.Run("trip_then_close_invokes_underlying_close_once_and_deregisters_hooks", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		var closes atomic.Int32
+		var activeHooks atomic.Int32
+		onAirGapped := func(fn func()) func() {
+			activeHooks.Add(1)
+			var once sync.Once
+			return func() {
+				once.Do(func() { activeHooks.Add(-1) })
+			}
+		}
+
+		ledger := &networkactivity.Ledger{}
+		guarded := wrapConnWithAirgapGuard(
+			&closeCountingConn{Conn: c1, closes: &closes},
+			func() bool { return false },
+			onAirGapped,
+			ledger,
+			"control",
+			"relay.test.example",
+		)
+		if activeHooks.Load() != 1 {
+			t.Fatalf("expected 1 registered gateway hook, got %d", activeHooks.Load())
+		}
+
+		// trip() must close underlying conn once AND deregister hooks immediately.
+		guarded.trip()
+		if closes.Load() != 1 {
+			t.Fatalf("after trip(), underlying Close count = %d, want 1", closes.Load())
+		}
+		if activeHooks.Load() != 0 {
+			t.Fatalf("after trip(), active hooks = %d, want 0", activeHooks.Load())
+		}
+
+		// Subsequent wrapper Close() must be idempotent (no second raw Close, no ErrClosed).
+		if err := guarded.Close(); err != nil {
+			t.Fatalf("Close() after trip() returned %v, want nil", err)
+		}
+		if closes.Load() != 1 {
+			t.Fatalf("after trip()+Close(), underlying Close count = %d, want 1", closes.Load())
+		}
+	})
+
+	t.Run("close_then_trip_invokes_underlying_close_once", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		var closes atomic.Int32
+		var activeHooks atomic.Int32
+		onAirGapped := func(fn func()) func() {
+			activeHooks.Add(1)
+			var once sync.Once
+			return func() {
+				once.Do(func() { activeHooks.Add(-1) })
+			}
+		}
+
+		guarded := wrapConnWithAirgapGuard(
+			&closeCountingConn{Conn: c1, closes: &closes},
+			func() bool { return false },
+			onAirGapped,
+			&networkactivity.Ledger{},
+			"control",
+			"relay.test.example",
+		)
+		if err := guarded.Close(); err != nil {
+			t.Fatalf("Close() returned %v, want nil", err)
+		}
+		guarded.trip()
+		if closes.Load() != 1 {
+			t.Fatalf("after Close()+trip(), underlying Close count = %d, want 1", closes.Load())
+		}
+		if activeHooks.Load() != 0 {
+			t.Fatalf("after Close()+trip(), active hooks = %d, want 0", activeHooks.Load())
+		}
+	})
+
+	t.Run("concurrent_trip_during_registration_leaves_zero_hooks_and_single_close", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		var closes atomic.Int32
+		var activeHooks atomic.Int32
+		onAirGapped := func(fn func()) func() {
+			activeHooks.Add(1)
+			// Simulate an Air-Gapped flip firing synchronously during registration.
+			fn()
+			var once sync.Once
+			return func() {
+				once.Do(func() { activeHooks.Add(-1) })
+			}
+		}
+
+		guarded := wrapConnWithAirgapGuard(
+			&closeCountingConn{Conn: c1, closes: &closes},
+			func() bool { return false },
+			onAirGapped,
+			&networkactivity.Ledger{},
+			"control",
+			"relay.test.example",
+		)
+		if activeHooks.Load() != 0 {
+			t.Fatalf("active hooks after concurrent trip during registration = %d, want 0", activeHooks.Load())
+		}
+		if closes.Load() != 1 {
+			t.Fatalf("underlying Close count = %d, want 1", closes.Load())
+		}
+		if err := guarded.Close(); err != nil {
+			t.Fatalf("subsequent Close() = %v, want nil", err)
+		}
+		if closes.Load() != 1 {
+			t.Fatalf("underlying Close count after Close() = %d, want 1", closes.Load())
+		}
+	})
+
+	t.Run("httptrace_gotconn_panic_cleans_up_socket_and_gateway_hooks", func(t *testing.T) {
+		cert, pool, _ := generateTestRelayCert(t, []string{"relay.test.example"})
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/host", func(w http.ResponseWriter, r *http.Request) {
+			u := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			if c, err := u.Upgrade(w, r, nil); err == nil {
+				_ = c.Close()
+			}
+		})
+		backendAddr := startTestTLSRelayServer(t, cert, mux)
+		proxy := startTestConnectProxy(t, map[string]string{
+			"relay.test.example:443": backendAddr,
+		})
+
+		key, err := NewStaticKey(make([]byte, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := New(Config{
+			Key:          key,
+			ComputerName: "PanicCleanupHost",
+		}, http.NotFoundHandler(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		gw.relayDialOpts = func(opts relayDialOptions) relayDialOptions {
+			opts.rootCAs = pool
+			opts.getenv = envMap(map[string]string{"HTTPS_PROXY": "http://" + proxy.addr})
+			opts.sysProxy = emptySystemProxyResolver()
+			return opts
+		}
+
+		traceCtx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				panic("simulated GotConn panic")
+			},
+		})
+		ctx, cancel := context.WithTimeout(traceCtx, 2*time.Second)
+		defer cancel()
+
+		var panicked bool
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			_ = gw.relayControl(ctx, &relayLink{
+				url:        "wss://relay.test.example",
+				publicOnly: true,
+			})
+		}()
+		if !panicked {
+			t.Fatal("expected GotConn panic to propagate")
+		}
+
+		gw.mu.Lock()
+		residualHooks := len(gw.airgapHooks)
+		gw.mu.Unlock()
+		if residualHooks != 0 {
+			t.Fatalf("expected 0 residual Gateway airgap hooks after GotConn panic, got %d", residualHooks)
 		}
 	})
 }

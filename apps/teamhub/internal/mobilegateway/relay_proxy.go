@@ -569,19 +569,20 @@ func resolveRelayProxy(ctx context.Context, targetURL *url.URL, getenv func(stri
 }
 
 type relayDialOptions struct {
-	publicOnly    bool
-	spkiPins      []string
-	endpoint      string
-	ledger        *networkactivity.Ledger
-	kind          string
-	isAirGapped   func() bool
-	onAirGapped   func(func()) func()
-	getenv        func(string) string
-	sysProxy      *systemProxyResolver
-	rootCAs       *x509.CertPool
-	directLookup  func(ctx context.Context, network, host string) ([]netip.Addr, error)
-	directDial    func(ctx context.Context, network, address string) (net.Conn, error)
-	fallbackDelay time.Duration
+	publicOnly       bool
+	spkiPins         []string
+	endpoint         string
+	ledger           *networkactivity.Ledger
+	kind             string
+	isAirGapped      func() bool
+	onAirGapped      func(func()) func()
+	trackGuardedConn func(*airgapGuardedConn)
+	getenv           func(string) string
+	sysProxy         *systemProxyResolver
+	rootCAs          *x509.CertPool
+	directLookup     func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	directDial       func(ctx context.Context, network, address string) (net.Conn, error)
+	fallbackDelay    time.Duration
 }
 
 type airgapGuardedConn struct {
@@ -591,10 +592,12 @@ type airgapGuardedConn struct {
 	kind        string
 	targetHost  string
 
-	tripped      atomic.Bool
-	closeOnce    sync.Once
-	unsubGlobal  func()
-	unsubGateway func()
+	tripped   atomic.Bool
+	mu        sync.Mutex
+	closed    bool
+	unsubs    []func()
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func wrapConnWithAirgapGuard(
@@ -603,7 +606,7 @@ func wrapConnWithAirgapGuard(
 	onAirGapped func(func()) func(),
 	ledger *networkactivity.Ledger,
 	kind, targetHost string,
-) net.Conn {
+) *airgapGuardedConn {
 	g := &airgapGuardedConn{
 		Conn:        conn,
 		isAirGapped: isAirGapped,
@@ -611,15 +614,15 @@ func wrapConnWithAirgapGuard(
 		kind:        kind,
 		targetHost:  targetHost,
 	}
-	g.unsubGlobal = airgap.OnChange(func(enabled bool) {
+	g.registerUnsub(airgap.OnChange(func(enabled bool) {
 		if enabled {
 			g.trip()
 		}
-	})
+	}))
 	if onAirGapped != nil {
-		g.unsubGateway = onAirGapped(func() {
+		g.registerUnsub(onAirGapped(func() {
 			g.trip()
-		})
+		}))
 	}
 	if g.isAirGapped() {
 		g.trip()
@@ -627,14 +630,46 @@ func wrapConnWithAirgapGuard(
 	return g
 }
 
+func (g *airgapGuardedConn) registerUnsub(unsub func()) {
+	if unsub == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		unsub()
+		return
+	}
+	g.unsubs = append(g.unsubs, unsub)
+	g.mu.Unlock()
+}
+
 func (g *airgapGuardedConn) NetConn() net.Conn { return g.Conn }
+
+func (g *airgapGuardedConn) shutdown(setDeadline bool) error {
+	g.closeOnce.Do(func() {
+		g.mu.Lock()
+		g.closed = true
+		unsubs := g.unsubs
+		g.unsubs = nil
+		g.mu.Unlock()
+
+		for _, unsub := range unsubs {
+			unsub()
+		}
+		if setDeadline {
+			_ = g.Conn.SetDeadline(time.Now())
+		}
+		g.closeErr = g.Conn.Close()
+	})
+	return g.closeErr
+}
 
 func (g *airgapGuardedConn) trip() {
 	if g.tripped.CompareAndSwap(false, true) {
 		airgap.RecordBlocked(g.ledger, networkactivity.Scope{}, networkactivity.SourceRelay, g.kind, g.targetHost)
-		_ = g.Conn.SetDeadline(time.Now())
-		_ = g.Conn.Close()
 	}
+	_ = g.shutdown(true)
 }
 
 func (g *airgapGuardedConn) Read(p []byte) (int, error) {
@@ -664,17 +699,7 @@ func (g *airgapGuardedConn) Write(p []byte) (int, error) {
 }
 
 func (g *airgapGuardedConn) Close() error {
-	var err error
-	g.closeOnce.Do(func() {
-		if g.unsubGlobal != nil {
-			g.unsubGlobal()
-		}
-		if g.unsubGateway != nil {
-			g.unsubGateway()
-		}
-		err = g.Conn.Close()
-	})
-	return err
+	return g.shutdown(false)
 }
 
 // partitionAddressFamilies splits addrs into primaries (matching addrs[0]'s IP
@@ -756,10 +781,11 @@ func dialSerialAddrs(
 }
 
 // dialParallelHappyEyeballs implements RFC 6555 dual-stack fallback between
-// primaries and fallbacks: primaries start immediately, fallbacks start after
-// fallbackDelay (or immediately when primaries fail), the first healthy
-// connection wins, and losing attempts are cancelled and closed before return
-// so no goroutines or file descriptors leak.
+// primaries and fallbacks following Go net.Dialer's unbuffered handoff pattern:
+// primaries start immediately, fallbacks start after fallbackDelay (or
+// immediately when primaries fail), the first healthy connection is returned
+// immediately without blocking on a non-cooperative losing racer, and closing
+// returned ensures any late-arriving losing connection is closed before exit.
 func dialParallelHappyEyeballs(
 	ctx context.Context,
 	network, port string,
@@ -774,90 +800,70 @@ func dialParallelHappyEyeballs(
 		fallbackDelay = defaultDualStackFallbackDelay
 	}
 
+	returned := make(chan struct{})
+	defer close(returned)
+
 	type dialResult struct {
 		conn    net.Conn
 		err     error
 		primary bool
+		done    bool
+	}
+	results := make(chan dialResult) // unbuffered handoff
+
+	startRacer := func(racerCtx context.Context, primary bool) {
+		addrs := fallbacks
+		if primary {
+			addrs = primaries
+		}
+		conn, err := dialSerialAddrs(racerCtx, network, port, addrs, dialSingle)
+		select {
+		case results <- dialResult{conn: conn, err: err, primary: primary, done: true}:
+		case <-returned:
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
 	}
 
 	primaryCtx, cancelPrimary := context.WithCancel(ctx)
+	defer cancelPrimary()
+	go startRacer(primaryCtx, true)
+
 	fallbackCtx, cancelFallback := context.WithCancel(ctx)
-	primaryFailed := make(chan struct{})
-	var closePrimaryFailed sync.Once
-	results := make(chan dialResult, 2)
+	defer cancelFallback()
+	fallbackTimer := time.NewTimer(fallbackDelay)
+	defer fallbackTimer.Stop()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		conn, err := dialSerialAddrs(primaryCtx, network, port, primaries, dialSingle)
-		if err != nil {
-			closePrimaryFailed.Do(func() { close(primaryFailed) })
-		}
-		results <- dialResult{conn: conn, err: err, primary: true}
-	}()
-	go func() {
-		defer wg.Done()
-		timer := time.NewTimer(fallbackDelay)
-		defer timer.Stop()
+	var primary, fallback dialResult
+	for {
 		select {
-		case <-timer.C:
-		case <-primaryFailed:
-		case <-fallbackCtx.Done():
-			results <- dialResult{err: fallbackCtx.Err(), primary: false}
-			return
-		}
-		if fallbackCtx.Err() != nil {
-			results <- dialResult{err: fallbackCtx.Err(), primary: false}
-			return
-		}
-		conn, err := dialSerialAddrs(fallbackCtx, network, port, fallbacks, dialSingle)
-		results <- dialResult{conn: conn, err: err, primary: false}
-	}()
-
-	var (
-		primaryErr  error
-		fallbackErr error
-		winner      net.Conn
-	)
-	for received := 0; received < 2; received++ {
-		res := <-results
-		if res.err == nil && winner == nil {
-			winner = res.conn
-			if res.primary {
-				cancelFallback()
-			} else {
-				cancelPrimary()
+		case <-ctx.Done():
+			if primary.done && primary.err != nil {
+				return nil, primary.err
 			}
-			break
-		}
-		if res.conn != nil {
-			_ = res.conn.Close()
-		}
-		if res.primary {
-			primaryErr = res.err
-		} else {
-			fallbackErr = res.err
-		}
-	}
+			return nil, ctx.Err()
 
-	cancelPrimary()
-	cancelFallback()
-	wg.Wait()
-	close(results)
-	for rem := range results {
-		if rem.conn != nil {
-			_ = rem.conn.Close()
+		case <-fallbackTimer.C:
+			go startRacer(fallbackCtx, false)
+
+		case res := <-results:
+			if res.err == nil {
+				return res.conn, nil
+			}
+			if res.primary {
+				primary = res
+			} else {
+				fallback = res
+			}
+			if primary.done && fallback.done {
+				return nil, primary.err
+			}
+			if res.primary && fallbackTimer.Stop() {
+				fallbackTimer.Reset(0)
+			}
 		}
 	}
-
-	if winner != nil {
-		return winner, nil
-	}
-	if primaryErr != nil {
-		return nil, primaryErr
-	}
-	return nil, fallbackErr
 }
 
 func newDirectRelayDialContext(opts relayDialOptions, airgapBlocked func() bool) func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -904,6 +910,9 @@ func newDirectRelayDialContext(opts relayDialOptions, airgapBlocked func() bool)
 			if airgapBlocked() {
 				_ = guarded.Close()
 				return nil, airgap.ErrBlocked
+			}
+			if opts.trackGuardedConn != nil {
+				opts.trackGuardedConn(guarded)
 			}
 			return guarded, nil
 		}
@@ -1005,6 +1014,9 @@ func newProxiedRelayDialer(
 		if airgapBlocked() {
 			_ = guarded.Close()
 			return nil, airgap.ErrBlocked
+		}
+		if opts.trackGuardedConn != nil {
+			opts.trackGuardedConn(guarded)
 		}
 		return guarded, nil
 	}
