@@ -706,6 +706,18 @@ func (b *OMLXBackend) SnapshotModelGuardOverride() *OMLXModelGuardOverride {
 	return cloneOMLXModelGuardOverride(b.activeModelGuardOverride)
 }
 
+// RestoreModelGuardOverride restores the active per-model memory/KV override
+// metadata without restarting the oMLX process (used when rolling back a
+// non-restarting preset load such as an equal-guard preset).
+func (b *OMLXBackend) RestoreModelGuardOverride(prev *OMLXModelGuardOverride) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.activeModelGuardOverride = cloneOMLXModelGuardOverride(prev)
+	b.mu.Unlock()
+}
+
 type omlxModelContextMeta struct {
 	nativeContextTokens uint64
 	memoryBytes         uint64

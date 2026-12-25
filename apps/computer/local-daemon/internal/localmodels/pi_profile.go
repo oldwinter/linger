@@ -1845,8 +1845,12 @@ func readPresetAppliedMaxTokens(piDir string) (map[string]presetAppliedMaxTokens
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("read preset max_tokens tracker %s: %w", path, err)
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) == 0 {
 		return nil, nil, false, fmt.Errorf("preset max_tokens tracker %s is empty or truncated", path)
+	}
+	if trimmed[0] != '{' {
+		return nil, nil, false, fmt.Errorf("preset max_tokens tracker %s must contain a JSON object", path)
 	}
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &rawMap); err != nil {
@@ -2179,10 +2183,14 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 	if err := writeStrictPiModelsDoc(modelsPath, doc); err != nil {
 		if appliedMaxTokensDirty {
 			trackerPath := filepath.Join(piDir, presetAppliedMaxTokensFileName)
+			var rbErr error
 			if hadPrevTracker {
-				_ = writePrivateRawBytes(trackerPath, prevTrackerRaw)
-			} else {
-				_ = os.Remove(trackerPath)
+				rbErr = writePrivateRawBytes(trackerPath, prevTrackerRaw)
+			} else if rmErr := os.Remove(trackerPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				rbErr = rmErr
+			}
+			if rbErr != nil {
+				return "", "", fmt.Errorf("%w (rollback preset max_tokens tracker failed: %w)", err, rbErr)
 			}
 		}
 		return "", "", err

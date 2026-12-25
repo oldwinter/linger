@@ -3285,3 +3285,1120 @@ func TestR3P1_1_DeletedStateDirRecycledInodeNeverHijacksNewStore(t *testing.T) {
 		t.Fatalf("expected newStore to persist to newDir, got ok=%v err=%v preset=%+v", ok, err, got)
 	}
 }
+
+func TestR4P1_1_PreRegisteredMissingCaseAliasesMergeAfterExternalDirCreation(t *testing.T) {
+	base := t.TempDir()
+	probeA := filepath.Join(base, "CaseProbe")
+	probeB := filepath.Join(base, "caseprobe")
+	if err := os.Mkdir(probeA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	infoA, errA := os.Stat(probeA)
+	infoB, errB := os.Stat(probeB)
+	if errA != nil || errB != nil || !os.SameFile(infoA, infoB) {
+		t.Skip("filesystem is case-sensitive; case-alias merge only applies to case-insensitive volumes")
+	}
+
+	upperDir := filepath.Join(base, "State")
+	lowerDir := filepath.Join(base, "state")
+
+	// Pre-register BOTH missing paths before any directory exists.
+	sUpper := NewModelPresetStore(upperDir, nil)
+	sLower := NewModelPresetStore(lowerDir, nil)
+
+	// External component creates the parent presets directory.
+	if err := os.MkdirAll(filepath.Dir(sUpper.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-fetching via both original paths must converge to one canonical store.
+	sUpperAfter := NewModelPresetStore(upperDir, nil)
+	sLowerAfter := NewModelPresetStore(lowerDir, nil)
+	if sUpperAfter != sLowerAfter {
+		t.Fatalf("case-insensitive alias stores failed to merge after external dir creation: %p vs %p", sUpperAfter, sLowerAfter)
+	}
+
+	// Verify immediate tx lock is shared across both original handles too.
+	releaseModel, err := sUpper.AcquireModelImmediateTx(context.Background(), "m-a")
+	if err != nil {
+		t.Fatalf("AcquireModelImmediateTx: %v", err)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	_, globalErr := sLower.AcquireGlobalImmediateTx(shortCtx)
+	cancel()
+	releaseModel()
+	if !errors.Is(globalErr, context.DeadlineExceeded) {
+		t.Fatalf("expected shared immediate tx lock across merged aliases, got %v", globalErr)
+	}
+
+	// Two independent HTTP handlers created from the two aliases must preserve
+	// all 20/20 concurrent PUTs without lost updates.
+	hUpper := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{StateDir: upperDir})
+	hLower := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{StateDir: lowerDir})
+	const total = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, total)
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := fmt.Sprintf("r4-alias-model-%02d:4bit", idx)
+			body := fmt.Sprintf(`{"model_id":%q,"engine":"llama.cpp","preset":{"max_tokens":%d}}`, id, 1000+idx)
+			req := httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			if idx%2 == 0 {
+				hUpper.ServeHTTP(rec, req)
+			} else {
+				hLower.ServeHTTP(rec, req)
+			}
+			if rec.Code != http.StatusOK {
+				errCh <- fmt.Errorf("idx=%d status=%d body=%s", idx, rec.Code, rec.Body.String())
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	doc, err := sUpperAfter.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(doc.Presets) != total {
+		t.Fatalf("lost writes across pre-registered case aliases: got %d/%d presets", len(doc.Presets), total)
+	}
+}
+
+func TestR4P1_2_ActiveRollbackSurvivesUnrelatedKeySeqPruning1025ItemsAndSingleKey(t *testing.T) {
+	caps := ResolveModelPresetCapabilities("llama.cpp", true, 24<<30, 65536, "batch:4bit")
+
+	// Part A: 1,025 items global clear + 1,025 unrelated Deletes causing pruning -> 100% restored.
+	t.Run("global_clear_1025_items_with_unrelated_pruning", func(t *testing.T) {
+		store := NewModelPresetStore(t.TempDir(), nil)
+		const total = 1025
+		doc := ModelPresetFile{
+			Version: ModelPresetsSchemaVersion,
+			Presets: make(map[string]ModelPreset, total),
+		}
+		for i := 0; i < total; i++ {
+			id := fmt.Sprintf("m-%04d", i)
+			doc.Presets[id] = ModelPreset{MaxTokens: presetUint64Ptr(uint64(1000 + i))}
+		}
+		store.mu.Lock()
+		if err := store.writeLocked(doc); err != nil {
+			store.mu.Unlock()
+			t.Fatal(err)
+		}
+		store.mu.Unlock()
+
+		cleared, rollback, finish, err := store.SnapshotAndClearWithTx("")
+		if err != nil {
+			t.Fatalf("SnapshotAndClearWithTx: %v", err)
+		}
+		defer finish()
+		if len(cleared) != total {
+			t.Fatalf("expected %d cleared IDs, got %d", total, len(cleared))
+		}
+
+		// Trigger heavy keySeq pruning with 1,025 completely unrelated Deletes.
+		for i := 0; i < total; i++ {
+			if _, delErr := store.Delete(fmt.Sprintf("unrelated-%04d", i)); delErr != nil {
+				t.Fatalf("unrelated Delete %d: %v", i, delErr)
+			}
+		}
+		store.mu.Lock()
+		keySeqLen := len(store.keySeq)
+		store.mu.Unlock()
+		if keySeqLen > defaultMaxModelPresetKeySeqCount {
+			t.Fatalf("expected keySeq bounded <= %d, got %d", defaultMaxModelPresetKeySeqCount, keySeqLen)
+		}
+
+		// Also insert one concurrent PUT on m-0000 and one concurrent DELETE on m-0001.
+		if _, _, err := store.Set("m-0000", ModelPreset{MaxTokens: presetUint64Ptr(9999)}, caps); err != nil {
+			t.Fatalf("concurrent Set m-0000: %v", err)
+		}
+		if _, err := store.Delete("m-0001"); err != nil {
+			t.Fatalf("concurrent Delete m-0001: %v", err)
+		}
+
+		if _, err := rollback(); err != nil {
+			t.Fatalf("rollback: %v", err)
+		}
+		after, err := store.List()
+		if err != nil {
+			t.Fatalf("List after rollback: %v", err)
+		}
+		// m-0000 keeps 9999, m-0001 stays deleted, all other 1,023 untouched items restored.
+		if len(after.Presets) != total-1 {
+			t.Fatalf("expected %d presets after rollback, got %d", total-1, len(after.Presets))
+		}
+		if got := after.Presets["m-0000"]; got.MaxTokens == nil || *got.MaxTokens != 9999 {
+			t.Fatalf("m-0000 newer PUT clobbered: %+v", got)
+		}
+		if _, exists := after.Presets["m-0001"]; exists {
+			t.Fatal("m-0001 newer DELETE resurrected")
+		}
+		for i := 2; i < total; i++ {
+			id := fmt.Sprintf("m-%04d", i)
+			got, ok := after.Presets[id]
+			if !ok || got.MaxTokens == nil || *got.MaxTokens != uint64(1000+i) {
+				t.Fatalf("untouched item %s lost after pruning: ok=%v got=%+v", id, ok, got)
+			}
+		}
+	})
+
+	// Part B & C: Single-key SetWithRollback (1111->2222) and DeleteWithRollback (1111->absent)
+	// survive 1,025 unrelated Deletes that prune keySeq.
+	t.Run("single_key_set_and_delete_rollback_survive_pruning", func(t *testing.T) {
+		store := NewModelPresetStore(t.TempDir(), nil)
+		const target = "target-single:4bit"
+		if _, _, err := store.Set(target, ModelPreset{MaxTokens: presetUint64Ptr(1111)}, caps); err != nil {
+			t.Fatal(err)
+		}
+		_, _, rbSet, err := store.SetWithRollback(target, ModelPreset{MaxTokens: presetUint64Ptr(2222)}, caps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 1025; i++ {
+			if _, err := store.Delete(fmt.Sprintf("unrelated-set-%04d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rbSet(); err != nil {
+			t.Fatalf("rbSet: %v", err)
+		}
+		got, ok, err := store.Get(target)
+		if err != nil || !ok || got.MaxTokens == nil || *got.MaxTokens != 1111 {
+			t.Fatalf("SetWithRollback failed to restore 1111 after pruning: ok=%v err=%v got=%+v", ok, err, got)
+		}
+
+		_, rbDel, err := store.DeleteWithRollback(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 1025; i++ {
+			if _, err := store.Delete(fmt.Sprintf("unrelated-del-%04d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rbDel(); err != nil {
+			t.Fatalf("rbDel: %v", err)
+		}
+		got, ok, err = store.Get(target)
+		if err != nil || !ok || got.MaxTokens == nil || *got.MaxTokens != 1111 {
+			t.Fatalf("DeleteWithRollback failed to restore 1111 after pruning: ok=%v err=%v got=%+v", ok, err, got)
+		}
+	})
+
+	// Part D: Evicted unclosed legacy rollback returns explicit error rather than nil.
+	t.Run("evicted_unclosed_rollback_returns_explicit_error", func(t *testing.T) {
+		store := NewModelPresetStore(t.TempDir(), nil)
+		_, _, firstRB, err := store.SetWithRollback("evict-0", ModelPreset{MaxTokens: presetUint64Ptr(1111)}, caps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= maxActivePresetRollbackTxs+5; i++ {
+			_, _, _, setErr := store.SetWithRollback(fmt.Sprintf("evict-%d", i), ModelPreset{MaxTokens: presetUint64Ptr(1200)}, caps)
+			if setErr != nil {
+				t.Fatal(setErr)
+			}
+		}
+		if rbErr := firstRB(); !errors.Is(rbErr, ErrModelPresetRollbackExpired) {
+			t.Fatalf("expected ErrModelPresetRollbackExpired for evicted rollback, got %v", rbErr)
+		}
+	})
+}
+
+func TestR4P1_3_SharedOMLXGuardSerializedAcrossModelsAndEqualGuardMetadataRestored(t *testing.T) {
+	stateDir := t.TempDir()
+	loadAEntered := make(chan struct{}, 4)
+	releaseLoadA := make(chan struct{})
+	var failLoadA atomic.Bool
+	failLoadA.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+					{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+				},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			if strings.Contains(r.URL.Path, "model-a-8b") {
+				select {
+				case loadAEntered <- struct{}{}:
+				default:
+				}
+				<-releaseLoadA
+				if failLoadA.Load() {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"error":"model-a load failed"}`))
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	snap := lib.Snapshot()
+	if snap == nil || len(snap.Models) != 2 {
+		t.Fatalf("expected 2 models, got %+v", snap)
+	}
+	var modelA, modelB string
+	for _, m := range snap.Models {
+		if strings.Contains(m.ID, "model-a") {
+			modelA = m.ID
+		} else {
+			modelB = m.ID
+		}
+	}
+
+	restartOpts := OMLXRestartTuningOptions{
+		ActiveRequests: func(context.Context) (int, error) { return 0, nil },
+		StopFn:         func(context.Context) error { return nil },
+		StartFn:        func(context.Context, OMLXConfig, map[string]string) error { return nil },
+		HealthFn:       func(context.Context) bool { return true },
+	}
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+		StateDir:           stateDir,
+		Library:            lib,
+		OMLXRestartOptions: restartOpts,
+	})
+
+	// Part A: Start A immediate PUT 18 GB (blocked in /load), then start B immediate PUT 9 GB.
+	// Single-writer immediate tx serializes B behind A so A's failure rolls back to 15 GB
+	// BEFORE B runs and applies 9 GB cleanly.
+	recACh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelA+`","apply_now":true,"preset":{"memory_guard_gb":18}}`),
+		))
+		recACh <- rec
+	}()
+	select {
+	case <-loadAEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for model A to reach /load")
+	}
+
+	recBCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelB+`","apply_now":true,"preset":{"memory_guard_gb":9}}`),
+		))
+		recBCh <- rec
+	}()
+
+	// Verify B does NOT bypass A while A holds the immediate tx lock.
+	select {
+	case recB := <-recBCh:
+		t.Fatalf("model B immediate PUT bypassed in-flight model A tx: status=%d body=%s", recB.Code, recB.Body.String())
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(releaseLoadA)
+	recA := <-recACh
+	if recA.Code != http.StatusInternalServerError {
+		t.Fatalf("expected model A PUT 500, got %d %s", recA.Code, recA.Body.String())
+	}
+	recB := <-recBCh
+	if recB.Code != http.StatusOK {
+		t.Fatalf("expected model B PUT 200 after model A rolled back, got %d %s", recB.Code, recB.Body.String())
+	}
+	if got := backend.CurrentRestartTuning().MemoryGuardGB; got != 9 {
+		t.Fatalf("shared oMLX MemoryGuardGB clobbered by failed model A: got %d, want 9", got)
+	}
+	if _, existsA, err := lib.PresetStore().Get(modelA); err != nil || existsA {
+		t.Fatalf("expected failed model A disk preset absent, exists=%v err=%v", existsA, err)
+	}
+	if gotB, existsB, err := lib.PresetStore().Get(modelB); err != nil || !existsB || gotB.MemoryGuardGB == nil || *gotB.MemoryGuardGB != 9 {
+		t.Fatalf("expected model B preset 9 GB, exists=%v err=%v got=%+v", existsB, err, gotB)
+	}
+
+	// Part B (TestMoreEqualGuard): Putting an equal guard (currently 9 GB with override=9 ->
+	// first clear B back to baseline 15 GB / nil override, then fail immediate PUT with 15 GB)
+	// MUST restore activeModelGuardOverride to nil even though no restart occurred.
+	recDelB := httptest.NewRecorder()
+	handler.ServeHTTP(recDelB, httptest.NewRequest(
+		http.MethodDelete,
+		"/v1/local-models/presets?model_id="+modelB+"&apply_now=true",
+		nil,
+	))
+	if recDelB.Code != http.StatusOK {
+		t.Fatalf("DELETE model B failed: %d %s", recDelB.Code, recDelB.Body.String())
+	}
+	if ov := backend.SnapshotModelGuardOverride(); ov != nil {
+		t.Fatalf("expected nil override after clearing B, got %+v", ov)
+	}
+
+	recEqual := httptest.NewRecorder()
+	handler.ServeHTTP(recEqual, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelA+`","apply_now":true,"preset":{"memory_guard_gb":15}}`),
+	))
+	if recEqual.Code != http.StatusInternalServerError {
+		t.Fatalf("expected equal-guard PUT 500, got %d %s", recEqual.Code, recEqual.Body.String())
+	}
+	if ov := backend.SnapshotModelGuardOverride(); ov != nil {
+		t.Fatalf("expected nil activeModelGuardOverride after failed equal-guard PUT, got %+v", ov)
+	}
+}
+
+func TestR4P1_6_HealthCheckFailedLegacyReloadNotSelfCancelledAfterPreUnload(t *testing.T) {
+	fake := newFakeTool(t)
+	modelID := "qwen3-4b:Q4_K_M"
+	fake.write("status.json", status(failedRow(modelID, "HEALTH_CHECK_FAILED", "engine exited unexpectedly")))
+	fake.script("unload", fakeScript{
+		Lines:       []fakeLine{{Line: resultLine(modelID)}},
+		StatusAfter: statusJSON(model(modelID, "idle")),
+	})
+	fake.script("load", fakeScript{
+		Lines:       []fakeLine{{Line: resultLine(modelID)}},
+		StatusAfter: statusJSON(model(modelID, "loaded")),
+	})
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := lib.ReloadAndWaitLoaded(ctx, modelID, 8*time.Second); err != nil {
+		t.Fatalf("HEALTH_CHECK_FAILED reload failed (caller ctx.Err=%v): %v", ctx.Err(), err)
+	}
+	if unloads := callsWithPrefix(fake, "unload "); len(unloads) != 1 {
+		t.Fatalf("expected 1 pre-cleanup unload, got %d (%v)", len(unloads), unloads)
+	}
+	if loads := callsWithPrefix(fake, "load "); len(loads) != 1 {
+		t.Fatalf("expected 1 load after pre-cleanup unload, got %d (%v)", len(loads), loads)
+	}
+	if row := modelState(*lib.Snapshot(), modelID); row == nil || row.State != "loaded" {
+		t.Fatalf("expected final loaded state for %s, got %+v", modelID, row)
+	}
+}
+
+func TestR4P1_7_FirstImmediatePutFailurePreservesExplicitNilFreezeAgainstConcurrentDeferredPut(t *testing.T) {
+	stateDir := t.TempDir()
+	loadEntered := make(chan struct{}, 2)
+	releaseLoad := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-8b-4bit"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"id":             "qwen3-8b-4bit",
+					"loaded":         true,
+					"context_length": 32768,
+				}},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			select {
+			case loadEntered <- struct{}{}:
+			default:
+			}
+			<-releaseLoad
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"first immediate put load failed"}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	modelID := lib.Snapshot().Models[0].ID
+	readPiMaxTokens := func() uint64 {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(ManagedPiDir(stateDir), "models.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Providers map[string]struct {
+				Models []struct {
+					MaxTokens uint64 `json:"maxTokens"`
+				} `json:"models"`
+			} `json:"providers"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range doc.Providers {
+			if len(p.Models) > 0 {
+				return p.Models[0].MaxTokens
+			}
+		}
+		t.Fatal("missing Pi model entry")
+		return 0
+	}
+	initMax := readPiMaxTokens()
+
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+		StateDir: stateDir,
+		Library:  lib,
+	})
+
+	// 1. Start first immediate PUT 2222 and block inside /load.
+	rec1Ch := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelID+`","apply_now":true,"preset":{"max_tokens":2222}}`),
+		))
+		rec1Ch <- rec
+	}()
+	select {
+	case <-loadEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for immediate PUT to reach /load")
+	}
+
+	// 2. While blocked, deferred PUT 3333 succeeds.
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelID+`","apply_now":false,"preset":{"max_tokens":3333}}`),
+	))
+	if rec2.Code != http.StatusOK {
+		close(releaseLoad)
+		t.Fatalf("deferred PUT 3333 failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. Let first immediate PUT fail.
+	close(releaseLoad)
+	rec1 := <-rec1Ch
+	if rec1.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for failed first immediate PUT, got %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	// Disk MUST retain 3333 for next load.
+	saved, ok, err := lib.PresetStore().Get(modelID)
+	if err != nil || !ok || saved.MaxTokens == nil || *saved.MaxTokens != 3333 {
+		t.Fatalf("expected disk preset 3333 preserved, ok=%v err=%v saved=%+v", ok, err, saved)
+	}
+	// Active runtime MUST remain clean defaults (NOT 3333).
+	if rt, hasRT := lib.PresetForRuntimeModel(modelID); hasRT {
+		t.Fatalf("deferred preset 3333 leaked into active runtime after failed first immediate PUT: %+v", rt)
+	}
+	if got := readPiMaxTokens(); got != initMax {
+		t.Fatalf("Pi models.json leaked after rollback: got %d, want %d", got, initMax)
+	}
+	// Ordinary Refresh MUST NOT leak 3333 into Pi or active runtime either.
+	lib.Refresh(context.Background())
+	if rt, hasRT := lib.PresetForRuntimeModel(modelID); hasRT {
+		t.Fatalf("deferred preset 3333 leaked into runtime after Refresh: %+v", rt)
+	}
+	if got := readPiMaxTokens(); got != initMax {
+		t.Fatalf("Pi models.json leaked 3333 after ordinary Refresh: got %d, want %d", got, initMax)
+	}
+}
+
+func TestR4P2_1_QueuedImmediatePutAppliesImmutableCandidateDespiteLaterDeferredWrite(t *testing.T) {
+	stateDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-8b-4bit"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"id":             "qwen3-8b-4bit",
+					"loaded":         true,
+					"context_length": 32768,
+				}},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	modelID := lib.Snapshot().Models[0].ID
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+		StateDir: stateDir,
+		Library:  lib,
+	})
+
+	// Hold the model load reservation externally so the immediate PUT queues behind it.
+	lib.mu.Lock()
+	heldRes, ok := lib.tryAcquireLoadReservationLocked(modelID, "manual")
+	lib.mu.Unlock()
+	if !ok || heldRes == nil {
+		t.Fatal("failed to acquire initial load reservation")
+	}
+
+	rec1Ch := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelID+`","apply_now":true,"preset":{"max_tokens":2222}}`),
+		))
+		rec1Ch <- rec
+	}()
+
+	// Wait until immediate PUT 2222 has allocated its generation and queued.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		lib.mu.Lock()
+		gen := lib.activePresetGen[modelID]
+		lib.mu.Unlock()
+		if gen > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			lib.releaseLoadReservation(heldRes)
+			t.Fatal("timed out waiting for immediate PUT 2222 to queue")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Deferred PUT 3333 runs while 2222 is queued.
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelID+`","apply_now":false,"preset":{"max_tokens":3333}}`),
+	))
+	if rec2.Code != http.StatusOK {
+		lib.releaseLoadReservation(heldRes)
+		t.Fatalf("deferred PUT 3333 failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Release reservation so immediate PUT 2222 executes its load.
+	lib.releaseLoadReservation(heldRes)
+	rec1 := <-rec1Ch
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("immediate PUT 2222 failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var env1 struct {
+		OK   bool                    `json:"ok"`
+		Data ModelPresetSaveResponse `json:"data"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &env1); err != nil || !env1.OK {
+		t.Fatalf("decode rec1: %v", err)
+	}
+	if env1.Data.AppliedMode != "reloaded" || env1.Data.Effective.MaxTokens == nil || *env1.Data.Effective.MaxTokens != 2222 {
+		t.Fatalf("unexpected immediate PUT 2222 response: %+v", env1.Data)
+	}
+
+	// Active runtime AND Pi models.json MUST reflect 2222 (the candidate applied by rec1),
+	// while disk retains 3333 for the NEXT load!
+	rt, hasRT := lib.PresetForRuntimeModel(modelID)
+	if !hasRT || rt.MaxTokens == nil || *rt.MaxTokens != 2222 {
+		t.Fatalf("active runtime mismatched immediate PUT response: hasRT=%v rt=%+v (want 2222)", hasRT, rt)
+	}
+	rawPi, err := os.ReadFile(filepath.Join(ManagedPiDir(stateDir), "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var piDoc struct {
+		Providers map[string]struct {
+			Models []struct {
+				MaxTokens uint64 `json:"maxTokens"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(rawPi, &piDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range piDoc.Providers {
+		for _, m := range p.Models {
+			if m.MaxTokens != 2222 {
+				t.Fatalf("Pi models.json mismatched immediate PUT response: got %d, want 2222", m.MaxTokens)
+			}
+		}
+	}
+	saved, ok, err := lib.PresetStore().Get(modelID)
+	if err != nil || !ok || saved.MaxTokens == nil || *saved.MaxTokens != 3333 {
+		t.Fatalf("expected disk to retain deferred 3333 for next load, ok=%v err=%v saved=%+v", ok, err, saved)
+	}
+}
+
+func TestR4P2_4_DuplicateModelIDAcrossBackendsFailsClosedRegardlessOfOrder(t *testing.T) {
+	runCase := func(t *testing.T, managedFirst bool) {
+		stateDir := t.TempDir()
+		newMockServer := func() *httptest.Server {
+			return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"data":[{"id":"same-model"}]}`))
+				case "/admin/api/models":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"models": []map[string]any{{
+							"id":             "same-model",
+							"loaded":         true,
+							"context_length": 32768,
+						}},
+					})
+				default:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{}`))
+				}
+			}))
+		}
+		srvManaged := newMockServer()
+		defer srvManaged.Close()
+		srvExternal := newMockServer()
+		defer srvExternal.Close()
+
+		managedBackend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:            "/usr/local/bin/omlx",
+			BaseURL:               srvManaged.URL,
+			TotalMemoryBytes:      24 << 30,
+			MemoryGuardGB:         15,
+			HotCacheMaxSize:       "1GB",
+			PagedSSDCacheMaxSize:  "32GB",
+			MaxConcurrentRequests: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		externalBackend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srvExternal.URL,
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		backends := []LocalModelBackend{managedBackend, externalBackend}
+		if !managedFirst {
+			backends = []LocalModelBackend{externalBackend, managedBackend}
+		}
+
+		lib := New(Options{
+			StateDirectory:    stateDir,
+			Backends:          backends,
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		snap := lib.Snapshot()
+		if snap == nil || len(snap.Models) != 1 {
+			t.Fatalf("expected 1 merged row for same-model, got %+v", snap)
+		}
+		modelID := snap.Models[0].ID
+		if !lib.IsAmbiguousModelID(modelID) {
+			t.Fatalf("expected IsAmbiguousModelID(%q)=true (managedFirst=%v)", modelID, managedFirst)
+		}
+
+		handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+			StateDir: stateDir,
+			Library:  lib,
+		})
+		recPut := httptest.NewRecorder()
+		handler.ServeHTTP(recPut, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelID+`","preset":{"context_length":8192,"max_tokens":1234}}`),
+		))
+		if recPut.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for ambiguous PUT (managedFirst=%v), got %d %s", managedFirst, recPut.Code, recPut.Body.String())
+		}
+		recDel := httptest.NewRecorder()
+		handler.ServeHTTP(recDel, httptest.NewRequest(
+			http.MethodDelete,
+			"/v1/local-models/presets?model_id="+modelID,
+			nil,
+		))
+		if recDel.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for ambiguous DELETE (managedFirst=%v), got %d %s", managedFirst, recDel.Code, recDel.Body.String())
+		}
+		recGet := httptest.NewRecorder()
+		handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/v1/local-models/presets?model_id="+modelID, nil))
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("GET ambiguous model failed: %d %s", recGet.Code, recGet.Body.String())
+		}
+		var env struct {
+			OK   bool            `json:"ok"`
+			Data ModelPresetView `json:"data"`
+		}
+		if err := json.Unmarshal(recGet.Body.Bytes(), &env); err != nil || !env.OK {
+			t.Fatalf("decode GET: %v", err)
+		}
+		if env.Data.Capabilities.Managed || !env.Data.Capabilities.ReadOnly {
+			t.Fatalf("ambiguous model must be read-only regardless of order (managedFirst=%v): %+v", managedFirst, env.Data.Capabilities)
+		}
+
+		// Even if a disk preset exists, SyncLocalPiProfile MUST NOT apply it to an ambiguous ID.
+		store := lib.PresetStore()
+		store.mu.Lock()
+		if err := store.writeLocked(ModelPresetFile{
+			Version: ModelPresetsSchemaVersion,
+			Presets: map[string]ModelPreset{
+				modelID: {ContextLength: presetUint64Ptr(8192), MaxTokens: presetUint64Ptr(1234)},
+			},
+		}); err != nil {
+			store.mu.Unlock()
+			t.Fatal(err)
+		}
+		store.mu.Unlock()
+		if _, _, err := SyncLocalPiProfile(stateDir, lib.Specs(), ""); err != nil {
+			t.Fatalf("SyncLocalPiProfile: %v", err)
+		}
+		rawPi, err := os.ReadFile(filepath.Join(ManagedPiDir(stateDir), "models.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var piDoc struct {
+			Providers map[string]struct {
+				Models []struct {
+					ContextWindow uint64 `json:"contextWindow"`
+					MaxTokens     uint64 `json:"maxTokens"`
+				} `json:"models"`
+			} `json:"providers"`
+		}
+		if err := json.Unmarshal(rawPi, &piDoc); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range piDoc.Providers {
+			for _, m := range p.Models {
+				if m.ContextWindow == 8192 || m.MaxTokens == 1234 {
+					t.Fatalf("ambiguous model Pi entry modified by preset (managedFirst=%v): %+v", managedFirst, m)
+				}
+			}
+		}
+	}
+
+	t.Run("managed_first", func(t *testing.T) { runCase(t, true) })
+	t.Run("external_first", func(t *testing.T) { runCase(t, false) })
+}
+
+func TestR4P2_5_TopLevelNullOrNonObjectPresetsFileFailsClosedBeforeLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "null_literal", payload: "null\n"},
+		{name: "array_root", payload: "[]\n"},
+		{name: "scalar_root", payload: `"invalid"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeTool(t)
+			modelID := "qwen3-4b:Q4_K_M"
+			fake.write("status.json", status(model(modelID, "loaded")))
+			fake.script("unload", fakeScript{
+				Lines:       []fakeLine{{Line: resultLine(modelID)}},
+				StatusAfter: statusJSON(model(modelID, "idle")),
+			})
+			fake.script("load", fakeScript{
+				Lines:       []fakeLine{{Line: resultLine(modelID)}},
+				StatusAfter: statusJSON(model(modelID, "loaded")),
+			})
+			lib := New(Options{
+				Tool:              &fake.tool,
+				Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+				JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+				ProgressInterval:  20 * time.Millisecond,
+				IdleSweepInterval: time.Hour,
+			})
+			t.Cleanup(lib.Close)
+			lib.Refresh(context.Background())
+
+			presetPath := ModelPresetsFilePath(fake.tool.StateDirectory)
+			if err := os.MkdirAll(filepath.Dir(presetPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(presetPath, []byte(tc.payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := lib.ReloadAndWaitLoaded(context.Background(), modelID, 5*time.Second); err == nil {
+				t.Fatalf("ReloadAndWaitLoaded must reject %s presets file", tc.name)
+			}
+			refusal, answered := lib.Act(context.Background(), Action{Name: ActionLoad, Model: modelID}, time.Now().Add(5*time.Second))
+			if !answered || refusal == nil {
+				t.Fatalf("Act(ActionLoad) must refuse %s presets file, got refusal=%+v answered=%v", tc.name, refusal, answered)
+			}
+			if loads := callsWithPrefix(fake, "load "); len(loads) != 0 {
+				t.Fatalf("spawned %d load children despite %s presets file", len(loads), tc.name)
+			}
+			if unloads := callsWithPrefix(fake, "unload "); len(unloads) != 0 {
+				t.Fatalf("spawned %d unload children despite %s presets file", len(unloads), tc.name)
+			}
+		})
+	}
+
+	// Historical valid empty JSON object `{}` remains accepted.
+	t.Run("valid_empty_object_accepted", func(t *testing.T) {
+		stateDir := t.TempDir()
+		presetPath := ModelPresetsFilePath(stateDir)
+		if err := os.MkdirAll(filepath.Dir(presetPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(presetPath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		doc, err := NewModelPresetStore(stateDir, nil).List()
+		if err != nil {
+			t.Fatalf("expected valid empty object accepted, got %v", err)
+		}
+		if len(doc.Presets) != 0 {
+			t.Fatalf("expected 0 presets, got %d", len(doc.Presets))
+		}
+	})
+
+	// Pi tracker top-level `null` must also fail closed.
+	t.Run("pi_tracker_null_rejected", func(t *testing.T) {
+		piDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(piDir, presetAppliedMaxTokensFileName), []byte("null\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := readPresetAppliedMaxTokens(piDir); err == nil {
+			t.Fatal("expected top-level null Pi tracker file to fail closed")
+		}
+	})
+}
+
+func TestR4P2_6_OMLXRollbackStopErrorIsPreservedAndNotClaimedRestored(t *testing.T) {
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               "http://127.0.0.1:18000",
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stopCalls, startCalls atomic.Int32
+	newGuard := 18
+	tuningErr := backend.ApplyRuntimeRestartTuning(
+		context.Background(),
+		nil,
+		OMLXRestartTuningPatch{MemoryGuardGB: &newGuard},
+		OMLXRestartTuningOptions{
+			ActiveRequests: func(context.Context) (int, error) { return 0, nil },
+			StopFn: func(context.Context) error {
+				if stopCalls.Add(1) == 2 {
+					return errors.New("rb-stop-refused")
+				}
+				return nil
+			},
+			StartFn: func(context.Context, OMLXConfig, map[string]string) error {
+				if startCalls.Add(1) == 1 {
+					return errors.New("apply-start-refused")
+				}
+				return nil
+			},
+			HealthFn: func(context.Context) bool { return true },
+		},
+	)
+	if tuningErr == nil {
+		t.Fatal("expected error from failed ApplyRuntimeRestartTuning")
+	}
+	msg := tuningErr.Error()
+	if !strings.Contains(msg, "apply-start-refused") {
+		t.Fatalf("missing primary start error in %q", msg)
+	}
+	if !strings.Contains(msg, "rb-stop-refused") {
+		t.Fatalf("rollback stop error was silently dropped: %q", msg)
+	}
+	if strings.Contains(msg, "restored previous config") {
+		t.Fatalf("must not claim restored previous config when rollback stop failed: %q", msg)
+	}
+	if stopCalls.Load() != 2 || startCalls.Load() != 2 {
+		t.Fatalf("expected 2 stop and 2 start calls, got stop=%d start=%d", stopCalls.Load(), startCalls.Load())
+	}
+}
+
+type failingIdleLoadBackend struct {
+	ids   []string
+	loads atomic.Int32
+}
+
+func (b *failingIdleLoadBackend) Name() string                                  { return "omlx" }
+func (b *failingIdleLoadBackend) Healthy(context.Context) bool                  { return true }
+func (b *failingIdleLoadBackend) SupportsNativeJSONSchema(wire.LocalModel) bool { return true }
+func (b *failingIdleLoadBackend) Close(context.Context) error                   { return nil }
+
+func (b *failingIdleLoadBackend) Snapshot(_ context.Context, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
+	models := make([]wire.LocalModel, 0, len(b.ids))
+	for _, id := range b.ids {
+		models = append(models, wire.LocalModel{
+			ID:     id,
+			Engine: EngineOMLX,
+			State:  "idle",
+		})
+	}
+	return wire.LocalModelsSnapshot{
+		Available:  true,
+		ObservedAt: now.UTC().Format(time.RFC3339Nano),
+		Models:     models,
+	}, nil, nil
+}
+
+func (b *failingIdleLoadBackend) HandlesModel(row wire.LocalModel) bool {
+	return slices.Contains(b.ids, row.ID)
+}
+
+func (b *failingIdleLoadBackend) LoadModel(_ context.Context, _ string) error {
+	b.loads.Add(1)
+	return errors.New("simulated idle load failure")
+}
+
+func TestR4P3_1_FailedIdleBackendLoadsReleaseActivePresetGen(t *testing.T) {
+	const total = 128
+	ids := make([]string, total)
+	for i := 0; i < total; i++ {
+		ids[i] = fmt.Sprintf("idle-fail-%03d:4bit", i)
+	}
+	backend := &failingIdleLoadBackend{ids: ids}
+	lib := New(Options{
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	for _, id := range ids {
+		refusal, answered := lib.Act(context.Background(), Action{Name: ActionLoad, Model: id}, time.Now().Add(5*time.Second))
+		if !answered || refusal == nil {
+			t.Fatalf("expected failed Act(ActionLoad) for %s, got refusal=%+v answered=%v", id, refusal, answered)
+		}
+	}
+
+	// Wait until all load reservations settle.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		lib.mu.Lock()
+		resCount := len(lib.loadReservations)
+		lib.mu.Unlock()
+		if resCount == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for loadReservations to drain: %d remaining", resCount)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	lib.Refresh(context.Background())
+
+	lib.mu.Lock()
+	resCount := len(lib.loadReservations)
+	frozenCount := len(lib.activeLoadedPresets)
+	genCount := len(lib.activePresetGen)
+	lib.mu.Unlock()
+	if backend.loads.Load() != total {
+		t.Fatalf("expected %d load calls, got %d", total, backend.loads.Load())
+	}
+	if resCount != 0 || frozenCount != 0 || genCount != 0 {
+		t.Fatalf("failed idle loads leaked preset generation state: reservations=%d frozen=%d activePresetGen=%d", resCount, frozenCount, genCount)
+	}
+}

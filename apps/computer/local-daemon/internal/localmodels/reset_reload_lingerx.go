@@ -24,6 +24,18 @@ import (
 // different model fails closed even if status.json still reports a stale
 // "loaded" row.
 func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeout time.Duration) error {
+	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, nil, false)
+}
+
+// ReloadAndWaitLoadedWithPreset behaves like ReloadAndWaitLoaded but binds an
+// immutable candidate preset (or nil for clean defaults) directly to this
+// reload attempt instead of re-reading disk after waiting on any prior load
+// reservation.
+func (l *Library) ReloadAndWaitLoadedWithPreset(ctx context.Context, modelID string, timeout time.Duration, preset *ModelPreset) error {
+	return l.reloadAndWaitLoadedInternal(ctx, modelID, timeout, cloneModelPresetPtr(preset), true)
+}
+
+func (l *Library) reloadAndWaitLoadedInternal(ctx context.Context, modelID string, timeout time.Duration, explicitPreset *ModelPreset, useExplicitPreset bool) error {
 	if l == nil {
 		return &LocalModelLoadError{Code: CodeLoadFailed, ModelID: strings.TrimSpace(modelID)}
 	}
@@ -57,12 +69,12 @@ func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeo
 	// runBackendLoadAction and only answer nil after LoadModel returns nil and
 	// Refresh completes.
 	if backend, engine := l.backendForModelLoad(id); backend != nil {
-		return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout)
+		return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset)
 	}
 	if !known && l.hasLoadableBackend() {
 		l.Refresh(budget)
 		if backend, engine := l.backendForModelLoad(id); backend != nil {
-			return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout)
+			return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout, explicitPreset, useExplicitPreset)
 		}
 	}
 
@@ -70,7 +82,7 @@ func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeo
 	if tool == nil || !tool.installed() {
 		return &LocalModelLoadError{Code: CodeToolNotInstalled, ModelID: id}
 	}
-	return l.runSupervisedReload(ctx, budget, id, since)
+	return l.runSupervisedReload(ctx, budget, id, since, explicitPreset, useExplicitPreset)
 }
 
 func (l *Library) reloadViaManagedBackend(
@@ -80,6 +92,8 @@ func (l *Library) reloadViaManagedBackend(
 	engine string,
 	since uint64,
 	timeout time.Duration,
+	explicitPreset *ModelPreset,
+	useExplicitPreset bool,
 ) error {
 	reloadCtx, reloadCancel := context.WithCancel(budget)
 	defer reloadCancel()
@@ -91,9 +105,11 @@ func (l *Library) reloadViaManagedBackend(
 		engine,
 		time.Now().Add(timeout),
 		backendLoadOptions{
-			attemptCtx:   reloadCtx,
-			presetGen:    presetGen,
-			usePresetGen: true,
+			attemptCtx:        reloadCtx,
+			presetGen:         presetGen,
+			usePresetGen:      true,
+			explicitPreset:    cloneModelPresetPtr(explicitPreset),
+			useExplicitPreset: useExplicitPreset,
 		},
 	)
 	if !answered {
@@ -128,7 +144,7 @@ func (l *Library) reloadRefusalError(id string, refusal *wire.LocalModelActionRe
 	return &LocalModelLoadError{Code: code, ModelID: id}
 }
 
-func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, since uint64) error {
+func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, since uint64, explicitPreset *ModelPreset, useExplicitPreset bool) error {
 	defer l.beginUserPrefetchPreemption()()
 
 	launchCtx, gen, refusal := l.enterPreLaunch()
@@ -233,12 +249,20 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 
 		// Strictly parse and validate presets BEFORE unloading any running
 		// model or spawning a localmodels load child so a 0-byte or corrupt
-		// presets file fails closed with zero child spawns.
-		validatedPreset, presetErr := l.validateAndResolvePresetForToolLoad(id)
-		if presetErr != nil {
-			slog.Warn("local_models.preset_pre_load_apply_failed", "model", id, "error", redact.Text(presetErr.Error()))
-			finish(fmt.Errorf("validate preset for %s: %w", id, presetErr))
-			return
+		// presets file fails closed with zero child spawns. When the caller
+		// bound an immutable explicit candidate preset, keep that candidate
+		// instead of re-reading later deferred disk writes.
+		var validatedPreset *ModelPreset
+		if useExplicitPreset {
+			validatedPreset = cloneModelPresetPtr(explicitPreset)
+		} else {
+			var presetErr error
+			validatedPreset, presetErr = l.validateAndResolvePresetForToolLoad(id)
+			if presetErr != nil {
+				slog.Warn("local_models.preset_pre_load_apply_failed", "model", id, "error", redact.Text(presetErr.Error()))
+				finish(fmt.Errorf("validate preset for %s: %w", id, presetErr))
+				return
+			}
 		}
 
 		refreshOnRefusal := false
@@ -286,7 +310,11 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 				finish(l.reloadRefusalError(id, unloadRefusal))
 				return
 			}
-			l.finalizeUnloadedModels(map[string]struct{}{action.Model: {}})
+			// Clear the prior loaded session without deleting this reload
+			// attempt's own presetGen token so internal health-failure pre-unload
+			// cleanup never self-cancels the reload while still honoring
+			// external cancellation, explicit unload, and StopAll.
+			l.finalizeUnloadedModelsForReload(action.Model, presetGen)
 			if releaseReset != nil {
 				resetReleased = true
 				releaseReset()

@@ -1,0 +1,1164 @@
+package localmodels
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+)
+
+// ModelPresetsHTTPOptions configures the /v1/local-models/presets control
+// socket handler.
+type ModelPresetsHTTPOptions struct {
+	StateDir        string
+	Library         *Library
+	BaseEnv         map[string]string
+	OnResetDefaults func(ctx context.Context, modelID string) (ResetDefaultsResponse, error)
+	Now             func() time.Time
+	// StandaloneManagedOMLX is used only in tests without a Library to declare
+	// that an oMLX engine hint represents a managed backend. Production callers
+	// always wire Library and derive ownership from Library.OMLXBackend().
+	StandaloneManagedOMLX bool
+	// OMLXRestartOptions allows tests to inject deterministic drain/stop/start
+	// hooks into immediate-apply and single-model reset flows.
+	OMLXRestartOptions OMLXRestartTuningOptions
+}
+
+type putModelPresetRequest struct {
+	ModelID  string       `json:"model_id"`
+	Engine   string       `json:"engine,omitempty"`
+	ApplyNow bool         `json:"apply_now,omitempty"`
+	Preset   *ModelPreset `json:"preset"`
+	// Flat aliases accepted alongside nested preset for ergonomic callers.
+	ContextLength        *uint64  `json:"context_length,omitempty"`
+	Temperature          *float64 `json:"temperature,omitempty"`
+	MaxTokens            *uint64  `json:"max_tokens,omitempty"`
+	MemoryGuardGB        *int     `json:"memory_guard_gb,omitempty"`
+	HotCacheMaxSize      string   `json:"hot_cache_max_size,omitempty"`
+	HotCacheMaxMB        *int     `json:"hot_cache_max_mb,omitempty"`
+	PagedSSDCacheMaxSize string   `json:"paged_ssd_cache_max_size,omitempty"`
+	PagedSSDCacheMaxGB   *int     `json:"paged_ssd_cache_max_gb,omitempty"`
+}
+
+// NewModelPresetsHTTPHandler creates the HTTP handler for
+// GET/PUT/DELETE /v1/local-models/presets on the owner-only control socket.
+func NewModelPresetsHTTPHandler(opts ModelPresetsHTTPOptions) http.Handler {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var sharedStore *ModelPresetStore
+	if strings.TrimSpace(opts.StateDir) != "" {
+		sharedStore = NewModelPresetStore(opts.StateDir, nowFn)
+	}
+	resolveStore := func() *ModelPresetStore {
+		if sharedStore != nil {
+			return sharedStore
+		}
+		if opts.Library != nil {
+			return opts.Library.PresetStore()
+		}
+		return nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/local-models/presets" {
+			writeLocalModelsControlError(w, http.StatusNotFound, "not_found", "Unknown local-models control endpoint.")
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			handleGetModelPresets(w, r, opts, resolveStore())
+		case http.MethodPut:
+			handlePutModelPreset(w, r, opts, resolveStore())
+		case http.MethodDelete:
+			handleDeleteModelPreset(w, r, opts, resolveStore())
+		default:
+			writeLocalModelsControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET, PUT, and DELETE are allowed for model presets.")
+		}
+	})
+}
+
+// resolveModelPresetContext derives authoritative engine ownership and native
+// model bounds from the daemon's real Library/OMLXBackend state. Client-supplied
+// managed flags and engine hints are NEVER trusted to authorize mutations when
+// a Library is configured, and ambiguous multi-producer model IDs always fail
+// closed as read-only regardless of backend registration order.
+func resolveModelPresetContext(
+	opts ModelPresetsHTTPOptions,
+	modelID string,
+	engineHint string,
+) (row *wire.LocalModel, totalMemBytes uint64, caps ModelPresetCapabilities, defaults ModelPreset) {
+	var (
+		resolvedEngine  string
+		resolvedManaged bool
+		modelContext    uint64
+		omlx            *OMLXBackend
+		ambiguous       bool
+	)
+	if opts.Library != nil {
+		ambiguous = opts.Library.IsAmbiguousModelID(modelID)
+		if snap := opts.Library.Snapshot(); snap != nil {
+			if snap.Host != nil && snap.Host.RamTotalBytes > 0 {
+				totalMemBytes = snap.Host.RamTotalBytes
+			}
+			for i := range snap.Models {
+				if snap.Models[i].ID == modelID {
+					copied := snap.Models[i]
+					row = &copied
+					break
+				}
+			}
+		}
+		if !ambiguous {
+			omlx = opts.Library.omlxBackendForModel(modelID, row)
+		}
+		if omlx != nil && omlx.Config().TotalMemoryBytes > 0 {
+			totalMemBytes = omlx.Config().TotalMemoryBytes
+		}
+		if totalMemBytes == 0 {
+			for _, candidate := range opts.Library.OMLXBackends() {
+				if candidate != nil && candidate.Config().TotalMemoryBytes > 0 {
+					totalMemBytes = candidate.Config().TotalMemoryBytes
+					break
+				}
+			}
+		}
+	}
+	if row != nil {
+		if row.ContextTokens > 0 {
+			modelContext = row.ContextTokens
+		}
+		if ambiguous {
+			resolvedEngine = NormalizePresetEngine(row.Engine)
+			resolvedManaged = false
+		} else {
+			var producer LocalModelBackend
+			if opts.Library != nil {
+				producer = opts.Library.backendProducerForModel(modelID)
+			}
+			switch {
+			case producer != nil:
+				if prodOMLX, ok := producer.(*OMLXBackend); ok {
+					omlx = prodOMLX
+					resolvedEngine = EngineOMLX
+					resolvedManaged = prodOMLX.IsManaged()
+					if nativeCtx := prodOMLX.NativeContextTokens(modelID); nativeCtx > 0 {
+						modelContext = nativeCtx
+					}
+				} else {
+					resolvedEngine = NormalizePresetEngine(row.Engine)
+					if resolvedEngine == "" {
+						resolvedEngine = NormalizePresetEngine(producer.Name())
+					}
+					if isExternalReadOnlyEngine(resolvedEngine, true) {
+						resolvedManaged = false
+					} else if _, loadable := producer.(LoadableBackend); loadable {
+						resolvedManaged = true
+					} else {
+						resolvedManaged = false
+					}
+				}
+			case omlx != nil && omlx.HandlesModel(*row):
+				resolvedEngine = EngineOMLX
+				resolvedManaged = omlx.IsManaged()
+				if nativeCtx := omlx.NativeContextTokens(modelID); nativeCtx > 0 {
+					modelContext = nativeCtx
+				}
+			default:
+				resolvedEngine = NormalizePresetEngine(row.Engine)
+				switch {
+				case resolvedEngine == EngineOMLX:
+					resolvedManaged = omlx != nil && omlx.IsManaged()
+					if omlx != nil {
+						if nativeCtx := omlx.NativeContextTokens(modelID); nativeCtx > 0 {
+							modelContext = nativeCtx
+						}
+					}
+				case resolvedEngine == "ollama" || resolvedEngine == "lmstudio" || resolvedEngine == "vllm" || resolvedEngine == "omlx_attached":
+					resolvedManaged = false
+				case isManagedToolEngine(resolvedEngine):
+					if opts.Library != nil {
+						tool := opts.Library.currentTool()
+						resolvedManaged = (tool != nil && tool.installed()) || (tool == nil && len(opts.Library.backends) == 0)
+					} else {
+						resolvedManaged = true
+					}
+				case resolvedEngine == "":
+					if opts.Library != nil && opts.Library.currentTool() != nil && opts.Library.currentTool().installed() {
+						resolvedEngine = "llama.cpp"
+						resolvedManaged = true
+					} else {
+						resolvedManaged = false
+					}
+				default:
+					resolvedManaged = false
+				}
+			}
+		}
+	} else {
+		resolvedEngine = NormalizePresetEngine(engineHint)
+		if opts.Library != nil {
+			resolvedManaged = false
+			if !ambiguous && resolvedEngine == EngineOMLX && omlx != nil {
+				if nativeCtx := omlx.NativeContextTokens(modelID); nativeCtx > 0 {
+					modelContext = nativeCtx
+				}
+			}
+		} else {
+			switch {
+			case resolvedEngine == "ollama" || resolvedEngine == "lmstudio" || resolvedEngine == "vllm" || resolvedEngine == "omlx_attached":
+				resolvedManaged = false
+			case resolvedEngine == EngineOMLX:
+				resolvedManaged = opts.StandaloneManagedOMLX
+			case isManagedToolEngine(resolvedEngine):
+				resolvedManaged = true
+			default:
+				resolvedManaged = false
+			}
+		}
+	}
+
+	caps = ResolveModelPresetCapabilities(resolvedEngine, resolvedManaged, totalMemBytes, modelContext, modelID)
+	defaults = computeModelPresetDefaults(modelID, row, modelContext, caps, totalMemBytes, omlx)
+	return row, totalMemBytes, caps, defaults
+}
+
+func computeModelPresetDefaults(
+	modelID string,
+	row *wire.LocalModel,
+	nativeModelContext uint64,
+	caps ModelPresetCapabilities,
+	totalMemBytes uint64,
+	omlx *OMLXBackend,
+) ModelPreset {
+	defaultCtx := defaultLocalContext
+	if caps.Engine == EngineOMLX {
+		if omlx != nil {
+			defaultCtx = omlx.DefaultContextTokens(modelID, row)
+		} else {
+			baseNative := nativeModelContext
+			if baseNative == 0 && row != nil && row.ContextTokens > 0 {
+				baseNative = row.ContextTokens
+			}
+			if baseNative == 0 {
+				baseNative = defaultOMLXContextTokens
+			}
+			var memBytes uint64
+			params := ""
+			if row != nil {
+				memBytes = row.MemoryBytes
+				params = row.Parameters
+			}
+			defaultCtx = clampOMLXContextTokens(baseNative, totalMemBytes, memBytes, modelID, params, 0)
+		}
+	} else if row != nil && row.ContextTokens > 0 {
+		defaultCtx = row.ContextTokens
+	} else if nativeModelContext > 0 {
+		defaultCtx = nativeModelContext
+	}
+	if defaultCtx < caps.Bounds.ContextLengthMin {
+		defaultCtx = caps.Bounds.ContextLengthMin
+	}
+	if caps.Bounds.ContextLengthMax > 0 && defaultCtx > caps.Bounds.ContextLengthMax {
+		defaultCtx = caps.Bounds.ContextLengthMax
+	}
+
+	defaultTemp := 0.7
+	var defaultMaxTokens uint64
+	if caps.Engine == EngineOMLX {
+		family := ""
+		if row != nil {
+			family = row.Family
+		}
+		profile := ResolveOMLXProfile(modelID, family, defaultCtx)
+		defaultTemp = profile.FastSampling.Temperature
+		defaultMaxTokens = profile.MaxTokens
+	} else {
+		defaultMaxTokens = piMaxTokens(defaultCtx)
+	}
+	if defaultMaxTokens < caps.Bounds.MaxTokensMin {
+		defaultMaxTokens = caps.Bounds.MaxTokensMin
+	}
+	if caps.Bounds.MaxTokensMax > 0 && defaultMaxTokens > caps.Bounds.MaxTokensMax {
+		defaultMaxTokens = caps.Bounds.MaxTokensMax
+	}
+
+	out := ModelPreset{
+		ContextLength: &defaultCtx,
+		Temperature:   &defaultTemp,
+		MaxTokens:     &defaultMaxTokens,
+	}
+	if caps.SupportsMemoryGuard || caps.SupportsHotCache || caps.SupportsSSDCache {
+		var guard OMLXMemoryGuard
+		if omlx != nil {
+			guard = omlx.DefaultMemoryGuard()
+		} else {
+			guard = AdaptiveOMLXMemoryGuard(totalMemBytes)
+		}
+		if caps.SupportsMemoryGuard && guard.LimitGB > 0 {
+			gb := guard.LimitGB
+			out.MemoryGuardGB = &gb
+		}
+		if caps.SupportsHotCache && guard.HotCacheMaxSize != "" {
+			out.HotCacheMaxSize = guard.HotCacheMaxSize
+		}
+		if caps.SupportsSSDCache && guard.PagedSSDCacheMaxSize != "" {
+			out.PagedSSDCacheMaxSize = guard.PagedSSDCacheMaxSize
+		}
+	}
+	return out
+}
+
+func mergeEffectivePreset(defaults ModelPreset, override *ModelPreset) ModelPreset {
+	eff := cloneModelPreset(defaults)
+	if override == nil {
+		return eff
+	}
+	if override.ContextLength != nil {
+		v := *override.ContextLength
+		eff.ContextLength = &v
+	}
+	if override.Temperature != nil {
+		v := *override.Temperature
+		eff.Temperature = &v
+	}
+	if override.MaxTokens != nil {
+		v := *override.MaxTokens
+		eff.MaxTokens = &v
+	}
+	if override.MemoryGuardGB != nil {
+		v := *override.MemoryGuardGB
+		eff.MemoryGuardGB = &v
+	}
+	if strings.TrimSpace(override.HotCacheMaxSize) != "" {
+		eff.HotCacheMaxSize = override.HotCacheMaxSize
+	}
+	if strings.TrimSpace(override.PagedSSDCacheMaxSize) != "" {
+		eff.PagedSSDCacheMaxSize = override.PagedSSDCacheMaxSize
+	}
+	if eff.MaxTokens != nil && *eff.MaxTokens > 0 {
+		var effCtx uint64
+		if eff.ContextLength != nil && *eff.ContextLength > 0 {
+			effCtx = *eff.ContextLength
+		}
+		clampedMax := ClampPresetMaxTokensToContext(*eff.MaxTokens, effCtx)
+		eff.MaxTokens = &clampedMax
+	}
+	eff.UpdatedAt = override.UpdatedAt
+	return eff
+}
+
+func parseOptionalBoolQuery(raw string) *bool {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return nil
+	}
+	switch trimmed {
+	case "true", "1", "yes":
+		v := true
+		return &v
+	case "false", "0", "no":
+		v := false
+		return &v
+	default:
+		return nil
+	}
+}
+
+func handleGetModelPresets(w http.ResponseWriter, r *http.Request, opts ModelPresetsHTTPOptions, store *ModelPresetStore) {
+	if store == nil {
+		writeLocalModelsControlError(w, http.StatusServiceUnavailable, "presets_unavailable", "Model preset store is not configured.")
+		return
+	}
+	q := r.URL.Query()
+	modelID := strings.TrimSpace(q.Get("model_id"))
+	if modelID == "" {
+		doc, err := store.List()
+		if err != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_read_failed", redact.Text(err.Error()))
+			return
+		}
+		clampedMap := make(map[string]ModelPreset, len(doc.Presets))
+		for id, rawPreset := range doc.Presets {
+			if rawPreset.IsEmpty() {
+				continue
+			}
+			row, totalMemBytes, caps, _ := resolveModelPresetContext(opts, id, "")
+			if row != nil && caps.ReadOnly {
+				// Never expose presets for discovered external or ambiguous engines.
+				continue
+			}
+			clampCaps := caps
+			if clampCaps.ReadOnly {
+				// Off-snapshot entry in the list view: clamp against safe host
+				// bounds without exposing raw unclamped values from disk.
+				fallbackEngine := "llama.cpp"
+				if rawPreset.MemoryGuardGB != nil ||
+					strings.TrimSpace(rawPreset.HotCacheMaxSize) != "" ||
+					strings.TrimSpace(rawPreset.PagedSSDCacheMaxSize) != "" {
+					fallbackEngine = EngineOMLX
+				}
+				clampCaps = ResolveModelPresetCapabilities(fallbackEngine, true, totalMemBytes, 0, id)
+			}
+			normalized, _, normErr := ClampAndValidateModelPreset(rawPreset, clampCaps)
+			if normErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_invalid_on_disk", redact.Text(normErr.Error()))
+				return
+			}
+			if !normalized.IsEmpty() {
+				clampedMap[id] = normalized
+			}
+		}
+		writeLocalModelsControlOK(w, ModelPresetsListView{
+			Version:   doc.Version,
+			UpdatedAt: doc.UpdatedAt,
+			Presets:   clampedMap,
+		})
+		return
+	}
+	if !ValidModelID(modelID) {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_model_id", "Invalid local model identifier.")
+		return
+	}
+	row, _, caps, defaults := resolveModelPresetContext(opts, modelID, q.Get("engine"))
+	state := "idle"
+	if row != nil && strings.TrimSpace(row.State) != "" {
+		state = row.State
+	}
+	var savedPtr *ModelPreset
+	if !caps.ReadOnly {
+		saved, found, err := store.Get(modelID)
+		if err != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_read_failed", redact.Text(err.Error()))
+			return
+		}
+		if found && !saved.IsEmpty() {
+			normalized, _, normErr := ClampAndValidateModelPreset(saved, caps)
+			if normErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_invalid_on_disk", redact.Text(normErr.Error()))
+				return
+			}
+			if !normalized.IsEmpty() {
+				savedPtr = &normalized
+			}
+		}
+	}
+	writeLocalModelsControlOK(w, ModelPresetView{
+		ModelID:         modelID,
+		ModelState:      state,
+		HasCustomPreset: savedPtr != nil,
+		Preset:          savedPtr,
+		Defaults:        defaults,
+		Effective:       mergeEffectivePreset(defaults, savedPtr),
+		Capabilities:    caps,
+	})
+}
+
+func extractPresetPayload(req putModelPresetRequest) ModelPreset {
+	var preset ModelPreset
+	if req.Preset != nil {
+		preset = cloneModelPreset(*req.Preset)
+	}
+	if preset.ContextLength == nil && req.ContextLength != nil {
+		v := *req.ContextLength
+		preset.ContextLength = &v
+	}
+	if preset.Temperature == nil && req.Temperature != nil {
+		v := *req.Temperature
+		preset.Temperature = &v
+	}
+	if preset.MaxTokens == nil && req.MaxTokens != nil {
+		v := *req.MaxTokens
+		preset.MaxTokens = &v
+	}
+	if preset.MemoryGuardGB == nil && req.MemoryGuardGB != nil {
+		v := *req.MemoryGuardGB
+		preset.MemoryGuardGB = &v
+	}
+	if strings.TrimSpace(preset.HotCacheMaxSize) == "" {
+		if strings.TrimSpace(req.HotCacheMaxSize) != "" {
+			preset.HotCacheMaxSize = strings.TrimSpace(req.HotCacheMaxSize)
+		} else if req.HotCacheMaxMB != nil && *req.HotCacheMaxMB > 0 {
+			preset.HotCacheMaxSize = FormatPresetHotCacheMB(*req.HotCacheMaxMB)
+		}
+	}
+	if strings.TrimSpace(preset.PagedSSDCacheMaxSize) == "" {
+		if strings.TrimSpace(req.PagedSSDCacheMaxSize) != "" {
+			preset.PagedSSDCacheMaxSize = strings.TrimSpace(req.PagedSSDCacheMaxSize)
+		} else if req.PagedSSDCacheMaxGB != nil && *req.PagedSSDCacheMaxGB > 0 {
+			preset.PagedSSDCacheMaxSize = FormatPresetSSDCacheGB(*req.PagedSSDCacheMaxGB)
+		}
+	}
+	return preset
+}
+
+func freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts ModelPresetsHTTPOptions, targetModelID string) error {
+	if opts.Library == nil {
+		return nil
+	}
+	snap := opts.Library.Snapshot()
+	if snap == nil {
+		return nil
+	}
+	type pendingFreeze struct {
+		id     string
+		preset *ModelPreset
+	}
+	var toFreeze []pendingFreeze
+	for i := range snap.Models {
+		row := snap.Models[i]
+		if row.State != "loaded" {
+			continue
+		}
+		if targetModelID != "" && row.ID != targetModelID {
+			continue
+		}
+		_, _, caps, _ := resolveModelPresetContext(opts, row.ID, "")
+		if caps.ReadOnly {
+			continue
+		}
+		if _, alreadyTracked := opts.Library.snapshotLoadedPresetEntry(row.ID); alreadyTracked {
+			continue
+		}
+		curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(row.ID)
+		if curErr != nil {
+			return fmt.Errorf("snapshot current preset for loaded model %s: %w", row.ID, curErr)
+		}
+		toFreeze = append(toFreeze, pendingFreeze{id: row.ID, preset: curClamped})
+	}
+	for _, item := range toFreeze {
+		opts.Library.EnsureLoadedPresetFrozen(item.id, item.preset)
+	}
+	return nil
+}
+
+func applyPresetAndReloadLoadedModel(
+	ctx context.Context,
+	opts ModelPresetsHTTPOptions,
+	modelID string,
+	row *wire.LocalModel,
+	caps ModelPresetCapabilities,
+	targetPreset *ModelPreset,
+	prevEffective *ModelPreset,
+	rollbackDisk func() (superseded bool, err error),
+) (restartedOMLX bool, err error) {
+	if opts.Library == nil {
+		if rollbackDisk != nil {
+			_, _ = rollbackDisk()
+		}
+		return false, errors.New("local model library is unavailable to reload model")
+	}
+	var (
+		omlx              *OMLXBackend
+		isManagedOMLXRow  bool
+		prevModelCtx      uint64
+		prevOMLXTuning    OMLXRestartTuning
+		prevOMLXOverride  *OMLXModelGuardOverride
+		omlxRestartedHere bool
+		reloadSucceeded   bool
+	)
+	if o := opts.Library.omlxBackendForModel(modelID, row); o != nil && caps.Engine == EngineOMLX && o.IsManaged() && (row == nil || o.HandlesModel(*row)) {
+		omlx = o
+		isManagedOMLXRow = true
+		prevModelCtx, _ = omlx.ModelContextPreset(modelID)
+		prevOMLXTuning = omlx.CurrentRestartTuning()
+		prevOMLXOverride = omlx.SnapshotModelGuardOverride()
+	}
+
+	rollbackAll := func(cause error) error {
+		var rbErrs []error
+		// Strict unified rollback order:
+		// 1. Restore version-guarded persisted presets on disk FIRST so no
+		//    subsequent Refresh or Pi sync can observe the rejected write.
+		if rollbackDisk != nil {
+			if _, diskErr := rollbackDisk(); diskErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("preset file rollback: %w", diskErr))
+			}
+		}
+		// 2. Keep an explicit frozen snapshot of the loaded model's prior
+		//    effective preset (including explicit nil for clean defaults) so
+		//    any concurrent or subsequent deferred disk edits never leak into
+		//    the running session or Pi before the next real load.
+		opts.Library.FreezeLoadedPreset(modelID, prevEffective)
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+		defer rbCancel()
+		if isManagedOMLXRow {
+			omlx.SetModelContextPreset(modelID, prevModelCtx)
+			if omlxRestartedHere {
+				memGB := prevOMLXTuning.MemoryGuardGB
+				hot := prevOMLXTuning.HotCacheMaxSize
+				ssd := prevOMLXTuning.PagedSSDCacheMaxSize
+				if rbErr := omlx.applyRuntimeRestartTuningInternal(rbCtx, opts.BaseEnv, OMLXRestartTuningPatch{
+					MemoryGuardGB:        &memGB,
+					HotCacheMaxSize:      &hot,
+					PagedSSDCacheMaxSize: &ssd,
+				}, opts.OMLXRestartOptions, false, prevOMLXOverride, true); rbErr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("omlx runtime rollback: %w", rbErr))
+				}
+			} else {
+				// Restore per-model guard override metadata even when no oMLX
+				// restart occurred (for example equal-guard presets).
+				omlx.RestoreModelGuardOverride(prevOMLXOverride)
+			}
+		}
+		// Refresh snapshot when reload/restart mutated cached specs so Pi sync
+		// observes the restored context window.
+		if reloadSucceeded || omlxRestartedHere {
+			refreshCtx, cancel := context.WithTimeout(rbCtx, 5*time.Second)
+			_ = opts.Library.Refresh(refreshCtx)
+			cancel()
+		}
+		// 3. Sync Pi strictly with the explicit frozen entry for modelID
+		//    (even when prevEffective is nil) so disk fallback cannot leak a
+		//    rejected or newer deferred value into models.json.
+		if stateDir := opts.Library.effectiveStateDir(); stateDir != "" {
+			rbActive := opts.Library.activeLoadedPresetsSnapshot()
+			if rbActive == nil {
+				rbActive = make(map[string]*ModelPreset, 1)
+			}
+			rbActive[modelID] = cloneModelPresetPtr(prevEffective)
+			if piErr := opts.Library.syncLocalPiProfileStrict(stateDir, opts.Library.Specs(), rbActive); piErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("pi profile rollback sync: %w", piErr))
+			}
+		}
+		if len(rbErrs) > 0 {
+			return fmt.Errorf("%w (rollback failed: %w)", cause, errors.Join(rbErrs...))
+		}
+		return cause
+	}
+
+	if isManagedOMLXRow {
+		beforeTuning := omlx.CurrentRestartTuning()
+		if err := omlx.ApplyEffectivePresetBeforeLoad(ctx, opts.BaseEnv, modelID, targetPreset, true, opts.OMLXRestartOptions); err != nil {
+			return false, rollbackAll(err)
+		}
+		afterTuning := omlx.CurrentRestartTuning()
+		omlxRestartedHere = beforeTuning.MemoryGuardGB != afterTuning.MemoryGuardGB ||
+			!strings.EqualFold(beforeTuning.HotCacheMaxSize, afterTuning.HotCacheMaxSize) ||
+			!strings.EqualFold(beforeTuning.PagedSSDCacheMaxSize, afterTuning.PagedSSDCacheMaxSize)
+	}
+
+	// Bind the immutable targetPreset directly to this reload so waiting on a
+	// prior load reservation can never cause this attempt to load a newer
+	// deferred disk write while reporting the original candidate.
+	if err := opts.Library.ReloadAndWaitLoadedWithPreset(ctx, modelID, 25*time.Second, targetPreset); err != nil {
+		return false, rollbackAll(err)
+	}
+	reloadSucceeded = true
+
+	// Explicit immediate apply MUST verify that Pi models.json and the preset
+	// max_tokens tracker synced cleanly; propagate any error with full rollback.
+	if stateDir := opts.Library.effectiveStateDir(); stateDir != "" {
+		if piErr := opts.Library.syncLocalPiProfileStrict(stateDir, opts.Library.Specs(), opts.Library.activeLoadedPresetsSnapshot()); piErr != nil {
+			return false, rollbackAll(fmt.Errorf("sync Pi profile after reload: %w", piErr))
+		}
+	}
+	return omlxRestartedHere, nil
+}
+
+func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPresetsHTTPOptions, store *ModelPresetStore) {
+	if store == nil {
+		writeLocalModelsControlError(w, http.StatusServiceUnavailable, "presets_unavailable", "Model preset store is not configured.")
+		return
+	}
+	if r.Body == nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_request", "Request body is required.")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxModelPresetBodyBytes+1))
+	if err != nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_request", "Could not read preset request body.")
+		return
+	}
+	if len(raw) > maxModelPresetBodyBytes {
+		writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Preset request body is too large.")
+		return
+	}
+	var req putModelPresetRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_json", "Preset request body must be a valid JSON object.")
+		return
+	}
+	modelID := strings.TrimSpace(req.ModelID)
+	if !ValidModelID(modelID) {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_model_id", "Invalid local model identifier.")
+		return
+	}
+	if opts.Library != nil && opts.Library.IsAmbiguousModelID(modelID) {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "ambiguous_model_id", "Model identifier is served by multiple backends; resolve the duplicate model ID before modifying presets.")
+		return
+	}
+	row, _, caps, defaults := resolveModelPresetContext(opts, modelID, req.Engine)
+	if caps.ReadOnly {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
+		return
+	}
+
+	// Serialize all immediate apply operations across the physical state
+	// directory BEFORE capturing pre-tx baselines or writing disk so concurrent
+	// immediate PUTs/resets can never race over the shared oMLX process or
+	// capture uncommitted disk values.
+	if req.ApplyNow {
+		releaseTx, txErr := store.AcquireModelImmediateTx(r.Context(), modelID)
+		if txErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(txErr.Error()))
+			return
+		}
+		defer releaseTx()
+		if opts.Library != nil && opts.Library.IsAmbiguousModelID(modelID) {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "ambiguous_model_id", "Model identifier is served by multiple backends; resolve the duplicate model ID before modifying presets.")
+			return
+		}
+		row, _, caps, defaults = resolveModelPresetContext(opts, modelID, req.Engine)
+		if caps.ReadOnly {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
+			return
+		}
+	}
+
+	state := "idle"
+	if row != nil && strings.TrimSpace(row.State) != "" {
+		state = row.State
+	}
+
+	// If saving for next load on an already-loaded model, freeze its current
+	// active preset BEFORE modifying the persisted store so active inference
+	// and Pi sync keep using the currently loaded parameters until reload.
+	if !req.ApplyNow && state == "loaded" && opts.Library != nil {
+		if freezeErr := freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts, modelID); freezeErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_read_failed", redact.Text(freezeErr.Error()))
+			return
+		}
+	}
+
+	var (
+		prevActive    *ModelPreset
+		prevTracked   bool
+		prevEffective *ModelPreset
+	)
+	if req.ApplyNow && state == "loaded" && opts.Library != nil {
+		prevActive, prevTracked = opts.Library.snapshotLoadedPresetEntry(modelID)
+		if prevTracked {
+			prevEffective = cloneModelPresetPtr(prevActive)
+		} else {
+			curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(modelID)
+			if curErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_read_failed", redact.Text(curErr.Error()))
+				return
+			}
+			prevEffective = curClamped
+		}
+		// Freeze the already-committed runtime preset before writing the new
+		// candidate to disk so concurrent refreshes or deferred edits while
+		// reload is in flight never observe uncommitted disk values.
+		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
+	}
+
+	incoming := extractPresetPayload(req)
+	saved, clamped, rollbackPreset, finishTx, err := store.SetWithTx(modelID, incoming, caps)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrReadOnlyEngine):
+			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", err.Error())
+		case errors.Is(err, ErrModelPresetsTooLarge):
+			writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
+		default:
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_preset", redact.Text(err.Error()))
+		}
+		return
+	}
+	defer finishTx()
+
+	appliedMode := "next_load"
+	restartedOMLX := false
+	reloadedModelID := ""
+
+	if req.ApplyNow && state == "loaded" && opts.Library != nil {
+		var targetPtr *ModelPreset
+		if !saved.IsEmpty() {
+			copied := cloneModelPreset(saved)
+			targetPtr = &copied
+		}
+		restarted, applyErr := applyPresetAndReloadLoadedModel(
+			r.Context(),
+			opts,
+			modelID,
+			row,
+			caps,
+			targetPtr,
+			prevEffective,
+			rollbackPreset,
+		)
+		if applyErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(applyErr.Error()))
+			return
+		}
+		restartedOMLX = restarted
+		appliedMode = "reloaded"
+		reloadedModelID = modelID
+	}
+
+	var savedPtr *ModelPreset
+	if !saved.IsEmpty() {
+		savedPtr = &saved
+	}
+	slices.Sort(clamped)
+	slog.Info("local_models.preset_saved",
+		"model", modelID,
+		"engine", caps.Engine,
+		"applied_mode", appliedMode,
+		"restarted_omlx", restartedOMLX,
+		"clamped_count", len(clamped),
+	)
+	writeLocalModelsControlOK(w, ModelPresetSaveResponse{
+		ModelPresetView: ModelPresetView{
+			ModelID:         modelID,
+			ModelState:      state,
+			HasCustomPreset: savedPtr != nil,
+			Preset:          savedPtr,
+			Defaults:        defaults,
+			Effective:       mergeEffectivePreset(defaults, savedPtr),
+			Capabilities:    caps,
+			ClampedFields:   clamped,
+		},
+		AppliedMode:     appliedMode,
+		RestartedOMLX:   restartedOMLX,
+		ReloadedModelID: reloadedModelID,
+	})
+}
+
+func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPresetsHTTPOptions, store *ModelPresetStore) {
+	if store == nil {
+		writeLocalModelsControlError(w, http.StatusServiceUnavailable, "presets_unavailable", "Model preset store is not configured.")
+		return
+	}
+	modelID := strings.TrimSpace(r.URL.Query().Get("model_id"))
+	applyNow := false
+	if parsed := parseOptionalBoolQuery(r.URL.Query().Get("apply_now")); parsed != nil {
+		applyNow = *parsed
+	}
+	engineHint := r.URL.Query().Get("engine")
+
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 4096+1))
+		if err != nil {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_request", "Could not read delete request body.")
+			return
+		}
+		if len(raw) > 4096 {
+			writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Delete request body is too large.")
+			return
+		}
+		if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+			var body struct {
+				ModelID  string `json:"model_id"`
+				ApplyNow bool   `json:"apply_now"`
+				Engine   string `json:"engine"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &body); err != nil {
+				writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_json", "Delete request body must be a valid JSON object.")
+				return
+			}
+			if modelID == "" {
+				modelID = strings.TrimSpace(body.ModelID)
+			}
+			if body.ApplyNow {
+				applyNow = true
+			}
+			if engineHint == "" {
+				engineHint = body.Engine
+			}
+		}
+	}
+	if modelID != "" && !ValidModelID(modelID) {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_model_id", "Invalid local model identifier.")
+		return
+	}
+	if modelID != "" && opts.Library != nil && opts.Library.IsAmbiguousModelID(modelID) {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "ambiguous_model_id", "Model identifier is served by multiple backends; resolve the duplicate model ID before modifying presets.")
+		return
+	}
+	row, _, caps, defaults := resolveModelPresetContext(opts, modelID, engineHint)
+	if modelID != "" && caps.ReadOnly {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; LingerX will not modify or reload it.")
+		return
+	}
+
+	// Global immediate reset (DELETE ?apply_now=true with empty model_id) has a
+	// single transaction owner: when OnResetDefaults is configured, delegate
+	// directly so ResetLocalModelDefaults acquires the serialized lock,
+	// snapshots/clears disk presets + per-model runtime sessions, reloads
+	// affected models, validates strict Pi sync before SQLite commit, and rolls
+	// back atomically on failure.
+	if applyNow && modelID == "" && opts.OnResetDefaults != nil {
+		res, resetErr := opts.OnResetDefaults(r.Context(), "")
+		if resetErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_defaults_failed", redact.Text(resetErr.Error()))
+			return
+		}
+		deleted := slices.Contains(res.RestoredKeys, "local_models.model_presets")
+		appliedMode := "next_load"
+		if res.ReloadedModelID != "" || res.RestartedOMLX {
+			appliedMode = "reloaded"
+		}
+		writeLocalModelsControlOK(w, ModelPresetDeleteResponse{
+			ModelID:         "",
+			Deleted:         deleted,
+			AppliedMode:     appliedMode,
+			RestartedOMLX:   res.RestartedOMLX,
+			ReloadedModelID: res.ReloadedModelID,
+			Defaults:        defaults,
+			Capabilities:    caps,
+		})
+		return
+	}
+
+	if applyNow {
+		var (
+			releaseTx func()
+			txErr     error
+		)
+		if modelID == "" {
+			releaseTx, txErr = store.AcquireGlobalImmediateTx(r.Context())
+		} else {
+			releaseTx, txErr = store.AcquireModelImmediateTx(r.Context(), modelID)
+		}
+		if txErr != nil {
+			code := "reset_preset_failed"
+			if modelID == "" {
+				code = "reset_defaults_failed"
+			}
+			writeLocalModelsControlError(w, http.StatusInternalServerError, code, redact.Text(txErr.Error()))
+			return
+		}
+		defer releaseTx()
+		if modelID != "" && opts.Library != nil && opts.Library.IsAmbiguousModelID(modelID) {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "ambiguous_model_id", "Model identifier is served by multiple backends; resolve the duplicate model ID before modifying presets.")
+			return
+		}
+		row, _, caps, defaults = resolveModelPresetContext(opts, modelID, engineHint)
+		if modelID != "" && caps.ReadOnly {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; LingerX will not modify or reload it.")
+			return
+		}
+	}
+
+	state := "idle"
+	if row != nil && strings.TrimSpace(row.State) != "" {
+		state = row.State
+	}
+
+	// Freeze all affected loaded managed models BEFORE deleting on disk when
+	// apply_now=false (both single-model AND global deferred deletes) so active
+	// sessions and Pi config remain undisturbed until next reload.
+	if !applyNow && opts.Library != nil {
+		if freezeErr := freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts, modelID); freezeErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_delete_failed", redact.Text(freezeErr.Error()))
+			return
+		}
+	}
+
+	var (
+		prevActive    *ModelPreset
+		prevTracked   bool
+		prevEffective *ModelPreset
+	)
+	if applyNow && modelID != "" && state == "loaded" && opts.Library != nil {
+		prevActive, prevTracked = opts.Library.snapshotLoadedPresetEntry(modelID)
+		if prevTracked {
+			prevEffective = cloneModelPresetPtr(prevActive)
+		} else {
+			curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(modelID)
+			if curErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_delete_failed", redact.Text(curErr.Error()))
+				return
+			}
+			prevEffective = curClamped
+		}
+		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
+	}
+
+	clearedIDs, rollbackDelete, finishDeleteTx, err := store.DeleteWithTx(modelID)
+	if err != nil {
+		writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_delete_failed", redact.Text(err.Error()))
+		return
+	}
+	defer finishDeleteTx()
+	deleted := len(clearedIDs) > 0
+
+	appliedMode := "next_load"
+	restartedOMLX := false
+	reloadedModelID := ""
+	if applyNow && modelID != "" && state == "loaded" {
+		// Single-model preset reset restores ONLY this model's runtime limits
+		// and reloads it, rolling back the deleted preset in strict order on
+		// failure without resetting unrelated global daemon policies.
+		restarted, applyErr := applyPresetAndReloadLoadedModel(
+			r.Context(),
+			opts,
+			modelID,
+			row,
+			caps,
+			nil,
+			prevEffective,
+			rollbackDelete,
+		)
+		if applyErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_preset_failed", redact.Text(applyErr.Error()))
+			return
+		}
+		restartedOMLX = restarted
+		appliedMode = "reloaded"
+		reloadedModelID = modelID
+	} else if applyNow && modelID == "" && opts.Library != nil {
+		// Standalone HTTP handler (no Daemon OnResetDefaults wired): act as the
+		// single transaction owner for clearing pre-reset sessions and
+		// reloading affected loaded managed models without wiping post-reload
+		// deferred freezes.
+		omlxBackends := opts.Library.OMLXBackends()
+		prevFrozen := opts.Library.SnapshotLoadedPresets()
+		hadFrozen := false
+		for _, p := range prevFrozen {
+			if p != nil && !p.IsEmpty() {
+				hadFrozen = true
+				break
+			}
+		}
+		prevOMLXCtxByBackend := make(map[*OMLXBackend]map[string]uint64, len(omlxBackends))
+		hadOMLXCtx := false
+		for _, omlx := range omlxBackends {
+			if omlx == nil {
+				continue
+			}
+			snapCtx := omlx.SnapshotModelContextPresets()
+			prevOMLXCtxByBackend[omlx] = snapCtx
+			for _, v := range snapCtx {
+				if v > 0 {
+					hadOMLXCtx = true
+					break
+				}
+			}
+		}
+		affected := make(map[string]struct{}, len(clearedIDs)+len(prevFrozen))
+		for _, id := range clearedIDs {
+			affected[id] = struct{}{}
+		}
+		for id, p := range prevFrozen {
+			if p != nil && !p.IsEmpty() {
+				affected[id] = struct{}{}
+			}
+		}
+		for _, snapCtx := range prevOMLXCtxByBackend {
+			for id, ctxVal := range snapCtx {
+				if ctxVal > 0 {
+					affected[id] = struct{}{}
+				}
+			}
+		}
+		if hadFrozen || hadOMLXCtx {
+			deleted = true
+		}
+		var reloadTargets []string
+		reloadTargetSet := make(map[string]struct{})
+		if snap := opts.Library.Snapshot(); snap != nil {
+			for _, m := range snap.Models {
+				if m.State != "loaded" {
+					continue
+				}
+				if _, ok := affected[m.ID]; !ok {
+					continue
+				}
+				_, _, mCaps, _ := resolveModelPresetContext(opts, m.ID, "")
+				if mCaps.ReadOnly {
+					continue
+				}
+				reloadTargets = append(reloadTargets, m.ID)
+				reloadTargetSet[m.ID] = struct{}{}
+			}
+		}
+		slices.Sort(reloadTargets)
+
+		// Clear only stale pre-reset entries that will not be reloaded below;
+		// reloaded targets atomically publish explicit nil on reload success
+		// so subsequent deferred edits on already-reloaded models stay frozen.
+		for id := range prevFrozen {
+			if _, willReload := reloadTargetSet[id]; !willReload {
+				opts.Library.ClearLoadedPreset(id)
+			}
+		}
+		for omlx, snapCtx := range prevOMLXCtxByBackend {
+			if omlx == nil {
+				continue
+			}
+			for id := range snapCtx {
+				omlx.SetModelContextPreset(id, 0)
+			}
+		}
+
+		reloadedAny := false
+		rollbackGlobal := func(cause error) error {
+			var rbErrs []error
+			if _, rbErr := rollbackDelete(); rbErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("preset restore rollback: %w", rbErr))
+			}
+			opts.Library.RestoreLoadedPresets(prevFrozen)
+			for omlx, snapCtx := range prevOMLXCtxByBackend {
+				if omlx != nil {
+					omlx.RestoreModelContextPresets(snapCtx)
+				}
+			}
+			if reloadedAny || deleted {
+				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				_ = opts.Library.Refresh(refreshCtx)
+				cancel()
+			}
+			if piErr := opts.Library.SyncPiProfileStrict(); piErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("pi profile rollback sync: %w", piErr))
+			}
+			if len(rbErrs) > 0 {
+				return fmt.Errorf("%w (rollback failed: %w)", cause, errors.Join(rbErrs...))
+			}
+			return cause
+		}
+		for _, targetID := range reloadTargets {
+			if reloadErr := opts.Library.ReloadAndWaitLoadedWithPreset(r.Context(), targetID, 25*time.Second, nil); reloadErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_defaults_failed", redact.Text(rollbackGlobal(reloadErr).Error()))
+				return
+			}
+			reloadedAny = true
+			if reloadedModelID == "" {
+				reloadedModelID = targetID
+			}
+		}
+		if len(reloadTargets) > 0 {
+			appliedMode = "reloaded"
+		}
+		if deleted {
+			refreshCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			_ = opts.Library.Refresh(refreshCtx)
+			cancel()
+			if piErr := opts.Library.SyncPiProfileStrict(); piErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_defaults_failed", redact.Text(rollbackGlobal(fmt.Errorf("sync Pi profile after global preset delete: %w", piErr)).Error()))
+				return
+			}
+		}
+	}
+	writeLocalModelsControlOK(w, ModelPresetDeleteResponse{
+		ModelID:         modelID,
+		Deleted:         deleted,
+		AppliedMode:     appliedMode,
+		RestartedOMLX:   restartedOMLX,
+		ReloadedModelID: reloadedModelID,
+		Defaults:        defaults,
+		Capabilities:    caps,
+	})
+}

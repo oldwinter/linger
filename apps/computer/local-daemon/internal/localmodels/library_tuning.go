@@ -142,6 +142,25 @@ func (l *Library) MaxConcurrencyOverride(modelID string) (int, bool) {
 	return v, ok
 }
 
+// SnapshotMaxConcurrencyOverrides returns a copy of all active per-model
+// concurrency caps so fail-closed global resets can restore them on failure.
+func (l *Library) SnapshotMaxConcurrencyOverrides() map[string]int {
+	if l == nil {
+		return nil
+	}
+	st := l.tuningState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.maxConcurrency) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(st.maxConcurrency))
+	for k, v := range st.maxConcurrency {
+		out[k] = v
+	}
+	return out
+}
+
 // SetForegroundQuietMs sets (or clears when nil) the foreground quiet window
 // propagated to ModelQueue on LocalModelsSnapshot.
 func (l *Library) SetForegroundQuietMs(ms *uint64) {

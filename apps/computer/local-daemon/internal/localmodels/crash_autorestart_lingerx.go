@@ -1722,6 +1722,11 @@ type backendLoadOptions struct {
 	// rolled-back frozen snapshot.
 	presetGen    uint64
 	usePresetGen bool
+	// explicitPreset binds an immutable caller-selected candidate preset (or
+	// nil for clean defaults) when useExplicitPreset is true so queued
+	// immediate reloads never re-read later deferred disk writes.
+	explicitPreset    *ModelPreset
+	useExplicitPreset bool
 }
 
 // crashAttemptOutcome carries a load attempt's structured terminal outcome

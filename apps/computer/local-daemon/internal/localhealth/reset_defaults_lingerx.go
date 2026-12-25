@@ -31,6 +31,13 @@ type ResetDefaultsOptions struct {
 	// (such as an unresponsive engine or LOAD_NO_ROOM refusal) aborts commit
 	// and preserves all overrides and collecting verifications intact.
 	ConfirmReload func(ctx context.Context) error
+	// VerifyBeforeCommit is optionally invoked after hot/live restores, any
+	// required oMLX restart, and reload confirmation succeed, and strictly
+	// BEFORE persisted override records are deleted or collecting verifications
+	// are cancelled. Callers use this to refresh snapshots and verify strict Pi
+	// profile sync so a corrupt Pi tracker or models.json write failure never
+	// permanently drops persisted override records.
+	VerifyBeforeCommit func(ctx context.Context) error
 }
 
 // ResetDefaultsResult summarizes persisted local-model tuning overrides
@@ -374,6 +381,15 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 	if opts.ConfirmReload != nil {
 		if reloadErr := opts.ConfirmReload(ctx); reloadErr != nil {
 			return result, reloadErr
+		}
+	}
+
+	// Phase 2c: Verify final runtime snapshot and strict Pi profile sync
+	// strictly BEFORE deleting persisted override records or cancelling
+	// collecting verifications.
+	if opts.VerifyBeforeCommit != nil {
+		if verifyErr := opts.VerifyBeforeCommit(ctx); verifyErr != nil {
+			return result, verifyErr
 		}
 	}
 

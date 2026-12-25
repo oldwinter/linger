@@ -142,6 +142,24 @@ func (b *OMLXBackend) ModelA8PrefillEnabled(modelID string) (bool, bool) {
 	return false, true
 }
 
+// SnapshotTunedA8Models returns a copy of tracked per-model A8 prefill
+// overrides so fail-closed global resets can compensate mutated runtime knobs.
+func (b *OMLXBackend) SnapshotTunedA8Models() map[string]bool {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.tunedA8Models) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(b.tunedA8Models))
+	for k, v := range b.tunedA8Models {
+		out[k] = v
+	}
+	return out
+}
+
 // ApplyRuntimeRestartTuning drains in-flight oMLX requests, gracefully stops the
 // managed oMLX process, applies the patched CLI limits onto the pure global
 // tuning baseline (preserving any unrelated active per-model overlay on the
@@ -333,17 +351,25 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 			startErr = errors.New("omlx failed health check after restart tuning")
 		}
 		rbCtx := context.WithoutCancel(ctx)
-		_ = stopFn(rbCtx)
+		rbStopErr := stopFn(rbCtx)
 		b.mu.Lock()
 		b.cfg = prevCfg
 		b.mu.Unlock()
-		rbErr := startFn(rbCtx, prevCfg, baseEnv)
-		rbHealthy := rbErr == nil && healthFn(rbCtx)
+		rbStartErr := startFn(rbCtx, prevCfg, baseEnv)
+		rbHealthy := rbStartErr == nil && healthFn(rbCtx)
+		var rbErrs []error
+		if rbStopErr != nil {
+			rbErrs = append(rbErrs, fmt.Errorf("rollback stop omlx: %w", rbStopErr))
+		}
 		if !rbHealthy {
-			if rbErr == nil {
-				rbErr = errors.New("rollback health check failed")
+			if rbStartErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback start omlx: %w", rbStartErr))
+			} else {
+				rbErrs = append(rbErrs, errors.New("rollback health check failed"))
 			}
-			return fmt.Errorf("omlx restart tuning failed (%w) and rollback to previous config also failed: %w", startErr, rbErr)
+		}
+		if len(rbErrs) > 0 {
+			return fmt.Errorf("omlx restart tuning failed (%w) and rollback to previous config also failed: %w", startErr, errors.Join(rbErrs...))
 		}
 		return fmt.Errorf("omlx restart tuning failed (restored previous config): %w", startErr)
 	}

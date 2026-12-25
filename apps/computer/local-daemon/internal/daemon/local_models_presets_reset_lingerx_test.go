@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	lh "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -618,5 +620,1002 @@ func TestR3P2_5_MaxTokensOnlyClampedConsistentlyAcrossGetEffectivePiAndDaemonInv
 	)
 	if invoker.lastReq.MaxTokens != 32768 {
 		t.Fatalf("expected Daemon invoke MaxTokens clamped to 32768, got %d", invoker.lastReq.MaxTokens)
+	}
+}
+
+func TestR4P1_4_TargetedResetBFailureNeverOverwritesModelA(t *testing.T) {
+	stateDir := t.TempDir()
+	loadBEntered := make(chan struct{}, 2)
+	releaseLoadB := make(chan struct{})
+	var failModelB atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+					{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+				},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			if failModelB.Load() && strings.Contains(r.URL.Path, "model-b-8b") {
+				select {
+				case loadBEntered <- struct{}{}:
+				default:
+				}
+				<-releaseLoadB
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"model-b reload failed"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	var modelA, modelB string
+	for _, m := range lib.Snapshot().Models {
+		if strings.Contains(m.ID, "model-a") {
+			modelA = m.ID
+		} else {
+			modelB = m.ID
+		}
+	}
+
+	d := &Daemon{
+		localModels:          lib,
+		defaultIdleUnloadTTL: 15 * time.Minute,
+	}
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        stateDir,
+		Library:         lib,
+		OnResetDefaults: d.ResetLocalModelDefaults,
+	})
+
+	// Seed A and B with 8192/1234 via real HTTP PUT.
+	for _, id := range []string{modelA, modelB} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+id+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+		))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("seed PUT %s failed: %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Start targeted ResetLocalModelDefaults(ctx, modelB), blocked on B's /load.
+	failModelB.Store(true)
+	resetErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := d.ResetLocalModelDefaults(context.Background(), modelB)
+		resetErrCh <- rErr
+	}()
+	select {
+	case <-loadBEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for targeted reset B to enter /load")
+	}
+
+	// Concurrently issue immediate PUT 4096/3333 for model A; single-writer
+	// serialization queues A until B finishes rolling back, then A commits cleanly.
+	recACh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelA+`","apply_now":true,"preset":{"context_length":4096,"max_tokens":3333}}`),
+		))
+		recACh <- rec
+	}()
+
+	select {
+	case recA := <-recACh:
+		close(releaseLoadB)
+		t.Fatalf("model A immediate PUT bypassed in-flight targeted reset B: %d %s", recA.Code, recA.Body.String())
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(releaseLoadB)
+	if rErr := <-resetErrCh; rErr == nil {
+		t.Fatal("expected targeted reset B to return error")
+	}
+	recA := <-recACh
+	if recA.Code != http.StatusOK {
+		t.Fatalf("expected model A PUT 4096/3333 to succeed, got %d %s", recA.Code, recA.Body.String())
+	}
+
+	// Verify A retained 4096/3333 across disk, active runtime, and oMLX context,
+	// while B rolled back to 8192/1234.
+	rtA, okA := lib.PresetForRuntimeModel(modelA)
+	if !okA || rtA.ContextLength == nil || *rtA.ContextLength != 4096 || rtA.MaxTokens == nil || *rtA.MaxTokens != 3333 {
+		t.Fatalf("model A runtime preset corrupted: ok=%v rt=%+v", okA, rtA)
+	}
+	if ctxA, ok := backend.ModelContextPreset(modelA); !ok || ctxA != 4096 {
+		t.Fatalf("model A oMLX context corrupted: ok=%v ctx=%d", ok, ctxA)
+	}
+	rtB, okB := lib.PresetForRuntimeModel(modelB)
+	if !okB || rtB.ContextLength == nil || *rtB.ContextLength != 8192 || rtB.MaxTokens == nil || *rtB.MaxTokens != 1234 {
+		t.Fatalf("model B runtime preset not restored: ok=%v rt=%+v", okB, rtB)
+	}
+	if ctxB, ok := backend.ModelContextPreset(modelB); !ok || ctxB != 8192 {
+		t.Fatalf("model B oMLX context not restored: ok=%v ctx=%d", ok, ctxB)
+	}
+}
+
+func TestR4P1_5_StrictPiSyncRunsBeforeLocalHealthSQLiteCommitAndRollsBackOnCommitErr(t *testing.T) {
+	readPiMaxTokens := func(t *testing.T, stateDir string) []uint64 {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(localmodels.ManagedPiDir(stateDir), "models.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Providers map[string]struct {
+				Models []struct {
+					MaxTokens uint64 `json:"maxTokens"`
+				} `json:"models"`
+			} `json:"providers"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		var out []uint64
+		for _, p := range doc.Providers {
+			for _, m := range p.Models {
+				out = append(out, m.MaxTokens)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	// Part A: Corrupt Pi tracker -> strict Pi sync fails BEFORE SQLite commits override deletion.
+	t.Run("corrupt_pi_tracker_preserves_sqlite_overrides", func(t *testing.T) {
+		stateDir := t.TempDir()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+			case r.URL.Path == "/admin/api/models":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []map[string]any{
+						{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+						{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+					},
+				})
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}
+		}))
+		defer srv.Close()
+
+		backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+			BinaryPath:            "/usr/local/bin/omlx",
+			BaseURL:               srv.URL,
+			TotalMemoryBytes:      24 << 30,
+			MemoryGuardGB:         15,
+			HotCacheMaxSize:       "1GB",
+			PagedSSDCacheMaxSize:  "32GB",
+			MaxConcurrentRequests: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib := localmodels.New(localmodels.Options{
+			StateDirectory:    stateDir,
+			Backends:          []localmodels.LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		d := &Daemon{
+			computerID:           "comp-r4-p1-5a",
+			localModels:          lib,
+			defaultIdleUnloadTTL: 15 * time.Minute,
+		}
+		svc, err := lh.NewService(lh.ServiceOptions{
+			DBPath:        filepath.Join(t.TempDir(), "lh.sqlite"),
+			ComputerID:    d.computerID,
+			KnobApplier:   &daemonHealthAdapter{daemon: d},
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = svc.Close() }()
+		d.healthService = svc
+
+		handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+			StateDir:        stateDir,
+			Library:         lib,
+			OnResetDefaults: d.ResetLocalModelDefaults,
+		})
+		for _, m := range lib.Snapshot().Models {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(
+				http.MethodPut,
+				"/v1/local-models/presets",
+				strings.NewReader(`{"model_id":"`+m.ID+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+			))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("seed PUT %s failed: %d %s", m.ID, rec.Code, rec.Body.String())
+			}
+		}
+
+		quiet := uint64(500)
+		lib.SetForegroundQuietMs(&quiet)
+		if _, err := svc.Store().SetOverride(lh.KnobForegroundQuietMs, "500", "snap-p1-5", true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Corrupt Pi preset tracker file.
+		trackerPath := filepath.Join(localmodels.ManagedPiDir(stateDir), "preset-applied-max-tokens-lingerx.json")
+		if err := os.WriteFile(trackerPath, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		recDel := httptest.NewRecorder()
+		handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+		if recDel.Code != http.StatusInternalServerError {
+			t.Fatalf("expected HTTP 500 on corrupt Pi tracker, got %d %s", recDel.Code, recDel.Body.String())
+		}
+
+		overrides, err := svc.Store().ListOverrides()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(overrides) != 1 {
+			t.Fatalf("LocalHealth SQLite override was prematurely committed/deleted before strict Pi sync: got %d overrides, want 1", len(overrides))
+		}
+		if q := lib.ForegroundQuietMs(); q == nil || *q != 500 {
+			t.Fatalf("ForegroundQuietMs not restored to 500: got %v", q)
+		}
+		listDoc, err := lib.PresetStore().List()
+		if err != nil || len(listDoc.Presets) != 2 {
+			t.Fatalf("disk presets not restored after strict Pi failure: err=%v count=%d", err, len(listDoc.Presets))
+		}
+	})
+
+	// Part B: Non-reload preset-affected branch (idle model) with corrupt Pi tracker still preserves SQLite override.
+	t.Run("non_reload_branch_corrupt_pi_tracker_preserves_sqlite_overrides", func(t *testing.T) {
+		stateDir := t.TempDir()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"idle-model-8b"}]}`))
+			case "/admin/api/models":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []map[string]any{{"id": "idle-model-8b", "loaded": false, "context_length": 32768}},
+				})
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		defer srv.Close()
+
+		backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+			BinaryPath:            "/usr/local/bin/omlx",
+			BaseURL:               srv.URL,
+			TotalMemoryBytes:      24 << 30,
+			MemoryGuardGB:         15,
+			HotCacheMaxSize:       "1GB",
+			PagedSSDCacheMaxSize:  "32GB",
+			MaxConcurrentRequests: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib := localmodels.New(localmodels.Options{
+			StateDirectory:    stateDir,
+			Backends:          []localmodels.LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		d := &Daemon{
+			computerID:           "comp-r4-p1-5b",
+			localModels:          lib,
+			defaultIdleUnloadTTL: 15 * time.Minute,
+		}
+		svc, err := lh.NewService(lh.ServiceOptions{
+			DBPath:        filepath.Join(t.TempDir(), "lh.sqlite"),
+			ComputerID:    d.computerID,
+			KnobApplier:   &daemonHealthAdapter{daemon: d},
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = svc.Close() }()
+		d.healthService = svc
+
+		handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+			StateDir:        stateDir,
+			Library:         lib,
+			OnResetDefaults: d.ResetLocalModelDefaults,
+		})
+		modelID := lib.Snapshot().Models[0].ID
+		recPut := httptest.NewRecorder()
+		handler.ServeHTTP(recPut, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelID+`","apply_now":false,"preset":{"max_tokens":1234}}`),
+		))
+		if recPut.Code != http.StatusOK {
+			t.Fatalf("seed idle PUT failed: %d %s", recPut.Code, recPut.Body.String())
+		}
+		quiet := uint64(500)
+		lib.SetForegroundQuietMs(&quiet)
+		if _, err := svc.Store().SetOverride(lh.KnobForegroundQuietMs, "500", "snap-p1-5b", true); err != nil {
+			t.Fatal(err)
+		}
+		piDir := localmodels.ManagedPiDir(stateDir)
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(piDir, "preset-applied-max-tokens-lingerx.json"), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		recDel := httptest.NewRecorder()
+		handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+		if recDel.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 on non-reload corrupt Pi tracker, got %d %s", recDel.Code, recDel.Body.String())
+		}
+		overrides, err := svc.Store().ListOverrides()
+		if err != nil || len(overrides) != 1 {
+			t.Fatalf("expected 1 SQLite override preserved on non-reload Pi error, err=%v count=%d", err, len(overrides))
+		}
+	})
+
+	// Part C: Healthy Pi sync succeeds in VerifyBeforeCommit, then SQLite CommitLocalModelResetTx
+	// fails on ownership drift -> rollbackPresetsOnErr reverts Pi models.json back to 1234!
+	t.Run("sqlite_commit_failure_rolls_back_pi_and_presets", func(t *testing.T) {
+		stateDir := t.TempDir()
+		var mutateOverrideOnLoad func()
+		var mutatedOnce sync.Once
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"}]}`))
+			case r.URL.Path == "/admin/api/models":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []map[string]any{{"id": "model-a-8b", "loaded": true, "context_length": 32768}},
+				})
+			case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+				if mutateOverrideOnLoad != nil {
+					mutatedOnce.Do(mutateOverrideOnLoad)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		defer srv.Close()
+
+		backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+			BinaryPath:            "/usr/local/bin/omlx",
+			BaseURL:               srv.URL,
+			TotalMemoryBytes:      24 << 30,
+			MemoryGuardGB:         15,
+			HotCacheMaxSize:       "1GB",
+			PagedSSDCacheMaxSize:  "32GB",
+			MaxConcurrentRequests: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib := localmodels.New(localmodels.Options{
+			StateDirectory:    stateDir,
+			Backends:          []localmodels.LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		d := &Daemon{
+			computerID:           "comp-r4-p1-5c",
+			localModels:          lib,
+			defaultIdleUnloadTTL: 15 * time.Minute,
+		}
+		svc, err := lh.NewService(lh.ServiceOptions{
+			DBPath:        filepath.Join(t.TempDir(), "lh.sqlite"),
+			ComputerID:    d.computerID,
+			KnobApplier:   &daemonHealthAdapter{daemon: d},
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = svc.Close() }()
+		d.healthService = svc
+
+		handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+			StateDir:        stateDir,
+			Library:         lib,
+			OnResetDefaults: d.ResetLocalModelDefaults,
+		})
+		modelID := lib.Snapshot().Models[0].ID
+		recPut := httptest.NewRecorder()
+		handler.ServeHTTP(recPut, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+modelID+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+		))
+		if recPut.Code != http.StatusOK {
+			t.Fatalf("seed PUT failed: %d %s", recPut.Code, recPut.Body.String())
+		}
+
+		quiet := uint64(500)
+		lib.SetForegroundQuietMs(&quiet)
+		if _, err := svc.Store().SetOverride(lh.KnobForegroundQuietMs, "500", "snap-orig", true); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate external override drift during reload so CommitLocalModelResetTx fails AFTER VerifyBeforeCommit synced Pi!
+		mutateOverrideOnLoad = func() {
+			_, _ = svc.Store().SetOverride(lh.KnobForegroundQuietMs, "700", "snap-drifted", true)
+		}
+
+		recDel := httptest.NewRecorder()
+		handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+		if recDel.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 when SQLite commit fails on override drift, got %d %s", recDel.Code, recDel.Body.String())
+		}
+
+		// Pi models.json MUST be rolled back to 1234 and disk preset restored!
+		gotPi := readPiMaxTokens(t, stateDir)
+		if len(gotPi) != 1 || gotPi[0] != 1234 {
+			t.Fatalf("Pi models.json not rolled back after SQLite commit failure: got %v, want [1234]", gotPi)
+		}
+		if saved, exists, err := lib.PresetStore().Get(modelID); err != nil || !exists || saved.MaxTokens == nil || *saved.MaxTokens != 1234 {
+			t.Fatalf("disk preset not restored after SQLite commit failure: exists=%v err=%v saved=%+v", exists, err, saved)
+		}
+	})
+}
+
+func TestR4P1_8_GlobalResetSuccessPreservesPostReloadDeferredFreezeOnModelA(t *testing.T) {
+	stateDir := t.TempDir()
+	var loadsA atomic.Int32
+	var blockB atomic.Bool
+	loadBEntered := make(chan struct{}, 2)
+	releaseLoadB := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+					{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+				},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			if strings.Contains(r.URL.Path, "model-a-8b") {
+				loadsA.Add(1)
+			} else if blockB.Load() && strings.Contains(r.URL.Path, "model-b-8b") {
+				select {
+				case loadBEntered <- struct{}{}:
+				default:
+				}
+				<-releaseLoadB
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	var modelA, modelB string
+	for _, m := range lib.Snapshot().Models {
+		if strings.Contains(m.ID, "model-a") {
+			modelA = m.ID
+		} else {
+			modelB = m.ID
+		}
+	}
+
+	d := &Daemon{
+		localModels:          lib,
+		defaultIdleUnloadTTL: 15 * time.Minute,
+	}
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        stateDir,
+		Library:         lib,
+		OnResetDefaults: d.ResetLocalModelDefaults,
+	})
+
+	for _, id := range []string{modelA, modelB} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+id+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+		))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("seed PUT %s failed: %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+	loadsA.Store(0)
+	blockB.Store(true)
+
+	// Start global immediate DELETE: A reloads to defaults, B blocks in /load.
+	recDelCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+		recDelCh <- rec
+	}()
+	select {
+	case <-loadBEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for global reset to reach model B /load")
+	}
+	loadsAAfterAReload := loadsA.Load()
+	if loadsAAfterAReload != 1 {
+		close(releaseLoadB)
+		t.Fatalf("expected model A to have completed 1 reload before B started, got %d", loadsAAfterAReload)
+	}
+
+	// While B is blocked, deferred PUT 3333 on model A succeeds.
+	recDeferredA := httptest.NewRecorder()
+	handler.ServeHTTP(recDeferredA, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelA+`","apply_now":false,"preset":{"max_tokens":3333}}`),
+	))
+	if recDeferredA.Code != http.StatusOK {
+		close(releaseLoadB)
+		t.Fatalf("deferred PUT 3333 on A failed: %d %s", recDeferredA.Code, recDeferredA.Body.String())
+	}
+
+	// Unblock B -> global reset succeeds 200!
+	close(releaseLoadB)
+	recDel := <-recDelCh
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("global immediate DELETE failed: %d %s", recDel.Code, recDel.Body.String())
+	}
+
+	if loadsA.Load() != loadsAAfterAReload {
+		t.Fatalf("model A unexpectedly reloaded again: %d vs %d", loadsA.Load(), loadsAAfterAReload)
+	}
+	// Model A MUST NOT leak 3333 into active runtime or Pi models.json!
+	if rtA, okA := lib.PresetForRuntimeModel(modelA); okA {
+		t.Fatalf("global reset wiped model A's post-reload freeze and leaked deferred preset 3333: %+v", rtA)
+	}
+	rawPi, err := os.ReadFile(filepath.Join(localmodels.ManagedPiDir(stateDir), "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var piDoc struct {
+		Providers map[string]struct {
+			Models []struct {
+				ID        string `json:"id"`
+				MaxTokens uint64 `json:"maxTokens"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(rawPi, &piDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range piDoc.Providers {
+		for _, m := range p.Models {
+			if m.MaxTokens == 3333 {
+				t.Fatalf("Pi models.json leaked post-reload deferred preset 3333 for %s", m.ID)
+			}
+		}
+	}
+	// Disk MUST still keep 3333 for A's next load.
+	if savedA, ok, err := lib.PresetStore().Get(modelA); err != nil || !ok || savedA.MaxTokens == nil || *savedA.MaxTokens != 3333 {
+		t.Fatalf("expected disk to keep 3333 for A next load, ok=%v err=%v saved=%+v", ok, err, savedA)
+	}
+}
+
+func TestR4P2_2_PartialIdleTTLFanoutFailureRollsBackUpdatedModel(t *testing.T) {
+	stateDir := t.TempDir()
+	var mu sync.Mutex
+	remoteTTL := map[string]int{
+		"model-a-8b": 1800,
+		"model-b-8b": 1800,
+	}
+	var settingsCalls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+					{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+				},
+			})
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/settings"):
+			var body struct {
+				IdleTimeout *int `json:"idle_timeout"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			settingsCalls++
+			callNum := settingsCalls
+			target := "model-a-8b"
+			if strings.Contains(r.URL.Path, "model-b-8b") {
+				target = "model-b-8b"
+			}
+			if callNum == 2 {
+				mu.Unlock()
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"second model settings failed"}`))
+				return
+			}
+			if body.IdleTimeout != nil {
+				remoteTTL[target] = *body.IdleTimeout
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+		IdleUnloadTTL:     30 * time.Minute,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	// No LocalHealth service configured; default TTL is 15m (900s), current is 30m (1800s).
+	d := &Daemon{
+		localModels:          lib,
+		defaultIdleUnloadTTL: 15 * time.Minute,
+	}
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        stateDir,
+		Library:         lib,
+		OnResetDefaults: d.ResetLocalModelDefaults,
+	})
+
+	recDel := httptest.NewRecorder()
+	handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+	if recDel.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 on mid-loop TTL failure, got %d %s", recDel.Code, recDel.Body.String())
+	}
+
+	if got := lib.IdleUnloadTTL(); got != 30*time.Minute {
+		t.Fatalf("Library TTL not restored to 30m: got %v", got)
+	}
+	mu.Lock()
+	ttlA := remoteTTL["model-a-8b"]
+	ttlB := remoteTTL["model-b-8b"]
+	calls := settingsCalls
+	mu.Unlock()
+	if ttlA != 1800 || ttlB != 1800 {
+		t.Fatalf("partial TTL fan-out did not roll back already-updated model: A=%d B=%d (want 1800/1800)", ttlA, ttlB)
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 /settings calls (A=900, B=900 fail, A=1800 rollback), got %d", calls)
+	}
+}
+
+func TestR4P2_3_FailedGlobalResetCompensatesPerModelMaxConcurrencyOverride(t *testing.T) {
+	stateDir := t.TempDir()
+	var failModelA atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{"id": "model-a-8b", "loaded": true, "context_length": 32768}},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			if failModelA.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"model-a load failed"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	modelA := lib.Snapshot().Models[0].ID
+	d := &Daemon{
+		computerID:           "comp-r4-p2-3",
+		localModels:          lib,
+		defaultIdleUnloadTTL: 15 * time.Minute,
+	}
+	svc, err := lh.NewService(lh.ServiceOptions{
+		DBPath:        filepath.Join(t.TempDir(), "lh.sqlite"),
+		ComputerID:    d.computerID,
+		KnobApplier:   &daemonHealthAdapter{daemon: d},
+		DisableTicker: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = svc.Close() }()
+	d.healthService = svc
+
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        stateDir,
+		Library:         lib,
+		OnResetDefaults: d.ResetLocalModelDefaults,
+	})
+	recPut := httptest.NewRecorder()
+	handler.ServeHTTP(recPut, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelA+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+	))
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("seed PUT failed: %d %s", recPut.Code, recPut.Body.String())
+	}
+
+	// Set MaxConcurrencyOverride=1 and persist the matching LocalHealth override.
+	lib.SetMaxConcurrencyOverride(modelA, 1)
+	if _, err := svc.Store().SetOverride(lh.KnobMaxConcurrencyPrefix+modelA, "1", "snap-conc", true); err != nil {
+		t.Fatal(err)
+	}
+
+	failModelA.Store(true)
+	recDel := httptest.NewRecorder()
+	handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+	if recDel.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 on failed global reset, got %d %s", recDel.Code, recDel.Body.String())
+	}
+
+	overrides, err := svc.Store().ListOverrides()
+	if err != nil || len(overrides) != 1 {
+		t.Fatalf("expected 1 SQLite override preserved, err=%v count=%d", err, len(overrides))
+	}
+	if limit, ok := lib.MaxConcurrencyOverride(modelA); !ok || limit != 1 {
+		t.Fatalf("MaxConcurrencyOverride lost after failed global reset: got (%d, %v), want (1, true)", limit, ok)
+	}
+}
+
+func TestR4P2_7_DaemonResetLocalModelDefaultsRespectsCallerContextCancellationWhileQueued(t *testing.T) {
+	stateDir := t.TempDir()
+	loadBEntered := make(chan struct{}, 2)
+	releaseLoadB := make(chan struct{})
+	var blockB atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+					{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+				},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			if blockB.Load() && strings.Contains(r.URL.Path, "model-b-8b") {
+				select {
+				case loadBEntered <- struct{}{}:
+				default:
+				}
+				<-releaseLoadB
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	d := &Daemon{
+		localModels:          lib,
+		defaultIdleUnloadTTL: 15 * time.Minute,
+	}
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        stateDir,
+		Library:         lib,
+		OnResetDefaults: d.ResetLocalModelDefaults,
+	})
+	for _, m := range lib.Snapshot().Models {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+m.ID+`","apply_now":true,"preset":{"max_tokens":1234}}`),
+		))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("seed PUT %s failed: %d %s", m.ID, rec.Code, rec.Body.String())
+		}
+	}
+
+	blockB.Store(true)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, rErr := d.ResetLocalModelDefaults(context.Background(), "")
+		firstDone <- rErr
+	}()
+	select {
+	case <-loadBEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first global reset to block in model B /load")
+	}
+
+	// Second call with a 20 ms deadline MUST return promptly while the first call is still blocked.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, secondErr := d.ResetLocalModelDefaults(shortCtx, "")
+	elapsed := time.Since(start)
+	if !errors.Is(secondErr, context.DeadlineExceeded) {
+		close(releaseLoadB)
+		t.Fatalf("expected context.DeadlineExceeded from second ResetLocalModelDefaults, got %v", secondErr)
+	}
+	if elapsed > 200*time.Millisecond {
+		close(releaseLoadB)
+		t.Fatalf("second ResetLocalModelDefaults blocked past deadline instead of returning promptly: %v", elapsed)
+	}
+
+	// Unblock first reset and confirm clean completion.
+	close(releaseLoadB)
+	if firstErr := <-firstDone; firstErr != nil {
+		t.Fatalf("first ResetLocalModelDefaults failed after unblocking: %v", firstErr)
 	}
 }
