@@ -195,7 +195,7 @@ func ResolveExecutable(ctx context.Context, kind string, options DiscoveryOption
 	if budget <= 0 {
 		budget = discoveryStageBudget
 	}
-	walk, cancel := context.WithTimeout(ctx, candidateWalkStageBudget(definition.Type)*budget)
+	walk, cancel := context.WithTimeout(ctx, candidateWalkBudget(definition.Type, budget))
 	defer cancel()
 	candidates = prioritizeNewerManagedCandidate(walk, definition.Type, candidates, options, budget)
 	if definition.Type == "cursor" {
@@ -419,7 +419,7 @@ func diagnose(ctx context.Context, kind, executable, protocol string, options Di
 	// One deadline bounds the whole walk at a single candidate's worst case, so
 	// a host with several slow candidates cannot multiply startup discovery;
 	// lower-priority fallbacks spend only what earlier candidates left.
-	walk, cancel := context.WithTimeout(ctx, candidateWalkStageBudget(kind)*budget)
+	walk, cancel := context.WithTimeout(ctx, candidateWalkBudget(kind, budget))
 	defer cancel()
 	candidates = prioritizeNewerManagedCandidate(walk, kind, candidates, options, budget)
 	var firstFailure *RuntimeDiagnostic
@@ -728,11 +728,11 @@ const candidateWalkStages = 4
 // candidate and a later Cursor CLI's version and protocol probes.
 const cursorCandidateWalkStages = 6
 
-func candidateWalkStageBudget(kind string) time.Duration {
+func candidateWalkBudget(kind string, budget time.Duration) time.Duration {
 	if kind == "cursor" {
-		return cursorCandidateWalkStages
+		return cursorCandidateWalkStages * budget
 	}
-	return candidateWalkStages
+	return candidateWalkStages * budget
 }
 
 // diagnoseCandidate probes one executable. definitive reports a failure that

@@ -959,11 +959,11 @@ func TestDiscoveryNonCursorManagedClaudeSurvivesOver64HostPATHCandidates(t *test
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses POSIX scripts")
 	}
-	if got := candidateWalkStageBudget("claude"); got != 4 {
-		t.Fatalf("candidateWalkStageBudget(claude) = %d, want 4", got)
+	if got := candidateWalkBudget("claude", time.Second); got != 4*time.Second {
+		t.Fatalf("candidateWalkBudget(claude, 1s) = %s, want 4s", got)
 	}
-	if got := candidateWalkStageBudget("cursor"); got != 6 {
-		t.Fatalf("candidateWalkStageBudget(cursor) = %d, want 6", got)
+	if got := candidateWalkBudget("cursor", time.Second); got != 6*time.Second {
+		t.Fatalf("candidateWalkBudget(cursor, 1s) = %s, want 6s", got)
 	}
 
 	root := t.TempDir()
