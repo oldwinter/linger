@@ -651,12 +651,12 @@ extension LingerAppStore {
         runStopTimeoutTask?.cancel()
         runStopTimeoutTask = nil
         runStopRetryState = RunStopRetryState()
-        runStopVisitEpoch &+= 1
+        advanceRunStopVisitEpoch()
     }
 
     public func leaveRunStopSurface(roomId: String, runId: String? = nil) {
         guard runStopRetryState.phase != .idle else {
-            runStopVisitEpoch &+= 1
+            advanceRunStopVisitEpoch()
             return
         }
         guard runStopRetryState.roomId == roomId else { return }

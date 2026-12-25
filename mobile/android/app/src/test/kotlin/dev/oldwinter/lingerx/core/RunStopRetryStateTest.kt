@@ -1,5 +1,22 @@
 package dev.oldwinter.lingerx.core
 
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -327,5 +344,226 @@ class RunStopRetryStateTest {
         val busyState = state.copy(busy = true)
         assertTrue(busyState.canViewRoomStopControl("room_1"))
         assertFalse(busyState.canWriteRoom("room_1"))
+    }
+
+    private fun activeChatState(roomId: String = "room_1", runId: String = "run_a"): LingerUiState {
+        val host = HostProfileDto(id = "host_1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val owner = ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")
+        val core = CoreScopeDto(
+            phase = "connected",
+            online = true,
+            activeHost = host,
+            identity = CurrentIdentityDto(listOf(owner), AccountRefDto("acc_1")),
+            tenantId = "ten_1",
+        )
+        val room = RoomListItemDto(id = roomId, tenantId = "ten_1", name = "General")
+        val activeRun = RoomRunStatusDto(
+            runId = runId,
+            roomId = roomId,
+            status = RunStatus.ACTIVE,
+            replied = false,
+            createdAt = "2026-12-24T10:00:00Z",
+        )
+        return LingerUiState(
+            route = AppRoute.RoomChat(roomId),
+            nativeCoreActive = true,
+            core = core,
+            roomsScope = RoomsScopeDto(rooms = listOf(room)),
+            activeRoomDetail = RoomDetailScopeDto(
+                roomId = roomId,
+                room = room,
+                runStatuses = listOf(activeRun),
+            ),
+        )
+    }
+
+    @Test
+    fun matchesAttemptRequiresStoppingPhaseSoTimedOutAttemptsCannotDispatchLate() {
+        val stopping = RunStopRetryState().beginStop(
+            roomId = "room_1",
+            runId = "run_a",
+            nowMs = 1_000L,
+            requestId = "req_1",
+            attemptSeq = 1L,
+        )
+        assertTrue(stopping.matchesAttempt("room_1", "run_a", "req_1", 1L))
+
+        val timedOut = stopping.onTimeout(
+            roomId = "room_1",
+            runId = "run_a",
+            requestId = "req_1",
+            nowMs = 9_000L,
+            attemptSeq = 1L,
+        )
+        assertEquals(RunStopPhase.RETRY_REQUIRED, timedOut.phase)
+        assertFalse(timedOut.matchesAttempt("room_1", "run_a", "req_1", 1L))
+
+        val stopped = stopping.onCancelAck(
+            roomId = "room_1",
+            runId = "run_a",
+            requestId = "req_1",
+            status = "canceled",
+            attemptSeq = 1L,
+        )
+        assertEquals(RunStopPhase.STOPPED, stopped.phase)
+        assertFalse(stopped.matchesAttempt("room_1", "run_a", "req_1", 1L))
+    }
+
+    @Test
+    fun retryDispatchesImmediatelyWhileFirstAttemptIsBlockedAndLateFailureDoesNotPollute() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            val scope = CoroutineScope(SupervisorJob() + main)
+            val state = activeChatState()
+            val clockMs = AtomicLong(1_000L)
+            val attempt1Entered = CountDownLatch(1)
+            val releaseAttempt1 = CountDownLatch(1)
+            val attempt1Done = CountDownLatch(1)
+            val attempt2Entered = CountDownLatch(1)
+            val attempt2Done = CountDownLatch(1)
+            val callCount = AtomicInteger(0)
+            val dispatchedRequestIds = Collections.synchronizedList(mutableListOf<String>())
+            val toasts = Collections.synchronizedList(mutableListOf<RoomRunStopToast>())
+
+            val coordinator = RoomRunStopCoordinator(
+                scope = scope,
+                workspaceScope = scope,
+                currentState = { state },
+                currentTicket = { 1L },
+                dispatchCancel = { _, runId, reqId ->
+                    dispatchedRequestIds.add(reqId)
+                    if (callCount.incrementAndGet() == 1) {
+                        attempt1Entered.countDown()
+                        assertTrue("timed out waiting to release attempt 1", releaseAttempt1.await(5, TimeUnit.SECONDS))
+                        ActionResponseDto(ok = false, message = "late 503 from hung attempt 1")
+                    } else {
+                        attempt2Entered.countDown()
+                        ActionResponseDto(
+                            ok = true,
+                            data = buildJsonObject {
+                                put("run_id", runId)
+                                put("status", "canceled")
+                            },
+                        )
+                    }
+                },
+                onToast = { toasts.add(it) },
+                ioDispatcher = Dispatchers.IO,
+                nowMs = { clockMs.get() },
+                timeoutMs = 80L,
+            )
+
+            try {
+                // Attempt 1 starts and hangs indefinitely inside dispatchCancel.
+                withContext(main) {
+                    coordinator.stopRoomRun(state, "room_1", "run_a") { attempt1Done.countDown() }
+                }
+                assertTrue("attempt 1 did not enter dispatchCancel", attempt1Entered.await(3, TimeUnit.SECONDS))
+
+                // Advance virtual clock across the 80ms test timeout window so onTimeout fires cleanly.
+                clockMs.set(9_500L)
+                val retryState = withTimeout(3_000L) {
+                    coordinator.state.first { it.phase == RunStopPhase.RETRY_REQUIRED }
+                }
+                assertEquals(RunStopFailureReason.TIMEOUT, retryState.failureReason)
+                val firstRequestId = retryState.requestId
+                assertEquals(1L, attempt1Done.count)
+
+                // User taps Retry while Attempt 1 is STILL blocked: Attempt 2 must dispatch
+                // immediately and succeed before Attempt 1 ever unblocks.
+                withContext(main) {
+                    coordinator.stopRoomRun(
+                        origin = state,
+                        roomId = "room_1",
+                        runId = "run_a",
+                        expectedRequestId = firstRequestId,
+                    ) { attempt2Done.countDown() }
+                }
+                assertTrue(
+                    "attempt 2 was blocked behind hung attempt 1 instead of dispatching immediately",
+                    attempt2Entered.await(2, TimeUnit.SECONDS),
+                )
+                assertTrue("attempt 2 did not finish while attempt 1 stayed hung", attempt2Done.await(2, TimeUnit.SECONDS))
+
+                val stoppedState = withContext(main) { coordinator.state.value }
+                assertEquals(RunStopPhase.STOPPED, stoppedState.phase)
+                assertEquals(2L, stoppedState.attemptSeq)
+                assertEquals(listOf(firstRequestId, firstRequestId), dispatchedRequestIds)
+
+                val toastsBeforeLateReturn = toasts.toList()
+                // Now unblock hung Attempt 1 with a late 503 failure; it must NOT downgrade STOPPED or emit an error toast.
+                releaseAttempt1.countDown()
+                assertTrue("attempt 1 did not settle after release", attempt1Done.await(3, TimeUnit.SECONDS))
+
+                val finalState = withContext(main) { coordinator.state.value }
+                assertEquals(RunStopPhase.STOPPED, finalState.phase)
+                assertEquals(2L, finalState.attemptSeq)
+                assertNull(finalState.failureReason)
+                assertEquals(toastsBeforeLateReturn, toasts.toList())
+            } finally {
+                releaseAttempt1.countDown()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun queuedAttemptTimedOutBeforeIoExecutionDoesNotDispatchLate() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            val ioExecutor = Executors.newSingleThreadExecutor()
+            ioExecutor.asCoroutineDispatcher().use { singleIo ->
+                val scope = CoroutineScope(SupervisorJob() + main)
+                val state = activeChatState()
+                val clockMs = AtomicLong(1_000L)
+                val ioOccupied = CountDownLatch(1)
+                val releaseIo = CountDownLatch(1)
+                val attemptDone = CountDownLatch(1)
+                val dispatches = AtomicInteger(0)
+                val toasts = Collections.synchronizedList(mutableListOf<RoomRunStopToast>())
+
+                // Occupy the single-threaded test IO executor so Attempt 1 stays queued past timeout.
+                val blocker = ioExecutor.submit {
+                    ioOccupied.countDown()
+                    releaseIo.await(5, TimeUnit.SECONDS)
+                }
+                assertTrue(ioOccupied.await(2, TimeUnit.SECONDS))
+
+                val coordinator = RoomRunStopCoordinator(
+                    scope = scope,
+                    workspaceScope = scope,
+                    currentState = { state },
+                    currentTicket = { 1L },
+                    dispatchCancel = { _, _, _ ->
+                        dispatches.incrementAndGet()
+                        ActionResponseDto(ok = true)
+                    },
+                    onToast = { toasts.add(it) },
+                    ioDispatcher = singleIo,
+                    nowMs = { clockMs.get() },
+                    timeoutMs = 80L,
+                )
+
+                try {
+                    withContext(main) {
+                        coordinator.stopRoomRun(state, "room_1", "run_a") { attemptDone.countDown() }
+                    }
+                    clockMs.set(9_500L)
+                    val timedOut = withTimeout(3_000L) {
+                        coordinator.state.first { it.phase == RunStopPhase.RETRY_REQUIRED }
+                    }
+                    assertEquals(RunStopFailureReason.TIMEOUT, timedOut.failureReason)
+
+                    // Release the IO thread after timeout: queued Attempt 1 must see matchesAttempt == false
+                    // and skip dispatchCancel without emitting a duplicate NOT_DELIVERED toast.
+                    releaseIo.countDown()
+                    blocker.get(3, TimeUnit.SECONDS)
+                    assertTrue(attemptDone.await(3, TimeUnit.SECONDS))
+                    assertEquals(0, dispatches.get())
+                    assertEquals(listOf(RoomRunStopToast.TIMEOUT), toasts.toList())
+                } finally {
+                    releaseIo.countDown()
+                    scope.cancel()
+                }
+            }
+        }
     }
 }

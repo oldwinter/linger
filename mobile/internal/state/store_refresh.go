@@ -520,10 +520,12 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			return activeRuns[i].UpdatedAt.After(activeRuns[j].UpdatedAt)
 		})
 		s.activeRuns = activeRuns
+		s.pruneCancelAttemptSeqLocked()
 		s.runningTasks = runningTasks
 		s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
 	} else if tenantID != s.tenantID {
 		s.activeRuns = nil
+		s.pruneCancelAttemptSeqLocked()
 		s.runningTasks = nil
 		s.runningTasksByRoom = nil
 	}

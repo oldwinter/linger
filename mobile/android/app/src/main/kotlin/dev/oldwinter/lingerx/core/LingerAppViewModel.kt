@@ -89,12 +89,32 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val dirtyScopes: SharedFlow<List<String>> = _dirtyScopes.asSharedFlow()
 
-    private val _runStopRetryState = MutableStateFlow(RunStopRetryState())
-    val runStopRetryState: StateFlow<RunStopRetryState> = _runStopRetryState.asStateFlow()
-    private var runStopTimeoutJob: Job? = null
-    private var runStopIdentityKey: Any? = null
-    private var runStopVisitRoute: AppRoute.RoomChat? = null
-    private val runStopAttemptCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val runStopCoordinator = RoomRunStopCoordinator(
+        scope = viewModelScope,
+        workspaceScope = workspaceJobs,
+        currentState = { _uiState.value },
+        currentTicket = { hostRequest.get() },
+        dispatchCancel = { cleanRoom, cleanRun, requestId ->
+            CoreBridge.dispatch(
+                "runs.cancel",
+                buildJsonObject {
+                    put("room_id", cleanRoom)
+                    put("run_id", cleanRun)
+                    put("request_id", requestId)
+                },
+            )
+        },
+        onToast = { toast ->
+            val resId = when (toast) {
+                RoomRunStopToast.OFFLINE -> R.string.run_stop_offline_hint
+                RoomRunStopToast.TIMEOUT -> R.string.run_stop_timeout_hint
+                RoomRunStopToast.NOT_DELIVERED -> R.string.run_stop_not_delivered
+                RoomRunStopToast.STOP_REQUESTED -> R.string.runwatch_stop_requested_toast
+            }
+            showToast(appString(resId), isError = toast.isError)
+        },
+    )
+    val runStopRetryState: StateFlow<RunStopRetryState> = runStopCoordinator.state
 
     val voicePack: VoicePackManager = VoicePackManager(application.applicationContext, viewModelScope) { _uiState.value }
     private val voiceClient = VoiceClient(
@@ -1644,43 +1664,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     internal fun clearRunStopRetryState() {
-        runStopTimeoutJob?.cancel()
-        runStopTimeoutJob = null
-        runStopIdentityKey = null
-        runStopVisitRoute = null
-        _runStopRetryState.value = RunStopRetryState()
+        runStopCoordinator.clear()
     }
 
     private fun reconcileRunStopState(current: LingerUiState) {
-        val currentStop = _runStopRetryState.value
-        if (currentStop.phase == RunStopPhase.IDLE) return
-        val identity = current.identityKey()
-        val chatRoute = current.route as? AppRoute.RoomChat
-        if (current.core.biometricLocked || current.workspaceBlocked ||
-            chatRoute == null ||
-            chatRoute !== runStopVisitRoute ||
-            chatRoute.roomId != currentStop.roomId ||
-            (runStopIdentityKey != null && runStopIdentityKey != identity)
-        ) {
-            clearRunStopRetryState()
-            return
-        }
-        val detail = current.activeRoomDetail?.takeIf { it.roomId == currentStop.roomId }
-        val activeTarget = detail?.let { selectActiveStopTargetRun(it.runStatuses, it.roomId) }
-        val trackedRun = detail?.runStatuses?.firstOrNull { it.runId == currentStop.runId }
-        val isTerminal = trackedRun != null && !trackedRun.isActive
-        val reconciled = currentStop.reconcileActiveRun(
-            activeRoomId = chatRoute.roomId,
-            activeRunId = activeTarget?.runId,
-            activeRunIsTerminal = isTerminal,
-        )
-        if (reconciled != currentStop) {
-            if (reconciled.phase == RunStopPhase.IDLE) {
-                clearRunStopRetryState()
-            } else {
-                _runStopRetryState.value = reconciled
-            }
-        }
+        runStopCoordinator.reconcile(current)
     }
 
     internal fun stopRoomRun(
@@ -1690,184 +1678,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         expectedRequestId: String? = null,
         done: () -> Unit = {},
     ) {
-        val cleanRoom = roomId.trim()
-        val cleanRun = runId.trim()
-        val originChatRoute = origin.route as? AppRoute.RoomChat
-        if (cleanRoom.isEmpty() || cleanRun.isEmpty() ||
-            originChatRoute == null ||
-            originChatRoute.roomId != cleanRoom ||
-            _uiState.value.route !== originChatRoute
-        ) {
-            done()
-            return
-        }
-        val currentStop = _runStopRetryState.value
-        if (expectedRequestId != null &&
-            (!currentStop.matchesRequest(cleanRoom, cleanRun, expectedRequestId) ||
-                currentStop.phase != RunStopPhase.RETRY_REQUIRED)
-        ) {
-            done()
-            return
-        }
-        val startedAt = System.currentTimeMillis()
-        val allocatedSeq = runStopAttemptCounter.incrementAndGet()
-        val nextState = currentStop.beginStop(
-            roomId = cleanRoom,
-            runId = cleanRun,
-            nowMs = startedAt,
-            requestId = expectedRequestId ?: newRunStopRequestId(cleanRun),
-            attemptSeq = allocatedSeq,
+        runStopCoordinator.stopRoomRun(
+            origin = origin,
+            roomId = roomId,
+            runId = runId,
+            expectedRequestId = expectedRequestId,
+            done = done,
         )
-        if (nextState == currentStop &&
-            (nextState.phase == RunStopPhase.STOPPING || nextState.phase == RunStopPhase.STOPPED)
-        ) {
-            done()
-            return
-        }
-        val requestId = nextState.requestId
-        val attemptSeq = nextState.attemptSeq
-        runStopIdentityKey = origin.identityKey()
-        runStopVisitRoute = originChatRoute
-        _runStopRetryState.value = nextState
-
-        if (!_uiState.value.core.online && !_uiState.value.core.demoMode) {
-            runStopTimeoutJob?.cancel()
-            runStopTimeoutJob = null
-            _runStopRetryState.update {
-                it.onCancelFailure(
-                    roomId = cleanRoom,
-                    runId = cleanRun,
-                    requestId = requestId,
-                    reason = RunStopFailureReason.OFFLINE,
-                    attemptSeq = attemptSeq,
-                )
-            }
-            if (_uiState.value.route === originChatRoute) {
-                showToast(appString(R.string.run_stop_offline_hint), isError = true)
-            }
-            done()
-            return
-        }
-
-        runStopTimeoutJob?.cancel()
-        runStopTimeoutJob = viewModelScope.launch {
-            delay(RUN_STOP_TIMEOUT_MS)
-            if (_uiState.value.route !== originChatRoute) return@launch
-            val nowMs = System.currentTimeMillis()
-            val timedOut = _runStopRetryState.value.onTimeout(
-                roomId = cleanRoom,
-                runId = cleanRun,
-                requestId = requestId,
-                nowMs = nowMs,
-                attemptSeq = attemptSeq,
-            )
-            if (timedOut != _runStopRetryState.value) {
-                _runStopRetryState.value = timedOut
-                showToast(appString(R.string.run_stop_timeout_hint), isError = true)
-            }
-        }
-
-        val ticket = hostRequest.get()
-        workspaceJobs.launch {
-            try {
-                val result = voiceClient.start {
-                    val live = _uiState.value
-                    if (ticket != hostRequest.get() ||
-                        live.route !== originChatRoute ||
-                        !_runStopRetryState.value.matchesAttempt(cleanRoom, cleanRun, requestId, attemptSeq) ||
-                        !live.canStopRun(origin, cleanRoom, cleanRun)
-                    ) {
-                        return@start null
-                    }
-                    CoreBridge.dispatch("runs.cancel", buildJsonObject {
-                        put("room_id", cleanRoom)
-                        put("run_id", cleanRun)
-                        put("request_id", requestId)
-                    })
-                }
-                if (result == null) {
-                    if (ticket == hostRequest.get() &&
-                        _uiState.value.route === originChatRoute &&
-                        _runStopRetryState.value.matchesAttempt(cleanRoom, cleanRun, requestId, attemptSeq)
-                    ) {
-                        runStopTimeoutJob?.cancel()
-                        runStopTimeoutJob = null
-                        val reason = if (!_uiState.value.core.online) RunStopFailureReason.OFFLINE else RunStopFailureReason.SERVER_UNCONFIRMED
-                        _runStopRetryState.update {
-                            it.onCancelFailure(cleanRoom, cleanRun, requestId, reason, attemptSeq = attemptSeq)
-                        }
-                        showToast(appString(R.string.run_stop_not_delivered), isError = true)
-                    }
-                    return@launch
-                }
-                if (ticket != hostRequest.get() ||
-                    _uiState.value.route !== originChatRoute ||
-                    !_uiState.value.canActOn(origin)
-                ) {
-                    return@launch
-                }
-                val isCurrentAttempt = _runStopRetryState.value.matchesAttempt(cleanRoom, cleanRun, requestId, attemptSeq)
-                val isSameRequest = _runStopRetryState.value.matchesRequest(cleanRoom, cleanRun, requestId)
-                if (result.ok) {
-                    val dataObj = result.data?.jsonObject
-                    val receiptRunId = dataObj?.get("run_id")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    if (receiptRunId.isNotEmpty() && receiptRunId != cleanRun) {
-                        if (isCurrentAttempt) {
-                            runStopTimeoutJob?.cancel()
-                            runStopTimeoutJob = null
-                            _runStopRetryState.update {
-                                it.onCancelFailure(
-                                    roomId = cleanRoom,
-                                    runId = cleanRun,
-                                    requestId = requestId,
-                                    reason = RunStopFailureReason.SERVER_UNCONFIRMED,
-                                    attemptSeq = attemptSeq,
-                                )
-                            }
-                            showToast(appString(R.string.run_stop_not_delivered), isError = true)
-                        }
-                        return@launch
-                    }
-                    if (!isSameRequest) return@launch
-                    val status = dataObj?.get("status")?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val confirmedTerminal = dataObj?.get("confirmed_terminal")?.jsonPrimitive?.booleanOrNull == true
-                    val updated = _runStopRetryState.value.onCancelAck(
-                        roomId = cleanRoom,
-                        runId = cleanRun,
-                        requestId = requestId,
-                        status = status,
-                        confirmedTerminal = confirmedTerminal,
-                        attemptSeq = attemptSeq,
-                    )
-                    _runStopRetryState.value = updated
-                    if (updated.phase == RunStopPhase.STOPPED) {
-                        runStopTimeoutJob?.cancel()
-                        runStopTimeoutJob = null
-                        showToast(appString(R.string.runwatch_stop_requested_toast), isError = false)
-                    } else if (isCurrentAttempt) {
-                        showToast(appString(R.string.runwatch_stop_requested_toast), isError = false)
-                    }
-                } else {
-                    if (isCurrentAttempt) {
-                        runStopTimeoutJob?.cancel()
-                        runStopTimeoutJob = null
-                        _runStopRetryState.update {
-                            it.onCancelFailure(
-                                roomId = cleanRoom,
-                                runId = cleanRun,
-                                requestId = requestId,
-                                reason = RunStopFailureReason.SERVER_UNCONFIRMED,
-                                errorMessage = result.message,
-                                attemptSeq = attemptSeq,
-                            )
-                        }
-                        showToast(appString(R.string.run_stop_not_delivered), isError = true)
-                    }
-                }
-            } finally {
-                done()
-            }
-        }
     }
 
     fun markAllRoomsRead(origin: LingerUiState) {
@@ -3081,6 +2898,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         runCatching { onDevice.close() }
+        runStopCoordinator.clear()
         drafts.flush(); toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release()
         val prior = pendingStop
         pendingStop = voiceClient.close {

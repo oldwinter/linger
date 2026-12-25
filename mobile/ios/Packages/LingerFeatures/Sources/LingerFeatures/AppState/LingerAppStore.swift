@@ -200,6 +200,10 @@ public final class LingerAppStore {
     public private(set) var runStopVisitEpoch: UInt64 = 0
     var runStopAttemptCounter: UInt64 = 0
     var runStopTimeoutTask: Task<Void, Never>?
+
+    internal func advanceRunStopVisitEpoch() {
+        runStopVisitEpoch &+= 1
+    }
     public var liveTerminalBusySessionIds: Set<String> = []
     public var liveSnoozeTargetDecision: PendingDecisionDTO? {
         didSet {
