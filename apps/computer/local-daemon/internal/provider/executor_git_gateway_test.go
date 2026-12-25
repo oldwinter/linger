@@ -13,11 +13,16 @@ import (
 
 func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t *testing.T) {
 	env := map[string]string{
-		"GIT_CONFIG_COUNT":   "1",
-		"GIT_CONFIG_KEY_0":   "user.name",
-		"GIT_CONFIG_VALUE_0": "Dev",
-		"GITHUB_TOKEN":       "ghp_HOST_SECRET_MUST_BE_STRIPPED",
-		"gh_token":           "gho_HOST_SECRET_MUST_BE_STRIPPED",
+		"GIT_CONFIG_COUNT":        "1",
+		"GIT_CONFIG_KEY_0":        "user.name",
+		"GIT_CONFIG_VALUE_0":      "Dev",
+		"GITHUB_TOKEN":            "ghp_HOST_SECRET_MUST_BE_STRIPPED",
+		"gh_token":                "gho_HOST_SECRET_MUST_BE_STRIPPED",
+		"GH_ENTERPRISE_TOKEN":     "ghp_HOST_SECRET_ENT",
+		"GITHUB_ENTERPRISE_TOKEN": "ghp_HOST_SECRET_ENT2",
+		"GIT_ASKPASS":             "/usr/local/bin/askpass",
+		"SSH_ASKPASS":             "/usr/local/bin/ssh-askpass",
+		"GIT_SSH_COMMAND":         "ssh -i ~/.ssh/id_rsa",
 	}
 	applyGitGatewayEnvironment(env, &GitGatewayBinding{
 		GitBaseURL:      "http://127.0.0.1:43210/git/",
@@ -25,8 +30,8 @@ func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t 
 		CapabilityToken: "lx_gitcap_ephemeral123",
 	})
 
-	if env["GIT_CONFIG_COUNT"] != "5" {
-		t.Fatalf("GIT_CONFIG_COUNT = %q, want 5", env["GIT_CONFIG_COUNT"])
+	if env["GIT_CONFIG_COUNT"] != "6" {
+		t.Fatalf("GIT_CONFIG_COUNT = %q, want 6", env["GIT_CONFIG_COUNT"])
 	}
 	if env["GIT_CONFIG_KEY_0"] != "user.name" || env["GIT_CONFIG_VALUE_0"] != "Dev" {
 		t.Fatalf("existing GIT_CONFIG_0 overwritten: %+v", env)
@@ -34,14 +39,25 @@ func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t 
 	if env["GIT_CONFIG_KEY_1"] != "credential.helper" || env["GIT_CONFIG_VALUE_1"] != "" {
 		t.Fatalf("missing empty credential.helper override: %+v", env)
 	}
-	if env["GIT_CONFIG_KEY_2"] != "url.http://127.0.0.1:43210/git/.insteadOf" || env["GIT_CONFIG_VALUE_2"] != "https://github.com/" {
+	if env["GIT_CONFIG_KEY_2"] != "pack.depth" || env["GIT_CONFIG_VALUE_2"] != "0" {
+		t.Fatalf("missing pack.depth=0 override: %+v", env)
+	}
+	if env["GIT_CONFIG_KEY_3"] != "url.http://127.0.0.1:43210/git/.insteadOf" || env["GIT_CONFIG_VALUE_3"] != "https://github.com/" {
 		t.Fatalf("unexpected insteadOf override: %+v", env)
 	}
-	if env["GIT_CONFIG_KEY_3"] != "http.http://127.0.0.1:43210/git/.extraHeader" || env["GIT_CONFIG_VALUE_3"] != "Authorization: Bearer lx_gitcap_ephemeral123" {
+	if env["GIT_CONFIG_KEY_4"] != "http.http://127.0.0.1:43210/git/.extraHeader" || env["GIT_CONFIG_VALUE_4"] != "Authorization: Bearer lx_gitcap_ephemeral123" {
 		t.Fatalf("unexpected extraHeader override: %+v", env)
 	}
-	if env["GIT_CONFIG_KEY_4"] != "protocol.ext.allow" || env["GIT_CONFIG_VALUE_4"] != "never" {
+	if env["GIT_CONFIG_KEY_5"] != "protocol.ext.allow" || env["GIT_CONFIG_VALUE_5"] != "never" {
 		t.Fatalf("missing protocol.ext.allow=never: %+v", env)
+	}
+	if env["GIT_TERMINAL_PROMPT"] != "0" {
+		t.Fatalf("GIT_TERMINAL_PROMPT = %q, want 0", env["GIT_TERMINAL_PROMPT"])
+	}
+	for _, stripped := range []string{"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH_COMMAND"} {
+		if _, exists := env[stripped]; exists {
+			t.Fatalf("sensitive git env key %q was not stripped", stripped)
+		}
 	}
 	if env["GITHUB_API_URL"] != "http://127.0.0.1:43210/api" || env["GH_TOKEN"] != "lx_gitcap_ephemeral123" {
 		t.Fatalf("unexpected API env: %+v", env)

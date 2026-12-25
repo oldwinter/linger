@@ -60,11 +60,13 @@ func (k *KeychainPATSource) Token(ctx context.Context, _ string) (string, error)
 	return token, nil
 }
 
-// Store saves or updates the Fine-Grained PAT in the host macOS Keychain.
+// Store saves or updates the Fine-Grained PAT in the host macOS Keychain via
+// `/usr/bin/security -i` stdin piping so the secret never appears in process
+// argv (`ps` / `KERN_PROCARGS2`).
 func (k *KeychainPATSource) Store(ctx context.Context, token string) error {
 	trimmed := strings.TrimSpace(token)
-	if trimmed == "" {
-		return errors.New("token must not be empty")
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00\"") {
+		return errors.New("token must be non-empty and free of control characters or quotes")
 	}
 	service := strings.TrimSpace(k.Service)
 	if service == "" {
@@ -74,7 +76,14 @@ func (k *KeychainPATSource) Store(ctx context.Context, token string) error {
 	if account == "" {
 		account = KeychainDefaultAccount
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", trimmed)
+	if strings.ContainsAny(service, "\r\n\x00\"") || strings.ContainsAny(account, "\r\n\x00\"") {
+		return errors.New("keychain service/account contains invalid characters")
+	}
+	script := fmt.Sprintf("add-generic-password -U -s \"%s\" -a \"%s\" -w \"%s\"\n", service, account, trimmed)
+	cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
+	cmd.Stdin = strings.NewReader(script)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return errors.New("failed to store token in macOS Keychain")
 	}

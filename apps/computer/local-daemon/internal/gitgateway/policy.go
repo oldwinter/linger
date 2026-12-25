@@ -171,52 +171,53 @@ func (p Policy) CheckPushRef(refName string, isDelete bool, isForce bool, readOn
 }
 
 // CheckAPIRoute validates a GitHub REST API request path and HTTP method
-// against repository fencing and Phase-1 endpoint tiering.
-func (p Policy) CheckAPIRoute(method, rawPath string, readOnlySweep bool) (string, error) {
+// against repository fencing and Phase-1 endpoint tiering, returning the
+// canonical owner/repo and normalized path for unified validation & forwarding.
+func (p Policy) CheckAPIRoute(method, rawPath string, readOnlySweep bool) (string, string, error) {
 	if !p.Enabled {
-		return "", &PolicyError{Code: "gateway_disabled", Message: "scoped git gateway is disabled"}
+		return "", "", &PolicyError{Code: "gateway_disabled", Message: "scoped git gateway is disabled"}
 	}
 	if strings.ContainsAny(rawPath, "\x00\r\n\\") || hasEncodedTraversal(rawPath) {
-		return "", &PolicyError{Code: "invalid_api_path", Message: "malformed API path"}
+		return "", "", &PolicyError{Code: "invalid_api_path", Message: "malformed API path"}
 	}
 	cleaned := path.Clean("/" + strings.TrimPrefix(rawPath, "/"))
 	trimmed := strings.TrimPrefix(cleaned, "/")
 	parts := strings.Split(trimmed, "/")
 	if len(parts) < 3 || parts[0] != "repos" {
-		return "", &PolicyError{Code: "api_route_denied", Message: "only /repos/{owner}/{repo}/... routes are permitted"}
+		return "", "", &PolicyError{Code: "api_route_denied", Message: "only /repos/{owner}/{repo}/... routes are permitted"}
 	}
 	repo, err := p.CheckRepo(parts[1] + "/" + parts[2])
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	sub := parts[3:]
 	if isHardDeniedAPISubpath(sub) {
-		return "", &PolicyError{Code: "api_route_denied", Message: "sensitive repository administrative endpoint is forbidden"}
+		return "", "", &PolicyError{Code: "api_route_denied", Message: "sensitive repository administrative endpoint is forbidden"}
 	}
 	// Phase-1 hard invariant: PR merge is unconditionally denied.
 	if len(sub) == 3 && sub[0] == "pulls" && sub[2] == "merge" {
-		return "", &PolicyError{Code: "pr_merge_denied", Message: "merging pull requests is forbidden in scoped git gateway Phase-1"}
+		return "", "", &PolicyError{Code: "pr_merge_denied", Message: "merging pull requests is forbidden in scoped git gateway Phase-1"}
 	}
 
 	switch method {
 	case http.MethodGet, http.MethodHead:
 		if isAllowedReadSubpath(sub) {
-			return repo, nil
+			return repo, cleaned, nil
 		}
-		return "", &PolicyError{Code: "api_route_denied", Message: "read API route is not allowlisted"}
+		return "", "", &PolicyError{Code: "api_route_denied", Message: "read API route is not allowlisted"}
 	case http.MethodPost:
 		if readOnlySweep {
-			return "", &PolicyError{Code: "read_only_sweep", Message: "API writes are forbidden in read_only_sweep mode"}
+			return "", "", &PolicyError{Code: "read_only_sweep", Message: "API writes are forbidden in read_only_sweep mode"}
 		}
 		if !p.AllowPRCreate {
-			return "", &PolicyError{Code: "pr_create_denied", Message: "pull request mutations are disabled by policy"}
+			return "", "", &PolicyError{Code: "pr_create_denied", Message: "pull request mutations are disabled by policy"}
 		}
 		if isAllowedWriteSubpath(sub) {
-			return repo, nil
+			return repo, cleaned, nil
 		}
-		return "", &PolicyError{Code: "api_route_denied", Message: "write API route is not allowlisted"}
+		return "", "", &PolicyError{Code: "api_route_denied", Message: "write API route is not allowlisted"}
 	default:
-		return "", &PolicyError{Code: "api_method_denied", Message: fmt.Sprintf("HTTP method %s is forbidden by scoped git gateway", method)}
+		return "", "", &PolicyError{Code: "api_method_denied", Message: fmt.Sprintf("HTTP method %s is forbidden by scoped git gateway", method)}
 	}
 }
 

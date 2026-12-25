@@ -22,7 +22,14 @@ const (
 	// DefaultMaxReceivePackBytes bounds the total decompressed git-receive-pack
 	// payload inspected in memory before forwarding upstream.
 	DefaultMaxReceivePackBytes = 64 << 20 // 64 MiB
-	maxDeltaObjectBytes        = 4 << 20  // 4 MiB safety cap per reconstructed commit
+	// maxPackTotalDecompressedBytes bounds total zlib-inflated bytes across all
+	// objects inside one packfile to neutralize compression-bomb DoS.
+	maxPackTotalDecompressedBytes = 128 << 20 // 128 MiB
+	// maxCommitObjectBytes bounds one commit or commit-delta object payload.
+	maxCommitObjectBytes = 256 << 10 // 256 KiB
+	// maxPackCachedBytes bounds total retained commit payloads in memory during
+	// packfile ancestry reconstruction.
+	maxPackCachedBytes = 16 << 20 // 16 MiB
 )
 
 // RefUpdate represents one ref transition line parsed from a git-receive-pack
@@ -35,12 +42,13 @@ type RefUpdate struct {
 	IsDelete bool
 }
 
-// ParsedReceivePack holds the parsed ref update commands and optional trailing
-// packfile bytes extracted from a git-receive-pack request body.
+// ParsedReceivePack holds the parsed ref update commands, verified plain
+// receive-pack body, and trailing packfile bytes.
 type ParsedReceivePack struct {
-	Updates  []RefUpdate
-	PackData []byte
-	OIDBytes int // 20 for SHA-1, 32 for SHA-256
+	Updates      []RefUpdate
+	PackData     []byte
+	PlainPayload []byte
+	OIDBytes     int // 20 for SHA-1, 32 for SHA-256
 }
 
 // InspectReceivePackBody decodes an optional gzip-encoded git-receive-pack
@@ -59,6 +67,7 @@ func InspectReceivePackBody(rawBody []byte, contentEncoding string, policy Polic
 	if err != nil {
 		return nil, &PolicyError{Code: "invalid_receive_pack", Message: err.Error()}
 	}
+	parsed.PlainPayload = payload
 	if len(parsed.Updates) == 0 {
 		return nil, &PolicyError{Code: "empty_receive_pack", Message: "git-receive-pack contained no ref updates"}
 	}
@@ -247,6 +256,10 @@ const (
 // REF_DELTA commit deltas) from a Git v2/v3 packfile and returns a map of
 // commit OID -> parent OIDs.
 func extractPackCommitParents(pack []byte, oidBytes int) (map[string][]string, error) {
+	return extractPackCommitParentsWithBudgets(pack, oidBytes, maxPackTotalDecompressedBytes, maxCommitObjectBytes, maxPackCachedBytes)
+}
+
+func extractPackCommitParentsWithBudgets(pack []byte, oidBytes int, totalBudget, commitCap, cacheCap int64) (map[string][]string, error) {
 	if len(pack) == 0 {
 		return map[string][]string{}, nil
 	}
@@ -270,6 +283,8 @@ func extractPackCommitParents(pack []byte, oidBytes int) (map[string][]string, e
 	byOffset := make(map[int64]packObj)
 	byOID := make(map[string]packObj)
 	parents := make(map[string][]string)
+	var totalDecompressed int64
+	var cachedBytes int64
 
 	for i := uint32(0); i < count; i++ {
 		objOffset := int64(len(pack)) - int64(r.Len())
@@ -314,29 +329,71 @@ func extractPackCommitParents(pack []byte, oidBytes int) (map[string][]string, e
 		if err != nil {
 			return nil, fmt.Errorf("invalid zlib stream at object %d: %w", i, err)
 		}
+		remainingBudget := totalBudget - totalDecompressed
+		if remainingBudget <= 0 {
+			_ = zr.Close()
+			return nil, errors.New("packfile decompressed size exceeds safety budget")
+		}
+
 		var data []byte
 		if objType == gitObjCommit || objType == gitObjOfsDelta || objType == gitObjRefDelta {
-			// Retain commit and delta payloads (bounded) for ancestry checks;
-			// blobs/trees are drained without buffering.
-			data, err = io.ReadAll(io.LimitReader(zr, maxDeltaObjectBytes+1))
+			readCap := commitCap
+			if remainingBudget < readCap {
+				readCap = remainingBudget
+			}
+			data, err = io.ReadAll(io.LimitReader(zr, readCap+1))
 			if err != nil {
 				_ = zr.Close()
 				return nil, fmt.Errorf("read packfile object %d: %w", i, err)
 			}
-			if len(data) > maxDeltaObjectBytes {
-				// Large non-commit delta; drain remainder and skip.
-				_, err = io.Copy(io.Discard, zr)
+			totalDecompressed += int64(len(data))
+			if totalDecompressed > totalBudget {
+				_ = zr.Close()
+				return nil, errors.New("packfile decompressed size exceeds safety budget")
+			}
+			if int64(len(data)) > commitCap {
+				// Large non-commit delta; drain bounded remainder within global budget.
+				leftover := totalBudget - totalDecompressed
+				drained, drainErr := io.Copy(io.Discard, io.LimitReader(zr, leftover+1))
+				totalDecompressed += drained
+				if drainErr != nil {
+					_ = zr.Close()
+					return nil, fmt.Errorf("drain packfile object %d: %w", i, drainErr)
+				}
+				if totalDecompressed > totalBudget {
+					_ = zr.Close()
+					return nil, errors.New("packfile decompressed size exceeds safety budget")
+				}
 				data = nil
 			}
 		} else {
-			_, err = io.Copy(io.Discard, zr)
+			drained, drainErr := io.Copy(io.Discard, io.LimitReader(zr, remainingBudget+1))
+			totalDecompressed += drained
+			if drainErr != nil {
+				_ = zr.Close()
+				return nil, fmt.Errorf("decompress packfile object %d: %w", i, drainErr)
+			}
+			if totalDecompressed > totalBudget {
+				_ = zr.Close()
+				return nil, errors.New("packfile decompressed size exceeds safety budget")
+			}
 		}
 		closeErr := zr.Close()
-		if err != nil {
-			return nil, fmt.Errorf("decompress packfile object %d: %w", i, err)
-		}
 		if closeErr != nil {
 			return nil, fmt.Errorf("close zlib stream at object %d: %w", i, closeErr)
+		}
+
+		cacheCommit := func(offset int64, payload []byte) error {
+			if cachedBytes+int64(len(payload)) > cacheCap {
+				return errors.New("packfile commit cache budget exceeded")
+			}
+			oid := hashGitObject("commit", payload, oidBytes)
+			obj := packObj{objType: gitObjCommit, data: payload, oid: oid}
+			byOffset[offset] = obj
+			byOID[oid] = obj
+			cachedBytes += int64(len(payload))
+			parents[oid] = parseCommitParents(payload)
+			return nil
 		}
 
 		switch objType {
@@ -344,29 +401,23 @@ func extractPackCommitParents(pack []byte, oidBytes int) (map[string][]string, e
 			if data == nil {
 				continue
 			}
-			oid := hashGitObject("commit", data, oidBytes)
-			obj := packObj{objType: gitObjCommit, data: data, oid: oid}
-			byOffset[objOffset] = obj
-			byOID[oid] = obj
-			parents[oid] = parseCommitParents(data)
+			if err := cacheCommit(objOffset, data); err != nil {
+				return nil, err
+			}
 		case gitObjOfsDelta:
 			if base, ok := byOffset[ofsBase]; ok && base.objType == gitObjCommit && data != nil {
 				if reconstructed, applyErr := applyGitDelta(base.data, data); applyErr == nil {
-					oid := hashGitObject("commit", reconstructed, oidBytes)
-					obj := packObj{objType: gitObjCommit, data: reconstructed, oid: oid}
-					byOffset[objOffset] = obj
-					byOID[oid] = obj
-					parents[oid] = parseCommitParents(reconstructed)
+					if err := cacheCommit(objOffset, reconstructed); err != nil {
+						return nil, err
+					}
 				}
 			}
 		case gitObjRefDelta:
 			if base, ok := byOID[refBaseOID]; ok && base.objType == gitObjCommit && data != nil {
 				if reconstructed, applyErr := applyGitDelta(base.data, data); applyErr == nil {
-					oid := hashGitObject("commit", reconstructed, oidBytes)
-					obj := packObj{objType: gitObjCommit, data: reconstructed, oid: oid}
-					byOffset[objOffset] = obj
-					byOID[oid] = obj
-					parents[oid] = parseCommitParents(reconstructed)
+					if err := cacheCommit(objOffset, reconstructed); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -429,7 +480,7 @@ func applyGitDelta(base, delta []byte) ([]byte, error) {
 		return nil, errors.New("delta base size mismatch")
 	}
 	dstSize, err := readVarint()
-	if err != nil || dstSize < 0 || dstSize > maxDeltaObjectBytes {
+	if err != nil || dstSize < 0 || dstSize > maxCommitObjectBytes {
 		return nil, errors.New("delta target size out of bounds")
 	}
 	out := make([]byte, 0, dstSize)

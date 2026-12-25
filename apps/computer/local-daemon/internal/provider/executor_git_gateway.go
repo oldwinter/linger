@@ -38,13 +38,29 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		return
 	}
 
-	// Never let host real tokens remain in child_env when routing through the gateway.
-	deleteCaseInsensitiveKeys(env, "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_API_URL")
+	// Never let host real tokens or interactive/SSH credential hooks remain in
+	// child_env when routing through the scoped loopback gateway.
+	deleteCaseInsensitiveKeys(
+		env,
+		"GITHUB_TOKEN",
+		"GH_TOKEN",
+		"GITHUB_API_URL",
+		"GH_ENTERPRISE_TOKEN",
+		"GITHUB_ENTERPRISE_TOKEN",
+		"GIT_ASKPASS",
+		"SSH_ASKPASS",
+		"GIT_SSH_COMMAND",
+	)
+	env["GIT_TERMINAL_PROMPT"] = "0"
 
 	entries := []struct{ key, value string }{
 		// Clearing credential.helper prevents git-credential-osxkeychain from
 		// failing with errSecNotAvailable (-60005) inside macOS Seatbelt.
 		{key: "credential.helper", value: ""},
+		// Disable thin-pack REF_DELTA compression against omitted base commits
+		// so git-receive-pack carries full commit headers for deterministic
+		// fast-forward ancestry inspection.
+		{key: "pack.depth", value: "0"},
 		{key: fmt.Sprintf("url.%s/.insteadOf", gitBase), value: "https://github.com/"},
 		{key: fmt.Sprintf("http.%s/.extraHeader", gitBase), value: "Authorization: Bearer " + capToken},
 		{key: "protocol.ext.allow", value: "never"},

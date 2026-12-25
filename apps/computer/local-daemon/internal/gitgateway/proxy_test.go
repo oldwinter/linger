@@ -384,3 +384,153 @@ func TestHexOIDHelper(t *testing.T) {
 		t.Fatal("expected valid zero SHA-1 OID")
 	}
 }
+
+func TestSecurityAuditHardeningPRPathNormalizationEncodingAndPackBomb(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var lastContentEncoding atomic.Value
+	var lastUpstreamPath atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastContentEncoding.Store(r.Header.Get("Content-Encoding"))
+		lastUpstreamPath.Store(r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	proxy, err := NewProxy(ProxyOptions{
+		Policy: Policy{
+			Enabled:       true,
+			AllowedRepos:  []string{"oldwinter/linger"},
+			AllowPRCreate: true,
+		},
+		Tokens:             NewStaticPATSource("github_pat_synthetic_audit_token"),
+		Transport:          upstream.Client().Transport,
+		GitUpstreamBaseURL: upstream.URL + "/git-up",
+		APIUpstreamBaseURL: upstream.URL + "/api",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "op-sec-audit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	// H-01a: Double trailing slash /pulls// MUST NOT bypass validateCreatePRBody.
+	req, _ := http.NewRequest(http.MethodPost, lease.APIBaseURL+"/repos/oldwinter/linger/pulls//", bytes.NewReader([]byte(`{"title":"bypass","head":"main","base":"main"}`)))
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
+		t.Fatalf("H-01 double-slash /pulls// bypassed policy! status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
+	}
+
+	// H-01b: Cross-owner fork PR head rejected with 0 upstream hits.
+	req, _ = http.NewRequest(http.MethodPost, lease.APIBaseURL+"/repos/oldwinter/linger/pulls", bytes.NewReader([]byte(`{"title":"fork","head":"attacker-org:feat/evil","base":"main"}`)))
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
+		t.Fatalf("H-01 cross-owner fork head bypassed policy! status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
+	}
+
+	// H-01c: Non-allowlisted head branch (not matching AllowedPushRefGlobs) rejected.
+	req, _ = http.NewRequest(http.MethodPost, lease.APIBaseURL+"/repos/oldwinter/linger/pulls", bytes.NewReader([]byte(`{"title":"rel","head":"release/v9","base":"main"}`)))
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
+		t.Fatalf("H-01 non-allowlisted head bypassed policy! status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
+	}
+
+	// H-01d: Same-owner allowlisted feature branch succeeds and forwards normalized path.
+	req, _ = http.NewRequest(http.MethodPost, lease.APIBaseURL+"/repos/oldwinter/linger/pulls//", bytes.NewReader([]byte(`{"title":"ok","head":"oldwinter:feat/clean-pr","base":"main"}`)))
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || lastUpstreamPath.Load() != "/api/repos/oldwinter/linger/pulls" {
+		t.Fatalf("expected normalized /pulls forward: status=%d path=%v", resp.StatusCode, lastUpstreamPath.Load())
+	}
+
+	// H-02a: Duplicate Content-Encoding headers rejected fail-closed with 0 additional upstream hits.
+	hitsBeforeEnc := upstreamHits.Load()
+	_, commitBody := buildTestCommitObject(strings.Repeat("a", 40), nil, "enc test\n")
+	var validPktBuf bytes.Buffer
+	validPktBuf.Write(buildPktLine(fmt.Sprintf("%s %s refs/heads/feat/enc\x00report-status\n", strings.Repeat("0", 40), strings.Repeat("a", 40))))
+	validPktBuf.WriteString("0000")
+	validPktBuf.Write(buildTestPackfile([][]byte{commitBody}))
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write(validPktBuf.Bytes())
+	_ = gw.Close()
+	req, _ = http.NewRequest(http.MethodPost, lease.GitBaseURL+"/oldwinter/linger.git/git-receive-pack", bytes.NewReader(gzBuf.Bytes()))
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	req.Header.Add("Content-Encoding", "gzip")
+	req.Header.Add("Content-Encoding", "identity")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != hitsBeforeEnc {
+		t.Fatalf("H-02 duplicate Content-Encoding bypassed policy! status=%d hits=%d vs %d", resp.StatusCode, upstreamHits.Load(), hitsBeforeEnc)
+	}
+
+	// H-02b: Valid gzip git-receive-pack forwards verified plaintext with Content-Encoding stripped.
+	req, _ = http.NewRequest(http.MethodPost, lease.GitBaseURL+"/oldwinter/linger.git/git-receive-pack", bytes.NewReader(gzBuf.Bytes()))
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || lastContentEncoding.Load() != "" {
+		t.Fatalf("expected decompressed forward with empty Content-Encoding, got status=%d enc=%q", resp.StatusCode, lastContentEncoding.Load())
+	}
+
+	// H-02c: Packfile zlib decompression bomb trips global budget without OOM.
+	var bombPack bytes.Buffer
+	bombPack.WriteString("PACK")
+	_ = binary.Write(&bombPack, binary.BigEndian, uint32(2))
+	_ = binary.Write(&bombPack, binary.BigEndian, uint32(1))
+	// Blob type (3) with size 1 MiB (encoded varint).
+	bombSize := 1 << 20
+	first := byte((3 << 4) | (bombSize & 0x0f))
+	rem := bombSize >> 4
+	if rem > 0 {
+		first |= 0x80
+	}
+	bombPack.WriteByte(first)
+	for rem > 0 {
+		b := byte(rem & 0x7f)
+		rem >>= 7
+		if rem > 0 {
+			b |= 0x80
+		}
+		bombPack.WriteByte(b)
+	}
+	zw := zlib.NewWriter(&bombPack)
+	_, _ = zw.Write(make([]byte, bombSize))
+	_ = zw.Close()
+	bombPack.Write(make([]byte, 20)) // Trailer placeholder
+
+	if _, bombErr := extractPackCommitParentsWithBudgets(bombPack.Bytes(), 20, 64<<10, 32<<10, 32<<10); bombErr == nil || !strings.Contains(bombErr.Error(), "safety budget") {
+		t.Fatalf("H-02 packfile decompression bomb was not blocked by global budget: err=%v", bombErr)
+	}
+}

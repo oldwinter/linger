@@ -402,6 +402,7 @@ func (p *Proxy) handleGitSmartHTTP(w http.ResponseWriter, r *http.Request, lease
 	subPath := strings.Join(parts[2:], "/")
 
 	var bodyBytes []byte
+	stripContentEncoding := false
 	switch {
 	case r.Method == http.MethodGet && subPath == "info/refs":
 		service := r.URL.Query().Get("service")
@@ -433,17 +434,27 @@ func (p *Proxy) handleGitSmartHTTP(w http.ResponseWriter, r *http.Request, lease
 			writeJSONError(w, http.StatusForbidden, "read_only_sweep", "git-receive-pack is forbidden in read_only_sweep mode")
 			return
 		}
+		if encVals := r.Header.Values("Content-Encoding"); len(encVals) > 1 {
+			p.auditDeny(lease, "git", r.Method, repo, "ambiguous_content_encoding")
+			writeJSONError(w, http.StatusForbidden, "ambiguous_content_encoding", "multiple Content-Encoding headers are forbidden")
+			return
+		}
 		var readErr error
 		bodyBytes, readErr = readBoundedBody(r.Body, p.maxReceivePackSz)
 		if readErr != nil {
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "payload_too_large", readErr.Error())
 			return
 		}
-		if _, inspectErr := InspectReceivePackBody(bodyBytes, r.Header.Get("Content-Encoding"), policy, lease.readOnlySweep, p.maxReceivePackSz); inspectErr != nil {
+		parsed, inspectErr := InspectReceivePackBody(bodyBytes, r.Header.Get("Content-Encoding"), policy, lease.readOnlySweep, p.maxReceivePackSz)
+		if inspectErr != nil {
 			p.auditDeny(lease, "git", r.Method, repo, policyErrCode(inspectErr))
 			writePolicyError(w, inspectErr)
 			return
 		}
+		// Forward the exact verified decompressed payload and strip Content-Encoding
+		// so upstream can never observe a different decoding than the proxy inspected.
+		bodyBytes = parsed.PlainPayload
+		stripContentEncoding = true
 	default:
 		p.auditDeny(lease, "git", r.Method, repo, "git_route_denied")
 		writeJSONError(w, http.StatusForbidden, "git_route_denied", "git route or method is not allowlisted")
@@ -451,11 +462,11 @@ func (p *Proxy) handleGitSmartHTTP(w http.ResponseWriter, r *http.Request, lease
 	}
 
 	upstreamPath := "/" + repo + ".git/" + subPath
-	p.forwardUpstream(w, r, lease, repo, p.gitUpstream, upstreamPath, r.URL.RawQuery, bodyBytes, true)
+	p.forwardUpstream(w, r, lease, repo, p.gitUpstream, upstreamPath, r.URL.RawQuery, bodyBytes, true, stripContentEncoding)
 }
 
 func (p *Proxy) handleGitHubAPI(w http.ResponseWriter, r *http.Request, lease activeLease, policy Policy, apiPathEscaped string) {
-	repo, err := policy.CheckAPIRoute(r.Method, apiPathEscaped, lease.readOnlySweep)
+	repo, cleanPath, err := policy.CheckAPIRoute(r.Method, apiPathEscaped, lease.readOnlySweep)
 	if err != nil {
 		p.auditDeny(lease, "api", r.Method, "", policyErrCode(err))
 		writePolicyError(w, err)
@@ -470,9 +481,10 @@ func (p *Proxy) handleGitHubAPI(w http.ResponseWriter, r *http.Request, lease ac
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "payload_too_large", readErr.Error())
 			return
 		}
-		// For PR creation, validate that head is not a protected branch and base is non-empty.
-		if strings.HasSuffix(strings.TrimSuffix(apiPathEscaped, "/"), "/pulls") {
-			if prErr := validateCreatePRBody(bodyBytes, policy); prErr != nil {
+		// Use the exact normalized path returned by CheckAPIRoute for both
+		// policy enforcement and upstream forwarding (eliminating double-slash bypasses).
+		if strings.EqualFold(cleanPath, "/repos/"+repo+"/pulls") {
+			if prErr := validateCreatePRBody(bodyBytes, repo, policy); prErr != nil {
 				p.auditDeny(lease, "api", r.Method, repo, policyErrCode(prErr))
 				writePolicyError(w, prErr)
 				return
@@ -480,10 +492,10 @@ func (p *Proxy) handleGitHubAPI(w http.ResponseWriter, r *http.Request, lease ac
 		}
 	}
 
-	p.forwardUpstream(w, r, lease, repo, p.apiUpstream, apiPathEscaped, r.URL.RawQuery, bodyBytes, false)
+	p.forwardUpstream(w, r, lease, repo, p.apiUpstream, cleanPath, r.URL.RawQuery, bodyBytes, false, false)
 }
 
-func validateCreatePRBody(body []byte, policy Policy) error {
+func validateCreatePRBody(body []byte, repo string, policy Policy) error {
 	var payload struct {
 		Head string `json:"head"`
 		Base string `json:"base"`
@@ -496,18 +508,38 @@ func validateCreatePRBody(body []byte, policy Policy) error {
 	if head == "" || base == "" {
 		return &PolicyError{Code: "invalid_pr_payload", Message: "pull request head and base are required"}
 	}
-	// Reject PR creation whose head ref points at a protected branch.
+	// Reject cross-owner fork PR heads and require head ref to match AllowedPushRefGlobs.
+	repoOwner, _, _ := strings.Cut(repo, "/")
 	headRef := head
-	if _, branch, ok := strings.Cut(head, ":"); ok {
-		headRef = branch
+	if headOwner, branch, ok := strings.Cut(head, ":"); ok {
+		if !strings.EqualFold(strings.TrimSpace(headOwner), strings.TrimSpace(repoOwner)) {
+			return &PolicyError{Code: "cross_owner_head_denied", Message: "cross-owner fork pull request heads are forbidden"}
+		}
+		headRef = strings.TrimSpace(branch)
+	}
+	if headRef == "" {
+		return &PolicyError{Code: "invalid_pr_payload", Message: "pull request head branch is empty"}
 	}
 	if !strings.HasPrefix(headRef, "refs/") {
 		headRef = "refs/heads/" + headRef
+	}
+	if !isValidGitRefName(headRef) {
+		return &PolicyError{Code: "invalid_pr_payload", Message: "invalid pull request head ref name"}
 	}
 	for _, prot := range policy.ProtectedRefs {
 		if matchRefPattern(prot, headRef) {
 			return &PolicyError{Code: "protected_head_denied", Message: "cannot create pull request from a protected branch"}
 		}
+	}
+	allowed := false
+	for _, glob := range policy.AllowedPushRefGlobs {
+		if matchRefPattern(glob, headRef) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return &PolicyError{Code: "head_ref_not_allowlisted", Message: fmt.Sprintf("pull request head ref %q is not allowlisted", headRef)}
 	}
 	return nil
 }
@@ -522,6 +554,7 @@ func (p *Proxy) forwardUpstream(
 	rawQuery string,
 	bodyBytes []byte,
 	useGitBasicAuth bool,
+	stripContentEncoding bool,
 ) {
 	realToken := ""
 	if p.tokens != nil {
@@ -547,7 +580,7 @@ func (p *Proxy) forwardUpstream(
 		writeJSONError(w, http.StatusBadGateway, "upstream_request_error", "failed to build upstream request")
 		return
 	}
-	copySafeRequestHeaders(upReq.Header, orig.Header)
+	copySafeRequestHeaders(upReq.Header, orig.Header, stripContentEncoding)
 	if realToken != "" {
 		if useGitBasicAuth {
 			basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + realToken))
@@ -610,7 +643,7 @@ func (p *Proxy) auditDeny(lease activeLease, surface, method, repo, code string)
 	)
 }
 
-func copySafeRequestHeaders(dst, src http.Header) {
+func copySafeRequestHeaders(dst, src http.Header, stripContentEncoding bool) {
 	for _, key := range []string{
 		"Accept",
 		"Content-Type",
@@ -620,6 +653,9 @@ func copySafeRequestHeaders(dst, src http.Header) {
 		"If-None-Match",
 		"If-Modified-Since",
 	} {
+		if stripContentEncoding && key == "Content-Encoding" {
+			continue
+		}
 		if vals := src.Values(key); len(vals) > 0 {
 			for _, v := range vals {
 				dst.Add(key, v)
