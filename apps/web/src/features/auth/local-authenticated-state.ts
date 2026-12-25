@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 import { clearAllActionHomeLocalState } from "@/features/action-home/action-home-mute-store";
+import { clearAgentTowerPreferences } from "@/features/agent-tower-lingerx/preferences";
 import { resetBotFmSession } from "@/features/bot-fm/store";
 import { clearLocalDecisionDrafts } from "@/features/helpers/decision-drafts/decision-draft-storage";
 import { clearAllRecentDocuments } from "@/features/library/recent-documents-storage";
@@ -71,6 +72,7 @@ export function clearLocalAuthenticatedStorage() {
   clearAllTeachTaskStorage();
   clearAllActionHomeLocalState();
   clearRoutineProvisioningNotices();
+  clearAgentTowerPreferences();
 }
 
 export function clearLocalAuthenticatedState(queryClient: QueryClient) {

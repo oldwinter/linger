@@ -262,6 +262,11 @@ export default defineConfig(({ command, mode }) => {
                 test: /[\\/]node_modules[\\/](d3-geo|d3-array|topojson-client|world-atlas)[\\/]/,
               },
               {
+                name: "agent-tower-3d-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]three[\\/]/,
+              },
+              {
                 includeDependenciesRecursively: false,
                 name: "math-vendor",
                 priority: 80,

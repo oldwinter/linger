@@ -1,0 +1,694 @@
+import * as THREE from "three";
+
+import { CrewDirector } from "./crew-director";
+import { createScreenAtlas, type ScreenAtlasController } from "./screens";
+import {
+  buildTowerScene,
+  getTowerThemePalette,
+  type BuiltTowerScene,
+} from "./tower-builder";
+import type {
+  ProjectedAgentBadge,
+  ResolvedTowerTheme,
+  TowerInteractiveSelection,
+  TowerSpatialPlan,
+  TowerViewModel,
+} from "./types";
+
+const MAX_PIXEL_BUDGET = 2_400_000;
+const LIVE_INTERACTION_HOLD_MS = 4_000;
+const AMBIENT_FRAME_INTERVAL_MS = 34; // ~30 fps via true setTimeout sleep
+const MIN_YAW = 0.35; // Keep front-and-right cutaway open without clipping back walls
+const MAX_YAW = 1.22;
+const MIN_PITCH = 0.34;
+const MAX_PITCH = 0.88;
+const DEFAULT_YAW = 0.72;
+const DEFAULT_PITCH = 0.43;
+
+export interface StageControllerCallbacks {
+  readonly onSelect: (selection: TowerInteractiveSelection | null) => void;
+  readonly onBadgesChange: (badges: readonly ProjectedAgentBadge[]) => void;
+  readonly onContextLost?: () => void;
+}
+
+/**
+ * Checks whether WebGL2 is available in the current browser before allocating
+ * a Three.js WebGLRenderer, returning false safely in jsdom or restricted GPUs.
+ */
+export function isWebGL2Available(): boolean {
+  if (typeof document === "undefined") return false;
+  try {
+    const probe = document.createElement("canvas");
+    const gl = probe.getContext("webgl2", {
+      antialias: false,
+      failIfMajorPerformanceCaveat: false,
+    });
+    if (!gl) return false;
+    const lose = gl.getExtension("WEBGL_lose_context");
+    lose?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export class AgentTowerStageController {
+  readonly #container: HTMLElement;
+  readonly #callbacks: StageControllerCallbacks;
+  readonly #renderer: THREE.WebGLRenderer;
+  readonly #scene: THREE.Scene;
+  readonly #camera: THREE.OrthographicCamera;
+  readonly #hemiLight: THREE.HemisphereLight;
+  readonly #dirLight: THREE.DirectionalLight;
+  readonly #screenAtlas: ScreenAtlasController;
+  readonly #crewDirector: CrewDirector;
+  readonly #raycaster = new THREE.Raycaster();
+  readonly #pointerNdc = new THREE.Vector2();
+
+  #builtScene: BuiltTowerScene | null = null;
+  #plan: TowerSpatialPlan | null = null;
+  #selectedActorId: string | null = null;
+  #focusFloorId: string | null = null;
+  #reducedMotion = false;
+
+  // Camera orbit / pan / zoom state (current vs damped target)
+  #yaw = DEFAULT_YAW;
+  #targetYaw = DEFAULT_YAW;
+  #pitch = DEFAULT_PITCH;
+  #targetPitch = DEFAULT_PITCH;
+  #zoom = 1.0;
+  #targetZoom = 1.0;
+  #frustumSize = 18;
+  #targetCenter = new THREE.Vector3(0, 3.6, 0);
+  #currentCenter = new THREE.Vector3(0, 3.6, 0);
+
+  // Pointer drag bookkeeping
+  #dragMode: "none" | "pan" | "orbit" = "none";
+  #pointerDownPos = { x: 0, y: 0 };
+  #lastPointerPos = { x: 0, y: 0 };
+  #pointerMoved = false;
+
+  // 60 / 30 / 0 fps smart power-saving scheduler state
+  #disposed = false;
+  #windowFocused = typeof document === "undefined" ? true : document.hasFocus();
+  #documentVisible =
+    typeof document === "undefined"
+      ? true
+      : document.visibilityState !== "hidden";
+  #inViewport = true;
+  #lastInteractionMs = Date.now();
+  #rafId: number | null = null;
+  #ambientTimerId: number | null = null;
+  #lastFrameMs = 0;
+  #lastBadgeEmitMs = 0;
+  #viewportWidth = 0;
+  #viewportHeight = 0;
+
+  #resizeObserver: ResizeObserver | null = null;
+  #intersectionObserver: IntersectionObserver | null = null;
+
+  constructor(container: HTMLElement, callbacks: StageControllerCallbacks) {
+    this.#container = container;
+    this.#callbacks = callbacks;
+
+    this.#renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: false,
+      powerPreference: "high-performance",
+    });
+    this.#renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.#renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.#renderer.toneMappingExposure = 1.04;
+    this.#renderer.domElement.style.display = "block";
+    this.#renderer.domElement.style.width = "100%";
+    this.#renderer.domElement.style.height = "100%";
+    this.#renderer.domElement.style.touchAction = "none";
+    this.#renderer.domElement.setAttribute("data-testid", "agent-tower-canvas");
+    container.appendChild(this.#renderer.domElement);
+
+    this.#scene = new THREE.Scene();
+    this.#camera = new THREE.OrthographicCamera(-9, 9, 6, -6, 0.1, 140);
+
+    // Subtle global fill lights (static lamp pools are CPU vertex-baked: 0 PointLights)
+    this.#hemiLight = new THREE.HemisphereLight("#FFF8EE", "#A88B72", 0.96);
+    this.#dirLight = new THREE.DirectionalLight("#FFEDD2", 0.85);
+    this.#dirLight.position.set(16, 26, 18);
+    this.#scene.add(this.#hemiLight, this.#dirLight);
+
+    this.#screenAtlas = createScreenAtlas();
+    this.#crewDirector = new CrewDirector();
+
+    this.#bindEvents();
+    this.#handleResize();
+    this.#scheduleNextTick();
+  }
+
+  updateScene(input: {
+    readonly plan: TowerSpatialPlan;
+    readonly viewModel: TowerViewModel;
+    readonly theme: ResolvedTowerTheme;
+    readonly reducedMotion: boolean;
+    readonly rebuildArchitecture: boolean;
+  }): void {
+    this.#plan = input.plan;
+    this.#reducedMotion = input.reducedMotion;
+
+    const palette = getTowerThemePalette(
+      input.theme,
+      input.viewModel.isNightQuotaWait,
+    );
+    this.#scene.background = new THREE.Color(palette.bgHex);
+    this.#hemiLight.color.set(palette.ambientSkyHex);
+    this.#hemiLight.groundColor.set(palette.ambientGroundHex);
+    this.#hemiLight.intensity = palette.ambientIntensity;
+    this.#dirLight.color.set(palette.dirLightHex);
+    this.#dirLight.intensity = palette.dirLightIntensity;
+
+    if (input.rebuildArchitecture || !this.#builtScene) {
+      if (this.#builtScene) {
+        this.#scene.remove(this.#builtScene.root);
+        this.#builtScene.dispose();
+        this.#builtScene = null;
+      }
+
+      this.#builtScene = buildTowerScene({
+        plan: input.plan,
+        agents: input.viewModel.agents,
+        theme: input.theme,
+        nightQuotaWait: input.viewModel.isNightQuotaWait,
+        screenTexture: this.#screenAtlas.texture,
+        basementOnline: input.viewModel.basementEveryday.online,
+      });
+      this.#scene.add(this.#builtScene.root);
+      this.#crewDirector.attachToScene(
+        this.#builtScene,
+        input.plan,
+        input.viewModel.agents,
+        input.viewModel.handoffEdges,
+      );
+      this.resetCamera(true);
+    } else {
+      this.#crewDirector.syncAgents(
+        input.viewModel.agents,
+        input.viewModel.handoffEdges,
+        false,
+      );
+    }
+
+    this.#markInteraction();
+    this.#renderOnce(0.016, true);
+  }
+
+  setSelection(actorId: string | null): void {
+    this.#selectedActorId = actorId;
+    this.#markInteraction();
+  }
+
+  setFocusFloor(floorId: string | null): void {
+    this.#focusFloorId = floorId;
+    if (!this.#plan) return;
+    if (!floorId) {
+      this.resetCamera(false);
+      return;
+    }
+    const floor = this.#plan.floorById.get(floorId);
+    if (!floor) return;
+    this.#targetCenter.set(0, floor.yBase + floor.height * 0.48, 0);
+    this.#targetZoom = this.#plan.scale === "tower" ? 1.48 : 1.24;
+    this.#markInteraction();
+  }
+
+  resetCamera(immediate = false): void {
+    if (!this.#plan) return;
+    const totalH = this.#plan.totalHeight;
+    this.#frustumSize = Math.max(13.8, totalH * 1.12 + 5.0);
+    this.#targetYaw = DEFAULT_YAW;
+    this.#targetPitch = DEFAULT_PITCH;
+    this.#targetZoom = 1.0;
+    this.#targetCenter.set(0, totalH * 0.47, 0);
+    if (immediate) {
+      this.#yaw = this.#targetYaw;
+      this.#pitch = this.#targetPitch;
+      this.#zoom = this.#targetZoom;
+      this.#currentCenter.copy(this.#targetCenter);
+    }
+    this.#updateCameraProjection();
+    this.#markInteraction();
+  }
+
+  /** Programmatic orbit/zoom helper useful for keyboard controls and smooth demos. */
+  nudgeOrbit(deltaYaw: number, deltaPitch = 0, deltaZoom = 0): void {
+    this.#targetYaw = THREE.MathUtils.clamp(
+      this.#targetYaw + deltaYaw,
+      MIN_YAW,
+      MAX_YAW,
+    );
+    this.#targetPitch = THREE.MathUtils.clamp(
+      this.#targetPitch + deltaPitch,
+      MIN_PITCH,
+      MAX_PITCH,
+    );
+    this.#targetZoom = THREE.MathUtils.clamp(
+      this.#targetZoom + deltaZoom,
+      0.7,
+      2.4,
+    );
+    this.#markInteraction();
+  }
+
+  #resolvePowerMode(): "live" | "ambient" | "hidden" {
+    if (
+      this.#disposed ||
+      !this.#documentVisible ||
+      !this.#inViewport ||
+      this.#viewportWidth <= 0 ||
+      this.#viewportHeight <= 0
+    ) {
+      return "hidden";
+    }
+    const recentlyActive =
+      Date.now() - this.#lastInteractionMs < LIVE_INTERACTION_HOLD_MS;
+    if (this.#windowFocused || recentlyActive) {
+      return "live";
+    }
+    return "ambient";
+  }
+
+  #markInteraction(): void {
+    this.#lastInteractionMs = Date.now();
+    if (this.#ambientTimerId !== null) {
+      window.clearTimeout(this.#ambientTimerId);
+      this.#ambientTimerId = null;
+      this.#scheduleNextTick();
+    } else if (this.#rafId === null && !this.#disposed) {
+      this.#scheduleNextTick();
+    }
+  }
+
+  #scheduleNextTick(): void {
+    if (this.#disposed) return;
+    const mode = this.#resolvePowerMode();
+    if (mode === "hidden") {
+      return;
+    }
+    if (mode === "live") {
+      if (this.#rafId !== null) return;
+      this.#rafId = window.requestAnimationFrame((nowMs) => {
+        this.#rafId = null;
+        this.#tick(nowMs, "live");
+      });
+    } else {
+      if (this.#ambientTimerId !== null) return;
+      // True sleep via setTimeout (zero idle rAF spin when unfocused)
+      this.#ambientTimerId = window.setTimeout(() => {
+        this.#ambientTimerId = null;
+        this.#tick(performance.now(), "ambient");
+      }, AMBIENT_FRAME_INTERVAL_MS);
+    }
+  }
+
+  #tick(nowMs: number, mode: "live" | "ambient"): void {
+    if (this.#disposed) return;
+    const dt =
+      this.#lastFrameMs > 0
+        ? Math.min(0.08, Math.max(0.008, (nowMs - this.#lastFrameMs) / 1000))
+        : 0.016;
+    this.#lastFrameMs = nowMs;
+    this.#renderOnce(dt, false, mode);
+    this.#scheduleNextTick();
+  }
+
+  #renderOnce(
+    dt: number,
+    forceBadges = false,
+    mode: "live" | "ambient" = "live",
+  ): void {
+    if (this.#disposed || !this.#builtScene || !this.#plan) return;
+
+    // 1. Damped orthographic camera interpolation
+    const damp = this.#reducedMotion ? 1 : 1 - Math.exp(-8.5 * dt);
+    this.#yaw = THREE.MathUtils.lerp(this.#yaw, this.#targetYaw, damp);
+    this.#pitch = THREE.MathUtils.lerp(this.#pitch, this.#targetPitch, damp);
+    this.#zoom = THREE.MathUtils.lerp(this.#zoom, this.#targetZoom, damp);
+    this.#currentCenter.lerp(this.#targetCenter, damp);
+
+    const dist = 36;
+    const cosP = Math.cos(this.#pitch);
+    this.#camera.position.set(
+      this.#currentCenter.x + dist * cosP * Math.sin(this.#yaw),
+      this.#currentCenter.y + dist * Math.sin(this.#pitch),
+      this.#currentCenter.z + dist * cosP * Math.cos(this.#yaw),
+    );
+    this.#camera.lookAt(this.#currentCenter);
+    this.#camera.zoom = this.#zoom;
+    this.#camera.updateProjectionMatrix();
+
+    // 2. Single-floor lift & upper-floor fade animation
+    const focusFloor = this.#focusFloorId
+      ? (this.#plan.floorById.get(this.#focusFloorId) ?? null)
+      : null;
+    const focusLevel = focusFloor ? focusFloor.levelIndex : null;
+
+    for (const fg of this.#builtScene.floorGroups) {
+      const lifted = focusLevel !== null && fg.floor.levelIndex > focusLevel;
+      const targetY = lifted ? fg.baseY + 8.5 : fg.baseY;
+      const targetOpacity = lifted ? 0.0 : 1.0;
+      fg.group.position.y = THREE.MathUtils.lerp(
+        fg.group.position.y,
+        targetY,
+        damp,
+      );
+      let maxOpacity = 0;
+      for (const mat of fg.fadeMaterials) {
+        if ("opacity" in mat && typeof mat.opacity === "number") {
+          mat.opacity = THREE.MathUtils.lerp(mat.opacity, targetOpacity, damp);
+          if (mat.opacity > maxOpacity) maxOpacity = mat.opacity;
+        }
+      }
+      fg.group.visible = maxOpacity > 0.03;
+    }
+
+    // 3. Update shared procedural screen atlas (12fps live / 6fps ambient)
+    this.#screenAtlas.update(
+      performance.now() / 1000,
+      mode,
+      this.#reducedMotion,
+    );
+
+    // 4. Update crew choreography, elevator cab, and needs_you beacons
+    this.#crewDirector.update(dt, {
+      selectedActorId: this.#selectedActorId,
+      focusFloorLevel: focusLevel,
+      reducedMotion: this.#reducedMotion,
+    });
+
+    // 5. Render scene
+    this.#renderer.render(this.#scene, this.#camera);
+
+    // 6. Emit projected 2D badge coordinates (throttled to ~20fps so React HUD stays butter-smooth)
+    const now = performance.now();
+    if (forceBadges || now - this.#lastBadgeEmitMs >= 50) {
+      this.#lastBadgeEmitMs = now;
+      const badges = this.#crewDirector.projectAgentBadges(
+        this.#camera,
+        this.#viewportWidth,
+        this.#viewportHeight,
+        focusLevel,
+      );
+      this.#callbacks.onBadgesChange(badges);
+    }
+  }
+
+  #updateCameraProjection(): void {
+    const aspect =
+      this.#viewportHeight > 0
+        ? this.#viewportWidth / this.#viewportHeight
+        : 16 / 9;
+    const halfH = this.#frustumSize / 2;
+    const halfW = halfH * aspect;
+    this.#camera.left = -halfW;
+    this.#camera.right = halfW;
+    this.#camera.top = halfH;
+    this.#camera.bottom = -halfH;
+    this.#camera.updateProjectionMatrix();
+  }
+
+  #handleResize = (): void => {
+    const rect = this.#container.getBoundingClientRect();
+    const width = Math.max(0, Math.floor(rect.width));
+    const height = Math.max(0, Math.floor(rect.height));
+    this.#viewportWidth = width;
+    this.#viewportHeight = height;
+    if (width === 0 || height === 0) return;
+
+    // Pixel budget guard: cap effective DPR so GPU memory & SwiftShader time stay bounded
+    const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxDprForBudget = Math.sqrt(MAX_PIXEL_BUDGET / (width * height));
+    const effectiveDpr = Math.max(1, Math.min(rawDpr, maxDprForBudget));
+
+    this.#renderer.setPixelRatio(effectiveDpr);
+    this.#renderer.setSize(width, height, false);
+    this.#updateCameraProjection();
+    this.#renderOnce(0.016, true);
+  };
+
+  #onPointerDown = (event: PointerEvent): void => {
+    this.#markInteraction();
+    this.#pointerDownPos = { x: event.clientX, y: event.clientY };
+    this.#lastPointerPos = { x: event.clientX, y: event.clientY };
+    this.#pointerMoved = false;
+    this.#dragMode = event.button === 2 || event.shiftKey ? "orbit" : "pan";
+    try {
+      this.#renderer.domElement.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointerId
+    }
+  };
+
+  #onPointerMove = (event: PointerEvent): void => {
+    if (this.#dragMode === "none") return;
+    this.#markInteraction();
+    const dx = event.clientX - this.#lastPointerPos.x;
+    const dy = event.clientY - this.#lastPointerPos.y;
+    this.#lastPointerPos = { x: event.clientX, y: event.clientY };
+
+    if (
+      Math.hypot(
+        event.clientX - this.#pointerDownPos.x,
+        event.clientY - this.#pointerDownPos.y,
+      ) > 5
+    ) {
+      this.#pointerMoved = true;
+    }
+
+    if (this.#dragMode === "orbit") {
+      this.#targetYaw = THREE.MathUtils.clamp(
+        this.#targetYaw - dx * 0.006,
+        MIN_YAW,
+        MAX_YAW,
+      );
+      this.#targetPitch = THREE.MathUtils.clamp(
+        this.#targetPitch + dy * 0.005,
+        MIN_PITCH,
+        MAX_PITCH,
+      );
+    } else {
+      // Isometric camera-aligned pan
+      const scale =
+        this.#frustumSize / Math.max(1, this.#viewportHeight) / this.#zoom;
+      const rightX = Math.cos(this.#yaw);
+      const rightZ = -Math.sin(this.#yaw);
+      this.#targetCenter.x = THREE.MathUtils.clamp(
+        this.#targetCenter.x - dx * scale * rightX,
+        -9,
+        9,
+      );
+      this.#targetCenter.z = THREE.MathUtils.clamp(
+        this.#targetCenter.z - dx * scale * rightZ,
+        -7,
+        7,
+      );
+      const maxH = this.#plan ? this.#plan.totalHeight + 2 : 14;
+      this.#targetCenter.y = THREE.MathUtils.clamp(
+        this.#targetCenter.y + dy * scale,
+        -1,
+        maxH,
+      );
+    }
+  };
+
+  #onPointerUp = (event: PointerEvent): void => {
+    if (this.#dragMode === "none") return;
+    const wasClick = !this.#pointerMoved && event.button === 0;
+    this.#dragMode = "none";
+    try {
+      this.#renderer.domElement.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events
+    }
+    if (wasClick) {
+      this.#performHitTest(event.clientX, event.clientY);
+    }
+  };
+
+  #onDoubleClick = (event: MouseEvent): void => {
+    const hit = this.#raycastInteractive(event.clientX, event.clientY);
+    if (!hit) {
+      this.#focusFloorId = null;
+      this.resetCamera(false);
+    }
+  };
+
+  #onWheel = (event: WheelEvent): void => {
+    event.preventDefault();
+    this.#markInteraction();
+    const factor = event.deltaY > 0 ? 0.92 : 1.09;
+    this.#targetZoom = THREE.MathUtils.clamp(
+      this.#targetZoom * factor,
+      0.7,
+      2.4,
+    );
+  };
+
+  #onContextMenu = (event: MouseEvent): void => {
+    event.preventDefault();
+  };
+
+  #onKeyDown = (event: KeyboardEvent): void => {
+    if (
+      event.target instanceof HTMLInputElement ||
+      event.target instanceof HTMLTextAreaElement
+    ) {
+      return;
+    }
+    if (event.key === "0") {
+      this.#focusFloorId = null;
+      this.resetCamera(false);
+    }
+  };
+
+  #onVisibilityChange = (): void => {
+    this.#documentVisible = document.visibilityState !== "hidden";
+    if (this.#documentVisible) {
+      this.#lastFrameMs = 0;
+      this.#scheduleNextTick();
+    }
+  };
+
+  #onWindowFocus = (): void => {
+    this.#windowFocused = true;
+    this.#markInteraction();
+  };
+
+  #onWindowBlur = (): void => {
+    this.#windowFocused = false;
+  };
+
+  #onWebGlContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.#callbacks.onContextLost?.();
+  };
+
+  #raycastInteractive(
+    clientX: number,
+    clientY: number,
+  ): TowerInteractiveSelection | null {
+    if (!this.#builtScene) return null;
+    const rect = this.#renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    this.#pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.#pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.#raycaster.setFromCamera(this.#pointerNdc, this.#camera);
+
+    // Prioritize clickable agents over room zones
+    const agentHits = this.#raycaster.intersectObjects(
+      this.#crewDirector.getHitMeshes(),
+      false,
+    );
+    for (const hit of agentHits) {
+      if (!hit.object.parent?.visible) continue;
+      const actorId = hit.object.userData?.actorId;
+      if (typeof actorId === "string") {
+        return { kind: "agent", actorId };
+      }
+    }
+
+    const zoneHits = this.#raycaster.intersectObjects(
+      this.#builtScene.interactiveHitMeshes as THREE.Object3D[],
+      false,
+    );
+    for (const hit of zoneHits) {
+      if (!hit.object.parent?.visible) continue;
+      const kind = hit.object.userData?.interactiveKind;
+      if (kind === "conference") return { kind: "conference" };
+      if (kind === "basement") return { kind: "basement" };
+    }
+
+    return null;
+  }
+
+  #performHitTest(clientX: number, clientY: number): void {
+    const selection = this.#raycastInteractive(clientX, clientY);
+    this.#callbacks.onSelect(selection);
+  }
+
+  #bindEvents(): void {
+    const el = this.#renderer.domElement;
+    el.addEventListener("pointerdown", this.#onPointerDown);
+    window.addEventListener("pointermove", this.#onPointerMove);
+    window.addEventListener("pointerup", this.#onPointerUp);
+    el.addEventListener("dblclick", this.#onDoubleClick);
+    el.addEventListener("wheel", this.#onWheel, { passive: false });
+    el.addEventListener("contextmenu", this.#onContextMenu);
+    el.addEventListener("webglcontextlost", this.#onWebGlContextLost);
+    window.addEventListener("keydown", this.#onKeyDown);
+    window.addEventListener("focus", this.#onWindowFocus);
+    window.addEventListener("blur", this.#onWindowBlur);
+    document.addEventListener("visibilitychange", this.#onVisibilityChange);
+
+    if (typeof ResizeObserver !== "undefined") {
+      this.#resizeObserver = new ResizeObserver(this.#handleResize);
+      this.#resizeObserver.observe(this.#container);
+    }
+    if (typeof IntersectionObserver !== "undefined") {
+      this.#intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          this.#inViewport = Boolean(entry?.isIntersecting);
+          if (this.#inViewport) {
+            this.#lastFrameMs = 0;
+            this.#scheduleNextTick();
+          }
+        },
+        { threshold: 0.01 },
+      );
+      this.#intersectionObserver.observe(this.#container);
+    }
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    if (this.#rafId !== null) {
+      window.cancelAnimationFrame(this.#rafId);
+      this.#rafId = null;
+    }
+    if (this.#ambientTimerId !== null) {
+      window.clearTimeout(this.#ambientTimerId);
+      this.#ambientTimerId = null;
+    }
+
+    const el = this.#renderer.domElement;
+    el.removeEventListener("pointerdown", this.#onPointerDown);
+    window.removeEventListener("pointermove", this.#onPointerMove);
+    window.removeEventListener("pointerup", this.#onPointerUp);
+    el.removeEventListener("dblclick", this.#onDoubleClick);
+    el.removeEventListener("wheel", this.#onWheel);
+    el.removeEventListener("contextmenu", this.#onContextMenu);
+    el.removeEventListener("webglcontextlost", this.#onWebGlContextLost);
+    window.removeEventListener("keydown", this.#onKeyDown);
+    window.removeEventListener("focus", this.#onWindowFocus);
+    window.removeEventListener("blur", this.#onWindowBlur);
+    document.removeEventListener("visibilitychange", this.#onVisibilityChange);
+
+    this.#resizeObserver?.disconnect();
+    this.#intersectionObserver?.disconnect();
+
+    this.#crewDirector.dispose();
+    if (this.#builtScene) {
+      this.#scene.remove(this.#builtScene.root);
+      this.#builtScene.dispose();
+      this.#builtScene = null;
+    }
+    this.#screenAtlas.dispose();
+    this.#renderer.dispose();
+    try {
+      this.#renderer.forceContextLoss();
+    } catch {
+      // Ignore if context was already released
+    }
+    if (el.parentElement === this.#container) {
+      this.#container.removeChild(el);
+    }
+  }
+}

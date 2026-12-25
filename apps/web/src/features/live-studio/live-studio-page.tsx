@@ -1,16 +1,25 @@
 import {
   Cancel01Icon,
   CheckmarkCircle02Icon,
+  CubeIcon,
   Film02Icon,
+  GridViewIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { agentTowerMessages as towerMessages } from "@/features/agent-tower-lingerx/agent-tower.messages";
+import {
+  readAgentTowerViewMode,
+  writeAgentTowerViewMode,
+} from "@/features/agent-tower-lingerx/preferences";
+import type { TowerViewMode } from "@/features/agent-tower-lingerx/types";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import "@/app/live-studio.css";
 import { liveStudioMessages as m } from "./live-studio.messages";
@@ -29,6 +38,10 @@ import {
 } from "./studio-timelapse-panel";
 import { useStudioWhip } from "./studio-whip-nudge";
 
+const LazyAgentTowerView = lazy(
+  () => import("@/features/agent-tower-lingerx/agent-tower-view"),
+);
+
 /**
  * Lazy-loaded Live Studio page hosting the seven-state micro-office radar,
  * in-place approval drawer, and 10-second overnight timelapse exporter.
@@ -39,11 +52,19 @@ export function LiveStudioPage() {
   const visible = useDocumentVisibility();
   const reducedMotion = usePrefersReducedMotion();
 
+  const [viewMode, setViewMode] = useState<TowerViewMode>(() =>
+    readAgentTowerViewMode("2d"),
+  );
   const [redactTimelapse, setRedactTimelapse] = useState(true);
   const [selectedActorId, setSelectedActorId] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [resolvedNotice, setResolvedNotice] = useState<string | null>(null);
   const timelapseHandleRef = useRef<StudioTimelapseHandle>(null);
+
+  const handleViewModeChange = (next: TowerViewMode) => {
+    setViewMode(next);
+    writeAgentTowerViewMode(next);
+  };
 
   const snapshotQuery = useLiveStudioSnapshot(tenantId, visible);
   const timelapseQuery = useLiveStudioTimelapse(tenantId, redactTimelapse);
@@ -118,23 +139,63 @@ export function LiveStudioPage() {
             <p className="mt-1.5 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
           </div>
 
-          <Button
-            data-voice-risk="confirm"
-            loading={snapshotQuery.isFetching}
-            onClick={() => {
-              void snapshotQuery.refetch();
-              void timelapseQuery.refetch();
-            }}
-            size="compact"
-            tone="secondary"
-          >
-            <Icon icon={RefreshIcon} size={14} />
-            <span>
-              {snapshotQuery.isFetching
-                ? t(m.refreshingSnapshot)
-                : t(m.refreshSnapshot)}
-            </span>
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              aria-label={t(towerMessages.viewModeGroupAria)}
+              className="inline-flex items-center rounded-xl border border-border bg-app-surface p-0.5"
+              data-testid="live-studio-view-toggle"
+              role="group"
+            >
+              <button
+                aria-pressed={viewMode === "3d"}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  viewMode === "3d"
+                    ? "bg-app-ink text-app-canvas"
+                    : "text-app-muted hover:text-app-ink",
+                )}
+                data-testid="live-studio-view-3d"
+                onClick={() => handleViewModeChange("3d")}
+                type="button"
+              >
+                <Icon icon={CubeIcon} size={13} />
+                <span>{t(towerMessages.viewMode3d)}</span>
+              </button>
+              <button
+                aria-pressed={viewMode === "2d"}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  viewMode === "2d"
+                    ? "bg-app-ink text-app-canvas"
+                    : "text-app-muted hover:text-app-ink",
+                )}
+                data-testid="live-studio-view-2d"
+                onClick={() => handleViewModeChange("2d")}
+                type="button"
+              >
+                <Icon icon={GridViewIcon} size={13} />
+                <span>{t(towerMessages.viewMode2d)}</span>
+              </button>
+            </div>
+
+            <Button
+              data-voice-risk="confirm"
+              loading={snapshotQuery.isFetching}
+              onClick={() => {
+                void snapshotQuery.refetch();
+                void timelapseQuery.refetch();
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={RefreshIcon} size={14} />
+              <span>
+                {snapshotQuery.isFetching
+                  ? t(m.refreshingSnapshot)
+                  : t(m.refreshSnapshot)}
+              </span>
+            </Button>
+          </div>
         </header>
 
         {/* Dismissible morning overnight timelapse banner */}
@@ -247,7 +308,7 @@ export function LiveStudioPage() {
               {t(m.retryLoad)}
             </Button>
           </section>
-        ) : snapshot && snapshotAgents.length === 0 ? (
+        ) : snapshot && snapshotAgents.length === 0 && viewMode === "2d" ? (
           <section
             className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-app-surface p-6"
             data-testid="live-studio-empty-agents"
@@ -271,23 +332,53 @@ export function LiveStudioPage() {
               selectedAgent ? "xl:grid-cols-[minmax(0,1fr)_360px]" : ""
             }`}
           >
-            <StudioMicroOffice
-              agents={snapshotAgents}
-              handoffEdges={snapshotHandoffEdges}
-              lighting={snapshot.studio_lighting}
-              onSelectAgent={(agent) => {
-                setSelectedActorId((current) =>
-                  current === agent.actor_id ? null : agent.actor_id,
-                );
-              }}
-              quotaResetAt={snapshot.quota_reset_at}
-              redact={redactTimelapse}
-              reducedMotion={reducedMotion}
-              selectedActorId={selectedAgent?.actor_id}
-              tenantId={tenantId}
-              visible={visible}
-              whip={whip}
-            />
+            {viewMode === "3d" ? (
+              <Suspense
+                fallback={
+                  <section
+                    aria-busy="true"
+                    className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-border bg-app-surface p-6"
+                    data-testid="agent-tower-loading"
+                    style={{ height: "min(70vh, 640px)", minHeight: "460px" }}
+                  >
+                    <Skeleton className="h-8 w-48 rounded-full" />
+                    <p className="text-xs text-app-muted">
+                      {t(towerMessages.loading3dScene)}
+                    </p>
+                  </section>
+                }
+              >
+                <LazyAgentTowerView
+                  onOpenApprovalDrawer={(agent) =>
+                    setSelectedActorId(agent.actor_id)
+                  }
+                  onSwitchTo2d={() => handleViewModeChange("2d")}
+                  reducedMotion={reducedMotion}
+                  selectedActorId={selectedAgent?.actor_id ?? null}
+                  snapshot={snapshot}
+                  tenantId={tenantId}
+                  visible={visible}
+                />
+              </Suspense>
+            ) : (
+              <StudioMicroOffice
+                agents={snapshotAgents}
+                handoffEdges={snapshotHandoffEdges}
+                lighting={snapshot.studio_lighting}
+                onSelectAgent={(agent) => {
+                  setSelectedActorId((current) =>
+                    current === agent.actor_id ? null : agent.actor_id,
+                  );
+                }}
+                quotaResetAt={snapshot.quota_reset_at}
+                redact={redactTimelapse}
+                reducedMotion={reducedMotion}
+                selectedActorId={selectedAgent?.actor_id}
+                tenantId={tenantId}
+                visible={visible}
+                whip={whip}
+              />
+            )}
 
             {selectedAgent ? (
               <StudioApprovalDrawer

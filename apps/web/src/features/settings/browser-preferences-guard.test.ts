@@ -23,6 +23,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Resized sidebar widths, per-Tenant layout state.",
   "features/action-home/action-home-mute-store.ts":
     "Per-Tenant local mirror of Action Desk muted proactive reminder types (`lingerx.action-home.mutes.v1:*`), managed inline under Settings -> General -> Action Desk muted reminders and cleared on logout.",
+  "features/agent-tower-lingerx/preferences.ts":
+    "3D Agent Tower view mode, architectural theme, and Loft/Tower scale layout preferences (`lingerx.agent-tower.*`), toggled inline inside Live Studio and cleared on logout.",
   "features/auth/desktop-local-account.ts":
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
   "features/core-modules/core-modules-store.ts":
