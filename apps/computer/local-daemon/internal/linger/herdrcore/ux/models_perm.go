@@ -22,6 +22,7 @@ const (
 // PermissionMode is the unified permission policy for herdr-core agents.
 type PermissionMode string
 
+// Unified per-terminal permission modes supported across coding agents.
 const (
 	PermissionModeAsk    PermissionMode = "ask"
 	PermissionModeAuto   PermissionMode = "auto"

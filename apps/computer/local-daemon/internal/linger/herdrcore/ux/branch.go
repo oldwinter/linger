@@ -17,6 +17,7 @@ import (
 // message ("after") or stops immediately before it ("before").
 type BranchMode string
 
+// Supported non-destructive session branch anchor modes.
 const (
 	BranchModeAfter  BranchMode = "after"
 	BranchModeBefore BranchMode = "before"

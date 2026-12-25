@@ -16,6 +16,7 @@ import (
 // RewindMode selects which layers a rewind operation affects.
 type RewindMode string
 
+// Supported rewind scopes for code and/or conversation restoration.
 const (
 	RewindModeBoth         RewindMode = "both"
 	RewindModeConversation RewindMode = "conversation"
