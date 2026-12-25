@@ -142,6 +142,11 @@ export function resolveMediaIntrinsicSize(
  * into logical remote viewport coordinates. Returns `null` when the pointer
  * lands inside the horizontal or vertical letterbox bars outside the media.
  */
+function clampCursorPercent(value: number, fallback = 50): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(98, Math.max(2, value));
+}
+
 export function mapClientPointToContainedViewport(params: {
   readonly clientX: number;
   readonly clientY: number;
@@ -154,6 +159,20 @@ export function mapClientPointToContainedViewport(params: {
   readonly viewportWidth: number;
   readonly viewportHeight: number;
 }): { readonly x: number; readonly y: number } | null {
+  if (
+    !Number.isFinite(params.clientX) ||
+    !Number.isFinite(params.clientY) ||
+    !Number.isFinite(params.containerRect.left) ||
+    !Number.isFinite(params.containerRect.top) ||
+    !Number.isFinite(params.containerRect.width) ||
+    !Number.isFinite(params.containerRect.height) ||
+    !Number.isFinite(params.mediaWidth) ||
+    !Number.isFinite(params.mediaHeight) ||
+    !Number.isFinite(params.viewportWidth) ||
+    !Number.isFinite(params.viewportHeight)
+  ) {
+    return null;
+  }
   const box = computeContainedMediaBox(
     params.containerRect.width,
     params.containerRect.height,
@@ -163,7 +182,14 @@ export function mapClientPointToContainedViewport(params: {
   if (!box) return null;
   const localX = params.clientX - params.containerRect.left - box.offsetX;
   const localY = params.clientY - params.containerRect.top - box.offsetY;
-  if (localX < 0 || localX > box.width || localY < 0 || localY > box.height) {
+  if (
+    !Number.isFinite(localX) ||
+    !Number.isFinite(localY) ||
+    localX < 0 ||
+    localX > box.width ||
+    localY < 0 ||
+    localY > box.height
+  ) {
     return null;
   }
   const vw =
@@ -172,9 +198,14 @@ export function mapClientPointToContainedViewport(params: {
     params.viewportHeight > 0 ? params.viewportHeight : params.mediaHeight;
   const normX = Math.min(1, Math.max(0, localX / box.width));
   const normY = Math.min(1, Math.max(0, localY / box.height));
+  const mappedX = Math.round(normX * vw);
+  const mappedY = Math.round(normY * vh);
+  if (!Number.isFinite(mappedX) || !Number.isFinite(mappedY)) {
+    return null;
+  }
   return {
-    x: Math.round(normX * vw),
-    y: Math.round(normY * vh),
+    x: mappedX,
+    y: mappedY,
   };
 }
 
@@ -185,21 +216,39 @@ export function cursorPercentPosition(
   readonly leftPct: number;
   readonly topPct: number;
 } {
-  const vw = cursor.viewportWidth > 0 ? cursor.viewportWidth : 1280;
-  const vh = cursor.viewportHeight > 0 ? cursor.viewportHeight : 800;
-  const normX = Math.min(1, Math.max(0, cursor.x / vw));
-  const normY = Math.min(1, Math.max(0, cursor.y / vh));
+  const vw =
+    Number.isFinite(cursor.viewportWidth) && cursor.viewportWidth > 0
+      ? cursor.viewportWidth
+      : 1280;
+  const vh =
+    Number.isFinite(cursor.viewportHeight) && cursor.viewportHeight > 0
+      ? cursor.viewportHeight
+      : 800;
+  const rawRatioX = Number.isFinite(cursor.x) ? cursor.x / vw : 0.5;
+  const rawRatioY = Number.isFinite(cursor.y) ? cursor.y / vh : 0.5;
+  const normX = Number.isFinite(rawRatioX)
+    ? Math.min(1, Math.max(0, rawRatioX))
+    : 0.5;
+  const normY = Number.isFinite(rawRatioY)
+    ? Math.min(1, Math.max(0, rawRatioY))
+    : 0.5;
   if (
     mediaLayout &&
+    Number.isFinite(mediaLayout.containerWidth) &&
+    Number.isFinite(mediaLayout.containerHeight) &&
     mediaLayout.containerWidth > 0 &&
     mediaLayout.containerHeight > 0
   ) {
     const mw =
-      mediaLayout.mediaWidth && mediaLayout.mediaWidth > 0
+      mediaLayout.mediaWidth !== undefined &&
+      Number.isFinite(mediaLayout.mediaWidth) &&
+      mediaLayout.mediaWidth > 0
         ? mediaLayout.mediaWidth
         : vw;
     const mh =
-      mediaLayout.mediaHeight && mediaLayout.mediaHeight > 0
+      mediaLayout.mediaHeight !== undefined &&
+      Number.isFinite(mediaLayout.mediaHeight) &&
+      mediaLayout.mediaHeight > 0
         ? mediaLayout.mediaHeight
         : vh;
     const box = computeContainedMediaBox(
@@ -212,20 +261,14 @@ export function cursorPercentPosition(
       const px = box.offsetX + normX * box.width;
       const py = box.offsetY + normY * box.height;
       return {
-        leftPct: Math.min(
-          98,
-          Math.max(2, (px / mediaLayout.containerWidth) * 100),
-        ),
-        topPct: Math.min(
-          98,
-          Math.max(2, (py / mediaLayout.containerHeight) * 100),
-        ),
+        leftPct: clampCursorPercent((px / mediaLayout.containerWidth) * 100),
+        topPct: clampCursorPercent((py / mediaLayout.containerHeight) * 100),
       };
     }
   }
   return {
-    leftPct: Math.min(98, Math.max(2, normX * 100)),
-    topPct: Math.min(98, Math.max(2, normY * 100)),
+    leftPct: clampCursorPercent(normX * 100),
+    topPct: clampCursorPercent(normY * 100),
   };
 }
 

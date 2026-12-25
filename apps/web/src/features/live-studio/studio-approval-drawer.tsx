@@ -91,6 +91,35 @@ function findMatchingWorkItem(
   return undefined;
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+].join(", ");
+
+function getDrawerFocusables(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+  ).filter(
+    (el) =>
+      !el.hasAttribute("disabled") &&
+      el.getAttribute("aria-disabled") !== "true" &&
+      !el.closest("[inert], [aria-hidden='true']"),
+  );
+}
+
+function isNarrowOverlayViewport(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 1279.98px)").matches
+  );
+}
+
 export interface StudioApprovalDrawerProps {
   readonly agent: LiveStudioAgentEntry;
   readonly onClose: () => void;
@@ -130,11 +159,53 @@ export function StudioApprovalDrawer({
   const activeAgentIdRef = useRef(agent.actor_id);
   const mountedRef = useRef(true);
   const drawerRef = useRef<HTMLElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
 
+  // Capture the triggering opener BEFORE the initial focus effect moves focus
+  // into the drawer, and restore focus via microtask on close/unmount unless
+  // another control (such as a newly opened drawer) has already taken focus.
   useEffect(() => {
     mountedRef.current = true;
+    if (typeof document !== "undefined") {
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        !drawerRef.current?.contains(active)
+      ) {
+        openerRef.current = active;
+      }
+    }
+    const drawerEl = drawerRef.current;
     return () => {
       mountedRef.current = false;
+      const opener = openerRef.current;
+      if (!opener) return;
+      const activeAtUnmount =
+        typeof document !== "undefined" ? document.activeElement : null;
+      const focusWasInClosingDrawer =
+        activeAtUnmount === null ||
+        activeAtUnmount === document.body ||
+        activeAtUnmount === document.documentElement ||
+        Boolean(drawerEl && drawerEl.contains(activeAtUnmount));
+      if (!focusWasInClosingDrawer) return;
+      queueMicrotask(() => {
+        const currentActive =
+          typeof document !== "undefined" ? document.activeElement : null;
+        const safeToRestore =
+          currentActive === null ||
+          currentActive === document.body ||
+          currentActive === document.documentElement ||
+          Boolean(drawerEl && drawerEl.contains(currentActive));
+        if (
+          safeToRestore &&
+          opener.isConnected &&
+          typeof opener.focus === "function"
+        ) {
+          opener.focus({ preventScroll: true });
+        }
+      });
     };
   }, []);
 
@@ -155,6 +226,41 @@ export function StudioApprovalDrawer({
         event.preventDefault();
         event.stopPropagation();
         onClose();
+        return;
+      }
+      if (
+        event.key === "Tab" &&
+        !event.defaultPrevented &&
+        isNarrowOverlayViewport()
+      ) {
+        const drawerEl = drawerRef.current;
+        if (!drawerEl) return;
+        const focusables = getDrawerFocusables(drawerEl);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          drawerEl.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        if (!active || !drawerEl.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus({ preventScroll: true });
+          return;
+        }
+        if (event.shiftKey) {
+          if (active === first || active === drawerEl) {
+            event.preventDefault();
+            last.focus({ preventScroll: true });
+          }
+        } else if (active === last) {
+          event.preventDefault();
+          first.focus({ preventScroll: true });
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown, true);

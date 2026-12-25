@@ -241,6 +241,85 @@ describe("Open Kitchen Wave 2A UX regressions", () => {
     expect(cursorPos.leftPct).toBeCloseTo(23.333, 2);
     expect(cursorPos.topPct).toBeCloseTo(50, 2);
 
+    // Non-finite inputs (NaN / Infinity / -Infinity) fail closed cleanly
+    for (const bad of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      expect(
+        mapClientPointToContainedViewport({
+          clientX: bad,
+          clientY: 200,
+          containerRect: { height: 400, left: 0, top: 0, width: 1000 },
+          mediaHeight: 600,
+          mediaWidth: 800,
+          viewportHeight: 600,
+          viewportWidth: 800,
+        }),
+      ).toBeNull();
+      expect(
+        mapClientPointToContainedViewport({
+          clientX: 500,
+          clientY: 200,
+          containerRect: { height: 400, left: bad, top: 0, width: 1000 },
+          mediaHeight: 600,
+          mediaWidth: 800,
+          viewportHeight: 600,
+          viewportWidth: 800,
+        }),
+      ).toBeNull();
+      expect(
+        mapClientPointToContainedViewport({
+          clientX: 500,
+          clientY: 200,
+          containerRect: { height: 400, left: 0, top: 0, width: 1000 },
+          mediaHeight: 600,
+          mediaWidth: 800,
+          viewportHeight: 600,
+          viewportWidth: bad,
+        }),
+      ).toBeNull();
+
+      const safeNoLayout = cursorPercentPosition({
+        action: "click",
+        seq: 1,
+        viewportHeight: bad,
+        viewportWidth: bad,
+        x: bad,
+        y: bad,
+      });
+      expect(Number.isFinite(safeNoLayout.leftPct)).toBe(true);
+      expect(Number.isFinite(safeNoLayout.topPct)).toBe(true);
+      expect(safeNoLayout.leftPct).toBeGreaterThanOrEqual(2);
+      expect(safeNoLayout.leftPct).toBeLessThanOrEqual(98);
+      expect(safeNoLayout.topPct).toBeGreaterThanOrEqual(2);
+      expect(safeNoLayout.topPct).toBeLessThanOrEqual(98);
+
+      const safeWithBadLayout = cursorPercentPosition(
+        {
+          action: "click",
+          seq: 2,
+          viewportHeight: 600,
+          viewportWidth: 800,
+          x: bad,
+          y: 300,
+        },
+        {
+          containerHeight: bad,
+          containerWidth: 1000,
+          mediaHeight: 600,
+          mediaWidth: bad,
+        },
+      );
+      expect(Number.isFinite(safeWithBadLayout.leftPct)).toBe(true);
+      expect(Number.isFinite(safeWithBadLayout.topPct)).toBe(true);
+      expect(safeWithBadLayout.leftPct).toBeGreaterThanOrEqual(2);
+      expect(safeWithBadLayout.leftPct).toBeLessThanOrEqual(98);
+      expect(safeWithBadLayout.topPct).toBeGreaterThanOrEqual(2);
+      expect(safeWithBadLayout.topPct).toBeLessThanOrEqual(98);
+    }
+
     // Intrinsic size resolution supports both <img> and <video>
     const videoEl = document.createElement("video");
     Object.defineProperty(videoEl, "videoWidth", { value: 1920 });
