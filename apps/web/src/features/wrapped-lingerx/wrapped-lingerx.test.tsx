@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { Suspense } from "react";
+import { Suspense, useState } from "react";
 import {
   MemoryRouter,
   Route,
@@ -43,6 +43,7 @@ import {
   redactText,
   type WrappedSummary,
 } from "./wrapped-model";
+import { DesktopPreviewModal } from "./wrapped-stages-finale";
 import { WrappedLingerxPage } from "./wrapped-page";
 
 function LocationEcho() {
@@ -1485,5 +1486,63 @@ describe("WrappedLingerxPage & entry components", () => {
       ).toBe("ready");
     });
     expect(router.state.location.pathname).toBe("/t/tenant-northstar/wrapped");
+  });
+
+  it("gives DesktopPreviewModal an accessible name, Escape close with stopPropagation, Tab focus trap, and focus restoration", async () => {
+    const parentEscape = vi.fn();
+    const onParentKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") parentEscape(event);
+    };
+    window.addEventListener("keydown", onParentKeyDown);
+    try {
+      function PreviewHarness() {
+        const [open, setOpen] = useState(false);
+        return (
+          <>
+            <button onClick={() => setOpen(true)} type="button">
+              Preview on desktop
+            </button>
+            <DesktopPreviewModal
+              onClose={() => setOpen(false)}
+              onSave={vi.fn()}
+              onSelectPalette={vi.fn()}
+              open={open}
+              paletteId="crimson"
+              previewDataUrl="data:image/png;base64,iVBORw0KGgo="
+            />
+          </>
+        );
+      }
+
+      render(<PreviewHarness />);
+      const opener = screen.getByRole("button", { name: "Preview on desktop" });
+      opener.focus();
+      fireEvent.click(opener);
+
+      const dialog = screen.getByRole("dialog", {
+        name: "Desktop Wallpaper Preview",
+      });
+      expect(dialog).toBeVisible();
+      const modal = screen.getByTestId("wrapped-desktop-preview-modal");
+      expect(modal.contains(document.activeElement)).toBe(true);
+
+      // Tab and Shift+Tab wrap inside DesktopPreviewModal.
+      fireEvent.keyDown(window, { key: "Tab" });
+      expect(modal.contains(document.activeElement)).toBe(true);
+      fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+      expect(modal.contains(document.activeElement)).toBe(true);
+
+      // Escape closes modal, stops propagation, and restores focus to opener.
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("wrapped-desktop-preview-modal"),
+        ).toBeNull(),
+      );
+      expect(parentEscape).not.toHaveBeenCalled();
+      await waitFor(() => expect(opener).toHaveFocus());
+    } finally {
+      window.removeEventListener("keydown", onParentKeyDown);
+    }
   });
 });

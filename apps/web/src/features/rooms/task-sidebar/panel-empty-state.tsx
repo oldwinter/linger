@@ -114,7 +114,7 @@ export function PanelEmptyState({
           >
             <span
               aria-hidden="true"
-              className="grid size-8 shrink-0 place-items-center rounded-lg bg-amber-500 text-white"
+              className="grid size-8 shrink-0 place-items-center rounded-lg bg-acorn-500 text-white"
             >
               <Icon icon={resolvePanelCreateIcon("agentTasks")} size={16} />
             </span>

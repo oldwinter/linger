@@ -117,6 +117,8 @@ const notActions: Record<string, string> = {
     "aria-label for batch-dismissing failed run alerts (marked data-voice-risk='confirm'); it closes no dialog or panel",
   "/src/features/memory/meeting-reader.tsx: meetings.hideThisMeeting":
     "opens the hide-meeting confirmation dialog (marked voiceRisk='never'); it closes no dialog or panel",
+  "/src/features/onboarding-lx/onboarding-modal.tsx: onboardingLx.toggleIslandHidePreviewBtn":
+    "toggles the inline HUD Island preview pill in place; it closes no dialog or panel",
   "/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx: herdrCoreUx.promptCardSubmit":
     "submits a terminal interactive prompt reply (intentionally marked stricter data-voice-risk='never')",
 };

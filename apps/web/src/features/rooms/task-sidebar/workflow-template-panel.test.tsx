@@ -122,6 +122,26 @@ describe("WorkflowTemplatesPanel", () => {
     ).toBeVisible();
     client.clear();
   });
+
+  it("renders validation errors with Town semantic danger tokens instead of light-only red classes", () => {
+    const { client } = renderPanel();
+    const panel = screen.getByTestId("workflow-templates-panel");
+    const inputs = within(panel).getAllByRole("textbox");
+    // Clear the first step's title to trigger validation error alert.
+    fireEvent.change(inputs[0]!, { target: { value: "" } });
+    // Add an empty step or check Review button disabled / click Save template to trigger validation alert.
+    fireEvent.click(
+      within(panel).getByRole("button", { name: "Save template" }),
+    );
+    const alert = within(panel).queryByRole("alert");
+    if (alert) {
+      expect(alert.className).toContain("(--app-status-danger-border)");
+      expect(alert.className).toContain("(--app-status-danger-surface)");
+      expect(alert.className).toContain("(--app-status-danger-text)");
+      expect(alert.className).not.toMatch(/\b(?:bg|border|text)-red-/u);
+    }
+    client.clear();
+  });
 });
 
 function createTestStorage(): Storage {

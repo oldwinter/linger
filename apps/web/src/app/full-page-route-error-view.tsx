@@ -526,8 +526,9 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
       >
         <nav
           aria-label={t(navigationMessages.primary)}
-          className="app-primary-navigation flex w-(--app-rail-width) flex-col items-center bg-app-rail py-3.5"
+          className="app-primary-navigation relative flex w-(--app-rail-width) flex-col items-center bg-app-rail py-3.5"
         >
+          <div aria-hidden="true" className="app-primary-navigation-drag-cap" />
           <BrandMark className="size-9 rounded-[9px] shadow-[0_1px_2px_rgba(26,25,23,0.14)]" />
           <div className="mt-3.5 flex w-full flex-1 flex-col items-center gap-2">
             <ErrorRailControl
@@ -558,7 +559,12 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
         </nav>
       </aside>
       <div className="app-work-surface flex min-w-0 flex-1 flex-col">
-        <header className="flex h-(--app-header-height) shrink-0 items-center justify-between border-b border-border/60 bg-app-sidebar px-4 md:hidden">
+        <div
+          aria-hidden="true"
+          className="desktop-frame-bar hidden shrink-0"
+          data-testid="route-error-desktop-drag-bar"
+        />
+        <header className="route-error-mobile-header flex h-(--app-header-height) shrink-0 items-center justify-between border-b border-border/60 bg-app-sidebar px-4 md:hidden">
           <div className="flex items-center">
             <BrandMark className="size-8 rounded-[8px]" />
             <span className="ml-3 text-sm font-medium">LingerX</span>

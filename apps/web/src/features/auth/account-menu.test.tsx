@@ -10,6 +10,11 @@ import {
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  initLiveAtmosphere,
+  resetLiveAtmosphereForTest,
+} from "@/app/live-atmosphere";
+import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import { AccountMenu } from "@/features/auth/account-menu";
 import { OnboardingLxContext } from "@/features/onboarding-lx/bridge";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
@@ -822,5 +827,70 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     });
     fireEvent.click(gatewayOption);
     await waitFor(() => expect(enter).toHaveBeenCalledWith(undefined));
+  });
+
+  it("supports roving tabIndex and Arrow keys on the theme radiogroup and mutes Live Atmosphere in Pure Black OLED", async () => {
+    resetThemeForTest();
+    resetLiveAtmosphereForTest();
+    initLiveAtmosphere();
+    setThemePreference("light");
+    try {
+      renderMenu();
+      const menu = await openMenu();
+      const group = within(menu).getByRole("radiogroup", {
+        name: "Appearance",
+      });
+      const radios = within(group).getAllByRole("radio");
+      expect(radios).toHaveLength(4);
+      const [systemRadio, lightRadio, darkRadio, blackRadio] = radios as [
+        HTMLButtonElement,
+        HTMLButtonElement,
+        HTMLButtonElement,
+        HTMLButtonElement,
+      ];
+
+      expect(lightRadio).toHaveAttribute("aria-checked", "true");
+      expect(lightRadio).toHaveAttribute("tabindex", "0");
+      expect(systemRadio).toHaveAttribute("tabindex", "-1");
+      expect(darkRadio).toHaveAttribute("tabindex", "-1");
+      expect(blackRadio).toHaveAttribute("tabindex", "-1");
+
+      // Read-only visual atmosphere toggle must not carry data-voice-risk="never".
+      const atmoToggle = within(menu).getByTestId(
+        "account-menu-atmosphere-toggle",
+      );
+      expect(atmoToggle).not.toHaveAttribute("data-voice-risk");
+      expect(atmoToggle).toBeEnabled();
+      expect(atmoToggle).toHaveAttribute("data-atmosphere-state", "active");
+
+      // ArrowRight moves Light -> Dark, End jumps to Black (OLED).
+      lightRadio.focus();
+      fireEvent.keyDown(lightRadio, { key: "ArrowRight" });
+      expect(darkRadio).toHaveAttribute("aria-checked", "true");
+      expect(darkRadio).toHaveAttribute("tabindex", "0");
+      expect(darkRadio).toHaveFocus();
+
+      fireEvent.keyDown(darkRadio, { key: "End" });
+      expect(blackRadio).toHaveAttribute("aria-checked", "true");
+      expect(blackRadio).toHaveFocus();
+
+      // In Pure Black OLED, the Live Atmosphere toggle is paused & disabled.
+      expect(atmoToggle).toBeDisabled();
+      expect(atmoToggle).toHaveAttribute("aria-pressed", "false");
+      expect(atmoToggle).toHaveAttribute(
+        "data-atmosphere-state",
+        "paused-black",
+      );
+      expect(atmoToggle).toHaveTextContent("Paused on Pure Black theme");
+
+      // Home jumps back to System and re-enables the toggle.
+      fireEvent.keyDown(blackRadio, { key: "Home" });
+      expect(systemRadio).toHaveAttribute("aria-checked", "true");
+      expect(systemRadio).toHaveFocus();
+      expect(atmoToggle).toBeEnabled();
+    } finally {
+      resetLiveAtmosphereForTest();
+      resetThemeForTest();
+    }
   });
 });

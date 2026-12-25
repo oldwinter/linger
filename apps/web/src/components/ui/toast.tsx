@@ -37,7 +37,7 @@ export function ToastViewport() {
   return (
     <div
       aria-label={t(uiExtrasMessages.notifications)}
-      className="pointer-events-none fixed right-4 bottom-4 z-[200] flex w-full max-w-sm flex-col items-end gap-2 max-sm:right-3 max-sm:left-3 max-sm:w-auto max-sm:max-w-none"
+      className="pointer-events-none fixed right-4 bottom-4 z-[200] flex w-full max-w-sm flex-col items-end gap-2 md:bottom-10 max-sm:right-3 max-sm:left-3 max-sm:w-auto max-sm:max-w-none"
       role="region"
     >
       {toasts.map((toast) => (

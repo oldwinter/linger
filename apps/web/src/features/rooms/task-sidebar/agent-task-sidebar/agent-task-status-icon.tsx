@@ -51,9 +51,7 @@ export function AgentTaskStatusIcon({
           aria-hidden="true"
           className={cn(
             "size-3 shrink-0 overflow-visible",
-            muted
-              ? "text-muted-foreground/70"
-              : "text-amber-500 dark:text-amber-400",
+            muted ? "text-muted-foreground/70" : "text-app-warning",
             className,
           )}
           data-status-icon="in_progress"
@@ -125,7 +123,7 @@ export function AgentTaskStatusIcon({
         <span
           aria-hidden="true"
           className={cn(
-            "inline-flex size-3.5 shrink-0 items-center justify-center text-emerald-600 dark:text-emerald-400",
+            "inline-flex size-3.5 shrink-0 items-center justify-center text-app-success",
             className,
           )}
           data-status-icon="closed"

@@ -270,4 +270,61 @@ describe("ModalDialog", () => {
       HTMLDialogElement.prototype.close = originalClose;
     }
   });
+
+  it("restores focus to each distinct opener across repeated keep-alive open cycles", async () => {
+    const originalClose = HTMLDialogElement.prototype.close;
+    HTMLDialogElement.prototype.close = function close(
+      this: HTMLDialogElement,
+    ) {
+      this.open = false;
+    };
+    try {
+      function KeepAliveHarness() {
+        const [open, setOpen] = useState(false);
+        return (
+          <>
+            <button onClick={() => setOpen(true)} type="button">
+              Trigger A
+            </button>
+            <button onClick={() => setOpen(true)} type="button">
+              Trigger B
+            </button>
+            <ModalDialog
+              onClose={() => setOpen(false)}
+              open={open}
+              title="Keep-alive dialog"
+            >
+              <input aria-label="Command" />
+            </ModalDialog>
+          </>
+        );
+      }
+
+      render(<KeepAliveHarness />);
+      const triggerA = screen.getByRole("button", { name: "Trigger A" });
+      const triggerB = screen.getByRole("button", { name: "Trigger B" });
+
+      // Cycle 1: open from Trigger A -> close restores focus to Trigger A.
+      triggerA.focus();
+      fireEvent.click(triggerA);
+      expect(screen.getByRole("textbox", { name: "Command" })).toHaveFocus();
+      fireEvent(
+        screen.getByRole("dialog", { name: "Keep-alive dialog" }),
+        new Event("cancel", { cancelable: true }),
+      );
+      await waitFor(() => expect(triggerA).toHaveFocus());
+
+      // Cycle 2: open from Trigger B -> close restores focus to Trigger B, not stale Trigger A.
+      triggerB.focus();
+      fireEvent.click(triggerB);
+      expect(screen.getByRole("textbox", { name: "Command" })).toHaveFocus();
+      fireEvent(
+        screen.getByRole("dialog", { name: "Keep-alive dialog" }),
+        new Event("cancel", { cancelable: true }),
+      );
+      await waitFor(() => expect(triggerB).toHaveFocus());
+    } finally {
+      HTMLDialogElement.prototype.close = originalClose;
+    }
+  });
 });

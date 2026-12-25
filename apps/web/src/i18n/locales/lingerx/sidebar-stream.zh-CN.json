@@ -1,0 +1,38 @@
+{
+  "sidebarStreamLingerx": {
+    "activeFallbackHint": "所在分区已隐藏",
+    "activeFallbackLabel": "当前对话",
+    "browserPreferenceLabel": "侧栏视图模式与分区显示",
+    "bucketDone": "已完成",
+    "bucketInProgress": "进行中",
+    "bucketNeedsAttention": "待我处理",
+    "closeCustomizeSections": "关闭自定义侧栏分区",
+    "customizeSectionsAction": "自定义侧栏分区…",
+    "customizeSectionsActionWithHidden": "自定义侧栏分区（已隐藏 {count} 项）",
+    "customizeSectionsBuiltinHeading": "内置分区",
+    "customizeSectionsCustomHeading": "自定义分区",
+    "customizeSectionsDescription": "选择左侧栏要显示的分区；当前打开的对话始终保持可见。",
+    "customizeSectionsStatusModeHint": "分区显示设置会在「默认分区」视图下生效。",
+    "customizeSectionsTitle": "自定义侧栏分区",
+    "hiddenSectionsSummary": {
+      "other": "已隐藏 {count} 个分区"
+    },
+    "manageHiddenSections": "自定义",
+    "restoreDefaults": "恢复默认",
+    "sectionActiveNote": "当前对话保持可见",
+    "sectionAgents": "助手",
+    "sectionArchived": "已归档",
+    "sectionGroups": "群聊",
+    "sectionPinned": "已置顶",
+    "sectionRunning": "运行中",
+    "sectionSnoozed": "已延后",
+    "statusBucketAria": "{label}（{count}）",
+    "statusViewChipLabel": "按状态分组",
+    "statusViewSwitchBack": "切回默认分区",
+    "switchToDefaultView": "切回默认分区",
+    "toggleSectionVisibility": "显示「{name}」分区",
+    "viewModeDefault": "默认分区",
+    "viewModeLabel": "视图模式",
+    "viewModeStatus": "按状态分组"
+  }
+}

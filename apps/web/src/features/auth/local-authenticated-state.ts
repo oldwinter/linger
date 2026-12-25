@@ -11,6 +11,7 @@ import { clearReplyTelemetryVisibility } from "@/features/rooms/chat/reply-telem
 import { purgeMessageReplyTelemetry } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-store";
 import { clearReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
 import { stopReadAloud } from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
+import { clearSidebarStreamPreferences } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream-storage";
 import { clearAllVoiceCallSummaries } from "@/features/rooms/chat/voice-mode/voice-call-summary-store";
 import { invalidateDocumentCopyChecks } from "@/features/rooms/documents/room-document-local-copies";
 import {
@@ -20,6 +21,7 @@ import {
 import { clearTeamHubQueries } from "@/features/rooms/room-queries";
 import { clearRoutineProvisioningNotices } from "@/features/rooms/task-sidebar/routine-provisioning-store";
 import { clearGlobalSearchHistory } from "@/features/search/global-search-recent-storage";
+import { clearCommandPalettePins } from "@/features/search/command-palette-lingerx/command-palette-pins-storage";
 import { clearAllTeachTaskStorage } from "@/features/teach-task/teach-task-storage";
 import { clearAllMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
 import { clearAllRecentWikiPages } from "@/features/wiki/recent-wiki-pages-storage";
@@ -34,6 +36,7 @@ export function clearLocalAuthenticatedStorage() {
   invalidateDocumentCopyChecks();
   clearRoomDrafts();
   clearGlobalSearchHistory();
+  clearCommandPalettePins();
   clearLastModelsComputer();
   clearAllRecentDocuments();
   clearAllRecentWikiPages();
@@ -45,6 +48,7 @@ export function clearLocalAuthenticatedStorage() {
   purgeMessageReplyTelemetry();
   stopReadAloud();
   clearReadAloudRate();
+  clearSidebarStreamPreferences();
   clearAllVoiceCallSummaries();
   clearAllMeetingCompanionRecaps();
   clearAllWikiRefreshDismissals();

@@ -4913,13 +4913,18 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     await waitFor(() => expect(more).toHaveFocus());
     expect(link).toHaveTextContent(parent.name);
-    const preview = within(link)
-      .getByLabelText("3 unread messages")
-      .closest(".room-row-preview");
+    const preview = link.querySelector(".room-row-preview");
     expect(preview).toHaveTextContent("Latest reply from Guide");
-    expect(preview).toContainElement(
-      within(link).getByRole("img", { name: "Agent working" }),
+    // Collapsed row consolidates parent + child status into one calm signal on the toggle.
+    const collapsedSignal = within(toggle).getByTestId(
+      "side-chat-collapsed-signal-project",
     );
+    expect(collapsedSignal).toHaveAttribute("data-signal-tone", "attention");
+    expect(collapsedSignal).toHaveTextContent("4");
+    expect(within(link).queryByLabelText("3 unread messages")).toBeNull();
+    expect(
+      within(link).queryByRole("img", { name: "Agent working" }),
+    ).toBeNull();
   });
 
   it("omits expand controls when an Agent only has its Home Chat and renders relative reply ages", async () => {

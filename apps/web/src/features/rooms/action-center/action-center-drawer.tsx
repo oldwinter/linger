@@ -236,19 +236,21 @@ export function ActionCenterDrawer({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex justify-start"
+      className="action-center-backdrop fixed inset-0 z-50 flex justify-start"
       data-side="left"
       data-testid="action-center-backdrop"
     >
       <div
         aria-hidden="true"
-        className="fixed inset-0 bg-(--app-backdrop)"
+        className="fixed inset-0 bg-(--app-overlay) backdrop-blur-[2px]"
+        data-testid="action-center-scrim"
         onClick={onClose}
       />
       <section
         aria-labelledby={titleId}
         aria-modal="true"
-        className="relative z-10 flex h-full w-full max-w-[440px] flex-col border-r border-border bg-card shadow-2xl outline-none"
+        className="action-center-drawer-panel relative z-10 flex h-full w-full max-w-[440px] flex-col border-r border-border bg-card shadow-2xl outline-none"
+        data-desktop-no-drag=""
         data-side="left"
         data-testid="action-center-drawer"
         ref={dialogRef}

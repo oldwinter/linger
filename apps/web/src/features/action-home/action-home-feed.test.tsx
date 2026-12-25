@@ -749,7 +749,6 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     const harness = createHarness([unknownSourceItem]);
     harness.renderWithProviders(<SimpleHomeActionDesk tenantId="tenant_1" />);
 
-    fireEvent.click(await screen.findByTestId("action-home-expand-toggle"));
     expect(
       await screen.findByTestId("action-home-card-future:cal_1"),
     ).toBeInTheDocument();
@@ -1172,5 +1171,61 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
       "href",
       "/t/tenant_1/dashboard/wi_mgr_1",
     );
+  });
+
+  it("renders non-urgent items immediately instead of an empty grid and reacts to viewport resize across 640px", async () => {
+    const nonUrgentOnly = sampleItems().filter(
+      (item) => item.source === "look_around" || item.source === "due_followup",
+    );
+    expect(nonUrgentOnly).toHaveLength(2);
+
+    const homeHarness = createHarness(nonUrgentOnly);
+    const homeView = homeHarness.renderWithProviders(
+      <SimpleHomeActionDesk tenantId="tenant_non_urgent" />,
+    );
+    const homeList = await screen.findByTestId("action-home-card-list");
+    expect(screen.getByTestId("action-home-count")).toHaveTextContent("2");
+    expect(
+      within(homeList).getByTestId("action-home-card-look_around:sug_1"),
+    ).toBeVisible();
+    expect(
+      within(homeList).getByTestId("action-home-card-tracking:trk_1"),
+    ).toBeVisible();
+    homeView.unmount();
+
+    // Verify chat-strip reacts to resize across 640px.
+    const previousWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1024,
+      writable: true,
+    });
+    try {
+      const stripHarness = createHarness(nonUrgentOnly);
+      stripHarness.renderWithProviders(
+        <SimpleChatActionStrip tenantId="tenant_resize" />,
+      );
+      expect(
+        await screen.findByTestId("action-home-card-look_around:sug_1"),
+      ).toBeVisible();
+
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: 390,
+        writable: true,
+      });
+      fireEvent(window, new Event("resize"));
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("action-home-card-look_around:sug_1"),
+        ).toBeNull(),
+      );
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: previousWidth,
+        writable: true,
+      });
+    }
   });
 });

@@ -116,4 +116,14 @@ describe("ToastViewport", () => {
     });
     expect(screen.queryByText("Dismiss me")).toBeNull();
   });
+
+  it("offsets the viewport above the desktop AmbientStatusBar", () => {
+    render(<ToastViewport />);
+    act(() => {
+      showToast({ message: "Clear status bar" });
+    });
+
+    const region = screen.getByRole("region", { name: "Notifications" });
+    expect(region).toHaveClass("bottom-4", "md:bottom-10");
+  });
 });
