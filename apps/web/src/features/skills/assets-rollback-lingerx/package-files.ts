@@ -142,7 +142,7 @@ export function snapshotsKey(tenantId: string, skillId: string) {
 }
 
 // Keep a bounded, session-only recovery buffer in this account's QueryClient.
-// Never write user files to localStorage or sync them to another device.
+// The snapshots disappear with the cache and never sync to other devices.
 export function rememberVersion(
   cache: QueryClient,
   tenantId: string,
