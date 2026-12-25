@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/transcript"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const (
@@ -155,6 +155,7 @@ func ensureShadowRepo(shadowDir, mainObjectsDir string) error {
 			return err
 		}
 		cmd := exec.Command("git", "init", "--bare", shadowDir)
+		process.Prepare(cmd)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("init shadow repo: %w: %s", err, strings.TrimSpace(string(out)))
 		}
@@ -196,6 +197,7 @@ func (s *ShadowCheckpointStore) shadowGitEnv(shadowDir, repoRoot string) []strin
 
 func (s *ShadowCheckpointStore) runShadowGit(ctx context.Context, shadowDir, repoRoot string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	cmd.Env = s.shadowGitEnv(shadowDir, repoRoot)
 	var stdout, stderr bytes.Buffer
@@ -229,69 +231,7 @@ func (s *ShadowCheckpointStore) CreateCheckpoint(
 	shadowIndex := filepath.Join(shadowDir, "shadow.index")
 	_ = os.Remove(shadowIndex)
 
-	trackedSet := readTrackedFilesReadOnly(ctx, absRepo)
-	untrackedCount := 0
-	skippedLarge := 0
-	skippedUntracked := false
-
-	type fileEntry struct {
-		relPath string
-		tracked bool
-	}
-	var toStage []fileEntry
-	walkErr := filepath.WalkDir(absRepo, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.Name() == ".git" {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		rel, err := filepath.Rel(absRepo, path)
-		if err != nil {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		_, isTracked := trackedSet[relSlash]
-		if !isTracked {
-			untrackedCount++
-			if untrackedCount > MaxCheckpointUntrackedFiles {
-				skippedUntracked = true
-				return nil
-			}
-		}
-		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			return nil
-		}
-		if info.Size() > MaxCheckpointFileBytes {
-			skippedLarge++
-			return nil
-		}
-		toStage = append(toStage, fileEntry{relPath: relSlash, tracked: isTracked})
-		return nil
-	})
-	if walkErr != nil {
-		return CheckpointPoint{}, walkErr
-	}
-
-	// If untracked count exceeded 20,000, drop all untracked files and capture tracked files only.
-	var paths []string
-	for _, f := range toStage {
-		if skippedUntracked && !f.tracked {
-			continue
-		}
-		paths = append(paths, f.relPath)
-	}
-	sort.Strings(paths)
+	paths, skippedLarge, skippedUntracked := collectCheckpointPaths(ctx, absRepo)
 
 	// Stage files in bounded batches into the shadow index ONLY.
 	const batchSize = 200
@@ -460,53 +400,7 @@ func (s *ShadowCheckpointStore) RestoreToMessage(
 func (s *ShadowCheckpointStore) snapshotCurrentTreeLocked(ctx context.Context, shadowDir, absRepo string) (string, error) {
 	shadowIndex := filepath.Join(shadowDir, "shadow.index")
 	_ = os.Remove(shadowIndex)
-	trackedSet := readTrackedFilesReadOnly(ctx, absRepo)
-	var paths []string
-	untrackedCount := 0
-	skippedUntracked := false
-	_ = filepath.WalkDir(absRepo, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.Name() == ".git" {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		rel, err := filepath.Rel(absRepo, path)
-		if err != nil {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		_, tracked := trackedSet[relSlash]
-		if !tracked {
-			untrackedCount++
-			if untrackedCount > MaxCheckpointUntrackedFiles {
-				skippedUntracked = true
-				return nil
-			}
-		}
-		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() || info.Size() > MaxCheckpointFileBytes {
-			return nil
-		}
-		paths = append(paths, relSlash)
-		return nil
-	})
-	if skippedUntracked {
-		filtered := paths[:0]
-		for _, p := range paths {
-			if _, ok := trackedSet[p]; ok {
-				filtered = append(filtered, p)
-			}
-		}
-		paths = filtered
-	}
-	sort.Strings(paths)
+	paths, _, _ := collectCheckpointPaths(ctx, absRepo)
 	const batchSize = 200
 	for i := 0; i < len(paths); i += batchSize {
 		end := min(i+batchSize, len(paths))
@@ -520,6 +414,70 @@ func (s *ShadowCheckpointStore) snapshotCurrentTreeLocked(ctx context.Context, s
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+func collectCheckpointPaths(ctx context.Context, absRepo string) (paths []string, skippedLarge int, skippedUntracked bool) {
+	trackedSet := readTrackedFilesReadOnly(ctx, absRepo)
+	untrackedCount := 0
+	type fileEntry struct {
+		relPath string
+		tracked bool
+	}
+	var toStage []fileEntry
+
+	var walkDir func(dirPath, relPrefix string)
+	walkDir = func(dirPath, relPrefix string) {
+		entries, err := os.ReadDir(dirPath)
+		if err != nil {
+			return
+		}
+		for _, d := range entries {
+			name := d.Name()
+			if name == ".git" {
+				continue
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			relSlash := name
+			if relPrefix != "" {
+				relSlash = relPrefix + "/" + name
+			}
+			fullPath := filepath.Join(dirPath, name)
+			if d.IsDir() {
+				walkDir(fullPath, relSlash)
+				continue
+			}
+			_, isTracked := trackedSet[relSlash]
+			if !isTracked {
+				untrackedCount++
+				if untrackedCount > MaxCheckpointUntrackedFiles {
+					skippedUntracked = true
+					continue
+				}
+			}
+			info, infoErr := d.Info()
+			if infoErr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if info.Size() > MaxCheckpointFileBytes {
+				skippedLarge++
+				continue
+			}
+			toStage = append(toStage, fileEntry{relPath: relSlash, tracked: isTracked})
+		}
+	}
+	walkDir(absRepo, "")
+
+	paths = make([]string, 0, len(toStage))
+	for _, f := range toStage {
+		if skippedUntracked && !f.tracked {
+			continue
+		}
+		paths = append(paths, f.relPath)
+	}
+	sort.Strings(paths)
+	return paths, skippedLarge, skippedUntracked
 }
 
 func (s *ShadowCheckpointStore) loadPointsLocked(shadowDir string) []CheckpointPoint {
@@ -560,6 +518,7 @@ func findPoint(points []CheckpointPoint, address, messageOrID string) (Checkpoin
 func readTrackedFilesReadOnly(ctx context.Context, repoRoot string) map[string]struct{} {
 	out := make(map[string]struct{})
 	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z")
+	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	raw, err := cmd.Output()
 	if err != nil {

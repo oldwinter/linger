@@ -3,6 +3,7 @@ package ux
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -110,7 +111,7 @@ func TestArchiveReadOnlyPastSessionsAndRedaction(t *testing.T) {
 	}
 
 	// Owner Decision #3: DELETE on external past session MUST be rejected and NEVER touch disk file!
-	if err := store.Delete(pastID); err != ErrExternalSessionReadOnly {
+	if err := store.Delete(pastID); !errors.Is(err, ErrExternalSessionReadOnly) {
 		t.Fatalf("expected ErrExternalSessionReadOnly deleting past session, got %v", err)
 	}
 	if _, err := os.Stat(sessionPath); err != nil {

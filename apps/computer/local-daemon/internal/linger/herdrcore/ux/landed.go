@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/transcript"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const (
@@ -178,8 +179,8 @@ func (d *LandedDetector) Check(ctx context.Context, repoRoot, branch, base strin
 		return res, nil
 	}
 
-	mergeBase, err := gitMergeBaseReadOnly(ctx, absRepo, baseOID, branchOID)
-	if err != nil || mergeBase == "" {
+	mergeBase, hasMergeBase := gitMergeBaseReadOnly(ctx, absRepo, baseOID, branchOID)
+	if !hasMergeBase || mergeBase == "" {
 		res.Landed = false
 		res.Status = "unknown"
 		d.putCache(cacheKey, res)
@@ -371,18 +372,20 @@ func isHexOID(s string) bool {
 
 func isGitAncestorReadOnly(ctx context.Context, repoRoot, ancestorOID, descendantOID string) bool {
 	cmd := exec.CommandContext(ctx, "git", "merge-base", "--is-ancestor", ancestorOID, descendantOID)
+	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	return cmd.Run() == nil
 }
 
-func gitMergeBaseReadOnly(ctx context.Context, repoRoot, a, b string) (string, error) {
+func gitMergeBaseReadOnly(ctx context.Context, repoRoot, a, b string) (string, bool) {
 	cmd := exec.CommandContext(ctx, "git", "merge-base", a, b)
+	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	out, err := cmd.Output()
 	if err != nil {
-		return "", err
+		return "", false
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSpace(string(out)), true
 }
 
 type diffTreeEntry struct {
@@ -398,6 +401,7 @@ func checkSquashLandedZeroWrite(
 	repoRoot, mergeBase, baseOID, branchOID string,
 ) (status string, conflictFiles []string) {
 	cmd := exec.CommandContext(ctx, "git", "diff-tree", "--no-commit-id", "-r", "--name-status", mergeBase, branchOID)
+	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	out, err := cmd.Output()
 	if err != nil {
@@ -460,6 +464,7 @@ func checkSquashLandedZeroWrite(
 
 		// 3-way read-only merge check via git merge-file -p --object-id (writes ZERO objects!).
 		mergeCmd := exec.CommandContext(ctx, "git", "merge-file", "-p", "--object-id", baseBlob, ancBlob, branchBlob)
+		process.Prepare(mergeCmd)
 		mergeCmd.Dir = repoRoot
 		mergedBytes, mergeErr := mergeCmd.Output()
 		if mergeErr != nil {
@@ -491,6 +496,7 @@ func checkSquashLandedZeroWrite(
 
 func gitBlobOIDReadOnly(ctx context.Context, repoRoot, commitOID, path string) string {
 	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--verify", "--quiet", commitOID+":"+path)
+	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	out, err := cmd.Output()
 	if err != nil {
@@ -501,6 +507,7 @@ func gitBlobOIDReadOnly(ctx context.Context, repoRoot, commitOID, path string) s
 
 func gitCatBlobReadOnly(ctx context.Context, repoRoot, blobOID string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", "cat-file", "blob", blobOID)
+	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	return cmd.Output()
 }
