@@ -758,3 +758,320 @@ func TestCursorDiscoveryIdentityAcceptsSupportedVersionForms(t *testing.T) {
 		})
 	}
 }
+
+func TestCursorUsernameDoesNotQualifyGenericAgent(t *testing.T) {
+	// Unit checks: OS user-home directory named "cursor" must never qualify generic agent.
+	rejected := []struct {
+		entry, canonical string
+	}{
+		{entry: "/Users/cursor/.local/bin/agent", canonical: "/opt/homebrew/bin/other-agent"},
+		{entry: "/home/cursor/.local/bin/agent", canonical: "/usr/local/bin/other-agent"},
+		{entry: `C:\Users\cursor\bin\agent.exe`, canonical: `C:\Users\cursor\bin\agent.exe`},
+		{entry: `C:\Users\cursor\bin\agent.cmd`, canonical: `C:\Users\cursor\bin\agent.cmd`},
+	}
+	for _, tc := range rejected {
+		if cursorAgentEntryEligible(tc.entry, tc.canonical) {
+			t.Fatalf("cursorAgentEntryEligible(%q, %q) = true, want false", tc.entry, tc.canonical)
+		}
+		if cursorExecutableIdentity(executableCandidate{entry: tc.entry, canonical: tc.canonical}, "2026.12.02-5c6ebdc") {
+			t.Fatalf("cursorExecutableIdentity(%q, %q) = true, want false", tc.entry, tc.canonical)
+		}
+	}
+
+	// Genuine Cursor install layouts remain eligible even inside a user home named "cursor".
+	accepted := []struct {
+		entry, canonical string
+	}{
+		{entry: "/Users/cursor/.cursor/bin/agent", canonical: "/Users/cursor/.cursor/bin/agent"},
+		{entry: "/Users/cursor/Applications/Cursor.app/Contents/Resources/app/bin/agent", canonical: "/Users/cursor/Applications/Cursor.app/Contents/Resources/app/bin/agent"},
+		{entry: "/Applications/Cursor.app/Contents/Resources/app/bin/agent", canonical: "/Applications/Cursor.app/Contents/Resources/app/bin/agent"},
+		{entry: "/Users/cursor/.local/share/cursor-agent/versions/2026.12.02/agent", canonical: "/Users/cursor/.local/share/cursor-agent/versions/2026.12.02/agent"},
+		{entry: "/Users/cursor/Library/Application Support/Cursor/bin/agent", canonical: "/Users/cursor/Library/Application Support/Cursor/bin/agent"},
+		{entry: `C:\Users\cursor\AppData\Local\Programs\cursor\resources\app\bin\agent.cmd`, canonical: `C:\Users\cursor\AppData\Local\Programs\cursor\resources\app\bin\agent.cmd`},
+		{entry: `C:\Users\cursor\AppData\Local\cursor-agent\agent.exe`, canonical: `C:\Users\cursor\AppData\Local\cursor-agent\agent.exe`},
+		{entry: "/Users/cursor/.local/bin/agent", canonical: "/Users/cursor/.local/share/cursor-agent/versions/2026.12.02/cursor-agent"},
+	}
+	for _, tc := range accepted {
+		if !cursorAgentEntryEligible(tc.entry, tc.canonical) {
+			t.Fatalf("cursorAgentEntryEligible(%q, %q) = false, want true", tc.entry, tc.canonical)
+		}
+		if !cursorExecutableIdentity(executableCandidate{entry: tc.entry, canonical: tc.canonical}, "2026.12.02-5c6ebdc") {
+			t.Fatalf("cursorExecutableIdentity(%q, %q) = false, want true", tc.entry, tc.canonical)
+		}
+	}
+
+	// Real-subprocess check: /Users/cursor/.local/bin/agent symlinked to an unrelated Homebrew binary
+	// must be excluded before probing (probe count = 0).
+	if runtime.GOOS == "windows" {
+		return
+	}
+	root := t.TempDir()
+	cursorUserLocalBin := filepath.Join(root, "Users", "cursor", ".local", "bin")
+	unrelatedTarget := filepath.Join(root, "opt", "homebrew", "bin", "unrelated-agent")
+	counter := filepath.Join(root, "unrelated-probes")
+	writeCursorDiscoveryFixture(t, unrelatedTarget, "2026.12.02-5c6ebdc", counter, 0)
+	if err := os.MkdirAll(cursorUserLocalBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(unrelatedTarget, filepath.Join(cursorUserLocalBin, "agent")); err != nil {
+		t.Fatal(err)
+	}
+	diagnostic := discoverCursorFixture(t, map[string]string{
+		"PATH": cursorUserLocalBin,
+		"HOME": filepath.Join(root, "Users", "cursor"),
+	}, DiscoveryOptions{SkipModelCatalog: true})
+	if diagnostic.Status != "not_installed" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_NOT_INSTALLED" {
+		t.Fatalf("username=cursor unrelated agent diagnostic = %+v, want not_installed", diagnostic)
+	}
+	if got := readProbeCount(t, counter); got != 0 {
+		t.Fatalf("unrelated agent under /Users/cursor/.local/bin was probed %d times, want 0", got)
+	}
+}
+
+func TestCursorResolveExecutableDoesNotReturnOutdatedOnWalkExpiry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts")
+	}
+
+	t.Run("caller context expires while probing slow second candidate", func(t *testing.T) {
+		root := t.TempDir()
+		oldDir, slowDir := filepath.Join(root, "old"), filepath.Join(root, "slow")
+		writeCursorDiscoveryFixture(t, filepath.Join(oldDir, "cursor-agent"), "2024.12.01-abcdef1", "", 0)
+		writeCursorDiscoveryFixture(t, filepath.Join(slowDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 2*time.Second)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		resolved, err := ResolveExecutable(ctx, "cursor", DiscoveryOptions{
+			Environment: map[string]string{
+				"PATH": oldDir + string(os.PathListSeparator) + slowDir,
+				"HOME": filepath.Join(root, "home"),
+			},
+			Timeout: 2 * time.Second,
+		})
+		if err == nil || resolved != "" {
+			t.Fatalf("ResolveExecutable outdated+slow (caller deadline) = %q, err=%v, want non-nil context error and empty path", resolved, err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ResolveExecutable err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("walk deadline expires across slow fallback candidates", func(t *testing.T) {
+		root := t.TempDir()
+		oldDir := filepath.Join(root, "old")
+		writeCursorDiscoveryFixture(t, filepath.Join(oldDir, "cursor-agent"), "2024.12.01-abcdef1", "", 0)
+		dirs := []string{oldDir}
+		// Each slow cursor-agent spends up to 2*budget (retry once); 4 slow candidates
+		// exceed cursorCandidateWalkStages*budget (6*budget) without a caller deadline.
+		for i := 0; i < 4; i++ {
+			slowDir := filepath.Join(root, fmt.Sprintf("slow-%d", i))
+			writeCursorDiscoveryFixture(t, filepath.Join(slowDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 2*time.Second)
+			dirs = append(dirs, slowDir)
+		}
+
+		resolved, err := ResolveExecutable(context.Background(), "cursor", DiscoveryOptions{
+			Environment: map[string]string{
+				"PATH": strings.Join(dirs, string(os.PathListSeparator)),
+				"HOME": filepath.Join(root, "home"),
+			},
+			Timeout: 150 * time.Millisecond,
+		})
+		if err == nil || resolved != "" {
+			t.Fatalf("ResolveExecutable outdated+slow (walk deadline) = %q, err=%v, want non-nil context error and empty path", resolved, err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ResolveExecutable err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+func TestCursorMonitorDetectsRemovalOfLastTrackedSkippedShim(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	homeDir := filepath.Join(root, "home")
+	for _, dir := range []string{binDir, homeDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shimPath := filepath.Join(binDir, "cursor-agent")
+	writeCursorDiscoveryFixture(t, shimPath, "other-tool 1.0.0", "", 0)
+	env := map[string]string{"PATH": binDir, "HOME": homeDir}
+	options := DiscoveryOptions{Environment: env, Runtimes: []string{"cursor"}, SkipModelCatalog: true, Timeout: 3 * time.Second}
+
+	initial := discoverCursorFixture(t, env, options)
+	if initial.Status != "not_installed" || len(initial.candidatePaths) != 1 {
+		t.Fatalf("initial diagnostic = %+v (candidatePaths=%v), want not_installed with 1 tracked skipped shim", initial, initial.candidatePaths)
+	}
+	if changed := changedInstallations(t.Context(), []RuntimeDiagnostic{initial}, options, nil); len(changed) != 0 {
+		t.Fatalf("unchanged tick = %v, want empty", changed)
+	}
+
+	// Removing the last tracked skipped shim must trigger rediscovery to clear stale candidatePaths.
+	if err := os.Remove(shimPath); err != nil {
+		t.Fatal(err)
+	}
+	if changed := changedInstallations(t.Context(), []RuntimeDiagnostic{initial}, options, nil); !reflect.DeepEqual(changed, []string{"cursor"}) {
+		t.Fatalf("changedInstallations after removing last tracked shim = %v, want [cursor]", changed)
+	}
+
+	// After rediscovery clears candidatePaths, subsequent empty ticks must stay idle.
+	rediscovered := discoverCursorFixture(t, env, options)
+	if rediscovered.Status != "not_installed" || len(rediscovered.candidatePaths) != 0 {
+		t.Fatalf("rediscovered diagnostic = %+v (candidatePaths=%v), want not_installed with 0 candidatePaths", rediscovered, rediscovered.candidatePaths)
+	}
+	for tick := 0; tick < 3; tick++ {
+		if changed := changedInstallations(t.Context(), []RuntimeDiagnostic{rediscovered}, options, nil); len(changed) != 0 {
+			t.Fatalf("empty tick %d: changedInstallations = %v, want empty", tick, changed)
+		}
+	}
+}
+
+func TestCursorDiscoveryFallbackAgentTimeoutDoesNotMaskOutdatedCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts")
+	}
+	root := t.TempDir()
+	cursorDir := filepath.Join(root, ".cursor", "bin")
+	managedDir := filepath.Join(root, "managed")
+	writeCursorDiscoveryFixture(t, filepath.Join(cursorDir, "agent"), "2026.12.02-5c6ebdc", "", 2*time.Second)
+	outdatedCursor := filepath.Join(managedDir, "cursor-agent")
+	writeCursorDiscoveryFixture(t, outdatedCursor, "2024.12.01-abcdef1", "", 0)
+
+	diagnostic := discoverCursorFixture(t, map[string]string{
+		"PATH": cursorDir,
+		"HOME": filepath.Join(root, "home"),
+	}, DiscoveryOptions{
+		ManagedPaths:     map[string]string{"cursor": outdatedCursor},
+		SkipModelCatalog: true,
+		Timeout:          600 * time.Millisecond,
+	})
+	if diagnostic.Status != "incompatible" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_INCOMPATIBLE" || !strings.Contains(diagnostic.Error.Message, "below minimum") {
+		t.Fatalf("hanging fallback agent + genuine outdated cursor-agent diagnostic = %+v error=%+v, want incompatible/RUNTIME_INCOMPATIBLE below minimum", diagnostic, diagnostic.Error)
+	}
+}
+
+func TestDiscoveryNonCursorManagedClaudeSurvivesOver64HostPATHCandidates(t *testing.T) {
+	isolateClaudeKeychain(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts")
+	}
+	if got := candidateWalkStageBudget("claude"); got != 4 {
+		t.Fatalf("candidateWalkStageBudget(claude) = %d, want 4", got)
+	}
+	if got := candidateWalkStageBudget("cursor"); got != 6 {
+		t.Fatalf("candidateWalkStageBudget(cursor) = %d, want 6", got)
+	}
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const hostCount = 65
+	pathDirs := make([]string, hostCount)
+	hostScript := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'claude 2.1.100'; exit 0; fi\nexit 2\n"
+	for i := 0; i < hostCount; i++ {
+		dir := filepath.Join(root, fmt.Sprintf("host-%02d", i))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(hostScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pathDirs[i] = dir
+	}
+
+	managedClaude := filepath.Join(root, "managed", "claude")
+	if err := os.MkdirAll(filepath.Dir(managedClaude), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	managedScript := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'claude 2.1.282'; exit 0; fi\nif [ \"$1 $2 $3\" = \"auth status --json\" ]; then echo '{\"loggedIn\":false}'; exit 1; fi\nexit 2\n"
+	if err := os.WriteFile(managedClaude, []byte(managedScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalManaged, err := filepath.EvalSymlinks(managedClaude)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	options := DiscoveryOptions{
+		Runtimes:     []string{"claude"},
+		ManagedPaths: map[string]string{"claude": managedClaude},
+		Environment: map[string]string{
+			"PATH": strings.Join(pathDirs, string(os.PathListSeparator)),
+			"HOME": home,
+		},
+		SkipModelCatalog: true,
+		Timeout:          3 * time.Second,
+	}
+
+	candidates := resolveExecutableCandidates(context.Background(), "claude", "claude", options)
+	foundManaged := false
+	for _, candidate := range candidates {
+		if candidate.source == "managed" && candidate.canonical == canonicalManaged {
+			foundManaged = true
+			break
+		}
+	}
+	if !foundManaged {
+		t.Fatalf("managed Claude dropped when %d host PATH binaries exist (total candidates=%d)", hostCount, len(candidates))
+	}
+
+	resolved, err := ResolveExecutable(context.Background(), "claude", options)
+	if err != nil || resolved != managedClaude {
+		t.Fatalf("ResolveExecutable(claude) with 65 host PATH binaries = %q, err=%v, want managed %q", resolved, err, managedClaude)
+	}
+
+	result, err := Discover(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].ExecutablePath != canonicalManaged {
+		t.Fatalf("Discover(claude) with 65 host PATH binaries = %+v, want managed %q", result.Diagnostics, canonicalManaged)
+	}
+}
+
+func TestCursorExplicitConfiguredPathOnPATHBeatsNewerManaged(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts")
+	}
+	root := t.TempDir()
+	cursorDir := filepath.Join(root, ".cursor", "bin")
+	managedDir := filepath.Join(root, "managed")
+	homeDir := filepath.Join(root, "home")
+
+	configuredAgent := filepath.Join(cursorDir, "agent")
+	managedCursor := filepath.Join(managedDir, "cursor-agent")
+	writeCursorDiscoveryFixture(t, configuredAgent, "2026.01.01-1111111", "", 0)
+	writeCursorDiscoveryFixture(t, managedCursor, "2026.12.02-5c6ebdc", "", 0)
+
+	canonicalConfigured, err := filepath.EvalSymlinks(configuredAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"PATH": cursorDir,
+		"HOME": homeDir,
+	}
+	options := DiscoveryOptions{
+		ConfiguredPaths:  map[string]string{"cursor": configuredAgent},
+		ManagedPaths:     map[string]string{"cursor": managedCursor},
+		Environment:      env,
+		SkipModelCatalog: true,
+		Timeout:          3 * time.Second,
+	}
+
+	diagnostic := discoverCursorFixture(t, env, options)
+	if diagnostic.Status != "ready" || diagnostic.ExecutablePath != canonicalConfigured || diagnostic.Version != "2026.01.01-1111111" {
+		t.Fatalf("explicit ConfiguredPaths cursor on PATH diagnostic = %+v error=%+v, want configured %q (2026.01.01-1111111)", diagnostic, diagnostic.Error, canonicalConfigured)
+	}
+
+	resolved, err := ResolveExecutable(context.Background(), "cursor", options)
+	if err != nil || resolved != configuredAgent {
+		t.Fatalf("ResolveExecutable explicit ConfiguredPaths cursor on PATH = %q, err=%v, want %q", resolved, err, configuredAgent)
+	}
+}

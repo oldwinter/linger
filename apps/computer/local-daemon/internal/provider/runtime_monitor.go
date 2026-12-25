@@ -1553,8 +1553,9 @@ func changedInstallations(ctx context.Context, diagnostics []RuntimeDiagnostic, 
 			})
 		if len(candidates) == 0 {
 			// A removed executable turns a Runtime that was too old into one
-			// that is not installed.
-			if diagnostic.Status == "incompatible" {
+			// that is not installed, and removing the last tracked skipped
+			// candidate must clear stale candidatePaths.
+			if diagnostic.Status == "incompatible" || len(diagnostic.candidatePaths) > 0 {
 				changed = append(changed, diagnostic.Type)
 			}
 			continue

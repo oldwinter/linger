@@ -195,11 +195,11 @@ func ResolveExecutable(ctx context.Context, kind string, options DiscoveryOption
 	if budget <= 0 {
 		budget = discoveryStageBudget
 	}
-	walk, cancel := context.WithTimeout(ctx, candidateWalkStages*budget)
+	walk, cancel := context.WithTimeout(ctx, candidateWalkStageBudget(definition.Type)*budget)
 	defer cancel()
 	candidates = prioritizeNewerManagedCandidate(walk, definition.Type, candidates, options, budget)
 	if definition.Type == "cursor" {
-		return resolveCursorExecutable(walk, candidates, options, budget)
+		return resolveCursorExecutable(ctx, walk, candidates, options, budget)
 	}
 	selected := candidates[0]
 	for _, candidate := range candidates {
@@ -214,7 +214,7 @@ func ResolveExecutable(ctx context.Context, kind string, options DiscoveryOption
 	return selected.canonical, nil
 }
 
-func resolveCursorExecutable(walk context.Context, candidates []executableCandidate, options DiscoveryOptions, budget time.Duration) (string, error) {
+func resolveCursorExecutable(ctx, walk context.Context, candidates []executableCandidate, options DiscoveryOptions, budget time.Duration) (string, error) {
 	var fallback *executableCandidate
 	for _, candidate := range candidates {
 		explicit := cursorCandidateIsExplicit(candidate, options)
@@ -225,6 +225,12 @@ func resolveCursorExecutable(walk context.Context, candidates []executableCandid
 			continue
 		}
 		if !candidate.versionChecked {
+			if err := ctx.Err(); err != nil {
+				if explicit {
+					return "", err
+				}
+				break
+			}
 			if walk.Err() != nil {
 				if explicit {
 					return "", walk.Err()
@@ -239,7 +245,7 @@ func resolveCursorExecutable(walk context.Context, candidates []executableCandid
 			if explicit {
 				return "", candidate.versionErr
 			}
-			if walk.Err() != nil {
+			if ctx.Err() != nil || walk.Err() != nil {
 				break
 			}
 			continue
@@ -266,18 +272,21 @@ func resolveCursorExecutable(walk context.Context, candidates []executableCandid
 			copyCandidate := candidate
 			fallback = &copyCandidate
 		}
-		if walk.Err() != nil {
+		if ctx.Err() != nil || walk.Err() != nil {
 			break
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := walk.Err(); err != nil {
+		return "", err
 	}
 	if fallback != nil {
 		if fallback.entry != "" {
 			return fallback.entry, nil
 		}
 		return fallback.canonical, nil
-	}
-	if walk.Err() != nil {
-		return "", walk.Err()
 	}
 	return "", errors.New("Cursor executable not found")
 }
@@ -410,10 +419,11 @@ func diagnose(ctx context.Context, kind, executable, protocol string, options Di
 	// One deadline bounds the whole walk at a single candidate's worst case, so
 	// a host with several slow candidates cannot multiply startup discovery;
 	// lower-priority fallbacks spend only what earlier candidates left.
-	walk, cancel := context.WithTimeout(ctx, candidateWalkStages*budget)
+	walk, cancel := context.WithTimeout(ctx, candidateWalkStageBudget(kind)*budget)
 	defer cancel()
 	candidates = prioritizeNewerManagedCandidate(walk, kind, candidates, options, budget)
 	var firstFailure *RuntimeDiagnostic
+	firstFailureIsUnverifiedFallbackAgent := false
 	for index, candidate := range candidates {
 		attempt, definitive := diagnoseCandidate(walk, kind, protocol, candidate, options, budget)
 		attempt.searchPath = base.searchPath
@@ -425,9 +435,17 @@ func diagnose(ctx context.Context, kind, executable, protocol string, options Di
 		if kind == "cursor" && cursorCandidateIsExplicit(candidate, options) {
 			return attempt
 		}
-		if firstFailure == nil && !isSkippedNonCursorDiagnostic(attempt) {
-			copyFailure := attempt
-			firstFailure = &copyFailure
+		if !isSkippedNonCursorDiagnostic(attempt) {
+			if firstFailure == nil ||
+				(kind == "cursor" && firstFailureIsUnverifiedFallbackAgent && attempt.Status == "incompatible") {
+				copyFailure := attempt
+				firstFailure = &copyFailure
+				firstFailureIsUnverifiedFallbackAgent = kind == "cursor" &&
+					!cursorCandidateIsExplicit(candidate, options) &&
+					isGenericCursorAgentName(candidate.entry) &&
+					attempt.Status == "error" &&
+					!attempt.authProbeFailed
+			}
 		}
 		// A timeout says nothing about the candidate itself; moving on would
 		// pin a lower-priority copy until a candidate file changes. A walk
@@ -481,6 +499,9 @@ func prioritizeNewerManagedCandidate(ctx context.Context, kind string, candidate
 	if managedIdx <= 0 {
 		return candidates
 	}
+	if kind == "cursor" && cursorCandidateIsExplicit(candidates[0], options) {
+		return candidates
+	}
 	firstHost := -1
 	for i := 0; i < managedIdx; i++ {
 		if candidates[i].source == "path" || candidates[i].source == "app_bundle" {
@@ -519,6 +540,9 @@ func prioritizeNewerManagedCandidate(ctx context.Context, kind string, candidate
 	for i := firstHost; i < managedIdx; i++ {
 		if ordered[i].source != "path" && ordered[i].source != "app_bundle" {
 			continue
+		}
+		if kind == "cursor" && cursorCandidateIsExplicit(ordered[i], options) {
+			return ordered
 		}
 		if kind == "cursor" && (cursorExecutablePathLooksForeign(ordered[i].entry) || cursorExecutablePathLooksForeign(ordered[i].canonical)) {
 			continue
@@ -696,10 +720,20 @@ func configuredPathMatchesCandidate(configured string, candidate executableCandi
 	return candidateKey(canonical) == candidateKey(candidate.canonical)
 }
 
-// candidateWalkStages bounds the complete candidate walk. A version probe may
-// retry once after a cold-start timeout, so leave enough stages for a timed-out
-// candidate and a later candidate's version and protocol probes.
-const candidateWalkStages = 6
+// candidateWalkStages is one candidate's worst case in stage budgets: two
+// version attempts, the protocol phase, and the catalog phase.
+const candidateWalkStages = 4
+
+// cursorCandidateWalkStages leaves enough stages for a timed-out fallback
+// candidate and a later Cursor CLI's version and protocol probes.
+const cursorCandidateWalkStages = 6
+
+func candidateWalkStageBudget(kind string) time.Duration {
+	if kind == "cursor" {
+		return cursorCandidateWalkStages
+	}
+	return candidateWalkStages
+}
 
 // diagnoseCandidate probes one executable. definitive reports a failure that
 // rules this candidate out (execution error, unusable or too-old version,
@@ -1189,7 +1223,13 @@ func cursorPathIdentifiesCursor(path string) bool {
 	if normalized == "" {
 		return false
 	}
-	for _, part := range strings.FieldsFunc(normalized, func(r rune) bool { return r == '/' }) {
+	parts := strings.FieldsFunc(normalized, func(r rune) bool { return r == '/' })
+	for i, part := range parts {
+		// Never treat an OS user-home directory segment (/Users/cursor/...,
+		// /home/cursor/..., C:\Users\cursor\...) as Cursor installation evidence.
+		if i > 0 && i < len(parts)-1 && (parts[i-1] == "users" || parts[i-1] == "home") {
+			continue
+		}
 		stem := stripWindowsExecutableExt(part)
 		if stem == "cursor" || stem == ".cursor" || stem == "cursor.app" ||
 			strings.HasPrefix(stem, "cursor-agent") || strings.HasPrefix(stem, "cursor-cli") {
@@ -1301,11 +1341,13 @@ func cursorExecutableIdentity(candidate executableCandidate, version string) boo
 func resolveExecutableCandidates(_ context.Context, kind, name string, options DiscoveryOptions) []executableCandidate {
 	seen := make(map[string]struct{})
 	var candidates []executableCandidate
+	hostSearchCount := 0
 	add := func(entry, source string, explicit bool) {
 		if entry == "" {
 			return
 		}
-		if len(candidates) >= maxRuntimeDiscoveryCandidates {
+		isHostSearch := !explicit && (source == "path" || source == "app_bundle")
+		if isHostSearch && hostSearchCount >= maxRuntimeDiscoveryCandidates {
 			return
 		}
 		canonical, err := canonicalExecutable(entry)
@@ -1325,6 +1367,9 @@ func resolveExecutableCandidates(_ context.Context, kind, name string, options D
 			return
 		}
 		seen[key] = struct{}{}
+		if isHostSearch {
+			hostSearchCount++
+		}
 		candidates = append(candidates, executableCandidate{
 			entry:     entry,
 			canonical: canonical,
@@ -1346,7 +1391,7 @@ func resolveExecutableCandidates(_ context.Context, kind, name string, options D
 	}
 	env := platformEnvironment(options.Environment)
 	pathValue, hasPath := env["PATH"]
-	if !hasPath {
+	if (kind != "cursor" && pathValue == "") || (kind == "cursor" && !hasPath) {
 		pathValue = os.Getenv("PATH")
 	}
 	pathCandidates := executableCandidates(name, pathValue, env)
@@ -1387,6 +1432,9 @@ func resolveExecutableCandidates(_ context.Context, kind, name string, options D
 	}
 	if selected := options.ConfiguredPaths[kind]; selected != "" {
 		source := configuredCandidateSource(selected, pathCandidates, appBundleCandidates)
+		if kind == "cursor" {
+			source = "configured"
+		}
 		add(selected, source, true)
 		if source == "configured" && options.ManagedPaths[kind] == "" && options.BundledPaths[kind] == "" {
 			// An explicit configured path outside host PATH/app bundles without
