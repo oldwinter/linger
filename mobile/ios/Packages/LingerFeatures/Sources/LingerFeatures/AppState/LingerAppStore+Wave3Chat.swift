@@ -629,12 +629,89 @@ extension LingerAppStore {
         demoLocalSentMessagesByRoom[roomId]?.removeAll { $0.id == messageId }
     }
 
+    private static func isTerminalRunStatus(_ status: String) -> Bool {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "completed", "aborted", "failed":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func parseRunTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
+            return date
+        }
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(trimmed)
+    }
+
+    /// Chooses the fresher status for a single `runId` across `liveScope` and
+    /// `roomDetailsById`: terminal status always beats `active`, higher positive
+    /// `eventOrdinal` beats lower ordinal, and newer `updatedAt` breaks ties.
+    func preferredRoomRunStatus(_ existing: RoomRunStatusDTO, _ incoming: RoomRunStatusDTO) -> RoomRunStatusDTO {
+        let existingTerminal = Self.isTerminalRunStatus(existing.status)
+        let incomingTerminal = Self.isTerminalRunStatus(incoming.status)
+        if existingTerminal != incomingTerminal {
+            return existingTerminal ? existing : incoming
+        }
+        if existing.eventOrdinal != incoming.eventOrdinal {
+            if existing.eventOrdinal > 0 && incoming.eventOrdinal > 0 {
+                return existing.eventOrdinal > incoming.eventOrdinal ? existing : incoming
+            }
+            if existing.eventOrdinal > 0 && incoming.eventOrdinal == 0 {
+                if let incDate = Self.parseRunTimestamp(incoming.updatedAt),
+                   let extDate = Self.parseRunTimestamp(existing.updatedAt),
+                   incDate > extDate
+                {
+                    return incoming
+                }
+                return existing
+            }
+            if existing.eventOrdinal == 0 && incoming.eventOrdinal > 0 {
+                if let incDate = Self.parseRunTimestamp(incoming.updatedAt),
+                   let extDate = Self.parseRunTimestamp(existing.updatedAt),
+                   incDate < extDate
+                {
+                    return existing
+                }
+                return incoming
+            }
+        }
+        if let extDate = Self.parseRunTimestamp(existing.updatedAt),
+           let incDate = Self.parseRunTimestamp(incoming.updatedAt),
+           extDate != incDate
+        {
+            return extDate > incDate ? existing : incoming
+        }
+        if existing.updatedAt != incoming.updatedAt {
+            return existing.updatedAt > incoming.updatedAt ? existing : incoming
+        }
+        if existing.replied != incoming.replied {
+            return existing.replied ? existing : incoming
+        }
+        return existing
+    }
+
     public func mergedRoomRunStatuses(forRoomId roomId: String) -> [RoomRunStatusDTO] {
-        let fromDetail = roomDetailsById[roomId]?.runStatuses ?? []
         let fromLive = liveScope.activeRuns.filter { $0.roomId == roomId }
+        let fromDetail = roomDetailsById[roomId]?.runStatuses ?? []
         var byId: [String: RoomRunStatusDTO] = [:]
-        for run in fromLive { byId[run.runId] = run }
-        for run in fromDetail { byId[run.runId] = run }
+        for run in fromLive {
+            if let existing = byId[run.runId] {
+                byId[run.runId] = preferredRoomRunStatus(existing, run)
+            } else {
+                byId[run.runId] = run
+            }
+        }
+        for run in fromDetail {
+            if let existing = byId[run.runId] {
+                byId[run.runId] = preferredRoomRunStatus(existing, run)
+            } else {
+                byId[run.runId] = run
+            }
+        }
         return Array(byId.values)
     }
 
@@ -732,6 +809,7 @@ extension LingerAppStore {
         }
         if let frozenRunId, !frozenRunId.isEmpty {
             guard activeStopTargetRun(forRoomId: roomId)?.runId == frozenRunId || core.demoMode else {
+                reconcileRunStopRetryState(forRoomId: roomId)
                 return false
             }
         }
@@ -752,6 +830,7 @@ extension LingerAppStore {
         }
         // Re-verify after any await that the captured run is still the active target.
         guard activeStopTargetRun(forRoomId: roomId)?.runId == cleanRunId || core.demoMode else {
+            reconcileRunStopRetryState(forRoomId: roomId)
             return false
         }
         return await requestStopRun(
@@ -778,6 +857,14 @@ extension LingerAppStore {
         guard !cleanRoom.isEmpty, !cleanRun.isEmpty, workspace === currentWorkspace else { return false }
         let capturedVisitEpoch = visitEpoch ?? runStopVisitEpoch
         guard capturedVisitEpoch == runStopVisitEpoch else { return false }
+
+        if !core.demoMode,
+           let mergedRun = mergedRoomRunStatuses(forRoomId: cleanRoom).first(where: { $0.runId == cleanRun }),
+           !mergedRun.isActive
+        {
+            reconcileRunStopRetryState(forRoomId: cleanRoom)
+            return false
+        }
 
         if let expectedRequestId {
             guard runStopRetryState.matchesRequest(roomId: cleanRoom, runId: cleanRun, requestId: expectedRequestId),

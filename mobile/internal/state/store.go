@@ -279,7 +279,7 @@ type AppStore struct {
 	roomDraftSeq         map[string]uint64
 	nextCancelAttemptSeq uint64
 	cancelAttemptSeq     map[string]uint64
-	recentTerminalRuns   map[string]api.RoomRunStatus
+	recentTerminalRuns   map[string]terminalRunWatermark
 	runPresEvents        map[string][]api.RuntimePresentationEvent
 	pendingDecisions     []PendingDecisionItem
 	workingRoomIDs       map[string]bool

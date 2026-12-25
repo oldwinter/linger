@@ -64,28 +64,25 @@ extension LingerAppStore {
     }
 
     public func runStatus(forRunId runId: String, roomId: String? = nil) -> RoomRunStatusDTO? {
-        if let found = liveScope.activeRuns.first(where: { $0.runId == runId }) {
-            return found
+        var best: RoomRunStatusDTO?
+        if let fromLive = liveScope.activeRuns.first(where: { $0.runId == runId }) {
+            best = fromLive
         }
-        if let roomId, let found = roomDetailsById[roomId]?.runStatuses.first(where: { $0.runId == runId }) {
-            return found
-        }
-        for detail in roomDetailsById.values {
-            if let found = detail.runStatuses.first(where: { $0.runId == runId }) {
-                return found
+        if let roomId, let fromRoom = roomDetailsById[roomId]?.runStatuses.first(where: { $0.runId == runId }) {
+            best = best.map { preferredRoomRunStatus($0, fromRoom) } ?? fromRoom
+        } else {
+            for detail in roomDetailsById.values {
+                if let fromDetail = detail.runStatuses.first(where: { $0.runId == runId }) {
+                    best = best.map { preferredRoomRunStatus($0, fromDetail) } ?? fromDetail
+                }
             }
         }
-        return nil
+        return best
     }
 
     /// Active or recently aborted run banner for a Room Chat screen (1:1 with Android RunWatchChatBanner).
     public func chatBannerRun(forRoomId roomId: String) -> RoomRunStatusDTO? {
-        let fromDetail = roomDetailsById[roomId]?.runStatuses ?? []
-        let fromLive = liveScope.activeRuns.filter { $0.roomId == roomId }
-        var byId: [String: RoomRunStatusDTO] = [:]
-        for r in fromLive { byId[r.runId] = r }
-        for r in fromDetail { byId[r.runId] = r }
-        return RunPresentationFold.bannerRun(from: Array(byId.values))
+        RunPresentationFold.bannerRun(from: mergedRoomRunStatuses(forRoomId: roomId))
     }
 
     public func roomDisplayName(forRoomId roomId: String) -> String {

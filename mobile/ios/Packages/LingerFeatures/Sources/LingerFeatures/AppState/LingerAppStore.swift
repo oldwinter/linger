@@ -76,7 +76,13 @@ public final class LingerAppStore {
     public var hosts: [HostProfileDTO] = []
     public var coreDiscoveredHosts: [DiscoveredHostDTO] = []
     public var roomsScope: RoomsScopeDTO = RoomsScopeDTO()
-    public var liveScope: LiveScopeDTO = LiveScopeDTO()
+    public var liveScope: LiveScopeDTO = LiveScopeDTO() {
+        didSet {
+            if runStopRetryState.phase != .idle {
+                reconcileRunStopRetryState(forRoomId: runStopRetryState.roomId)
+            }
+        }
+    }
     public var libraryScope: LibraryScopeDTO = LibraryScopeDTO()
     public var settingsScope: SettingsScopeDTO = SettingsScopeDTO()
     public var diagnostics: CoreBridgeDiagnostics = CoreBridgeDiagnostics()

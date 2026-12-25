@@ -15,6 +15,13 @@ private final class ControlledCancelBridge: CoreBridgeClient, @unchecked Sendabl
         lock.withLock { cancelPayloads.count }
     }
 
+    func waitForCancelCount(_ expected: Int) async {
+        for _ in 0..<200 {
+            if recordedCancelCount() >= expected { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     func resolveNextCancel(_ response: ActionResponseDTO) {
         let cont: CheckedContinuation<ActionResponseDTO, Never>? = lock.withLock {
             pendingContinuations.isEmpty ? nil : pendingContinuations.removeFirst()
@@ -354,9 +361,8 @@ final class RunStopRetryStateTests: XCTestCase {
             )
         }
 
-        // Yield so requestStopRun suspends at bridge.dispatch("runs.cancel").
-        await Task.yield()
-        await Task.yield()
+        // Wait deterministically for requestStopRun to suspend inside bridge.dispatch("runs.cancel").
+        await bridge.waitForCancelCount(1)
 
         XCTAssertEqual(store.runStopRetryState.phase, .stopping)
         XCTAssertNotEqual(store.runWatchBusyByRunId["run_watch_1"], true)
@@ -374,5 +380,99 @@ final class RunStopRetryStateTests: XCTestCase {
         ])))
         _ = await task.value
         XCTAssertEqual(store.runStopRetryState.phase, .idle)
+    }
+
+    @MainActor
+    func testStaleRoomDetailNeverOverridesNewerLiveTerminalStatusOrDispatchesCancel() async {
+        let bridge = ControlledCancelBridge()
+        let store = makeStore(bridge: bridge)
+        store.core = CoreScopeDTO(demoMode: false, phase: "connected", online: true)
+        let workspace = WorkspaceLease()
+        store.workspaceLease = workspace
+
+        let staleDetailRunA = RoomRunStatusDTO(
+            runId: "run_a",
+            roomId: "room_1",
+            status: "active",
+            eventOrdinal: 10,
+            replied: false,
+            createdAt: "2026-12-25T10:00:00Z",
+            updatedAt: "2026-12-25T10:00:05Z"
+        )
+        let newerLiveCompletedRunA = RoomRunStatusDTO(
+            runId: "run_a",
+            roomId: "room_1",
+            status: "completed",
+            eventOrdinal: 11,
+            replied: true,
+            createdAt: "2026-12-25T10:00:00Z",
+            updatedAt: "2026-12-25T10:00:08Z"
+        )
+
+        // 1. Seed stale detail (A active/10) and timed-out retryRequired, then deliver newer live (A completed/11).
+        store.roomDetailsById["room_1"] = RoomDetailScopeDTO(roomId: "room_1", runStatuses: [staleDetailRunA])
+        store.runStopRetryState = RunStopRetryState()
+            .beginStop(roomId: "room_1", runId: "run_a", nowMs: 1_000, requestId: "req_a1", attemptSeq: 1)
+            .onTimeout(roomId: "room_1", runId: "run_a", requestId: "req_a1", nowMs: 9_500, attemptSeq: 1)
+        XCTAssertEqual(store.runStopRetryState.phase, .retryRequired)
+        let capturedEpochBeforeLive = store.runStopVisitEpoch
+
+        // Live scope advances to A completed/11 while roomDetail refresh failed and retained stale A active/10.
+        store.liveScope = LiveScopeDTO(activeRuns: [newerLiveCompletedRunA])
+
+        XCTAssertNil(store.activeStopTargetRun(forRoomId: "room_1"))
+        XCTAssertEqual(store.mergedRoomRunStatuses(forRoomId: "room_1").first?.status, "completed")
+        XCTAssertEqual(store.mergedRoomRunStatuses(forRoomId: "room_1").first?.eventOrdinal, 11)
+        XCTAssertEqual(store.runStopRetryState.phase, .idle)
+
+        // Triggering stop/retry paths (both with captured stale epoch and current epoch) must dispatch 0 cancels.
+        let staleTapDispatched = await store.stopGenerating(
+            roomId: "room_1",
+            targetRunId: "run_a",
+            expectedRequestId: "req_a1",
+            visitEpoch: capturedEpochBeforeLive,
+            workspace: workspace
+        )
+        XCTAssertFalse(staleTapDispatched)
+        let freshTapDispatched = await store.stopGenerating(
+            roomId: "room_1",
+            targetRunId: "run_a",
+            expectedRequestId: nil,
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: workspace
+        )
+        XCTAssertFalse(freshTapDispatched)
+        XCTAssertEqual(bridge.recordedCancelCount(), 0)
+
+        // 2. Even if retryRequired is present alongside live completed/11 + stale detail active/10
+        //    before manual reconciliation, direct stop/retry and cancelRun converge out of retryRequired
+        //    and dispatch 0 runs.cancel requests.
+        store.runStopRetryState = RunStopRetryState()
+            .beginStop(roomId: "room_1", runId: "run_a", nowMs: 2_000, requestId: "req_a2", attemptSeq: 2)
+            .onTimeout(roomId: "room_1", runId: "run_a", requestId: "req_a2", nowMs: 10_500, attemptSeq: 2)
+        XCTAssertEqual(store.runStopRetryState.phase, .retryRequired)
+
+        let retryWithStaleDetail = await store.stopGenerating(
+            roomId: "room_1",
+            targetRunId: "run_a",
+            expectedRequestId: "req_a2",
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: workspace
+        )
+        XCTAssertFalse(retryWithStaleDetail)
+        XCTAssertEqual(store.runStopRetryState.phase, .idle)
+
+        store.runStopRetryState = RunStopRetryState()
+            .beginStop(roomId: "room_1", runId: "run_a", nowMs: 3_000, requestId: "req_a3", attemptSeq: 3)
+            .onTimeout(roomId: "room_1", runId: "run_a", requestId: "req_a3", nowMs: 11_500, attemptSeq: 3)
+        await store.cancelRun(
+            roomId: "room_1",
+            runId: "run_a",
+            expectedRequestId: "req_a3",
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: workspace
+        )
+        XCTAssertEqual(store.runStopRetryState.phase, .idle)
+        XCTAssertEqual(bridge.recordedCancelCount(), 0)
     }
 }

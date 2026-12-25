@@ -81,7 +81,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.roomDrafts = map[string]string{}
 	s.roomDraftSeq = map[string]uint64{}
 	s.cancelAttemptSeq = map[string]uint64{}
-	s.recentTerminalRuns = map[string]api.RoomRunStatus{}
+	s.recentTerminalRuns = map[string]terminalRunWatermark{}
 	s.runPresEvents = map[string][]api.RuntimePresentationEvent{}
 	s.pendingDecisions = nil
 	s.workingRoomIDs = map[string]bool{}
