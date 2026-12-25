@@ -98,6 +98,7 @@ import type {
   WorldRadioStation,
 } from "./types";
 import { radioControls } from "./world-radio-controls.messages";
+import { countryFilterMessages } from "./world-radio-filter.messages";
 import { radioTelemetry } from "./world-radio-telemetry";
 import { worldRadioMessages as m } from "./world-radio.messages";
 import { WorldRadioFftBars } from "./world-radio-fft-bars";
@@ -731,6 +732,19 @@ export function WorldRadioPage({
     radio.aiTuneBusy ||
     radio.errorCode === "no_matching_stations",
   );
+
+  function countryFilterAccessibility(code: string) {
+    const country = formatCountryName(code, language);
+    // Keep English place names out of the short action read by Live Voice.
+    // They can exceed its length limit or contain verbs such as "ban".
+    if (language === "en" || country === code) {
+      return {
+        "aria-label": t(countryFilterMessages.clearByCode, { code }),
+        "aria-description": country === code ? undefined : country,
+      };
+    }
+    return { "aria-label": t(countryFilterMessages.clear, { country, code }) };
+  }
 
   function themeName(id: WorldRadioResolvedGlobeTheme): string {
     switch (id) {
@@ -1391,6 +1405,7 @@ export function WorldRadioPage({
                     </button>
                     {radio.countryLock ? (
                       <button
+                        {...countryFilterAccessibility(radio.countryLock)}
                         className="wr-chip"
                         data-active="true"
                         onClick={() => setWorldRadioCountryLock(null)}
