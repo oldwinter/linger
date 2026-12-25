@@ -6,6 +6,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import tls from "node:tls";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -175,6 +176,7 @@ describe("CompanionGateway end-to-end", () => {
       readonly monotonicNow?: () => number;
       readonly rotationGraceMs?: number;
       readonly log?: Logger;
+      readonly teamhubUrlOverride?: string;
       readonly documentRuntimeUrlOverride?: string;
       readonly getLiveKitUpstreamUrl?: () => string | undefined;
     } = {},
@@ -243,7 +245,7 @@ describe("CompanionGateway end-to-end", () => {
         tailscale: ["100.64.0.9"],
         allIps: ["127.0.0.1", "::1", "192.168.1.25", "100.64.0.9"],
       }),
-      getTeamHubBaseUrl: () => teamhub.url,
+      getTeamHubBaseUrl: () => options.teamhubUrlOverride ?? teamhub.url,
       getDocumentRuntimeUrl: () =>
         options.documentRuntimeUrlOverride ?? docRuntime.url,
       ...(options.getLiveKitUpstreamUrl
@@ -3394,7 +3396,7 @@ describe("CompanionGateway end-to-end", () => {
     streamD.close();
   });
 
-  it("sanitizes query secrets and error details in WebSocket upgrade exception logs", async () => {
+  it("sanitizes query secrets and raw error messages across request_error, ws_upgrade_error, ws_proxy_error, and proxy_error logs", async () => {
     const capturedLogs: {
       readonly level: string;
       readonly event: string;
@@ -3409,14 +3411,37 @@ describe("CompanionGateway end-to-end", () => {
         capturedLogs.push({ level: "error", event, fields }),
     };
 
-    // 1. Trigger #handleUpgrade catch path via an invalid documentRuntimeUrl.
-    const hBadUrl = await createHarness({
+    const rawMsgMarker = "secret-msg-marker-xyz";
+    const fakeHerdrBridge = {
+      running: () => true,
+      handleDelegatedHttpRequest: async () => {
+        throw Object.assign(new Error(`herdr http boom ${rawMsgMarker}`), {
+          code: "E_HERDR_HTTP",
+        });
+      },
+      handleDelegatedUpgrade: () => {
+        throw Object.assign(new Error(`herdr upgrade boom ${rawMsgMarker}`), {
+          code: "E_HERDR_UPGRADE",
+        });
+      },
+    } as unknown as HerdrCoreLocalBridge;
+
+    const closedServer = net.createServer();
+    const failingUpstreamPort = await new Promise<number>((resolve) => {
+      closedServer.listen(0, "127.0.0.1", () => {
+        const port = (closedServer.address() as AddressInfo).port;
+        closedServer.close(() => resolve(port));
+      });
+    });
+
+    const h = await createHarness({
       tls: false,
       log: capturingLog,
-      documentRuntimeUrlOverride:
-        "://invalid-doc-runtime?token=dummy-secret-tok",
+      getHerdrCoreBridge: () => fakeHerdrBridge,
+      teamhubUrlOverride: `http://127.0.0.1:${failingUpstreamPort}`,
+      documentRuntimeUrlOverride: `http://127.0.0.1:${failingUpstreamPort}`,
     });
-    const paired1 = await pairOne(hBadUrl);
+    const paired = await pairOne(h);
 
     const sendUpgrade = (port: number, upgradeUrl: string, token: string) =>
       new Promise<string>((resolve, reject) => {
@@ -3443,49 +3468,108 @@ describe("CompanionGateway end-to-end", () => {
         socket.once("error", reject);
       });
 
-    const badUrlResp = await sendUpgrade(
-      hBadUrl.port,
-      "/document-collaboration/doc-1?token=dummy-secret-tok&access_token=dummy-rtc-tok",
-      paired1.token,
-    );
-    expect(badUrlResp).toContain("400 Bad Request");
-
-    // 2. Trigger upstream WS proxy error log path against a closed port.
-    const closedServer = net.createServer();
-    const closedPort = await new Promise<number>((resolve) => {
-      closedServer.listen(0, "127.0.0.1", () => {
-        const port = (closedServer.address() as AddressInfo).port;
-        closedServer.close(() => resolve(port));
-      });
-    });
-    const hProxyErr = await createHarness({
+    // 1. companion.request_error
+    const reqErrRes = await requestRaw({
       tls: false,
-      log: capturingLog,
-      documentRuntimeUrlOverride: `http://127.0.0.1:${closedPort}`,
+      port: h.port,
+      path: "/companion/v1/herdr-core/status?token=dummy-secret-tok&access_token=dummy-rtc-tok",
+      headers: { authorization: `Bearer ${paired.token}` },
     });
-    const paired2 = await pairOne(hProxyErr);
-    const proxyErrResp = await sendUpgrade(
-      hProxyErr.port,
-      "/document-collaboration/doc-2?token=dummy-secret-tok&access_token=dummy-rtc-tok",
-      paired2.token,
-    );
-    expect(proxyErrResp).toContain("502 Bad Gateway");
+    expect(reqErrRes.status).toBe(500);
 
-    const upgradeErrEntry = capturedLogs.find(
-      (entry) => entry.event === "companion.ws_upgrade_error",
+    // 2. companion.ws_upgrade_error
+    const wsUpgradeErrRes = await sendUpgrade(
+      h.port,
+      "/companion/v1/herdr-core/attach?token=dummy-secret-tok&access_token=dummy-rtc-tok",
+      paired.token,
     );
-    const proxyErrEntry = capturedLogs.find(
-      (entry) => entry.event === "companion.ws_proxy_error",
-    );
-    expect(upgradeErrEntry).toBeDefined();
-    expect(upgradeErrEntry?.fields.path).toBe("/document-collaboration/doc-1");
-    expect(typeof upgradeErrEntry?.fields.error_code).toBe("string");
-    expect(proxyErrEntry).toBeDefined();
-    expect(proxyErrEntry?.fields.path).toBe("/document-collaboration/doc-2");
-    expect(typeof proxyErrEntry?.fields.error_code).toBe("string");
+    expect(wsUpgradeErrRes).toContain("400 Bad Request");
+
+    // Intercept upstream requests to failingUpstreamPort so we inject a raw
+    // error message marker into both companion.ws_proxy_error and companion.proxy_error.
+    const realHttpRequest = http.request.bind(http);
+    const httpSpy = vi
+      .spyOn(http, "request")
+      .mockImplementation((...args: Parameters<typeof http.request>) => {
+        const first = args[0];
+        const targetPort =
+          first && typeof first === "object" && "port" in first
+            ? Number((first as http.RequestOptions).port)
+            : undefined;
+        if (targetPort === failingUpstreamPort) {
+          const fakeUpstreamReq = new PassThrough();
+          process.nextTick(() => {
+            fakeUpstreamReq.emit(
+              "error",
+              Object.assign(new Error(`upstream boom ${rawMsgMarker}`), {
+                code: "E_UPSTREAM_FAIL",
+              }),
+            );
+          });
+          return fakeUpstreamReq as unknown as http.ClientRequest;
+        }
+        return realHttpRequest(...args);
+      });
+
+    try {
+      // 3. companion.ws_proxy_error
+      const wsProxyErrRes = await sendUpgrade(
+        h.port,
+        "/document-collaboration/doc-2?token=dummy-secret-tok&access_token=dummy-rtc-tok",
+        paired.token,
+      );
+      expect(wsProxyErrRes).toContain("502 Bad Gateway");
+
+      // 4. companion.proxy_error
+      const httpProxyErrRes = await requestRaw({
+        tls: false,
+        port: h.port,
+        path: "/v0/me?token=dummy-secret-tok&access_token=dummy-rtc-tok",
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(httpProxyErrRes.status).toBe(502);
+    } finally {
+      httpSpy.mockRestore();
+    }
+
+    const expectedEvents: readonly {
+      readonly event: string;
+      readonly path: string;
+      readonly errorCode: string;
+    }[] = [
+      {
+        event: "companion.request_error",
+        path: "/companion/v1/herdr-core/status",
+        errorCode: "E_HERDR_HTTP",
+      },
+      {
+        event: "companion.ws_upgrade_error",
+        path: "/companion/v1/herdr-core/attach",
+        errorCode: "E_HERDR_UPGRADE",
+      },
+      {
+        event: "companion.ws_proxy_error",
+        path: "/document-collaboration/doc-2",
+        errorCode: "E_UPSTREAM_FAIL",
+      },
+      {
+        event: "companion.proxy_error",
+        path: "/v0/me",
+        errorCode: "E_UPSTREAM_FAIL",
+      },
+    ];
+
+    for (const expected of expectedEvents) {
+      const entry = capturedLogs.find((item) => item.event === expected.event);
+      expect(entry, expected.event).toBeDefined();
+      expect(entry?.fields.path).toBe(expected.path);
+      expect(entry?.fields.error_code).toBe(expected.errorCode);
+      expect(entry?.fields.error).toBeUndefined();
+    }
 
     const serializedLogs = JSON.stringify(capturedLogs);
     expect(serializedLogs).not.toContain("dummy-secret-tok");
     expect(serializedLogs).not.toContain("dummy-rtc-tok");
+    expect(serializedLogs).not.toContain(rawMsgMarker);
   });
 });
