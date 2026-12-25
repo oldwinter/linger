@@ -236,6 +236,7 @@ describe("voice-ui-bridge EN + ZH high-risk fallback heuristics", () => {
       "\u91CD\u7F6E\u7B5B\u9009",
       "\u91CD\u7F6E\u6240\u6709\u7B5B\u9009",
       "\u6E05\u9664\u65E5\u672C\uFF08JP\uFF09\u7B5B\u9009",
+      "\u6E05\u9664 AA \u7B5B\u9009",
     ];
     mountButtons(safeLabels);
     expect(collectVoiceElements().map((item) => item.name)).toEqual(safeLabels);

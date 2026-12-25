@@ -202,11 +202,16 @@ const unsafeReadOnlyToken =
  * Uses strictly enumerated harmless UI scope nouns (no wildcards) so compound
  * or sensitive labels cannot bypass high-risk blocking.
  */
-const safeReadOnlyName =
-  /^(?:clear (?:search|query|filters?|(?:all|active|agent|audit|category|channel|computer|country|daily report|date|domain|event|folder|goal|group|kind|language|list|member|model|note|page|period|pinned message|priority|region|room|scope|severity|shortcuts|source|stage|status|tab|tag|time|title|topic|transcript|trigger|type|view|weekly report) (?:search|filters?)(?: \([a-z0-9 _-]{1,20}\))?)|reset (?:(?:all |active )?filters?|zoom|view)|(?:\u6E05\u9664|\u6E05\u7A7A)(?:(?:\u6240\u6709|\u5F53\u524D|\u56FD\u5BB6|\u5730\u533A|\u8BED\u8A00|\u7C7B\u578B|\u72B6\u6001|\u6807\u7B7E|\u5206\u7C7B|\u7C7B\u522B|\u65F6\u95F4|\u65E5\u671F|\u8303\u56F4|\u5BA1\u8BA1|\u623F\u95F4|\u9891\u9053|\u52A9\u624B|\u6210\u5458|\u6765\u6E90|\u7EA7\u522B|\u89E6\u53D1|\u9636\u6BB5|\u6A21\u578B|\u5206\u7EC4|\u9875\u9762|\u76EE\u6807|\u6807\u9898|\u76EE\u5F55|\u7B14\u8BB0|\u5FEB\u6377\u952E|\u8F6C\u5199|\u7535\u8111|\u65E5\u62A5|\u5468\u62A5)?(?:\u641C\u7D22|\u7B5B\u9009|\u8FC7\u6EE4)|[\u4E00-\u9FFF]{1,12}(?:\uFF08|\()[A-Z]{2,3}(?:\uFF09|\))(?:\u7B5B\u9009|\u8FC7\u6EE4))|\u91CD\u7F6E(?:(?:\u6240\u6709|\u5F53\u524D)?(?:\u7B5B\u9009|\u8FC7\u6EE4)|\u7F29\u653E|\u89C6\u56FE))$/iu;
+const safeEnglishReadOnlyName =
+  /^(?:clear (?:search|query|filters?|(?:all|active|agent|audit|category|channel|computer|country|daily report|date|domain|event|folder|goal|group|kind|language|list|member|model|note|page|period|pinned message|priority|region|room|scope|severity|shortcuts|source|stage|status|tab|tag|time|title|topic|transcript|trigger|type|view|weekly report) (?:search|filters?)(?: \([a-z0-9 _-]{1,20}\))?)|reset (?:(?:all |active )?filters?|zoom|view))$/iu;
+const safeZhReadOnlyName =
+  /^(?:(?:\u6E05\u9664|\u6E05\u7A7A)(?:(?:\u6240\u6709|\u5F53\u524D|\u56FD\u5BB6|\u5730\u533A|\u8BED\u8A00|\u7C7B\u578B|\u72B6\u6001|\u6807\u7B7E|\u5206\u7C7B|\u7C7B\u522B|\u65F6\u95F4|\u65E5\u671F|\u8303\u56F4|\u5BA1\u8BA1|\u623F\u95F4|\u9891\u9053|\u52A9\u624B|\u6210\u5458|\u6765\u6E90|\u7EA7\u522B|\u89E6\u53D1|\u9636\u6BB5|\u6A21\u578B|\u5206\u7EC4|\u9875\u9762|\u76EE\u6807|\u6807\u9898|\u76EE\u5F55|\u7B14\u8BB0|\u5FEB\u6377\u952E|\u8F6C\u5199|\u7535\u8111|\u65E5\u62A5|\u5468\u62A5)?(?:\u641C\u7D22|\u7B5B\u9009|\u8FC7\u6EE4)|[\u4E00-\u9FFF]{1,12}(?:\uFF08|\()[A-Z]{2,3}(?:\uFF09|\))(?:\u7B5B\u9009|\u8FC7\u6EE4)| [A-Z]{2,3} (?:\u7B5B\u9009|\u8FC7\u6EE4))|\u91CD\u7F6E(?:(?:\u6240\u6709|\u5F53\u524D)?(?:\u7B5B\u9009|\u8FC7\u6EE4)|\u7F29\u653E|\u89C6\u56FE))$/u;
 
 function isSafeReadOnlyName(trimmed: string) {
-  return !unsafeReadOnlyToken.test(trimmed) && safeReadOnlyName.test(trimmed);
+  return (
+    !unsafeReadOnlyToken.test(trimmed) &&
+    (safeEnglishReadOnlyName.test(trimmed) || safeZhReadOnlyName.test(trimmed))
+  );
 }
 
 function markedRisk(element: HTMLElement | undefined): VoiceRisk | undefined {
