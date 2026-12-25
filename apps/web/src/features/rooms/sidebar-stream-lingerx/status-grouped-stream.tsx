@@ -35,13 +35,13 @@ export function StatusViewModeChip({
   const t = useT();
   return (
     <span
-      className="inline-flex h-[22px] max-w-full min-w-0 items-center overflow-hidden rounded-full border border-border/80 bg-app-hover/85 text-[11px] leading-none font-medium text-app-ink transition-colors"
+      className="inline-flex h-[22px] max-w-full shrink-0 items-center overflow-hidden rounded-full border border-border/80 bg-app-hover/85 text-[11px] leading-none font-medium text-app-ink transition-colors"
       data-testid="sidebar-status-view-chip"
     >
       <button
         aria-expanded={menuOpen}
         aria-haspopup="menu"
-        className="flex h-full min-w-0 flex-1 items-center gap-1 overflow-hidden rounded-l-full pr-1 pl-2 text-left transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex h-full min-w-0 items-center gap-1 overflow-hidden rounded-l-full pr-1 pl-2 text-left whitespace-nowrap transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         data-testid="sidebar-status-view-chip-trigger"
         onClick={(event) => {
           event.stopPropagation();
@@ -49,7 +49,7 @@ export function StatusViewModeChip({
         }}
         type="button"
       >
-        <span className="min-w-0 truncate">{t(m.statusViewChipLabel)}</span>
+        <span className="whitespace-nowrap">{t(m.statusViewChipLabel)}</span>
       </button>
       <button
         aria-label={t(m.statusViewSwitchBack)}

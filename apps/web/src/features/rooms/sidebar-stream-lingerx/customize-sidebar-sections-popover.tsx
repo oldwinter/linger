@@ -91,12 +91,17 @@ function computeCoords(
     return { left: rightSideLeft, top };
   }
 
+  const headerRect = anchor
+    .closest("[data-nav-section-header]")
+    ?.getBoundingClientRect();
   const preferredLeft = rect.right - width;
   const left = Math.max(
     POPOVER_MARGIN_PX,
     Math.min(preferredLeft, viewportWidth - width - POPOVER_MARGIN_PX),
   );
-  const belowTop = rect.bottom + POPOVER_GAP_PX;
+  const belowTop =
+    (headerRect ? Math.max(rect.bottom, headerRect.bottom) : rect.bottom) +
+    POPOVER_GAP_PX;
   const fitsBelow = belowTop + height + POPOVER_MARGIN_PX <= viewportHeight;
   const preferredTop = fitsBelow
     ? belowTop

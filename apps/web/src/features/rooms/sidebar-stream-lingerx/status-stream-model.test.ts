@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
 
 import { clearLocalAuthenticatedState } from "@/features/auth/local-authenticated-state";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -21,6 +22,7 @@ import {
   normalizeSidebarStreamPreferences,
   readSidebarStreamPreferences,
   toggleHiddenSectionId,
+  useSidebarStreamPreferences,
   writeSidebarStreamPreferences,
 } from "./sidebar-stream-storage";
 import {
@@ -444,5 +446,86 @@ describe("sidebar-stream-storage cross-tenant isolation & logout cleanup", () =>
       hiddenSectionIds: [],
       viewMode: "default",
     });
+  });
+
+  it("filters prototype-pollution reserved keys from persisted JSON and toggle calls", () => {
+    localStorage.setItem(
+      "lingerx:sidebar-stream:v1:acct-sec:tenant-sec",
+      '{"viewMode":"default","hiddenSectionIds":["__proto__","constructor","prototype","  __proto__  "]}',
+    );
+    expect(readSidebarStreamPreferences("acct-sec", "tenant-sec")).toEqual({
+      hiddenSectionIds: [],
+      viewMode: "default",
+    });
+    expect(
+      normalizeSidebarStreamPreferences({
+        hiddenSectionIds: ["__proto__", "pinned", "constructor", "prototype"],
+        viewMode: "default",
+      }),
+    ).toEqual({
+      hiddenSectionIds: ["pinned"],
+      viewMode: "default",
+    });
+    expect(
+      toggleHiddenSectionId(
+        { hiddenSectionIds: [], viewMode: "default" },
+        "__proto__",
+      ),
+    ).toEqual({
+      hiddenSectionIds: [],
+      viewMode: "default",
+    });
+  });
+
+  it("preserves consecutive in-memory updates when localStorage throws SecurityError and resets cleanly on tenant switch", () => {
+    const securityError = new DOMException(
+      "Access is denied for this document.",
+      "SecurityError",
+    );
+    const getItemSpy = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw securityError;
+      });
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw securityError;
+      });
+
+    try {
+      const { rerender, result } = renderHook(
+        ({ tenantId }: { tenantId: string }) =>
+          useSidebarStreamPreferences("acct-sec", tenantId),
+        { initialProps: { tenantId: "tenant-a" } },
+      );
+
+      expect(result.current.preferences).toEqual({
+        hiddenSectionIds: [],
+        viewMode: "default",
+      });
+
+      // Two consecutive updates must both be preserved in memory despite SecurityError.
+      act(() => {
+        result.current.setViewMode("status");
+      });
+      act(() => {
+        result.current.toggleSectionVisibility("pinned");
+      });
+      expect(result.current.preferences).toEqual({
+        hiddenSectionIds: ["pinned"],
+        viewMode: "status",
+      });
+
+      // Switching tenantId must reset cleanly without bleeding Tenant A's in-memory state.
+      rerender({ tenantId: "tenant-b" });
+      expect(result.current.preferences).toEqual({
+        hiddenSectionIds: [],
+        viewMode: "default",
+      });
+    } finally {
+      getItemSpy.mockRestore();
+      setItemSpy.mockRestore();
+    }
   });
 });

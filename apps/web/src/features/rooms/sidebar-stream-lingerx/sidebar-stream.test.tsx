@@ -23,6 +23,7 @@ import type {
 import { setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { setRoomSnooze } from "../room-snooze";
 import { RoomSecondaryNavigation } from "../room-secondary-navigation";
 import {
   clearRoomSidebarOrganization,
@@ -436,6 +437,9 @@ describe("F6 Sidebar Status-Grouped Stream, Custom Visibility & Collapsed Single
     );
     expect(opsSignal).toHaveAttribute("data-signal-tone", "attention");
     expect(opsSignal).toHaveTextContent("5");
+    expect(opsToggle.getAttribute("aria-label")).toContain("5 unread messages");
+    expect(opsToggle.getAttribute("aria-label")).toContain("Agent working");
+    expect(opsToggle.getAttribute("title")).toContain("5 unread messages");
     const opsRow = container.querySelector(
       `[data-room-row="${helperAgent.id}"]`,
     )!;
@@ -443,9 +447,12 @@ describe("F6 Sidebar Status-Grouped Stream, Custom Visibility & Collapsed Single
       within(opsRow as HTMLElement).queryByTestId("room-running-tasks-badge"),
     ).not.toBeInTheDocument();
 
-    // AnotherMeCard has failedRun + unread + running child -> single error signal wins!
+    // AnotherMeCard has failedRun + unread (2 parent + 3 child = 5) + running child -> single error signal wins!
     const amSignal = screen.getByTestId("another-me-collapsed-signal");
     expect(amSignal).toHaveAttribute("data-signal-tone", "error");
+    expect(amToggle.getAttribute("aria-label")).toContain("5 unread");
+    expect(amToggle.getAttribute("aria-label")).toContain("1 needs attention");
+    expect(amToggle.getAttribute("title")).toContain("5 unread");
     expect(screen.queryByTestId("room-failure-badge")).not.toBeInTheDocument();
 
     // Zero animate-pulse or animate-ping anywhere in the collapsed toggles.
@@ -453,6 +460,105 @@ describe("F6 Sidebar Status-Grouped Stream, Custom Visibility & Collapsed Single
     expect(opsToggle.innerHTML).not.toContain("animate-ping");
     expect(amToggle.innerHTML).not.toContain("animate-pulse");
     expect(amToggle.innerHTML).not.toContain("animate-ping");
+  });
+
+  it("shows Snoozed and Archived sections in status view mode even when hidden in Default sections mode", async () => {
+    const activeRoom = makeRoom("room-active-1", "Active Room");
+    const snoozedRoom = makeRoom("room-snoozed-1", "Quiet Snoozed");
+    const archivedRoom = makeRoom("room-archived-1", "Old Archive", {
+      archived_at: "2026-12-18T10:00:00Z",
+    });
+
+    const now = new Date();
+    setRoomSnooze(
+      "acct-snooze-status",
+      snoozedRoom.id,
+      new Date(now.getTime() + 3_600_000),
+      now,
+    );
+
+    render(
+      <Providers>
+        <MemoryRouter>
+          <RoomSecondaryNavigation
+            accountId="acct-snooze-status"
+            activeRoomId={activeRoom.id}
+            onCloseMobile={() => undefined}
+            onCreateRoom={() => undefined}
+            rooms={[activeRoom, snoozedRoom, archivedRoom]}
+            tenant={{
+              created_at: "2026-12-20T09:00:00Z",
+              id: "tenant-a",
+              name: "Northstar",
+            }}
+          />
+        </MemoryRouter>
+      </Providers>,
+    );
+
+    // Initially visible in Default sections mode.
+    expect(screen.getByText(/1 snoozed/i)).toBeVisible();
+    expect(screen.getByTestId("sidebar-archived-section")).toBeVisible();
+
+    // Hide both Snoozed and Archived in Customize popover.
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    fireEvent.click(screen.getByTestId("sidebar-customize-sections-trigger"));
+    const popover = await screen.findByTestId(
+      "customize-sidebar-sections-popover",
+    );
+    fireEvent.click(
+      within(popover).getByTestId("customize-section-toggle-snoozed"),
+    );
+    fireEvent.click(
+      within(popover).getByTestId("customize-section-toggle-archived"),
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Both hidden in Default sections mode.
+    expect(screen.queryByText(/1 snoozed/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("sidebar-archived-section"),
+    ).not.toBeInTheDocument();
+
+    // Switching to Group by status unblocks both Snoozed and full Archived sections.
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    fireEvent.click(screen.getByTestId("sidebar-view-mode-status"));
+    expect(screen.getByTestId("sidebar-status-grouped-stream")).toBeVisible();
+    expect(screen.getByText(/1 snoozed/i)).toBeVisible();
+    expect(screen.getByTestId("sidebar-archived-section")).toBeVisible();
+  });
+
+  it("ignores prototype-pollution keys in persisted storage without falsely enabling Restore defaults", async () => {
+    localStorage.setItem(
+      "lingerx:sidebar-stream:v1:acct-proto:tenant-a",
+      '{"viewMode":"default","hiddenSectionIds":["__proto__","constructor","prototype"]}',
+    );
+    render(
+      <Providers>
+        <MemoryRouter>
+          <RoomSecondaryNavigation
+            accountId="acct-proto"
+            onCloseMobile={() => undefined}
+            onCreateRoom={() => undefined}
+            rooms={[makeRoom("room-clean", "Clean Room")]}
+            tenant={{
+              created_at: "2026-12-20T09:00:00Z",
+              id: "tenant-a",
+              name: "Northstar",
+            }}
+          />
+        </MemoryRouter>
+      </Providers>,
+    );
+
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    fireEvent.click(screen.getByTestId("sidebar-customize-sections-trigger"));
+    const popover = await screen.findByTestId(
+      "customize-sidebar-sections-popover",
+    );
+    expect(
+      within(popover).getByTestId("customize-sections-reset"),
+    ).toBeDisabled();
   });
 
   it("renders Chinese copy cleanly in zh-CN locale", async () => {

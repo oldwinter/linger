@@ -42,8 +42,16 @@ import {
   type ParentSideChatRollup,
 } from "./sidebar-side-chats";
 
+export interface SideChatCollapsedSummary {
+  readonly hasFailed?: boolean;
+  readonly hasRunning?: boolean;
+  readonly unreadCount?: number;
+  readonly waitingApprovalCount?: number;
+}
+
 export function SideChatTreeToggle({
   collapsedSignal,
+  collapsedSummary,
   expanded,
   listId,
   name,
@@ -52,6 +60,7 @@ export function SideChatTreeToggle({
   roomId,
 }: {
   collapsedSignal?: CollapsedRowSignal | null;
+  collapsedSummary?: SideChatCollapsedSummary;
   expanded: boolean;
   listId: string;
   name: string;
@@ -60,12 +69,33 @@ export function SideChatTreeToggle({
   roomId: string;
 }) {
   const t = useT();
-  const label = expanded
+  const baseLabel = expanded
     ? t(roomListMessages.sideChatsCollapse, { name })
     : t(roomListMessages.sideChatsExpand, {
         count: rollup.activeCount,
         name,
       });
+  const effectiveFailed = collapsedSummary?.hasFailed ?? rollup.hasFailedChild;
+  const effectiveWaiting = collapsedSummary?.waitingApprovalCount ?? 0;
+  const effectiveUnread = collapsedSummary?.unreadCount ?? rollup.unreadCount;
+  const effectiveRunning =
+    collapsedSummary?.hasRunning ?? rollup.hasRunningChild;
+  const statusParts = expanded
+    ? []
+    : [
+        ...(effectiveFailed ? [t(roomListMessages.lastRunFailed)] : []),
+        ...(effectiveWaiting > 0
+          ? [t(roomListMessages.anotherMeWaitingApproval)]
+          : []),
+        ...(effectiveUnread > 0
+          ? [t(roomListMessages.unreadMessages, { count: effectiveUnread })]
+          : []),
+        ...(effectiveRunning ? [t(roomListMessages.agentWorking)] : []),
+      ];
+  const label =
+    statusParts.length > 0
+      ? `${baseLabel} · ${statusParts.join(" · ")}`
+      : baseLabel;
   const resolvedSignal =
     collapsedSignal !== undefined
       ? collapsedSignal

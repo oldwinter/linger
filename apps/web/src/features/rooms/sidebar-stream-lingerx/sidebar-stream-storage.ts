@@ -41,6 +41,12 @@ export function isSidebarViewMode(value: unknown): value is SidebarViewMode {
   return value === "default" || value === "status";
 }
 
+const RESERVED_SECTION_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
 function uniqueSectionIds(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -48,7 +54,9 @@ function uniqueSectionIds(raw: unknown): string[] {
   for (const entry of raw) {
     if (typeof entry !== "string") continue;
     const trimmed = entry.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
+    if (!trimmed || RESERVED_SECTION_KEYS.has(trimmed) || seen.has(trimmed)) {
+      continue;
+    }
     if (result.length >= MAX_HIDDEN_SECTION_IDS) break;
     seen.add(trimmed);
     result.push(trimmed);
@@ -103,6 +111,16 @@ function storageKey(
   return scope ? `${PREFERENCE_PREFIX}${scope}` : null;
 }
 
+function readStoredPreferencesOrThrow(key: string): SidebarStreamPreferences {
+  const raw = window.localStorage.getItem(key);
+  if (raw === null) return DEFAULT_SIDEBAR_STREAM_PREFERENCES;
+  try {
+    return normalizeSidebarStreamPreferences(JSON.parse(raw));
+  } catch {
+    return DEFAULT_SIDEBAR_STREAM_PREFERENCES;
+  }
+}
+
 export function readSidebarStreamPreferences(
   accountId: string | undefined,
   tenantId: string | undefined,
@@ -110,9 +128,7 @@ export function readSidebarStreamPreferences(
   const key = storageKey(accountId, tenantId);
   if (!key) return DEFAULT_SIDEBAR_STREAM_PREFERENCES;
   try {
-    const raw = window.localStorage.getItem(key);
-    if (raw === null) return DEFAULT_SIDEBAR_STREAM_PREFERENCES;
-    return normalizeSidebarStreamPreferences(JSON.parse(raw));
+    return readStoredPreferencesOrThrow(key);
   } catch {
     return DEFAULT_SIDEBAR_STREAM_PREFERENCES;
   }
@@ -122,9 +138,9 @@ export function writeSidebarStreamPreferences(
   accountId: string | undefined,
   tenantId: string | undefined,
   preferences: SidebarStreamPreferences,
-): void {
+): boolean {
   const key = storageKey(accountId, tenantId);
-  if (!key) return;
+  if (!key) return false;
   const normalized = normalizeSidebarStreamPreferences(preferences);
   try {
     if (isDefaultSidebarStreamPreferences(normalized)) {
@@ -133,9 +149,10 @@ export function writeSidebarStreamPreferences(
       window.localStorage.setItem(key, JSON.stringify(normalized));
     }
   } catch {
-    return;
+    return false;
   }
   notifyPreferenceChange(SIDEBAR_STREAM_CHANGED);
+  return true;
 }
 
 export function hasSidebarStreamPreferences(): boolean {
@@ -158,7 +175,7 @@ export function toggleHiddenSectionId(
   sectionId: string,
 ): SidebarStreamPreferences {
   const trimmed = sectionId.trim();
-  if (!trimmed) return preferences;
+  if (!trimmed || RESERVED_SECTION_KEYS.has(trimmed)) return preferences;
   const exists = preferences.hiddenSectionIds.includes(trimmed);
   const nextHidden = exists
     ? preferences.hiddenSectionIds.filter((id) => id !== trimmed)
@@ -185,14 +202,43 @@ export function useSidebarStreamPreferences(
     state.scope === scope
       ? state.value
       : readSidebarStreamPreferences(accountId, tenantId);
-  const latestRef = useRef<SidebarStreamPreferences>(currentValue);
+  const latestRef = useRef<{
+    readonly scope: string;
+    readonly value: SidebarStreamPreferences;
+  }>({
+    scope,
+    value: currentValue,
+  });
+  const storageWritableRef = useRef(true);
 
   useEffect(() => {
+    const key = storageKey(accountId, tenantId);
     const refresh = () => {
-      const next = readSidebarStreamPreferences(accountId, tenantId);
-      latestRef.current = next;
-      setState({ scope, value: next });
+      if (!key) {
+        const next =
+          latestRef.current.scope === scope
+            ? latestRef.current.value
+            : DEFAULT_SIDEBAR_STREAM_PREFERENCES;
+        latestRef.current = { scope, value: next };
+        setState({ scope, value: next });
+        return;
+      }
+      try {
+        const next = readStoredPreferencesOrThrow(key);
+        storageWritableRef.current = true;
+        latestRef.current = { scope, value: next };
+        setState({ scope, value: next });
+      } catch {
+        storageWritableRef.current = false;
+        const fallback =
+          latestRef.current.scope === scope
+            ? latestRef.current.value
+            : DEFAULT_SIDEBAR_STREAM_PREFERENCES;
+        latestRef.current = { scope, value: fallback };
+        setState({ scope, value: fallback });
+      }
     };
+    storageWritableRef.current = true;
     refresh();
     return subscribeSidebarStreamPreferences(refresh);
   }, [accountId, scope, tenantId]);
@@ -201,13 +247,30 @@ export function useSidebarStreamPreferences(
     (
       updater: (current: SidebarStreamPreferences) => SidebarStreamPreferences,
     ) => {
-      const base = storageKey(accountId, tenantId)
-        ? readSidebarStreamPreferences(accountId, tenantId)
-        : latestRef.current;
+      const key = storageKey(accountId, tenantId);
+      const inMemoryBase =
+        latestRef.current.scope === scope
+          ? latestRef.current.value
+          : DEFAULT_SIDEBAR_STREAM_PREFERENCES;
+      let base = inMemoryBase;
+      if (key && storageWritableRef.current) {
+        try {
+          base = readStoredPreferencesOrThrow(key);
+        } catch {
+          storageWritableRef.current = false;
+          base = inMemoryBase;
+        }
+      }
       const next = normalizeSidebarStreamPreferences(updater(base));
-      latestRef.current = next;
+      latestRef.current = { scope, value: next };
       setState({ scope, value: next });
-      writeSidebarStreamPreferences(accountId, tenantId, next);
+      if (key) {
+        storageWritableRef.current = writeSidebarStreamPreferences(
+          accountId,
+          tenantId,
+          next,
+        );
+      }
     },
     [accountId, scope, tenantId],
   );

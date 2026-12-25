@@ -226,6 +226,13 @@ export function AnotherMeCardContextMenu({
  * chevron when expanded, and aggregates count + running/unread/error/warning
  * cues when collapsed.
  */
+export interface AnotherMeParentSummary {
+  readonly failedCount?: number;
+  readonly hasRunning?: boolean;
+  readonly unreadCount?: number;
+  readonly waitingApprovalCount?: number;
+}
+
 export function AnotherMeTreeToggle({
   activeSurface,
   collapsedSignal,
@@ -233,6 +240,7 @@ export function AnotherMeTreeToggle({
   listId,
   name,
   onToggle,
+  parentSummary,
   rollup,
   roomId,
 }: {
@@ -242,6 +250,7 @@ export function AnotherMeTreeToggle({
   readonly listId: string;
   readonly name: string;
   readonly onToggle: () => void;
+  readonly parentSummary?: AnotherMeParentSummary;
   readonly rollup: AnotherMeTreeRollup;
   readonly roomId: string;
 }) {
@@ -258,13 +267,20 @@ export function AnotherMeTreeToggle({
           unreadCount: rollup.unreadCount,
           warningCount: rollup.warningCount,
         });
-  const attentionCount = rollup.dangerCount + rollup.warningCount;
+  const totalUnread = rollup.unreadCount + (parentSummary?.unreadCount ?? 0);
+  const hasAnyRunning =
+    rollup.hasRunningChild || Boolean(parentSummary?.hasRunning);
+  const attentionCount =
+    rollup.dangerCount +
+    rollup.warningCount +
+    (parentSummary?.failedCount ?? 0) +
+    (parentSummary?.waitingApprovalCount ?? 0);
   const summaryParts = [
     t(m.rollupSummaryItemCount, { count: rollup.activeCount }),
-    ...(rollup.unreadCount > 0
-      ? [t(m.rollupSummaryUnread, { count: rollup.unreadCount })]
+    ...(totalUnread > 0
+      ? [t(m.rollupSummaryUnread, { count: totalUnread })]
       : []),
-    ...(rollup.hasRunningChild ? [t(m.rollupSummaryRunning)] : []),
+    ...(hasAnyRunning ? [t(m.rollupSummaryRunning)] : []),
     ...(attentionCount > 0
       ? [t(m.rollupSummaryAttention, { count: attentionCount })]
       : []),

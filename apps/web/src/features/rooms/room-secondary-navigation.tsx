@@ -2157,6 +2157,22 @@ export function RoomSecondaryNavigation({
                     const groupFailedRun = !isGroupWorking
                       ? failedRoomsByRoomId?.get(room.id)
                       : undefined;
+                    const groupWaitingCount = roomTasks.filter(
+                      (task) => task.status === "waiting_for_approval",
+                    ).length;
+                    const groupTotalUnread =
+                      Math.max(
+                        room.unread_message_count,
+                        room.unread_mention_count,
+                      ) + (groupSideChatRollup?.unreadCount ?? 0);
+                    const groupHasAnyFailed =
+                      Boolean(groupFailedRun) ||
+                      failedRooms.has(room.id) ||
+                      Boolean(groupSideChatRollup?.hasFailedChild);
+                    const groupHasAnyRunning =
+                      isGroupWorking ||
+                      roomTasks.length > 0 ||
+                      Boolean(groupSideChatRollup?.hasRunningChild);
                     const groupCollapsedSignal = isGroupCollapsed
                       ? resolveCollapsedRowSignal({
                           failedCount:
@@ -2164,14 +2180,8 @@ export function RoomSecondaryNavigation({
                               ? 1
                               : 0) +
                             (groupSideChatRollup?.hasFailedChild ? 1 : 0),
-                          hasFailed:
-                            Boolean(groupFailedRun) ||
-                            failedRooms.has(room.id) ||
-                            Boolean(groupSideChatRollup?.hasFailedChild),
-                          hasRunning:
-                            isGroupWorking ||
-                            roomTasks.length > 0 ||
-                            Boolean(groupSideChatRollup?.hasRunningChild),
+                          hasFailed: groupHasAnyFailed,
+                          hasRunning: groupHasAnyRunning,
                           runningCount:
                             (roomTasks.length > 0
                               ? roomTasks.length
@@ -2179,41 +2189,29 @@ export function RoomSecondaryNavigation({
                                 ? 1
                                 : 0) +
                             (groupSideChatRollup?.hasRunningChild ? 1 : 0),
-                          unreadCount:
-                            Math.max(
-                              room.unread_message_count,
-                              room.unread_mention_count,
-                            ) + (groupSideChatRollup?.unreadCount ?? 0),
-                          waitingApprovalCount: roomTasks.filter(
-                            (task) => task.status === "waiting_for_approval",
-                          ).length,
+                          unreadCount: groupTotalUnread,
+                          waitingApprovalCount: groupWaitingCount,
                         })
                       : null;
                     const groupTrailingContent =
-                      isGroupCollapsed && groupSideChatRollup ? (
-                        <div className="flex items-center justify-end gap-1">
-                          <SideChatTreeToggle
-                            collapsedSignal={groupCollapsedSignal}
-                            expanded={false}
-                            listId={groupSideChatListId}
-                            name={room.name}
-                            onToggle={() => toggleSideChatParent(room.id)}
-                            rollup={groupSideChatRollup}
-                            roomId={room.id}
-                          />
-                        </div>
-                      ) : roomTasks.length > 0 ||
-                        groupFailedRun ||
-                        (hasGroupSideChats && groupSideChatRollup) ? (
-                        <div className="flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end">
-                          {roomTasks.length > 0 ? (
+                      (!isGroupCollapsed &&
+                        (roomTasks.length > 0 || groupFailedRun)) ||
+                      (hasGroupSideChats && groupSideChatRollup) ? (
+                        <div
+                          className={
+                            isGroupCollapsed
+                              ? "flex items-center justify-end gap-1"
+                              : "flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end"
+                          }
+                        >
+                          {!isGroupCollapsed && roomTasks.length > 0 ? (
                             <RoomRunningTasksBadge
                               now={workingClock.now}
                               roomName={room.name}
                               tasks={roomTasks}
                             />
                           ) : null}
-                          {groupFailedRun ? (
+                          {!isGroupCollapsed && groupFailedRun ? (
                             <RoomFailureBadge
                               accountId={accountId}
                               failedRun={groupFailedRun}
@@ -2224,6 +2222,21 @@ export function RoomSecondaryNavigation({
                           ) : null}
                           {hasGroupSideChats && groupSideChatRollup ? (
                             <SideChatTreeToggle
+                              collapsedSignal={
+                                isGroupCollapsed
+                                  ? groupCollapsedSignal
+                                  : undefined
+                              }
+                              collapsedSummary={
+                                isGroupCollapsed
+                                  ? {
+                                      hasFailed: groupHasAnyFailed,
+                                      hasRunning: groupHasAnyRunning,
+                                      unreadCount: groupTotalUnread,
+                                      waitingApprovalCount: groupWaitingCount,
+                                    }
+                                  : undefined
+                              }
                               expanded={isGroupSideChatsExpanded}
                               listId={groupSideChatListId}
                               name={room.name}
@@ -2491,61 +2504,59 @@ export function RoomSecondaryNavigation({
                   const directFailedRun = !isWorking
                     ? failedRoomsByRoomId?.get(room.id)
                     : undefined;
+                  const directWaitingCount = roomTasks.filter(
+                    (task) => task.status === "waiting_for_approval",
+                  ).length;
+                  const directTotalUnread =
+                    Math.max(
+                      room.unread_message_count,
+                      room.unread_mention_count,
+                    ) + (sideChatRollup?.unreadCount ?? 0);
+                  const directHasAnyFailed =
+                    Boolean(directFailedRun) ||
+                    failedRooms.has(room.id) ||
+                    Boolean(sideChatRollup?.hasFailedChild);
+                  const directHasAnyRunning =
+                    isWorking ||
+                    roomTasks.length > 0 ||
+                    Boolean(sideChatRollup?.hasRunningChild);
                   const directCollapsedSignal = isDirectCollapsed
                     ? resolveCollapsedRowSignal({
                         failedCount:
                           (directFailedRun || failedRooms.has(room.id)
                             ? 1
                             : 0) + (sideChatRollup?.hasFailedChild ? 1 : 0),
-                        hasFailed:
-                          Boolean(directFailedRun) ||
-                          failedRooms.has(room.id) ||
-                          Boolean(sideChatRollup?.hasFailedChild),
-                        hasRunning:
-                          isWorking ||
-                          roomTasks.length > 0 ||
-                          Boolean(sideChatRollup?.hasRunningChild),
+                        hasFailed: directHasAnyFailed,
+                        hasRunning: directHasAnyRunning,
                         runningCount:
                           (roomTasks.length > 0
                             ? roomTasks.length
                             : isWorking
                               ? 1
                               : 0) + (sideChatRollup?.hasRunningChild ? 1 : 0),
-                        unreadCount:
-                          Math.max(
-                            room.unread_message_count,
-                            room.unread_mention_count,
-                          ) + (sideChatRollup?.unreadCount ?? 0),
-                        waitingApprovalCount: roomTasks.filter(
-                          (task) => task.status === "waiting_for_approval",
-                        ).length,
+                        unreadCount: directTotalUnread,
+                        waitingApprovalCount: directWaitingCount,
                       })
                     : null;
                   const trailingContent =
-                    isDirectCollapsed && sideChatRollup ? (
-                      <div className="flex items-center justify-end gap-1">
-                        <SideChatTreeToggle
-                          collapsedSignal={directCollapsedSignal}
-                          expanded={false}
-                          listId={sideChatListId}
-                          name={name}
-                          onToggle={() => toggleSideChatParent(room.id)}
-                          rollup={sideChatRollup}
-                          roomId={room.id}
-                        />
-                      </div>
-                    ) : roomTasks.length > 0 ||
-                      directFailedRun ||
-                      (hasSideChats && sideChatRollup) ? (
-                      <div className="flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end">
-                        {roomTasks.length > 0 ? (
+                    (!isDirectCollapsed &&
+                      (roomTasks.length > 0 || directFailedRun)) ||
+                    (hasSideChats && sideChatRollup) ? (
+                      <div
+                        className={
+                          isDirectCollapsed
+                            ? "flex items-center justify-end gap-1"
+                            : "flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end"
+                        }
+                      >
+                        {!isDirectCollapsed && roomTasks.length > 0 ? (
                           <RoomRunningTasksBadge
                             now={workingClock.now}
                             roomName={name}
                             tasks={roomTasks}
                           />
                         ) : null}
-                        {directFailedRun ? (
+                        {!isDirectCollapsed && directFailedRun ? (
                           <RoomFailureBadge
                             accountId={accountId}
                             failedRun={directFailedRun}
@@ -2556,6 +2567,21 @@ export function RoomSecondaryNavigation({
                         ) : null}
                         {hasSideChats && sideChatRollup ? (
                           <SideChatTreeToggle
+                            collapsedSignal={
+                              isDirectCollapsed
+                                ? directCollapsedSignal
+                                : undefined
+                            }
+                            collapsedSummary={
+                              isDirectCollapsed
+                                ? {
+                                    hasFailed: directHasAnyFailed,
+                                    hasRunning: directHasAnyRunning,
+                                    unreadCount: directTotalUnread,
+                                    waitingApprovalCount: directWaitingCount,
+                                  }
+                                : undefined
+                            }
                             expanded={isSideChatsExpanded}
                             listId={sideChatListId}
                             name={name}
@@ -2985,7 +3011,8 @@ export function RoomSecondaryNavigation({
                   </span>
                 </button>
               ) : null}
-              {visibilityResult.showSnoozed ? (
+              {streamPreferences.viewMode === "status" ||
+              visibilityResult.showSnoozed ? (
                 <SnoozedRoomsLine
                   onBringBack={(roomId) =>
                     clearRoomSnooze(accountId, roomId, new Date())
@@ -2995,47 +3022,61 @@ export function RoomSecondaryNavigation({
                   unpinFailed={unpinFailed}
                 />
               ) : null}
-              {filterMode === "all" ? (
-                <ArchivedRoomsSection
-                  activeRoomId={activeRoomId}
-                  canRestore={canArchiveOrRestoreRoom}
-                  expandNonce={
-                    revealArchivedNonce +
-                    (streamPreferences.hiddenSectionIds.includes("archived") &&
-                    visibilityResult.visibleArchivedRooms.length > 0
-                      ? 1
-                      : 0)
-                  }
-                  onNavigate={completeNavigation}
-                  onOpenArchivedHelpers={
-                    visibilityResult.visibleArchivedRooms.some(
-                      (room) => room.kind === "direct",
-                    )
-                      ? () => sidebarHelpers.setArchivedHelpersOpen(true)
-                      : undefined
-                  }
-                  onRestore={(room, roomName) => {
-                    if (room.kind === "direct") {
-                      sidebarHelpers.restoreHelperMutation.reset();
-                      sidebarHelpers.setRestoreHelperTarget({
-                        actorId: room.direct_peer?.id,
-                        isArchivedAgent: Boolean(room.direct_peer_archived),
-                        name: roomName,
-                        room,
-                      });
-                      return;
-                    }
-                    roomArchive.mutate({
-                      archived: false,
-                      roomId: room.id,
-                      roomName,
-                    });
-                  }}
-                  restoring={roomArchive.isPending}
-                  rooms={[...visibilityResult.visibleArchivedRooms]}
-                  tenantId={tenant.id}
-                />
-              ) : null}
+              {filterMode === "all"
+                ? (() => {
+                    const isStatusView =
+                      streamPreferences.viewMode === "status";
+                    const displayedArchivedRooms = isStatusView
+                      ? archivedChats
+                      : visibilityResult.visibleArchivedRooms;
+                    return (
+                      <ArchivedRoomsSection
+                        activeRoomId={activeRoomId}
+                        canRestore={canArchiveOrRestoreRoom}
+                        expandNonce={
+                          revealArchivedNonce +
+                          (!isStatusView &&
+                          streamPreferences.hiddenSectionIds.includes(
+                            "archived",
+                          ) &&
+                          displayedArchivedRooms.length > 0
+                            ? 1
+                            : 0)
+                        }
+                        onNavigate={completeNavigation}
+                        onOpenArchivedHelpers={
+                          displayedArchivedRooms.some(
+                            (room) => room.kind === "direct",
+                          )
+                            ? () => sidebarHelpers.setArchivedHelpersOpen(true)
+                            : undefined
+                        }
+                        onRestore={(room, roomName) => {
+                          if (room.kind === "direct") {
+                            sidebarHelpers.restoreHelperMutation.reset();
+                            sidebarHelpers.setRestoreHelperTarget({
+                              actorId: room.direct_peer?.id,
+                              isArchivedAgent: Boolean(
+                                room.direct_peer_archived,
+                              ),
+                              name: roomName,
+                              room,
+                            });
+                            return;
+                          }
+                          roomArchive.mutate({
+                            archived: false,
+                            roomId: room.id,
+                            roomName,
+                          });
+                        }}
+                        restoring={roomArchive.isPending}
+                        rooms={[...displayedArchivedRooms]}
+                        tenantId={tenant.id}
+                      />
+                    );
+                  })()
+                : null}
             </NavSection>
           </>
         )}
@@ -3219,14 +3260,15 @@ function NavSection({
   return (
     <section className="space-y-1">
       <div
-        className={`flex h-7 min-w-0 items-center gap-1 rounded-lg pl-2 ${action ? "pr-0" : "pr-2"}`}
+        className={`flex min-h-7 min-w-0 flex-wrap items-center gap-x-1 gap-y-1 rounded-lg pl-2 ${action ? "pr-0" : "pr-2"}`}
+        data-nav-section-header=""
       >
-        <h2 className={cn("min-w-0", titleAccessory ? "shrink" : "flex-1")}>
+        <h2 className={cn("min-w-0", titleAccessory ? "shrink-0" : "flex-1")}>
           <button
             aria-expanded={!collapsed}
             className={cn(
               "flex h-7 min-w-0 items-center gap-1 rounded-md text-left text-sm leading-[18px] text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              titleAccessory ? "max-w-full" : "w-full",
+              titleAccessory ? "shrink-0 whitespace-nowrap" : "w-full",
             )}
             onClick={() =>
               setCollapseState({ collapsed: !collapsed, nonce: expandNonce })
@@ -3238,11 +3280,13 @@ function NavSection({
               icon={ArrowDown01Icon}
               size={14}
             />
-            <span className="truncate">{title}</span>
+            <span className={titleAccessory ? "whitespace-nowrap" : "truncate"}>
+              {title}
+            </span>
           </button>
         </h2>
         {titleAccessory ? (
-          <div className="flex min-w-0 shrink items-center pl-0.5">
+          <div className="flex min-w-0 shrink-0 items-center pl-0.5 max-md:order-last max-md:basis-full max-md:pb-0.5 max-md:pl-0">
             {titleAccessory}
           </div>
         ) : null}
@@ -4188,6 +4232,21 @@ function AnotherMeCard({
                 listId={subItemsListId}
                 name={name}
                 onToggle={toggleSubItems}
+                parentSummary={
+                  isAnotherMeCollapsed
+                    ? {
+                        failedCount: failed || Boolean(failedRun) ? 1 : 0,
+                        hasRunning: working || runningTasks.length > 0,
+                        unreadCount: Math.max(
+                          room.unread_message_count,
+                          room.unread_mention_count,
+                        ),
+                        waitingApprovalCount: runningTasks.filter(
+                          (task) => task.status === "waiting_for_approval",
+                        ).length,
+                      }
+                    : undefined
+                }
                 rollup={treeModel.rollup}
                 roomId={room.id}
               />
