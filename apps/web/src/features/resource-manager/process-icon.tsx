@@ -1,5 +1,4 @@
-import { useId } from "react";
-
+import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
 import { cn } from "@/lib/cn";
 
 import {
@@ -25,7 +24,6 @@ export function ProcessIcon({
   size = 16,
   title,
 }: ProcessIconProps) {
-  const gradId = useId();
   const label = title ?? PROCESS_ICON_DISPLAY_NAMES[kind];
 
   return (
@@ -39,17 +37,15 @@ export function ProcessIcon({
       style={{ height: size, width: size }}
       title={label}
     >
-      <ProcessIconGlyph gradId={gradId} kind={kind} size={size} />
+      <ProcessIconGlyph kind={kind} size={size} />
     </span>
   );
 }
 
 function ProcessIconGlyph({
-  gradId,
   kind,
   size,
 }: {
-  readonly gradId: string;
   readonly kind: ProcessIconKind;
   readonly size: number;
 }) {
@@ -264,136 +260,25 @@ function ProcessIconGlyph({
       );
 
     case "antigravity":
-      return (
-        <svg fill="none" height={size} viewBox="0 0 16 16" width={size}>
-          <defs>
-            <linearGradient
-              gradientUnits="userSpaceOnUse"
-              id={gradId}
-              x1="2.5"
-              x2="13.5"
-              y1="13.5"
-              y2="2.5"
-            >
-              <stop offset="0%" stopColor="#60A5FA" />
-              <stop offset="52%" stopColor="#818CF8" />
-              <stop offset="100%" stopColor="#F472B6" />
-            </linearGradient>
-          </defs>
-          <path
-            d="M3.1 13.2 7.25 3.1a.82.82 0 0 1 1.5 0l4.15 10.1a.6.6 0 0 1-.82.77L8 11.7l-4.08 2.27a.6.6 0 0 1-.82-.77Z"
-            fill={`url(#${gradId})`}
-          />
-        </svg>
-      );
+      return <RuntimeLogo size={size} type="antigravity" />;
 
     case "openai":
-      return (
-        <svg fill="none" height={size} viewBox="0 0 16 16" width={size}>
-          <path
-            d="M13.62 6.62a3.46 3.46 0 0 0-.3-2.85 3.5 3.5 0 0 0-3.77-1.67A3.46 3.46 0 0 0 6.94 1a3.5 3.5 0 0 0-3.34 2.43 3.46 3.46 0 0 0-2.31 1.68 3.5 3.5 0 0 0 .43 4.1 3.46 3.46 0 0 0 .3 2.85 3.5 3.5 0 0 0 3.77 1.67 3.46 3.46 0 0 0 2.61 1.1 3.5 3.5 0 0 0 3.34-2.43 3.46 3.46 0 0 0 2.31-1.68 3.5 3.5 0 0 0-.43-4.1Zm-5.22 7.2a2.58 2.58 0 0 1-1.66-.6l.08-.05 2.76-1.6a.45.45 0 0 0 .22-.39V7.29l1.17.67a.04.04 0 0 1 .02.03v3.23a2.6 2.6 0 0 1-2.59 2.6Zm-5.56-2.38a2.57 2.57 0 0 1-.31-1.74l.08.05 2.76 1.6a.45.45 0 0 0 .45 0l3.37-1.95v1.35a.04.04 0 0 1-.02.03l-2.79 1.61a2.6 2.6 0 0 1-3.54-.95ZM2.12 5.4a2.57 2.57 0 0 1 1.35-1.13v3.29a.45.45 0 0 0 .22.39l3.37 1.94-1.17.68a.04.04 0 0 1-.04 0L3.06 8.95A2.6 2.6 0 0 1 2.12 5.4Zm9.58 2.23L8.33 5.68l1.17-.67a.04.04 0 0 1 .04 0l2.79 1.61a2.6 2.6 0 0 1-.4 4.69V8.02a.45.45 0 0 0-.23-.39Zm1.16-1.75-.08-.05-2.76-1.6a.45.45 0 0 0-.45 0L6.2 6.18V4.83a.04.04 0 0 1 .02-.03l2.79-1.61a2.6 2.6 0 0 1 3.85 2.69ZM5.57 8.33 4.4 7.66a.04.04 0 0 1-.02-.03V4.4a2.6 2.6 0 0 1 4.25-2l-.08.05-2.76 1.6a.45.45 0 0 0-.22.39v3.89Zm.63-1.37L7.7 6.1l1.5.86v1.72l-1.5.86-1.5-.86V6.96Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <RuntimeLogo size={size} type="codex" />;
 
     case "claude":
-      return (
-        <svg fill="none" height={size} viewBox="0 0 16 16" width={size}>
-          <path
-            d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2"
-            stroke="#D97757"
-            strokeLinecap="round"
-            strokeWidth={1.65}
-          />
-          <circle cx="8" cy="8" fill="#D97757" r="1.8" />
-        </svg>
-      );
+      return <RuntimeLogo size={size} type="claude" />;
 
     case "gemini":
-      return (
-        <svg fill="none" height={size} viewBox="0 0 16 16" width={size}>
-          <defs>
-            <linearGradient
-              gradientUnits="userSpaceOnUse"
-              id={gradId}
-              x1="2"
-              x2="14"
-              y1="2"
-              y2="14"
-            >
-              <stop offset="0%" stopColor="#4285F4" />
-              <stop offset="100%" stopColor="#9B72CB" />
-            </linearGradient>
-          </defs>
-          <path
-            d="M8 1.4c.5 3.6 3 6.1 6.6 6.6-3.6.5-6.1 3-6.6 6.6-.5-3.6-3-6.1-6.6-6.6 3.6-.5 6.1-3 6.6-6.6Z"
-            fill={`url(#${gradId})`}
-          />
-        </svg>
-      );
+      return <RuntimeLogo size={size} type="gemini" />;
 
     case "pi":
-      return (
-        <svg fill="none" height={size} viewBox="0 0 16 16" width={size}>
-          <path
-            d="M3 4.75h10M6.1 4.75v7.5M10.15 4.75v6.1c0 .95.55 1.4 1.35 1.4.35 0 .65-.1.9-.25"
-            stroke="#698CC7"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeWidth={1.6}
-          />
-        </svg>
-      );
+      return <RuntimeLogo size={size} type="pi" />;
 
     case "opencode":
-      return (
-        <svg fill="none" height={size} viewBox="0 0 16 16" width={size}>
-          <rect
-            height="11.2"
-            rx="2.6"
-            stroke="currentColor"
-            strokeOpacity={0.85}
-            strokeWidth={1.35}
-            width="11.2"
-            x="2.4"
-            y="2.4"
-          />
-          <rect
-            fill="currentColor"
-            fillOpacity={0.7}
-            height="4.4"
-            rx="0.9"
-            width="4.4"
-            x="5.8"
-            y="5.8"
-          />
-        </svg>
-      );
+      return <RuntimeLogo size={size} type="opencode" />;
 
     case "cursor":
-      return (
-        <svg fill="none" height={size} viewBox="0 0 16 16" width={size}>
-          <path
-            d="M8 1.5 13.75 4.8v6.4L8 14.5 2.25 11.2V4.8L8 1.5Z"
-            stroke="currentColor"
-            strokeLinejoin="round"
-            strokeOpacity={0.88}
-            strokeWidth={1.3}
-          />
-          <path
-            d="M8 1.5 13.75 4.8 8 8.1 2.25 4.8 8 1.5Z"
-            fill="currentColor"
-            fillOpacity={0.2}
-          />
-          <path
-            d="M8 8.1v6.4"
-            stroke="currentColor"
-            strokeOpacity={0.88}
-            strokeWidth={1.3}
-          />
-        </svg>
-      );
+      return <RuntimeLogo size={size} type="cursor" />;
 
     case "lingerx":
       return (

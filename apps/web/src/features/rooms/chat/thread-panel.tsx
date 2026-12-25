@@ -75,6 +75,9 @@ import {
 const LazySkillReferenceModal = lazy(
   () => import("@/features/skills/skill-reference-modal"),
 );
+const DirectAgentModelSwitch = lazy(async () => ({
+  default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
+}));
 import { useRoomComposerOptions } from "./use-room-chat-conversation-state";
 import {
   createDirectRoomMessagePresenter,
@@ -254,6 +257,15 @@ function ThreadPanelContent({
     tenantId,
     parentRoomId,
     mentionOptions,
+  );
+  const directAgentRegistration = useMemo(
+    () =>
+      directAgentPeer
+        ? rowContext.agents.find(
+            (agent) => agent.actor.id === directAgentPeer.id,
+          )
+        : undefined,
+    [directAgentPeer, rowContext.agents],
   );
   const skillManifests = useQuery({
     ...skillManifestsQueryOptions(client, tenantId),
@@ -888,6 +900,21 @@ function ThreadPanelContent({
             initialValue={initialDraft.body}
             mentionComputerIdentities={agentComputerByActorId}
             mentionOptions={mentionOptions}
+            modelSwitch={
+              directAgentRegistration ? (
+                <Suspense fallback={null}>
+                  <DirectAgentModelSwitch
+                    accountId={accountId}
+                    busy={threadAgentWorking}
+                    client={client}
+                    currentActorId={currentActorId}
+                    registration={directAgentRegistration}
+                    roomId={threadRoomId ?? parentRoomId}
+                    tenantId={tenantId}
+                  />
+                </Suspense>
+              ) : undefined
+            }
             onCancelAttachment={conversation.delivery.cancelAttachment}
             onDraftStateChange={(draft) => {
               const stored = readRoomComposerDraft(draftScope);

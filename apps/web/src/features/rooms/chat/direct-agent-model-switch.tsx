@@ -1,5 +1,5 @@
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   lazy,
   type MutableRefObject,
@@ -7,6 +7,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -14,18 +15,27 @@ import {
 
 import { Icon } from "@/components/ui/icon";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { appNames } from "@/features/local-computer/runtime-app-names";
+import {
+  isLocalRuntimeType,
+  RuntimeLogo,
+} from "@/features/local-computer/runtime-logo";
 import {
   localModelsQueryOptions,
   tenantLocalModelsQueryKey,
 } from "@/features/local-models/local-models-queries";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { type TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubLocalRuntimeType,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { agentRuntimeMessages } from "../members/agent-runtime.messages";
 import type { AgentRuntimeUpdateInput } from "../members/edit-agent-runtime-dialog";
 import {
   reasoningEffortLabel,
+  reasoningEffortShortLabel,
   useResolvedAgentModelDisplay,
 } from "../members/use-agent-model-selection";
 import {
@@ -33,7 +43,11 @@ import {
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
 } from "../room-queries";
-import { ThinkingEffortPopover } from "./chat-ux-lingerx/thinking-effort-popover";
+import { chatUxMessages } from "./chat-ux-lingerx/chat-ux-lingerx.messages";
+import {
+  resolveEffortModel,
+  ThinkingEffortPopover,
+} from "./chat-ux-lingerx/thinking-effort-popover";
 import {
   bumpModelSwitchEpoch,
   isModelSwitchInFlight,
@@ -68,11 +82,103 @@ interface Props {
   busy?: boolean;
 }
 
+function resolveValidRuntimeType(
+  runtime: TeamHubTenantAgent["runtime"] | undefined,
+): TeamHubLocalRuntimeType | undefined {
+  const placement = runtime?.placement;
+  const candidate =
+    placement?.type === "local" ? placement.runtime_type : undefined;
+  return candidate && isLocalRuntimeType(candidate) ? candidate : undefined;
+}
+
 export function DirectAgentModelSwitch(props: Props) {
   const { currentActorId, registration } = props;
-  if (!currentActorId || registration?.created_by?.id !== currentActorId)
-    return null;
+  if (!currentActorId || !registration?.created_by?.id) return null;
+  if (registration.created_by.id !== currentActorId) {
+    return (
+      <ReadonlyRuntimeSummaryPill
+        client={props.client}
+        registration={registration}
+        tenantId={props.tenantId}
+      />
+    );
+  }
   return <RuntimeSettingsEntry {...props} />;
+}
+
+function ReadonlyRuntimeSummaryPill({
+  client,
+  registration,
+  tenantId,
+}: {
+  readonly client: TeamHubClient;
+  readonly registration: TeamHubTenantAgent;
+  readonly tenantId: string;
+}) {
+  const t = useT();
+  const runtimeType = resolveValidRuntimeType(registration.runtime);
+  const { engineBadge, label } = useResolvedAgentModelDisplay(
+    client,
+    tenantId,
+    registration.runtime,
+  );
+  const effort = registration.runtime?.reasoning_effort?.trim() || undefined;
+  const effortShort = effort ? reasoningEffortShortLabel(effort, t) : undefined;
+  const runtimeName = runtimeType ? appNames[runtimeType] : undefined;
+  const modelSummary =
+    label && engineBadge ? `${label} · ${engineBadge.label}` : label;
+
+  if (!runtimeType && !modelSummary && !effortShort) return null;
+
+  const ariaLabel =
+    effortShort && runtimeName && modelSummary
+      ? t(chatUxMessages.readonlyRuntimeSummaryWithEffortAria, {
+          effort: effortShort,
+          model: modelSummary,
+          runtime: runtimeName,
+        })
+      : runtimeName && modelSummary
+        ? t(chatUxMessages.readonlyRuntimeSummaryAria, {
+            model: modelSummary,
+            runtime: runtimeName,
+          })
+        : [runtimeName, modelSummary, effortShort].filter(Boolean).join(" · ");
+  const hint = t(chatUxMessages.readonlyRuntimeSummaryHint);
+  const title = ariaLabel ? `${ariaLabel} · ${hint}` : hint;
+
+  return (
+    <div className="agent-model-switch gap-1.5">
+      <div
+        aria-label={ariaLabel}
+        className="agent-model-switch-readonly inline-flex h-7 min-w-0 items-center rounded-full bg-[var(--composer-action-surface)] px-2.5 text-[12.5px] leading-none text-app-ink opacity-90"
+        data-readonly="true"
+        data-testid="agent-model-readonly-pill"
+        role="group"
+        title={title}
+      >
+        {runtimeType ? <RuntimeLogo size={15} type={runtimeType} /> : null}
+        {label ? (
+          <span className="agent-model-switch-trigger-label">{label}</span>
+        ) : null}
+        {engineBadge ? (
+          <span
+            className="agent-model-switch-trigger-engine"
+            data-engine={engineBadge.engine}
+          >
+            · {engineBadge.label}
+          </span>
+        ) : null}
+        {effortShort ? (
+          <span
+            className="shrink-0 whitespace-nowrap text-[12px] font-normal text-app-muted"
+            data-testid="model-switch-effort-text"
+          >
+            {effortShort}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 function RuntimeSettingsEntry({
@@ -136,13 +242,31 @@ function RuntimeSettingsEntry({
     }
   }
 
-  const effort = effectiveRegistration.runtime?.reasoning_effort;
+  const runtimeType = resolveValidRuntimeType(effectiveRegistration.runtime);
+  const placement = effectiveRegistration.runtime?.placement;
+  const computerId =
+    placement?.type === "local" ? placement.computer_id : undefined;
+  const computers = useQuery({
+    ...localComputersQueryOptions(client, tenantId),
+    enabled: Boolean(computerId),
+  });
+  const resolvedEffort = useMemo(
+    () => resolveEffortModel(effectiveRegistration, computers.data?.items),
+    [computers.data?.items, effectiveRegistration],
+  );
+  const hasQuickEffort = resolvedEffort !== null;
+
+  const effort =
+    effectiveRegistration.runtime?.reasoning_effort?.trim() || undefined;
   const { engineBadge, label, tooltip } = useResolvedAgentModelDisplay(
     client,
     tenantId,
     effectiveRegistration.runtime,
   );
   const effortLabel = effort ? reasoningEffortLabel(effort, t) : undefined;
+  const displayEffortLabel = effort
+    ? reasoningEffortShortLabel(effort, t)
+    : undefined;
   const visibleSummary =
     label && engineBadge ? `${label} · ${engineBadge.label}` : label;
   const thinkingSuffix = effortLabel
@@ -163,20 +287,24 @@ function RuntimeSettingsEntry({
       ...localComputersQueryOptions(client, tenantId),
       staleTime: 30_000,
     });
-    const placement = effectiveRegistration.runtime?.placement;
+    const currentPlacement = effectiveRegistration.runtime?.placement;
     const modelId = effectiveRegistration.runtime?.model;
     const isLocalLibraryPi =
-      placement?.type === "local" &&
-      placement.runtime_type === "pi" &&
-      Boolean(placement.computer_id) &&
+      currentPlacement?.type === "local" &&
+      currentPlacement.runtime_type === "pi" &&
+      Boolean(currentPlacement.computer_id) &&
       typeof modelId === "string" &&
       (modelId.startsWith("localmodels-lib-") ||
         modelId.startsWith("localmodels-library/") ||
         modelId === "pi-default" ||
         modelId === "localmodels/localmodels-agent");
-    if (isLocalLibraryPi && placement.computer_id) {
+    if (isLocalLibraryPi && currentPlacement.computer_id) {
       void queryClient.prefetchQuery({
-        ...localModelsQueryOptions(client, tenantId, placement.computer_id),
+        ...localModelsQueryOptions(
+          client,
+          tenantId,
+          currentPlacement.computer_id,
+        ),
         staleTime: 30_000,
       });
     }
@@ -282,59 +410,106 @@ function RuntimeSettingsEntry({
   }, [externalOpenNonce]);
 
   return (
-    <div className="agent-model-switch flex-wrap gap-1">
-      <button
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-label={triggerAriaLabel}
-        className="agent-model-switch-trigger"
-        onClick={() => {
-          update.reset();
-          setOpen(true);
-        }}
-        onFocus={preloadDialog}
-        onPointerEnter={preloadDialog}
-        title={triggerTooltip}
-        type="button"
-      >
-        <span className="agent-model-switch-trigger-label">{label}</span>
-        {/* A long model label shortens with an ellipsis while engine badge and chevron stay pinned. */}
-        {engineBadge ? (
-          <>
-            {" "}
+    <div className="agent-model-switch gap-1.5">
+      {hasQuickEffort ? (
+        <div
+          className="agent-model-switch-capsule inline-flex h-7 min-w-0 items-center overflow-hidden rounded-full bg-[var(--composer-action-surface)] text-app-ink"
+          data-testid="agent-model-switch-capsule"
+        >
+          <button
+            aria-expanded={open}
+            aria-haspopup="dialog"
+            aria-label={triggerAriaLabel}
+            className="agent-model-switch-trigger"
+            onClick={() => {
+              update.reset();
+              setOpen(true);
+            }}
+            onFocus={preloadDialog}
+            onPointerEnter={preloadDialog}
+            title={triggerTooltip}
+            type="button"
+          >
+            {runtimeType ? <RuntimeLogo size={15} type={runtimeType} /> : null}
+            <span className="agent-model-switch-trigger-label">{label}</span>
+            {engineBadge ? (
+              <>
+                {" "}
+                <span
+                  className="agent-model-switch-trigger-engine"
+                  data-engine={engineBadge.engine}
+                  title={triggerTooltip ? undefined : engineBadge.title}
+                >
+                  · {engineBadge.label}
+                </span>
+              </>
+            ) : null}
+          </button>
+          <ThinkingEffortPopover
+            busy={busy}
+            client={client}
+            externalPending={update.isPending || scopeSwitchInFlight}
+            modelSwitchLockScopeKey={modelSwitchLockScopeKey}
+            onOpenFullSettings={() => {
+              update.reset();
+              preloadDialog();
+              setOpen(true);
+            }}
+            onPendingChange={setQuickEffortPending}
+            onUpdated={recordConfirmedAgent}
+            registration={effectiveRegistration}
+            roomId={roomId}
+            tenantId={tenantId}
+            updateInFlightRef={updateInFlightRef}
+            variant="capsule-segment"
+          />
+        </div>
+      ) : (
+        <button
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          aria-label={triggerAriaLabel}
+          className="agent-model-switch-trigger"
+          onClick={() => {
+            update.reset();
+            setOpen(true);
+          }}
+          onFocus={preloadDialog}
+          onPointerEnter={preloadDialog}
+          title={triggerTooltip}
+          type="button"
+        >
+          {runtimeType ? <RuntimeLogo size={15} type={runtimeType} /> : null}
+          <span className="agent-model-switch-trigger-label">{label}</span>
+          {/* A long model label shortens with an ellipsis while engine badge, effort token, and chevron stay pinned. */}
+          {engineBadge ? (
+            <>
+              {" "}
+              <span
+                className="agent-model-switch-trigger-engine"
+                data-engine={engineBadge.engine}
+                title={triggerTooltip ? undefined : engineBadge.title}
+              >
+                · {engineBadge.label}
+              </span>
+            </>
+          ) : null}
+          {displayEffortLabel ? (
             <span
-              className="agent-model-switch-trigger-engine"
-              data-engine={engineBadge.engine}
-              title={triggerTooltip ? undefined : engineBadge.title}
+              className="shrink-0 whitespace-nowrap text-[12px] font-normal text-app-muted"
+              data-testid="model-switch-effort-text"
             >
-              · {engineBadge.label}
+              {displayEffortLabel}
             </span>
-          </>
-        ) : null}
-        <Icon
-          aria-hidden="true"
-          className="agent-model-switch-trigger-chevron"
-          icon={ArrowDown01Icon}
-          size={13}
-        />
-      </button>
-      <ThinkingEffortPopover
-        busy={busy}
-        client={client}
-        externalPending={update.isPending || scopeSwitchInFlight}
-        modelSwitchLockScopeKey={modelSwitchLockScopeKey}
-        onOpenFullSettings={() => {
-          update.reset();
-          preloadDialog();
-          setOpen(true);
-        }}
-        onPendingChange={setQuickEffortPending}
-        onUpdated={recordConfirmedAgent}
-        registration={effectiveRegistration}
-        roomId={roomId}
-        tenantId={tenantId}
-        updateInFlightRef={updateInFlightRef}
-      />
+          ) : null}
+          <Icon
+            aria-hidden="true"
+            className="agent-model-switch-trigger-chevron"
+            icon={ArrowDown01Icon}
+            size={12}
+          />
+        </button>
+      )}
       {effectiveRegistration.runtime?.placement?.type === "local" ? (
         <Suspense fallback={null}>
           <ModelSwitchCheckupDot
