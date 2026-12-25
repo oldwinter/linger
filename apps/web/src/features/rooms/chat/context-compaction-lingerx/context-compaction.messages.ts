@@ -5,6 +5,9 @@ export const contextCompactionMessages = defineMessages("contextCompaction", {
   saving: "Saving…",
   compacting: "Compacting…",
   busy: "Wait for the current reply to finish before compacting.",
+  readOnly: "Context usage is read-only for this Agent.",
+  suspended:
+    "This session is asleep. Send a message to wake it before changing the threshold or compacting.",
   unsupported: "This runtime does not support context compaction.",
   threshold: "Auto-compact at",
   automatic: "Auto",

@@ -4,7 +4,13 @@ import {
   QueryClientProvider,
   useQuery,
 } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
@@ -14,7 +20,10 @@ import type {
   TeamHubRoomContextTelemetryList,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
-import { roomMessagesQueryKey } from "../../room-queries";
+import {
+  roomContextTelemetryQueryKey,
+  roomMessagesQueryKey,
+} from "../../room-queries";
 import { ComposerContextGauge } from "../composer-context-gauge";
 import { RoomNoticeRow } from "../room-notice-row";
 
@@ -39,7 +48,7 @@ const notice: TeamHubMessage = {
     agent: actor,
     model: "test",
     runtime_type: "codex",
-    trigger: "auto",
+    trigger: "manual",
     tokens_before: 8000,
     tokens_after: 2400,
   },
@@ -48,6 +57,7 @@ async function open(
   runtime: TeamHubLocalRuntimeType,
   working = false,
   busy = false,
+  canManage = true,
 ) {
   const { server, client } = createTestTeamHubRuntime();
   const cache = new QueryClient({
@@ -84,7 +94,9 @@ async function open(
               runtime === "pi" ? "localmodels-omlx-qwen3/qwen3-8b" : "test",
             context_window: 10000,
             compaction_count: 0,
+            can_manage_compaction: canManage,
             pi_threshold_control: runtime === "pi",
+            ...(runtime === "pi" ? { compaction_threshold_tokens: 9000 } : {}),
             is_local: runtime === "pi",
             instruction_tier: "minimal",
             last_usage: {
@@ -142,11 +154,24 @@ async function open(
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  fireEvent.click(await screen.findByTestId("composer-context-gauge-trigger"));
+  const trigger = await screen.findByTestId("composer-context-gauge-trigger");
+  if (canManage) fireEvent.click(trigger);
+  else fireEvent.mouseEnter(screen.getByTestId("composer-context-gauge"));
   return {
     post,
     readMessages,
-    button: screen.getByRole("button", { name: "Compact context now" }),
+    trigger,
+    refresh: async (value: number) => {
+      used = value;
+      await act(async () => {
+        await cache.invalidateQueries({
+          queryKey: roomContextTelemetryQueryKey("tenant", "room"),
+        });
+      });
+    },
+    get button() {
+      return screen.getByRole("button", { name: "Compact context now" });
+    },
   };
 }
 describe("context compaction from the Composer", () => {
@@ -166,6 +191,55 @@ describe("context compaction from the Composer", () => {
       agent_actor_id: "agent",
     });
     expect(readMessages).toHaveBeenCalledTimes(2);
+    expect(screen.getByTitle(/Manual/)).toBeVisible();
+  });
+  it.each(["pi", "claude", "antigravity", "codex"] as const)(
+    "keeps %s read-only on hover for a non-sponsor",
+    async (runtime) => {
+      const { post } = await open(runtime, false, false, false);
+      expect(
+        await screen.findByText(/Context usage is read-only/),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "Compact context now" }),
+      ).toBeNull();
+      expect(screen.queryByRole("button", { name: "75%" })).toBeNull();
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["75%", "Compact context now"])(
+    "explains how to wake a suspended session for %s",
+    async (name) => {
+      const { post } = await open("codex");
+      post.mockReturnValueOnce({ status: "suspended" });
+      fireEvent.click(screen.getByRole("button", { name }));
+      expect(
+        await screen.findByText(/Send a message to wake it/),
+      ).toBeVisible();
+      expect(screen.queryByText(/unavailable for this model/)).toBeNull();
+    },
+  );
+  it("keeps the managed Pi ring threshold through closed-popover refreshes", async () => {
+    const { trigger, post, refresh } = await open("pi");
+    const preset = screen.getByRole("button", { name: "60%" });
+    await waitFor(() => expect(preset).toBeEnabled());
+    fireEvent.click(preset);
+    await waitFor(() => expect(preset).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.click(trigger);
+    expect(screen.queryByTestId("composer-context-popover")).toBeNull();
+    await refresh(5600);
+    await waitFor(() =>
+      expect(trigger.querySelector("svg")).toHaveAttribute(
+        "data-ring-tone",
+        "warn",
+      ),
+    );
+    expect(post).toHaveBeenCalledTimes(2);
+    fireEvent.click(trigger);
+    expect(screen.getByRole("button", { name: "60%" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
   it("disables maintenance while streaming", async () => {
     const { button, post } = await open("claude", true);

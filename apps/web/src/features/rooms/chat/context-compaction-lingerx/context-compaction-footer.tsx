@@ -1,18 +1,13 @@
 import {
   useIsMutating,
   useMutation,
-  useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect } from "react";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
-import type {
-  TeamHubRoomAgentContextTelemetry,
-  TeamHubRoomContextTelemetryList,
-} from "@/features/teamhub/teamhub-types";
+import type { TeamHubRoomAgentContextTelemetry } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -20,6 +15,7 @@ import {
   roomContextTelemetryQueryKey,
   roomMessagesQueryKey,
 } from "../../room-queries";
+import { compactionKeys } from "./use-pi-threshold";
 import { contextCompactionMessages as m } from "./context-compaction.messages";
 
 const presets = [0, 60, 75, 85] as const;
@@ -33,15 +29,29 @@ interface Props {
   sideChatId?: string;
   entry: TeamHubRoomAgentContextTelemetry;
   working: boolean;
+  inspectingThreshold: boolean;
 }
 
-export function ContextCompactionFooter({
+export function ContextCompactionFooter(props: Props) {
+  const t = useT();
+  if (props.entry.can_manage_compaction !== true) {
+    return props.entry.can_manage_compaction === false ? (
+      <p className="mt-3 border-t border-border pt-3 text-[11px] leading-4 text-muted-foreground">
+        {t(m.readOnly)}
+      </p>
+    ) : null;
+  }
+  return <CompactionControls {...props} />;
+}
+
+function CompactionControls({
   client,
   tenantId,
   roomId,
   sideChatId,
   entry,
   working,
+  inspectingThreshold,
 }: Props) {
   const t = useT();
   const cache = useQueryClient();
@@ -51,13 +61,9 @@ export function ContextCompactionFooter({
   const pi = runtime === "pi";
   const available = supported.has(runtime ?? "");
   const hasWindow = Boolean(entry.context_window && entry.model);
-  const mutationKey = ["context-compaction", tenantId, room, agent];
+  const { mutationKey, inspectKey } = compactionKeys(tenantId, room, entry);
   const pending = useIsMutating({ mutationKey }) > 0;
-  const inspectKey = [...mutationKey, "pi", entry.model, entry.context_window];
-  const request = (
-    action: "compact" | "configure" | "inspect",
-    percent?: Preset,
-  ) =>
+  const request = (action: "compact" | "configure", percent?: Preset) =>
     teamHubData(
       client.api.POST("/v0/rooms/{roomId}/context-compact", {
         params: { path: { roomId: room } },
@@ -71,63 +77,9 @@ export function ContextCompactionFooter({
         },
       }),
     );
-  const inspect = useQuery({
-    queryKey: inspectKey,
-    queryFn: () => request("inspect"),
-    enabled:
-      pi &&
-      entry.pi_threshold_control === true &&
-      hasWindow &&
-      !working &&
-      !pending,
-    retry: false,
-    networkMode: "always",
-    staleTime: 15000,
-  });
-  const tokens = inspect.data?.compaction_threshold_tokens;
   const selected = pi
-    ? inspect.data?.threshold_percent
+    ? entry.threshold_percent
     : (entry.threshold_percent ?? 0);
-  useEffect(() => {
-    if (
-      !pi ||
-      !tokens ||
-      selected == null ||
-      (tokens === entry.compaction_threshold_tokens &&
-        selected === entry.threshold_percent)
-    )
-      return;
-    cache.setQueryData<TeamHubRoomContextTelemetryList>(
-      roomContextTelemetryQueryKey(tenantId, roomId, sideChatId),
-      (old) =>
-        old && {
-          ...old,
-          items: old.items.map((item) =>
-            item.agent_actor_id === agent &&
-            item.model === entry.model &&
-            item.runtime_type === "pi"
-              ? {
-                  ...item,
-                  threshold_percent: selected,
-                  compaction_threshold_tokens: tokens,
-                }
-              : item,
-          ),
-        },
-    );
-  }, [
-    agent,
-    cache,
-    entry.compaction_threshold_tokens,
-    entry.model,
-    entry.threshold_percent,
-    pi,
-    roomId,
-    selected,
-    sideChatId,
-    tenantId,
-    tokens,
-  ]);
   const update = useMutation({
     mutationKey,
     networkMode: "always",
@@ -161,7 +113,9 @@ export function ContextCompactionFooter({
   const disabled = working || pending || !available;
   const canSet = hasWindow && (!pi || selected !== undefined);
   function feedback() {
-    if (!available || status === "unsupported") return t(m.unsupported);
+    if (!available) return t(m.unsupported);
+    if (status === "unsupported")
+      return t(update.variables === "compact" ? m.unsupported : m.noThreshold);
     if (working || status === "busy") return t(m.busy);
     if (update.isError)
       return update.error instanceof TeamHubError
@@ -174,15 +128,15 @@ export function ContextCompactionFooter({
         return t(m.interrupted);
       case "nothing_to_compact":
         return t(m.nothing);
+      case "suspended":
+        return t(m.suspended);
       case "unavailable":
-        return t(
-          update.variables === "compact" ? m.unavailable : m.noThreshold,
-        );
+        return t(update.variables === "compact" ? m.unavailable : m.failed);
       case "configured":
         return t(m.configured);
       default:
         return t(
-          !canSet && !inspect.isFetching
+          !canSet && !inspectingThreshold
             ? m.noThreshold
             : pi
               ? m.model
@@ -211,7 +165,7 @@ export function ContextCompactionFooter({
                     ? "bg-popover text-foreground shadow-sm"
                     : "text-muted-foreground enabled:hover:text-foreground",
                 )}
-                disabled={disabled || !canSet || inspect.isFetching}
+                disabled={disabled || !canSet || inspectingThreshold}
                 onClick={() => {
                   if (!disabled && selected !== value) update.mutate(value);
                 }}

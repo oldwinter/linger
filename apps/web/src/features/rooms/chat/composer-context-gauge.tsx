@@ -24,6 +24,7 @@ import {
   roomContextTelemetryQueryKey,
   roomContextTelemetryQueryOptions,
 } from "../room-queries";
+import { usePiThreshold } from "./context-compaction-lingerx/use-pi-threshold";
 import { ContextCompactionFooter } from "./context-compaction-lingerx/context-compaction-footer";
 import { composerMessages as m } from "./composer.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
@@ -178,11 +179,14 @@ export function ComposerContextGauge({
     [],
   );
 
-  if (!enabled) return null;
-
-  const items = query.data?.items ?? [];
-  const baseEntry = selectAgentTelemetry(items, agentActorId);
-  if (!baseEntry) return null;
+  const { entry: baseEntry, isFetching: inspectingThreshold } = usePiThreshold(
+    client,
+    tenantId,
+    sideChatId ?? roomId,
+    selectAgentTelemetry(query.data?.items ?? [], agentActorId),
+    enabled && open && !agentWorking,
+  );
+  if (!enabled || !baseEntry) return null;
 
   const safeBaseEntry = sanitizeEntryOccupancy(baseEntry);
   const { entry, liveOverlayApplied } = applyLiveUsageToEntry(
@@ -337,6 +341,7 @@ export function ComposerContextGauge({
               sideChatId={sideChatId}
               entry={entry}
               working={agentWorking}
+              inspectingThreshold={inspectingThreshold}
             />
           }
           warning={
