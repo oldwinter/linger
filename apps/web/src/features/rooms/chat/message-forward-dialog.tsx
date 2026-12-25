@@ -185,10 +185,16 @@ export function MessageForwardDialog({
             </p>
           ) : null}
           <div className="flex items-center justify-end gap-2">
-            <Button disabled={sending} onClick={close} tone="ghost">
+            <Button
+              data-voice-close=""
+              disabled={sending}
+              onClick={close}
+              tone="ghost"
+            >
               {t(commonMessages.cancel)}
             </Button>
             <Button
+              data-voice-risk="never"
               disabled={!selected.length}
               loading={sending}
               onClick={() => void forward()}

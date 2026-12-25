@@ -584,6 +584,7 @@ export function OnboardingLxModal({
                       label={t(m.toggleTrayTitle)}
                       onChange={(next) => void onboarding.setOpenAtLogin(next)}
                       testId="onboarding-lx-toggle-tray"
+                      voiceRisk="never"
                     />
                   </div>
                   <div className="inline-flex w-fit items-center gap-2 rounded-md border border-border bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
@@ -619,6 +620,7 @@ export function OnboardingLxModal({
                         void onboarding.setHudIsland(next);
                       }}
                       testId="onboarding-lx-toggle-island"
+                      voiceRisk="never"
                     />
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -802,6 +804,7 @@ export function OnboardingLxModal({
                       </span>
                       <button
                         className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                        data-voice-risk="never"
                         onClick={() =>
                           void onboarding.cancelBackgroundDownload()
                         }
@@ -883,11 +886,13 @@ function SwitchToggle({
   label,
   onChange,
   testId,
+  voiceRisk,
 }: {
   readonly checked: boolean;
   readonly label: string;
   readonly onChange: (next: boolean) => void;
   readonly testId: string;
+  readonly voiceRisk?: "confirm" | "never";
 }) {
   return (
     <button
@@ -898,6 +903,7 @@ function SwitchToggle({
         checked && "olx-switch--on",
       )}
       data-testid={testId}
+      data-voice-risk={voiceRisk}
       onClick={() => onChange(!checked)}
       role="switch"
       type="button"

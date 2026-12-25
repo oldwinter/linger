@@ -112,7 +112,6 @@ export default function VoiceCallShellCapsule({
           <button
             className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-app-action px-2.5 text-[11px] font-medium text-app-action-foreground transition-colors hover:bg-app-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             data-testid="voice-call-return-button"
-            data-voice-risk="never"
             onClick={() =>
               void navigate(
                 `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,

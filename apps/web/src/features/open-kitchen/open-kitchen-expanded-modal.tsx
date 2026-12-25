@@ -662,6 +662,7 @@ export function OpenKitchenExpandedModal({
                 aria-label={t(m.expandedInteractiveHint)}
                 className="relative block size-full cursor-pointer bg-transparent p-0 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-app-focus"
                 data-testid="open-kitchen-interactive-stage"
+                data-voice-risk="never"
                 onClick={(event) => void handleStageClick(event)}
                 type="button"
               >

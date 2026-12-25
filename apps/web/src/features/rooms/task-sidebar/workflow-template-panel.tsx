@@ -671,6 +671,7 @@ export function WorkflowTemplatesPanel({
             </p>
             <Button
               className="mt-3 w-full"
+              data-voice-risk="never"
               onClick={() => void beginRun()}
               size="compact"
               tone="primary"
@@ -925,12 +926,19 @@ function WorkflowRunView({
         </div>
         <div className="flex gap-1.5">
           {run.status === "running" ? (
-            <Button onClick={onPause} size="compact" tone="ghost" type="button">
+            <Button
+              data-voice-risk="never"
+              onClick={onPause}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
               {t(m.workflowPause)}
             </Button>
           ) : null}
           {run.status === "paused" ? (
             <Button
+              data-voice-risk="never"
               onClick={onResume}
               size="compact"
               tone="secondary"
@@ -941,6 +949,7 @@ function WorkflowRunView({
           ) : null}
           {run.status !== "completed" && run.status !== "canceled" ? (
             <Button
+              data-voice-risk="never"
               onClick={onCancel}
               size="compact"
               tone="ghost"
@@ -969,6 +978,7 @@ function WorkflowRunView({
             <div className="mt-2 flex flex-wrap gap-1.5">
               {step.status === "awaiting_confirmation" ? (
                 <Button
+                  data-voice-risk="never"
                   onClick={() => onConfirmStep(step.id)}
                   size="compact"
                   tone="secondary"
@@ -979,6 +989,7 @@ function WorkflowRunView({
               ) : null}
               {step.status === "running" ? (
                 <Button
+                  data-voice-risk="never"
                   onClick={() => onConfirmResult(step.id)}
                   size="compact"
                   tone="secondary"
@@ -989,6 +1000,7 @@ function WorkflowRunView({
               ) : null}
               {step.status === "failed" ? (
                 <Button
+                  data-voice-risk="never"
                   onClick={() => onRetry(step.id)}
                   size="compact"
                   tone="secondary"

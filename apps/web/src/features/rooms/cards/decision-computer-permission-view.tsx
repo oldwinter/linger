@@ -309,6 +309,7 @@ export function ComputerPermissionDecision(
                 />
               ) : step ? (
                 <CardButton
+                  data-voice-risk="never"
                   disabled={busy}
                   onClick={() => {
                     if (isCurrent()) act.mutate(step.action);

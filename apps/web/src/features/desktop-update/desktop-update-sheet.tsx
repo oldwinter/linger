@@ -702,6 +702,7 @@ export function DesktopUpdateSheet({
                 {!isServiceUpdate && onCancelDownload ? (
                   <button
                     className="linger-upd-btn linger-upd-btn-white"
+                    data-voice-risk="never"
                     onClick={onCancelDownload}
                     type="button"
                   >
@@ -732,6 +733,7 @@ export function DesktopUpdateSheet({
                   <button
                     className="linger-upd-btn linger-upd-btn-white"
                     data-autofocus-target={onInstallNow ? undefined : true}
+                    data-voice-risk="never"
                     onClick={onCancelWait}
                     type="button"
                   >
@@ -752,7 +754,7 @@ export function DesktopUpdateSheet({
                   <button
                     className="linger-upd-btn linger-upd-btn-primary"
                     data-autofocus-target
-                    data-voice-risk="confirm"
+                    data-voice-risk="never"
                     onClick={onInstallNow}
                     type="button"
                   >
@@ -863,7 +865,7 @@ export function DesktopUpdateSheet({
                 <button
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
-                  data-voice-risk="confirm"
+                  data-voice-risk="never"
                   onClick={() => {
                     onInstall();
                     if (
@@ -890,7 +892,7 @@ export function DesktopUpdateSheet({
                 <button
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
-                  data-voice-risk="confirm"
+                  data-voice-risk="never"
                   onClick={onInstall}
                   type="button"
                 >

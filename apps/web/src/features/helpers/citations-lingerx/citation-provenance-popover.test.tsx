@@ -101,7 +101,7 @@ describe("CitationProvenancePopover", () => {
 
     const togglePill = screen.getByTestId("citations-toggle-pill");
     expect(togglePill).toHaveAttribute("aria-expanded", "false");
-    expect(togglePill).toHaveAttribute("data-voice-risk", "never");
+    expect(togglePill).not.toHaveAttribute("data-voice-risk");
     expect(togglePill).toHaveTextContent("4 sources");
     expect(togglePill).toHaveTextContent("Q2 Upgrade Notes");
 
@@ -143,7 +143,7 @@ describe("CitationProvenancePopover", () => {
     // Collapsed Expert mode: 2 inline chips + "+2" overflow badge.
     const chips = document.querySelectorAll("[data-citation-chip-id]");
     expect(chips).toHaveLength(2);
-    expect(chips[0]).toHaveAttribute("data-voice-risk", "never");
+    expect(chips[0]).not.toHaveAttribute("data-voice-risk");
     expect(chips[1]).not.toHaveAttribute("data-voice-risk");
     expect(screen.getByTestId("citations-overflow-pill")).toHaveTextContent(
       "+2",
@@ -179,7 +179,7 @@ describe("CitationProvenancePopover", () => {
     fireEvent.click(togglePill);
     const closeBtn = screen.getByTestId("citations-close-button");
     expect(closeBtn).toHaveAttribute("data-voice-close", "");
-    expect(closeBtn).toHaveAttribute("data-voice-risk", "never");
+    expect(closeBtn).not.toHaveAttribute("data-voice-risk");
 
     closeBtn.focus();
     fireEvent.keyDown(closeBtn, { key: "Escape" });
@@ -211,7 +211,7 @@ describe("CitationProvenancePopover", () => {
     // Click the inline web chip while in Flight Mode -> must NOT open external URL;
     // instead expands the provenance card highlighting that web item.
     const chips = document.querySelectorAll("[data-citation-chip-id]");
-    expect(chips[1]).toHaveAttribute("data-voice-risk", "never");
+    expect(chips[1]).not.toHaveAttribute("data-voice-risk");
     fireEvent.click(chips[1]!);
 
     expect(onOpenUrl).not.toHaveBeenCalled();

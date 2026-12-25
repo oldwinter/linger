@@ -215,6 +215,7 @@ export function UnifiedDocumentTimelineDialog({
           footer={
             <>
               <Button
+                data-voice-close=""
                 disabled={restore.isPending}
                 onClick={() => setConfirmRestoreOpen(false)}
                 tone="secondary"
@@ -222,6 +223,7 @@ export function UnifiedDocumentTimelineDialog({
                 {t(commonMessages.cancel)}
               </Button>
               <Button
+                data-voice-risk="never"
                 loading={restore.isPending}
                 onClick={handleConfirmRestore}
                 tone="primary"

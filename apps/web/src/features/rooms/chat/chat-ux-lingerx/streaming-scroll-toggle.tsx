@@ -76,7 +76,6 @@ export function StreamingScrollToggle() {
       )}
       data-scroll-mode={mode}
       data-testid="streaming-scroll-mode-toggle"
-      data-voice-risk="never"
       onClick={handleClick}
       onMouseDown={(event) => event.preventDefault()}
       title={t(m.streamingScrollToggleTooltip, {
