@@ -16,7 +16,7 @@ import (
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
-const defaultRuntimeHomePruneInterval = 6 * time.Hour
+const defaultRuntimeHomePruneInterval = time.Hour
 
 // startPeriodicRuntimeHomePrune sweeps root until ctx is canceled. The
 // returned channel closes after that goroutine exits, including any prune
@@ -75,6 +75,7 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 		maxAge        = defaults.MaxIdleAge
 		minKeep       = defaults.MinKeepPerProvider
 		protectRecent = defaults.RecentProtectAge
+		trimBloatAge  = defaults.BloatTrimIdleAge
 		dryRun        = sub == "stats"
 	)
 	if sub == "prune" {
@@ -83,6 +84,7 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 		fs.DurationVar(&maxAge, "max-age", defaults.MaxIdleAge, "maximum idle age before eviction (0 disables)")
 		fs.IntVar(&minKeep, "min-keep", defaults.MinKeepPerProvider, "minimum most-recently-used homes to retain against age/byte limits")
 		fs.DurationVar(&protectRecent, "protect-recent", defaults.RecentProtectAge, "preserve homes active within this duration against max-dirs eviction while within max-bytes (0 disables)")
+		fs.DurationVar(&trimBloatAge, "trim-bloat-age", defaults.BloatTrimIdleAge, "minimum idle age before trimming disposable in-home bloat such as Codex logs_*.sqlite and Antigravity brain/*/scratch (0 disables)")
 		fs.BoolVar(&dryRun, "dry-run", false, "report planned removals without deleting files")
 	}
 
@@ -137,6 +139,7 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 			MaxIdleAge:          maxAge,
 			MinKeepPerProvider:  minKeep,
 			RecentProtectAge:    protectRecent,
+			BloatTrimIdleAge:    trimBloatAge,
 			DryRun:              dryRun,
 		}, nil)
 	}
@@ -156,10 +159,20 @@ func runRuntimeHomesCLI(args []string, environment map[string]string, stdout, st
 	}
 
 	for _, p := range report.Providers {
-		_, _ = fmt.Fprintf(stdout, "%s: dirs=%d bytes=%d active=%d removed=%d freed_bytes=%d\n",
-			p.Provider, p.AfterDirs, p.AfterBytes, p.ActiveDirs, p.RemovedDirs, p.FreedBytes)
+		if p.TrimmedDirs > 0 || p.TrimmedBytes > 0 {
+			_, _ = fmt.Fprintf(stdout, "%s: dirs=%d bytes=%d active=%d removed=%d trimmed_dirs=%d trimmed_bytes=%d freed_bytes=%d\n",
+				p.Provider, p.AfterDirs, p.AfterBytes, p.ActiveDirs, p.RemovedDirs, p.TrimmedDirs, p.TrimmedBytes, p.FreedBytes)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "%s: dirs=%d bytes=%d active=%d removed=%d freed_bytes=%d\n",
+				p.Provider, p.AfterDirs, p.AfterBytes, p.ActiveDirs, p.RemovedDirs, p.FreedBytes)
+		}
 	}
-	_, _ = fmt.Fprintf(stdout, "total: dirs=%d bytes=%d active=%d removed=%d freed_bytes=%d dry_run=%t\n",
-		report.TotalAfterDirs, report.TotalAfterBytes, report.TotalActiveDirs, report.TotalRemovedDirs, report.TotalFreedBytes, report.DryRun)
+	if report.TotalTrimmedDirs > 0 || report.TotalTrimmedBytes > 0 {
+		_, _ = fmt.Fprintf(stdout, "total: dirs=%d bytes=%d active=%d removed=%d trimmed_dirs=%d trimmed_bytes=%d freed_bytes=%d dry_run=%t\n",
+			report.TotalAfterDirs, report.TotalAfterBytes, report.TotalActiveDirs, report.TotalRemovedDirs, report.TotalTrimmedDirs, report.TotalTrimmedBytes, report.TotalFreedBytes, report.DryRun)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "total: dirs=%d bytes=%d active=%d removed=%d freed_bytes=%d dry_run=%t\n",
+			report.TotalAfterDirs, report.TotalAfterBytes, report.TotalActiveDirs, report.TotalRemovedDirs, report.TotalFreedBytes, report.DryRun)
+	}
 	return 0
 }
