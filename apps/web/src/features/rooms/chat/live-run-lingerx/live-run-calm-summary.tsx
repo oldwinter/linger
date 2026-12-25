@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 
 import { formatCompactTokens } from "@/components/ui/telemetry-viz";
 import type { TeamHubUsageUpdatedEvent } from "@/features/teamhub/teamhub-types";
@@ -39,11 +39,13 @@ function formatExpertRetryLabel(
 export function LiveRunCalmProgressStrip({
   activeStage,
   displayMode,
+  planAction,
   progress,
   toolCount,
 }: {
   readonly activeStage: LiveRunCalmStage;
   readonly displayMode: LiveRunDisplayMode;
+  readonly planAction?: ReactNode;
   readonly progress: LiveRunCalmProgress;
   readonly toolCount: number;
 }) {
@@ -63,6 +65,7 @@ export function LiveRunCalmProgressStrip({
           <span className="truncate font-medium text-app-muted">
             {t(m.progressLabel)}
           </span>
+          {planAction}
           <span className="shrink-0 text-app-muted tabular-nums">
             {summaryLabel}
           </span>
