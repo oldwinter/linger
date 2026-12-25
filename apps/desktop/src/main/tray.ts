@@ -426,14 +426,18 @@ export class TrayModule implements Module, DesktopTrayHost {
     const originalDestroy = tray.destroy;
     if (typeof originalDestroy !== "function") return;
     try {
-      const boundDestroy = originalDestroy.bind(tray);
-      tray.destroy = () => {
-        try {
-          boundDestroy();
-        } finally {
-          this.#notifyTrayLost(tray);
-        }
+      const notifyLost = (): void => {
+        this.#notifyTrayLost(tray);
       };
+      tray.destroy = new Proxy(originalDestroy, {
+        apply(target, thisArg, argArray) {
+          try {
+            return Reflect.apply(target, thisArg ?? tray, argArray);
+          } finally {
+            notifyLost();
+          }
+        },
+      });
     } catch {
       // Fall back to #activeTray() + DockVisibility liveness watch if native
       // Tray instance refuses property wrapping.
