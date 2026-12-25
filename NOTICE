@@ -165,16 +165,6 @@ third_party/licenses/.
      Upstream LICENSE and NOTICE are shipped alongside the RustXNG binary and
      container image.
 
-10. Alma (yetone/alma)
-    Copyright (c) 2025-2026 yetone. MIT License.
-    Source: https://github.com/yetone/alma (ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
-    LingerX's color-tagged multi-environment isolated browser containers and
-    single-domain manual cookie paste workflow are independently written in
-    clean-room style, inspired by Alma's browser environment model:
-      apps/computer/local-daemon/internal/linger/localtools/browser_environments_lingerx.go
-      apps/desktop/src/main/browser-environments-lingerx.ts
-      apps/web/src/features/open-kitchen/browser-env-lingerx/
-
 11. Day Planner calendar dependencies
     The Web Day Planner bundles these npm packages in its ICS worker. The
     Desktop Native runtime copies the same Web `dist` tree, including these
@@ -203,13 +193,27 @@ README demo materials
 12. Alma (yetone/alma)
     Copyright (c) 2025-2026 yetone. MIT License.
     Source: https://github.com/yetone/alma
-    Reference commit: e5e84ba580b0196df01ff47992bf2cacbb267dd1
-    Reference scope: shared/lib/herdr/prompt.ts and terminal UX patterns
-    (structured interactive prompt detection, double-check pre-send guards,
-    per-turn change summaries, and conversation stability invariants).
-    Adapted files in this repository:
+    Reference commits:
+      - e5e84ba580b0196df01ff47992bf2cacbb267dd1 (herdr-core terminal UX)
+      - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (desktop floating Watch PiP stack,
+        dismiss cooldown, non-focus-stealing display, macOS workspace flags,
+        and color-tagged multi-environment isolated browser containers /
+        single-domain manual cookie paste workflow)
+    Adapted/inspired files in this repository:
+      apps/computer/local-daemon/internal/linger/localtools/browser_environments_lingerx.go
+      apps/desktop/src/main/browser-environments-lingerx.ts
+      apps/web/src/features/open-kitchen/browser-env-lingerx/
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/desktop/src/shared/watch-pip-api.ts
+      apps/desktop/src/main/watch-pip-lingerx/module.ts
+      apps/desktop/src/main/watch-pip-lingerx/window-geometry.ts
+      apps/desktop/src/main/watch-pip-lingerx/ipc.ts
+      apps/desktop/src/preload/watch-pip-lingerx.ts
+      apps/desktop/src/shell/watch-pip-lingerx.html
+      apps/desktop/src/shell/watch-pip-lingerx.messages.ts
+      apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-controls.tsx
+      apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-lingerx.messages.ts
     License text: third_party/licenses/alma-MIT.txt

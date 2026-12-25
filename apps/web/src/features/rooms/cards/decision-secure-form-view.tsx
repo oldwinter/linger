@@ -318,7 +318,7 @@ export function SecureFormDecision({
             </div>
             <CardActions>
               <Button
-                data-voice-risk="confirm"
+                data-voice-risk="never"
                 disabled={busy}
                 onClick={() => void handleDecline()}
                 size="large"
@@ -351,7 +351,7 @@ export function SecureFormDecision({
             </div>
             <CardActions>
               <Button
-                data-voice-risk="confirm"
+                data-voice-risk="never"
                 disabled={busy}
                 onClick={() => void handleDecline()}
                 size="large"
@@ -492,7 +492,7 @@ export function SecureFormDecision({
                   : t(m.submitAction, { domain: targetDomain })}
               </Button>
               <Button
-                data-voice-risk="confirm"
+                data-voice-risk="never"
                 disabled={busy}
                 onClick={() => void handleDecline()}
                 size="large"

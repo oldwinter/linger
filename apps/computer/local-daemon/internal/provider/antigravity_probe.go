@@ -65,7 +65,7 @@ func removeAntigravityAPIKeys(env map[string]string) {
 // answers session/new with ACP's authentication-required error when neither
 // a Google sign-in nor a Gemini API key is available.
 func probeAntigravityAuthentication(ctx context.Context, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
-	effectiveTimeout := boundedAuthTimeout(timeout)
+	effectiveTimeout := boundedAntigravityAuthTimeout(timeout)
 	started := time.Now()
 	probeCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
 	defer cancel()
@@ -109,16 +109,23 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 			}
 		}
 		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
-		logFailure("runner.runtime_auth.probe_failed")
+		canceled := !timedOut && (errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled))
+		failureKind := runtimeProbeFailureNone
 		message := "Antigravity authentication could not be verified"
 		if timedOut {
+			failureKind = runtimeProbeFailureTimeout
 			message = "Antigravity authentication check timed out"
+		} else if canceled {
+			failureKind = runtimeProbeFailureCanceled
+			message = "Antigravity authentication check was canceled"
 		}
+		logFailure("runner.runtime_auth.probe_failed")
 		return runtimeProbeOutcome{
 			Status:                      "error",
 			Code:                        "RUNTIME_DIAGNOSTIC_FAILED",
 			Message:                     message,
 			timedOut:                    timedOut,
+			failureKind:                 failureKind,
 			accountIdentityInconclusive: probe.AccountIdentityInconclusive,
 		}
 	}

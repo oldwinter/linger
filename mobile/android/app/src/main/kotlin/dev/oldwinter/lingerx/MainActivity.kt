@@ -4,6 +4,7 @@ import dev.oldwinter.lingerx.ui.components.LocalReviewEdits
 import androidx.compose.runtime.key
 import dev.oldwinter.lingerx.ui.screens.ChatRoutineEditor
 import dev.oldwinter.lingerx.core.canStartRoutine
+import dev.oldwinter.lingerx.core.canViewRoomStopControl
 import dev.oldwinter.lingerx.core.source
 import android.Manifest
 import android.content.ContextWrapper
@@ -136,6 +137,7 @@ import dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen
 import dev.oldwinter.lingerx.ui.screens.QuickTalkSheet
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
 import dev.oldwinter.lingerx.ui.screens.rememberRunStop
+import dev.oldwinter.lingerx.ui.screens.rememberRunStopControl
 import dev.oldwinter.lingerx.ui.screens.RoomInspectorScreen
 import dev.oldwinter.lingerx.ui.screens.RunWatchScreen
 import dev.oldwinter.lingerx.ui.screens.SearchScreen
@@ -1470,9 +1472,18 @@ private fun RenderRoomChatDestination(
                 ChatRoutineEditor(state, room, viewModel, source.id) { routineSource = null }
             }
         }
+        val stopControl = if (state.canViewRoomStopControl(roomId)) rememberRunStopControl(detail, state, viewModel) else null
         RoomChatScreen(
             detail = detail,
-            onStopRun = if (writable) rememberRunStop(detail, state, viewModel) else null,
+            onStopRun = stopControl?.takeIf { it.enabled }?.let { ctrl ->
+                when (ctrl.phase) {
+                    dev.oldwinter.lingerx.core.RunStopPhase.STOPPING,
+                    dev.oldwinter.lingerx.core.RunStopPhase.STOPPED -> null
+                    dev.oldwinter.lingerx.core.RunStopPhase.RETRY_REQUIRED -> ctrl.onRetryStop
+                    dev.oldwinter.lingerx.core.RunStopPhase.IDLE -> ctrl.onRequestStop
+                }
+            },
+            stopControl = stopControl,
             header = { options -> BotChatHeader(state, viewModel, detail, showBackButton, options) },
             onDraftRoutine = if (writable && state.nativeCoreActive) {
                 { routineSource = it }

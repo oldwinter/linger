@@ -23,6 +23,8 @@ import {
   type VoiceHostPlatform,
   VoiceModelEngineMetadataStrip,
 } from "@/features/local-models/multi-angle/voice-models-enhanced";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { SaveDiagnosticsButton } from "@/features/settings/save-diagnostics-button";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -129,6 +131,7 @@ export function VoiceLocalModelsSection({
   tenantId,
 }: VoiceLocalModelsSectionProps) {
   const t = useT();
+  const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
 
@@ -703,7 +706,10 @@ export function VoiceLocalModelsSection({
         />
       ) : null}
 
-      {view?.available && runtime && !isOffline ? (
+      {layoutPolicy.showVoiceDiagnostics &&
+      view?.available &&
+      runtime &&
+      !isOffline ? (
         <VoiceRuntimeTelemetryBar runtime={runtime} />
       ) : null}
 
@@ -751,6 +757,7 @@ export function VoiceLocalModelsSection({
               onUse={() => handleUse(model)}
               pendingAction={pendingAction}
               rowKey={voiceModelRowKey(computerId, model.id)}
+              showDiagnostics={layoutPolicy.showVoiceDiagnostics}
             />
           );
         })}
@@ -811,6 +818,7 @@ function SpeechModelRow({
   onUse,
   pendingAction,
   rowKey,
+  showDiagnostics = true,
 }: {
   canAct: boolean;
   downloadHint?: VoiceDownloadHint;
@@ -826,6 +834,7 @@ function SpeechModelRow({
   onUse: () => void;
   pendingAction?: TeamHubLocalSpeechActionRequest["action"] | "use";
   rowKey: string;
+  showDiagnostics?: boolean;
 }) {
   const t = useT();
   const { download } = useSteadyModelDownload(
@@ -963,16 +972,18 @@ function SpeechModelRow({
         !isLoadFailed
       }
       specs={
-        <>
-          <VoiceModelEngineMetadataStrip
-            hint={downloadHint?.message}
-            onRecheck={downloadHint?.onRecheck}
-            hintId={hintId}
-            host={host}
-            modelId={model.id}
-          />
-          <SpeechModelSpecStrip model={model} />
-        </>
+        showDiagnostics ? (
+          <>
+            <VoiceModelEngineMetadataStrip
+              hint={downloadHint?.message}
+              onRecheck={downloadHint?.onRecheck}
+              hintId={hintId}
+              host={host}
+              modelId={model.id}
+            />
+            <SpeechModelSpecStrip model={model} />
+          </>
+        ) : undefined
       }
     />
   );

@@ -248,6 +248,7 @@ fun RoomChatScreen(
     desktopModelUnavailableOverride: Boolean? = null,
     header: (@Composable (options: () -> Unit) -> Unit)? = null,
     onStopRun: (() -> Unit)? = null,
+    stopControl: dev.oldwinter.lingerx.ui.components.RoomStopControlState? = null,
 ) {
     val modes = LocalModes.current
     val simple = modes?.session?.simple == true
@@ -883,6 +884,7 @@ fun RoomChatScreen(
                 }
                 DesktopMinimalComposer(
                     onStop = onStopRun,
+                    stopControl = stopControl,
                     draft = draft,
                     canSend = canSendNow,
                     returnKeySends = returnKeySends,

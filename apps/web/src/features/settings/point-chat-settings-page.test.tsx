@@ -338,6 +338,11 @@ describe("PointChatSettingsPage (/settings/point-chat)", () => {
 
     // Add custom sensitive app exclusion, block duplicates, then remove it
     const exclInput = screen.getByTestId("point-chat-exclusion-input");
+    const exclusionPolicy = screen.getByRole("combobox", {
+      name: "Exclusion policy",
+    });
+    expect(exclusionPolicy).toHaveAttribute("aria-label", "Exclusion policy");
+
     fireEvent.change(exclInput, { target: { value: "com.bank.secure" } });
     fireEvent.click(screen.getByTestId("point-chat-exclusion-add"));
     await waitFor(() =>
@@ -353,6 +358,14 @@ describe("PointChatSettingsPage (/settings/point-chat)", () => {
       ),
     );
     expect(await screen.findByText("com.bank.secure")).toBeVisible();
+
+    fireEvent.click(exclusionPolicy);
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Block all capture" }),
+    );
+    expect(
+      screen.getByRole("combobox", { name: "Exclusion policy" }),
+    ).toHaveAttribute("aria-label", "Exclusion policy");
 
     // Duplicate entry rejected cleanly
     fireEvent.change(exclInput, { target: { value: "com.bank.secure" } });

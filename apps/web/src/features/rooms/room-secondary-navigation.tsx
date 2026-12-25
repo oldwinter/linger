@@ -2107,6 +2107,8 @@ export function RoomSecondaryNavigation({
                     onMoveToSection: (targetSectionId) =>
                       handleMoveToSection(room, targetSectionId),
                     onMoveUp: () => shiftRow("up"),
+                    showCustomSectionMoves:
+                      layoutPolicy.showSecondarySidebarCrewControls,
                   };
                   const rowDragProps = section
                     ? {

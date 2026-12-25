@@ -28,6 +28,7 @@ import {
   OPEN_KITCHEN_IPC,
   type DesktopOpenKitchenApi,
 } from "./open-kitchen-api.js";
+import { WATCH_PIP_IPC, type DesktopWatchPipApi } from "./watch-pip-api.js";
 import {
   RESOURCE_MANAGER_IPC,
   type DesktopResourcesApi,
@@ -51,6 +52,7 @@ import {
 import { type DesktopGatewayModeApi } from "./gateway-mode-api.js";
 export type * from "./local-vaults-api.js";
 export type * from "./open-kitchen-api.js";
+export type * from "./watch-pip-api.js";
 export type * from "./resource-manager-api.js";
 export type * from "./assistant-workspaces-api.js";
 export type * from "./storage-manager-api.js";
@@ -1126,6 +1128,7 @@ export interface LingerDesktopApi {
   readonly atlasVideos?: DesktopAtlasVideosApi;
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
   readonly openKitchen?: DesktopOpenKitchenApi;
+  readonly watchPip?: DesktopWatchPipApi;
   readonly resources?: DesktopResourcesApi;
   readonly storageManager?: DesktopStorageManagerApi;
   readonly assistantWorkspaces?: DesktopAssistantWorkspacesApi;
@@ -1570,6 +1573,7 @@ export const IPC = {
   deepLinkConsumePending: "deep-link.consume-pending",
   deepLinkEvent: "deep-link.event",
   ...OPEN_KITCHEN_IPC,
+  ...WATCH_PIP_IPC,
   credentialVaultStatus: "credential-vault.status",
   credentialVaultList: "credential-vault.list",
   credentialVaultSave: "credential-vault.save",

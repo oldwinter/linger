@@ -202,7 +202,7 @@ describe("desktop macOS traffic-light clearance", () => {
     ).toBe(false);
   });
 
-  it("reserves desktop traffic-light, caption, and drag regions for SimpleSettingsReturnBar, ActionCenterDrawer, Login, Route Error, and Wrapped", () => {
+  it("reserves desktop traffic-light, caption, and drag regions for ActionCenterDrawer, Login, Route Error, and Wrapped", () => {
     const actionCenterDesktop = matchingRules(
       ":root[data-desktop-shell] .action-center-backdrop",
     );
@@ -212,9 +212,6 @@ describe("desktop macOS traffic-light clearance", () => {
       ),
     ).toBe(true);
 
-    expect(appStyles).toMatch(
-      /\.olx-settings-return-bar[\s\S]*?-webkit-app-region:\s*drag;/u,
-    );
     expect(appStyles).toMatch(
       /\.route-error-mobile-header[\s\S]*?-webkit-app-region:\s*drag;/u,
     );

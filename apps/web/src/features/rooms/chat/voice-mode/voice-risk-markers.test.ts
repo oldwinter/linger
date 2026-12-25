@@ -177,6 +177,22 @@ const notActions: Record<string, string> = {
     "toggles the local World Radio station favorite heart in place; reversible UI preference",
   "/src/features/world-radio/world-radio-popover.tsx: worldRadio.favoriteRemove":
     "toggles the local World Radio station favorite heart in place; reversible UI preference",
+  "/src/features/look-around/agent-look-around-section.tsx: uxA11yW1.dismissSuggestionTarget":
+    "30-day blacklists a proactive Look Around suggestion (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/look-around/agent-look-around-section.tsx: agentLookAround.dismissButton":
+    "30-day blacklists a proactive Look Around suggestion (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/review-cards/profile-review-cards-page.tsx: profileReviewCards.hideCard":
+    "persists hiding the review card from the deck (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/settings/tools-lingerx/panels/tool-computer-use-panel.tsx: settingsToolsMenu.computerUsePermissionsAllSet":
+    "read-only status badge ('All permissions granted') inside the Computer Permissions navigation link; clicking only navigates",
+  "/src/features/skills/local-skills-panel.tsx: skills.hideExcerpt":
+    "folds the inline local skill manifest preview in place; it closes no dialog or panel",
+  "/src/features/teach-task/teach-task-draft-editor.tsx: teachTask.draftHidePreviewToggle":
+    "folds the inline Full Skill Document Markdown preview in place; it closes no dialog or panel",
+  "/src/features/webhooks/webhooks-management-section.tsx: uxA11yW1.hideDeliveriesTarget":
+    "folds the inline webhook deliveries log in place; it closes no dialog or panel",
+  "/src/features/webhooks/webhooks-management-section.tsx: webhooks.hideDeliveries":
+    "folds the inline webhook deliveries log in place; it closes no dialog or panel",
 };
 
 type Need = "confirm" | "never" | "close";

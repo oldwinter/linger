@@ -4,7 +4,7 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -53,6 +53,14 @@ interface AssistantWorkspacesBridgeLite {
     readonly ok: boolean;
     readonly message?: string;
   }>;
+}
+
+export const CHOOSE_WORKING_FOLDER_EVENT = "linger:choose-working-folder";
+
+let chooseWorkingFolderInFlight = false;
+
+export function hasDesktopWorkingFolderBridge(): boolean {
+  return Boolean(getWorkspacesBridge());
 }
 
 function getWorkspacesBridge(): AssistantWorkspacesBridgeLite | undefined {
@@ -165,7 +173,8 @@ function useAssistantWorkingFolder({
   }
 
   async function changeFolder() {
-    if (!api || !trimmedAgentId || busy) return;
+    if (!api || !trimmedAgentId || busy || chooseWorkingFolderInFlight) return;
+    chooseWorkingFolderInFlight = true;
     setBusy(true);
     try {
       const res = await api.pickAndSetAssistantOverride({
@@ -192,6 +201,7 @@ function useAssistantWorkingFolder({
         tone: "danger",
       });
     } finally {
+      chooseWorkingFolderInFlight = false;
       setBusy(false);
     }
   }
@@ -258,6 +268,23 @@ export function EverydayWorkingFolderHeaderPill({
     displayName,
     tenantId,
   });
+  const changeFolderRef = useRef(folder.changeFolder);
+  useEffect(() => {
+    changeFolderRef.current = folder.changeFolder;
+  }, [folder.changeFolder]);
+
+  useEffect(() => {
+    if (!folder.available || typeof window === "undefined") return;
+    const onChoose = (event: Event) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      void changeFolderRef.current();
+    };
+    window.addEventListener(CHOOSE_WORKING_FOLDER_EVENT, onChoose);
+    return () => {
+      window.removeEventListener(CHOOSE_WORKING_FOLDER_EVENT, onChoose);
+    };
+  }, [folder.available]);
 
   if (!folder.available || !folder.friendlyPath) return null;
 
@@ -345,6 +372,23 @@ export function EverydayWorkingFolderInfoCard({
     displayName,
     tenantId,
   });
+  const changeFolderRef = useRef(folder.changeFolder);
+  useEffect(() => {
+    changeFolderRef.current = folder.changeFolder;
+  }, [folder.changeFolder]);
+
+  useEffect(() => {
+    if (!folder.available || typeof window === "undefined") return;
+    const onChoose = (event: Event) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      void changeFolderRef.current();
+    };
+    window.addEventListener(CHOOSE_WORKING_FOLDER_EVENT, onChoose);
+    return () => {
+      window.removeEventListener(CHOOSE_WORKING_FOLDER_EVENT, onChoose);
+    };
+  }, [folder.available]);
 
   if (!folder.available || !folder.friendlyPath) return null;
 

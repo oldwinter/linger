@@ -189,6 +189,12 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
   const browserEnvId = asString(obj.browser_env_id);
   const browserEnvName = asString(obj.browser_env_name);
   const browserEnvColor = asString(obj.browser_env_color);
+  const envColor = asString(obj.env_color);
+  const envLabel = asString(obj.env_label);
+  const vaultFillActive =
+    typeof obj.vault_fill_active === "boolean"
+      ? obj.vault_fill_active
+      : undefined;
 
   return {
     sessionId,
@@ -217,6 +223,9 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
     updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
     ...(errorMessage ? { errorMessage } : {}),
     ...(takeoverCount !== undefined ? { takeoverCount } : {}),
+    ...(envColor ? { envColor } : {}),
+    ...(envLabel ? { envLabel } : {}),
+    ...(vaultFillActive !== undefined ? { vaultFillActive } : {}),
   };
 }
 
@@ -554,6 +563,9 @@ export class OpenKitchenBridge {
   #sseRequest: http.ClientRequest | undefined;
   #sseReconnectTimer: ReturnType<typeof setTimeout> | undefined;
   #sseDeliver: ((snapshot: OpenKitchenSnapshot) => boolean) | undefined;
+  readonly #snapshotListeners = new Set<
+    (snapshot: OpenKitchenSnapshot) => void
+  >();
   #sseActive = false;
   #sseAttempt = 0;
   #sseBlockSeq = 0;
@@ -670,10 +682,20 @@ export class OpenKitchenBridge {
     return true;
   }
 
+  #notifySnapshotListeners(snapshot: OpenKitchenSnapshot): void {
+    for (const listener of this.#snapshotListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Isolate listener failures so other subscribers keep receiving updates.
+      }
+    }
+  }
+
   #emitDisconnectedSnapshot(): void {
     this.#connectionEpoch += 1;
     this.#appliedVersion += 1;
-    if (!this.#sseActive || !this.#sseDeliver) return;
+    if (!this.#sseActive) return;
     const enrichment = this.#syncEnrichment();
     const disconnectedSnapshot: OpenKitchenSnapshot = {
       available: false,
@@ -686,7 +708,8 @@ export class OpenKitchenBridge {
       updatedAt: new Date().toISOString(),
     };
     this.#lastSnapshot = disconnectedSnapshot;
-    this.#sseDeliver(disconnectedSnapshot);
+    this.#sseDeliver?.(disconnectedSnapshot);
+    this.#notifySnapshotListeners(disconnectedSnapshot);
   }
 
   async getState(options?: {
@@ -1228,20 +1251,53 @@ export class OpenKitchenBridge {
   }
 
   /**
+   * Registers an in-process listener (such as WatchPipModule) alongside any
+   * renderer SSE subscriber. Keeps the daemon SSE stream ref-counted so
+   * closing one viewer never tears down another active viewer's updates.
+   */
+  addSnapshotListener(
+    listener: (snapshot: OpenKitchenSnapshot) => void,
+  ): () => void {
+    this.#snapshotListeners.add(listener);
+    if (this.#lastSnapshot) {
+      try {
+        listener(this.#lastSnapshot);
+      } catch {
+        // Best-effort initial replay.
+      }
+    }
+    this.#ensureEventStreamRunning();
+    return () => {
+      this.#snapshotListeners.delete(listener);
+      this.#teardownEventStreamIfIdle();
+    };
+  }
+
+  /**
    * Starts streaming SSE events from the Local Daemon control socket into the
    * renderer while at least one viewer is subscribed.
    */
   startEventStream(deliver: (snapshot: OpenKitchenSnapshot) => boolean): void {
     this.#sseDeliver = deliver;
+    this.#ensureEventStreamRunning();
+  }
+
+  stopEventStream(): void {
+    this.#sseDeliver = undefined;
+    this.#teardownEventStreamIfIdle();
+  }
+
+  #ensureEventStreamRunning(): void {
     if (this.#sseActive) return;
+    if (!this.#sseDeliver && this.#snapshotListeners.size === 0) return;
     this.#sseActive = true;
     this.#sseAttempt = 0;
     this.#connectSSE();
   }
 
-  stopEventStream(): void {
+  #teardownEventStreamIfIdle(): void {
+    if (this.#sseDeliver || this.#snapshotListeners.size > 0) return;
     this.#sseActive = false;
-    this.#sseDeliver = undefined;
     this.#sseBlockSeq += 1;
     this.#sseDeliveredSeq = this.#sseBlockSeq;
     if (this.#sseReconnectTimer) {
@@ -1336,7 +1392,11 @@ export class OpenKitchenBridge {
     } catch {
       return;
     }
-    if (!this.#sseActive || !this.#sseDeliver) return;
+    if (
+      !this.#sseActive ||
+      (!this.#sseDeliver && this.#snapshotListeners.size === 0)
+    )
+      return;
     const seq = ++this.#sseBlockSeq;
     const parsedObj = asRecord(parsed);
     // Any snapshot carrying human_takeover (all live daemon snapshots) is
@@ -1356,11 +1416,16 @@ export class OpenKitchenBridge {
       ) {
         return;
       }
-      this.#sseDeliver(snapshot);
+      this.#sseDeliver?.(snapshot);
+      this.#notifySnapshotListeners(snapshot);
       return;
     }
     void this.#enrichment().then((enrichment) => {
-      if (!this.#sseActive || !this.#sseDeliver) return;
+      if (
+        !this.#sseActive ||
+        (!this.#sseDeliver && this.#snapshotListeners.size === 0)
+      )
+        return;
       if (seq < this.#sseDeliveredSeq) return;
       this.#sseDeliveredSeq = seq;
       const snapshot = normalizeOpenKitchenSnapshot(parsed, enrichment);
@@ -1372,7 +1437,8 @@ export class OpenKitchenBridge {
       ) {
         return;
       }
-      this.#sseDeliver(snapshot);
+      this.#sseDeliver?.(snapshot);
+      this.#notifySnapshotListeners(snapshot);
     });
   }
 

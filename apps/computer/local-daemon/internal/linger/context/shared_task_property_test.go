@@ -382,7 +382,11 @@ func TestPropertySharedTaskSiblingIsolationAndReuseRefresh4f3bcfebe(t *testing.T
 
 		// Cached Meta reuse via Ensure must synchronously refresh links via refreshSharedTaskOnReuse
 		// ONLY for bucket 0 (tenantA, coordA, roomA) and NEVER link tasks from other buckets.
-		store.ForgetAgent(tenantA, coordA)
+		// Stop only the Meta discovery loop (not ForgetAgent, which also evicts coordA's active alter_ego siblings).
+		stopMetaLoop := func() {
+			store.stopMetaDiscovery(func(k string, _ SharedTaskScope) bool { return k == metaKey })
+		}
+		stopMetaLoop()
 		reusedMeta, ensureErr := store.Ensure(context.Background(), metaReq, ContentSource{ContentURL: content.url()})
 		if ensureErr != nil {
 			rt.Fatalf("cached Meta Ensure: %v", ensureErr)
@@ -401,6 +405,6 @@ func TestPropertySharedTaskSiblingIsolationAndReuseRefresh4f3bcfebe(t *testing.T
 				rt.Fatalf("Meta leaked task %s from %s (statErr=%v)", taskID, b.label, statErr)
 			}
 		}
-		store.ForgetAgent(tenantA, coordA)
+		stopMetaLoop()
 	})
 }

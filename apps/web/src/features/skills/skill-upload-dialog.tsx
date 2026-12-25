@@ -245,6 +245,7 @@ export function SkillUploadDialog({
       footer={
         <div className="flex items-center justify-end gap-2">
           <Button
+            data-voice-close=""
             disabled={submitMutation.isPending}
             onClick={onClose}
             tone="secondary"
@@ -253,6 +254,7 @@ export function SkillUploadDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={submitMutation.isPending}
             onClick={() => {
               setValidationError(null);

@@ -1,0 +1,21 @@
+{
+  "watchPipWeb": {
+    "alwaysOnTopDescription": "在其他应用上方持续可见；关闭后仅在 LingerX 主窗前方显示。",
+    "alwaysOnTopLabel": "始终置顶于其他应用上方",
+    "autoShowDescription": "当 LingerX 切到后台时自动浮现观战小窗，不抢占当前输入焦点。",
+    "autoShowLabel": "助手操作浏览器时自动弹出小窗",
+    "contentProtectionDescription": "避免屏幕共享、会议投屏或录屏意外录进悬浮观战小窗。",
+    "contentProtectionLabel": "防录屏/防共享隐私保护",
+    "hideInFullscreenDescription": "你在其他应用中进入全屏时自动隐藏小窗。",
+    "hideInFullscreenLabel": "其他应用全屏时自动隐藏",
+    "minimizeToPipAria": "最小化为桌面悬浮观战小窗",
+    "minimizeToPipButton": "最小化到悬浮小窗",
+    "popOutAria": "打开桌面悬浮观战小窗",
+    "popOutButton": "悬浮观战",
+    "resetPositionButton": "重置小窗位置",
+    "resetPositionDone": "小窗位置已重置",
+    "saveFailed": "悬浮小窗设置更新失败，请重试。",
+    "settingsHeading": "桌面悬浮观战小窗",
+    "settingsSubtitle": "切到其他应用时也能实时看到助手的浏览进度；登录与验证码页面会自动磨砂遮蔽保护隐私。"
+  }
+}

@@ -3,7 +3,6 @@ package state
 import (
 	"context"
 	"errors"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -231,7 +230,10 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	var backendHelpers []helpers.Helper
 	var backendHelpersLoaded bool
 	var roomActivityLoaded bool
+	var activityPreGetSeq uint64
+	fetchedRunStatusRooms := make(map[string]bool)
 	failedRunStatusRooms := make(map[string]bool)
+	roomPreGetSeq := make(map[string]uint64)
 	s.mu.RLock()
 	pinnedStartGen := s.pinnedWidgetsMutGen
 	helperBackend := s.helperBackend
@@ -292,6 +294,9 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			}
 		})
 		runBounded(func() {
+			s.mu.RLock()
+			activityPreGetSeq = s.nextRunMutationSeq
+			s.mu.RUnlock()
 			if act, aErr := client.GetRoomActivity(ctx, tenantID); aErr == nil {
 				roomActivityLoaded = true
 				runningTasks = NormalizeRunningTasks(act.RunningTasks)
@@ -321,9 +326,16 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 				}
 				runsByID := make(map[string]api.RoomRunStatus)
 				for _, rid := range roomsToFetch {
+					s.mu.RLock()
+					roomPreGetSeq[rid] = s.nextRunMutationSeq
+					s.mu.RUnlock()
 					if runs, rsErr := client.ListRoomRunStatuses(ctx, rid); rsErr == nil {
+						fetchedRunStatusRooms[rid] = true
 						for _, r := range runs {
 							if r.RunID != "" {
+								if r.RoomID == "" {
+									r.RoomID = rid
+								}
 								runsByID[r.RunID] = r
 							}
 						}
@@ -503,32 +515,20 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	if !roomsLoaded && tenantID == s.tenantID {
 		rooms = append([]api.RoomListItem(nil), s.rooms...)
 	}
+	sameTenant := tenantID == s.tenantID
 	s.preserveUnloadedHelperSlicesLocked(tenantID, agentsLoaded, workItemsLoaded, &agents, &allAgents, &workItems)
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
 	// Clone slices so post-unlock cache upserts cannot race with store mutations.
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
 	if roomActivityLoaded {
-		if len(failedRunStatusRooms) > 0 && tenantID == s.tenantID {
-			seenRunIDs := make(map[string]bool, len(activeRuns))
-			for _, r := range activeRuns {
-				seenRunIDs[r.RunID] = true
-			}
-			for _, prev := range s.activeRuns {
-				if failedRunStatusRooms[prev.RoomID] && !seenRunIDs[prev.RunID] {
-					activeRuns = append(activeRuns, prev)
-					seenRunIDs[prev.RunID] = true
-				}
-			}
-		}
-		sort.Slice(activeRuns, func(i, j int) bool {
-			return activeRuns[i].UpdatedAt.After(activeRuns[j].UpdatedAt)
-		})
-		s.activeRuns = activeRuns
+		s.mergeHostRefreshRunsLocked(activeRuns, failedRunStatusRooms, roomPreGetSeq, activityPreGetSeq, sameTenant)
 		s.runningTasks = runningTasks
 		s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
-	} else if tenantID != s.tenantID {
+	} else if !sameTenant {
 		s.activeRuns = nil
+		s.pruneCancelAttemptSeqLocked()
+		s.pruneRunMutationSeqLocked()
 		s.runningTasks = nil
 		s.runningTasksByRoom = nil
 	}
@@ -569,7 +569,11 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.modelSource = modelSource
 	s.workingRoomIDs = make(map[string]bool)
 	for rid := range runningRoomSet {
-		s.workingRoomIDs[rid] = true
+		// Only fall back to the coarser room-activity flag when run-level statuses
+		// were not successfully fetched and merged for that room.
+		if !fetchedRunStatusRooms[rid] {
+			s.workingRoomIDs[rid] = true
+		}
 	}
 	for _, run := range s.activeRuns {
 		if run.Status == "active" && !run.Replied {

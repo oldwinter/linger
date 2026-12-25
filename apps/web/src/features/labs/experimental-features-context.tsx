@@ -1,5 +1,6 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 
+import { resolveLayoutPolicyFromContext } from "../rooms/interface-mode/layout-policy";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 
 import {
@@ -71,10 +72,16 @@ function useResolvedStore(): ExperimentalFeaturesContextValue {
 export function useExperimentalFeature(id: ExperimentalFeatureId): boolean {
   const store = useResolvedStore();
   const mode = useInterfaceMode();
+  const policy = resolveLayoutPolicyFromContext(mode);
   const rawEnabled = store.enabledMap[id] === true;
   if (!rawEnabled) return false;
   const def = getExperimentalFeatureDefinition(id);
-  if (mode?.simple && !def.allowInSimpleMode) return false;
+  if (
+    policy.layoutKind === "everyday" &&
+    !(policy.allowEverydayLabsEntries && def.allowInSimpleMode)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -85,7 +92,9 @@ export function useExperimentalFeature(id: ExperimentalFeatureId): boolean {
 export function useExperimentalFeaturesControl() {
   const store = useResolvedStore();
   const mode = useInterfaceMode();
-  const isSimpleMode = Boolean(mode?.simple);
+  const policy = resolveLayoutPolicyFromContext(mode);
+  const isSimpleMode = policy.layoutKind === "everyday";
+  const allowEverydayLabs = policy.allowEverydayLabsEntries;
 
   const enabledCount = useMemo(
     () =>
@@ -106,21 +115,21 @@ export function useExperimentalFeaturesControl() {
       isEffectiveEnabled: (id: ExperimentalFeatureId) => {
         if (!store.enabledMap[id]) return false;
         const def = getExperimentalFeatureDefinition(id);
-        return !(isSimpleMode && !def.allowInSimpleMode);
+        return !(isSimpleMode && !(allowEverydayLabs && def.allowInSimpleMode));
       },
       isJumpPlaceVisible: (placeId: string) => {
         const featureId = experimentalFeatureForJumpPlace(placeId);
         if (!featureId) return true;
         if (!store.enabledMap[featureId]) return false;
         const def = getExperimentalFeatureDefinition(featureId);
-        return !(isSimpleMode && !def.allowInSimpleMode);
+        return !(isSimpleMode && !(allowEverydayLabs && def.allowInSimpleMode));
       },
       isNavItemVisible: (navItemId: ExperimentalNavItemId) => {
         const featureId = experimentalFeatureForNavItem(navItemId);
         if (!featureId) return true;
         if (!store.enabledMap[featureId]) return false;
         const def = getExperimentalFeatureDefinition(featureId);
-        return !(isSimpleMode && !def.allowInSimpleMode);
+        return !(isSimpleMode && !(allowEverydayLabs && def.allowInSimpleMode));
       },
       isRawEnabled: (id: ExperimentalFeatureId) =>
         store.enabledMap[id] === true,
@@ -129,6 +138,6 @@ export function useExperimentalFeaturesControl() {
       setEnabled: store.setEnabled,
       storageFallback: store.storageFallback,
     }),
-    [enabledCount, isSimpleMode, store],
+    [allowEverydayLabs, enabledCount, isSimpleMode, store],
   );
 }

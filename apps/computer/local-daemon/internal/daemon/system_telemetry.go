@@ -13,6 +13,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -149,6 +150,7 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 	case "model.responded":
 		var frame struct {
 			Model             string `json:"model"`
+			Engine            string `json:"engine"`
 			StartedAtUnixMs   int64  `json:"started_at_unix_ms"`
 			FirstItemAtUnixMs int64  `json:"first_item_at_unix_ms"`
 			RespondedAtUnixMs int64  `json:"responded_at_unix_ms"`
@@ -181,20 +183,23 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 		promptTokens := max(frame.Usage.Input, 0) + max(frame.Usage.CacheRead, 0) + max(frame.Usage.CacheWrite, 0)
 		outTokens := max(frame.Usage.Output, 0)
 		contextWindow := d.resolveTelemetryContextWindow(command.RuntimeType, modelID)
-		d.telemetryTracker.RecordModelResponse(
-			command.OperationID,
-			telemetryClientLabel(command.RuntimeType),
-			modelID,
-			modelID,
-			startedAt,
-			firstAt,
-			completedAt,
-			promptTokens,
-			max(frame.Usage.CacheRead, 0),
-			outTokens,
-			0,
-			contextWindow,
-		)
+		rollupEngine := d.resolveTelemetryRollupEngine(command.RuntimeType, modelID, frame.Engine)
+		d.telemetryTracker.RecordModelResponseDetail(telemetry.ModelResponseRecord{
+			ID:                  command.OperationID,
+			Client:              telemetryClientLabel(command.RuntimeType),
+			ModelID:             modelID,
+			ModelName:           modelID,
+			Engine:              rollupEngine,
+			StartedAt:           startedAt,
+			FirstItemAt:         firstAt,
+			CompletedAt:         completedAt,
+			PromptTokens:        promptTokens,
+			CachedTokens:        max(frame.Usage.CacheRead, 0),
+			OutputTokens:        outTokens,
+			ContextPromptTokens: promptTokens,
+			ContextOutputTokens: outTokens,
+			ContextWindow:       contextWindow,
+		})
 		d.activeMu.Lock()
 		if active := d.activeOperations[command.OperationID]; active != nil {
 			active.telemetryModelResponses++
@@ -285,22 +290,21 @@ func (d *Daemon) recordOperationTerminalTelemetry(
 				modelID = nonEmptyString(spec.Model, command.RuntimeType)
 			}
 			contextWindow := d.resolveTelemetryContextWindow(command.RuntimeType, modelID)
-			d.telemetryTracker.RecordModelResponseWithContextUsage(
-				reqID,
-				clientLabel,
-				modelID,
-				modelID,
-				startedAt,
-				time.Time{},
-				completedAt,
-				inputTokens,
-				cached,
-				out,
-				ctxPrompt,
-				ctxOut,
-				0,
-				contextWindow,
-			)
+			d.telemetryTracker.RecordModelResponseDetail(telemetry.ModelResponseRecord{
+				ID:                  reqID,
+				Client:              clientLabel,
+				ModelID:             modelID,
+				ModelName:           modelID,
+				Engine:              d.resolveTelemetryRollupEngine(command.RuntimeType, modelID, ""),
+				StartedAt:           startedAt,
+				CompletedAt:         completedAt,
+				PromptTokens:        inputTokens,
+				CachedTokens:        cached,
+				OutputTokens:        out,
+				ContextPromptTokens: ctxPrompt,
+				ContextOutputTokens: ctxOut,
+				ContextWindow:       contextWindow,
+			})
 		}
 	} else if observedResponses > 0 && totalResultTokens > observedTokens {
 		remainder := uint64(totalResultTokens - observedTokens)
@@ -383,6 +387,19 @@ func (d *Daemon) resolveTelemetryContextWindow(runtimeType, modelID string) uint
 		return 0
 	}
 	return 0
+}
+
+func (d *Daemon) resolveTelemetryRollupEngine(runtimeType, modelID, explicitEngine string) string {
+	if localEngine := telemetry.CanonicalConcreteEngine(d.resolveLocalPiEngine(runtimeType, modelID)); localEngine != "" {
+		return localEngine
+	}
+	if eng := telemetry.ResolveExplicitRollupEngine(modelID, explicitEngine); eng != "" {
+		return eng
+	}
+	if rt := telemetry.CanonicalConcreteEngine(runtimeType); rt != "" {
+		return rt
+	}
+	return ""
 }
 
 func telemetryClientLabel(runtimeType string) string {

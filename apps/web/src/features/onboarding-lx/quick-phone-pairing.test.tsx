@@ -404,7 +404,7 @@ describe("Unified single-QR phone pairing overlay", () => {
     });
   });
 
-  it("opens from Cmd+K ModeCommands, Tray pair_phone event, and Simple Settings quick button, calling stop on close", async () => {
+  it("opens from Cmd+K ModeCommands and Tray pair_phone event, calling stop on close, while Everyday Settings routes to Phone & Channels", async () => {
     const desktop = createDesktopMock();
     renderUnifiedShell({
       desktop,
@@ -435,9 +435,11 @@ describe("Unified single-QR phone pairing overlay", () => {
       ).toBeNull();
     });
 
-    // 3. Open from Simple Settings quick pair button
-    fireEvent.click(screen.getByTestId("simple-settings-quick-pair-phone"));
-    await screen.findByTestId("onboarding-lx-phone-pairing-modal");
+    // 3. Everyday Settings exposes the Phone & Channels nav item instead of the removed legacy top return bar
+    expect(screen.queryByTestId("simple-settings-return-bar")).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Phone & Channels" }),
+    ).toHaveAttribute("href", "/t/ten_1/settings/channels");
   });
 
   it("handles Relay confirmation approval in place on browser Web clients and checks off milestone #5", async () => {

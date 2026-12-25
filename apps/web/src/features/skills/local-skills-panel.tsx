@@ -728,6 +728,7 @@ export function LocalSkillsPanel({
               targetAgentName &&
               !importedBanner.boundToAgent ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={bindImportedMutation.isPending}
                   onClick={() => bindImportedMutation.mutate(importedBanner)}
                   size="compact"
@@ -951,6 +952,7 @@ export function LocalSkillsPanel({
                         <div className="flex shrink-0 items-center gap-1.5">
                           {isReady ? (
                             <Button
+                              data-voice-risk="never"
                               disabled={importMutation.isPending}
                               onClick={() =>
                                 handleImportClick({
@@ -979,7 +981,6 @@ export function LocalSkillsPanel({
                             <button
                               aria-expanded={isExpanded}
                               className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                              data-voice-close={isExpanded ? "true" : undefined}
                               onClick={() =>
                                 setExpandedKey(isExpanded ? null : rowKey)
                               }
