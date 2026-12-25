@@ -46,8 +46,8 @@ func (e *AntigravityModelFailureError) Error() string { return e.Message }
 // AntigravityModelRuntime describes the installed Antigravity runtime for
 // resident model sessions.
 type AntigravityModelRuntime struct {
-	FileWrapper           bool   `json:"-"`
-	FileAccount           string `json:"-"`
+	FileWrapper           bool                                `json:"-"`
+	FileLogin             localworkspace.AntigravityFileLogin `json:"-"`
 	Executable            string
 	Version               string
 	Model                 string
@@ -129,11 +129,17 @@ func antigravityModelSessionSignature(runtime AntigravityModelRuntime, call Anti
 		runtime.Model,
 		runtime.Dir,
 		runtime.AuthFingerprint,
-		runtime.FileAccount,
+		runtime.FileLogin.AccountKeyHash,
 		localworkspace.EnvLookup(runtime.Environment, "GEMINI_API_KEY"),
 		localworkspace.EnvLookup(runtime.Environment, "GOOGLE_API_KEY"),
 		call.Instructions,
 		antigravityPrintEffort(call.Effort),
+	}
+	if runtime.FileLogin.Wrapper {
+		parts = append(parts, "probed-wrapper")
+	}
+	if runtime.FileLogin.Independent {
+		parts = append(parts, "independent")
 	}
 	if runtime.FileWrapper {
 		parts = append(parts, "file_store")
@@ -277,7 +283,7 @@ func startAntigravityModelSession(
 		_ = opTemp.Close()
 	}
 	homeBase := filepath.Join(sessionDir, "antigravity-home")
-	seed := antigravityBackgroundSeed(ctx, childEnv, runtime.FileWrapper, apiKeyFallback, runtime.FileAccount)
+	seed := antigravityBackgroundSeed(ctx, childEnv, runtime.FileWrapper, apiKeyFallback, runtime.FileLogin)
 	geminiDir, logFile, err := prepareAntigravityIsolatedDir(homeBase, childEnv, seed)
 	if err != nil {
 		cleanupEarly("")

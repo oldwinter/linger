@@ -32,6 +32,7 @@ type ProviderInstallation struct {
 	AccountIdentityKnown     bool                                            `json:"-"`
 	AntigravityLoginSource   localworkspace.AntigravityCredentialStorageMode `json:"-"`
 	AntigravityFileRetry     bool                                            `json:"-"`
+	AntigravityFileLogin     localworkspace.AntigravityFileLogin             `json:"-"`
 	ExecutableOverride       string
 	ExecutableOverrideSource string
 	Environment              map[string]string
@@ -441,6 +442,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		AccountIdentityKnown:     installation.AccountIdentityKnown,
 		AntigravityLoginSource:   installation.AntigravityLoginSource,
 		AntigravityFileRetry:     installation.AntigravityFileRetry,
+		AntigravityFileLogin:     installation.AntigravityFileLogin,
 		ExecutableOverride:       installation.ExecutableOverride,
 		ExecutableOverrideSource: installation.ExecutableOverrideSource,
 		WorkingDirectory:         workingDirectory,

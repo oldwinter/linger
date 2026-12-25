@@ -129,6 +129,8 @@ var ErrAntigravityLoginUnavailable = errors.New("Antigravity login could not be 
 // AntigravityRuntimeHomeOptions configures Antigravity Runtime home token
 // reconciliation behavior.
 type AntigravityRuntimeHomeOptions struct {
+	// IndependentWrapper supplies its own grant without a host seed.
+	IndependentWrapper bool
 	// PreserveLogin protects existing authorization during a store outage.
 	// A fresh home can only be seeded from the previously confirmed account.
 	PreserveLogin bool
@@ -260,8 +262,8 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	}
 
 	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
-	retain := false
-	if options.PreserveLogin {
+	retain := options.IndependentWrapper
+	if options.PreserveLogin || retain {
 		for _, name := range []string{antigravityOAuthTokenFile, antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthSessionFile} {
 			info, err := homeRoot.Lstat(filepath.Join(appDataRel, name))
 			if errors.Is(err, os.ErrNotExist) {
@@ -316,15 +318,28 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 		return nil
 	}
 
+	// Keep a wrapper's login as one unit. In particular, never attach a
+	// different host's unified session to a retained legacy token.
+	if !retain && options.AdoptedAccountKeyHash != "" {
+		retain, err = antigravityWrapperOwnsLogin(homeRoot, appDataRel, options.AdoptedAccountKeyHash)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if !retain {
-		if err := reconcileAntigravityToken(homeRoot, appDataRel, tokenSource, options.ExpectedAccountKeyHash, options.AdoptedAccountKeyHash, retireOnce); err != nil {
-			return nil, err
-		}
-		if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthTokenFile, unifiedTokenSource, options.UseHostKeychain, retireOnce); err != nil {
-			return nil, err
-		}
-		if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthSessionFile, unifiedSessionSource, options.UseHostKeychain, retireOnce); err != nil {
-			return nil, err
+		repair := antigravityTokenDriftedToDifferentAccount(homeRoot, filepath.Join(appDataRel, antigravityOAuthTokenFile), tokenSource, options.ExpectedAccountKeyHash) ||
+			antigravityTokenDriftedToDifferentAccount(homeRoot, filepath.Join(appDataRel, antigravityUnifiedOAuthTokenFile), unifiedTokenSource, options.ExpectedAccountKeyHash)
+		for _, file := range []struct {
+			name string
+			data []byte
+		}{
+			{antigravityOAuthTokenFile, tokenSource},
+			{antigravityUnifiedOAuthTokenFile, unifiedTokenSource},
+			{antigravityUnifiedOAuthSessionFile, unifiedSessionSource},
+		} {
+			if err := reconcileAntigravityLoginFile(homeRoot, appDataRel, file.name, file.data, options.UseHostKeychain || repair, retireOnce); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := reconcileAntigravitySettings(homeRoot, appDataRel, settingsSource, retireOnce); err != nil {
@@ -1265,62 +1280,17 @@ func antigravityAuthSourceDigest(source []byte) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
-func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []byte, expectedAccountKeyHash, adoptedAccountKeyHash string, retireOnce func() error) error {
-	tokenRel := filepath.Join(appDataRel, antigravityOAuthTokenFile)
-	markerRel := filepath.Join(appDataRel, antigravityAuthSourceFile)
-	sourceDigest := antigravityAuthSourceDigest(source)
-
-	var previousMarker string
-	if markerInfo, err := homeRoot.Lstat(markerRel); err == nil {
-		if markerInfo.Mode().IsRegular() && markerInfo.Size() <= 256 {
-			if data, readErr := homeRoot.ReadFile(markerRel); readErr == nil {
-				previousMarker = strings.TrimSpace(string(data))
-			}
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+func antigravityLoginMarker(dir, name string) string {
+	marker := antigravityAuthSourceFile
+	if name != antigravityOAuthTokenFile {
+		marker += "." + name
 	}
-
-	destInfo, destErr := homeRoot.Lstat(tokenRel)
-	destExists := false
-	if destErr == nil {
-		destExists = true
-	} else if !errors.Is(destErr, os.ErrNotExist) {
-		return destErr
-	}
-
-	// Discovery can confirm the wrapper's account even when it simply
-	// consumes the host grant. That does not give it ownership of the copy.
-	if destExists && destInfo.Mode().IsRegular() && destInfo.Size() > 0 &&
-		antigravityWrapperOwnsLogin(homeRoot, tokenRel, adoptedAccountKeyHash, previousMarker, sourceDigest) {
-		return nil
-	}
-
-	if source == nil {
-		return reconcileAbsentAntigravityLogin(homeRoot, tokenRel, markerRel, previousMarker, sourceDigest, destExists, retireOnce)
-	}
-
-	// Keep the isolated token untouched when the user source digest matches so
-	// native OAuth refreshes survive and parked residents stay warm, unless the
-	// isolated token drifted to an unexpected parseable account (for example
-	// leftover from a removed wrapper script).
-	if previousMarker == sourceDigest && destExists && destInfo.Mode().IsRegular() && (destInfo.Size() > 0 || len(source) == 0) {
-		if !antigravityTokenDriftedToDifferentAccount(homeRoot, tokenRel, source, expectedAccountKeyHash) {
-			return nil
-		}
-	}
-	if err := retireOnce(); err != nil {
-		return err
-	}
-	if err := replaceProjectionFile(homeRoot, tokenRel, source); err != nil {
-		return err
-	}
-	return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
+	return filepath.Join(dir, marker)
 }
 
-func reconcileAntigravityAuxAuthFile(homeRoot *os.Root, appDataRel, name string, source []byte, useHostKeychain bool, retireOnce func() error) error {
+func reconcileAntigravityLoginFile(homeRoot *os.Root, appDataRel, name string, source []byte, replace bool, retireOnce func() error) error {
 	fileRel := filepath.Join(appDataRel, name)
-	markerRel := filepath.Join(appDataRel, antigravityAuthSourceFile+"."+name)
+	markerRel := antigravityLoginMarker(appDataRel, name)
 	sourceDigest := antigravityAuthSourceDigest(source)
 	var previousMarker string
 	if markerInfo, err := homeRoot.Lstat(markerRel); err == nil {
@@ -1339,7 +1309,8 @@ func reconcileAntigravityAuxAuthFile(homeRoot *os.Root, appDataRel, name string,
 	}
 	// A child may have written a fallback login after an absent-source
 	// marker was recorded. Only file mode may preserve that refresh.
-	if !useHostKeychain && previousMarker == sourceDigest && destExists && destInfo.Mode().IsRegular() {
+	if !replace && previousMarker == sourceDigest && destExists && destInfo.Mode().IsRegular() &&
+		(name != antigravityOAuthTokenFile || source != nil && (destInfo.Size() > 0 || len(source) == 0)) {
 		return nil
 	}
 	if source == nil {
@@ -1373,25 +1344,24 @@ func reconcileAbsentAntigravityLogin(homeRoot *os.Root, fileRel, markerRel, prev
 	return nil
 }
 
-func antigravityWrapperOwnsLogin(homeRoot *os.Root, tokenRel, accountKeyHash, previousMarker, sourceDigest string) bool {
-	target := strings.TrimSpace(accountKeyHash)
-	if target == "" {
-		return false
+func antigravityWrapperOwnsLogin(homeRoot *os.Root, appDataRel, accountKeyHash string) (bool, error) {
+	for _, name := range []string{antigravityOAuthTokenFile, antigravityUnifiedOAuthTokenFile} {
+		data, err := readAntigravitySeedFileFromRoot(homeRoot, filepath.Join(appDataRel, name))
+		if err != nil {
+			return false, err
+		}
+		if data == nil {
+			continue
+		}
+		id, ok := antigravityFileIdentity(data, true)
+		if !ok || id.AccountKeyHash != accountKeyHash {
+			return false, nil
+		}
+		// An unchanged copy still follows its source, including on deletion.
+		marker, err := readAntigravitySeedFileFromRoot(homeRoot, antigravityLoginMarker(appDataRel, name))
+		return antigravityAuthSourceDigest(data) != strings.TrimSpace(string(marker)), err
 	}
-	destData, err := readAntigravitySeedFileFromRoot(homeRoot, tokenRel)
-	if err != nil || len(destData) == 0 {
-		return false
-	}
-	// Access-token refreshes keep the session digest. When the host grant
-	// changes, only preserve a different grant written by the wrapper.
-	if previousMarker != sourceDigest && previousMarker == antigravityAuthSourceDigest(destData) {
-		return false
-	}
-	destIdentity, ok := ParseAntigravityPublicIdentity(destData)
-	if !ok {
-		return false
-	}
-	return strings.TrimSpace(destIdentity.AccountKeyHash) == target
+	return false, nil
 }
 
 func antigravityTokenDriftedToDifferentAccount(homeRoot *os.Root, tokenRel string, source []byte, expectedAccountKeyHash string) bool {

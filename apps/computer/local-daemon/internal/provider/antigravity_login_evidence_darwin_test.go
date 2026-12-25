@@ -330,6 +330,31 @@ func TestAntigravityProjectedQuota(t *testing.T) {
 					t.Errorf("wrapper lost C limit after host switch, calls=%d", calls)
 				}
 				verify("c")
+				spec.ScopeID = "second"
+				if r := run("second"); !r.CooldownBlocked || r.AccountEmail != "c@example.com" || calls != 1 {
+					t.Errorf("lost C in new ScopeID, calls=%d", calls)
+				}
+				// A conflicting discovery must not inherit the same executable's adoption.
+				spec.ScopeID = "third"
+				project(src, "d")
+				did, ok := ws.ReadAntigravityLocalPublicIdentity(env)
+				if !ok {
+					t.Fatal("missing switched account")
+				}
+				spec.AccountEmail, spec.AccountKeyHash = did.Email, did.AccountKeyHash
+				if r := run("different"); r.CooldownBlocked || r.Status != "completed" || calls != 2 {
+					t.Error("conflicting discovery inherited C")
+				}
+				verify("d")
+				project(src, "a")
+				spec.AccountEmail, spec.AccountKeyHash = aid.Email, aid.AccountKeyHash
+				// A different executable must not inherit the wrapper's adoption.
+				spec.ExecutablePath = filepath.Join(bin, "other")
+				writeAntigravityTestFile(t, spec.ExecutablePath, "#!/bin/sh\nexit 1\n")
+				if r := run("other"); r.CooldownBlocked || r.Status != "completed" || calls != 3 {
+					t.Error("unrelated wrapper inherited C")
+				}
+				verify("a")
 			default:
 				expected := "a"
 				if tc.independent {

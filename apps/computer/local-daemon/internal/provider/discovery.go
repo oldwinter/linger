@@ -45,6 +45,7 @@ type RuntimeDiagnostic struct {
 	AccountIdentityKnown   bool                                            `json:"-"`
 	AntigravityLoginSource localworkspace.AntigravityCredentialStorageMode `json:"-"`
 	AntigravityFileRetry   bool                                            `json:"-"`
+	AntigravityFileLogin   localworkspace.AntigravityFileLogin             `json:"-"`
 	// AccountObservationCached marks a replayed or retained diagnostic that did
 	// not come from a fresh accepted probe in the current refresh cycle, so
 	// callers must not treat it as a fresh identity confirmation or conflict.

@@ -330,7 +330,7 @@ func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, profile Profil
 		}
 	}
 	if realRuntimeHome == "" {
-		seed := antigravityBackgroundSeed(context.Background(), profile.Env, profile.AntigravityFileWrapper, false, "")
+		seed := antigravityBackgroundSeed(context.Background(), profile.Env, profile.AntigravityFileWrapper, false, daemonws.AntigravityFileLogin{})
 		if err := daemonws.SeedAntigravityAppDataDirWithOptions(sweepAppData, profile.Env, *seed); err != nil {
 			return "", err
 		}

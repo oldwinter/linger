@@ -1087,6 +1087,7 @@ func run(args []string) (resultErr error) {
 				}
 				return provider.ModelInvokeRuntime{
 					AntigravityFileAccount: fileAccount,
+					AntigravityFileLogin:   installed.AntigravityFileLogin,
 					ExecutablePath:         installed.ExecutablePath, Environment: installed.Environment, Version: installed.Version,
 					AntigravityFileWrapper: installed.AntigravityLoginSource.UsesFileWrapper(installed.AntigravityFileRetry, installed.ExecutablePath, installed.ExecutableOverride),
 					DefaultModel:           installed.DefaultModel, Models: installed.Models,
@@ -2235,6 +2236,7 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 			AccountEmail: diagnostic.AccountEmail, AccountKeyHash: diagnostic.AccountKeyHash, AccountIdentityKnown: diagnostic.AccountIdentityKnown,
 			AntigravityLoginSource: diagnostic.AntigravityLoginSource,
 			AntigravityFileRetry:   diagnostic.AntigravityFileRetry,
+			AntigravityFileLogin:   diagnostic.AntigravityFileLogin,
 			ExecutableOverride:     diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
 			Environment: runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,

@@ -637,12 +637,12 @@ func (t *QuotaCooldownTracker) matchesAdoptionLineageLocked(target, baseScope, a
 func (t *QuotaCooldownTracker) resolveObservedIdentity(
 	runtime, baseScope, discoveryAccountKeyHash string,
 ) (accountKeyHash, accountEmail string, accountIdentityKnown, adopted bool, generation uint64) {
-	obs, adopted, generation := t.resolveObservedIdentityForExecutable(runtime, baseScope, "", discoveryAccountKeyHash)
+	obs, adopted, generation := t.resolveObservedIdentityForExecutable(runtime, baseScope, "", discoveryAccountKeyHash, false)
 	return obs.accountKeyHash, obs.accountEmail, obs.accountIdentityKnown, adopted, generation
 }
 
 func (t *QuotaCooldownTracker) resolveObservedIdentityForExecutable(
-	runtime, baseScope, executablePath, discoveryAccountKeyHash string,
+	runtime, baseScope, executablePath, discoveryAccountKeyHash string, fileWrapper bool,
 ) (observedAccountIdentity, bool, uint64) {
 	discHash := strings.TrimSpace(discoveryAccountKeyHash)
 	discovered := observedAccountIdentity{accountKeyHash: discHash}
@@ -655,9 +655,15 @@ func (t *QuotaCooldownTracker) resolveObservedIdentityForExecutable(
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	gen := t.generations[target]
-	if obs, ok := t.observedIdentities[target]; ok && obs.accountKeyHash != "" && obs.baseScope == scope {
+	if obs, ok := t.observedIdentities[target]; ok && obs.accountKeyHash != "" {
+		// A credential switch retains independent wrapper evidence, not the
+		// previous generation's authority to write. Require the same executable,
+		// home and matching discovery lineage even in a newly created Context.
+		oldHome, _, _ := strings.Cut(obs.baseScope, ":auth:")
+		home, _, _ := strings.Cut(scope, ":auth:")
+		independent := fileWrapper && obs.wrapper && obs.hasAdoptionLineage && execPath != "" && obs.executablePath == execPath && home == oldHome
 		sameExecutable := obs.executablePath == "" || execPath == "" || obs.executablePath == execPath
-		if sameExecutable && (!obs.hasAdoptionLineage || gen == obs.adoptedToGen) {
+		if independent || obs.baseScope == scope && sameExecutable && (!obs.hasAdoptionLineage || gen == obs.adoptedToGen) {
 			if discHash == obs.supersededDiscoveryHash || discHash == obs.accountKeyHash {
 				return obs, true, gen
 			}

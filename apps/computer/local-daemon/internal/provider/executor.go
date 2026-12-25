@@ -74,6 +74,7 @@ type OperationSpec struct {
 	AccountIdentityKnown                    bool                                            `json:"-"`
 	AntigravityLoginSource                  localworkspace.AntigravityCredentialStorageMode `json:"-"`
 	AntigravityFileRetry                    bool                                            `json:"-"`
+	AntigravityFileLogin                    localworkspace.AntigravityFileLogin             `json:"-"`
 	ExecutableOverride                      string
 	ExecutableOverrideSource                string
 	WorkingDirectory, CLIWorkspaceDirectory string
@@ -1122,9 +1123,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		// sending a turn on an unrecognized account.
 		var blocked *Execution
 		var loginErr error
-		if pinned.hostStoreUnknown && (pinned.preRunRuntimeHomeHash == "" ||
-			pinned.preRunRuntimeHomeHash != pinned.discoveryAccountKeyHash &&
-				(!pinned.fileWrapper || pinned.preRunRuntimeHomeHash != pinned.projectedAdoption)) {
+		if !pinned.acceptsProjectedLogin(spec) {
 			loginErr = localworkspace.ErrAntigravityLoginUnavailable
 		} else {
 			blocked = e.checkQuotaCooldown(spec, pinned)

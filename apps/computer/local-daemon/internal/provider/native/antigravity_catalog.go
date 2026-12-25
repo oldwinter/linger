@@ -47,6 +47,7 @@ type AntigravityProbe struct {
 	AccountIdentityInconclusive bool                                            `json:"-"`
 	AccountKeyHash              string                                          `json:"-"`
 	LoginSource                 localworkspace.AntigravityCredentialStorageMode `json:"-"`
+	FileLogin                   localworkspace.AntigravityFileLogin             `json:"-"`
 	FileRetry                   bool                                            `json:"-"`
 }
 
@@ -61,15 +62,18 @@ func PrepareAntigravityProtocolProbe(tempBase string) ([]string, func(), error) 
 	return args, release, err
 }
 
-func antigravityBackgroundSeed(ctx context.Context, env map[string]string, fileWrapper, apiKeyFallback bool, fileAccount string) *localworkspace.AntigravityRuntimeHomeOptions {
-	if apiKeyFallback {
+func antigravityBackgroundSeed(ctx context.Context, env map[string]string, fileWrapper, apiKeyFallback bool, login localworkspace.AntigravityFileLogin) *localworkspace.AntigravityRuntimeHomeOptions {
+	if apiKeyFallback || fileWrapper && login.Independent {
 		return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: true}
 	}
 	_, state, active := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
 	if localworkspace.AntigravityHostLoginSource(state, active) == "" {
-		return &localworkspace.AntigravityRuntimeHomeOptions{PreserveLogin: true, ExpectedAccountKeyHash: fileAccount}
+		if login.Wrapper && !fileWrapper {
+			login.AccountKeyHash = ""
+		}
+		return &localworkspace.AntigravityRuntimeHomeOptions{PreserveLogin: true, ExpectedAccountKeyHash: login.AccountKeyHash}
 	}
-	return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: active && !fileWrapper}
+	return &localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: login.UseKeychain(active, fileWrapper)}
 }
 
 func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seed *localworkspace.AntigravityRuntimeHomeOptions) (string, string, error) {
@@ -172,13 +176,24 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		return tryFile
 	}
 	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, source, preferFile)
-	if err == nil && tryFile && ctx.Err() == nil {
+	if tryFile {
+		if pending := errors.Join(err, ctx.Err()); pending != nil {
+			return result.pendingFileChallenge(pending)
+		}
 		// Only an explicit ACP authentication challenge warrants a second
 		// empty session in a fresh file-backed home. Never retry a prompt.
 		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, localworkspace.AntigravityStorageFileStore, nil)
 		result.FileRetry = result.LoginSource == localworkspace.AntigravityStorageAPIKey
 	}
 	return result, err
+}
+
+// Only the Keychain attempt was challenged. An unconfirmed process exit or
+// cancellation before the file attempt cannot establish a full sign-out.
+func (p AntigravityProbe) pendingFileChallenge(err error) (AntigravityProbe, error) {
+	p.AuthenticationRequired = false
+	p.AccountIdentityInconclusive = true
+	return p, err
 }
 
 func probeAntigravityLogin(ctx context.Context, inv Invocation, opts AntigravityProbeOptions, env map[string]string,
@@ -196,6 +211,10 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 		return result, wrapAntigravityProbePrepareError(err)
 	}
 	preRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
+	var seed localworkspace.AntigravityPublicIdentity
+	if opts.CustomWrapper && preRunTokenState.Exists {
+		seed, _ = localworkspace.ReadAntigravityPublicIdentityInAppDataDir(appDataDir)
+	}
 	result.Stage = "start"
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -322,6 +341,15 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			// A file-backed handshake without a readable account must not
 			// be backfilled from a different host login during discovery.
 			result.AccountIdentityKnown = lookupState == localworkspace.AntigravityIdentityAbsent
+		}
+		if result.LoginSource == localworkspace.AntigravityStorageFileStore {
+			login, _ := localworkspace.ReadAntigravityPublicIdentityInAppDataDir(appDataDir)
+			result.FileLogin = localworkspace.AntigravityFileLogin{
+				AccountKeyHash: login.AccountKeyHash,
+				Wrapper:        opts.CustomWrapper,
+				FollowsHost:    signal.CustomWrapper && !signal.KeychainRejected && !signal.TokenModified && !signal.KeyringUnavailableCreated,
+				Independent:    opts.CustomWrapper && signal.TokenModified && login.AccountKeyHash != "" && login.AccountKeyHash != seed.AccountKeyHash,
+			}
 		}
 		switch lookupState {
 		case localworkspace.AntigravityIdentityKnown:

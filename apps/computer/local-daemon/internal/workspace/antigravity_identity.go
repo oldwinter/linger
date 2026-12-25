@@ -28,6 +28,22 @@ const (
 	AntigravityIdentityInconclusive
 )
 
+// AntigravityFileLogin is local proof from a successful file-backed session.
+// The scope of an opaque grant is not evidence of a public account change.
+type AntigravityFileLogin struct {
+	// A forwarding script that only saw a file while Keychain was absent
+	// has not demonstrated that it requires the file when Keychain returns.
+	FollowsHost    bool   `json:"-"`
+	AccountKeyHash string `json:"-"`
+	Wrapper        bool   `json:"-"`
+	Independent    bool   `json:"-"`
+}
+
+// UseKeychain reports whether a fresh session should withhold host files.
+func (login AntigravityFileLogin) UseKeychain(active, wrapper bool) bool {
+	return active && (!wrapper || login.FollowsHost)
+}
+
 // AntigravityHostLoginSource distinguishes an unavailable store from an
 // active Keychain whose public account metadata is temporarily unavailable.
 func AntigravityHostLoginSource(state AntigravityIdentityLookupState, keychain bool) AntigravityCredentialStorageMode {

@@ -234,7 +234,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			prevResolvedPath = diagnostic.ExecutionPath
 			hasPrevResolvedPath = true
 		}
-		if diagnostic.Status == "ready" && !diagnostic.authProbeDegraded {
+		if diagnostic.Status == "ready" && !diagnostic.authProbeDegraded && !diagnostic.AccountIdentityInconclusive {
 			verifiedAt := startNow
 			if !diagnostic.CheckedAt.IsZero() && !diagnostic.CheckedAt.After(startNow) {
 				verifiedAt = diagnostic.CheckedAt
@@ -737,7 +737,7 @@ func isElevatedMemoryPressure(pressure string) bool {
 
 func antigravityResultConclusive(result DiscoveryResult) bool {
 	diagnostic := findRuntimeDiagnostic(result.Diagnostics, "antigravity")
-	if diagnostic == nil || diagnostic.authProbeFailed {
+	if diagnostic == nil || diagnostic.authProbeFailed || diagnostic.AccountIdentityInconclusive {
 		return false
 	}
 	return diagnostic.Status == "ready" || diagnostic.Status == "authentication_required"
@@ -885,7 +885,7 @@ func isHealthyReadyRuntime(
 	transientFailures map[string]int,
 	backoff *runtimeProbeBackoff,
 ) bool {
-	if diag == nil || diag.Status != "ready" || diag.authProbeDegraded {
+	if diag == nil || diag.Status != "ready" || diag.authProbeDegraded || diag.AccountIdentityInconclusive {
 		return false
 	}
 	if transientFailures[diag.Type] > 0 {
@@ -921,7 +921,7 @@ func recordVerifiedReadyDiagnostics(
 			}
 			continue
 		}
-		if transientFailures[diagnostic.Type] > 0 {
+		if diagnostic.AccountIdentityInconclusive || transientFailures[diagnostic.Type] > 0 {
 			continue
 		}
 		if after := findRuntimeDiagnostic(retained, diagnostic.Type); after != nil && after.authProbeDegraded {
@@ -1214,6 +1214,9 @@ func updateBackoffForDiagnostics(
 			continue
 		}
 		switch {
+		case diagnostic.Status == "ready" && diagnostic.AccountIdentityInconclusive:
+			// A session without an identity observation cannot prove recovery.
+			continue
 		case diagnostic.Status == "ready":
 			if backoff.recordSuccess(diagnostic.Type, finishedAt, stabilityWindow) {
 				slog.Info("runner.runtime_auth.probe_recovered", "runtime_type", diagnostic.Type)
@@ -1261,6 +1264,14 @@ func RefreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, 
 
 func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, options DiscoveryOptions, retryFailed bool) (DiscoveryResult, error) {
 	result, _, _, err := refreshRuntimeAuthenticationScheduled(ctx, current, options, retryFailed, nil, nil, nil, nil, nil, 0, true, false, 0, time.Now(), nil, 0)
+	if err == nil {
+		for i := range result.Diagnostics {
+			if previous := findRuntimeDiagnostic(current.Diagnostics, result.Diagnostics[i].Type); previous != nil {
+				result.Diagnostics[i].PreserveInconclusiveIdentity(*previous)
+			}
+		}
+		result.Installations = InstallationsFromDiagnostics(result.Diagnostics)
+	}
 	return result, err
 }
 
@@ -1378,16 +1389,16 @@ func refreshRuntimeAuthenticationScheduled(
 		diagnostic.CheckedAt = time.Now().UTC()
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
-			diagnostic.authProbeDegraded = false
+			diagnostic.authProbeDegraded = outcome.accountIdentityInconclusive
 			diagnostic.applyReadyIdentity(outcome)
-			diagnostic.PreserveInconclusiveIdentity(current.Diagnostics[index])
 		} else {
 			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = "", "", false
 			diagnostic.AntigravityLoginSource = ""
 			diagnostic.AntigravityFileRetry = false
+			diagnostic.AntigravityFileLogin = localworkspace.AntigravityFileLogin{}
 			diagnostic.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
-			diagnostic.PreserveInconclusiveIdentity(current.Diagnostics[index])
+			// Preserve the raw failure for backoff before retaining a ready view.
 			diagnostics[index] = diagnostic
 			continue
 		}
