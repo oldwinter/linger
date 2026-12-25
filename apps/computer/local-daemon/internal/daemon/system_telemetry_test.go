@@ -617,3 +617,163 @@ func TestHandleSystemTelemetryCommandNegotiatesPinnedRetrievalSource(t *testing.
 		t.Fatalf("expected pinned_retrieval_source stripped after disconnect reset, got %+v", afterResetMem)
 	}
 }
+
+func TestObserveOperationTelemetryPropagatesStructuredEngineToPerfRollup(t *testing.T) {
+	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	collector := telemetry.NewCollector(telemetry.Options{
+		Now:            func() time.Time { return now },
+		PerfRollupPath: t.TempDir() + "/perf-rollup.sqlite",
+		SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{
+						ID:      "localmodels-lib-spark-x2-6-4b",
+						PiModel: "localmodels-lib-spark-x2-6-4b/Spark-X2",
+						Engine:  "llama.cpp",
+					},
+				},
+			}
+		},
+	})
+	defer collector.Close()
+
+	d := &Daemon{
+		telemetryTracker: collector.Tracker(),
+		activeOperations: map[string]*activeOperation{},
+	}
+
+	// 1. Antigravity occupancy-only model.responded (output=0) must record engine=antigravity and no prefill spike.
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-agy-zero",
+		RuntimeType: "antigravity",
+	}, mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "gemini-4-neon",
+		"engine":                "antigravity",
+		"started_at_unix_ms":    now.Add(-5 * time.Second).UnixMilli(),
+		"first_item_at_unix_ms": now.Add(-200 * time.Millisecond).UnixMilli(),
+		"responded_at_unix_ms":  now.UnixMilli(),
+		"usage":                 map[string]any{"input": 220_000, "cache_read": 0, "cache_write": 0, "output": 0},
+	}))
+
+	// 2. Codex model.responded.
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-codex-1",
+		RuntimeType: "codex",
+	}, mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "codex/gpt-6.3-astra",
+		"engine":                "codex",
+		"started_at_unix_ms":    now.Add(-2 * time.Second).UnixMilli(),
+		"first_item_at_unix_ms": now.Add(-1500 * time.Millisecond).UnixMilli(),
+		"responded_at_unix_ms":  now.UnixMilli(),
+		"usage":                 map[string]any{"input": 1_500, "cache_read": 500, "cache_write": 0, "output": 150},
+	}))
+
+	// 3. Claude Code model.responded (without explicit engine field; RuntimeType classifies as claude).
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-claude-1",
+		RuntimeType: "claude",
+	}, mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "claude-sonnet-4-6",
+		"started_at_unix_ms":    now.Add(-2 * time.Second).UnixMilli(),
+		"first_item_at_unix_ms": now.Add(-1500 * time.Millisecond).UnixMilli(),
+		"responded_at_unix_ms":  now.UnixMilli(),
+		"usage":                 map[string]any{"input": 2_000, "cache_read": 1_000, "cache_write": 0, "output": 200},
+	}))
+
+	// 4. Pi + Magpie proxy model without explicit engine must classify as proxy (never local).
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-pi-proxy",
+		RuntimeType: "pi",
+	}, mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "auto/deepseek-v4.1-flash[1m]",
+		"started_at_unix_ms":    now.Add(-2 * time.Second).UnixMilli(),
+		"first_item_at_unix_ms": now.Add(-1500 * time.Millisecond).UnixMilli(),
+		"responded_at_unix_ms":  now.UnixMilli(),
+		"usage":                 map[string]any{"input": 1_000, "cache_read": 200, "cache_write": 0, "output": 100},
+	}))
+
+	// 5. Pi + genuine local model with legacy localmodels-library/ prefix must match llama.cpp from snapshot.
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-pi-local",
+		RuntimeType: "pi",
+	}, mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "localmodels-library/localmodels-lib-spark-x2-6-4b/Spark-X2",
+		"started_at_unix_ms":    now.Add(-2 * time.Second).UnixMilli(),
+		"first_item_at_unix_ms": now.Add(-1500 * time.Millisecond).UnixMilli(),
+		"responded_at_unix_ms":  now.UnixMilli(),
+		"usage":                 map[string]any{"input": 800, "cache_read": 300, "cache_write": 0, "output": 90},
+	}))
+
+	// 6. Custom BYOR ACP runtime propagates explicit engine.
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-byor-1",
+		RuntimeType: "opencode",
+	}, mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "deepseek-r2",
+		"engine":                "opencode",
+		"started_at_unix_ms":    now.Add(-2 * time.Second).UnixMilli(),
+		"first_item_at_unix_ms": now.Add(-1500 * time.Millisecond).UnixMilli(),
+		"responded_at_unix_ms":  now.UnixMilli(),
+		"usage":                 map[string]any{"input": 500, "cache_read": 0, "cache_write": 0, "output": 100},
+	}))
+
+	// 7. Terminal fallback telemetry for Antigravity must also stamp engine=antigravity.
+	d.recordOperationTerminalTelemetry(
+		protocol.Command{OperationID: "op-term-agy", RuntimeType: "antigravity"},
+		provider.OperationSpec{Provider: "antigravity", Model: "gemini-helium"},
+		provider.Result{
+			Status: "completed",
+			Usage: map[string]native.TokenCount{
+				"gemini-helium": {Input: 1_000, Output: 100},
+			},
+			LastUsage: map[string]native.TokenCount{
+				"gemini-helium": {Input: 1_000, Output: 100},
+			},
+		},
+		0, 0, now.Add(-2*time.Second),
+	)
+
+	summary, err := collector.PerfRollupSummary(7)
+	if err != nil {
+		t.Fatalf("PerfRollupSummary: %v", err)
+	}
+	byModel := make(map[string]telemetry.ModelPerfRollup, len(summary.Models))
+	for _, m := range summary.Models {
+		if m.Engine == "local" {
+			t.Fatalf("unexpected engine='local' in rollup: %+v", m)
+		}
+		byModel[m.ModelID] = m
+	}
+
+	want := map[string]string{
+		"gemini-4-neon":                "antigravity",
+		"gemini-helium":                "antigravity",
+		"codex/gpt-6.3-astra":          "codex",
+		"claude-sonnet-4-6":            "claude",
+		"auto/deepseek-v4.1-flash[1m]": "proxy",
+		"localmodels-library/localmodels-lib-spark-x2-6-4b/Spark-X2": "llama.cpp",
+		"deepseek-r2": "opencode",
+	}
+	for modelID, wantEngine := range want {
+		row, ok := byModel[modelID]
+		if !ok {
+			t.Fatalf("missing rollup row for %q", modelID)
+		}
+		if row.Engine != wantEngine {
+			t.Fatalf("model %q engine = %q, want %q", modelID, row.Engine, wantEngine)
+		}
+	}
+	if neon := byModel["gemini-4-neon"]; neon.PrefillTokSAvg != nil || neon.DecodeTokSAvg != nil {
+		t.Fatalf("zero-completion gemini-4-neon must omit throughput rates, got %+v", neon)
+	}
+	if spark := byModel["localmodels-library/localmodels-lib-spark-x2-6-4b/Spark-X2"]; spark.DecodeTokSAvg == nil || *spark.DecodeTokSAvg != 60.0 || spark.PrefillTokSAvg == nil || *spark.PrefillTokSAvg != 1600.0 {
+		t.Fatalf("local spark rates = (decode=%v, prefill=%v), want (60.0, 1600.0)", spark.DecodeTokSAvg, spark.PrefillTokSAvg)
+	}
+}

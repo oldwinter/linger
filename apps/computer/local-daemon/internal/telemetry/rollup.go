@@ -16,13 +16,21 @@ import (
 const (
 	rollupRetentionDays         = 35
 	maxRollupSamplesPerModelDay = 256
+	maxRollupSummaryModels      = 128
+	maxRollupQueryRows          = 256
+	// Physical/sanity ceilings so clock-quantization glitches or cumulative
+	// multi-step token totals never poison 7d/30d averages or percentiles.
+	maxRollupDecodeTokS  = 20_000.0
+	maxRollupPrefillTokS = 100_000.0
+	maxRollupTTFTMs      = 3_600_000.0
 )
 
 // CompletedRequestMetric holds privacy-safe numeric metrics from one finalized
-// local inference call recorded into the persistent SQLite rollup store.
+// inference call recorded into the persistent SQLite rollup store.
 type CompletedRequestMetric struct {
 	ModelID          string
 	Engine           string
+	Client           string
 	Timestamp        time.Time
 	PromptTokens     uint64
 	CompletionTokens uint64
@@ -162,7 +170,7 @@ func (s *PerfRollupStore) RecordRequest(m CompletedRequestMetric) error {
 	if modelID == "" {
 		return nil
 	}
-	engine := normalizeRollupEngine(m.Engine)
+	engine := normalizeRollupEngine(modelID, m.Engine, m.Client)
 	ts := m.Timestamp
 	if ts.IsZero() {
 		ts = s.now()
@@ -170,22 +178,29 @@ func (s *PerfRollupStore) RecordRequest(m CompletedRequestMetric) error {
 	day := ts.UTC().Format("2006-01-02")
 	tsMs := max(ts.UnixMilli(), 0)
 
+	promptTok := clampUint64ToInt64(m.PromptTokens)
+	compTok := clampUint64ToInt64(m.CompletionTokens)
+	cachedTok := min(clampUint64ToInt64(m.CachedTokens), promptTok)
+
 	var decSum, preSum, ttftSum float64
 	var decCnt, preCnt, ttftCnt int64
 	var decVal, preVal, ttftVal sql.NullFloat64
-	if validNonNegativeFloat(m.DecodeTokS) && *m.DecodeTokS > 0 {
+	hasValidDecode := validBoundedPositiveFloat(m.DecodeTokS, maxRollupDecodeTokS)
+	if hasValidDecode {
 		v := round2(*m.DecodeTokS)
 		decSum = v
 		decCnt = 1
 		decVal = sql.NullFloat64{Float64: v, Valid: true}
 	}
-	if validNonNegativeFloat(m.PrefillTokS) && *m.PrefillTokS > 0 {
+	// Context-occupancy-only reports (0 completion tokens and no decode rate)
+	// lack cache/decode separation and must not fabricate prefill throughput.
+	if (compTok > 0 || hasValidDecode) && validBoundedPositiveFloat(m.PrefillTokS, maxRollupPrefillTokS) {
 		v := round2(*m.PrefillTokS)
 		preSum = v
 		preCnt = 1
 		preVal = sql.NullFloat64{Float64: v, Valid: true}
 	}
-	if validNonNegativeFloat(m.TTFTMs) {
+	if validBoundedNonNegativeFloat(m.TTFTMs, maxRollupTTFTMs) {
 		v := round1(*m.TTFTMs)
 		ttftSum = v
 		ttftCnt = 1
@@ -231,7 +246,7 @@ ON CONFLICT(model_id, engine, day) DO UPDATE SET
 	updated_at_ms = excluded.updated_at_ms
 `,
 		modelID, engine, day,
-		int64(m.PromptTokens), int64(m.CompletionTokens), int64(m.CachedTokens),
+		promptTok, compTok, cachedTok,
 		decSum, decCnt,
 		preSum, preCnt,
 		ttftSum, ttftCnt,
@@ -317,7 +332,7 @@ ON CONFLICT(model_id, engine, day) DO UPDATE SET
 	default:
 		return fmt.Errorf("unsupported counter column %q", column)
 	}
-	normEngine := normalizeRollupEngine(engine)
+	normEngine := normalizeRollupEngine(trimmedModel, engine, "")
 	if at.IsZero() {
 		at = s.now()
 	}
@@ -333,8 +348,18 @@ ON CONFLICT(model_id, engine, day) DO UPDATE SET
 	return err
 }
 
-// Summary aggregates per-model local performance across windowDays (7 or 30).
+// Summary aggregates per-model performance across windowDays (7 or 30).
 func (s *PerfRollupStore) Summary(windowDays int) (PerfRollupSummary, error) {
+	return s.SummaryWithEngineResolver(windowDays, nil)
+}
+
+// SummaryWithEngineResolver aggregates per-model performance across windowDays
+// (7 or 30), reclassifying legacy rows stamped with empty/"local" engines
+// without mutating existing SQLite schemas.
+func (s *PerfRollupStore) SummaryWithEngineResolver(
+	windowDays int,
+	resolveEngine func(modelID, storedEngine string) string,
+) (PerfRollupSummary, error) {
 	if windowDays != 30 {
 		windowDays = 7
 	}
@@ -368,6 +393,23 @@ func (s *PerfRollupStore) Summary(windowDays int) (PerfRollupSummary, error) {
 		modelID string
 		engine  string
 	}
+	type rawDailyRow struct {
+		modelID       string
+		storedEngine  string
+		resolved      string
+		legacyProxy   bool
+		reqCount      int64
+		promptTok     int64
+		compTok       int64
+		cachedTok     int64
+		decSum        float64
+		decCnt        int64
+		preSum        float64
+		preCnt        int64
+		errCount      int64
+		evictionCount int64
+		lastDay       string
+	}
 	rows, err := s.db.Query(`
 SELECT
 	model_id,
@@ -378,8 +420,8 @@ SELECT
 	SUM(cached_tokens),
 	SUM(decode_tok_s_sum),
 	SUM(decode_tok_s_count),
-	SUM(prefill_tok_s_sum),
-	SUM(prefill_tok_s_count),
+	SUM(CASE WHEN completion_tokens > 0 OR decode_tok_s_count > 0 THEN prefill_tok_s_sum ELSE 0 END),
+	SUM(CASE WHEN completion_tokens > 0 OR decode_tok_s_count > 0 THEN prefill_tok_s_count ELSE 0 END),
 	SUM(error_count),
 	SUM(eviction_count),
 	MAX(day)
@@ -387,66 +429,112 @@ FROM model_perf_daily
 WHERE day >= ?
 GROUP BY model_id, engine
 ORDER BY SUM(request_count) DESC, model_id ASC
-LIMIT 128
-`, cutoffDay)
+LIMIT ?
+`, cutoffDay, maxRollupQueryRows)
 	if err != nil {
 		return res, err
 	}
 	defer rows.Close()
 
-	byKey := make(map[modelKey]*ModelPerfRollup)
-	order := make([]modelKey, 0)
+	rawRows := make([]rawDailyRow, 0)
+	concreteEngines := make(map[string]map[string]struct{})
 	for rows.Next() {
-		var (
-			modelID, engine, lastDay                string
-			reqCount, promptTok, compTok, cachedTok int64
-			decSum, preSum                          float64
-			decCnt, preCnt, errCount, evictionCount int64
-		)
+		var r rawDailyRow
 		if scanErr := rows.Scan(
-			&modelID, &engine,
-			&reqCount, &promptTok, &compTok, &cachedTok,
-			&decSum, &decCnt,
-			&preSum, &preCnt,
-			&errCount, &evictionCount,
-			&lastDay,
+			&r.modelID, &r.storedEngine,
+			&r.reqCount, &r.promptTok, &r.compTok, &r.cachedTok,
+			&r.decSum, &r.decCnt,
+			&r.preSum, &r.preCnt,
+			&r.errCount, &r.evictionCount,
+			&r.lastDay,
 		); scanErr != nil {
 			return res, scanErr
 		}
-		item := &ModelPerfRollup{
-			ModelID:          modelID,
-			Engine:           engine,
-			RequestCount:     reqCount,
-			PromptTokens:     promptTok,
-			CompletionTokens: compTok,
-			CachedTokens:     cachedTok,
-			ErrorCount:       errCount,
-			EvictionCount:    evictionCount,
-			LastSeenDay:      lastDay,
+		if isLegacyUnresolvedEngine(r.storedEngine) {
+			if resolveEngine != nil {
+				r.resolved = normalizeRollupEngine(r.modelID, resolveEngine(r.modelID, r.storedEngine), "")
+			} else {
+				r.resolved = normalizeRollupEngine(r.modelID, r.storedEngine, "")
+			}
+			r.legacyProxy = r.resolved == "proxy"
+		} else {
+			r.resolved = normalizeRollupEngine(r.modelID, r.storedEngine, "")
 		}
-		if decCnt > 0 && decSum > 0 {
-			avg := round1(decSum / float64(decCnt))
-			item.DecodeTokSAvg = &avg
+		if !r.legacyProxy && isConcreteRollupEngine(r.resolved) {
+			if concreteEngines[r.modelID] == nil {
+				concreteEngines[r.modelID] = make(map[string]struct{})
+			}
+			concreteEngines[r.modelID][r.resolved] = struct{}{}
 		}
-		if preCnt > 0 && preSum > 0 {
-			avg := round1(preSum / float64(preCnt))
-			item.PrefillTokSAvg = &avg
-		}
-		key := modelKey{modelID: modelID, engine: engine}
-		byKey[key] = item
-		order = append(order, key)
+		rawRows = append(rawRows, r)
 	}
 	if err := rows.Err(); err != nil {
 		return res, err
 	}
-	if len(order) == 0 {
+	if len(rawRows) == 0 {
 		return res, nil
 	}
 
+	type mergedRollup struct {
+		item   ModelPerfRollup
+		decSum float64
+		decCnt int64
+		preSum float64
+		preCnt int64
+	}
+	byKey := make(map[modelKey]*mergedRollup, len(rawRows))
+	rawToMerged := make(map[modelKey]modelKey, len(rawRows))
+	for i := range rawRows {
+		r := &rawRows[i]
+		// If a legacy "local" row fell back to generic "proxy" and the same
+		// model already has a single concrete engine in this window (e.g.
+		// post-upgrade "antigravity" or an uninstalled local model's "omlx"),
+		// fold them cleanly instead of splitting the model into two rows.
+		if r.legacyProxy && len(concreteEngines[r.modelID]) == 1 {
+			for onlyEngine := range concreteEngines[r.modelID] {
+				r.resolved = onlyEngine
+			}
+		}
+		rawKey := modelKey{modelID: r.modelID, engine: r.storedEngine}
+		mergedKey := modelKey{modelID: r.modelID, engine: r.resolved}
+		rawToMerged[rawKey] = mergedKey
+
+		agg := byKey[mergedKey]
+		if agg == nil {
+			agg = &mergedRollup{
+				item: ModelPerfRollup{
+					ModelID: r.modelID,
+					Engine:  r.resolved,
+				},
+			}
+			byKey[mergedKey] = agg
+		}
+		agg.item.RequestCount += r.reqCount
+		agg.item.PromptTokens += r.promptTok
+		agg.item.CompletionTokens += r.compTok
+		agg.item.CachedTokens += r.cachedTok
+		agg.item.ErrorCount += r.errCount
+		agg.item.EvictionCount += r.evictionCount
+		if r.lastDay > agg.item.LastSeenDay {
+			agg.item.LastSeenDay = r.lastDay
+		}
+		agg.decSum += r.decSum
+		agg.decCnt += r.decCnt
+		agg.preSum += r.preSum
+		agg.preCnt += r.preCnt
+	}
+
 	sampleRows, err := s.db.Query(`
-SELECT model_id, engine, decode_tok_s, prefill_tok_s, ttft_ms
-FROM model_perf_samples
-WHERE day >= ?
+SELECT
+	s.model_id,
+	s.engine,
+	s.decode_tok_s,
+	CASE WHEN COALESCE(d.completion_tokens, 0) > 0 OR COALESCE(d.decode_tok_s_count, 0) > 0 THEN s.prefill_tok_s ELSE NULL END,
+	s.ttft_ms
+FROM model_perf_samples s
+LEFT JOIN model_perf_daily d
+	ON d.model_id = s.model_id AND d.engine = s.engine AND d.day = s.day
+WHERE s.day >= ?
 `, cutoffDay)
 	if err != nil {
 		return res, err
@@ -458,29 +546,29 @@ WHERE day >= ?
 		prefill []float64
 		ttft    []float64
 	}
-	buckets := make(map[modelKey]*sampleBuckets, len(order))
+	buckets := make(map[modelKey]*sampleBuckets, len(byKey))
 	for sampleRows.Next() {
-		var modelID, engine string
+		var modelID, storedEngine string
 		var dec, pre, ttft sql.NullFloat64
-		if scanErr := sampleRows.Scan(&modelID, &engine, &dec, &pre, &ttft); scanErr != nil {
+		if scanErr := sampleRows.Scan(&modelID, &storedEngine, &dec, &pre, &ttft); scanErr != nil {
 			return res, scanErr
 		}
-		key := modelKey{modelID: modelID, engine: engine}
-		if _, exists := byKey[key]; !exists {
+		mergedKey, exists := rawToMerged[modelKey{modelID: modelID, engine: storedEngine}]
+		if !exists {
 			continue
 		}
-		b := buckets[key]
+		b := buckets[mergedKey]
 		if b == nil {
 			b = &sampleBuckets{}
-			buckets[key] = b
+			buckets[mergedKey] = b
 		}
-		if dec.Valid && dec.Float64 > 0 {
+		if dec.Valid && validBoundedPositiveFloat(&dec.Float64, maxRollupDecodeTokS) {
 			b.decode = append(b.decode, dec.Float64)
 		}
-		if pre.Valid && pre.Float64 > 0 {
+		if pre.Valid && validBoundedPositiveFloat(&pre.Float64, maxRollupPrefillTokS) {
 			b.prefill = append(b.prefill, pre.Float64)
 		}
-		if ttft.Valid && ttft.Float64 >= 0 {
+		if ttft.Valid && validBoundedNonNegativeFloat(&ttft.Float64, maxRollupTTFTMs) {
 			b.ttft = append(b.ttft, ttft.Float64)
 		}
 	}
@@ -488,9 +576,47 @@ WHERE day >= ?
 		return res, err
 	}
 
+	order := make([]modelKey, 0, len(byKey))
+	for key := range byKey {
+		order = append(order, key)
+	}
+	slices.SortFunc(order, func(a, b modelKey) int {
+		ra := byKey[a].item.RequestCount
+		rb := byKey[b].item.RequestCount
+		if ra != rb {
+			if ra > rb {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(a.modelID, b.modelID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.engine, b.engine)
+	})
+	if len(order) > maxRollupSummaryModels {
+		order = order[:maxRollupSummaryModels]
+	}
+
 	res.Models = make([]ModelPerfRollup, 0, len(order))
 	for _, key := range order {
-		item := byKey[key]
+		agg := byKey[key]
+		item := agg.item
+		if item.CachedTokens > item.PromptTokens {
+			item.CachedTokens = item.PromptTokens
+		}
+		if agg.decCnt > 0 && agg.decSum > 0 {
+			avg := round1(agg.decSum / float64(agg.decCnt))
+			if avg > 0 && avg <= maxRollupDecodeTokS {
+				item.DecodeTokSAvg = &avg
+			}
+		}
+		if (item.CompletionTokens > 0 || agg.decCnt > 0) && agg.preCnt > 0 && agg.preSum > 0 {
+			avg := round1(agg.preSum / float64(agg.preCnt))
+			if avg > 0 && avg <= maxRollupPrefillTokS {
+				item.PrefillTokSAvg = &avg
+			}
+		}
 		if b := buckets[key]; b != nil {
 			if len(b.decode) > 0 {
 				slices.Sort(b.decode)
@@ -499,7 +625,7 @@ WHERE day >= ?
 				item.DecodeTokSP50 = &p50
 				item.DecodeTokSP95 = &p95
 			}
-			if len(b.prefill) > 0 {
+			if (item.CompletionTokens > 0 || agg.decCnt > 0) && len(b.prefill) > 0 {
 				slices.Sort(b.prefill)
 				p50 := round1(percentile(b.prefill, 0.50))
 				item.PrefillTokSP50 = &p50
@@ -512,24 +638,159 @@ WHERE day >= ?
 				item.TTFTMsP95 = &p95
 			}
 		}
-		res.Models = append(res.Models, *item)
+		res.Models = append(res.Models, item)
 	}
 	return res, nil
 }
 
-func normalizeRollupEngine(engine string) string {
-	trimmed := strings.ToLower(strings.TrimSpace(engine))
-	if trimmed == "" {
-		return "local"
+func canonicalizeKnownLocalEngine(engine string) string {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "llama.cpp", "llama_cpp", "llamacpp", "llama-server":
+		return "llama.cpp"
+	case "omlx", "omlx_managed", "omlx_attached", "omlx-server", "omlx-serve", "o-mlx":
+		return "omlx"
+	case "mlx", "mlx-lm", "mlx-serve":
+		return "mlx"
+	case "ollama":
+		return "ollama"
+	case "lmstudio", "lm_studio", "lm-studio":
+		return "lmstudio"
+	case "polystrata":
+		return "polystrata"
+	case "strata":
+		return "strata"
+	case "vllm":
+		return "vllm"
+	case "coreml":
+		return "coreml"
+	case "gguf":
+		return "gguf"
+	case "local-llm":
+		return "local-llm"
+	case "local_llm":
+		return "local_llm"
+	case "pi-local":
+		return "pi-local"
+	default:
+		return ""
 	}
-	if len(trimmed) > 64 {
-		return trimmed[:64]
-	}
-	return trimmed
 }
 
-func validNonNegativeFloat(v *float64) bool {
-	return v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0
+func isByokModelID(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return lower == "localmodels-byok" ||
+		strings.HasPrefix(lower, "localmodels-byok/") ||
+		strings.HasSuffix(lower, "/localmodels-byok")
+}
+
+func isExternalGatewayModelID(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return lower == "extgw-magpie" || strings.HasPrefix(lower, "extgw-magpie/")
+}
+
+func isLocalLibraryModelID(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" || isByokModelID(lower) || isExternalGatewayModelID(lower) {
+		return false
+	}
+	return strings.HasPrefix(lower, "localmodels-lib-") ||
+		strings.HasPrefix(lower, "localmodels-lib/") ||
+		strings.HasPrefix(lower, "localmodels-library/localmodels-lib-") ||
+		strings.HasPrefix(lower, "localmodels/")
+}
+
+func classifyRollupEngineFromModelID(modelID string) string {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" {
+		return ""
+	}
+	switch {
+	case isByokModelID(lower):
+		return "byok"
+	case isExternalGatewayModelID(lower):
+		return "proxy"
+	case strings.HasPrefix(lower, "codex/") || lower == "codex":
+		return "codex"
+	case strings.HasPrefix(lower, "antigravity/") || lower == "antigravity":
+		return "antigravity"
+	case strings.HasPrefix(lower, "claude/") || lower == "claude":
+		return "claude"
+	case strings.HasPrefix(lower, "auto/") || strings.HasPrefix(lower, "group/"):
+		return "proxy"
+	case isLocalLibraryModelID(lower):
+		return "local"
+	default:
+		return ""
+	}
+}
+
+func classifyRollupEngineFromClient(client string) string {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "codex":
+		return "codex"
+	case "antigravity":
+		return "antigravity"
+	case "claude", "claude code":
+		return "claude"
+	default:
+		return ""
+	}
+}
+
+func isLegacyUnresolvedEngine(engine string) bool {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "", "local", "other", "pi":
+		return true
+	default:
+		return false
+	}
+}
+
+func isConcreteRollupEngine(engine string) bool {
+	if canonicalizeKnownLocalEngine(engine) != "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "", "api", "cloud", "gateway", "local", "other", "pi", "proxy", "remote":
+		return false
+	default:
+		return true
+	}
+}
+
+func normalizeRollupEngine(modelID, engine, client string) string {
+	if localEng := canonicalizeKnownLocalEngine(engine); localEng != "" {
+		return localEng
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(engine))
+	if !isLegacyUnresolvedEngine(trimmed) {
+		if len(trimmed) > 64 {
+			return trimmed[:64]
+		}
+		return trimmed
+	}
+	if fromID := classifyRollupEngineFromModelID(modelID); fromID != "" {
+		return fromID
+	}
+	if fromClient := classifyRollupEngineFromClient(client); fromClient != "" {
+		return fromClient
+	}
+	return "proxy"
+}
+
+func validBoundedPositiveFloat(v *float64, maxVal float64) bool {
+	return v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v > 0 && *v <= maxVal
+}
+
+func validBoundedNonNegativeFloat(v *float64, maxVal float64) bool {
+	return v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0 && *v <= maxVal
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
 }
 
 func round2(v float64) float64 {
