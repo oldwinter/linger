@@ -140,6 +140,9 @@ func (d *Daemon) PublishHerdrCoreEvent(ctx context.Context, event herdrcore.Even
 	if !enabled {
 		return nil
 	}
+	if event.Address != "" && strings.Contains(event.Tail, "\x1b]7577;") {
+		d.ObserveHerdrCoreOutput(event.Address, event.Tail)
+	}
 	wireEvent, ok := toWireHerdrCoreEvent(event, includeStatusKind, includePhoneAlertGate)
 	if !ok {
 		return errors.New("invalid herdr-core event")
@@ -325,6 +328,35 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 			return map[string]any{"status": "forbidden", "detail": "Only the Computer's owner can fetch herdr-core transcript images"}, nil
 		}
 		return d.herdrCoreImage(callCtx, arguments), nil
+	case "sleep_settings_get",
+		"sleep_settings_set",
+		"archive_list",
+		"archive_create",
+		"archive_conversation",
+		"archive_reopen",
+		"archive_delete",
+		"rewind_points",
+		"rewind_preview",
+		"rewind",
+		"branch",
+		"search",
+		"mutes_set",
+		"pins_set",
+		"scheduled_send_list",
+		"scheduled_send_set",
+		"scheduled_send_delete",
+		"schedule_resume_set",
+		"schedule_resume_delete",
+		"models_list",
+		"permission_mode_set",
+		"recap_get",
+		"recap_generate",
+		"replies_generate",
+		"landed_check":
+		if agentID != ownerHerdrCoreAgentID {
+			return map[string]any{"status": "forbidden", "detail": "Only the Computer's owner can invoke herdr-core UX tool " + name}, nil
+		}
+		return d.callHerdrCoreUX(callCtx, name, arguments), nil
 	}
 	if d.resolveHerdrCoreClient(false) == nil {
 		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}, nil
@@ -520,6 +552,10 @@ func herdrCoreStatusFeatures() []string {
 		serviceFeatureHerdrCoreViewer,
 		herdrcore.FeatureHerdrCorePaneHealthV1,
 		herdrcore.FeatureHerdrCoreConversationV2,
+		herdrcore.FeatureHerdrCoreSleepV1,
+		herdrcore.FeatureHerdrCoreArchiveV1,
+		herdrcore.FeatureHerdrCoreRewindV1,
+		herdrcore.FeatureHerdrCoreSearchV1,
 	}
 }
 
@@ -816,7 +852,7 @@ func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) m
 				continue
 			}
 		}
-		terminals = append(terminals, serializeHerdrCoreTerminal(t))
+		terminals = append(terminals, d.enrichHerdrCoreTerminalMap(t, serializeHerdrCoreTerminal(t)))
 	}
 	return map[string]any{
 		"terminals": terminals,
@@ -845,7 +881,7 @@ func (d *Daemon) herdrCoreGet(ctx context.Context, arguments json.RawMessage) ma
 		return herdrCoreErrorResult(err, false)
 	}
 	term, _ = d.evaluateHerdrCoreTerminalHealth(ctx, client, term)
-	return map[string]any{"terminal": serializeHerdrCoreTerminal(term)}
+	return map[string]any{"terminal": d.enrichHerdrCoreTerminalMap(term, serializeHerdrCoreTerminal(term))}
 }
 
 func (d *Daemon) herdrCoreRead(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
@@ -875,6 +911,9 @@ func (d *Daemon) herdrCoreRead(ctx context.Context, agentID string, arguments js
 	})
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
+	}
+	if res.Text != "" && strings.Contains(res.Text, "\x1b]7577;") {
+		d.ObserveHerdrCoreOutput(address, res.Text)
 	}
 	out := map[string]any{
 		"text":     res.Text,
@@ -1105,6 +1144,7 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 	if err != nil {
 		return herdrCoreErrorResult(err, true)
 	}
+	d.getHerdrCoreUX().sleep.RecordTypedInto(address)
 	out := map[string]any{
 		"status":  sendOrKeysStatus(res.Status),
 		"turn":    res.Turn,
@@ -1158,6 +1198,9 @@ func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) m
 		Terminal: address,
 		Keys:     cleaned,
 	})
+	if err == nil {
+		d.getHerdrCoreUX().sleep.RecordTypedInto(address)
+	}
 	if err != nil {
 		return herdrCoreErrorResult(err, true)
 	}

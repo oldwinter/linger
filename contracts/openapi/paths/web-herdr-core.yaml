@@ -1572,3 +1572,956 @@ image:
           application/json:
             schema:
               $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+sleepSettings:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: getHerdrCoreSleepSettings
+    summary: Read opt-in tiered idle sleep and PTY emergency archive settings.
+    responses:
+      "200":
+        description: Current sleep settings (both automatic flags default to false).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreSleepSettings"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  put:
+    tags: [Herdr Core]
+    operationId: updateHerdrCoreSleepSettings
+    summary: Update opt-in tiered idle sleep and PTY emergency archive settings (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreSleepSettingsUpdateRequest"
+    responses:
+      "200":
+        description: Updated sleep settings.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreSleepSettings"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+archive:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: listHerdrCoreArchive
+    summary: List internal archived tabs merged with strictly read-only external past sessions.
+    responses:
+      "200":
+        description: Merged archived tabs and read-only external past sessions.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreArchiveListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  post:
+    tags: [Herdr Core]
+    operationId: createHerdrCoreArchive
+    summary: Explicitly archive a herdr-core terminal record into LingerX state (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreArchiveCreateRequest"
+    responses:
+      "201":
+        description: Created internal archive entry.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreArchiveCreateResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+archiveConversation:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: getHerdrCoreArchiveConversation
+    summary: Read a zero-terminal, strictly redacted transcript preview for an archived tab or read-only past session.
+    parameters:
+      - name: id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      - name: before
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 60
+    responses:
+      "200":
+        description: Redacted read-only transcript preview page.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreConversationPageResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+archiveReopen:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: reopenHerdrCoreArchive
+    summary: Reopen an archived tab or past session in its validated working directory (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreArchiveReopenRequest"
+    responses:
+      "200":
+        description: Reopened terminal details.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreArchiveReopenResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+archiveItem:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  delete:
+    tags: [Herdr Core]
+    operationId: deleteHerdrCoreArchive
+    summary: Delete one internal LingerX archive record (never deletes external disk session files; owner-only).
+    responses:
+      "200":
+        description: Deletion confirmation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreArchiveDeleteResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+rewindPoints:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: listHerdrCoreRewindPoints
+    summary: List shadow Git checkpoint points available for rewind on a terminal.
+    parameters:
+      - name: address
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+      - name: cwd
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+    responses:
+      "200":
+        description: Available shadow Git rewind points.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRewindPointsResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+rewindPreview:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: previewHerdrCoreRewind
+    summary: Preview affected file count and +/- line stats for rewinding to a checkpoint.
+    parameters:
+      - name: address
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+      - name: message_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      - name: cwd
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+    responses:
+      "200":
+        description: Shadow Git diff preview summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRewindPreviewResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+rewind:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: executeHerdrCoreRewind
+    summary: Rewind code and/or conversation state using zero-intrusion shadow Git checkpoints with mandatory before-rewind undo snapshot (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRewindRequest"
+    responses:
+      "200":
+        description: Rewind result including undo_checkpoint_id.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRewindResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+branch:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: branchHerdrCoreSession
+    summary: Non-destructively fork a conversation into a new tab before or after a message (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreBranchRequest"
+    responses:
+      "200":
+        description: Created branch tab details.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreBranchResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+search:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: searchHerdrCoreSessions
+    summary: Search across indexed live and archived sessions with NFD accent folding and redacted 90-char snippets.
+    parameters:
+      - name: q
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 30
+    responses:
+      "200":
+        description: Redacted cross-session search hits.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreSearchResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+mutes:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [Herdr Core]
+    operationId: updateHerdrCoreMutes
+    summary: Update per-pane or per-workspace phone push mute flags (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreMutesUpdateRequest"
+    responses:
+      "200":
+        description: Updated mutes and pins snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreMutesPinsResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+pins:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [Herdr Core]
+    operationId: updateHerdrCorePins
+    summary: Update cross-device synced pin state for a terminal pane (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCorePinsUpdateRequest"
+    responses:
+      "200":
+        description: Updated mutes and pins snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreMutesPinsResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+scheduledSend:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: listHerdrCoreScheduledSends
+    summary: List queued scheduled sends for terminals on this Computer.
+    parameters:
+      - name: address
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+    responses:
+      "200":
+        description: Queued scheduled send items.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreScheduledSendListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  put:
+    tags: [Herdr Core]
+    operationId: putHerdrCoreScheduledSend
+    summary: Queue or update a scheduled send guarded by 3s busy/blocked rechecks (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreScheduledSendPutRequest"
+    responses:
+      "200":
+        description: Stored scheduled send item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreScheduledSendPutResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  delete:
+    tags: [Herdr Core]
+    operationId: deleteHerdrCoreScheduledSend
+    summary: Cancel scheduled send(s) by id or terminal address (owner-only).
+    parameters:
+      - name: id
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 128
+      - name: address
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+    responses:
+      "200":
+        description: Deletion summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreScheduledSendDeleteResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+scheduleResume:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: scheduleHerdrCoreResume
+    summary: Schedule quota auto-resume at reset_at + 30s or window backoff with 60s anti-bounce guard and optional snooze (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreScheduleResumeRequest"
+    responses:
+      "200":
+        description: Scheduled resume entry.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreScheduleResumeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  delete:
+    tags: [Herdr Core]
+    operationId: deleteHerdrCoreScheduledResume
+    summary: Cancel a scheduled quota auto-resume for a terminal (owner-only).
+    parameters:
+      - name: address
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+    responses:
+      "200":
+        description: Deletion result.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreScheduleResumeDeleteResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+models:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: listHerdrCoreModels
+    summary: List SWR-cached agent models and effort levels.
+    parameters:
+      - name: agent
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 64
+      - name: cwd
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+      - name: fast
+        in: query
+        required: false
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: Agent model and effort catalog.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreModelsResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+permissionMode:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: setHerdrCorePermissionMode
+    summary: Set unified permission mode (ask, auto, or bypass) for a terminal (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCorePermissionModeRequest"
+    responses:
+      "200":
+        description: Updated permission mode record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCorePermissionModeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+recap:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: getHerdrCoreRecap
+    summary: Fetch a 1-2 sentence redacted return recap when away >= 5m.
+    parameters:
+      - name: address
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+      - name: away_seconds
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+    responses:
+      "200":
+        description: Return recap payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRecapResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  post:
+    tags: [Herdr Core]
+    operationId: generateHerdrCoreRecap
+    summary: Generate a redacted 1-2 sentence return recap on demand (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRecapRequest"
+    responses:
+      "200":
+        description: Generated return recap payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRecapResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+replies:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: suggestHerdrCoreReplies
+    summary: Generate 0-3 concise redacted quick replies with singleflight deduplication (owner-only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRepliesRequest"
+    responses:
+      "200":
+        description: Redacted quick reply suggestions.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreRepliesResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+landed:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: checkHerdrCoreLanded
+    summary: Detect merged, squash-landed, or diverged branch status with zero writes to .git/objects.
+    parameters:
+      - name: cwd
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 4096
+      - name: branch
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+      - name: base
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+    responses:
+      "200":
+        description: Zero-write branch landed evaluation result.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreLandedResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
