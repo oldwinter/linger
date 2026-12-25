@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { loginShellEnvironment } from "../shell-env.js";
 import type {
   HerdrCoreDetection,
   HerdrCoreStartServerResult,
@@ -18,6 +19,14 @@ export interface HerdrCoreDetectorDeps {
   readonly exists?: (candidate: string) => boolean;
   readonly isSocket?: (candidate: string) => boolean;
   readonly isExecutable?: (candidate: string) => boolean;
+  readonly readFile?: (candidate: string) => string | null;
+  readonly loginShellEnv?: Promise<
+    Readonly<Record<string, string>> | undefined
+  >;
+  readonly readLoginShellEnv?: (
+    timeoutMs: number,
+  ) => Promise<Readonly<Record<string, string>> | undefined>;
+  readonly loginShellTimeoutMs?: number;
   readonly runCommand?: (
     file: string,
     args: readonly string[],
@@ -31,10 +40,305 @@ export interface HerdrCoreDetectorDeps {
 const DEFAULT_SESSION = "default";
 const VERSION_TIMEOUT_MS = 3_000;
 const START_TIMEOUT_MS = 10_000;
+const LOGIN_SHELL_ENV_TIMEOUT_MS = 2_500;
+const MAX_CONFIG_TOML_BYTES = 64 * 1024;
 const MAX_PATH_LENGTH = 4096;
 const WINDOWS_DRIVE_ABSOLUTE = /^[A-Za-z]:[\\/]/u;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/u;
+
+export interface HerdrCoreConfigToml {
+  readonly session?: string;
+  readonly socket?: string;
+  readonly stateDir?: string;
+  readonly runtimeDir?: string;
+}
+
+function defaultReadConfigFile(candidate: string): string | null {
+  try {
+    const info = statSync(candidate);
+    if (!info.isFile() || info.size > MAX_CONFIG_TOML_BYTES) return null;
+    return readFileSync(candidate, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function expandHomeDir(
+  candidate: string | undefined,
+  homeDir: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (!candidate) return undefined;
+  const trimmed = candidate.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === "~") return homeDir;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  if (
+    trimmed.startsWith("~/") ||
+    (platform === "win32" && trimmed.startsWith("~\\"))
+  ) {
+    return pathApi.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function unquoteTomlString(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return undefined;
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return typeof parsed === "string" ? parsed : undefined;
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1);
+  }
+  return undefined;
+}
+
+function stripTomlInlineComment(value: string): string {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === '"' && ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#") {
+      return value.slice(0, i).trim();
+    }
+  }
+  return value.trim();
+}
+
+/**
+ * Parses herdr-core's config.toml read-only for custom session, socket,
+ * state_dir, and runtime_dir overrides across top-level, [server], and [client].
+ */
+export function parseHerdrCoreConfigToml(raw: string): HerdrCoreConfigToml {
+  const sections: Record<string, Record<string, string>> = {
+    "": {},
+    server: {},
+    client: {},
+  };
+  let currentSection = "";
+  for (const line of raw.slice(0, MAX_CONFIG_TOML_BYTES).split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const sectionMatch = /^\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$/u.exec(trimmed);
+    if (sectionMatch) {
+      currentSection = sectionMatch[1]!.toLowerCase();
+      sections[currentSection] ??= {};
+      continue;
+    }
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim().toLowerCase();
+    const rawVal = stripTomlInlineComment(trimmed.slice(eq + 1));
+    const parsedVal = unquoteTomlString(rawVal);
+    if (parsedVal !== undefined && sections[currentSection]) {
+      sections[currentSection]![key] = parsedVal;
+    }
+  }
+  const pick = (...keys: readonly string[]): string | undefined => {
+    for (const section of ["client", "server", ""]) {
+      const table = sections[section];
+      if (!table) continue;
+      for (const key of keys) {
+        const val = table[key]?.trim();
+        if (val) return val;
+      }
+    }
+    return undefined;
+  };
+  const session = pick("session");
+  const socket = pick("socket", "socket_path");
+  const stateDir = pick("state_dir");
+  const runtimeDir = pick("runtime_dir");
+  return {
+    ...(session ? { session } : {}),
+    ...(socket ? { socket } : {}),
+    ...(stateDir ? { stateDir } : {}),
+    ...(runtimeDir ? { runtimeDir } : {}),
+  };
+}
+
+export function resolveHerdrCoreConfigPath(options: {
+  readonly platform: NodeJS.Platform;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir: string;
+}): string | null {
+  const { platform, env, homeDir } = options;
+  const override = env.HC_CONFIG?.trim();
+  if (override && isSafeAbsolutePath(override, platform)) {
+    return override;
+  }
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim();
+  if (xdgConfig && isSafeAbsolutePath(xdgConfig, platform)) {
+    return pathApi.join(xdgConfig, "herdr-core", "config.toml");
+  }
+  if (platform === "win32") {
+    const appData = env.APPDATA?.trim();
+    if (appData && isSafeAbsolutePath(appData, platform)) {
+      return pathApi.join(appData, "herdr-core", "config.toml");
+    }
+  }
+  return pathApi.join(homeDir, ".config", "herdr-core", "config.toml");
+}
+
+export function readHerdrCoreConfigToml(options: {
+  readonly platform: NodeJS.Platform;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir: string;
+  readonly readFile?: (candidate: string) => string | null;
+}): HerdrCoreConfigToml {
+  const configPath = resolveHerdrCoreConfigPath(options);
+  if (!configPath) return {};
+  const raw = (options.readFile ?? defaultReadConfigFile)(configPath);
+  if (!raw) return {};
+  const parsed = parseHerdrCoreConfigToml(raw);
+  return {
+    ...(parsed.session ? { session: parsed.session } : {}),
+    ...(parsed.socket
+      ? {
+          socket: expandHomeDir(
+            parsed.socket,
+            options.homeDir,
+            options.platform,
+          ),
+        }
+      : {}),
+    ...(parsed.stateDir
+      ? {
+          stateDir: expandHomeDir(
+            parsed.stateDir,
+            options.homeDir,
+            options.platform,
+          ),
+        }
+      : {}),
+    ...(parsed.runtimeDir
+      ? {
+          runtimeDir: expandHomeDir(
+            parsed.runtimeDir,
+            options.homeDir,
+            options.platform,
+          ),
+        }
+      : {}),
+  };
+}
+
+const LOGIN_SHELL_ENV_KEYS = new Set([
+  "PATH",
+  "HC_SOCKET",
+  "HC_SESSION",
+  "HC_CONFIG",
+  "HC_INSTALL_DIR",
+  "XDG_STATE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_RUNTIME_DIR",
+]);
+
+function isRelevantHerdrEnvKey(key: string): boolean {
+  return LOGIN_SHELL_ENV_KEYS.has(key) || key.startsWith("HERDR_SOCKET");
+}
+
+function mergeLoginShellEnv(
+  baseEnv: Readonly<Record<string, string | undefined>>,
+  loginEnv: Readonly<Record<string, string>> | undefined,
+  platform: NodeJS.Platform,
+): Record<string, string | undefined> {
+  if (!loginEnv) return { ...baseEnv };
+  const merged: Record<string, string | undefined> = { ...baseEnv };
+  const delimiter = platform === "win32" ? ";" : ":";
+  for (const [key, value] of Object.entries(loginEnv)) {
+    if (!isRelevantHerdrEnvKey(key) || !value) continue;
+    if (key === "PATH") {
+      const existing = merged.PATH ?? "";
+      const combined = [
+        ...value.split(delimiter),
+        ...existing.split(delimiter),
+      ].filter((part) => part.trim().length > 0);
+      merged.PATH = [...new Set(combined)].join(delimiter);
+    } else if (!merged[key]) {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+let cachedDefaultDarwinLoginEnv: Readonly<Record<string, string>> | undefined;
+let defaultDarwinLoginEnvSettled = false;
+let defaultDarwinLoginEnvPromise: Promise<
+  Readonly<Record<string, string>> | undefined
+> | null = null;
+
+async function resolveBoundedLoginShellEnv(
+  deps: HerdrCoreDetectorDeps,
+  platform: NodeJS.Platform,
+): Promise<Readonly<Record<string, string>> | undefined> {
+  if (platform !== "darwin") return undefined;
+  const timeoutMs = deps.loginShellTimeoutMs ?? LOGIN_SHELL_ENV_TIMEOUT_MS;
+  const raceWithTimeout = async (
+    source: Promise<Readonly<Record<string, string>> | undefined>,
+  ): Promise<Readonly<Record<string, string>> | undefined> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        source.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  if (deps.loginShellEnv) {
+    return raceWithTimeout(deps.loginShellEnv);
+  }
+  if (deps.readLoginShellEnv) {
+    return raceWithTimeout(deps.readLoginShellEnv(timeoutMs));
+  }
+  // When caller passes an explicit env override in unit tests, do not spawn a
+  // real host login shell unless readLoginShellEnv/loginShellEnv was provided.
+  if (deps.env !== undefined) {
+    return undefined;
+  }
+  if (defaultDarwinLoginEnvSettled) {
+    return cachedDefaultDarwinLoginEnv;
+  }
+  defaultDarwinLoginEnvPromise ??= loginShellEnvironment()
+    .then((env) => {
+      cachedDefaultDarwinLoginEnv = env;
+      defaultDarwinLoginEnvSettled = true;
+      return env;
+    })
+    .catch(() => {
+      defaultDarwinLoginEnvSettled = true;
+      return undefined;
+    });
+  return raceWithTimeout(defaultDarwinLoginEnvPromise);
+}
 
 function isSafeAbsolutePath(
   candidate: string,
@@ -131,9 +435,13 @@ export function isValidHerdrCoreSession(session: string): boolean {
 
 export function resolveHerdrCoreSession(
   env: Readonly<Record<string, string | undefined>>,
+  config?: HerdrCoreConfigToml,
 ): string {
   const raw = env.HC_SESSION?.trim();
-  return raw && isValidHerdrCoreSession(raw) ? raw : DEFAULT_SESSION;
+  if (raw && isValidHerdrCoreSession(raw)) return raw;
+  const cfgSession = config?.session?.trim();
+  if (cfgSession && isValidHerdrCoreSession(cfgSession)) return cfgSession;
+  return DEFAULT_SESSION;
 }
 
 /**
@@ -144,19 +452,42 @@ export function resolveHerdrCoreSession(
  */
 export function resolveHerdrCoreSocketPath(options: {
   readonly isSocket?: (candidate: string) => boolean;
+  readonly readFile?: (candidate: string) => string | null;
+  readonly config?: HerdrCoreConfigToml;
   readonly platform: NodeJS.Platform;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly homeDir: string;
 }): string | null {
   const { platform, env, homeDir } = options;
-  const session = resolveHerdrCoreSession(env);
+  const config =
+    options.config ??
+    readHerdrCoreConfigToml({
+      platform,
+      env,
+      homeDir,
+      readFile: options.readFile,
+    });
+  const session = resolveHerdrCoreSession(env, config);
 
   const override = env.HC_SOCKET?.trim();
   if (override && isSafeAbsolutePath(override, platform)) {
     return override;
   }
 
+  const configSocket = config.socket?.trim();
+  if (configSocket && isSafeAbsolutePath(configSocket, platform)) {
+    return configSocket;
+  }
+
   if (platform === "win32") {
+    if (config.stateDir && isSafeAbsolutePath(config.stateDir, platform)) {
+      return path.win32.join(
+        config.stateDir,
+        "herdr-core",
+        session,
+        `${session}.sock`,
+      );
+    }
     const rawLocalAppData = env.LOCALAPPDATA?.trim();
     const localAppData =
       rawLocalAppData && isSafeAbsolutePath(rawLocalAppData, platform)
@@ -175,6 +506,9 @@ export function resolveHerdrCoreSocketPath(options: {
   const uid = process.getuid?.();
   const runtimeDir =
     env.XDG_RUNTIME_DIR?.trim() ||
+    (config.runtimeDir && isSafeAbsolutePath(config.runtimeDir, platform)
+      ? config.runtimeDir
+      : "") ||
     (platform === "linux" && uid !== undefined ? `/run/user/${uid}` : "");
   if (isSafeAbsolutePath(runtimeDir, platform)) {
     const candidate = path.posix.join(
@@ -183,6 +517,15 @@ export function resolveHerdrCoreSocketPath(options: {
       `${session}.sock`,
     );
     if ((options.isSocket ?? defaultIsSocket)(candidate)) return candidate;
+  }
+
+  if (config.stateDir && isSafeAbsolutePath(config.stateDir, platform)) {
+    return path.posix.join(
+      config.stateDir,
+      "herdr-core",
+      session,
+      `${session}.sock`,
+    );
   }
 
   const xdgState = env.XDG_STATE_HOME?.trim();
@@ -323,17 +666,30 @@ export function probeHerdrCoreFast(
   cachedDetection?: HerdrCoreDetection,
 ): HerdrCoreDetection {
   const platform = deps.platform ?? process.platform;
-  const env = deps.env ?? process.env;
+  const baseEnv = deps.env ?? process.env;
+  const env =
+    platform === "darwin" &&
+    deps.env === undefined &&
+    cachedDefaultDarwinLoginEnv
+      ? mergeLoginShellEnv(baseEnv, cachedDefaultDarwinLoginEnv, platform)
+      : baseEnv;
   const homeDir = deps.homeDir ?? os.homedir();
   const exists = deps.exists ?? existsSync;
   const isSocket = deps.isSocket ?? defaultIsSocket;
+  const config = readHerdrCoreConfigToml({
+    platform,
+    env,
+    homeDir,
+    readFile: deps.readFile,
+  });
 
-  const session = resolveHerdrCoreSession(env);
+  const session = resolveHerdrCoreSession(env, config);
   const socketPath = resolveHerdrCoreSocketPath({
     platform,
     env,
     homeDir,
     isSocket,
+    config,
   });
   const running = Boolean(
     socketPath &&
@@ -365,18 +721,27 @@ export async function detectHerdrCore(
   deps: HerdrCoreDetectorDeps = {},
 ): Promise<HerdrCoreDetection> {
   const platform = deps.platform ?? process.platform;
-  const env = deps.env ?? process.env;
+  const baseEnv = deps.env ?? process.env;
+  const loginEnv = await resolveBoundedLoginShellEnv(deps, platform);
+  const env = mergeLoginShellEnv(baseEnv, loginEnv, platform);
   const homeDir = deps.homeDir ?? os.homedir();
   const exists = deps.exists ?? existsSync;
   const isSocket = deps.isSocket ?? defaultIsSocket;
   const runCommand = deps.runCommand ?? defaultRunCommand;
+  const config = readHerdrCoreConfigToml({
+    platform,
+    env,
+    homeDir,
+    readFile: deps.readFile,
+  });
 
-  const session = resolveHerdrCoreSession(env);
+  const session = resolveHerdrCoreSession(env, config);
   const socketPath = resolveHerdrCoreSocketPath({
     platform,
     env,
     homeDir,
     isSocket,
+    config,
   });
   const binaryPath = locateHerdrCoreBinary({
     platform,

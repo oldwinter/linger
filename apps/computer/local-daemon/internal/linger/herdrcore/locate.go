@@ -62,7 +62,7 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 	if executable == "" {
 		return Installation{}, false
 	}
-	session := SessionName(environment)
+	session := sessionNameForOS(goos, environment)
 	if goos == "windows" {
 		return Installation{
 			Executable:  executable,
@@ -71,7 +71,7 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 			stateSocket: resolveStateSocketForOS(goos, environment, session),
 		}, true
 	}
-	socket := SocketPath(environment)
+	socket := socketPathForOS(goos, environment)
 	transport := TransportUnixSocket
 	if socket == "" {
 		transport = TransportConnectStdio
@@ -85,11 +85,18 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 	}, true
 }
 
-// SessionName returns the herdr-core session selected by HC_SESSION, falling
-// back to DefaultSession when unset or invalid.
+// SessionName returns the herdr-core session selected by HC_SESSION, else
+// config.toml, falling back to DefaultSession when unset or invalid.
 func SessionName(environment map[string]string) string {
-	if session := strings.TrimSpace(environment["HC_SESSION"]); isValidSessionName(session) {
+	return sessionNameForOS(runtime.GOOS, environment)
+}
+
+func sessionNameForOS(goos string, environment map[string]string) string {
+	if session := strings.TrimSpace(lookupEnv(goos, environment, "HC_SESSION")); isValidSessionName(session) {
 		return session
+	}
+	if cfg := ReadConfigTOML(goos, environment); isValidSessionName(cfg.Session) {
+		return cfg.Session
 	}
 	return DefaultSession
 }
@@ -104,28 +111,43 @@ func isValidSessionName(session string) bool {
 	return true
 }
 
-// SocketPath checks HC_SOCKET first, then the current core's runtime socket, else
+// SocketPath checks HC_SOCKET first, then config.toml socket override, then
+// the current core's runtime socket, else config.toml state_dir /
 // $XDG_STATE_HOME/herdr-core/<session>/<session>.sock, else
 // $HOME/.local/state/herdr-core/<session>/<session>.sock.
 func SocketPath(environment map[string]string) string {
-	if path := strings.TrimSpace(environment["HC_SOCKET"]); filepath.IsAbs(path) {
+	return socketPathForOS(runtime.GOOS, environment)
+}
+
+func socketPathForOS(goos string, environment map[string]string) string {
+	if path := strings.TrimSpace(lookupEnv(goos, environment, "HC_SOCKET")); isSafeStateAbsForOS(goos, path) {
 		return path
 	}
-	session := SessionName(environment)
-	run := strings.TrimSpace(environment["XDG_RUNTIME_DIR"])
-	if run == "" && runtime.GOOS == "linux" {
+	cfg := ReadConfigTOML(goos, environment)
+	if isSafeStateAbsForOS(goos, cfg.Socket) {
+		return cfg.Socket
+	}
+	session := sessionNameForOS(goos, environment)
+	run := strings.TrimSpace(lookupEnv(goos, environment, "XDG_RUNTIME_DIR"))
+	if run == "" && isSafeStateAbsForOS(goos, cfg.RuntimeDir) {
+		run = cfg.RuntimeDir
+	}
+	if run == "" && goos == "linux" {
 		run = fmt.Sprintf("/run/user/%d", os.Getuid())
 	}
-	if filepath.IsAbs(run) {
+	if isSafeStateAbsForOS(goos, run) {
 		socket := filepath.Join(run, "herdr-core", session+".sock")
 		if validateUnixSocket(socket) == nil {
 			return socket
 		}
 	}
-	if state := strings.TrimSpace(environment["XDG_STATE_HOME"]); filepath.IsAbs(state) {
+	if isSafeStateAbsForOS(goos, cfg.StateDir) {
+		return joinStatePathForOS(goos, cfg.StateDir, "herdr-core", session, session+".sock")
+	}
+	if state := strings.TrimSpace(lookupEnv(goos, environment, "XDG_STATE_HOME")); isSafeStateAbsForOS(goos, state) {
 		return filepath.Join(state, "herdr-core", session, session+".sock")
 	}
-	if home := strings.TrimSpace(environment["HOME"]); filepath.IsAbs(home) {
+	if home := strings.TrimSpace(lookupEnv(goos, environment, "HOME")); isSafeStateAbsForOS(goos, home) {
 		return filepath.Join(home, ".local", "state", "herdr-core", session, session+".sock")
 	}
 	return ""
@@ -277,6 +299,13 @@ func resolveStateSocketForOS(goos string, environment map[string]string, session
 	}
 	if override := strings.TrimSpace(lookupEnv(goos, environment, "HC_SOCKET")); isSafeStateAbsForOS(goos, override) {
 		return override
+	}
+	cfg := ReadConfigTOML(goos, environment)
+	if isSafeStateAbsForOS(goos, cfg.Socket) {
+		return cfg.Socket
+	}
+	if isSafeStateAbsForOS(goos, cfg.StateDir) {
+		return joinStatePathForOS(goos, cfg.StateDir, "herdr-core", session, session+".sock")
 	}
 	if goos == "windows" {
 		localAppData := strings.TrimSpace(lookupEnv(goos, environment, "LOCALAPPDATA"))

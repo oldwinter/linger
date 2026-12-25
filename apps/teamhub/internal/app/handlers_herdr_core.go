@@ -278,6 +278,12 @@ func (a *App) writeHerdrCoreGatewayError(c *gin.Context, operation string, err e
 			a.writeError(c, http.StatusConflict, "HERDR_CORE_CONFLICT", toolErr.Message)
 		case "outcome_unknown":
 			a.writeError(c, http.StatusGatewayTimeout, "HERDR_CORE_TIMEOUT", toolErr.Message)
+		case "pty_exhausted":
+			a.writeError(c, http.StatusServiceUnavailable, "pty_exhausted", toolErr.Message)
+		case "non_gui_session":
+			a.writeError(c, http.StatusConflict, "HERDR_CORE_NON_GUI_SESSION", toolErr.Message)
+		case "cooldown":
+			a.writeError(c, http.StatusTooManyRequests, "HERDR_CORE_REPAIR_COOLDOWN", toolErr.Message)
 		case "unavailable", "herdr_core_unavailable", "computer_unavailable":
 			a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", toolErr.Message)
 		default:
@@ -296,6 +302,14 @@ func writeHerdrCoreJSON(c *gin.Context, status int, payload any) {
 
 func (a *App) getHerdrCoreStatus(c *gin.Context) {
 	result, ok := a.callOwnerHerdrCore(c, "status", map[string]any{}, 0)
+	if !ok {
+		return
+	}
+	writeHerdrCoreJSON(c, http.StatusOK, result)
+}
+
+func (a *App) repairHerdrCoreSession(c *gin.Context) {
+	result, ok := a.callOwnerHerdrCore(c, "session_repair", map[string]any{}, 0)
 	if !ok {
 		return
 	}
@@ -1576,7 +1590,7 @@ func (a *App) callAgentHerdrCore(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusForbidden, agentapi.AgentApiErrorCodeOperationForbidden, "Mutating herdr-core tools are forbidden under read_only_sweep policy")
 		return
 	}
-	if !request.ToolName.Valid() || request.ToolName == agentapi.Answer {
+	if !request.ToolName.Valid() || request.ToolName == agentapi.Answer || request.ToolName == agentapi.SessionRepair {
 		a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Unsupported herdr-core tool name")
 		return
 	}
@@ -1674,7 +1688,7 @@ func (a *App) callAgentHerdrCore(c *gin.Context) {
 			case "not_found", "terminal_not_found", "doc_not_found":
 				a.writeAgentAPIError(c, http.StatusNotFound, agentapi.AgentApiErrorCodeNotFound, toolErr.Message)
 				return
-			case "computer_unavailable", "unavailable", "herdr_core_unavailable":
+			case "computer_unavailable", "unavailable", "herdr_core_unavailable", "pty_exhausted":
 				a.writeAgentAPIError(c, http.StatusServiceUnavailable, agentapi.AgentApiErrorCodeDependencyUnavailable, toolErr.Message)
 				return
 			default:

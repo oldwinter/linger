@@ -5366,6 +5366,54 @@ func (e HerdrCoreTerminalState) Valid() bool {
 	}
 }
 
+// Defines values for HerdrCoreTerminalHealthKind.
+const (
+	HerdrCoreTerminalHealthKindDisconnected HerdrCoreTerminalHealthKind = "disconnected"
+	HerdrCoreTerminalHealthKindOk           HerdrCoreTerminalHealthKind = "ok"
+	HerdrCoreTerminalHealthKindUsageLimit   HerdrCoreTerminalHealthKind = "usage_limit"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreTerminalHealthKind enum.
+func (e HerdrCoreTerminalHealthKind) Valid() bool {
+	switch e {
+	case HerdrCoreTerminalHealthKindDisconnected:
+		return true
+	case HerdrCoreTerminalHealthKindOk:
+		return true
+	case HerdrCoreTerminalHealthKindUsageLimit:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreTerminalHealthWindowKind.
+const (
+	HerdrCoreTerminalHealthWindow5H      HerdrCoreTerminalHealthWindowKind = "5h"
+	HerdrCoreTerminalHealthWindowDaily   HerdrCoreTerminalHealthWindowKind = "daily"
+	HerdrCoreTerminalHealthWindowMonthly HerdrCoreTerminalHealthWindowKind = "monthly"
+	HerdrCoreTerminalHealthWindowSession HerdrCoreTerminalHealthWindowKind = "session"
+	HerdrCoreTerminalHealthWindowWeekly  HerdrCoreTerminalHealthWindowKind = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreTerminalHealthWindowKind enum.
+func (e HerdrCoreTerminalHealthWindowKind) Valid() bool {
+	switch e {
+	case HerdrCoreTerminalHealthWindow5H:
+		return true
+	case HerdrCoreTerminalHealthWindowDaily:
+		return true
+	case HerdrCoreTerminalHealthWindowMonthly:
+		return true
+	case HerdrCoreTerminalHealthWindowSession:
+		return true
+	case HerdrCoreTerminalHealthWindowWeekly:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HerdrCoreTerminalSendRequestIf.
 const (
 	HerdrCoreTerminalSendRequestIfBlocked HerdrCoreTerminalSendRequestIf = "blocked"
@@ -24500,6 +24548,13 @@ type HerdrCoreDocPutResponse struct {
 	Version int64 `json:"version"`
 }
 
+// HerdrCoreLoginSession macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
+type HerdrCoreLoginSession struct {
+	Gui               bool   `json:"gui"`
+	ManagerName       string `json:"manager_name"`
+	RetiredSshHolders int    `json:"retired_ssh_holders"`
+}
+
 // HerdrCoreMachine Summary of one local or remote machine known to herdr-core.
 type HerdrCoreMachine struct {
 	Host                 *string                `json:"host,omitempty"`
@@ -24514,6 +24569,13 @@ type HerdrCoreMachine struct {
 // HerdrCoreMachinesResponse defines model for HerdrCoreMachinesResponse.
 type HerdrCoreMachinesResponse struct {
 	Machines []HerdrCoreMachine `json:"machines"`
+}
+
+// HerdrCorePtyUsage Host PTY allocation telemetry and safety reserve margin.
+type HerdrCorePtyUsage struct {
+	Max     int `json:"max"`
+	Reserve int `json:"reserve"`
+	Used    int `json:"used"`
 }
 
 // HerdrCoreRuleCondition Optional My Rules filter matching herdr-core event attributes.
@@ -24531,19 +24593,40 @@ type HerdrCoreRuleCondition struct {
 	Machine *string `json:"machine,omitempty"`
 }
 
+// HerdrCoreSessionRepairResponse Result of an explicit owner-triggered macOS login session repair.
+type HerdrCoreSessionRepairResponse struct {
+	AlreadyHealthy   *bool `json:"already_healthy,omitempty"`
+	HandedOffHolders *int  `json:"handed_off_holders,omitempty"`
+
+	// LoginSession macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
+	LoginSession HerdrCoreLoginSession `json:"login_session"`
+	Message      *string               `json:"message,omitempty"`
+	Reason       *string               `json:"reason,omitempty"`
+	Repaired     bool                  `json:"repaired"`
+}
+
 // HerdrCoreStatusResponse defines model for HerdrCoreStatusResponse.
 type HerdrCoreStatusResponse struct {
-	Available     bool               `json:"available"`
-	BlockedCount  int                `json:"blocked_count"`
-	CoreId        string             `json:"core_id"`
-	CoreName      string             `json:"core_name"`
-	FinishedCount int                `json:"finished_count"`
-	LiveCount     int                `json:"live_count"`
-	Machines      []HerdrCoreMachine `json:"machines"`
-	Pid           int64              `json:"pid"`
-	UptimeMs      int64              `json:"uptime_ms"`
-	Version       string             `json:"version"`
-	WorkingCount  int                `json:"working_count"`
+	Available    bool   `json:"available"`
+	BlockedCount int    `json:"blocked_count"`
+	CoreId       string `json:"core_id"`
+	CoreName     string `json:"core_name"`
+
+	// Features Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1).
+	Features      *[]string `json:"features,omitempty"`
+	FinishedCount int       `json:"finished_count"`
+	LiveCount     int       `json:"live_count"`
+
+	// LoginSession macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
+	LoginSession *HerdrCoreLoginSession `json:"login_session,omitempty"`
+	Machines     []HerdrCoreMachine     `json:"machines"`
+	Pid          int64                  `json:"pid"`
+
+	// PtyUsage Host PTY allocation telemetry and safety reserve margin.
+	PtyUsage     *HerdrCorePtyUsage `json:"pty_usage,omitempty"`
+	UptimeMs     int64              `json:"uptime_ms"`
+	Version      string             `json:"version"`
+	WorkingCount int                `json:"working_count"`
 }
 
 // HerdrCoreTemplate Reusable terminal launch template declared in herdr-core.
@@ -24569,15 +24652,18 @@ type HerdrCoreTerminal struct {
 	Address string `json:"address"`
 
 	// CodingAssistant Whether this terminal reports a supported coding assistant, without forwarding process arguments.
-	CodingAssistant *bool             `json:"coding_assistant,omitempty"`
-	Cols            int               `json:"cols"`
-	CreatedMs       int64             `json:"created_ms"`
-	Cwd             string            `json:"cwd"`
-	ExitCode        *int              `json:"exit_code"`
-	FinishedMs      *int64            `json:"finished_ms"`
-	ForegroundCwd   string            `json:"foreground_cwd"`
-	Keep            bool              `json:"keep"`
-	Labels          map[string]string `json:"labels"`
+	CodingAssistant *bool  `json:"coding_assistant,omitempty"`
+	Cols            int    `json:"cols"`
+	CreatedMs       int64  `json:"created_ms"`
+	Cwd             string `json:"cwd"`
+	ExitCode        *int   `json:"exit_code"`
+	FinishedMs      *int64 `json:"finished_ms"`
+	ForegroundCwd   string `json:"foreground_cwd"`
+
+	// Health Dual-channel pane health evaluation (bounded transcript tail plus rate-limited screen inspection).
+	Health *HerdrCoreTerminalHealth `json:"health,omitempty"`
+	Keep   bool                     `json:"keep"`
+	Labels map[string]string        `json:"labels"`
 
 	// Machine Remote machine name, or empty string for the local machine.
 	Machine  string                   `json:"machine"`
@@ -24599,6 +24685,29 @@ type HerdrCoreTerminalState string
 type HerdrCoreTerminalDeleteResponse struct {
 	Removed bool `json:"removed"`
 }
+
+// HerdrCoreTerminalHealth Dual-channel pane health evaluation (bounded transcript tail plus rate-limited screen inspection).
+type HerdrCoreTerminalHealth struct {
+	Kind HerdrCoreTerminalHealthKind `json:"kind"`
+
+	// Message Human-readable health summary.
+	Message *string `json:"message,omitempty"`
+
+	// ResetAt Optional ISO-8601 or normalized reset timestamp when usage_limit is detected.
+	ResetAt *string `json:"reset_at,omitempty"`
+
+	// ResumeCmd Optional command to resume a disconnected or rate-limited session.
+	ResumeCmd *string `json:"resume_cmd,omitempty"`
+
+	// WindowKind Optional provider quota window classification.
+	WindowKind *HerdrCoreTerminalHealthWindowKind `json:"window_kind,omitempty"`
+}
+
+// HerdrCoreTerminalHealthKind defines model for HerdrCoreTerminalHealth.Kind.
+type HerdrCoreTerminalHealthKind string
+
+// HerdrCoreTerminalHealthWindowKind Optional provider quota window classification.
+type HerdrCoreTerminalHealthWindowKind string
 
 // HerdrCoreTerminalInterruptRequest defines model for HerdrCoreTerminalInterruptRequest.
 type HerdrCoreTerminalInterruptRequest struct {

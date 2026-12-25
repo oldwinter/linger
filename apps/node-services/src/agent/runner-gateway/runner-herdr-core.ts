@@ -47,6 +47,7 @@ export const HERDR_CORE_TOOL_NAMES = [
   "doc_get",
   "doc_set",
   "answer",
+  "session_repair",
   "worktree_create",
   "worktree_list",
   "worktree_status",

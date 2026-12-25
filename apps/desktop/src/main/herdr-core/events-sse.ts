@@ -12,7 +12,16 @@ import {
   type HerdrCoreDialTarget,
   type HerdrCoreFrame,
 } from "./protocol.js";
-import type { HerdrCoreTerminal } from "./types.js";
+import {
+  applyPaneHealthToTerminal,
+  type PaneHealthEvaluator,
+} from "./pane-health.js";
+import {
+  formatPtyExhaustedMessage,
+  isPtyExhaustedError,
+  PTY_EXHAUSTED_CODE,
+} from "./session-pty.js";
+import type { HerdrCorePtyUsage, HerdrCoreTerminal } from "./types.js";
 
 const MAX_ACTIVE_SSE_STREAMS = 16;
 const MAX_PENDING_EVENT_FRAMES = 512;
@@ -31,6 +40,13 @@ export interface HandleHerdrCoreEventsSseOptions {
   readonly query: URLSearchParams;
   readonly extraHeaders: OutgoingHttpHeaders;
   readonly activeSessions: Set<{ close: () => void }>;
+  readonly sseStreams?: Set<{ close: () => void }>;
+  readonly paneHealth?: PaneHealthEvaluator;
+  readonly readScreen?: (
+    address: string,
+    lines: number,
+  ) => Promise<string | null>;
+  readonly getTerminal?: (address: string) => Promise<HerdrCoreTerminal | null>;
   readonly validateIdentifier: (raw: unknown) => string | null;
   readonly writeError: (
     res: ServerResponse,
@@ -41,11 +57,21 @@ export interface HandleHerdrCoreEventsSseOptions {
   ) => void;
 }
 
-export function mapRpcError(error: unknown): {
+export function mapRpcError(
+  error: unknown,
+  ptyUsage?: HerdrCorePtyUsage | null,
+): {
   readonly status: number;
   readonly code: string;
   readonly message: string;
 } {
+  if (isPtyExhaustedError(error)) {
+    return {
+      status: 503,
+      code: PTY_EXHAUSTED_CODE,
+      message: formatPtyExhaustedMessage(ptyUsage ?? null),
+    };
+  }
   if (error instanceof HerdrCoreRpcError) {
     switch (error.kind) {
       case "not_found":
@@ -107,6 +133,10 @@ export async function handleHerdrCoreEventsSse({
   query,
   extraHeaders,
   activeSessions,
+  sseStreams,
+  paneHealth,
+  readScreen,
+  getTerminal,
   validateIdentifier,
   writeError,
 }: HandleHerdrCoreEventsSseOptions): Promise<void> {
@@ -194,6 +224,34 @@ export async function handleHerdrCoreEventsSse({
     framedSession.sendCredit(eventChannel, bytes);
   };
 
+  let trackedTerminals = new Map<string, HerdrCoreTerminal>();
+
+  const enrichTerminals = async (
+    terminals: readonly HerdrCoreTerminal[],
+  ): Promise<HerdrCoreTerminal[]> => {
+    trackedTerminals = new Map(terminals.map((term) => [term.address, term]));
+    if (!paneHealth) return [...terminals];
+    const live = new Set<string>();
+    const out: HerdrCoreTerminal[] = [];
+    for (const term of terminals) {
+      if (term.state === "live") {
+        live.add(term.address);
+        const evaluation = await paneHealth.evaluate(term, readScreen);
+        out.push(applyPaneHealthToTerminal(term, evaluation));
+      } else {
+        out.push(term);
+      }
+    }
+    paneHealth.prune(live);
+    return out;
+  };
+
+  let eventQueue: Promise<void> = Promise.resolve();
+
+  const enqueueEmit = (task: () => Promise<void>): void => {
+    eventQueue = eventQueue.then(task).catch(() => undefined);
+  };
+
   const emitRpcLine = (rawLine: string): void => {
     const trimmed = rawLine.trim();
     if (!trimmed) return;
@@ -210,25 +268,78 @@ export async function handleHerdrCoreEventsSse({
       return;
     }
     if (parsed.method === "heartbeat") {
-      writeSse("event: heartbeat\ndata: {}\n\n");
+      enqueueEmit(async () => {
+        writeSse("event: heartbeat\ndata: {}\n\n");
+      });
       return;
     }
     if (parsed.method === "event" && parsed.params) {
-      const seq = parsed.params.seq;
+      const paramsObj = parsed.params;
+      const seq = paramsObj.seq;
       const idLine =
         typeof seq === "number" && Number.isFinite(seq) ? `id: ${seq}\n` : "";
-      writeSse(
-        `event: event\n${idLine}data: ${JSON.stringify(parsed.params)}\n\n`,
-      );
+      enqueueEmit(async () => {
+        if (closed) return;
+        let outgoing = paramsObj;
+        const evType = typeof paramsObj.type === "string" ? paramsObj.type : "";
+        const evTerminal =
+          typeof paramsObj.terminal === "string" ? paramsObj.terminal : "";
+        if (evType === "removed" && evTerminal) {
+          trackedTerminals.delete(evTerminal);
+        }
+        if (
+          paneHealth &&
+          evTerminal &&
+          (evType === "status" || evType === "turn" || evType === "created")
+        ) {
+          const term =
+            trackedTerminals.get(evTerminal) ??
+            (getTerminal
+              ? await getTerminal(evTerminal).catch(() => null)
+              : null);
+          if (term && !closed) {
+            const evaluation = await paneHealth.evaluate(term, readScreen);
+            const rawData =
+              paramsObj.data &&
+              typeof paramsObj.data === "object" &&
+              !Array.isArray(paramsObj.data)
+                ? (paramsObj.data as Record<string, unknown>)
+                : undefined;
+            if (rawData) {
+              outgoing = {
+                ...paramsObj,
+                data: {
+                  ...rawData,
+                  health: evaluation.health,
+                },
+              };
+            }
+          }
+        }
+        writeSse(
+          `event: event\n${idLine}data: ${JSON.stringify(outgoing)}\n\n`,
+        );
+      });
       return;
     }
     if (parsed.method === "missed" && parsed.params) {
-      const seq = parsed.params.seq;
+      const paramsObj = parsed.params;
+      const seq = paramsObj.seq;
       const idLine =
         typeof seq === "number" && Number.isFinite(seq) ? `id: ${seq}\n` : "";
-      writeSse(
-        `event: missed\n${idLine}data: ${JSON.stringify(parsed.params)}\n\n`,
-      );
+      enqueueEmit(async () => {
+        if (closed) return;
+        let outgoing = paramsObj;
+        if (paneHealth && Array.isArray(paramsObj.terminals)) {
+          const enriched = await enrichTerminals(
+            paramsObj.terminals as readonly HerdrCoreTerminal[],
+          );
+          outgoing = { ...paramsObj, terminals: enriched };
+        }
+        writeSse(
+          `event: missed\n${idLine}data: ${JSON.stringify(outgoing)}\n\n`,
+        );
+      });
     }
   };
 
@@ -276,6 +387,7 @@ export async function handleHerdrCoreEventsSse({
     lineBuffer = "";
     res.off("drain", drain);
     activeSseStreams.delete(sseHandle);
+    sseStreams?.delete(sseHandle);
     activeSessions.delete(sseHandle);
     if (framedSession) {
       if (eventChannel !== null) {
@@ -294,6 +406,7 @@ export async function handleHerdrCoreEventsSse({
   };
 
   activeSseStreams.add(sseHandle);
+  sseStreams?.add(sseHandle);
   activeSessions.add(sseHandle);
 
   // Node 16+ emits req "close" as soon as a bodyless GET finishes reading;
@@ -375,7 +488,9 @@ export async function handleHerdrCoreEventsSse({
     res.flushHeaders?.();
     headersSent = true;
 
-    const { seq, terminals } = sub;
+    const { seq } = sub;
+    const terminals = await enrichTerminals(sub.terminals);
+    if (closed) return;
     const snapshotPayload = { seq, terminals };
     writeSse(
       `event: snapshot\nid: ${seq}\ndata: ${JSON.stringify(snapshotPayload)}\n\n`,

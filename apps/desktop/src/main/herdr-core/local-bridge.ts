@@ -33,6 +33,19 @@ import {
   type HerdrCoreFrame,
 } from "./protocol.js";
 import {
+  applyPaneHealthToTerminal,
+  FEATURE_HERDR_CORE_PANE_HEALTH_V1,
+  PaneHealthEvaluator,
+  type PaneHealthEvaluatorOptions,
+} from "./pane-health.js";
+import {
+  HerdrCoreSessionRepairer,
+  readHostPtyUsage,
+  SessionRepairError,
+  type PtyUsageDeps,
+  type SessionRepairerDeps,
+} from "./session-pty.js";
+import {
   MAX_HERDR_CORE_DOC_BYTES,
   MAX_HERDR_CORE_PUT_BYTES,
   terminalStatusWord,
@@ -89,6 +102,12 @@ const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
   "prototype",
 ]);
 
+export interface HerdrCorePowerMonitor {
+  on(event: "resume", listener: () => void): unknown;
+  off?(event: "resume", listener: () => void): unknown;
+  removeListener?(event: "resume", listener: () => void): unknown;
+}
+
 export interface HerdrCoreLocalBridgeOptions {
   readonly port?: number;
   readonly token?: string;
@@ -99,6 +118,11 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly requestDaemon?: import("../local-vaults.js").DaemonControlRequester;
   readonly dialTargetOverride?: () => HerdrCoreDialTarget;
   readonly worktreeService?: HerdrCoreWorktreePort;
+  readonly powerMonitor?: HerdrCorePowerMonitor;
+  readonly onResume?: () => void;
+  readonly paneHealthOptions?: PaneHealthEvaluatorOptions;
+  readonly sessionRepairerDeps?: SessionRepairerDeps;
+  readonly ptyUsageDeps?: PtyUsageDeps;
   readonly log?: Logger;
 }
 
@@ -701,11 +725,15 @@ export class HerdrCoreLocalBridge {
   readonly #maxPutBytes: number;
   readonly #maxSessions: number;
   readonly #worktreeService: HerdrCoreWorktreePort | undefined;
+  readonly #paneHealth: PaneHealthEvaluator;
+  readonly #sessionRepairer: HerdrCoreSessionRepairer;
   readonly #sockets = new Set<Duplex>();
   readonly #activeSessions = new Set<{ close: () => void }>();
+  readonly #activeSseStreams = new Set<{ close: () => void }>();
   #server: http.Server | undefined;
   #listenPort: number | undefined;
   #lastDetection: HerdrCoreDetection | undefined;
+  #resumeListener: (() => void) | undefined;
 
   constructor(options: HerdrCoreLocalBridgeOptions = {}) {
     this.#options = options;
@@ -716,6 +744,10 @@ export class HerdrCoreLocalBridge {
       options.maxSessions ?? DEFAULT_MAX_SESSIONS,
     );
     this.#worktreeService = options.worktreeService;
+    this.#paneHealth = new PaneHealthEvaluator(options.paneHealthOptions);
+    this.#sessionRepairer = new HerdrCoreSessionRepairer(
+      options.sessionRepairerDeps,
+    );
   }
 
   running(): boolean {
@@ -844,13 +876,48 @@ export class HerdrCoreLocalBridge {
 
     this.#server = server;
     this.#listenPort = boundPort;
+    if (this.#options.powerMonitor && !this.#resumeListener) {
+      const onResume = (): void => {
+        this.#handleOsResume();
+      };
+      this.#resumeListener = onResume;
+      this.#options.powerMonitor.on("resume", onResume);
+    }
     this.#options.log?.info("herdr_core.bridge_started", {
       port: boundPort,
     });
     return boundPort;
   }
 
+  #handleOsResume(): void {
+    this.#options.log?.info("herdr_core.os_resume_reconnect", {
+      active_sse_streams: this.#activeSseStreams.size,
+    });
+    for (const stream of [...this.#activeSseStreams]) {
+      this.#activeSseStreams.delete(stream);
+      try {
+        stream.close();
+      } catch {
+        // Ignore teardown errors on OS wake.
+      }
+    }
+    void this.detect().catch(() => undefined);
+    this.#options.onResume?.();
+  }
+
   async stop(): Promise<void> {
+    if (this.#resumeListener && this.#options.powerMonitor) {
+      const listener = this.#resumeListener;
+      this.#resumeListener = undefined;
+      if (typeof this.#options.powerMonitor.off === "function") {
+        this.#options.powerMonitor.off("resume", listener);
+      } else if (
+        typeof this.#options.powerMonitor.removeListener === "function"
+      ) {
+        this.#options.powerMonitor.removeListener("resume", listener);
+      }
+    }
+    this.#activeSseStreams.clear();
     for (const session of [...this.#activeSessions]) {
       this.#activeSessions.delete(session);
       try {
@@ -1169,6 +1236,11 @@ export class HerdrCoreLocalBridge {
       return;
     }
 
+    if (subPath === "/session/repair" && method === "POST") {
+      await this.#handleSessionRepair(res, extraHeaders);
+      return;
+    }
+
     if (subPath === "/worktrees" || subPath.startsWith("/worktrees/")) {
       await this.#dispatchWorktreeHttp(req, res, subPath, query, extraHeaders);
       return;
@@ -1197,6 +1269,8 @@ export class HerdrCoreLocalBridge {
           query,
           extraHeaders,
           activeSessions: this.#activeSessions,
+          sseStreams: this.#activeSseStreams,
+          paneHealth: this.#paneHealth,
           validateIdentifier,
           writeError,
         });
@@ -1210,8 +1284,33 @@ export class HerdrCoreLocalBridge {
           "terminal.list",
           { all },
         );
-        const allTerminals = list.terminals ?? [];
-        const terminals = filterTerminalsList(allTerminals, query);
+        const rawTerminals = list.terminals ?? [];
+        const liveAddresses = new Set<string>();
+        const enrichedTerminals: HerdrCoreTerminal[] = [];
+        for (const term of rawTerminals) {
+          if (term.state === "live") {
+            liveAddresses.add(term.address);
+            const evaluation = await this.#paneHealth.evaluate(
+              term,
+              async (address, lines) => {
+                const readRes = await callHerdrCoreRpc<{
+                  readonly text?: string;
+                }>(
+                  target,
+                  "terminal.read",
+                  { terminal: address, lines },
+                  3_000,
+                ).catch(() => null);
+                return typeof readRes?.text === "string" ? readRes.text : null;
+              },
+            );
+            enrichedTerminals.push(applyPaneHealthToTerminal(term, evaluation));
+          } else {
+            enrichedTerminals.push(term);
+          }
+        }
+        this.#paneHealth.prune(liveAddresses);
+        const terminals = filterTerminalsList(enrichedTerminals, query);
         writeJson(
           res,
           200,
@@ -1219,7 +1318,7 @@ export class HerdrCoreLocalBridge {
             terminals,
             machines: enrichMachinesWithTerminalCounts(
               list.machines ?? [],
-              allTerminals,
+              enrichedTerminals,
             ),
             hidden_finished: list.hidden_finished ?? 0,
           },
@@ -1427,9 +1526,24 @@ export class HerdrCoreLocalBridge {
           );
           return;
         }
-        const terminal = await callHerdrCoreRpc(target, "terminal.get", {
-          terminal: address,
-        });
+        const rawTerminal = await callHerdrCoreRpc<HerdrCoreTerminal>(
+          target,
+          "terminal.get",
+          { terminal: address },
+        );
+        const evaluation = await this.#paneHealth.evaluate(
+          rawTerminal,
+          async (addr, lines) => {
+            const readRes = await callHerdrCoreRpc<{ readonly text?: string }>(
+              target,
+              "terminal.read",
+              { terminal: addr, lines },
+              3_000,
+            ).catch(() => null);
+            return typeof readRes?.text === "string" ? readRes.text : null;
+          },
+        );
+        const terminal = applyPaneHealthToTerminal(rawTerminal, evaluation);
         writeJson(res, 200, { terminal }, extraHeaders);
         return;
       }
@@ -1930,7 +2044,10 @@ export class HerdrCoreLocalBridge {
 
       writeError(res, 404, "NOT_FOUND", "Not found.", extraHeaders);
     } catch (error) {
-      const mapped = mapRpcError(error);
+      const ptyUsage = await readHostPtyUsage(this.#options.ptyUsageDeps).catch(
+        () => null,
+      );
+      const mapped = mapRpcError(error, ptyUsage);
       writeError(res, mapped.status, mapped.code, mapped.message, extraHeaders);
     }
   }
@@ -2398,10 +2515,48 @@ export class HerdrCoreLocalBridge {
     writeError(res, 404, "NOT_FOUND", "Not found.", extraHeaders);
   }
 
+  async #handleSessionRepair(
+    res: ServerResponse,
+    extraHeaders: OutgoingHttpHeaders,
+  ): Promise<void> {
+    const { target, detection } = await this.#resolveDialTarget();
+    if (!this.#options.dialTargetOverride && !detection.running) {
+      writeError(
+        res,
+        503,
+        "HERDR_CORE_UNAVAILABLE",
+        detection.installed
+          ? "herdr-core is installed but not running."
+          : detection.installHint,
+        extraHeaders,
+      );
+      return;
+    }
+    try {
+      const result = await this.#sessionRepairer.repair(target);
+      writeJson(res, 200, result, extraHeaders);
+    } catch (error) {
+      if (error instanceof SessionRepairError) {
+        writeError(res, error.status, error.code, error.message, extraHeaders);
+        return;
+      }
+      const mapped = mapRpcError(error);
+      writeError(res, mapped.status, mapped.code, mapped.message, extraHeaders);
+    }
+  }
+
   async #handleStatus(
     res: ServerResponse,
     extraHeaders: OutgoingHttpHeaders,
   ): Promise<void> {
+    const features = [
+      "herdr_core_v1",
+      "herdr_core_viewer_v1",
+      FEATURE_HERDR_CORE_PANE_HEALTH_V1,
+    ] as const;
+    const ptyUsage = await readHostPtyUsage(this.#options.ptyUsageDeps).catch(
+      () => null,
+    );
     const { target, detection } = await this.#resolveDialTarget();
     if (!this.#options.dialTargetOverride && !detection.running) {
       const payload: HerdrCoreStatusPayload = {
@@ -2419,17 +2574,20 @@ export class HerdrCoreLocalBridge {
         shared_core: detection.sharedCore,
         socket_path: detection.socketPath,
         binary_path: detection.binaryPath,
+        features,
+        ...(ptyUsage ? { pty_usage: ptyUsage } : {}),
       };
       writeJson(res, 200, payload, extraHeaders);
       return;
     }
 
     try {
-      const [statusResult, listResult] = await Promise.all([
+      const [statusResult, listResult, loginSession] = await Promise.all([
         callHerdrCoreRpc<ServerStatusRpcResult>(target, "server.status", {}),
         callHerdrCoreRpc<TerminalListRpcResult>(target, "terminal.list", {
           all: true,
         }),
+        this.#sessionRepairer.detect(target).catch(() => undefined),
       ]);
       const terminals = listResult.terminals ?? [];
       let liveCount = 0;
@@ -2469,6 +2627,9 @@ export class HerdrCoreLocalBridge {
         shared_core: detection.sharedCore,
         socket_path: detection.socketPath,
         binary_path: detection.binaryPath,
+        features,
+        ...(loginSession ? { login_session: loginSession } : {}),
+        ...(ptyUsage ? { pty_usage: ptyUsage } : {}),
       };
       writeJson(res, 200, payload, extraHeaders);
     } catch {
@@ -2487,6 +2648,8 @@ export class HerdrCoreLocalBridge {
         shared_core: detection.sharedCore,
         socket_path: detection.socketPath,
         binary_path: detection.binaryPath,
+        features,
+        ...(ptyUsage ? { pty_usage: ptyUsage } : {}),
       };
       writeJson(res, 200, payload, extraHeaders);
     }

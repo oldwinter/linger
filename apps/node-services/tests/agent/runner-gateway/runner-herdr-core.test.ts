@@ -339,4 +339,47 @@ describe("RunnerHerdrCore control plane", () => {
     });
     expect(reportMock.mock.calls[1]?.[1]?.status).not.toHaveProperty("kind");
   });
+
+  it("allows owner-scoped session_repair tool dispatch", async () => {
+    const { connection, gateway, nextToolCall } = await connect("dev", false);
+    const pending = gateway.callHerdrCore({
+      tenantId: "tenant-1",
+      ownerActorId: "actor-1",
+      computerId: "computer-hc",
+      toolName: "session_repair",
+      arguments: {},
+      signal: AbortSignal.timeout(5_000),
+    });
+
+    const command = await nextToolCall();
+    expect(command.server).toBe("herdr_core");
+    expect(command.tool_name).toBe("session_repair");
+    expect(command.agent_id).toBe(OWNER_HERDR_CORE_AGENT_ID);
+
+    await connection.receive({
+      type: "executed",
+      kind: "computer_tool",
+      protocol_version: "2",
+      command_id: command.command_id,
+      runner_id: command.runner_id,
+      connection_epoch: command.connection_epoch,
+      tenant_id: command.tenant_id,
+      owner_actor_id: command.owner_actor_id,
+      agent_id: command.agent_id,
+      result: {
+        repaired: false,
+        already_healthy: true,
+        login_session: {
+          gui: true,
+          manager_name: "Aqua",
+          retired_ssh_holders: 0,
+        },
+      },
+    });
+
+    await expect(pending).resolves.toMatchObject({
+      repaired: false,
+      already_healthy: true,
+    });
+  });
 });

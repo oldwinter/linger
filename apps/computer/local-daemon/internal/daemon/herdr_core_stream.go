@@ -149,10 +149,14 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		Resumed:             req.Resumed,
 		ResizeNotifications: resizeNotifications,
 	}
+	hcClient := d.resolveHerdrCoreClient(false)
+	if hcClient == nil {
+		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+	}
 	var attachSession *herdrcore.AttachSession
 	var events *herdrcore.EventStream
 	if req.Events {
-		client, ok := d.herdrCore.(interface {
+		client, ok := hcClient.(interface {
 			EventsSubscribe(context.Context, herdrcore.EventsSubscribeParams) (*herdrcore.EventStream, error)
 		})
 		if !ok {
@@ -160,7 +164,7 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		}
 		events, err = client.EventsSubscribe(callCtx, herdrcore.EventsSubscribeParams{})
 	} else {
-		attachSession, err = d.herdrCore.AttachWithOptions(callCtx, attachParams, herdrcore.AttachOptions{ManualCredit: true})
+		attachSession, err = hcClient.AttachWithOptions(callCtx, attachParams, herdrcore.AttachOptions{ManualCredit: true})
 	}
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
@@ -355,7 +359,8 @@ func (b *herdrCoreAttachBridge) runEvents(events *herdrcore.EventStream) {
 		_, _, _ = b.ws.ReadMessage()
 	}()
 	defer func() { b.cancel(); <-done }()
-	if err := b.writeJSON(map[string]any{"type": "snapshot", "data": events.Snapshot}); err != nil {
+	snapshot := b.enrichEventSnapshot(events.Snapshot)
+	if err := b.writeJSON(map[string]any{"type": "snapshot", "data": snapshot}); err != nil {
 		return
 	}
 	for {
@@ -368,9 +373,9 @@ func (b *herdrCoreAttachBridge) runEvents(events *herdrcore.EventStream) {
 		case herdrcore.StreamMessageHeartbeat:
 			data = struct{}{}
 		case herdrcore.StreamMessageEvent:
-			data = msg.Event
+			data = b.enrichEventNotification(msg.Event)
 		case herdrcore.StreamMessageMissed:
-			data = msg.Missed
+			data = b.enrichMissedNotification(msg.Missed)
 		default:
 			continue
 		}
@@ -378,6 +383,81 @@ func (b *herdrCoreAttachBridge) runEvents(events *herdrcore.EventStream) {
 			return
 		}
 	}
+}
+
+func (b *herdrCoreAttachBridge) enrichEventSnapshot(snapshot herdrcore.SubscribeResult) herdrcore.SubscribeResult {
+	client := b.daemon.resolveHerdrCoreClient(false)
+	if client == nil || len(snapshot.Terminals) == 0 {
+		return snapshot
+	}
+	live := make(map[string]struct{}, len(snapshot.Terminals))
+	enriched := make([]herdrcore.Terminal, len(snapshot.Terminals))
+	for i, term := range snapshot.Terminals {
+		if term.State == herdrcore.TerminalStateLive {
+			live[term.Address] = struct{}{}
+			term, _ = b.daemon.evaluateHerdrCoreTerminalHealth(b.ctx, client, term)
+		}
+		enriched[i] = term
+	}
+	b.daemon.getHerdrCorePaneHealth().Prune(live)
+	snapshot.Terminals = enriched
+	return snapshot
+}
+
+func (b *herdrCoreAttachBridge) enrichMissedNotification(missed *herdrcore.MissedNotification) *herdrcore.MissedNotification {
+	if missed == nil {
+		return nil
+	}
+	client := b.daemon.resolveHerdrCoreClient(false)
+	if client == nil || len(missed.Terminals) == 0 {
+		return missed
+	}
+	cloned := *missed
+	live := make(map[string]struct{}, len(missed.Terminals))
+	enriched := make([]herdrcore.Terminal, len(missed.Terminals))
+	for i, term := range missed.Terminals {
+		if term.State == herdrcore.TerminalStateLive {
+			live[term.Address] = struct{}{}
+			term, _ = b.daemon.evaluateHerdrCoreTerminalHealth(b.ctx, client, term)
+		}
+		enriched[i] = term
+	}
+	b.daemon.getHerdrCorePaneHealth().Prune(live)
+	cloned.Terminals = enriched
+	return &cloned
+}
+
+func (b *herdrCoreAttachBridge) enrichEventNotification(ev *herdrcore.EventNotification) any {
+	if ev == nil || ev.Terminal == "" {
+		return ev
+	}
+	if ev.Type == "removed" || ev.Type == "finished" {
+		return ev
+	}
+	if ev.Type != "status" && ev.Type != "turn" && ev.Type != "created" {
+		return ev
+	}
+	client := b.daemon.resolveHerdrCoreClient(false)
+	if client == nil {
+		return ev
+	}
+	getCtx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
+	term, err := client.TerminalGet(getCtx, herdrcore.TerminalGetParams{Terminal: ev.Terminal})
+	cancel()
+	if err != nil {
+		return ev
+	}
+	_, health := b.daemon.evaluateHerdrCoreTerminalHealth(b.ctx, client, term)
+	var dataMap map[string]any
+	if len(ev.Data) > 0 && json.Unmarshal(ev.Data, &dataMap) == nil && dataMap != nil {
+		dataMap["health"] = health
+		if encoded, err := json.Marshal(dataMap); err == nil {
+			cloned := *ev
+			cloned.Data = encoded
+			return &cloned
+		}
+	}
+	return ev
 }
 
 func (b *herdrCoreAttachBridge) run() {
@@ -651,7 +731,16 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 
 	reattachCtx, cancel := context.WithTimeout(b.ctx, herdrCoreStreamControlTimeout)
 	defer cancel()
-	newSess, err := b.daemon.herdrCore.AttachWithOptions(reattachCtx, herdrcore.TerminalAttachParams{
+	hcClient := b.daemon.resolveHerdrCoreClient(false)
+	if hcClient == nil {
+		_ = b.writeJSON(map[string]any{
+			"type":    "error",
+			"code":    "MODE_SWITCH_FAILED",
+			"message": "herdr-core is unavailable",
+		})
+		return
+	}
+	newSess, err := hcClient.AttachWithOptions(reattachCtx, herdrcore.TerminalAttachParams{
 		Terminal:            b.address,
 		SizeControl:         b.sizeControl,
 		Cols:                cols,
@@ -747,7 +836,16 @@ func (b *herdrCoreAttachBridge) handlePutControl(name, dataBase64 string) {
 	}
 	putCtx, cancel := context.WithTimeout(b.ctx, herdrCoreStreamControlTimeout)
 	defer cancel()
-	res, err := b.daemon.herdrCore.TerminalPut(putCtx, herdrcore.TerminalPutParams{
+	hcClient := b.daemon.resolveHerdrCoreClient(false)
+	if hcClient == nil {
+		_ = b.writeJSON(map[string]any{
+			"type":  "put_result",
+			"ok":    false,
+			"error": "herdr-core is unavailable",
+		})
+		return
+	}
+	res, err := hcClient.TerminalPut(putCtx, herdrcore.TerminalPutParams{
 		Terminal: b.address,
 		Name:     name,
 		Data:     dataBase64,

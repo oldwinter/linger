@@ -38,6 +38,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/proactive"
 	localprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -957,12 +958,20 @@ func run(args []string) (resultErr error) {
 		herdrClient = &herdr.Client{Socket: installation.Socket}
 		herdrPanes = herdrClient
 	}
+	discoverHerdrCore := func() (*herdrcore.Client, bool) {
+		installation, ok := herdrcore.Locate(terminalEnv)
+		if !ok {
+			return nil, false
+		}
+		client := installation.Client()
+		client.Environment = herdrCoreProcessEnv(terminalEnv)
+		return client, true
+	}
 	var herdrCoreClient *herdrcore.Client
 	var herdrCore daemon.HerdrCoreClient
-	if installation, ok := herdrcore.Locate(terminalEnv); ok {
-		herdrCoreClient = installation.Client()
-		herdrCoreClient.Environment = herdrCoreProcessEnv(terminalEnv)
-		herdrCore = herdrCoreClient
+	if client, ok := discoverHerdrCore(); ok {
+		herdrCoreClient = client
+		herdrCore = client
 	}
 	dynamicEngineScraper := omlxController.DynamicEngineTelemetryScraper(localModels)
 	telemetryCollector, stopTelemetry := newDaemonTelemetryCollector(localModels.Snapshot, dynamicEngineScraper, func() bool { return omlxController.CurrentBackend() != nil }, func() *daemon.Daemon { return localDaemon }, localSpeech, localTts, computer.StateDirectory, localModelsStateDir, localModelsBaseDir)
@@ -1044,6 +1053,13 @@ func run(args []string) (resultErr error) {
 		CLICredentials:      cliCredentials,
 		TeamHubCLIBin:       teamhubBin,
 		HerdrPanes:          herdrPanes, HerdrCore: herdrCore, Worktrees: sharedWorktrees,
+		HerdrCoreDiscover: func() (daemon.HerdrCoreClient, bool) {
+			client, ok := discoverHerdrCore()
+			if !ok {
+				return nil, false
+			}
+			return client, true
+		},
 		WindowsGitBash:                daemonWindowsGitBash,
 		LocalModels:                   localModels,
 		LocalModelsStateDir:           localModelsStateDir,
@@ -1189,18 +1205,44 @@ func run(args []string) (resultErr error) {
 				_ = herdr.Watch(subCtx, herdrClient, localDaemon.PublishHerdrEvent)
 			}()
 		}
-		if herdrCoreClient != nil {
-			fullSubsystemsWG.Add(1)
-			go func() {
-				defer fullSubsystemsWG.Done()
-				_ = herdrcore.WatchWithOptions(
-					subCtx,
-					herdrCoreClient,
-					herdrcore.WatchOptions{EmitTerminalChanges: true},
-					localDaemon.PublishHerdrCoreEvent,
-				)
-			}()
-		}
+		fullSubsystemsWG.Add(1)
+		go func() {
+			defer fullSubsystemsWG.Done()
+			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{})
+			client := herdrCoreClient
+			if client == nil {
+				ticker := time.NewTicker(30 * time.Second)
+				defer ticker.Stop()
+				for client == nil {
+					if discovered, ok := discoverHerdrCore(); ok {
+						client = discovered
+						break
+					}
+					select {
+					case <-subCtx.Done():
+						return
+					case <-ticker.C:
+					}
+				}
+			}
+			_ = herdrcore.WatchWithOptions(
+				subCtx,
+				client,
+				herdrcore.WatchOptions{
+					EmitTerminalChanges: true,
+					OnSnapshot:          phoneAlertGate.ResetSnapshot,
+					OnRemoved:           phoneAlertGate.Remove,
+				},
+				func(emitCtx context.Context, event herdrcore.Event) error {
+					allowed, reason := phoneAlertGate.Allow(event)
+					if !allowed {
+						slog.Debug("herdrcore.phone_alert_suppressed", "address", event.Address, "kind", event.Kind, "reason", reason)
+						return nil
+					}
+					return localDaemon.PublishHerdrCoreEvent(emitCtx, event)
+				},
+			)
+		}()
 		fullSubsystemsWG.Add(1)
 		go func() {
 			defer fullSubsystemsWG.Done()

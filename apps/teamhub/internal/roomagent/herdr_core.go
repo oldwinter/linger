@@ -106,7 +106,8 @@ func ClassifyHerdrCoreResult(result map[string]any) error {
 	case "busy", "error", "unavailable", "herdr_core_unavailable", "computer_unavailable",
 		"not_found", "terminal_not_found", "doc_not_found",
 		"version_conflict", "conflict", "invalid_request", "invalid_arguments", "invalid_answer",
-		"terminal_closed", "terminal_not_blocked", "forbidden":
+		"terminal_closed", "terminal_not_blocked", "forbidden",
+		"pty_exhausted", "non_gui_session", "cooldown":
 		detail, _ := result["detail"].(string)
 		if detail == "" {
 			detail, _ = result["message"].(string)

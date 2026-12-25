@@ -526,6 +526,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/work-items/:workItemId/unarchive", httpapi.UnarchiveWorkItemParams{}, session, a.unarchiveWorkItem),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/events", nil, session, a.streamHerdrCoreEvents),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/status", nil, session, a.getHerdrCoreStatus),
+		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/session/repair", nil, session, a.repairHerdrCoreSession),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/terminals", httpapi.ListHerdrCoreTerminalsParams{}, session, a.listHerdrCoreTerminals),
 		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/terminals", nil, session, a.createHerdrCoreTerminal),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/terminal", httpapi.GetHerdrCoreTerminalParams{}, session, a.getHerdrCoreTerminal),

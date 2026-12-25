@@ -216,6 +216,7 @@ type Terminal struct {
 	Template      *string           `json:"template,omitempty"`
 	Title         string            `json:"title,omitempty"`
 	Turn          uint64            `json:"turn,omitempty"`
+	Health        *PaneHealth       `json:"health,omitempty"`
 }
 
 // Machine describes a saved remote machine profile.
