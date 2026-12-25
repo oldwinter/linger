@@ -292,6 +292,7 @@ func TestHerdrCoreStreamOver512KiBClientCreditRegressionLock(t *testing.T) {
 							_ = herdrcore.WriteFrame(serverConn, herdrcore.Frame{Channel: herdrcore.ControlChannel, Kind: herdrcore.FrameData, Payload: resp})
 							go func() {
 								avail := windowBytes
+								totalCredited := 0
 								for idx, payload := range chunks {
 									if idx == len(chunks)-1 {
 										time.Sleep(25 * time.Millisecond)
@@ -304,12 +305,24 @@ func TestHerdrCoreStreamOver512KiBClientCreditRegressionLock(t *testing.T) {
 										select {
 										case c := <-creditCh:
 											avail += int(c)
+											totalCredited += int(c)
 										case <-done:
 											return
 										}
 									}
 									avail -= len(payload)
 									if err := herdrcore.WriteFrame(serverConn, herdrcore.Frame{Channel: 5, Kind: herdrcore.FrameData, Payload: payload}); err != nil {
+										return
+									}
+								}
+								// Wait until the client has credited all bytes before closing the channel,
+								// avoiding Linux TCP RST when the bridge closes while client credit frames
+								// are still in flight on the WebSocket receive buffer.
+								for totalCredited < expected.Len() {
+									select {
+									case c := <-creditCh:
+										totalCredited += int(c)
+									case <-done:
 										return
 									}
 								}
