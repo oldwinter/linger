@@ -60,6 +60,9 @@ export interface OpenKitchenSessionView {
   readonly updatedAt: string;
   readonly errorMessage?: string;
   readonly takeoverCount?: number;
+  readonly envColor?: string;
+  readonly envLabel?: string;
+  readonly vaultFillActive?: boolean;
 }
 
 export type CuaHumanTakeoverResumeDelaySeconds = 0 | 2 | 3 | 5 | 10;

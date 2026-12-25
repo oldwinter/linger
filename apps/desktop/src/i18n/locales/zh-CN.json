@@ -1520,5 +1520,31 @@
     "worldRadioPause": "暂停",
     "worldRadioPlay": "播放",
     "worldRadioRoamNext": "漫游下一站"
+  },
+  "watchPip": {
+    "closeAction": "关闭",
+    "flightModeBody": "飞行模式已开启，外网浏览已暂停。",
+    "flightModeTitle": "飞行模式已开启",
+    "liveStatusDefault": "正在浏览…",
+    "menuAlwaysOnTop": "始终置顶于其他应用上方",
+    "menuAutoShow": "助手操作浏览器时自动弹出小窗",
+    "menuContentProtection": "防录屏/防共享隐私保护",
+    "menuHideInFullscreen": "其他应用全屏时自动隐藏",
+    "menuResetPosition": "重置小窗位置",
+    "openMainAction": "展开主窗",
+    "pageTitle": "LingerX 悬浮观战",
+    "privacyVeilCaptcha": "需要完成验证，已暂停画面，请切回接管。",
+    "privacyVeilLocked": "屏幕已锁定，预览画面已隐藏。",
+    "privacyVeilLogin": "正在保护敏感登录页面，请切回接管。",
+    "privacyVeilPasskey": "正在保护安全登录页面，请切回接管。",
+    "privacyVeilQr": "正在保护扫码登录页面，请切回接管。",
+    "privacyVeilTitle": "已开启隐私保护",
+    "privacyVeilTwoFactor": "正在保护验证码页面，请切回接管。",
+    "privacyVeilVault": "正在安全填充凭据，已隐藏预览画面。",
+    "sessionFallbackLabel": "浏览器",
+    "stopAction": "停止",
+    "takeOverAction": "切回接管",
+    "takeOverBannerTitle": "需要你完成登录或验证",
+    "waitingFrame": "正在等待浏览器画面…"
   }
 }
