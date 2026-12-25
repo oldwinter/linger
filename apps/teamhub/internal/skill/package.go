@@ -207,6 +207,10 @@ func ParsePackage(reader io.ReaderAt, size int64, limits PackageLimits) (Package
 		if err != nil {
 			return Package{}, err
 		}
+		// Check every entry before removing a common wrapper, including hidden directories.
+		if !safePackageName(name, directory) {
+			return Package{}, errors.New("unsafe Skill Package filename")
+		}
 		if _, duplicate := archivePaths[name]; duplicate {
 			return Package{}, fmt.Errorf("Skill Package contains duplicate path %q", name)
 		}

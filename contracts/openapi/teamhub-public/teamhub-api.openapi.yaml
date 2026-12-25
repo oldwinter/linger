@@ -961,6 +961,56 @@ paths:
       - $ref: '#/components/parameters/AgentId'
       - $ref: '#/components/parameters/WorkItemId'
     $ref: '../paths/teamhub-public-helpers.yaml#/helperGoalComplete'
+  /v0/tenants/{tenantId}/agents/{agentId}/background-card:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    get:
+      tags: [Agents]
+      operationId: getAgentBackgroundCard
+      summary: Read just the shared background note as its Sponsor or a direct chat participant.
+      responses:
+        '200':
+          description: Read just the shared background note as its Sponsor or a direct chat participant.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/helpers.yaml#/components/schemas/AgentBackgroundCard'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    put:
+      tags: [Agents]
+      operationId: putAgentBackgroundCard
+      summary: Replace the shared background note as the active Agent sponsor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/helpers.yaml#/components/schemas/AgentBackgroundCardUpdate'
+      responses:
+        '200':
+          description: Replace the shared background note as the active Agent sponsor.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/helpers.yaml#/components/schemas/AgentBackgroundCard'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -5571,6 +5621,88 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Forbidden'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/file:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
+      - name: manifestVersion
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/ManifestVersion'
+    get:
+      tags: [Skills]
+      operationId: getSkillManifestFile
+      summary: Read one verified file from a visible sealed Skill version.
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 1024
+      responses:
+        '200':
+          description: Read one verified file from a visible sealed Skill version.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/skills.yaml#/components/schemas/SkillManifestFileContent'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/restore:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
+      - name: manifestVersion
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/ManifestVersion'
+    post:
+      tags: [Skills]
+      operationId: restoreSkillManifest
+      summary: Restore a personal Skill version by publishing a new immutable copy.
+      parameters:
+        - $ref: '../components/common.yaml#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/skills.yaml#/components/schemas/SkillRestoreRequest'
+      responses:
+        '201':
+          description: Restore a personal Skill version by publishing a new immutable copy.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/skills.yaml#/components/schemas/SkillRestoreResult'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content:
     parameters:
       - $ref: '#/components/parameters/TenantId'

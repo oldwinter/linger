@@ -440,7 +440,8 @@ SELECT id,
 FROM agent_knowledge_sources
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND agent_actor_id = sqlc.arg(agent_actor_id)::text
-ORDER BY created_at DESC, id DESC
+ORDER BY (source_kind = 'note' AND provenance_label = 'background-context-card.md') DESC,
+         created_at DESC, id DESC
 LIMIT sqlc.arg(row_limit)::int;
 
 -- name: GetAgentKnowledgeSource :one

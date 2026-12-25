@@ -17874,6 +17874,24 @@ type AgentArchiveSharedRoomImpact struct {
 	RoomName string `json:"room_name"`
 }
 
+// AgentBackgroundCard defines model for AgentBackgroundCard.
+type AgentBackgroundCard struct {
+	CanEdit bool   `json:"can_edit"`
+	Content string `json:"content"`
+
+	// SourceId Current card revision, empty when absent.
+	SourceId string `json:"source_id"`
+}
+
+// AgentBackgroundCardUpdate defines model for AgentBackgroundCardUpdate.
+type AgentBackgroundCardUpdate struct {
+	// Content Empty text removes the card.
+	Content string `json:"content"`
+
+	// ExpectedSourceId The last seen source ID, empty for creation.
+	ExpectedSourceId string `json:"expected_source_id"`
+}
+
 // AgentChangeConfirmationChange defines model for AgentChangeConfirmationChange.
 type AgentChangeConfirmationChange struct {
 	After string `json:"after"`
@@ -34014,6 +34032,12 @@ type SkillManifestContent struct {
 // SkillManifestContentAccessScope defines model for SkillManifestContent.AccessScope.
 type SkillManifestContentAccessScope string
 
+// SkillManifestFileContent defines model for SkillManifestFileContent.
+type SkillManifestFileContent struct {
+	// ContentBase64 Verified raw file bytes encoded as standard base64.
+	ContentBase64 string `json:"content_base64"`
+}
+
 // SkillManifestFileEntry defines model for SkillManifestFileEntry.
 type SkillManifestFileEntry struct {
 	MediaType string `json:"media_type"`
@@ -34090,6 +34114,19 @@ type SkillRehearsalTrialActions string
 
 // SkillRehearsalTrialStatus defines model for SkillRehearsalTrial.Status.
 type SkillRehearsalTrialStatus string
+
+// SkillRestoreRequest Supply both fields to update an existing owned Agent binding atomically, or neither to restore in the library only.
+type SkillRestoreRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId                *Id    `json:"agent_id,omitempty"`
+	ExpectedBindingVersion *int64 `json:"expected_binding_version,omitempty"`
+}
+
+// SkillRestoreResult defines model for SkillRestoreResult.
+type SkillRestoreResult struct {
+	Binding  *AgentSkillBinding `json:"binding,omitempty"`
+	Manifest SkillManifest      `json:"manifest"`
+}
 
 // SkillSegment defines model for SkillSegment.
 type SkillSegment struct {
@@ -39294,6 +39331,17 @@ type PublishSkillManifestParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// GetSkillManifestFileParams defines parameters for GetSkillManifestFile.
+type GetSkillManifestFileParams struct {
+	Path string `form:"path" json:"path"`
+}
+
+// RestoreSkillManifestParams defines parameters for RestoreSkillManifest.
+type RestoreSkillManifestParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // GetLiveStudioTimelapseParams defines parameters for GetLiveStudioTimelapse.
 type GetLiveStudioTimelapseParams struct {
 	// From Inclusive RFC 3339 start timestamp for the timelapse window.
@@ -39871,6 +39919,9 @@ type ArchiveTenantAgentJSONRequestBody = AgentArchiveRequest
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
 
+// PutAgentBackgroundCardJSONRequestBody defines body for PutAgentBackgroundCard for application/json ContentType.
+type PutAgentBackgroundCardJSONRequestBody = AgentBackgroundCardUpdate
+
 // RunBatchRowJSONRequestBody defines body for RunBatchRow for application/json ContentType.
 type RunBatchRowJSONRequestBody RunBatchRowJSONBody
 
@@ -40362,6 +40413,9 @@ type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRe
 
 // PublishSkillManifestMultipartRequestBody defines body for PublishSkillManifest for multipart/form-data ContentType.
 type PublishSkillManifestMultipartRequestBody = AgentSkillPackageUploadRequest
+
+// RestoreSkillManifestJSONRequestBody defines body for RestoreSkillManifest for application/json ContentType.
+type RestoreSkillManifestJSONRequestBody = SkillRestoreRequest
 
 // PutPersonalStyleProfileJSONRequestBody defines body for PutPersonalStyleProfile for application/json ContentType.
 type PutPersonalStyleProfileJSONRequestBody = PersonalStyleProfilePutRequest
