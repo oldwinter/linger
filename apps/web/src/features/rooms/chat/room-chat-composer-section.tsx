@@ -1,3 +1,5 @@
+import { usePrivacyHold } from "../privacy-hold-lingerx/use-privacy-hold";
+import { OutboxReview } from "../privacy-hold-lingerx/outbox-review";
 import {
   BubbleChatLockIcon,
   JudgeIcon,
@@ -159,6 +161,7 @@ const ComposerLiveAirlockBar = lazy(async () => ({
     .ComposerLiveAirlockBar,
 }));
 
+const RoomSharing = lazy(() => import("../privacy-hold-lingerx/share-review"));
 const ComposerHighRiskSendGuard = lazy(async () => ({
   default: (await import("@/features/local-jury/airlock-room-feedback"))
     .ComposerHighRiskSendGuard,
@@ -794,6 +797,41 @@ export function RoomChatComposerSection({
     ],
   );
 
+  const [hasDocuments, setHasDocuments] = useState(
+    Boolean(initialDraft.documentContexts?.length),
+  );
+  const [hasBlockQuote, setHasBlockQuote] = useState(
+    Boolean(initialDraft.blockQuote),
+  );
+  useEffect(() => {
+    setHasBlockQuote(Boolean(initialDraft.blockQuote));
+  }, [initialDraft.blockQuote]);
+  const privacy = usePrivacyHold({
+    accountId: draftScope.accountId,
+    tenantId,
+    roomId,
+    sideChatId: localQueueScope.sideChatId,
+    actorId: currentActorId,
+    enabled: room.kind !== "direct" && !room.channel,
+    members: members.items,
+    hasDraft: Boolean(
+      liveDraftBody.trim() ||
+      hasFiles ||
+      hasDocuments ||
+      hasBlockQuote ||
+      (pendingHighRiskSend &&
+        !pendingHighRiskSend.composition.validateQueuedSend) ||
+      interactions.selectedContextMessages.length,
+    ),
+    composer: interactions.composerRef,
+    onDismiss: (action) => {
+      setPendingHighRiskSend(null);
+      if (action === "cancel")
+        interactions.clearContext(
+          interactions.selectedContextMessages.map((message) => message.id),
+        );
+    },
+  });
   const commitSend = useCallback(
     (composition: MessageComposition) => {
       window.dispatchEvent(new Event("linger:dl-sent"));
@@ -902,6 +940,9 @@ export function RoomChatComposerSection({
         readonly targetRuntimeLabel?: string;
       },
     ) => {
+      if (!privacy.allowed(composition.validateQueuedSend)) return false;
+      if (privacy.audience)
+        composition = { ...composition, expectedMembership: privacy.audience };
       const overview = airlockOverviewRef.current;
       const channel: PrivacyChannelStatus =
         options?.targetIsLocalOverride === false
@@ -938,12 +979,16 @@ export function RoomChatComposerSection({
         options?.bypassLocalQueueRouting,
       );
     },
-    [deliverConfirmedComposition],
+    [deliverConfirmedComposition, privacy],
   );
 
   const confirmHighRiskSend = async (masked: boolean) => {
     const pending = pendingHighRiskSend;
     if (!pending) return;
+    if (!privacy.allowed(pending.composition.validateQueuedSend)) {
+      setPendingHighRiskSend(null);
+      return;
+    }
     setPendingHighRiskSend(null);
     if (pending.confirmStillValid && !pending.confirmStillValid()) return;
     try {
@@ -963,6 +1008,7 @@ export function RoomChatComposerSection({
 
   const handleSend = useCallback(
     (composition: MessageComposition) => {
+      if (!privacy.allowed()) return false;
       const matched = parseSlashCommandSubmission(
         composition.body,
         slashCommands,
@@ -986,10 +1032,11 @@ export function RoomChatComposerSection({
       });
       return outcome === "blocked_high_risk" ? false : outcome;
     },
-    [interactions.composerRef, sendGuardedMessage, slashCommands],
+    [interactions.composerRef, privacy, sendGuardedMessage, slashCommands],
   );
 
   const handleAutoResumeAfterDecision = useCallback(async () => {
+    if (!privacy.allowed()) return;
     const reversedRuns = [...agentStreaming.runStatuses].reverse();
     const latestStopped =
       reversedRuns.find((run) => run.status === "aborted") ??
@@ -1009,6 +1056,7 @@ export function RoomChatComposerSection({
     );
     if (room.kind === "direct") {
       await sendMessage({
+        expectedMembership: privacy.audience,
         body: basePrompt,
         files: [],
         mentions: [],
@@ -1025,6 +1073,7 @@ export function RoomChatComposerSection({
       memberMentionOptions.find((actor) => actor.kind === "agent");
     if (targetAgent) {
       await sendMessage({
+        expectedMembership: privacy.audience,
         body: `@${targetAgent.display_name} ${basePrompt}`,
         files: [],
         mentions: [targetAgent],
@@ -1032,6 +1081,7 @@ export function RoomChatComposerSection({
       return;
     }
     await sendMessage({
+      expectedMembership: privacy.audience,
       body: basePrompt,
       files: [],
       mentions: [],
@@ -1042,6 +1092,7 @@ export function RoomChatComposerSection({
     memberMentionOptions,
     room.kind,
     sendMessage,
+    privacy,
   ]);
   if (!shareableDocuments.isError && dismissedDocsErrorKey !== undefined) {
     setDismissedDocsErrorKey(undefined);
@@ -1070,7 +1121,13 @@ export function RoomChatComposerSection({
           ? undefined
           : {
               client,
-              onSendSteer: sendMessage,
+              onSendSteer: async (value) => {
+                if (privacy.allowed())
+                  await sendMessage({
+                    ...value,
+                    expectedMembership: privacy.audience,
+                  });
+              },
               roomId,
               roomKind: room.kind,
               tenantId,
@@ -1264,6 +1321,7 @@ export function RoomChatComposerSection({
             onOpenModelSwitcher={() => setModelSwitcherOpenNonce((n) => n + 1)}
             onSendGuardedMessage={sendGuardedMessage}
             queueScope={localQueueScope}
+            privacy={privacy}
             roomStatus={status}
             sharedUpdateInFlightRef={sharedModelSwitchInFlightRef}
             state={state}
@@ -1282,7 +1340,8 @@ export function RoomChatComposerSection({
           />
         </Suspense>
       ) : null}
-      {pendingHighRiskSend ? (
+      {pendingHighRiskSend &&
+      (!privacy.held || pendingHighRiskSend.composition.validateQueuedSend) ? (
         <Suspense fallback={null}>
           <ComposerHighRiskSendGuard
             channel={pendingHighRiskSend.channel}
@@ -1363,6 +1422,32 @@ export function RoomChatComposerSection({
           />
         </Suspense>
       )}
+      {room.supports_chat_sharing &&
+      !room.archived_at &&
+      !room.direct_peer_archived &&
+      !privacy.held ? (
+        <Suspense fallback={null}>
+          <RoomSharing
+            key={localQueueScopeKey}
+            client={client}
+            accountId={draftScope.accountId}
+            tenantId={tenantId}
+            roomId={roomId}
+            text={
+              liveDraftBody.trim() ||
+              (last?.author.kind === "agent" && !last.card
+                ? last.raw_message
+                : "")
+            }
+          />
+        </Suspense>
+      ) : null}
+      <OutboxReview
+        privacy={privacy}
+        delivery={delivery}
+        composer={interactions.composerRef}
+      />
+      {privacy.banner}
       <MessageComposer
         admittableAgentIds={admittableAgentIds}
         agentPeek={agentPeek}
@@ -1383,6 +1468,7 @@ export function RoomChatComposerSection({
                 initial: initialDraft.blockQuote,
                 messages: orderedMessages,
                 onChange: (blockQuote) => {
+                  setHasBlockQuote(Boolean(blockQuote));
                   setPendingHighRiskSend(null);
                   writeRoomComposerDraft(draftScope, {
                     ...readRoomComposerDraft(draftScope),
@@ -1415,6 +1501,7 @@ export function RoomChatComposerSection({
         onDraftStateChange={(draft) => {
           onComposeWarmupDraftChange(draft.body);
           setLiveDraftBody(draft.body);
+          setHasDocuments(draft.documentContexts.length > 0);
           setPendingHighRiskSend((current) =>
             current && draft.body.trim() !== current.composition.body.trim()
               ? null

@@ -1,3 +1,5 @@
+import { PrivacyBanner } from "../../privacy-hold-lingerx/privacy-banner";
+import type { usePrivacyHold } from "../../privacy-hold-lingerx/use-privacy-hold";
 import {
   Cancel01Icon,
   Clock01Icon,
@@ -92,6 +94,7 @@ export interface LocalQueueSendOptions {
 }
 
 export interface LocalQueueBarProps {
+  readonly privacy?: ReturnType<typeof usePrivacyHold>;
   readonly agentWorking: boolean;
   readonly canCompose: boolean;
   readonly client?: TeamHubClient;
@@ -1109,6 +1112,7 @@ export function LocalQueueBar({
   eventsByRunStatusId,
   onHasItemsChange,
   onSendMessage,
+  privacy,
   outgoingInFlightKeys,
   roomId,
   roomStatus,
@@ -1167,6 +1171,21 @@ export function LocalQueueBar({
   );
 
   const { items, pauseReason } = snapshot;
+  const [reviewed, setReviewed] = useState<{
+    item: LocalQueuedPromptItem;
+    roster: string;
+  } | null>(null);
+  const roster = JSON.stringify(privacy?.audience);
+  const needsReview = useCallback(
+    (item: LocalQueuedPromptItem) =>
+      Boolean(
+        privacy?.audience &&
+        (privacy.waiting ||
+          (item.reviewedRoster !== roster &&
+            !(reviewed?.item === item && reviewed.roster === roster))),
+      ),
+    [privacy, reviewed, roster],
+  );
 
   const [queueError, setQueueError] = useState<{
     readonly failedItemKey?: string;
@@ -1462,6 +1481,7 @@ export function LocalQueueBar({
           : null;
       const result = enqueueLocalQueueItem(scope, {
         body: composition.body,
+        expectedMembership: composition.expectedMembership,
         documentReferences: composition.documentReferences,
         initialTrackedTurn,
         mentionTokens: composition.mentionTokens,
@@ -2209,6 +2229,8 @@ export function LocalQueueBar({
       item: LocalQueuedPromptItem,
       mode: "normal" | "steer",
     ): Promise<boolean> => {
+      if (needsReview(item) || (privacy?.audience && !privacy.ready()))
+        return false;
       if (
         dispatchInFlightRef.current ||
         !canCompose ||
@@ -2490,7 +2512,9 @@ export function LocalQueueBar({
               : {}),
             messageIdempotencyKey: capturedIdempotencyKey,
             validateQueuedSend: () => {
-              rejectedBeforePost = !isItemVersionStillValid();
+              rejectedBeforePost =
+                !isItemVersionStillValid() ||
+                Boolean(privacy?.audience && !privacy.ready());
               return !rejectedBeforePost;
             },
             onCommitted: (messageId, createdAt) => {
@@ -2545,6 +2569,8 @@ export function LocalQueueBar({
       effectiveRoomId,
       modelSwitchLocked,
       onSendMessage,
+      privacy,
+      needsReview,
       reconcilePendingCompletionGuardNow,
       scope,
       scopeKey,
@@ -2839,6 +2865,28 @@ export function LocalQueueBar({
       data-queue-paused={isPaused ? "true" : "false"}
       data-testid="local-queue-bar"
     >
+      {items[0] && needsReview(items[0]) && !isEditing ? (
+        <PrivacyBanner
+          name={privacy?.name}
+          preview={items[0].body}
+          disabled={privacy?.waiting || resumeDisabled}
+          onContinue={() => {
+            const item = items[0];
+            if (
+              item &&
+              privacy?.ready() &&
+              getLocalQueueSnapshot(scope) === snapshot
+            )
+              setReviewed({ item, roster });
+          }}
+          onEdit={() => {
+            if (items[0]) startEditing(items[0]);
+          }}
+          onCancel={() => {
+            if (items[0]) handleRemoveItem(items[0].id);
+          }}
+        />
+      ) : null}
       <div
         className={
           isPaused || isEditing

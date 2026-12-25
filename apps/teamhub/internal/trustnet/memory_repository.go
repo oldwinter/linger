@@ -1,6 +1,7 @@
 package trustnet
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"sync"
@@ -353,6 +354,9 @@ func (m *MemoryRepository) ClaimExchangeTransition(_ context.Context, in Exchang
 	ex, ok := m.exchanges[in.ExchangeID]
 	if !ok || ex.TenantID != in.TenantID || ex.AccountID != in.AccountID {
 		return ExchangeRecord{}, ErrNotFound
+	}
+	if seen := in.Reviewed; seen != nil && (ex.PayloadSHA256 != seen.PayloadSHA256 || !bytes.Equal(ex.PayloadSealed, seen.PayloadSealed) || ex.PeerID != seen.PeerID || ex.OriginRoomID != seen.OriginRoomID || ex.GroupContextID != seen.GroupContextID) {
+		return ExchangeRecord{}, ErrPayloadHashMismatch
 	}
 	if ex.Status != in.ExpectedStatus {
 		return ExchangeRecord{}, ErrConflict

@@ -43,6 +43,7 @@ type Options struct {
 
 // Service implements LingerX's C-side E2EE Trusted Person A2A Network.
 type Service struct {
+	originRoomID  *string
 	repo          Repository
 	box           *secretbox.Box
 	cloud         PeerRelayClient
@@ -849,6 +850,12 @@ func (s *Service) stageOutboundExchange(
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
+	if s.originRoomID != nil {
+		rec.OriginRoomID = *s.originRoomID
+		if err := s.checkOrigin(ctx, tenantID, accountID, rec.OriginRoomID); err != nil {
+			return ExchangeRecord{}, err
+		}
+	}
 	if err := s.repo.CreateExchange(ctx, rec); err != nil {
 		return ExchangeRecord{}, err
 	}
@@ -898,6 +905,9 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 		return claimed, nil
 	}
 
+	if err := s.checkDisclosure(ctx, ex, strings.TrimSpace(expectedPayloadSHA256)); err != nil {
+		return ExchangeRecord{}, err
+	}
 	if ex.Status != ExchangeStatusPendingOwnerApproval {
 		return ExchangeRecord{}, ErrConflict
 	}
@@ -944,6 +954,9 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 		return ExchangeRecord{}, ErrDecryptFailed
 	}
 
+	if !matchesDisclosure(rawPayload, ex.PayloadSHA256) {
+		return ExchangeRecord{}, ErrPayloadHashMismatch
+	}
 	peerPub, err := DecodePublicKey(peer.PeerPublicKeyB64)
 	if err != nil {
 		return ExchangeRecord{}, ErrInvalidInput
@@ -974,6 +987,7 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 		ExchangeID:      ex.ID,
 		ExpectedStatus:  ExchangeStatusPendingOwnerApproval,
 		NextStatus:      ExchangeStatusApprovedAndSent,
+		Reviewed:        &ex,
 		WireEnvelopeB64: wireB64,
 		SetApproved:     true,
 		DecidedAt:       now,

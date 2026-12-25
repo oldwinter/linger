@@ -10,6 +10,7 @@ import { ChatComposerNotice, ChatSoftBanner } from "./chat/chat-notice-bar";
 import { chatMessages } from "./chat/chat.messages";
 import {
   roomQueryKey,
+  withRoomCapabilities,
   roomQueryOptions,
   roomQueriesKey,
   roomMessagesQueryKey,
@@ -28,9 +29,9 @@ export function useRoomParticipation(room: TeamHubRoom) {
         }),
       ),
     onSuccess: async (updated) => {
-      queryClient.setQueryData(
+      queryClient.setQueryData<TeamHubRoom>(
         roomQueryKey(room.tenant_id, updated.id),
-        updated,
+        (current) => withRoomCapabilities(updated, current),
       );
       await Promise.all([
         queryClient.invalidateQueries({

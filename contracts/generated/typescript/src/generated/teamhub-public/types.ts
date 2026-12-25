@@ -13102,6 +13102,10 @@ export interface components {
     SideChatKind: "standard" | "btw";
     /** @description A member-scoped collaboration space. Current Room members can read the complete Room history, including data committed before they joined. Non-members and callers from another Tenant receive the same not-found response even if they know the Room ID. */
     Room: {
+      /** @description Room detail indicates that message creation validates expected_membership under the membership lock. */
+      supports_membership_review?: boolean;
+      /** @description Room detail indicates that outbound contact sharing can be bound to this chat for owner review. */
+      supports_chat_sharing?: boolean;
       /**
        * Format: int64
        * @description Room event watermark captured before reading this projection. Events at or below this watermark are reflected in the response; newer events may also be reflected. Present on authorized Room detail/member reads. Older servers may omit it.
@@ -20322,6 +20326,11 @@ export interface components {
     };
     /** @description context_message_ids are optional context and never satisfy the Message content requirement by themselves. raw_message and segments may be empty only when attachment_upload_ids or context_document_version_ids is non-empty. */
     MessageCreateRequest: {
+      /** @description Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED. */
+      expected_membership?: {
+        actor_id: components["schemas"]["Id"];
+        joined_at: components["schemas"]["Timestamp"];
+      }[];
       /** @description Human Message creation only accepts conversation. TeamHub uses conversation when omitted. */
       message_kind?: components["schemas"]["MessageKind"];
       delivery_mode?: components["schemas"]["MessageDeliveryMode"];
@@ -29661,6 +29670,8 @@ export interface components {
     TrustExchangeRecord: {
       id: string;
       peer_id: string;
+      /** @description Original chat for a private owner review. Never included in the peer envelope. */
+      origin_room_id?: string;
       group_context_id?: string;
       direction: components["schemas"]["TrustExchangeDirection"];
       protocol: components["schemas"]["TrustProtocolKind"];
@@ -29694,6 +29705,8 @@ export interface components {
     };
     ProposeTrustScheduleRequest: {
       peer_id: string;
+      /** @description Original chat for a private owner review. Never included in the peer envelope. */
+      origin_room_id?: string;
       group_context_id?: string;
       request_id?: string;
       timezone: string;
@@ -29703,6 +29716,8 @@ export interface components {
     };
     ProposeTrustFileTransferRequest: {
       peer_id: string;
+      /** @description Original chat for a private owner review. Never included in the peer envelope. */
+      origin_room_id?: string;
       group_context_id?: string;
       file_name: string;
       media_type: string;
@@ -29721,6 +29736,8 @@ export interface components {
     TrustTaskOwnerSide: "local" | "peer" | "shared";
     ProposeTrustTaskSyncRequest: {
       peer_id: string;
+      /** @description Original chat for a private owner review. Never included in the peer envelope. */
+      origin_room_id?: string;
       group_context_id?: string;
       collab_item_id: string;
       title: string;

@@ -77,6 +77,7 @@ import {
   roomMembersQueryOptions,
   roomQueriesKey,
   roomQueryKey,
+  withRoomCapabilities,
   teamHubIdentityQueryOptions,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
@@ -311,7 +312,10 @@ export function useRoomRename(tenantId: string) {
         roomQueryKey(tenantId, updated.id),
         (current) =>
           current
-            ? { ...updated, participation: current.participation }
+            ? {
+                ...withRoomCapabilities(updated, current),
+                participation: current.participation,
+              }
             : current,
       );
       queryClient.setQueryData<TeamHubRoomPage>(

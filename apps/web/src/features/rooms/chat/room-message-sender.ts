@@ -1,3 +1,8 @@
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { translate } from "@/i18n/language";
+import { loadRoomMembers } from "../bootstrap-queries";
+import { privacyMessages } from "../privacy-hold-lingerx/privacy-hold.messages";
+import { roster, type Audience } from "../privacy-hold-lingerx/membership";
 import {
   idempotencyHeader,
   teamHubData,
@@ -33,6 +38,8 @@ export interface RoomMessageSender {
     roomId: string;
   }): Promise<void>;
   createMessage(input: {
+    expectedMembership?: Audience;
+    legacyMembership?: { tenantId: string; roomId: string };
     attachments: TeamHubCompositionAttachmentInput[];
     uploadAttempts?: number[];
     saveUploadAttempts?: (attempts: number[]) => Promise<void>;
@@ -284,6 +291,25 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
           : {}),
       };
       // Upload settlement yields even for a text-only message.
+      // Older servers reject unknown JSON fields. Re-read their roster as
+      // late as possible instead of retrying a rejected guarded POST unguarded.
+      if (input.expectedMembership && input.legacyMembership) {
+        const members = await loadRoomMembers(
+          client,
+          input.legacyMembership.tenantId,
+          input.legacyMembership.roomId,
+          { cache: "no-store", signal: input.signal },
+        );
+        if (
+          JSON.stringify(roster(members.items)) !==
+          JSON.stringify(input.expectedMembership)
+        )
+          throw new TeamHubError({
+            status: 409,
+            code: "ROOM_MEMBERS_CHANGED",
+            message: translate(privacyMessages.changed),
+          });
+      }
       input.beforePost?.();
       input.signal?.throwIfAborted();
       intent.createAttempted = true;
@@ -294,7 +320,10 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
           path: { roomId: input.roomId },
           header: idempotencyHeader(input.idempotencyKey),
         },
-        body: messageInput,
+        body:
+          input.expectedMembership && !input.legacyMembership
+            ? { ...messageInput, expected_membership: input.expectedMembership }
+            : messageInput,
       });
       input.onPostStarted?.();
       const message = await teamHubData(request);

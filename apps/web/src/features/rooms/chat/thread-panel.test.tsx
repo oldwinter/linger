@@ -34,7 +34,12 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
-import { roomMessagesQueryKey } from "../room-queries";
+import {
+  roomMembersQueryKey,
+  roomMessagesQueryKey,
+  roomQueryKey,
+} from "../room-queries";
+import { roster } from "../privacy-hold-lingerx/membership";
 import { requestThreadComposerFocus } from "./thread-composer-focus";
 import { roomMessageSender } from "./room-message-sender";
 import { translate } from "@/i18n/language";
@@ -546,6 +551,109 @@ describe("ThreadPanel", () => {
       ),
     ).toBe(false);
   });
+
+  it.each([false, true])(
+    "reviews the parent audience and posts only to the Thread (membership support: %s)",
+    async (supported) => {
+      const runtime = createTestTeamHubRuntime();
+      const { seed, server } = runtime;
+      const roomId = "room-all";
+      const tenantId = seed.tenant.id;
+      const before = seed.membersByRoom.get(roomId)!;
+      const joined = [
+        ...before,
+        {
+          ...before[1]!,
+          actor: {
+            ...before[1]!.actor,
+            id: "new-participant",
+            display_name: "Sam",
+          },
+        },
+      ];
+      const cache = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const membersKey = roomMembersQueryKey(tenantId, roomId);
+      const posts = () =>
+        server.requestsTo("POST", "/v0/rooms/{roomId}/messages");
+      const reads = () =>
+        server.requestsTo("GET", "/v0/rooms/{roomId}/members");
+      acceptRoomMessages(runtime);
+      if (supported) {
+        Object.assign(seed.rooms.find((room) => room.id === roomId)!, {
+          supports_membership_review: true,
+        });
+        server.on("POST", "/v0/rooms/{roomId}/messages", () => {
+          seed.membersByRoom.set(roomId, joined);
+          acceptRoomMessages(runtime);
+          return teamHubErrorResponse(409, "ROOM_MEMBERS_CHANGED");
+        });
+      }
+      const page = await listRoomMessages(runtime, roomId);
+      const root = page.items.find((item) => item.id === "message-2")!;
+      render(
+        wrap(
+          runtime,
+          <ThreadPanel
+            accountId="account-jenny"
+            mentionOptions={[codex]}
+            rootMessage={root}
+            tenantId={tenantId}
+          />,
+          cache,
+        ),
+      );
+      const input = await screen.findByLabelText("Reply in Thread");
+      await waitFor(() =>
+        expect(cache.getQueryData(membersKey)).toMatchObject({ items: before }),
+      );
+      expect(cache.getQueryData(roomQueryKey(tenantId, roomId))).toBeDefined();
+      const readCount = reads().length;
+      fireEvent.change(input, { target: { value: "Check tickets" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(posts()).toHaveLength(1));
+      const thread = seed.rooms.find((room) => room.parent_room_id === roomId)!;
+      expect(new URL(posts()[0]!.url).pathname).toBe(
+        `/v0/rooms/${thread.id}/messages`,
+      );
+      if (supported) {
+        expect(await posts()[0]!.json()).toMatchObject({
+          expected_membership: roster(before),
+        });
+        await waitFor(() =>
+          expect(cache.getQueryData(membersKey)).toMatchObject({
+            items: joined,
+          }),
+        );
+        const button = await screen.findByText("Continue sending");
+        expect(screen.getByText(/Sam joined/)).toBeVisible();
+        fireEvent.click(button);
+        await waitFor(() => expect(posts()).toHaveLength(2));
+        expect(await posts()[1]!.json()).toMatchObject({
+          expected_membership: roster(joined),
+        });
+      } else {
+        expect(await posts()[0]!.json()).not.toHaveProperty(
+          "expected_membership",
+        );
+      }
+      expect(
+        reads()
+          .slice(readCount)
+          .map((r) => new URL(r.url).pathname),
+      ).toEqual([`/v0/rooms/${roomId}/members`]);
+      await waitFor(() =>
+        expect(seed.messagesByRoom.get(thread.id)?.at(-1)?.raw_message).toBe(
+          "Check tickets",
+        ),
+      );
+      await waitFor(() =>
+        expect(screen.queryByText("Continue sending")).toBeNull(),
+      );
+      expect(posts()).toHaveLength(supported ? 2 : 1);
+    },
+  );
 
   it("sends the reply as-is without targeting the referenced Agent host", async () => {
     const runtime = createTestTeamHubRuntime();

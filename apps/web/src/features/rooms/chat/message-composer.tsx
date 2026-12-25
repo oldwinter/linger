@@ -1,3 +1,4 @@
+import type { Audience } from "../privacy-hold-lingerx/membership";
 import "@/app/room-chat-surface.css";
 import type {
   TeamHubMessageDeliveryMode,
@@ -150,6 +151,9 @@ import {
 import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize";
 
 export interface MessageComposition {
+  expectedMembership?: Audience;
+  /** Only LocalQueueBar supplies this per-item, per-audience check. */
+  validateQueuedSend?: () => boolean;
   clientId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
@@ -207,6 +211,7 @@ export interface MessageComposerHandle {
   canAcceptFiles: () => boolean;
   clearCommittedBody: (body: string) => void;
   clearDraft: () => void;
+  submitDraft?: () => Promise<void>;
   insertEveryoneMention: (options?: { focus?: boolean }) => void;
   insertMention: (actor: TeamHubActorRef) => void;
   /** Places a mention without moving focus into the composer. */
@@ -746,6 +751,7 @@ function useMessageComposer(
   const resize = useComposerResizeViewport(resizeEnabled);
   useComposerTextarea({
     blockQuote,
+    submitDraft: sending.send,
     attachments,
     customHeight: resize.customHeight,
     draft,

@@ -11,6 +11,7 @@ import type {
   TeamHubDocument,
   TeamHubMessage,
   TeamHubMessagePinList,
+  TeamHubRoom,
   TeamHubRoomContextTelemetryList,
   TeamHubRoomQueuedMessageList,
   TeamHubRoutine,
@@ -23,6 +24,21 @@ import {
   roomMessagesQueryKey,
   teamHubQueryRoot,
 } from "./bootstrap-queries";
+
+// Partial mutation responses and replayed events can predate negotiation.
+// An explicit false still wins when a capability is disabled.
+export function withRoomCapabilities(
+  next: TeamHubRoom,
+  current?: TeamHubRoom,
+): TeamHubRoom {
+  return {
+    ...next,
+    supports_membership_review:
+      next.supports_membership_review ?? current?.supports_membership_review,
+    supports_chat_sharing:
+      next.supports_chat_sharing ?? current?.supports_chat_sharing,
+  };
+}
 
 export {
   anotherMeQueryKey,

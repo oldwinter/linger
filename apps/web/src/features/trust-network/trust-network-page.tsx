@@ -1,4 +1,9 @@
 import {
+  InviteStatus,
+  useInlineInvite,
+  type InviteState,
+} from "../rooms/privacy-hold-lingerx/inline-invite";
+import {
   AirplaneModeIcon,
   CheckmarkCircle02Icon,
   Copy01Icon,
@@ -209,6 +214,8 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   );
   const [redeemInput, setRedeemInput] = useState("");
   const [redeemName, setRedeemName] = useState("");
+  const invite = useInlineInvite(client.api);
+  const [receipt, setReceipt] = useState<InviteState>();
 
   // A2A Collaboration composer state
   const defaults = defaultSlotRange();
@@ -307,7 +314,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
     : [];
   const activePeers = peers.filter((p) => p.status === "active");
   const exchanges = Array.isArray(exchangesQuery.data?.items)
-    ? exchangesQuery.data.items.filter(Boolean)
+    ? exchangesQuery.data.items.filter((item) => item && !item.origin_room_id)
     : [];
   const pendingApprovals = exchanges.filter(
     (ex) => ex.status === "pending_owner_approval",
@@ -368,16 +375,26 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   async function handleRedeemInvite(e: FormEvent) {
     e.preventDefault();
     if (!redeemInput.trim()) return;
-    const res = await runLockedAction("redeemInvite", () =>
-      mutations.redeemInvite.mutateAsync({
-        invite_input: redeemInput.trim(),
-        display_name: redeemName.trim() || undefined,
-      }),
+    let confirmedName = redeemName.trim();
+    await invite.submit(
+      "redeem",
+      async () => {
+        const peer = await mutations.redeemInvite.mutateAsync({
+          invite_input: redeemInput.trim(),
+          display_name: redeemName.trim() || undefined,
+        });
+        confirmedName = peer.display_name || confirmedName;
+        if (peer.status === "active") return "joined";
+        if (peer.status === "pending_remote_consent") return "invited";
+        throw new Error();
+      },
+      (state) => {
+        setReceipt(state);
+        setRedeemInput("");
+        setRedeemName(confirmedName);
+        setFeedback({ tone: "success", text: t(m.redeemedNotice) });
+      },
     );
-    if (!res.ok) return;
-    setRedeemInput("");
-    setRedeemName("");
-    setFeedback({ tone: "success", text: t(m.redeemedNotice) });
   }
 
   async function handleRespondConsent(
@@ -768,31 +785,57 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                   </span>
                   <input
                     className={fieldControlClassName}
-                    onChange={(e) => setRedeemInput(e.target.value)}
+                    disabled={Boolean(invite.busy)}
+                    onChange={(e) => {
+                      if (receipt) setRedeemName("");
+                      setReceipt(undefined);
+                      invite.reset();
+                      setRedeemInput(e.target.value);
+                    }}
                     placeholder={t(m.redeemInputPlaceholder)}
                     required
                     value={redeemInput}
                   />
                 </label>
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-foreground">
-                    {t(m.redeemDisplayNameLabel)}
-                  </span>
-                  <input
-                    className={fieldControlClassName}
-                    onChange={(e) => setRedeemName(e.target.value)}
-                    placeholder={t(m.redeemDisplayNamePlaceholder)}
-                    value={redeemName}
-                  />
-                </label>
-                <Button
-                  disabled={mutations.redeemInvite.isPending}
-                  size="compact"
-                  tone="primary"
-                  type="submit"
-                >
-                  {t(m.redeemAction)}
-                </Button>
+                <div className="flex min-w-0 items-end gap-2">
+                  <label className="min-w-0 flex-1 space-y-1">
+                    <span className="text-xs font-medium text-foreground">
+                      {t(m.redeemDisplayNameLabel)}
+                    </span>
+                    <input
+                      className={fieldControlClassName}
+                      disabled={Boolean(invite.busy || receipt)}
+                      onChange={(e) => setRedeemName(e.target.value)}
+                      placeholder={t(m.redeemDisplayNamePlaceholder)}
+                      value={redeemName}
+                    />
+                  </label>
+                  {receipt || invite.busy ? (
+                    <div className="flex min-h-9 items-center">
+                      <InviteStatus
+                        status={receipt}
+                        busy={Boolean(invite.busy)}
+                      />
+                    </div>
+                  ) : (
+                    <Button
+                      aria-label={t(m.redeemAction)}
+                      title={t(m.redeemAction)}
+                      data-voice-risk="never"
+                      disabled={!redeemInput.trim()}
+                      size="compact"
+                      tone="secondary"
+                      type="submit"
+                    >
+                      <InviteStatus />
+                    </Button>
+                  )}
+                </div>
+                {invite.error ? (
+                  <p role="alert" className="text-xs text-app-danger">
+                    {invite.error}
+                  </p>
+                ) : null}
               </form>
             </section>
 
@@ -826,6 +869,14 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
+                        {peer.status === "active" ||
+                        peer.status === "pending_remote_consent" ? (
+                          <InviteStatus
+                            status={
+                              peer.status === "active" ? "joined" : "invited"
+                            }
+                          />
+                        ) : null}
                         {peer.status === "pending_local_consent" ? (
                           <>
                             <Button

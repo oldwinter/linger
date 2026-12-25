@@ -239,7 +239,7 @@ export function roomQueryOptions(
 }
 
 export async function loadRoomMembers(
-  client: TeamHubClient,
+  client: Pick<TeamHubClient, "api">,
   tenantId: string,
   roomId: string,
   request?: Pick<RequestInit, "cache" | "signal">,

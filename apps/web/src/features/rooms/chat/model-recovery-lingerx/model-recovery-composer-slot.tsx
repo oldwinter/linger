@@ -1,3 +1,4 @@
+import type { usePrivacyHold } from "../../privacy-hold-lingerx/use-privacy-hold";
 import { useQuery } from "@tanstack/react-query";
 import { type MutableRefObject, useMemo } from "react";
 
@@ -111,6 +112,7 @@ export function enqueueDeferredLocalQueue(input: {
 }
 
 export interface ModelRecoveryComposerSlotProps {
+  readonly privacy?: ReturnType<typeof usePrivacyHold>;
   readonly actions: RoomChatTimelineActions;
   readonly agentWorking: boolean;
   readonly computers: readonly LocalComputer[] | undefined;
@@ -150,6 +152,7 @@ export function ModelRecoveryComposerSlot({
   onNavigate,
   onOpenModelSwitcher,
   onSendGuardedMessage,
+  privacy,
   queueScope,
   roomStatus,
   sharedUpdateInFlightRef,
@@ -205,6 +208,7 @@ export function ModelRecoveryComposerSlot({
   return (
     <>
       <LocalQueueBar
+        privacy={privacy}
         agentWorking={agentWorking}
         canCompose={canCompose}
         client={client}

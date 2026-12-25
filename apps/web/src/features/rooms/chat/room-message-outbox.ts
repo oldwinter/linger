@@ -1,3 +1,4 @@
+import type { Audience } from "../privacy-hold-lingerx/membership";
 import type {
   TeamHubMessageDeliveryMode,
   TeamHubVoiceLiveTurnMarker,
@@ -25,6 +26,8 @@ export interface RoomMessageOutboxScope {
 }
 
 export type PersistedRoomMessageIntent = PendingRoomMessage & {
+  expectedMembership?: Audience;
+  reviewRequired?: boolean;
   /** Random lock name shared only by tabs handling this intent. */
   deliveryLock?: string;
   /** Only needed when Web Locks are unavailable. Never changes createdAt. */

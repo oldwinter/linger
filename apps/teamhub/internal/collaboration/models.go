@@ -63,7 +63,11 @@ func ActorRef(actor store.Actor) httpapi.ActorRef {
 }
 
 func roomModel(room store.Room, creator store.Actor) httpapi.Room {
+	// Both services are mandatory at startup. Use the same capabilities for
+	// detail reads, mutations, and room.updated (including automatic titles).
+	review, sharing := true, true
 	model := httpapi.Room{
+		SupportsMembershipReview: &review, SupportsChatSharing: &sharing,
 		Id: room.ID, TenantId: room.TenantID, Kind: httpapi.RoomKindRoom,
 		Name: room.Name, CreatedBy: ActorRef(creator),
 		CreatedAt: room.CreatedAt.Time, UpdatedAt: room.UpdatedAt.Time,
