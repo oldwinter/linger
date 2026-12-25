@@ -45,10 +45,14 @@ export function disconnectBrowserConnection(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
+  mode?: "isolated",
 ) {
   return teamHubData(
     client.api.DELETE(browserConnectionPath, {
       params: { path: { tenantId, computerId } },
+      // Optional on newer TeamHub versions. An older server may only
+      // disconnect, so the caller must use the returned status.
+      ...(mode ? { querySerializer: () => "mode=isolated" } : {}),
     }),
   );
 }

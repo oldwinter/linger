@@ -129,7 +129,27 @@ func (a *App) forwardLocalBrowserConnection(c *gin.Context, command roomagent.Lo
 		return
 	}
 	command.TenantID, command.OwnerActorID, command.ComputerID = tenantID, ownerID, c.Param("computerId")
+	// A plain disconnect keeps asking before the next browser task. Only an
+	// explicit switch to the built-in browser should remember the preference.
+	isolate := false
+	if command.Action == roomagent.LocalBrowserConnectionDisconnect {
+		modes := c.QueryArray("mode")
+		if len(modes) > 1 || (len(modes) == 1 && modes[0] != "" && modes[0] != "isolated") {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Browser mode is invalid")
+			return
+		}
+		isolate = len(modes) == 1 && modes[0] == "isolated"
+	}
 	status, err := a.localComputers.ConnectLocalBrowser(c.Request.Context(), command)
+	if err == nil && isolate {
+		// Skip preserves a verified connection established after disconnect.
+		// Return its actual state and settle waiting cards if Chrome won.
+		command.Action = roomagent.LocalBrowserConnectionSkip
+		status, err = a.localComputers.ConnectLocalBrowser(c.Request.Context(), command)
+		if err != nil {
+			a.stopBrowserPairingWatch(command.TenantID, command.OwnerActorID, command.ComputerID)
+		}
+	}
 	if err != nil {
 		a.writeLocalBrowserConnectionError(c, command.Action, err)
 		return
