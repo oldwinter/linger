@@ -18,6 +18,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rm,
   stat,
   symlink,
@@ -150,21 +151,42 @@ const installTeamHubCli = async (directory: string): Promise<void> => {
 const processTest =
   process.env.LINGER_GO_LOCAL_DAEMON_TEST === "1" ? it : it.skip;
 
-// The sandbox already allows each Context to write its own CODEX_HOME.
-// Keep the evidence there across exits and restarts, scoped to this Daemon.
-const codexMarkers = (state: string, name: string) =>
-  glob(`*/${name}`, {
-    cwd: path.join(state, "runtime-homes", "codex"),
-    withFileTypes: true,
-  });
+type CodexMarker =
+  | "codex.spawns"
+  | "codex.pids"
+  | "codex.methods"
+  | "codex.turn-starts"
+  | "hang.started"
+  | "hang.pids"
+  | "cli-subprocess-failure.json";
 
-const readCodexMarker = async (state: string, name: string) => {
+// Keep every Context's evidence across restarts. Never follow a marker or
+// parent symlink out of this Daemon's disposable runtime homes.
+const markerPaths = async (
+  state: string,
+  runtime: "codex" | "claude" | "pi",
+  name: CodexMarker | "sessions/presence.spawns",
+) => {
+  const cwd = path.join(await realpath(state), "runtime-homes", runtime);
+  const paths: string[] = [];
+  for await (const file of glob(`*/${name}`, { cwd, withFileTypes: true })) {
+    const marker = path.join(file.parentPath, file.name);
+    if (!file.isFile() || (await realpath(marker)) !== marker) {
+      throw new Error(`Unexpected ${runtime} fixture marker: ${name}`);
+    }
+    paths.push(marker);
+  }
+  return paths.sort();
+};
+
+const readCodexMarker = async (state: string, name: CodexMarker) => {
   let contents = "";
-  for await (const file of codexMarkers(state, name)) {
-    contents += await readFile(path.join(file.parentPath, file.name), "utf8");
+  for (const marker of await markerPaths(state, "codex", name)) {
+    if (contents && !contents.endsWith("\n")) contents += "\n";
+    contents += await readFile(marker, "utf8");
   }
   // Only the Manager takes a PID baseline before any process has hung.
-  if (!contents && name !== "hang.pids" && name !== "codex.spawns") {
+  if (!contents && name !== "hang.pids") {
     throw new Error(`Missing Codex fixture marker: ${name}`);
   }
   return contents;
@@ -600,6 +622,7 @@ processTest(
         failure_code: "local_model_standby",
       });
       expect(inputs).toHaveLength(0);
+      expect(healthChecks).toBe(0);
       const beforeInference = healthChecks;
       await expect(
         model.chain(
@@ -925,7 +948,7 @@ for (const [action, args] of ${JSON.stringify([
         ])}) {
   const result = spawnSync('teamhub', args, { encoding: 'utf8', timeout: 10000 });
   if (result.error || result.status !== 0) {
-    writeFileSync(${JSON.stringify(path.join(root, "cli-subprocess-failure.json"))}, JSON.stringify({ action, code: result.error?.code ?? result.status }), { mode: 0o600 });
+    writeFileSync(require('node:path').join(process.env.CODEX_HOME, 'cli-subprocess-failure.json'), JSON.stringify({ action, code: result.error?.code ?? result.status }), { mode: 0o600 });
     console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thread-go-canary', turn: { id: 'turn-go-canary', status: 'failed', error: { message: 'Managed CLI subprocess failed: ' + (result.error?.code ?? result.status) } } } }));
     process.exit(1);
   }
@@ -1070,9 +1093,9 @@ console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: {
         60_000,
         signal,
       ).catch(async (error: unknown) => {
-        const diagnostic = await readFile(
-          path.join(root, "cli-subprocess-failure.json"),
-          "utf8",
+        const diagnostic = await readCodexMarker(
+          state,
+          "cli-subprocess-failure.json",
         ).catch(() => "unavailable");
         throw new Error(`Managed history CLI failed: ${diagnostic}`, {
           cause: error,
@@ -1644,50 +1667,6 @@ processTest(
         run_resources: { mcp_servers: [] },
       },
     };
-    // Real Go Daemon -> real welcome -> native failure with its diagnostics.
-    const failureFrame = JSON.stringify({
-      jsonrpc: "2.0",
-      method: "turn/completed",
-      params: {
-        threadId: "thread-go-canary",
-        turn: {
-          id: "turn-go-canary",
-          status: "failed",
-          error: {
-            message: "fixture provider failure",
-            codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
-          },
-        },
-      },
-    });
-    await writeFile(
-      codex,
-      fakeCodexScript(hangMarker).replace(
-        `if [ -f '${hangMarker}' ]; then`,
-        `echo '${failureFrame}'\nexit 0\nif [ -f '${hangMarker}' ]; then`,
-      ),
-      { mode: 0o700 },
-    );
-    try {
-      const failed = await gateway.startOperation(cancellationTarget);
-      await expect(
-        within(failed.result, "negotiated failure diagnostics"),
-      ).rejects.toMatchObject({
-        name: "RuntimeExecutionError",
-        diagnostics: { code: "httpConnectionFailed", statusCode: 429 },
-      });
-      expect(diagnosticFailures).toContainEqual(
-        expect.objectContaining({
-          type: "operation.failed",
-          error: expect.objectContaining({
-            diagnostics: { code: "httpConnectionFailed", statusCode: 429 },
-          }),
-        }),
-      );
-    } finally {
-      await writeFile(codex, fakeCodexScript(hangMarker), { mode: 0o700 });
-    }
-
     // #195: real Go process cleanup -> negotiated Gateway error -> same-home
     // retry. The native fixture is deterministic; the separate live acceptance
     // must also prove resident reuse and the TeamHub/PG terminal.
@@ -1742,8 +1721,8 @@ processTest(
     }
 
     // The SIGTERM case used this same Context. Wait for a fresh marker.
-    for await (const file of codexMarkers(state, "hang.started")) {
-      await rm(path.join(file.parentPath, file.name));
+    for (const marker of await markerPaths(state, "codex", "hang.started")) {
+      await rm(marker);
     }
     let cancellable:
       | Awaited<ReturnType<RunnerGateway["startOperation"]>>
@@ -2042,6 +2021,64 @@ processTest(
     expect(recoveredDaemonOwner.nonce).not.toBe(
       crashRecoveredDaemonOwner.nonce,
     );
+
+    // Exercise the account-wide cooldown last, after all runs that need Codex.
+    const spawnsBeforeLimit = await readCodexMarker(state, "codex.spawns");
+    // Real Go Daemon -> real welcome -> native failure with its diagnostics.
+    const failureFrame = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "turn/completed",
+      params: {
+        threadId: "thread-go-canary",
+        turn: {
+          id: "turn-go-canary",
+          status: "failed",
+          error: {
+            message: "fixture provider failure",
+            codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+          },
+        },
+      },
+    });
+    await writeFile(
+      codex,
+      fakeCodexScript(hangMarker).replace(
+        `if [ -f '${hangMarker}' ]; then`,
+        `echo '${failureFrame}'\nexit 0\nif [ -f '${hangMarker}' ]; then`,
+      ),
+      { mode: 0o700 },
+    );
+    try {
+      const failed = await gateway.startOperation(cancellationTarget);
+      await expect(
+        within(failed.result, "negotiated failure diagnostics"),
+      ).rejects.toMatchObject({
+        name: "RuntimeExecutionError",
+        diagnostics: { code: "httpConnectionFailed", statusCode: 429 },
+      });
+      expect(diagnosticFailures).toContainEqual(
+        expect.objectContaining({
+          type: "operation.failed",
+          error: expect.objectContaining({
+            diagnostics: { code: "httpConnectionFailed", statusCode: 429 },
+          }),
+        }),
+      );
+    } finally {
+      await writeFile(codex, fakeCodexScript(hangMarker), { mode: 0o700 });
+    }
+
+    const spawnsAfterLimit = await readCodexMarker(state, "codex.spawns");
+    expect(spawnsAfterLimit).toBe(`${spawnsBeforeLimit}spawn\n`);
+    const blocked = await gateway.startOperation(cancellationTarget);
+    await expect(
+      within(blocked.result, "immediate retry during quota cooldown"),
+    ).rejects.toMatchObject({
+      name: "RuntimeExecutionError",
+      failure: { code: "rate_limited", runtime_type: "codex" },
+    });
+    expect(await readCodexMarker(state, "codex.spawns")).toBe(spawnsAfterLimit);
+
     child.kill("SIGTERM");
     await new Promise<void>((resolve) => child.once("exit", () => resolve()));
   },
@@ -2844,8 +2881,21 @@ const openPresenceHarness = async (options: PresenceHarnessOptions) => {
           .map((file) => readFile(file, "utf8")),
       )
     ).join("");
-  const readSpawns = async () =>
-    (await readFile(`${executable}.spawns`, "utf8")).trim().split("\n");
+  // Both prepares and runs can write their own Context's session directory.
+  const readSpawns = async () => {
+    const spawns: string[] = [];
+    for (const marker of await markerPaths(
+      state,
+      options.runtimeType,
+      "sessions/presence.spawns",
+    )) {
+      const contents = (await readFile(marker, "utf8")).trim();
+      if (!contents) throw new Error("Empty presence spawn marker");
+      spawns.push(...contents.split("\n"));
+    }
+    if (!spawns.length) throw new Error("Missing presence spawn marker");
+    return spawns;
+  };
 
   return {
     prepareAndWait,
@@ -2869,7 +2919,7 @@ processTest(
         await writeFile(`${claude}-fake`, fakeClaudeScript(), { mode: 0o700 });
         await writeFile(
           claude,
-          `#!/bin/sh\nfor a in "$@"; do case "$a" in --session-id|--resume) echo "spawn profile=$TEAMHUB_PROFILE" >> "$0.spawns" ;; esac; done\nexec "$0-fake" "$@"\n`,
+          `#!/bin/sh\nfor a in "$@"; do case "$a" in --session-id|--resume) echo "spawn profile=$TEAMHUB_PROFILE" >> "\${LINGER_CLAUDE_SESSION_ROOT:?}/presence.spawns" || exit 1 ;; esac; done\nexec "$0-fake" "$@"\n`,
           { mode: 0o700 },
         );
         return { executable: claude };
@@ -3175,7 +3225,7 @@ processTest(
         await Promise.all([
           writeFile(
             pi,
-            `#!/bin/sh\nfor a in "$@"; do case "$a" in --session-id) echo "spawn profile=$TEAMHUB_PROFILE" >> "$0.spawns" ;; esac; done\nexec "${realPi}" "$@"\n`,
+            `#!/bin/sh\nfor a in "$@"; do case "$a" in --session-id) echo "spawn profile=$TEAMHUB_PROFILE" >> "\${LINGER_PI_SESSION_ROOT:?}/presence.spawns" || exit 1 ;; esac; done\nexec "${realPi}" "$@"\n`,
             { mode: 0o700 },
           ),
           writeFile(
