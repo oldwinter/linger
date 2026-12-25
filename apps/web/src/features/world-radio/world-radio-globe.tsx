@@ -746,13 +746,36 @@ export const WorldRadioGlobe = memo(function WorldRadioGlobe({
     scheduleRender();
   }
 
-  function handleWheel(event: React.WheelEvent<HTMLCanvasElement>) {
-    if (!interactive || compact) return;
-    event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.07 : 0.93;
-    zoomRef.current = Math.max(0.78, Math.min(2.8, zoomRef.current * factor));
-    scheduleRender();
+  function handlePointerCancel(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    dragMovedRef.current = false;
+    velocityRef.current = [0, 0];
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture?.(event.pointerId);
+      }
+    } catch {
+      // Pointer capture may already have been released.
+    }
   }
+
+  // Attach native non-passive wheel listener so preventDefault() never warns
+  // or leaks scroll to the underlying page.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !interactive || compact) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.07 : 0.93;
+      zoomRef.current = Math.max(0.78, Math.min(2.8, zoomRef.current * factor));
+      scheduleFrameRef.current();
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener("wheel", onWheel);
+    };
+  }, [compact, interactive]);
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLCanvasElement>) {
     if (!interactive) return;
@@ -816,10 +839,11 @@ export const WorldRadioGlobe = memo(function WorldRadioGlobe({
           compact ? "world-radio-mini-globe" : "world-radio-stage-globe"
         }
         onKeyDown={handleKeyDown}
+        onLostPointerCapture={handlePointerCancel}
+        onPointerCancel={handlePointerCancel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onWheel={handleWheel}
         ref={canvasRef}
         role="img"
         tabIndex={interactive ? 0 : -1}

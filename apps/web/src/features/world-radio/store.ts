@@ -24,7 +24,7 @@ import {
   translateWorldRadioRecent,
   type WorldRadioBridgeConfig,
 } from "@/features/teamhub/world-radio-client";
-import { getLanguage } from "@/i18n/language";
+import { getLanguage, translate } from "@/i18n/language";
 
 import {
   buildAiTuneChips,
@@ -72,6 +72,7 @@ import type {
   WorldRadioStation,
   WorldRadioTranslationResult,
 } from "./types";
+import { worldRadioMessages } from "./world-radio.messages";
 import {
   createWorldRadioAudioEngine,
   type WorldRadioAudioEngine,
@@ -183,6 +184,7 @@ let pendingTuneStarts = 0;
 let aiTuneGen = 0;
 let pendingAiTuneCount = 0;
 let aiTuneAbort: AbortController | null = null;
+let translationSeq = 0;
 let voiceDropGen = 0;
 let voiceDropAbort: AbortController | null = null;
 let focusYielded = false;
@@ -838,6 +840,7 @@ export async function tuneWorldRadioStation(
       tried.add(candidate.id);
       clearStreamObservers();
 
+      translationSeq += 1;
       setState({
         sourceMode: "world-radio",
         currentStation: candidate,
@@ -847,6 +850,7 @@ export async function tuneWorldRadioStation(
         streamBytesDown: 0,
         errorCode: null,
         hasActiveSession: true,
+        translationBusy: false,
         lastTranslation: null,
       });
 
@@ -1406,11 +1410,26 @@ export async function translateWorldRadioRecent15s(
       }
     );
   }
+  const reqSeq = ++translationSeq;
+  const reqTuneGen = tuneGen;
+  const reqStationId = state.currentStation?.id ?? null;
+  const isStale = () =>
+    reqSeq !== translationSeq ||
+    reqTuneGen !== tuneGen ||
+    (state.currentStation?.id ?? null) !== reqStationId;
+
   const lang = (targetLanguage ?? getLanguage()).trim() || "zh-CN";
   setState({ translationBusy: true });
   const nowMs = Date.now();
   try {
     const bridge = await resolveDaemonBridge();
+    if (isStale()) {
+      return {
+        ok: false,
+        unavailableReason: "stale",
+        capturedAtMs: nowMs,
+      };
+    }
     if (!bridge) {
       const result: WorldRadioTranslationResult = {
         ok: false,
@@ -1432,6 +1451,13 @@ export async function translateWorldRadioRecent15s(
       target_language: lang,
       ...(captured?.wavBase64 ? { audio_wav_base64: captured.wavBase64 } : {}),
     });
+    if (isStale()) {
+      return {
+        ok: false,
+        unavailableReason: "stale",
+        capturedAtMs: nowMs,
+      };
+    }
     if (!response || !response.ok) {
       const result: WorldRadioTranslationResult = {
         ok: false,
@@ -1454,6 +1480,13 @@ export async function translateWorldRadioRecent15s(
     setState({ translationBusy: false, lastTranslation: result });
     return result;
   } catch {
+    if (isStale()) {
+      return {
+        ok: false,
+        unavailableReason: "stale",
+        capturedAtMs: nowMs,
+      };
+    }
     const result: WorldRadioTranslationResult = {
       ok: false,
       unavailableReason: "asr_failed",
@@ -1465,7 +1498,8 @@ export async function translateWorldRadioRecent15s(
 }
 
 export function clearWorldRadioTranslation(): void {
-  setState({ lastTranslation: null });
+  translationSeq += 1;
+  setState({ lastTranslation: null, translationBusy: false });
 }
 
 export function startWorldRadioBreak(options: {
@@ -1547,9 +1581,7 @@ export async function triggerWorldRadioBreakRecall(
   });
   syncDesktopState();
   const locale = getLanguage();
-  const defaultTitle = locale.trim().toLowerCase().startsWith("zh")
-    ? "\u4f60\u7684 Agent \u5df2\u51c6\u5907\u597d"
-    : "Your Agent is ready";
+  const defaultTitle = translate(worldRadioMessages.recallBannerTitle);
   const defaultBody = formatDesktopRecallReason(reason, locale) ?? reason;
   notifyDesktopWorldRadioBreakRecall({
     title: notificationCopy?.title ?? defaultTitle,
@@ -1592,6 +1624,7 @@ export function readWorldRadioBufferFillRatio(): number {
 }
 
 export function resetWorldRadioSession(): void {
+  translationSeq += 1;
   invalidatePendingAudioWork({ yieldFocus: false });
   focusYielded = false;
   pendingTuneStarts = 0;

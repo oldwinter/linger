@@ -328,7 +328,9 @@ describe("VoiceCompanionPage", () => {
       (await screen.findAllByText("commute-voice")).length,
     ).toBeGreaterThanOrEqual(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Delete commute-voice" }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Delete voice" }));
     await waitFor(() => {
       expect(screen.queryAllByText("commute-voice")).toHaveLength(0);
@@ -366,10 +368,10 @@ describe("VoiceCompanionPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Meeting Coach" }));
     expect(await screen.findByText("ARR")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Pin to notes" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pin ARR to notes" }));
     await waitFor(() => {
       expect(
-        screen.getByRole("button", { name: "Pinned" }),
+        screen.getByRole("button", { name: "Unpin ARR from notes" }),
       ).toBeInTheDocument();
     });
 
@@ -1316,7 +1318,7 @@ describe("VoiceCompanionPage", () => {
       fireEvent.click(screen.getByRole("button", { name: "Regenerate" }));
       fireEvent.click(screen.getByRole("button", { name: "1.25x" }));
       fireEvent.click(screen.getByRole("button", { name: "Active" }));
-      fireEvent.click(screen.getByRole("button", { name: "Pin to notes" }));
+      fireEvent.click(screen.getByRole("button", { name: "Pin ARR to notes" }));
 
       expect(await screen.findAllByText("Simulated 500")).not.toHaveLength(0);
       await new Promise((resolve) => setTimeout(resolve, 40));

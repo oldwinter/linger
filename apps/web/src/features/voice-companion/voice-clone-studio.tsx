@@ -15,6 +15,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
+import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -26,6 +27,7 @@ import type {
   VoiceRoleAssignments,
 } from "./types";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
+import { voiceCompanionUxMessages as ux } from "./voice-companion-ux.messages";
 import {
   bytesToBase64,
   encodeMonoPcm16Wav,
@@ -47,6 +49,7 @@ export interface VoiceCloneStudioProps {
   readonly isRegistering?: boolean;
   readonly isAssigning?: boolean;
   readonly isDeleting?: boolean;
+  readonly simpleMode?: boolean;
   readonly errorMessage?: string | null;
   readonly onRegisterVoice: (
     request: RegisterVoiceProfileRequest,
@@ -63,6 +66,7 @@ interface ActiveCaptureSession {
   readonly audioContext: AudioContext;
   readonly source: MediaStreamAudioSourceNode;
   readonly processor: ScriptProcessorNode;
+  readonly zeroGain: GainNode | null;
   readonly chunks: Float32Array[];
   readonly sampleRate: number;
   readonly intervalId: number;
@@ -116,6 +120,13 @@ function teardownCaptureSession(session: ActiveCaptureSession) {
   } catch {
     // Node may already be disconnected.
   }
+  if (session.zeroGain) {
+    try {
+      session.zeroGain.disconnect();
+    } catch {
+      // Node may already be disconnected.
+    }
+  }
   stopStreamTracks(session.stream);
   void session.audioContext.close().catch(() => {});
 }
@@ -135,6 +146,7 @@ export function VoiceCloneStudio({
   onDeleteVoice,
   onRegisterVoice,
   profiles: rawProfiles,
+  simpleMode = false,
 }: VoiceCloneStudioProps) {
   const t = useT();
   const profiles: readonly VoiceProfile[] = Array.isArray(rawProfiles)
@@ -212,6 +224,7 @@ export function VoiceCloneStudio({
   async function handleStartRecording() {
     if (startingCaptureRef.current || captureRef.current) return;
     setClipError(null);
+    pauseBotFmForExclusiveAudio();
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices?.getUserMedia ||
@@ -226,6 +239,7 @@ export function VoiceCloneStudio({
     let audioContext: AudioContext | null = null;
     let source: MediaStreamAudioSourceNode | null = null;
     let processor: ScriptProcessorNode | null = null;
+    let zeroGain: GainNode | null = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -240,8 +254,20 @@ export function VoiceCloneStudio({
         return;
       }
       audioContext = new AudioContext();
+      if (typeof audioContext.resume === "function") {
+        await audioContext.resume();
+      }
+      if (!mountedRef.current || !startingCaptureRef.current) {
+        stopStreamTracks(stream);
+        void audioContext.close().catch(() => {});
+        return;
+      }
       source = audioContext.createMediaStreamSource(stream);
       processor = audioContext.createScriptProcessor(4_096, 1, 1);
+      zeroGain =
+        typeof audioContext.createGain === "function"
+          ? audioContext.createGain()
+          : null;
       const chunks: Float32Array[] = [];
 
       processor.onaudioprocess = (event) => {
@@ -249,7 +275,13 @@ export function VoiceCloneStudio({
         chunks.push(new Float32Array(channel));
       };
       source.connect(processor);
-      processor.connect(audioContext.destination);
+      if (zeroGain) {
+        zeroGain.gain.value = 0;
+        processor.connect(zeroGain);
+        zeroGain.connect(audioContext.destination);
+      } else {
+        processor.connect(audioContext.destination);
+      }
 
       const startedAt = Date.now();
       setRecordingSeconds(0);
@@ -268,6 +300,7 @@ export function VoiceCloneStudio({
         audioContext,
         source,
         processor,
+        zeroGain,
         chunks,
         sampleRate: audioContext.sampleRate,
         intervalId,
@@ -277,6 +310,13 @@ export function VoiceCloneStudio({
         processor.onaudioprocess = null;
         try {
           processor.disconnect();
+        } catch {
+          // Ignore disconnect errors on partial setup.
+        }
+      }
+      if (zeroGain) {
+        try {
+          zeroGain.disconnect();
         } catch {
           // Ignore disconnect errors on partial setup.
         }
@@ -573,13 +613,17 @@ export function VoiceCloneStudio({
             </div>
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-app-muted">
               <span className="tabular-nums">
-                {t(m.qualityMetaSummary, {
-                  duration: pendingClip.metrics.durationSec.toFixed(1),
-                  sampleRate: (
-                    pendingClip.metrics.sampleRateHz / 1_000
-                  ).toFixed(1),
-                  snr: pendingClip.metrics.snrDb.toFixed(1),
-                })}
+                {simpleMode
+                  ? t(ux.qualityMetaSimple, {
+                      duration: pendingClip.metrics.durationSec.toFixed(1),
+                    })
+                  : t(m.qualityMetaSummary, {
+                      duration: pendingClip.metrics.durationSec.toFixed(1),
+                      sampleRate: (
+                        pendingClip.metrics.sampleRateHz / 1_000
+                      ).toFixed(1),
+                      snr: pendingClip.metrics.snrDb.toFixed(1),
+                    })}
               </span>
               <span>
                 {pendingClip.metrics.qualityScore >= 75
@@ -685,7 +729,9 @@ export function VoiceCloneStudio({
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-3 text-xs tabular-nums text-app-muted">
                       <span>{`${profile.durationSec.toFixed(1)}s`}</span>
-                      <span>{`${(profile.sampleRateHz / 1_000).toFixed(1)} kHz`}</span>
+                      {!simpleMode ? (
+                        <span>{`${(profile.sampleRateHz / 1_000).toFixed(1)} kHz`}</span>
+                      ) : null}
                       <span className="inline-flex items-center gap-1.5">
                         <span className="h-1.5 w-14 overflow-hidden rounded-full bg-border">
                           <span
@@ -705,6 +751,7 @@ export function VoiceCloneStudio({
                     </div>
                   </div>
                   <Button
+                    aria-label={t(ux.deleteProfileAria, { name: profile.name })}
                     data-voice-risk="never"
                     disabled={isDeleting}
                     onClick={() => setDeleteTarget(profile)}
@@ -725,7 +772,11 @@ export function VoiceCloneStudio({
         <ModalDialog
           footer={
             <>
-              <Button onClick={() => setDeleteTarget(null)} tone="secondary">
+              <Button
+                data-voice-close=""
+                onClick={() => setDeleteTarget(null)}
+                tone="secondary"
+              >
                 {t(m.cancelButton)}
               </Button>
               <Button

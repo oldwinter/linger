@@ -20,7 +20,7 @@ import {
   SunsetIcon,
   Upload01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { useTheme } from "@/app/theme";
@@ -32,6 +32,7 @@ import {
 } from "@/features/bot-fm/store";
 import { useTranslation } from "@/i18n/use-translation";
 
+import { formatAiTuneChipLabel } from "./ai-tuner-labels";
 import {
   classifyWmoWeatherCode,
   computeSolarPhase,
@@ -67,11 +68,55 @@ import type {
 } from "./types";
 import { radioControls } from "./world-radio-controls.messages";
 import { worldRadioMessages as m } from "./world-radio.messages";
+import { worldRadioUxMessages as wrUx } from "./world-radio-ux.messages";
 import { WorldRadioGlobe } from "./world-radio-globe";
 import { resolveWorldRadioGlobeTheme } from "./world-radio-themes";
 
 const AUTO_ROAM_OPTIONS: readonly WorldRadioAutoRoamMinutes[] = [0, 15, 30, 60];
 const LEARN_LANG_CHIPS = ["ja", "fr", "es", "de", "it", "pt", "ko"] as const;
+
+const POPOVER_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function getPopoverFocusables(root: HTMLElement | null): HTMLElement[] {
+  if (!root) return [];
+  return [
+    ...root.querySelectorAll<HTMLElement>(POPOVER_FOCUSABLE_SELECTOR),
+  ].filter(
+    (element) =>
+      !element.closest("[inert]") &&
+      !element.hasAttribute("hidden") &&
+      element.getAttribute("aria-hidden") !== "true",
+  );
+}
+
+function capturePopoverOpener(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  const active = document.activeElement;
+  return active instanceof HTMLElement &&
+    active !== document.body &&
+    active !== document.documentElement
+    ? active
+    : null;
+}
+
+function isRestorableFocusTarget(
+  element: HTMLElement | null,
+): element is HTMLElement {
+  return Boolean(
+    element &&
+    element.isConnected &&
+    !element.closest("[inert]") &&
+    !element.hasAttribute("disabled") &&
+    element.getAttribute("aria-disabled") !== "true",
+  );
+}
 
 function solarPhaseIcon(phase: WorldRadioSolarPhase) {
   switch (phase) {
@@ -108,10 +153,38 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
   const [byoText, setByoText] = useState("");
   const [byoNotice, setByoNotice] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => new Date());
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setAiInput(radio.aiTunePrompt);
   }, [radio.aiTunePrompt]);
+
+  // Capture opener, move initial focus into the dialog, and restore focus on close/unmount.
+  useLayoutEffect(() => {
+    if (!radio.popoverOpen) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const currentActive = capturePopoverOpener();
+    if (currentActive && !dialog.contains(currentActive)) {
+      openerRef.current = currentActive;
+    }
+
+    const focusables = getPopoverFocusables(dialog);
+    const initialTarget = focusables[0] ?? dialog;
+    if (!dialog.contains(document.activeElement)) {
+      initialTarget.focus({ preventScroll: true });
+    }
+
+    return () => {
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (isRestorableFocusTarget(opener)) {
+        opener.focus({ preventScroll: true });
+      }
+    };
+  }, [radio.popoverOpen]);
 
   useEffect(() => {
     if (!radio.popoverOpen) return;
@@ -119,13 +192,40 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
         setWorldRadioPopoverOpen(false);
+        return;
+      }
+      if (event.key === "Tab") {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const focusables = getPopoverFocusables(dialog);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialog.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (!dialog.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       clearInterval(timer);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [radio.popoverOpen]);
 
@@ -211,10 +311,13 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
       />
       <section
         aria-label={t(radioControls.brandName)}
+        aria-modal="true"
         className="wr-popover"
         data-globe-theme={resolvedGlobeTheme}
         data-testid="world-radio-popover"
+        ref={dialogRef}
         role="dialog"
+        tabIndex={-1}
       >
         {/* Top 148px Interactive Mini-Globe */}
         <div className="wr-popover-globe-wrap">
@@ -427,21 +530,28 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
           ) : null}
 
           {radio.aiTuneChips.length > 0 ? (
-            <div className="wr-chip-row">
-              {radio.aiTuneChips.map((chip) => (
-                <button
-                  aria-label={t(m.aiTuneRemoveChip, { label: chip.label })}
-                  className="wr-chip"
-                  data-active="true"
-                  data-voice-risk="never"
-                  key={chip.id}
-                  onClick={() => removeWorldRadioAiChip(chip)}
-                  type="button"
-                >
-                  <span>{chip.label}</span>
-                  <Icon icon={Cancel01Icon} size={10} />
-                </button>
-              ))}
+            <div
+              className="wr-chip-row"
+              data-testid="world-radio-popover-ai-chips"
+            >
+              {radio.aiTuneChips.map((chip) => {
+                const chipLabel = formatAiTuneChipLabel(chip, language);
+                return (
+                  <button
+                    aria-label={t(wrUx.aiTuneClearChipAria, {
+                      label: chipLabel,
+                    })}
+                    className="wr-chip"
+                    data-active="true"
+                    key={chip.id}
+                    onClick={() => removeWorldRadioAiChip(chip)}
+                    type="button"
+                  >
+                    <span>{chipLabel}</span>
+                    <Icon icon={Cancel01Icon} size={10} />
+                  </button>
+                );
+              })}
             </div>
           ) : null}
 

@@ -27,6 +27,7 @@ import type {
   MeetingCoachStateSnapshot,
 } from "./types";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
+import { voiceCompanionUxMessages as ux } from "./voice-companion-ux.messages";
 import { formatTimeMs } from "./wav-utils";
 
 const EPOCH_MS_THRESHOLD = 1_000_000_000_000;
@@ -158,6 +159,7 @@ export function MeetingCoachSidebar({
           {onReset ? (
             <Button
               aria-label={t(m.coachResetAriaLabel)}
+              data-voice-risk="never"
               disabled={isUpdating}
               onClick={() => {
                 void onReset();
@@ -284,6 +286,11 @@ function CoachCardRow({
         </div>
 
         <Button
+          aria-label={
+            card.pinned
+              ? t(ux.unpinCardAria, { title: card.title })
+              : t(ux.pinCardAria, { title: card.title })
+          }
           aria-pressed={card.pinned}
           disabled={disabled}
           onClick={() => {

@@ -1,10 +1,11 @@
-import { getLanguage } from "@/i18n/language";
+import { getLanguage, translate } from "@/i18n/language";
 
 import { applyAiTuneFilterWithFallback, isAiTuneFilterEmpty } from "./ai-tuner";
 import { syncWorldRadioDesktopState } from "./desktop-bridge";
 import { classifyWmoWeatherCode } from "./geo-math";
 import { stationClock } from "./station-clock";
 import type { WorldRadioState, WorldRadioStation } from "./types";
+import { worldRadioUxMessages as wrUx } from "./world-radio-ux.messages";
 
 type WeatherKind = ReturnType<typeof classifyWmoWeatherCode>;
 
@@ -63,6 +64,17 @@ export function formatDesktopRecallReason(
 ): string | undefined {
   const trimmed = rawReason?.trim();
   if (!trimmed) return undefined;
+  if (locale === getLanguage()) {
+    if (trimmed === "agent_completed") {
+      return translate(wrUx.recallReasonAgentCompleted);
+    }
+    if (trimmed === "needs_you") {
+      return translate(wrUx.recallReasonNeedsYou);
+    }
+    if (trimmed === "break_timer_complete") {
+      return translate(wrUx.recallReasonBreakTimerComplete);
+    }
+  }
   const table = isZhLanguage(locale)
     ? RECALL_REASON_LABELS_ZH
     : RECALL_REASON_LABELS_EN;
