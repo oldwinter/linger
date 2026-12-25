@@ -1161,6 +1161,11 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		sandboxCleanups = append(sandboxCleanups, fn)
 		sandboxCleanupsMu.Unlock()
 	}
+	var antigravityUseHostKeychain *bool
+	if spec.Provider == "antigravity" {
+		useHostKeychain := pinned.hostKeychainActive && !pinned.fileWrapper
+		antigravityUseHostKeychain = &useHostKeychain
+	}
 	runSandboxCleanups := func() {
 		sandboxCleanupsMu.Lock()
 		cleanups := sandboxCleanups
@@ -1208,34 +1213,35 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		dshProfileLeaseRelease = lease.Close
 	}
 	backend, err := newBackend(spec.Provider, native.Profile{
-		AntigravityCredential:  pinned.credFingerprint,
-		AntigravityFileWrapper: pinned.fileWrapper,
-		RuntimeVersion:         spec.CodexVersion,
-		Program:                spec.ExecutablePath,
-		ManagedMCPExtension:    e.PiMCPExtension,
-		TeamHubCLIBin:          spec.TeamHubCLIBin,
-		IsLocalPiProxy:         spec.IsLocalPiProxy,
-		WindowsGitBashPath:     e.activeWindowsGitBashPath(),
-		Env:                    environment,
-		RetainProcessTemp:      retainProcessTemp,
-		DSHProfileLeaseRelease: dshProfileLeaseRelease,
-		TempBase:               e.TempBase,
-		ContextKey:             spec.ScopeID,
-		ExecutionRunRef:        spec.ExecutionRunRef,
-		AgentID:                spec.AgentID,
-		Logger:                 logger,
-		TaskID:                 spec.TaskID,
-		RuntimeID:              spec.RegistrationID,
-		ComputerVersion:        spec.DaemonVersion,
-		CodexConfigArgs:        codexConfigArgs,
-		CodexConfigDigest:      codexConfigDigest,
-		CodexModelProvider:     codexModelProvider,
-		PiConfigDigest:         piConfigDigest,
-		ResidentSkillDigest:    residentSkillDigest,
-		LocalEngine:            spec.LocalEngine,
-		SandboxPolicy:          sandboxPolicy,
-		SandboxApplyOptions:    sandboxOpts,
-		OnSandboxCleanup:       registerSandboxCleanup,
+		AntigravityCredential:      pinned.credFingerprint,
+		AntigravityFileWrapper:     pinned.fileWrapper,
+		AntigravityUseHostKeychain: antigravityUseHostKeychain,
+		RuntimeVersion:             spec.CodexVersion,
+		Program:                    spec.ExecutablePath,
+		ManagedMCPExtension:        e.PiMCPExtension,
+		TeamHubCLIBin:              spec.TeamHubCLIBin,
+		IsLocalPiProxy:             spec.IsLocalPiProxy,
+		WindowsGitBashPath:         e.activeWindowsGitBashPath(),
+		Env:                        environment,
+		RetainProcessTemp:          retainProcessTemp,
+		DSHProfileLeaseRelease:     dshProfileLeaseRelease,
+		TempBase:                   e.TempBase,
+		ContextKey:                 spec.ScopeID,
+		ExecutionRunRef:            spec.ExecutionRunRef,
+		AgentID:                    spec.AgentID,
+		Logger:                     logger,
+		TaskID:                     spec.TaskID,
+		RuntimeID:                  spec.RegistrationID,
+		ComputerVersion:            spec.DaemonVersion,
+		CodexConfigArgs:            codexConfigArgs,
+		CodexConfigDigest:          codexConfigDigest,
+		CodexModelProvider:         codexModelProvider,
+		PiConfigDigest:             piConfigDigest,
+		ResidentSkillDigest:        residentSkillDigest,
+		LocalEngine:                spec.LocalEngine,
+		SandboxPolicy:              sandboxPolicy,
+		SandboxApplyOptions:        sandboxOpts,
+		OnSandboxCleanup:           registerSandboxCleanup,
 	})
 	if err != nil {
 		runSandboxCleanups()

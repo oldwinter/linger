@@ -75,6 +75,11 @@ type Run struct {
 type Profile struct {
 	AntigravityCredential  string `json:"-"`
 	AntigravityFileWrapper bool   `json:"-"`
+	// AntigravityUseHostKeychain is the storage decision already reconciled by
+	// Executor.Start. A nil value keeps direct native callers on the fallback
+	// probe path. A non-nil value prevents a second Keychain probe during sweep
+	// staging and keeps the projected store aligned with quota attribution.
+	AntigravityUseHostKeychain *bool `json:"-"`
 	// DSHBridgeNonce holds the parent-side cryptographic handshake nonce embedded
 	// inside the declarative --patch for @lingerx/dsh-bridge. Kept exclusively in
 	// parent memory and never forwarded into subprocess environment variables.

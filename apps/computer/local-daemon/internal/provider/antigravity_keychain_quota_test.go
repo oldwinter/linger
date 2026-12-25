@@ -35,10 +35,12 @@ func TestAntigravityKeychainRunDoesNotInheritFileAccountQuota(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	calls := 0
+	var capturedProfile native.Profile
 	executor := Executor{
 		RuntimeHomeRoot: t.TempDir(), QuotaCooldown: NewQuotaCooldownTracker(clock), Now: clock,
 		AntigravityCredentialFingerprint: func(map[string]string) string { return "keychain" },
-		NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+		NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+			capturedProfile = profile
 			return fakeFailoverRuntime{onStart: func(_ context.Context, prompt string, run native.RunSpec) (*native.Run, error) {
 				calls++
 				// A sandboxed CLI can fall back to a file when Keychain access fails.
@@ -86,6 +88,9 @@ func TestAntigravityKeychainRunDoesNotInheritFileAccountQuota(t *testing.T) {
 	}
 	if res := start(); res.Status != "completed" {
 		t.Fatalf("stale file account reached the Keychain run: status=%s failure=%s", res.Status, res.FailureCode)
+	}
+	if capturedProfile.AntigravityUseHostKeychain == nil || !*capturedProfile.AntigravityUseHostKeychain {
+		t.Fatal("Executor did not pass the confirmed Keychain storage decision to native.Profile")
 	}
 	if _, _, active := activeQuotaCooldownForSpecWithIdentity(executor.QuotaCooldown, spec, "keychain", "active"); active {
 		t.Fatal("file account poisoned the active account's Gemini cooldown")

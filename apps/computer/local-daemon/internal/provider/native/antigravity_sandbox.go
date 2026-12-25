@@ -26,13 +26,11 @@ const (
 	antigravityStartupStderrMaxRune = 500
 	antigravitySweepPrefix          = "antigravity-sweep-"
 	antigravitySweepFallbackPrefix  = "linger-agy-sweep-"
-	antigravityCacheSubdir          = "cache"
-	antigravityInstallationIDName   = "installation_id"
 )
 
 // Protect every login path even when Keychain prevents staging the files.
 var (
-	antigravityConfigFiles    = []string{"settings.json", antigravityInstallationIDName}
+	antigravityConfigFiles    = []string{daemonws.AntigravitySettingsFile, daemonws.AntigravityInstallationIDFile}
 	antigravityBootstrapFiles = slices.Concat(antigravityConfigFiles, daemonws.AntigravityOAuthFilesAndMarkers())
 )
 
@@ -80,7 +78,7 @@ func applyAntigravityExitDiagnostics(outcome *Outcome, proc *acpProcess, exitedB
 // with seeded bootstrap files so `agy` can initialize its runtime state while
 // keeping the workspace, hook directory, and real RuntimeHome strictly
 // read-only on both macOS Seatbelt and Linux Landlock.
-func prepareAntigravityLaunchEnv(profile Profile, spec RunSpec, hookDir string, hookArgs []string) (antigravityLaunchEnv, error) {
+func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunSpec, hookDir string, hookArgs []string) (antigravityLaunchEnv, error) {
 	cleanHome := cleanAntigravityRuntimeHome(spec.RuntimeHome)
 	if cleanHome != "" && !filepath.IsAbs(cleanHome) {
 		return antigravityLaunchEnv{}, errors.New("Antigravity Runtime home must be absolute")
@@ -132,7 +130,7 @@ func prepareAntigravityLaunchEnv(profile Profile, spec RunSpec, hookDir string, 
 	if err != nil {
 		return antigravityLaunchEnv{}, fmt.Errorf("prepare Antigravity read_only_sweep home: %w", err)
 	}
-	sweepAppData, err := stageAntigravitySweepHome(sweepHome, cleanHome, profile)
+	sweepAppData, err := stageAntigravitySweepHome(ctx, sweepHome, cleanHome, profile)
 	if err != nil {
 		if cleanup != nil {
 			_ = cleanup()
@@ -213,6 +211,11 @@ func buildAntigravityReadOnlySweepPolicyForOS(
 		for _, name := range antigravityBootstrapFiles {
 			readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, filepath.Join(sweepAppData, name))
 		}
+		readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, filepath.Join(
+			sweepAppData,
+			daemonws.AntigravityCacheDir,
+			daemonws.AntigravityKeyringUnavailableFile,
+		))
 	}
 	cloned.ReadOnlyPaths = readOnlyPaths
 	cloned.WritablePaths = writablePaths
@@ -318,7 +321,13 @@ func allocateAntigravitySweepHome(writablePaths []string, tempBase string, prote
 	return root, true, removeRoot, nil
 }
 
-func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, profile Profile) (string, error) {
+func stageAntigravitySweepHome(ctx context.Context, sweepHome, realRuntimeHome string, profile Profile) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	geminiDir := daemonws.AntigravityGeminiDir(sweepHome)
 	sweepAppData := daemonws.AntigravityAppDataDir(sweepHome)
 	for _, dir := range []string{sweepHome, geminiDir, sweepAppData} {
@@ -327,8 +336,13 @@ func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, profile Profil
 		}
 	}
 	var seed daemonws.AntigravityRuntimeHomeOptions
-	if realRuntimeHome == "" || runtime.GOOS == "darwin" && !profile.AntigravityFileWrapper {
-		seed = *antigravityBackgroundSeed(context.Background(), profile.Env, profile.AntigravityFileWrapper, false, daemonws.AntigravityFileLogin{})
+	if profile.AntigravityUseHostKeychain != nil {
+		seed.UseHostKeychain = *profile.AntigravityUseHostKeychain
+	} else if realRuntimeHome == "" || runtime.GOOS == "darwin" && !profile.AntigravityFileWrapper {
+		seed = *antigravityBackgroundSeed(ctx, profile.Env, profile.AntigravityFileWrapper, false, daemonws.AntigravityFileLogin{})
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 	}
 	if realRuntimeHome == "" {
 		if err := daemonws.SeedAntigravityAppDataDirWithOptions(sweepAppData, profile.Env, seed); err != nil {
@@ -340,8 +354,7 @@ func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, profile Profil
 	if seed.PreserveLogin {
 		return "", daemonws.ErrAntigravityLoginUnavailable
 	}
-	sourceAppData := daemonws.AntigravityAppDataDir(realRuntimeHome)
-	if err := copyAntigravityBootstrapFiles(sourceAppData, sweepAppData, seed.UseHostKeychain); err != nil {
+	if err := copyAntigravityBootstrapFiles(realRuntimeHome, sweepAppData, seed.UseHostKeychain); err != nil {
 		return "", err
 	}
 	if err := ensureAntigravitySweepInstallationID(sweepAppData); err != nil {
@@ -350,8 +363,8 @@ func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, profile Profil
 	return sweepAppData, nil
 }
 
-func copyAntigravityBootstrapFiles(sourceAppData, destAppData string, useHostKeychain bool) error {
-	info, err := os.Lstat(sourceAppData)
+func copyAntigravityBootstrapFiles(realRuntimeHome, destAppData string, useHostKeychain bool) error {
+	info, err := os.Lstat(realRuntimeHome)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -359,11 +372,27 @@ func copyAntigravityBootstrapFiles(sourceAppData, destAppData string, useHostKey
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return errors.New("Antigravity Runtime app data directory must be a real directory")
+		return errors.New("Antigravity Runtime home must be a real directory")
 	}
-	root, err := os.OpenRoot(sourceAppData)
+	runtimeRoot, err := os.OpenRoot(realRuntimeHome)
 	if err != nil {
 		return err
+	}
+	defer runtimeRoot.Close()
+	geminiRoot, err := runtimeRoot.OpenRoot("gemini")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open Antigravity gemini directory: %w", err)
+	}
+	defer geminiRoot.Close()
+	root, err := geminiRoot.OpenRoot("antigravity-cli")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open Antigravity app data directory: %w", err)
 	}
 	defer root.Close()
 
@@ -383,23 +412,37 @@ func copyAntigravityBootstrapFiles(sourceAppData, destAppData string, useHostKey
 			return err
 		}
 	}
+	cacheInfo, cacheErr := root.Lstat(daemonws.AntigravityCacheDir)
+	if errors.Is(cacheErr, os.ErrNotExist) {
+		return nil
+	}
+	if cacheErr != nil {
+		return cacheErr
+	}
+	if cacheInfo.Mode()&os.ModeSymlink != 0 || !cacheInfo.IsDir() {
+		return errors.New("Antigravity Runtime cache directory must be a real directory")
+	}
 	if useHostKeychain {
 		// A stale keyring-unavailable marker would force agy back to file storage.
 		return nil
 	}
-	markerRel := filepath.Join(antigravityCacheSubdir, daemonws.AntigravityKeyringUnavailableFile)
-	if cacheInfo, cacheErr := root.Lstat(antigravityCacheSubdir); cacheErr == nil && cacheInfo.Mode()&os.ModeSymlink == 0 && cacheInfo.IsDir() {
-		if _, ok, readErr := readRegularFileFromRoot(root, markerRel, antigravitySweepSeedMaxBytes); readErr != nil {
-			return readErr
-		} else if ok {
-			destCache := filepath.Join(destAppData, antigravityCacheSubdir)
-			if err := privfs.EnsureDir(destCache); err != nil {
-				return err
-			}
-			if err := privfs.WriteFile(filepath.Join(destCache, daemonws.AntigravityKeyringUnavailableFile), []byte{}, true); err != nil {
-				return err
-			}
-		}
+	markerRel := filepath.Join(daemonws.AntigravityCacheDir, daemonws.AntigravityKeyringUnavailableFile)
+	markerInfo, markerErr := root.Lstat(markerRel)
+	if errors.Is(markerErr, os.ErrNotExist) {
+		return nil
+	}
+	if markerErr != nil {
+		return markerErr
+	}
+	if markerInfo.Mode()&os.ModeSymlink != 0 || !markerInfo.Mode().IsRegular() {
+		return fmt.Errorf("Antigravity keyring marker %s must be a regular file", markerRel)
+	}
+	destCache := filepath.Join(destAppData, daemonws.AntigravityCacheDir)
+	if err := privfs.EnsureDir(destCache); err != nil {
+		return err
+	}
+	if err := privfs.WriteFile(filepath.Join(destCache, daemonws.AntigravityKeyringUnavailableFile), []byte{}, true); err != nil {
+		return err
 	}
 	return nil
 }
@@ -418,11 +461,27 @@ func readRegularFileFromRoot(root *os.Root, rel string, maxBytes int64) ([]byte,
 	if info.Size() > maxBytes {
 		return nil, false, fmt.Errorf("Antigravity bootstrap file %s exceeds %d bytes", rel, maxBytes)
 	}
-	file, err := root.Open(rel)
+	file, err := root.OpenFile(rel, daemonws.AntigravitySeedReadFlags(), 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
 	}
 	defer file.Close()
+	openedInfo, err := file.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !openedInfo.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("Antigravity bootstrap file %s must be a regular file", rel)
+	}
+	if !os.SameFile(info, openedInfo) {
+		return nil, false, fmt.Errorf("Antigravity bootstrap file %s changed during open", rel)
+	}
+	if openedInfo.Size() > maxBytes {
+		return nil, false, fmt.Errorf("Antigravity bootstrap file %s exceeds %d bytes", rel, maxBytes)
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
 		return nil, false, err
@@ -434,7 +493,7 @@ func readRegularFileFromRoot(root *os.Root, rel string, maxBytes int64) ([]byte,
 }
 
 func ensureAntigravitySweepInstallationID(appDataDir string) error {
-	target := filepath.Join(appDataDir, antigravityInstallationIDName)
+	target := filepath.Join(appDataDir, daemonws.AntigravityInstallationIDFile)
 	if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 		return nil
 	}

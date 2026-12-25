@@ -37,6 +37,18 @@ const (
 	FailureCodeRuntimeHomeUnwritable = "runtime_home_unwritable"
 )
 
+// Shared Antigravity app-data names used by workspace projection and native
+// sandboxing. Keep these names in workspace so the two paths cannot drift.
+const (
+	AntigravitySettingsFile       = antigravitySettingsFile
+	AntigravityInstallationIDFile = antigravityInstallationIDFile
+	AntigravityCacheDir           = antigravityCacheDirName
+)
+
+// AntigravitySeedReadFlags returns the safe flags used when reading a seed
+// file. Unix callers include O_NONBLOCK to reject FIFOs without waiting.
+func AntigravitySeedReadFlags() int { return antigravitySeedReadFlags }
+
 // ErrRuntimeHomeUnwritable indicates that an isolated Runtime home could not
 // be prepared for launch because a required directory or file is unwritable or
 // unsafe (for example a symlink or EPERM under sandbox restrictions).
