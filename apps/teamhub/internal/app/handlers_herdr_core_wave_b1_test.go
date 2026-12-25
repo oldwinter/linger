@@ -105,6 +105,34 @@ func TestHerdrCoreWaveB1SessionRepairAndPtyExhausted(t *testing.T) {
 				t.Fatalf("reason=%s unexpected contract response: %+v", reason, contractResp)
 			}
 		}
+
+		// P1-1 tail: unverified_holders_skipped HTTP 200 response with Aqua login_session
+		// also conforms strictly to the OpenAPI HerdrCoreSessionRepairResponse schema.
+		skippedCaller := &fakeOwnerHerdrCoreCaller{
+			result: map[string]any{
+				"repaired": false,
+				"reason":   "unverified_holders_skipped",
+				"message":  "herdr-core is in Aqua, but 1 pre-restart retired SSH holder(s) lacked verified identity fingerprints and were skipped without signaling.",
+				"login_session": map[string]any{
+					"gui":                 true,
+					"manager_name":        "Aqua",
+					"retired_ssh_holders": 0,
+				},
+			},
+		}
+		engine := makeEngine(skippedCaller)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/computers/comp-1/herdr-core/session/repair", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unverified_holders_skipped status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var skippedResp httpapi.HerdrCoreSessionRepairResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &skippedResp); err != nil {
+			t.Fatalf("unverified_holders_skipped failed OpenAPI contract decode: %v", err)
+		}
+		if skippedResp.Repaired || skippedResp.Reason == nil || *skippedResp.Reason != "unverified_holders_skipped" || skippedResp.LoginSession == nil || !skippedResp.LoginSession.Gui {
+			t.Fatalf("unexpected unverified_holders_skipped contract response: %+v", skippedResp)
+		}
 	})
 
 	t.Run("session repair maps non_gui_session to 409 HERDR_CORE_NON_GUI_SESSION", func(t *testing.T) {

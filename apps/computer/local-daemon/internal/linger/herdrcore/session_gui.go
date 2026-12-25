@@ -315,6 +315,8 @@ func (r *SessionRepairer) executeRepair(ctx context.Context, client SessionClien
 		currentConfirmed = true
 	}
 
+	unverifiedPreRestartHolders := countUnverifiedRetiredHolders(before.RetiredHolders, before.Status.RetiredSSHHolders)
+
 	var targetsToHandoff []RetiredHolderTarget
 	if restarted {
 		targetsToHandoff = matchRemainingRetiredHolders(before.RetiredHolders, currentProbe.RetiredHolders)
@@ -380,6 +382,15 @@ func (r *SessionRepairer) executeRepair(ctx context.Context, client SessionClien
 			LoginSession:     &finalStatus,
 		}, mutated, nil
 	}
+	if unverifiedPreRestartHolders > 0 {
+		return SessionRepairResult{
+			Repaired:         false,
+			HandedOffHolders: handedOff,
+			Reason:           "unverified_holders_skipped",
+			Message:          fmt.Sprintf("herdr-core is in Aqua, but %d pre-restart retired SSH holder(s) lacked verified identity fingerprints and were skipped without signaling.", unverifiedPreRestartHolders),
+			LoginSession:     &finalStatus,
+		}, mutated, nil
+	}
 
 	return SessionRepairResult{
 		Repaired:         true,
@@ -417,6 +428,22 @@ func (r *SessionRepairer) pollConfirm(
 		}
 	}
 	return lastProbe, false
+}
+
+// countUnverifiedRetiredHolders counts pre-restart retired/non-GUI holders that
+// lack a verified continuity fingerprint (or were excluded before tracking) and
+// therefore cannot be safely handed off across a restart.
+func countUnverifiedRetiredHolders(targets []RetiredHolderTarget, reportedCount int) int {
+	unverified := 0
+	for _, target := range targets {
+		if !target.HasStartTime {
+			unverified++
+		}
+	}
+	if reportedCount > len(targets) {
+		unverified += reportedCount - len(targets)
+	}
+	return unverified
 }
 
 // filterVerifiedRetiredHolders keeps only retired holders that carry a

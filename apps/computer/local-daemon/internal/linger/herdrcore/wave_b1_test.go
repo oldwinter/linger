@@ -389,6 +389,53 @@ func TestSessionRepairerPolicies(t *testing.T) {
 		}
 	})
 
+	t.Run("P1-1 tail: skipped unverified pre-restart holder never yields repaired=true even when post-restart status reports gui=true and 0 retired holders", func(t *testing.T) {
+		var restarted atomic.Bool
+		var handoffCalls atomic.Int32
+		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{
+			VerifyAttempts: 2,
+			Detect: func(context.Context, SessionClient) (SessionProbeResult, error) {
+				if !restarted.Load() {
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+						LiveTerminals:   1,
+						// Pre-restart holder with active terminal lacks verified continuity fingerprint.
+						RetiredHolders: []RetiredHolderTarget{{PID: 6201, Instance: "bg-unverified", Terminals: 1, HasStartTime: false}},
+					}, nil
+				}
+				// Post-restart authoritative status reports gui=true and holders=[] (retired_ssh_holders=0).
+				return SessionProbeResult{
+					Status:          LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 0},
+					HostManagerName: "Aqua",
+					HostIsGUI:       true,
+					CoreConfirmed:   true,
+					RetiredHolders:  []RetiredHolderTarget{},
+				}, nil
+			},
+			Restart: func(context.Context, SessionClient) error {
+				restarted.Store(true)
+				return nil
+			},
+			Handoff: func(_ context.Context, targets []RetiredHolderTarget) (int, error) {
+				handoffCalls.Add(1)
+				return len(targets), nil
+			},
+		})
+		res, err := repairer.Repair(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if handoffCalls.Load() != 0 {
+			t.Fatalf("expected 0 handoff/SIGHUP calls for unverified pre-restart holder, got %d", handoffCalls.Load())
+		}
+		if res.Repaired || res.Reason != "unverified_holders_skipped" || res.LoginSession == nil || !res.LoginSession.GUI {
+			t.Fatalf("expected repaired=false reason=unverified_holders_skipped with Aqua login_session, got %+v", res)
+		}
+	})
+
 	t.Run("P1-2: incomplete post-restart status omitting holders never returns repaired=true", func(t *testing.T) {
 		var restarted atomic.Bool
 		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{

@@ -442,6 +442,22 @@ export async function handoffRetiredHoldersVerified(
   return handedOff;
 }
 
+function countUnverifiedRetiredHolders(
+  targets: readonly RetiredHolderTarget[],
+  reportedCount: number,
+): number {
+  let unverified = 0;
+  for (const target of targets) {
+    if (!target.startTime) {
+      unverified += 1;
+    }
+  }
+  if (reportedCount > targets.length) {
+    unverified += reportedCount - targets.length;
+  }
+  return unverified;
+}
+
 function filterVerifiedRetiredHolders(
   targets: readonly RetiredHolderTarget[],
 ): RetiredHolderTarget[] {
@@ -857,6 +873,11 @@ export class HerdrCoreSessionRepairer {
         currentProbe = confirmed.probe!;
       }
 
+      const skippedUncertainHolders = countUnverifiedRetiredHolders(
+        before.retiredHolders,
+        before.status.retired_ssh_holders,
+      );
+
       const targetsToHandoff = restarted
         ? matchRemainingRetiredHolders(
             before.retiredHolders,
@@ -924,6 +945,16 @@ export class HerdrCoreSessionRepairer {
           ...(handedOff > 0 ? { handed_off_holders: handedOff } : {}),
           reason: "holders_remaining",
           message: `herdr-core is in Aqua, but ${finalProbe.status.retired_ssh_holders} retired SSH holder(s) still host active terminals.`,
+          login_session: finalProbe.status,
+        };
+      }
+
+      if (skippedUncertainHolders > 0) {
+        return {
+          repaired: false,
+          ...(handedOff > 0 ? { handed_off_holders: handedOff } : {}),
+          reason: "unverified_holders_skipped",
+          message: `herdr-core is in Aqua, but ${skippedUncertainHolders} pre-restart retired SSH holder(s) lacked verified identity fingerprints and were skipped without signaling.`,
           login_session: finalProbe.status,
         };
       }

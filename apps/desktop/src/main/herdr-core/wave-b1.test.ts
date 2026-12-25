@@ -1251,6 +1251,61 @@ describe("Wave B1 Round 1 Blind Review Regression Locks", () => {
     expect(p11Res.repaired).toBe(false);
     expect(p11Res.reason).toBe("holders_remaining");
 
+    // P1-1 tail: Background holder with active terminal lacking continuity fingerprint
+    // -> restart -> authoritative post-restart status returns gui=true and holders=[] (0 retired):
+    // MUST still send 0 SIGHUPs and return repaired: false (never claim full recovery).
+    let restarted1b = false;
+    let handoffCalls1b = 0;
+    const p11TailRepairer = new HerdrCoreSessionRepairer({
+      platform: "darwin",
+      verifyAttempts: 2,
+      detect: async () =>
+        restarted1b
+          ? {
+              status: {
+                gui: true,
+                manager_name: "Aqua",
+                retired_ssh_holders: 0,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              holdersUnconfirmed: false,
+              retiredHolders: [],
+            }
+          : {
+              status: {
+                gui: false,
+                manager_name: "Background",
+                retired_ssh_holders: 1,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              holdersUnconfirmed: false,
+              liveTerminals: 1,
+              retiredHolders: [
+                { pid: 6201, instance: "bg-unverified", terminals: 1 },
+              ],
+            },
+      restart: async () => {
+        restarted1b = true;
+      },
+      handoff: async (targets) => {
+        handoffCalls1b += 1;
+        return targets.length;
+      },
+    });
+    const p11TailRes = await p11TailRepairer.repair({});
+    expect(handoffCalls1b).toBe(0);
+    expect(p11TailRes.repaired).toBe(false);
+    expect(p11TailRes.reason).toBe("unverified_holders_skipped");
+    expect(p11TailRes.login_session).toEqual({
+      gui: true,
+      manager_name: "Aqua",
+      retired_ssh_holders: 0,
+    });
+
     // P1-2: Incomplete post-restart status omitting holders (`{"live": 1}`) never produces repaired: true.
     let restarted2 = false;
     const p12Repairer = new HerdrCoreSessionRepairer({
