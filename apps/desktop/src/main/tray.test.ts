@@ -524,10 +524,17 @@ describe("TrayModule availability", () => {
       Object.defineProperty(process, "platform", { value: platform });
       const probe = vi.fn(async () => "watcher_absent" as const);
       const { host, tray } = createTrayHost(probe);
+      if (platform === "darwin") {
+        // Fail closed on macOS before Tray.start() creates the menu bar icon.
+        expect(await tray.checkAvailable()).toBe(false);
+      }
       await host.start();
       expect(await tray.checkAvailable()).toBe(true);
       expect(probe).not.toHaveBeenCalled();
       await host.stop("quit");
+      if (platform === "darwin") {
+        expect(await tray.checkAvailable()).toBe(false);
+      }
     }
   });
 

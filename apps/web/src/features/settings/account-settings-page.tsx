@@ -68,6 +68,7 @@ import { accountSettingsMessages } from "./account-settings.messages";
 import { BrowserPreferencesSettings } from "./browser-preferences-settings";
 import { ChangeAccountDialog } from "./change-account-dialog";
 import { ChangePasswordDialog } from "./change-password-dialog";
+import { DesktopDockVisibilitySettingsLingerx } from "./desktop-dock-visibility-settings-lingerx";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
 import { RestartRecoverySettings } from "./restart-recovery-settings";
 import { settingsMessages } from "./settings.messages";
@@ -250,6 +251,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         <DesktopNotificationsSettings accountId={accountId} embedded />
         <DesktopPowerAwakeSettings />
         <DesktopPreventSleep />
+        <DesktopDockVisibilitySettingsLingerx />
         <ChatUxSettingsRow />
       </SettingsCard>
       {navCustomizerOpen && !mode?.simple ? (

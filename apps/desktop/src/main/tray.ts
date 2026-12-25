@@ -368,6 +368,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   // always observe current StatusNotifierHost availability.
   async checkAvailable(): Promise<boolean> {
     if (this.#started && !this.#activeTray()) return false;
+    if (process.platform === "darwin") return Boolean(this.#activeTray());
     if (process.platform !== "linux") return true;
     try {
       const probe =

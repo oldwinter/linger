@@ -139,6 +139,10 @@ export interface WindowManagerOptions {
   // Whether closing the main window should hide it to the tray (default: true).
   // When false (for example on Linux without a system tray), closing quits.
   readonly hideOnClose?: () => boolean | Promise<boolean>;
+  // Invoked right before showing or revealing the main or gateway window.
+  readonly onBeforeShow?: () => void;
+  // Invoked after the main window is hidden by closing it (not on quit).
+  readonly onHiddenOnClose?: () => void;
   // Requests app quit when the main window closes without a tray to hide to.
   readonly requestQuit?: () => void | Promise<void>;
   // Opens the Mobile Companion pairing window from the non-macOS title bar.
@@ -688,6 +692,7 @@ export class WindowManagerModule implements Module {
     this.#ensureWindow();
     const window = this.#window;
     if (!window || window.isDestroyed()) return;
+    this.#options.onBeforeShow?.();
 
     this.#voiceWindow?.close();
     this.#previews.closeAll();
@@ -1042,6 +1047,7 @@ export class WindowManagerModule implements Module {
       this.showGatewayConsole();
       return;
     }
+    this.#options.onBeforeShow?.();
     if (this.#window) {
       if (!this.#content || this.#content.webContents.isDestroyed()) {
         this.#attachFullContentView(this.#window);
@@ -1470,6 +1476,7 @@ export class WindowManagerModule implements Module {
       if (typeof hideDecision === "boolean") {
         if (hideDecision) {
           window.hide();
+          this.#options.onHiddenOnClose?.();
           return;
         }
         this.#quitFromClose(window);
@@ -1482,6 +1489,7 @@ export class WindowManagerModule implements Module {
           if (this.#quitting || window.isDestroyed()) return;
           if (shouldHide) {
             window.hide();
+            this.#options.onHiddenOnClose?.();
             return;
           }
           await this.#quitFromCloseInner(window);
@@ -1695,6 +1703,7 @@ export class WindowManagerModule implements Module {
     if (!this.#pendingShow || !this.#window || this.#window.isDestroyed())
       return;
     this.#pendingShow = false;
+    this.#options.onBeforeShow?.();
     const wasMinimized = this.#window.isMinimized();
     if (wasMinimized) this.#window.restore();
     this.#ensureWindowOnScreen({ allowWhileMinimized: wasMinimized });

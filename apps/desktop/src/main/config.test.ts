@@ -65,6 +65,7 @@ describe("ConfigStore", () => {
       imessage: { enabled: false, handles: [], automationAsked: false },
       airgap: { enabled: false },
       coreModules: { disabledIds: [] },
+      hideDockOnClose: false,
       powerAwake: {
         mode: "prevent-app-suspension",
         pauseOnLowBattery: true,
@@ -124,6 +125,7 @@ describe("ConfigStore", () => {
         imessage: { enabled: false, handles: [], automationAsked: false },
         airgap: { enabled: false },
         coreModules: { disabledIds: [] },
+        hideDockOnClose: false,
         powerAwake: {
           mode: "prevent-app-suspension",
           pauseOnLowBattery: true,
@@ -216,6 +218,27 @@ describe("ConfigStore", () => {
     expect(config.preferredRuntime).toBeUndefined();
     expect(config.updateFeedUrl).toBeUndefined();
     expect(config.diagnosticsUploadUrl).toBeUndefined();
+  });
+
+  it("defaults hideDockOnClose to false, persists updates, and tolerates malformed values", () => {
+    const file = path.join(createTempDir(), "config.json");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        serverUrl: "http://127.0.0.1:3000",
+        computerId: "computer-1",
+        hideDockOnClose: "invalid-boolean",
+      }),
+      { mode: 0o600 },
+    );
+
+    const store = new ConfigStore(file);
+    expect(store.unreadable()).toBeUndefined();
+    expect(store.get().hideDockOnClose).toBe(false);
+
+    store.update({ hideDockOnClose: true });
+    expect(store.get().hideDockOnClose).toBe(true);
+    expect(new ConfigStore(file).get().hideDockOnClose).toBe(true);
   });
 
   it("persists and reloads under non-ASCII paths with spaces using private permissions and no leftover temp files", () => {

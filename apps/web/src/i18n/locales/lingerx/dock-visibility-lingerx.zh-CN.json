@@ -1,0 +1,7 @@
+{
+  "dockVisibilityLingerx": {
+    "title": "关闭窗口后仅驻留菜单栏（隐藏程序坞图标）",
+    "description": "关闭主窗口后隐藏程序坞中的图标，可随时从顶部菜单栏重新打开 LingerX。",
+    "saveFailed": "无法更新程序坞图标设置，请重试。"
+  }
+}

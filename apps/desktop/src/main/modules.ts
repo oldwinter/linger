@@ -4,6 +4,7 @@ import type { Language } from "../i18n/language.js";
 import type {
   ConfiguredUpdateChannel,
   DesktopUpdateOpenPanelPayload,
+  DockVisibilityStateSnapshot,
   IMessageStatus,
   PowerAwakeStateSnapshot,
 } from "../shared/api.js";
@@ -60,6 +61,7 @@ export interface BusEvents {
   "computer_use.changed": [apps: readonly ComputerUseApp[]];
   "deferred-upgrade.changed": [];
   "diagnostics.changed": [];
+  "dock-visibility.changed": [state: DockVisibilityStateSnapshot];
   "driver-update.busy": [busy: boolean];
   "driver-update.changed": [];
   "gateway-mode.changed": [];

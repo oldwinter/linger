@@ -80,6 +80,7 @@ import { dialogMessages } from "./dialogs.messages.js";
 import { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
+import { DockVisibilityLingerxModule } from "./dock-visibility-lingerx.js";
 import { DriverUpdater } from "./driver-updater.js";
 import {
   detectWindowsNvidiaGpuName,
@@ -443,6 +444,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   let requestQuit = (): Promise<void> => Promise.resolve();
   const tray = new TrayModule({ quit: () => void requestQuit() });
   const mobileCompanionRef: { current?: MobileCompanionModule } = {};
+  const dockVisibilityRef: { current?: DockVisibilityLingerxModule } = {};
   const windows = new WindowManagerModule({
     preload: path.join(here, "../preload/index.cjs"),
     shellPreload: path.join(here, "../preload/shell.cjs"),
@@ -456,6 +458,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       process.platform !== "linux" || setup.visible()
         ? true
         : tray.checkAvailable(),
+    onBeforeShow: () => {
+      dockVisibilityRef.current?.restoreDock("window_show");
+    },
+    onHiddenOnClose: () => {
+      void dockVisibilityRef.current?.handleMainWindowClosedToHide();
+    },
     requestQuit: () => requestQuit(),
     openMobileCompanion: () => mobileCompanionRef.current?.show(),
     ...(process.platform === "darwin"
@@ -1337,6 +1345,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       return kind === "downloading" || kind === "installing";
     },
   });
+  const dockVisibility = new DockVisibilityLingerxModule({
+    ...(app.dock ? { dock: app.dock } : {}),
+    checkTrayAvailable: () => tray.checkAvailable(),
+    isMainWindowVisible: () => Boolean(windows.window()?.isVisible()),
+  });
+  dockVisibilityRef.current = dockVisibility;
   const powerAwake = new PowerAwakeLingerxModule({
     host: electronPowerAwake(),
     ...(localVaultsHost.unifiedGateway
@@ -1372,6 +1386,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     status,
     power,
     powerAwake,
+    dockVisibility,
     windows,
     localServer,
     mobileCompanion,
@@ -1553,6 +1568,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     prepareQuit: () => {
       // Only release PowerAwakeGuard once quit is confirmed (never before
       // busy-quit confirmation, so cancelling quit preserves sleep blocking).
+      dockVisibility.prepareQuit();
       powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
@@ -1648,7 +1664,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       readyMs: readyAt,
       startedMs: Math.round(process.uptime() * 1000),
     });
-    lifecycle.markStarted(() => setup.showApp());
+    lifecycle.markStarted(() => {
+      dockVisibility.restoreDock("activate");
+      setup.showApp();
+    });
   } catch (error) {
     lifecycle.markStartFailed();
     if (lifecycle.shouldAbortStart()) {
