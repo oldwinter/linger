@@ -12,6 +12,7 @@ import {
 } from "react";
 import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 
+import { desktopPlatform } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import {
   markdownDirtyGuardRegistry,
@@ -44,6 +45,7 @@ import { PanelResizeHandle } from "./panel-resize-handle";
 import { RoomSettingsPanel } from "../room-settings-panel";
 import { RoomInfoPanel } from "./room-info-panel";
 import type { PanelTask } from "./panel-task";
+import { panelTabText } from "./panel-tab-label";
 import { PanelTabStrip, type PanelCreateChoice } from "./panel-tab-strip";
 import type { PanelAgentInfoSubTab } from "./panel-tab-types";
 import { isPanelCollectionTab, type PanelTab } from "./panel-tab-types";
@@ -260,6 +262,9 @@ export function TaskSidebar({
   const tabsById = Object.fromEntries(tabs.map((tab) => [tab.id, tab]));
   const activeTab = activeTabId ? tabsById[activeTabId] : undefined;
   const launcherOpen = tabs.length === 0;
+  // macOS Electron exposes a writable selection value on inactive tabs.
+  // Keep the button roles stable as views open and close.
+  const asButtons = desktopPlatform() === "darwin";
   const [parkedTerminal, setParkedTerminal] = useState<PanelTab>();
   if (activeTab?.kind === "terminals" && open && !parkedTerminal) {
     setParkedTerminal(activeTab);
@@ -479,6 +484,7 @@ export function TaskSidebar({
         className={`panel-sidebar-body flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden pb-1 ${profileTab ? "pr-1" : "px-1"}`}
       >
         <PanelTabStrip
+          asButtons={asButtons}
           includeAgentInfo={directPeer?.kind === "agent"}
           isDirectRoom={isDirectRoom}
           activeTabId={activeTabId}
@@ -544,13 +550,15 @@ export function TaskSidebar({
             const hidden = tabId !== activeTabId;
             return (
               <div
+                // Voice commands read the referenced button's text, which can be a single icon mark.
+                aria-label={asButtons ? panelTabText(tab, t).label : undefined}
                 aria-labelledby={`panel-tab-${tabId}`}
                 className={hidden ? "hidden" : "flex h-full min-h-0 flex-col"}
                 hidden={hidden || undefined}
                 id={`panel-view-${tabId}`}
                 inert={hidden || undefined}
                 key={tabId}
-                role="tabpanel"
+                role={asButtons ? "region" : "tabpanel"}
               >
                 {(
                   tab.kind === "terminals"
