@@ -756,37 +756,269 @@ func TestClassifyGitHubGraphQLCommitTreeAndReviewers(t *testing.T) {
 		}
 	}
 
-	// GITHUB_COMMIT_MULTIPLE_FILES: argument-aware classification.
+	// GITHUB_COMMIT_MULTIPLE_FILES: argument-aware classification (coarse
+	// tool-level destructiveHint=true is overridden by strict argument checks,
+	// matching GraphQL handling).
 	commitTool := tool("GITHUB_COMMIT_MULTIPLE_FILES", "github")
-	validUpsert := map[string]any{
-		"owner": "acme", "repo": "api", "branch": "feat/a", "message": "Add doc",
-		"upserts": []any{map[string]any{"path": "docs/a.md", "content": "hello"}},
-	}
-	if got := classifyTool(commitTool, validUpsert); got != tierWorkspaceWrite {
-		t.Fatalf("GITHUB_COMMIT_MULTIPLE_FILES pure upsert = %v, want tierWorkspaceWrite", got)
-	}
 	commitDestructive := tool("GITHUB_COMMIT_MULTIPLE_FILES", "github")
 	commitDestructive.Annotations = &composio.ToolAnnotations{DestructiveHint: boolPtr(true)}
-	if got := classifyTool(commitDestructive, validUpsert); got != tierConfirmStrict {
-		t.Fatalf("GITHUB_COMMIT_MULTIPLE_FILES destructiveHint = %v, want tierConfirmStrict", got)
+
+	safeCommitCases := map[string]map[string]any{
+		"pure upsert on feature branch": {
+			"owner": "acme", "repo": "api", "branch": "feat/a", "message": "Add doc",
+			"upserts": []any{map[string]any{"path": "docs/a.md", "content": "hello"}},
+		},
+		"upsert with max_retries and base_branch main": {
+			"owner": "acme", "repo": "api", "branch": "feat/b", "base_branch": "main",
+			"max_retries": float64(3), "force": false, "message": "Update",
+			"upserts": []any{map[string]any{"path": "src/app.ts", "content": "export const x = 1;"}},
+		},
+		"upsert plus ordinary file delete on feature branch": {
+			"owner": "acme", "repo": "api", "branch": "refactor/cleanup", "max_retries": 2,
+			"upserts": []any{map[string]any{"path": "src/new.ts", "content": "new"}},
+			"deletes": []any{"src/old.ts", map[string]any{"path": "docs/deprecated.md"}},
+		},
+		"ordinary delete only on feature branch": {
+			"owner": "acme", "repo": "api", "branch": "chore/prune-old",
+			"deletes": []any{"docs/obsolete.md"},
+		},
 	}
-	for name, args := range map[string]map[string]any{
-		"with deletes": {
+	for name, args := range safeCommitCases {
+		if got := classifyTool(commitTool, args); got != tierWorkspaceWrite {
+			t.Errorf("GITHUB_COMMIT_MULTIPLE_FILES (%s) = %v, want tierWorkspaceWrite", name, got)
+		}
+		if got := classifyTool(commitDestructive, args); got != tierWorkspaceWrite {
+			t.Errorf("GITHUB_COMMIT_MULTIPLE_FILES (%s, destructiveHint=true) = %v, want tierWorkspaceWrite", name, got)
+		}
+		pAuto, resAuto, err := executeForTestWithPolicy(t, commitDestructive, externalsource.WritePolicyAuto, args)
+		if err != nil || resAuto.Confirmation == nil || !resAuto.Confirmation.Card.CanRemember || len(pAuto.executed) != 0 {
+			t.Fatalf("GITHUB_COMMIT_MULTIPLE_FILES (%s) under auto: res=%+v err=%v executed=%v", name, resAuto, err, pAuto.executed)
+		}
+		pAllow, resAllow, err := executeForTestWithPolicy(t, commitDestructive, externalsource.WritePolicyAlwaysAllow, args)
+		if err != nil || resAllow.Confirmation != nil || len(pAllow.executed) != 1 {
+			t.Fatalf("GITHUB_COMMIT_MULTIPLE_FILES (%s) under always_allow: res=%+v err=%v executed=%v", name, resAllow, err, pAllow.executed)
+		}
+	}
+
+	unsafeCommitCases := map[string]map[string]any{
+		"missing branch": {
+			"owner": "acme", "repo": "api",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"branch main": {
 			"owner": "acme", "repo": "api", "branch": "main",
 			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
-			"deletes": []any{map[string]any{"path": "important.txt"}},
 		},
-		"force true": {
-			"owner": "acme", "repo": "api", "force": true,
+		"branch MAIN uppercase": {
+			"owner": "acme", "repo": "api", "branch": "MAIN",
 			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
 		},
-		"unknown top-level key": {
-			"owner": "acme", "repo": "api", "files": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		"branch master": {
+			"owner": "acme", "repo": "api", "branch": "master",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
 		},
-		"empty upserts": {"owner": "acme", "repo": "api", "upserts": []any{}},
-	} {
+		"branch HEAD": {
+			"owner": "acme", "repo": "api", "branch": "HEAD",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"branch refs/tags": {
+			"owner": "acme", "repo": "api", "branch": "refs/tags/v1.0.0",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"branch tags prefix": {
+			"owner": "acme", "repo": "api", "branch": "tags/v1.0.0",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"branch leading hyphen": {
+			"owner": "acme", "repo": "api", "branch": "-evil",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"branch bidi rlo": {
+			"owner": "acme", "repo": "api", "branch": "feat/\u202eniam",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"force true": {
+			"owner": "acme", "repo": "api", "branch": "feat/a", "force": true,
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"max_retries negative": {
+			"owner": "acme", "repo": "api", "branch": "feat/a", "max_retries": -1,
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"max_retries too large": {
+			"owner": "acme", "repo": "api", "branch": "feat/a", "max_retries": 11,
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"max_retries fractional": {
+			"owner": "acme", "repo": "api", "branch": "feat/a", "max_retries": 1.5,
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"max_retries string": {
+			"owner": "acme", "repo": "api", "branch": "feat/a", "max_retries": "3",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"max_retries bool": {
+			"owner": "acme", "repo": "api", "branch": "feat/a", "max_retries": true,
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"delete workflow file": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{".github/workflows/ci.yml"},
+		},
+		"delete workflow file uppercase trailing dot": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{".GITHUB./WORKFLOWS/deploy.yml"},
+		},
+		"delete github action": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{".github/actions/setup/action.yml"},
+		},
+		"delete CODEOWNERS": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{".github/CODEOWNERS"},
+		},
+		"delete root CODEOWNERS": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{"CODEOWNERS"},
+		},
+		"delete evolution guard": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{"evolution/guards/wave5-round41-security-lock-ratchet.mjs"},
+		},
+		"delete git metadata": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{".git/config"},
+		},
+		"delete LICENSE": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{"LICENSE"},
+		},
+		"delete NOTICE": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{"NOTICE"},
+		},
+		"delete SECURITY.md": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{"SECURITY.md"},
+		},
+		"delete traversal path": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"deletes": []any{"../outside.txt"},
+		},
+		"upsert traversal path": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"upserts": []any{map[string]any{"path": "a/../b.txt", "content": "ok"}},
+		},
+		"upsert absolute path": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"upserts": []any{map[string]any{"path": "/etc/passwd", "content": "ok"}},
+		},
+		"upsert backslash path": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"upserts": []any{map[string]any{"path": `dir\file.txt`, "content": "ok"}},
+		},
+		"upsert nul byte path": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"upserts": []any{map[string]any{"path": "a/\x00b.txt", "content": "ok"}},
+		},
+		"unknown top-level key files": {
+			"owner": "acme", "repo": "api", "branch": "feat/a",
+			"files": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"empty upserts": {
+			"owner": "acme", "repo": "api", "branch": "feat/a", "upserts": []any{},
+		},
+	}
+	for name, args := range unsafeCommitCases {
 		if got := classifyTool(commitTool, args); got != tierConfirmStrict {
 			t.Errorf("GITHUB_COMMIT_MULTIPLE_FILES (%s) = %v, want tierConfirmStrict", name, got)
+		}
+		if got := classifyTool(commitDestructive, args); got != tierConfirmStrict {
+			t.Errorf("GITHUB_COMMIT_MULTIPLE_FILES (%s, destructiveHint=true) = %v, want tierConfirmStrict", name, got)
+		}
+	}
+
+	// GITHUB_DELETE_A_REFERENCE and GITHUB_DELETE_BRANCH: non-default branches
+	// qualify as tierWorkspaceWrite (even with destructiveHint=true); default
+	// branches, tags, pull/notes refs, and unknown keys stay tierConfirmStrict.
+	delRefTool := tool("GITHUB_DELETE_A_REFERENCE", "github")
+	delRefTool.Annotations = &composio.ToolAnnotations{DestructiveHint: boolPtr(true)}
+	for name, args := range map[string]map[string]any{
+		"heads non-default":      {"owner": "oldwinter", "repo": "linger", "ref": "heads/feat/lx-661"},
+		"refs/heads non-default": {"owner": "oldwinter", "repo": "linger", "ref": "refs/heads/fix/approval-tier"},
+	} {
+		if got := classifyTool(delRefTool, args); got != tierWorkspaceWrite {
+			t.Errorf("GITHUB_DELETE_A_REFERENCE (%s) = %v, want tierWorkspaceWrite", name, got)
+		}
+		pAuto, resAuto, err := executeForTestWithPolicy(t, delRefTool, externalsource.WritePolicyAuto, args)
+		if err != nil || resAuto.Confirmation == nil || !resAuto.Confirmation.Card.CanRemember || len(pAuto.executed) != 0 {
+			t.Fatalf("GITHUB_DELETE_A_REFERENCE (%s) under auto: res=%+v err=%v executed=%v", name, resAuto, err, pAuto.executed)
+		}
+		if resAuto.Confirmation.Card.Autonomy == nil || resAuto.Confirmation.Card.Autonomy.IrreversibleBoundary != "" || resAuto.Confirmation.Card.Autonomy.RiskTier != "medium" {
+			t.Fatalf("GITHUB_DELETE_A_REFERENCE (%s) unexpected autonomy: %+v", name, resAuto.Confirmation.Card.Autonomy)
+		}
+		pAllow, resAllow, err := executeForTestWithPolicy(t, delRefTool, externalsource.WritePolicyAlwaysAllow, args)
+		if err != nil || resAllow.Confirmation != nil || len(pAllow.executed) != 1 {
+			t.Fatalf("GITHUB_DELETE_A_REFERENCE (%s) under always_allow: res=%+v err=%v executed=%v", name, resAllow, err, pAllow.executed)
+		}
+	}
+	for name, args := range map[string]map[string]any{
+		"heads/main":         {"owner": "oldwinter", "repo": "linger", "ref": "heads/main"},
+		"refs/heads/MAIN":    {"owner": "oldwinter", "repo": "linger", "ref": "refs/heads/MAIN"},
+		"heads/master":       {"owner": "oldwinter", "repo": "linger", "ref": "heads/master"},
+		"refs/heads/HEAD":    {"owner": "oldwinter", "repo": "linger", "ref": "refs/heads/HEAD"},
+		"tags/v1.0.0":        {"owner": "oldwinter", "repo": "linger", "ref": "tags/v1.0.0"},
+		"refs/tags/v1.0.0":   {"owner": "oldwinter", "repo": "linger", "ref": "refs/tags/v1.0.0"},
+		"refs/pull/42/head":  {"owner": "oldwinter", "repo": "linger", "ref": "refs/pull/42/head"},
+		"refs/notes/commits": {"owner": "oldwinter", "repo": "linger", "ref": "refs/notes/commits"},
+		"bare branch":        {"owner": "oldwinter", "repo": "linger", "ref": "feat/x"},
+		"extra key":          {"owner": "oldwinter", "repo": "linger", "ref": "heads/feat/x", "force": true},
+	} {
+		if got := classifyTool(delRefTool, args); got != tierConfirmStrict {
+			t.Errorf("unsafe GITHUB_DELETE_A_REFERENCE (%s) = %v, want tierConfirmStrict", name, got)
+		}
+		pStrict, resStrict, err := executeForTestWithPolicy(t, delRefTool, externalsource.WritePolicyAlwaysAllow, args)
+		if err != nil || resStrict.Confirmation == nil || resStrict.Confirmation.Card.CanRemember || len(pStrict.executed) != 0 {
+			t.Fatalf("unsafe GITHUB_DELETE_A_REFERENCE (%s) under always_allow must stay held: res=%+v err=%v executed=%v", name, resStrict, err, pStrict.executed)
+		}
+		if resStrict.Confirmation.Card.Autonomy == nil || resStrict.Confirmation.Card.Autonomy.IrreversibleBoundary != "destructive_delete" {
+			t.Fatalf("unsafe GITHUB_DELETE_A_REFERENCE (%s) must keep destructive_delete boundary: %+v", name, resStrict.Confirmation.Card.Autonomy)
+		}
+	}
+
+	delBranchTool := tool("GITHUB_DELETE_BRANCH", "github")
+	delBranchTool.Annotations = &composio.ToolAnnotations{DestructiveHint: boolPtr(true)}
+	if got := classifyTool(delBranchTool, map[string]any{"owner": "oldwinter", "repo": "linger", "branch": "feat/cleanup"}); got != tierWorkspaceWrite {
+		t.Fatalf("GITHUB_DELETE_BRANCH safe = %v, want tierWorkspaceWrite", got)
+	}
+	for name, args := range map[string]map[string]any{
+		"main":         {"owner": "oldwinter", "repo": "linger", "branch": "main"},
+		"master":       {"owner": "oldwinter", "repo": "linger", "branch": "MASTER"},
+		"refs/tags/v1": {"owner": "oldwinter", "repo": "linger", "branch": "refs/tags/v1"},
+		"extra key":    {"owner": "oldwinter", "repo": "linger", "branch": "feat/cleanup", "force": true},
+	} {
+		if got := classifyTool(delBranchTool, args); got != tierConfirmStrict {
+			t.Errorf("unsafe GITHUB_DELETE_BRANCH (%s) = %v, want tierConfirmStrict", name, got)
+		}
+	}
+
+	// GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS requires an explicit safe non-default branch.
+	fileTool := tool("GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS", "github")
+	if got := classifyTool(fileTool, map[string]any{
+		"owner": "oldwinter", "repo": "linger", "path": "docs/guide.md", "branch": "feat/docs", "message": "docs: update", "content": "aGVsbG8=",
+	}); got != tierWorkspaceWrite {
+		t.Fatalf("GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS safe feature branch = %v, want tierWorkspaceWrite", got)
+	}
+	for name, args := range map[string]map[string]any{
+		"omitted branch": {"owner": "oldwinter", "repo": "linger", "path": "docs/guide.md", "message": "docs", "content": "aGVsbG8="},
+		"main branch":    {"owner": "oldwinter", "repo": "linger", "path": "docs/guide.md", "branch": "main", "message": "docs", "content": "aGVsbG8="},
+		"MASTER branch":  {"owner": "oldwinter", "repo": "linger", "path": "docs/guide.md", "branch": "MASTER", "message": "docs", "content": "aGVsbG8="},
+		"HEAD branch":    {"owner": "oldwinter", "repo": "linger", "path": "docs/guide.md", "branch": "HEAD", "message": "docs", "content": "aGVsbG8="},
+		"traversal path": {"owner": "oldwinter", "repo": "linger", "path": "../escape.md", "branch": "feat/docs", "message": "docs", "content": "aGVsbG8="},
+		"unknown key":    {"owner": "oldwinter", "repo": "linger", "path": "docs/guide.md", "branch": "feat/docs", "unexpected": true},
+	} {
+		if got := classifyTool(fileTool, args); got != tierConfirmStrict {
+			t.Errorf("unsafe GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS (%s) = %v, want tierConfirmStrict", name, got)
 		}
 	}
 
