@@ -165,6 +165,16 @@ third_party/licenses/.
      Upstream LICENSE and NOTICE are shipped alongside the RustXNG binary and
      container image.
 
+10. Alma (yetone/alma)
+    Copyright (c) 2025-2026 yetone. MIT License.
+    Source: https://github.com/yetone/alma (ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
+    LingerX's color-tagged multi-environment isolated browser containers and
+    single-domain manual cookie paste workflow are independently written in
+    clean-room style, inspired by Alma's browser environment model:
+      apps/computer/local-daemon/internal/linger/localtools/browser_environments_lingerx.go
+      apps/desktop/src/main/browser-environments-lingerx.ts
+      apps/web/src/features/open-kitchen/browser-env-lingerx/
+
 11. Day Planner calendar dependencies
     The Web Day Planner bundles these npm packages in its ICS worker. The
     Desktop Native runtime copies the same Web `dist` tree, including these

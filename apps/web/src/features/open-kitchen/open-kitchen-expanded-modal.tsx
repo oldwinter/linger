@@ -23,6 +23,7 @@ import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-cont
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { BrowserEnvBadge } from "./browser-env-lingerx/browser-env-badge";
 import { openKitchenHandoffMessages as hm } from "./handoff-lingerx/open-kitchen-handoff.messages";
 import {
   OpenKitchenErrorRecoveryCard,
@@ -497,6 +498,13 @@ export function OpenKitchenExpandedModal({
                 ? displayDomain || displayTitle
                 : session.displayUrl || displayDomain || t(m.defaultPageTitle)}
             </span>
+            {session.browserEnvId || session.browserEnvName ? (
+              <BrowserEnvBadge
+                color={session.browserEnvColor}
+                envId={session.browserEnvId}
+                name={session.browserEnvName}
+              />
+            ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {takeoverCount !== null ? (

@@ -61,7 +61,7 @@ func TestTwoAgentsStartTheirChromeTogether(t *testing.T) {
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
 	for _, agent := range []string{"a", "b"} {
-		wg.Go(func() { _, _ = m.nativeBrowserFor(ctx, agent) })
+		wg.Go(func() { _, _ = m.nativeBrowserForEnv(ctx, agent, DefaultBrowserEnvironmentID) })
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {

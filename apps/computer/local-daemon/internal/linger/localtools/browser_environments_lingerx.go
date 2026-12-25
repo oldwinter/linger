@@ -1,0 +1,1156 @@
+// Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
+// Clean-room LingerX implementation of multi-environment isolated browser
+// containers and zero-permission single-domain manual cookie paste import.
+
+package localtools
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/publicsuffix"
+)
+
+const (
+	// DefaultBrowserEnvironmentID identifies the built-in default isolated
+	// browser environment that preserves pre-existing profile sign-ins with
+	// zero migration.
+	DefaultBrowserEnvironmentID = "default"
+	// DefaultBrowserEnvironmentName is the fallback English display label for
+	// the built-in default browser environment.
+	DefaultBrowserEnvironmentName = "Default"
+	// DefaultBrowserEnvironmentColor is the neutral swatch used by the
+	// built-in default browser environment.
+	DefaultBrowserEnvironmentColor = "neutral"
+	// MaxCustomBrowserEnvironments caps the number of user-created isolated
+	// browser environments.
+	MaxCustomBrowserEnvironments = 16
+	maxBrowserEnvNameRunes       = 40
+	maxManualCookiePayloadBytes  = 64 * 1024
+	maxManualCookiesPerImport    = 200
+)
+
+var browserEnvIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+
+// BrowserEnvironment describes one isolated local browser container managed by
+// LingerX (either the built-in default or a color-tagged named environment).
+type BrowserEnvironment struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Color     string `json:"color"`
+	IsDefault bool   `json:"is_default"`
+	CreatedAt string `json:"created_at,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// BrowserEnvironmentsSnapshot is the wire payload listing all isolated browser
+// environments with the built-in default always first.
+type BrowserEnvironmentsSnapshot struct {
+	DefaultEnvID string               `json:"default_env_id"`
+	Environments []BrowserEnvironment `json:"environments"`
+}
+
+// BrowserEnvCookieImportPreview summarizes the dry-run validation of a pasted
+// single-domain cookie payload without ever returning raw cookie values.
+type BrowserEnvCookieImportPreview struct {
+	EnvID           string   `json:"env_id"`
+	Domain          string   `json:"domain"`
+	Format          string   `json:"format"`
+	ValidCount      int      `json:"valid_count"`
+	RejectedCount   int      `json:"rejected_count"`
+	RejectedDomains []string `json:"rejected_domains,omitempty"`
+	CookieNames     []string `json:"cookie_names,omitempty"`
+	CanImport       bool     `json:"can_import"`
+	ErrorCode       string   `json:"error_code,omitempty"`
+	ErrorMessage    string   `json:"error_message,omitempty"`
+}
+
+// BrowserEnvCookieImportResult reports a completed single-domain cookie import
+// into an isolated browser environment without echoing cookie values.
+type BrowserEnvCookieImportResult struct {
+	EnvID         string                          `json:"env_id"`
+	Domain        string                          `json:"domain"`
+	Format        string                          `json:"format"`
+	ImportedCount int                             `json:"imported_count"`
+	AppliedLive   bool                            `json:"applied_live"`
+	ProfileSites  OpenKitchenProfileSitesSnapshot `json:"profile_sites"`
+}
+
+type persistedBrowserEnvironments struct {
+	Version      int                  `json:"version"`
+	Environments []BrowserEnvironment `json:"environments"`
+}
+
+type parsedBrowserCookie struct {
+	Name     string  `json:"name"`
+	Value    string  `json:"value"`
+	Domain   string  `json:"domain"`
+	Path     string  `json:"path"`
+	Secure   bool    `json:"secure"`
+	HTTPOnly bool    `json:"http_only"`
+	SameSite string  `json:"same_site,omitempty"`
+	Expires  float64 `json:"expires,omitempty"`
+}
+
+type persistedBrowserEnvCookieJar struct {
+	Version int                              `json:"version"`
+	EnvID   string                           `json:"env_id"`
+	Domains map[string][]parsedBrowserCookie `json:"domains"`
+}
+
+func isForbiddenBrowserEnvKey(lower string) bool {
+	switch lower {
+	case "__proto__", "constructor", "prototype", "tostring", "valueof", "hasownproperty":
+		return true
+	default:
+		return false
+	}
+}
+
+func isReservedBrowserEnvName(lower string) bool {
+	switch lower {
+	case "default", "default environment", "\u9ed8\u8ba4", "\u9ed8\u8ba4\u73af\u5883":
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizeBrowserEnvColor validates a custom environment color strictly
+// against the 8-color whitelist using an explicit switch statement.
+func normalizeBrowserEnvColor(raw string) (string, error) {
+	color := strings.ToLower(strings.TrimSpace(raw))
+	if isForbiddenBrowserEnvKey(color) {
+		return "", codedError("INVALID_ENV_COLOR", "invalid browser environment color")
+	}
+	switch color {
+	case "blue", "green", "orange", "red", "purple", "pink", "teal", "yellow":
+		return color, nil
+	default:
+		return "", codedError("INVALID_ENV_COLOR", "color must be one of blue, green, orange, red, purple, pink, teal, yellow")
+	}
+}
+
+func normalizeBrowserEnvID(raw string, allowDefault bool) (string, error) {
+	id := strings.ToLower(strings.TrimSpace(raw))
+	if id == "" {
+		if allowDefault {
+			return DefaultBrowserEnvironmentID, nil
+		}
+		return "", codedError("INVALID_ENV_ID", "browser environment ID is required")
+	}
+	if isForbiddenBrowserEnvKey(id) {
+		return "", codedError("INVALID_ENV_ID", "invalid browser environment ID")
+	}
+	if id == DefaultBrowserEnvironmentID {
+		if allowDefault {
+			return DefaultBrowserEnvironmentID, nil
+		}
+		return "", codedError("DEFAULT_ENV_PROTECTED", "the default browser environment cannot be created or modified")
+	}
+	if !browserEnvIDPattern.MatchString(id) {
+		return "", codedError("INVALID_ENV_ID", "browser environment ID must match ^[a-z0-9][a-z0-9-]{0,39}$")
+	}
+	return id, nil
+}
+
+func normalizeBrowserEnvName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", codedError("INVALID_ENV_NAME", "browser environment name is required")
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "", codedError("INVALID_ENV_NAME", "browser environment name cannot contain control characters")
+		}
+	}
+	if utf8.RuneCountInString(name) > maxBrowserEnvNameRunes {
+		return "", codedErrorf("INVALID_ENV_NAME", "browser environment name must be %d characters or fewer", maxBrowserEnvNameRunes)
+	}
+	lower := strings.ToLower(name)
+	if isForbiddenBrowserEnvKey(lower) || isReservedBrowserEnvName(lower) {
+		return "", codedError("RESERVED_ENV_NAME", "that browser environment name is reserved")
+	}
+	return name, nil
+}
+
+func defaultBrowserEnvironment() BrowserEnvironment {
+	return BrowserEnvironment{
+		ID:        DefaultBrowserEnvironmentID,
+		Name:      DefaultBrowserEnvironmentName,
+		Color:     DefaultBrowserEnvironmentColor,
+		IsDefault: true,
+	}
+}
+
+func browserInstanceMapKey(agentID, envID string) string {
+	normalized := strings.ToLower(strings.TrimSpace(envID))
+	if normalized == "" || normalized == DefaultBrowserEnvironmentID {
+		return agentID
+	}
+	return agentID + "\x00env:" + normalized
+}
+
+func browserLaneForEnv(agentID, envID string) string {
+	normalized := strings.ToLower(strings.TrimSpace(envID))
+	if normalized == "" || normalized == DefaultBrowserEnvironmentID {
+		return browserLane(agentID)
+	}
+	return "browser:" + agentID + ":env:" + normalized
+}
+
+func nativeBrowserProfileDir(root, agentID, envID string) string {
+	sum := sha256.Sum256([]byte(agentID))
+	hashed := hex.EncodeToString(sum[:])
+	normalized := strings.ToLower(strings.TrimSpace(envID))
+	if normalized == "" || normalized == DefaultBrowserEnvironmentID {
+		return filepath.Join(root, hashed)
+	}
+	return filepath.Join(root, "envs", normalized, hashed)
+}
+
+func (m *Manager) browserEnvironmentsPath() string {
+	if m == nil || m.options.StateDirectory == "" {
+		return ""
+	}
+	return filepath.Join(m.options.StateDirectory, "computer-tools", "browser-environments.json")
+}
+
+func (m *Manager) browserEnvCookieJarPath(envID string) string {
+	if m == nil || m.options.StateDirectory == "" {
+		return ""
+	}
+	id, err := normalizeBrowserEnvID(envID, true)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(m.options.StateDirectory, "computer-tools", "browser-env-cookies", id+".json")
+}
+
+func (m *Manager) loadCustomBrowserEnvironmentsLocked() []BrowserEnvironment {
+	path := m.browserEnvironmentsPath()
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var doc persistedBrowserEnvironments
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	seenID := map[string]bool{DefaultBrowserEnvironmentID: true}
+	seenName := map[string]bool{}
+	out := make([]BrowserEnvironment, 0, len(doc.Environments))
+	for _, entry := range doc.Environments {
+		id, idErr := normalizeBrowserEnvID(entry.ID, false)
+		name, nameErr := normalizeBrowserEnvName(entry.Name)
+		color, colorErr := normalizeBrowserEnvColor(entry.Color)
+		if idErr != nil || nameErr != nil || colorErr != nil {
+			continue
+		}
+		lowerName := strings.ToLower(name)
+		if seenID[id] || seenName[lowerName] {
+			continue
+		}
+		seenID[id] = true
+		seenName[lowerName] = true
+		out = append(out, BrowserEnvironment{
+			ID:        id,
+			Name:      name,
+			Color:     color,
+			IsDefault: false,
+			CreatedAt: entry.CreatedAt,
+			UpdatedAt: entry.UpdatedAt,
+		})
+		if len(out) >= MaxCustomBrowserEnvironments {
+			break
+		}
+	}
+	return out
+}
+
+func (m *Manager) saveCustomBrowserEnvironmentsLocked(envs []BrowserEnvironment) error {
+	path := m.browserEnvironmentsPath()
+	if path == "" {
+		return nil
+	}
+	encoded, err := json.MarshalIndent(persistedBrowserEnvironments{
+		Version:      1,
+		Environments: envs,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivateLocalToolsFile(path, encoded)
+}
+
+func buildBrowserEnvironmentsSnapshot(custom []BrowserEnvironment) BrowserEnvironmentsSnapshot {
+	envs := make([]BrowserEnvironment, 0, 1+len(custom))
+	envs = append(envs, defaultBrowserEnvironment())
+	envs = append(envs, custom...)
+	return BrowserEnvironmentsSnapshot{
+		DefaultEnvID: DefaultBrowserEnvironmentID,
+		Environments: envs,
+	}
+}
+
+// ListBrowserEnvironments returns the built-in default environment followed by
+// all persisted custom color-tagged browser environments.
+func (m *Manager) ListBrowserEnvironments() BrowserEnvironmentsSnapshot {
+	if m == nil {
+		return buildBrowserEnvironmentsSnapshot(nil)
+	}
+	m.browserEnvMu.Lock()
+	custom := m.loadCustomBrowserEnvironmentsLocked()
+	m.browserEnvMu.Unlock()
+	return buildBrowserEnvironmentsSnapshot(custom)
+}
+
+// ResolveBrowserEnvironment resolves an optional environment reference (by ID
+// or case-insensitive name). Empty input resolves to the built-in default; any
+// unknown non-empty value fails with an explicit list of available environments
+// so tools never silently fall back to another account.
+func (m *Manager) ResolveBrowserEnvironment(rawRef string) (BrowserEnvironment, error) {
+	trimmed := strings.TrimSpace(rawRef)
+	if trimmed == "" || strings.EqualFold(trimmed, DefaultBrowserEnvironmentID) {
+		return defaultBrowserEnvironment(), nil
+	}
+	lower := strings.ToLower(trimmed)
+	if isForbiddenBrowserEnvKey(lower) {
+		return BrowserEnvironment{}, codedError("INVALID_ENV_ID", "invalid browser environment reference")
+	}
+	snap := m.ListBrowserEnvironments()
+	for _, env := range snap.Environments {
+		if strings.EqualFold(env.ID, trimmed) || strings.EqualFold(env.Name, trimmed) {
+			return env, nil
+		}
+	}
+	available := make([]string, 0, len(snap.Environments))
+	for _, env := range snap.Environments {
+		if env.IsDefault {
+			available = append(available, env.ID)
+		} else {
+			available = append(available, fmt.Sprintf("%s (%s)", env.Name, env.ID))
+		}
+	}
+	return BrowserEnvironment{}, codedErrorf(
+		"BROWSER_ENV_NOT_FOUND",
+		"unknown browser environment %q; available environments: %s",
+		trimmed,
+		strings.Join(available, ", "),
+	)
+}
+
+func slugifyBrowserEnvID(name string, existing map[string]bool) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(name) {
+		isASCIIAlphaNum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isASCIIAlphaNum {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	base := strings.Trim(b.String(), "-")
+	if base == "" || base == DefaultBrowserEnvironmentID || isForbiddenBrowserEnvKey(base) || !browserEnvIDPattern.MatchString(base) {
+		var buf [4]byte
+		_, _ = rand.Read(buf[:])
+		base = "env-" + hex.EncodeToString(buf[:])
+	}
+	if !existing[base] {
+		return base
+	}
+	for suffix := 2; suffix < 1000; suffix++ {
+		tail := fmt.Sprintf("-%d", suffix)
+		prefix := base
+		if len(prefix)+len(tail) > 40 {
+			prefix = strings.TrimRight(prefix[:40-len(tail)], "-")
+		}
+		candidate := prefix + tail
+		if !existing[candidate] && browserEnvIDPattern.MatchString(candidate) {
+			return candidate
+		}
+	}
+	var buf [6]byte
+	_, _ = rand.Read(buf[:])
+	return "env-" + hex.EncodeToString(buf[:])
+}
+
+// CreateBrowserEnvironment creates a new isolated color-tagged browser
+// environment and persists it atomically.
+func (m *Manager) CreateBrowserEnvironment(rawName, rawColor string) (BrowserEnvironment, BrowserEnvironmentsSnapshot, error) {
+	if m == nil {
+		return BrowserEnvironment{}, buildBrowserEnvironmentsSnapshot(nil), errors.New("manager unavailable")
+	}
+	name, err := normalizeBrowserEnvName(rawName)
+	if err != nil {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
+	}
+	color, err := normalizeBrowserEnvColor(rawColor)
+	if err != nil {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
+	}
+
+	m.browserEnvMu.Lock()
+	defer m.browserEnvMu.Unlock()
+	custom := m.loadCustomBrowserEnvironmentsLocked()
+	if len(custom) >= MaxCustomBrowserEnvironments {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, codedErrorf(
+			"ENV_LIMIT_REACHED",
+			"maximum of %d custom browser environments reached",
+			MaxCustomBrowserEnvironments,
+		)
+	}
+	existingIDs := map[string]bool{DefaultBrowserEnvironmentID: true}
+	for _, env := range custom {
+		existingIDs[env.ID] = true
+		if strings.EqualFold(env.Name, name) {
+			return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, codedErrorf(
+				"ENV_NAME_EXISTS",
+				"a browser environment named %q already exists",
+				env.Name,
+			)
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	created := BrowserEnvironment{
+		ID:        slugifyBrowserEnvID(name, existingIDs),
+		Name:      name,
+		Color:     color,
+		IsDefault: false,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	custom = append(custom, created)
+	if err := m.saveCustomBrowserEnvironmentsLocked(custom); err != nil {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
+	}
+	return created, buildBrowserEnvironmentsSnapshot(custom), nil
+}
+
+// UpdateBrowserEnvironment renames or recolors an existing custom browser
+// environment. The built-in default environment is protected.
+func (m *Manager) UpdateBrowserEnvironment(rawID, rawName, rawColor string) (BrowserEnvironment, BrowserEnvironmentsSnapshot, error) {
+	if m == nil {
+		return BrowserEnvironment{}, buildBrowserEnvironmentsSnapshot(nil), errors.New("manager unavailable")
+	}
+	id, err := normalizeBrowserEnvID(rawID, false)
+	if err != nil {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
+	}
+	name, err := normalizeBrowserEnvName(rawName)
+	if err != nil {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
+	}
+	color, err := normalizeBrowserEnvColor(rawColor)
+	if err != nil {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
+	}
+
+	m.browserEnvMu.Lock()
+	defer m.browserEnvMu.Unlock()
+	custom := m.loadCustomBrowserEnvironmentsLocked()
+	targetIdx := -1
+	for i, env := range custom {
+		if env.ID == id {
+			targetIdx = i
+			continue
+		}
+		if strings.EqualFold(env.Name, name) {
+			return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, codedErrorf(
+				"ENV_NAME_EXISTS",
+				"a browser environment named %q already exists",
+				env.Name,
+			)
+		}
+	}
+	if targetIdx < 0 {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, codedErrorf(
+			"BROWSER_ENV_NOT_FOUND",
+			"browser environment %q not found",
+			id,
+		)
+	}
+	custom[targetIdx].Name = name
+	custom[targetIdx].Color = color
+	custom[targetIdx].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := m.saveCustomBrowserEnvironmentsLocked(custom); err != nil {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
+	}
+	return custom[targetIdx], buildBrowserEnvironmentsSnapshot(custom), nil
+}
+
+// DeleteBrowserEnvironment permanently removes a custom browser environment:
+// it stops every running browser process in that environment, deletes its
+// isolated profile directories, cookie jar, and saved site metadata, and
+// removes it from the registry. Deleting "default" is hard-rejected.
+func (m *Manager) DeleteBrowserEnvironment(ctx context.Context, rawID string) (BrowserEnvironmentsSnapshot, error) {
+	if m == nil {
+		return buildBrowserEnvironmentsSnapshot(nil), errors.New("manager unavailable")
+	}
+	id, err := normalizeBrowserEnvID(rawID, false)
+	if err != nil {
+		return BrowserEnvironmentsSnapshot{}, err
+	}
+
+	m.browserEnvMu.Lock()
+	custom := m.loadCustomBrowserEnvironmentsLocked()
+	idx := -1
+	for i, env := range custom {
+		if env.ID == id {
+			idx = i
+			break
+		}
+	}
+	m.browserEnvMu.Unlock()
+	if idx < 0 {
+		return BrowserEnvironmentsSnapshot{}, codedErrorf(
+			"BROWSER_ENV_NOT_FOUND",
+			"browser environment %q not found",
+			id,
+		)
+	}
+
+	if err := m.ClearAllOpenKitchenBrowserSessionsForEnv(ctx, id); err != nil {
+		return BrowserEnvironmentsSnapshot{}, err
+	}
+
+	m.browserEnvMu.Lock()
+	defer m.browserEnvMu.Unlock()
+	custom = m.loadCustomBrowserEnvironmentsLocked()
+	filtered := make([]BrowserEnvironment, 0, len(custom))
+	for _, env := range custom {
+		if env.ID != id {
+			filtered = append(filtered, env)
+		}
+	}
+	if err := m.saveCustomBrowserEnvironmentsLocked(filtered); err != nil {
+		return BrowserEnvironmentsSnapshot{}, err
+	}
+	return buildBrowserEnvironmentsSnapshot(filtered), nil
+}
+
+func (m *Manager) loadBrowserEnvCookieJarLocked(envID string) persistedBrowserEnvCookieJar {
+	jar := persistedBrowserEnvCookieJar{
+		Version: 1,
+		EnvID:   envID,
+		Domains: map[string][]parsedBrowserCookie{},
+	}
+	path := m.browserEnvCookieJarPath(envID)
+	if path == "" {
+		return jar
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return jar
+	}
+	var loaded persistedBrowserEnvCookieJar
+	if json.Unmarshal(raw, &loaded) != nil || loaded.Domains == nil {
+		return jar
+	}
+	loaded.EnvID = envID
+	return loaded
+}
+
+func (m *Manager) saveBrowserEnvCookieJarLocked(jar persistedBrowserEnvCookieJar) error {
+	path := m.browserEnvCookieJarPath(jar.EnvID)
+	if path == "" {
+		return nil
+	}
+	if len(jar.Domains) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	encoded, err := json.MarshalIndent(jar, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivateLocalToolsFile(path, encoded)
+}
+
+func (m *Manager) importedCookieCountsForEnv(envID string) map[string]int {
+	if m == nil {
+		return nil
+	}
+	m.browserEnvMu.Lock()
+	defer m.browserEnvMu.Unlock()
+	jar := m.loadBrowserEnvCookieJarLocked(envID)
+	if len(jar.Domains) == 0 {
+		return nil
+	}
+	counts := make(map[string]int, len(jar.Domains))
+	for domain, cookies := range jar.Domains {
+		if len(cookies) > 0 {
+			counts[domain] = len(cookies)
+		}
+	}
+	return counts
+}
+
+func (m *Manager) deleteImportedCookiesDomain(envID, domain string) error {
+	if m == nil {
+		return nil
+	}
+	m.browserEnvMu.Lock()
+	defer m.browserEnvMu.Unlock()
+	jar := m.loadBrowserEnvCookieJarLocked(envID)
+	changed := false
+	for key := range jar.Domains {
+		if hostMatchesManagedDomain(key, domain) {
+			delete(jar.Domains, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return m.saveBrowserEnvCookieJarLocked(jar)
+}
+
+func (m *Manager) deleteImportedCookieJar(envID string) error {
+	if m == nil {
+		return nil
+	}
+	m.browserEnvMu.Lock()
+	defer m.browserEnvMu.Unlock()
+	path := m.browserEnvCookieJarPath(envID)
+	if path == "" {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) applyImportedCookiesToBrowser(ctx context.Context, envID, browserEndpoint string) error {
+	if m == nil || browserEndpoint == "" {
+		return nil
+	}
+	normalizedEnv, err := normalizeBrowserEnvID(envID, true)
+	if err != nil {
+		return err
+	}
+	m.browserEnvMu.Lock()
+	jar := m.loadBrowserEnvCookieJarLocked(normalizedEnv)
+	m.browserEnvMu.Unlock()
+	if len(jar.Domains) == 0 {
+		return nil
+	}
+	var all []parsedBrowserCookie
+	for _, cookies := range jar.Domains {
+		all = append(all, cookies...)
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	return setOpenKitchenCookiesViaCDP(ctx, browserEndpoint, all)
+}
+
+func hasCookieControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCookieSameSite(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "strict":
+		return "Strict"
+	case "lax":
+		return "Lax"
+	case "none", "no_restriction":
+		return "None"
+	default:
+		return ""
+	}
+}
+
+func validateSingleDomainCookieHost(rawHost, targetDomain string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(rawHost))
+	if trimmed == "" {
+		return targetDomain, true
+	}
+	if strings.Contains(trimmed, "*") || strings.Contains(trimmed, "://") || strings.ContainsAny(trimmed, "/ \t\r\n") {
+		return trimmed, false
+	}
+	stripped := strings.TrimPrefix(trimmed, ".")
+	if !isValidRFC1123Domain(stripped) {
+		return trimmed, false
+	}
+	if !hostMatchesManagedDomain(stripped, targetDomain) {
+		return stripped, false
+	}
+	return trimmed, true
+}
+
+type rawCookieEditorEntry struct {
+	Name           string  `json:"name"`
+	Value          string  `json:"value"`
+	Domain         string  `json:"domain"`
+	Path           string  `json:"path"`
+	Secure         bool    `json:"secure"`
+	HTTPOnly       bool    `json:"httpOnly"`
+	SameSite       string  `json:"sameSite"`
+	ExpirationDate float64 `json:"expirationDate"`
+	Expires        float64 `json:"expires"`
+}
+
+func normalizeManualCookieTargetDomain(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	trimmed = strings.TrimPrefix(trimmed, ".")
+	if !isValidRFC1123Domain(trimmed) {
+		return "", errors.New("invalid site domain")
+	}
+	if _, err := publicsuffix.EffectiveTLDPlusOne(trimmed); err != nil {
+		return "", errors.New("invalid site domain")
+	}
+	return trimmed, nil
+}
+
+// ParseManualCookiesForDomain parses pasted Cookie-Editor JSON, Netscape
+// cookies.txt, or HTTP Cookie header ("name=value;") text and strictly
+// enforces single-domain matching against targetDomain. Cross-domain or
+// wildcard cookies are rejected so callers never inject foreign-site cookies.
+func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCookieImportPreview, []parsedBrowserCookie, error) {
+	domain, err := normalizeManualCookieTargetDomain(rawTargetDomain)
+	if err != nil {
+		return BrowserEnvCookieImportPreview{
+			Domain:       strings.TrimSpace(rawTargetDomain),
+			CanImport:    false,
+			ErrorCode:    "INVALID_DOMAIN",
+			ErrorMessage: "Enter a valid single website domain (for example, github.com).",
+		}, nil, codedError("INVALID_DOMAIN", "Enter a valid single website domain (for example, github.com).")
+	}
+	if len(rawText) > maxManualCookiePayloadBytes {
+		msg := "Pasted cookie text is too large (maximum 64 KB)."
+		return BrowserEnvCookieImportPreview{
+			Domain:       domain,
+			CanImport:    false,
+			ErrorCode:    "PAYLOAD_TOO_LARGE",
+			ErrorMessage: msg,
+		}, nil, codedError("PAYLOAD_TOO_LARGE", msg)
+	}
+	trimmed := strings.TrimSpace(rawText)
+	if trimmed == "" {
+		msg := "Paste cookie text in Cookie-Editor JSON, Netscape cookies.txt, or name=value; format."
+		return BrowserEnvCookieImportPreview{
+			Domain:       domain,
+			CanImport:    false,
+			ErrorCode:    "EMPTY_COOKIE_TEXT",
+			ErrorMessage: msg,
+		}, nil, codedError("EMPTY_COOKIE_TEXT", msg)
+	}
+
+	var (
+		format   string
+		rawItems []rawCookieEditorEntry
+	)
+	switch {
+	case strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{"):
+		format = "json"
+		var parsed []rawCookieEditorEntry
+		if strings.HasPrefix(trimmed, "[") {
+			if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+				msg := "Malformed Cookie-Editor JSON array."
+				return BrowserEnvCookieImportPreview{
+					Domain:       domain,
+					Format:       format,
+					CanImport:    false,
+					ErrorCode:    "INVALID_COOKIE_FORMAT",
+					ErrorMessage: msg,
+				}, nil, codedError("INVALID_COOKIE_FORMAT", msg)
+			}
+		} else {
+			var wrapper struct {
+				Cookies []rawCookieEditorEntry `json:"cookies"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &wrapper); err != nil || wrapper.Cookies == nil {
+				msg := "JSON object must contain a cookies array."
+				return BrowserEnvCookieImportPreview{
+					Domain:       domain,
+					Format:       format,
+					CanImport:    false,
+					ErrorCode:    "INVALID_COOKIE_FORMAT",
+					ErrorMessage: msg,
+				}, nil, codedError("INVALID_COOKIE_FORMAT", msg)
+			}
+			parsed = wrapper.Cookies
+		}
+		rawItems = parsed
+
+	case looksLikeNetscapeCookieFile(trimmed):
+		format = "netscape"
+		for _, line := range strings.Split(trimmed, "\n") {
+			line = strings.TrimRight(line, "\r")
+			lineTrim := strings.TrimSpace(line)
+			if lineTrim == "" {
+				continue
+			}
+			httpOnly := false
+			if strings.HasPrefix(lineTrim, "#HttpOnly_") {
+				httpOnly = true
+				line = strings.TrimPrefix(lineTrim, "#HttpOnly_")
+			} else if strings.HasPrefix(lineTrim, "#") {
+				continue
+			}
+			parts := strings.Split(line, "\t")
+			if len(parts) < 7 {
+				continue
+			}
+			exp, _ := strconv.ParseFloat(strings.TrimSpace(parts[4]), 64)
+			rawItems = append(rawItems, rawCookieEditorEntry{
+				Domain:         strings.TrimSpace(parts[0]),
+				Path:           strings.TrimSpace(parts[2]),
+				Secure:         strings.EqualFold(strings.TrimSpace(parts[3]), "TRUE"),
+				HTTPOnly:       httpOnly,
+				ExpirationDate: exp,
+				Name:           strings.TrimSpace(parts[5]),
+				Value:          strings.Join(parts[6:], "\t"),
+			})
+		}
+
+	default:
+		format = "header"
+		headerText := trimmed
+		if len(headerText) >= 7 && strings.EqualFold(headerText[:7], "cookie:") {
+			headerText = strings.TrimSpace(headerText[7:])
+		}
+		// Reject obvious URL or multi-domain paste mistakes where lines carry
+		// unrelated keys without `=`.
+		for _, segment := range strings.Split(headerText, ";") {
+			part := strings.TrimSpace(segment)
+			if part == "" {
+				continue
+			}
+			eqIdx := strings.IndexByte(part, '=')
+			if eqIdx <= 0 {
+				continue
+			}
+			name := strings.TrimSpace(part[:eqIdx])
+			val := strings.TrimSpace(part[eqIdx+1:])
+			// Skip standard Set-Cookie attribute tokens if user pasted a Set-Cookie header.
+			switch strings.ToLower(name) {
+			case "path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned":
+				continue
+			}
+			rawItems = append(rawItems, rawCookieEditorEntry{
+				Name:   name,
+				Value:  val,
+				Domain: domain,
+				Path:   "/",
+				Secure: true,
+			})
+		}
+	}
+
+	if len(rawItems) == 0 {
+		msg := "No valid cookies were found in the pasted text."
+		return BrowserEnvCookieImportPreview{
+			Domain:       domain,
+			Format:       format,
+			CanImport:    false,
+			ErrorCode:    "NO_COOKIES_FOUND",
+			ErrorMessage: msg,
+		}, nil, codedError("NO_COOKIES_FOUND", msg)
+	}
+	if len(rawItems) > maxManualCookiesPerImport {
+		msg := fmt.Sprintf("Too many cookies in one paste (maximum %d).", maxManualCookiesPerImport)
+		return BrowserEnvCookieImportPreview{
+			Domain:       domain,
+			Format:       format,
+			CanImport:    false,
+			ErrorCode:    "TOO_MANY_COOKIES",
+			ErrorMessage: msg,
+		}, nil, codedError("TOO_MANY_COOKIES", msg)
+	}
+
+	valid := make([]parsedBrowserCookie, 0, len(rawItems))
+	cookieNames := make([]string, 0, len(rawItems))
+	rejectedDomainsSet := map[string]bool{}
+	rejectedCount := 0
+
+	for _, item := range rawItems {
+		name := strings.TrimSpace(item.Name)
+		if name == "" || strings.ContainsAny(name, ";= \t\r\n") || hasCookieControlChars(name) || hasCookieControlChars(item.Value) {
+			rejectedCount++
+			continue
+		}
+		cookieDomain, ok := validateSingleDomainCookieHost(item.Domain, domain)
+		if !ok {
+			rejectedCount++
+			label := strings.TrimSpace(item.Domain)
+			if label == "" {
+				label = "(invalid)"
+			}
+			rejectedDomainsSet[label] = true
+			continue
+		}
+		cookiePath := strings.TrimSpace(item.Path)
+		if cookiePath == "" || !strings.HasPrefix(cookiePath, "/") || hasCookieControlChars(cookiePath) {
+			cookiePath = "/"
+		}
+		expires := item.ExpirationDate
+		if expires == 0 && item.Expires != 0 {
+			expires = item.Expires
+		}
+		if math.IsNaN(expires) || math.IsInf(expires, 0) || expires < 0 {
+			expires = 0
+		}
+		valid = append(valid, parsedBrowserCookie{
+			Name:     name,
+			Value:    item.Value,
+			Domain:   cookieDomain,
+			Path:     cookiePath,
+			Secure:   item.Secure,
+			HTTPOnly: item.HTTPOnly,
+			SameSite: normalizeCookieSameSite(item.SameSite),
+			Expires:  expires,
+		})
+		cookieNames = append(cookieNames, name)
+	}
+
+	rejectedDomains := make([]string, 0, len(rejectedDomainsSet))
+	for d := range rejectedDomainsSet {
+		rejectedDomains = append(rejectedDomains, d)
+	}
+	slices.Sort(rejectedDomains)
+
+	preview := BrowserEnvCookieImportPreview{
+		Domain:          domain,
+		Format:          format,
+		ValidCount:      len(valid),
+		RejectedCount:   rejectedCount,
+		RejectedDomains: rejectedDomains,
+		CookieNames:     cookieNames,
+	}
+
+	if len(rejectedDomains) > 0 {
+		preview.CanImport = false
+		preview.ErrorCode = "COOKIE_DOMAIN_MISMATCH"
+		preview.ErrorMessage = fmt.Sprintf(
+			"Blocked: pasted cookies contain domains outside %s (%s). Only single-domain cookies matching %s can be imported.",
+			domain,
+			strings.Join(rejectedDomains, ", "),
+			domain,
+		)
+		return preview, nil, codedError("COOKIE_DOMAIN_MISMATCH", preview.ErrorMessage)
+	}
+	if len(valid) == 0 {
+		preview.CanImport = false
+		preview.ErrorCode = "NO_VALID_COOKIES"
+		preview.ErrorMessage = "No valid cookies matched the target domain."
+		return preview, nil, codedError("NO_VALID_COOKIES", preview.ErrorMessage)
+	}
+
+	preview.CanImport = true
+	return preview, valid, nil
+}
+
+func looksLikeNetscapeCookieFile(raw string) bool {
+	if strings.Contains(raw, "# Netscape HTTP Cookie File") || strings.Contains(raw, "#HttpOnly_") {
+		return true
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if len(strings.Split(line, "\t")) >= 7 {
+			return true
+		}
+	}
+	return false
+}
+
+// PreviewImportBrowserEnvCookies validates a single-domain manual cookie paste
+// against the target isolated environment without modifying any browser state.
+func (m *Manager) PreviewImportBrowserEnvCookies(rawEnvID, targetDomain, rawText string) (BrowserEnvCookieImportPreview, error) {
+	if m == nil {
+		return BrowserEnvCookieImportPreview{}, errors.New("manager unavailable")
+	}
+	env, err := m.ResolveBrowserEnvironment(rawEnvID)
+	if err != nil {
+		return BrowserEnvCookieImportPreview{}, err
+	}
+	preview, _, parseErr := ParseManualCookiesForDomain(targetDomain, rawText)
+	preview.EnvID = env.ID
+	return preview, parseErr
+}
+
+// ImportBrowserEnvCookies validates and writes single-domain manual cookies
+// strictly into the selected isolated environment (persisting an owner-only
+// 0600 jar for future launches and applying live via CDP if a browser in that
+// environment is currently running).
+func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetDomain, rawText string) (BrowserEnvCookieImportResult, error) {
+	if m == nil {
+		return BrowserEnvCookieImportResult{}, errors.New("manager unavailable")
+	}
+	env, err := m.ResolveBrowserEnvironment(rawEnvID)
+	if err != nil {
+		return BrowserEnvCookieImportResult{}, err
+	}
+	preview, cookies, parseErr := ParseManualCookiesForDomain(targetDomain, rawText)
+	if parseErr != nil || !preview.CanImport {
+		if parseErr != nil {
+			return BrowserEnvCookieImportResult{}, parseErr
+		}
+		return BrowserEnvCookieImportResult{}, codedError("INVALID_COOKIE_IMPORT", "cookie import validation failed")
+	}
+
+	m.browserEnvMu.Lock()
+	jar := m.loadBrowserEnvCookieJarLocked(env.ID)
+	if jar.Domains == nil {
+		jar.Domains = map[string][]parsedBrowserCookie{}
+	}
+	jar.Domains[preview.Domain] = cookies
+	saveErr := m.saveBrowserEnvCookieJarLocked(jar)
+	m.browserEnvMu.Unlock()
+	if saveErr != nil {
+		return BrowserEnvCookieImportResult{}, saveErr
+	}
+
+	// Inject immediately into any currently running managed browsers belonging
+	// strictly to env.ID.
+	m.mu.Lock()
+	running := make([]*nativeBrowser, 0, len(m.browsers))
+	for _, b := range m.browsers {
+		if b == nil || b.effectiveEnvID() != env.ID {
+			continue
+		}
+		select {
+		case <-b.done:
+			continue
+		default:
+			if b.endpoint != "" {
+				running = append(running, b)
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	appliedLive := false
+	for _, b := range running {
+		if cErr := setOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies); cErr != nil {
+			return BrowserEnvCookieImportResult{}, cErr
+		}
+		appliedLive = true
+	}
+
+	m.recordOpenKitchenVisitedSiteForEnv(env.ID, "https://"+preview.Domain)
+	sites, _ := m.ListOpenKitchenProfileSitesForEnv(ctx, env.ID)
+	return BrowserEnvCookieImportResult{
+		EnvID:         env.ID,
+		Domain:        preview.Domain,
+		Format:        preview.Format,
+		ImportedCount: len(cookies),
+		AppliedLive:   appliedLive,
+		ProfileSites:  sites,
+	}, nil
+}
+
+func decodeJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed[0] != '{' {
+		return nil, false
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+// extractBrowserEnvFromArgs pulls and strips an optional "browser_env" string
+// property from a JSON tool argument object so Playwright MCP does not see an
+// unexpected parameter while the daemon resolves the target isolated container.
+func extractBrowserEnvFromArgs(args json.RawMessage) (string, json.RawMessage, error) {
+	obj, ok := decodeJSONObject(args)
+	if !ok {
+		return "", args, nil
+	}
+	rawVal, present := obj["browser_env"]
+	if !present {
+		return "", args, nil
+	}
+	var envRef string
+	if err := json.Unmarshal(rawVal, &envRef); err != nil {
+		return "", nil, codedError("INVALID_ENV_ID", "browser_env must be a string")
+	}
+	delete(obj, "browser_env")
+	cleaned, err := json.Marshal(obj)
+	if err != nil {
+		return "", nil, err
+	}
+	return strings.TrimSpace(envRef), cleaned, nil
+}
+
+func (op *operation) getBrowserEnvID() string {
+	if op == nil {
+		return DefaultBrowserEnvironmentID
+	}
+	op.mu.Lock()
+	id := op.browserEnvID
+	op.mu.Unlock()
+	if id == "" {
+		return DefaultBrowserEnvironmentID
+	}
+	return id
+}
+
+func (op *operation) setBrowserEnvID(envID string) {
+	if op == nil {
+		return
+	}
+	normalized := strings.ToLower(strings.TrimSpace(envID))
+	if normalized == "" {
+		normalized = DefaultBrowserEnvironmentID
+	}
+	op.mu.Lock()
+	op.browserEnvID = normalized
+	op.mu.Unlock()
+}
+
+// cookieSetURL derives a valid https/http URL for CDP cookie insertion.
+func cookieSetURL(c parsedBrowserCookie) string {
+	host := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.Domain)), ".")
+	scheme := "https"
+	if !c.Secure {
+		scheme = "http"
+	}
+	p := c.Path
+	if p == "" || !strings.HasPrefix(p, "/") {
+		p = "/"
+	}
+	u := url.URL{Scheme: scheme, Host: host, Path: p}
+	return u.String()
+}

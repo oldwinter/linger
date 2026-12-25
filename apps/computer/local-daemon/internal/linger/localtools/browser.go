@@ -85,6 +85,27 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	if name == "browser_take_screenshot" && op.isVaultScreenshotSuppressed() {
 		return nil, ErrVaultScreenshotBlocked
 	}
+	requestedEnvRef, strippedArgs, envParseErr := extractBrowserEnvFromArgs(args)
+	if envParseErr != nil {
+		return nil, envParseErr
+	}
+	args = strippedArgs
+	if requestedEnvRef != "" {
+		resolvedEnv, resolveErr := op.manager.ResolveBrowserEnvironment(requestedEnvRef)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		prevEnvID := op.getBrowserEnvID()
+		if prevEnvID != resolvedEnv.ID {
+			if op.getNativeBrowser() != nil || op.browser != nil {
+				if err := op.dropBrowserSession(); err != nil {
+					return nil, err
+				}
+				op.setNativeBrowser(nil)
+			}
+			op.setBrowserEnvID(resolvedEnv.ID)
+		}
+	}
 	args, err := op.rewriteWorkspaceFileNavigate(name, args)
 	if err != nil {
 		return nil, err
@@ -134,7 +155,8 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 			return nil, err
 		}
 	}
-	ctx, releaseLane, err := op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+	activeEnvID := op.getBrowserEnvID()
+	ctx, releaseLane, err := op.manager.holdLane(ctx, browserLaneForEnv(op.spec.AgentID, activeEnvID))
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +202,7 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	}
 	// An Agent Chrome action is recorded for that Agent; one in the owner's
 	// Chrome for the seat this task holds, which another task may take next.
-	journalName := browserLane(op.spec.AgentID)
+	journalName := browserLaneForEnv(op.spec.AgentID, activeEnvID)
 	if chrome != nil {
 		journalName = chromeProfileJournal(seat)
 		// The seat follows the installed extension. An action left on the
@@ -227,8 +249,15 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 		return op.userChromeCallTimed(ctx, chrome, name, args, &confirmed, &timing)
 	}
 	nb := op.getNativeBrowser()
+	if nb != nil && nb.effectiveEnvID() != activeEnvID {
+		if err := op.dropBrowserSession(); err != nil {
+			return nil, err
+		}
+		op.setNativeBrowser(nil)
+		nb = nil
+	}
 	if nb == nil {
-		nb, err = op.manager.nativeBrowserFor(ctx, op.spec.AgentID)
+		nb, err = op.manager.nativeBrowserForEnv(ctx, op.spec.AgentID, activeEnvID)
 		op.setNativeBrowser(nb)
 		if err != nil {
 			confirmed = !errors.Is(err, mcpproxy.ErrCleanupUnconfirmed)

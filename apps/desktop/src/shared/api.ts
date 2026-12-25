@@ -611,8 +611,9 @@ export interface PreviewViewState {
 export type PreviewCommand = "back" | "forward" | "reload";
 
 export interface PreviewViewApi {
-  // Creates the view, hidden, or loads url in an existing one.
-  open(id: string, url: string): Promise<void>;
+  // Creates the view, hidden, or loads url in an existing one (optionally
+  // scoped to a named isolated browser environment partition).
+  open(id: string, url: string, envId?: string): Promise<void>;
   // Shows the view over bounds.
   place(id: string, bounds: PreviewBounds): Promise<void>;
   // Hides the view, such as while a menu or dialog covers the panel.

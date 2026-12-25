@@ -1,8 +1,11 @@
 import {
+  Add01Icon,
   AirplaneModeIcon,
   Delete02Icon,
   Download01Icon,
+  Edit02Icon,
   Globe02Icon,
+  LockKeyIcon,
   Logout03Icon,
   RefreshIcon,
   Shield01Icon,
@@ -14,17 +17,30 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { getBrowserEnvColorStyle } from "./browser-env-lingerx/browser-env-colors";
+import { BrowserEnvCookieImportModal } from "./browser-env-lingerx/browser-env-cookie-import-modal";
+import { browserEnvMessages as bm } from "./browser-env-lingerx/browser-env-lingerx.messages";
+import {
+  BrowserEnvDeleteDialog,
+  BrowserEnvEditModal,
+} from "./browser-env-lingerx/browser-env-manager";
 import { openKitchenMessages as m } from "./open-kitchen.messages";
 import {
   clearAllOpenKitchenSessions,
   clearOpenKitchenSiteSession,
+  createBrowserEnvironment,
+  deleteBrowserEnvironment,
   getOpenKitchenBridge,
+  listBrowserEnvironments,
   listOpenKitchenProfileSites,
   normalizeOpenKitchenProfileSites,
   refreshOpenKitchenSnapshot,
+  updateBrowserEnvironment,
   useOpenKitchenSnapshot,
 } from "./open-kitchen-store";
 import type {
+  BrowserEnvironment,
+  BrowserEnvironmentColor,
   OpenKitchenProfileSite,
   OpenKitchenProfileSitesSnapshot,
   OpenKitchenWindow,
@@ -50,6 +66,20 @@ export function OpenKitchenSessionsSection({
   const [data, setData] = useState<OpenKitchenProfileSitesSnapshot | null>(
     null,
   );
+  const [environments, setEnvironments] = useState<
+    readonly BrowserEnvironment[]
+  >(() => [
+    { id: "default", name: "Default", color: "neutral", isDefault: true },
+  ]);
+  const [selectedEnvId, setSelectedEnvId] = useState("default");
+  const [editingEnv, setEditingEnv] = useState<
+    BrowserEnvironment | "create" | null
+  >(null);
+  const [deletingEnv, setDeletingEnv] = useState<BrowserEnvironment | null>(
+    null,
+  );
+  const [cookieImportOpen, setCookieImportOpen] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [signingOutDomain, setSigningOutDomain] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -60,27 +90,75 @@ export function OpenKitchenSessionsSection({
   const signingOutRef = useRef(false);
   const clearingAllRef = useRef(false);
   const installingPackRef = useRef(false);
+  const loadSeqRef = useRef(0);
 
-  const loadSites = useCallback(async () => {
-    if (!getOpenKitchenBridge()) return;
-    setLoading(true);
-    setErrorText(null);
-    try {
-      const next = await listOpenKitchenProfileSites();
-      setData(next);
-    } catch {
-      setErrorText(t(m.sessionsError));
-    } finally {
-      setLoading(false);
-    }
-  }, [t]);
+  const bridge = getOpenKitchenBridge();
+  const supportsEnvs = Boolean(bridge?.listEnvironments);
+  const supportsCookieImport = Boolean(
+    bridge?.previewCookieImport && bridge?.importCookies,
+  );
+
+  const loadEnvironments = useCallback(async () => {
+    if (!getOpenKitchenBridge()?.listEnvironments) return;
+    const snap = await listBrowserEnvironments();
+    setEnvironments(snap.environments);
+    setSelectedEnvId((prev) =>
+      snap.environments.some((env) => env.id === prev) ? prev : "default",
+    );
+  }, []);
+
+  const loadSites = useCallback(
+    async (envIdOverride?: string) => {
+      if (!getOpenKitchenBridge()) return;
+      const targetEnvId = envIdOverride ?? selectedEnvId;
+      const seq = ++loadSeqRef.current;
+      setLoading(true);
+      setErrorText(null);
+      try {
+        const next = await listOpenKitchenProfileSites(
+          supportsEnvs ? targetEnvId : undefined,
+        );
+        if (seq === loadSeqRef.current) {
+          setData(next);
+        }
+      } catch {
+        if (seq === loadSeqRef.current) {
+          setErrorText(t(m.sessionsError));
+        }
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [selectedEnvId, supportsEnvs, t],
+  );
 
   useEffect(() => {
     if (!supported) return;
-    void loadSites();
-  }, [supported, loadSites]);
+    void loadEnvironments();
+  }, [supported, loadEnvironments]);
+
+  useEffect(() => {
+    if (!supported) return;
+    void loadSites(selectedEnvId);
+  }, [supported, selectedEnvId, loadSites]);
 
   if (!supported) return null;
+
+  const activeEnv: BrowserEnvironment = environments.find(
+    (env) => env.id === selectedEnvId,
+  ) ??
+    environments[0] ?? {
+      id: "default",
+      name: "Default",
+      color: "neutral",
+      isDefault: true,
+    };
+  const activeEnvLabel = activeEnv.isDefault
+    ? t(bm.defaultEnvName)
+    : activeEnv.name;
+  const customEnvCount = environments.filter((env) => !env.isDefault).length;
 
   const sites = Array.isArray(data?.sites)
     ? data.sites.filter(
@@ -102,8 +180,12 @@ export function OpenKitchenSessionsSection({
     signingOutRef.current = true;
     setSigningOutDomain(domain);
     setErrorText(null);
+    setStatusNotice(null);
     try {
-      const res = await clearOpenKitchenSiteSession(domain);
+      const res = await clearOpenKitchenSiteSession(
+        domain,
+        supportsEnvs ? selectedEnvId : undefined,
+      );
       if (!res.ok) {
         setErrorText(t(m.sessionsError));
         return;
@@ -111,7 +193,7 @@ export function OpenKitchenSessionsSection({
       if (res.profileSites) {
         setData(normalizeOpenKitchenProfileSites(res.profileSites));
       } else {
-        await loadSites();
+        await loadSites(selectedEnvId);
       }
     } finally {
       signingOutRef.current = false;
@@ -124,8 +206,11 @@ export function OpenKitchenSessionsSection({
     clearingAllRef.current = true;
     setClearingAll(true);
     setErrorText(null);
+    setStatusNotice(null);
     try {
-      const res = await clearAllOpenKitchenSessions();
+      const res = await clearAllOpenKitchenSessions(
+        supportsEnvs ? selectedEnvId : undefined,
+      );
       setConfirmClearAll(false);
       if (!res.ok) {
         setErrorText(t(m.sessionsError));
@@ -134,13 +219,54 @@ export function OpenKitchenSessionsSection({
       if (res.profileSites) {
         setData(normalizeOpenKitchenProfileSites(res.profileSites));
       } else {
-        setData({ profileIsolated: true, sites: [] });
+        setData({ envId: selectedEnvId, profileIsolated: true, sites: [] });
       }
       void refreshOpenKitchenSnapshot();
     } finally {
       clearingAllRef.current = false;
       setClearingAll(false);
     }
+  }
+
+  async function handleSaveEnv(input: {
+    readonly name: string;
+    readonly color: BrowserEnvironmentColor;
+  }) {
+    setErrorText(null);
+    setStatusNotice(null);
+    if (editingEnv && editingEnv !== "create") {
+      const res = await updateBrowserEnvironment({
+        id: editingEnv.id,
+        name: input.name,
+        color: input.color,
+      });
+      if (res.ok && res.snapshot) {
+        setEnvironments(res.snapshot.environments);
+      }
+      return { ok: res.ok, error: res.error };
+    }
+    const res = await createBrowserEnvironment(input);
+    if (res.ok && res.snapshot) {
+      setEnvironments(res.snapshot.environments);
+      if (res.environment) {
+        setSelectedEnvId(res.environment.id);
+        setConfirmClearAll(false);
+      }
+    }
+    return { ok: res.ok, error: res.error };
+  }
+
+  async function handleDeleteEnv(envId: string) {
+    setErrorText(null);
+    setStatusNotice(null);
+    const res = await deleteBrowserEnvironment(envId);
+    if (res.ok && res.snapshot) {
+      setEnvironments(res.snapshot.environments);
+      setSelectedEnvId("default");
+      setConfirmClearAll(false);
+      void refreshOpenKitchenSnapshot();
+    }
+    return { ok: res.ok, error: res.error };
   }
 
   async function handlePreviewPackInstall() {
@@ -215,9 +341,23 @@ export function OpenKitchenSessionsSection({
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {supportsCookieImport ? (
+            <Button
+              data-testid="browser-env-paste-cookies-button"
+              onClick={() => {
+                setStatusNotice(null);
+                setCookieImportOpen(true);
+              }}
+              size="compact"
+              tone="subtle"
+            >
+              <Icon icon={LockKeyIcon} size={13} />
+              <span>{t(bm.pasteCookiesAction)}</span>
+            </Button>
+          ) : null}
           <Button
             disabled={loading}
-            onClick={() => void loadSites()}
+            onClick={() => void loadSites(selectedEnvId)}
             size="compact"
             tone="ghost"
           >
@@ -233,11 +373,98 @@ export function OpenKitchenSessionsSection({
               tone="subtle"
             >
               <Icon icon={Delete02Icon} size={13} />
-              <span>{t(m.sessionsClearAll)}</span>
+              <span>
+                {supportsEnvs ? t(bm.clearEnvSessions) : t(m.sessionsClearAll)}
+              </span>
             </Button>
           ) : null}
         </div>
       </div>
+
+      {supportsEnvs ? (
+        <div
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3"
+          data-testid="browser-env-bar"
+        >
+          <div
+            aria-label={t(bm.envTabListAria)}
+            className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+            role="tablist"
+          >
+            {environments.map((env) => {
+              const selected = env.id === activeEnv.id;
+              const label = env.isDefault ? t(bm.defaultEnvName) : env.name;
+              const style = getBrowserEnvColorStyle(
+                env.isDefault ? "neutral" : env.color,
+              );
+              return (
+                <button
+                  aria-selected={selected}
+                  className={cn(
+                    "inline-flex max-w-40 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus",
+                    selected
+                      ? "border-border bg-app-surface-soft text-foreground shadow-xs"
+                      : "border-border bg-background text-app-muted hover:bg-accent hover:text-foreground",
+                  )}
+                  data-testid={`browser-env-tab-${env.id}`}
+                  key={env.id}
+                  onClick={() => {
+                    setSelectedEnvId(env.id);
+                    setConfirmClearAll(false);
+                    setStatusNotice(null);
+                  }}
+                  role="tab"
+                  style={selected ? style.badgeStyle : undefined}
+                  type="button"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="size-2 shrink-0 rounded-full"
+                    style={style.dotStyle}
+                  />
+                  <span className="truncate">{label}</span>
+                </button>
+              );
+            })}
+            <Button
+              data-testid="browser-env-add-button"
+              disabled={customEnvCount >= 16}
+              onClick={() => {
+                setStatusNotice(null);
+                setEditingEnv("create");
+              }}
+              size="compact"
+              tone="ghost"
+            >
+              <Icon icon={Add01Icon} size={13} />
+              <span>{t(bm.newEnvironment)}</span>
+            </Button>
+          </div>
+          {!activeEnv.isDefault ? (
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                data-testid="browser-env-edit-button"
+                onClick={() => setEditingEnv(activeEnv)}
+                size="compact"
+                tone="ghost"
+              >
+                <Icon icon={Edit02Icon} size={13} />
+                <span>{t(bm.editEnvironment)}</span>
+              </Button>
+              <Button
+                data-testid="browser-env-delete-button"
+                data-voice-risk="never"
+                onClick={() => setDeletingEnv(activeEnv)}
+                size="compact"
+                tone="ghost"
+              >
+                <Icon icon={Delete02Icon} size={13} />
+                <span>{t(bm.deleteEnvironment)}</span>
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {packMissing ? (
         <div
@@ -302,7 +529,9 @@ export function OpenKitchenSessionsSection({
           role="alert"
         >
           <p className="text-xs font-medium text-foreground">
-            {t(m.sessionsClearAllConfirmTitle)}
+            {supportsEnvs
+              ? t(bm.clearEnvConfirmTitle, { name: activeEnvLabel })
+              : t(m.sessionsClearAllConfirmTitle)}
           </p>
           <div className="flex items-center gap-2">
             <Button
@@ -323,10 +552,22 @@ export function OpenKitchenSessionsSection({
             >
               {clearingAll
                 ? t(m.sessionsClearingAll)
-                : t(m.sessionsClearAllConfirm)}
+                : supportsEnvs
+                  ? t(bm.clearEnvConfirm)
+                  : t(m.sessionsClearAllConfirm)}
             </Button>
           </div>
         </div>
+      ) : null}
+
+      {statusNotice ? (
+        <p
+          className="mt-2.5 text-xs text-app-status-success-text"
+          data-testid="browser-env-status-notice"
+          role="status"
+        >
+          {statusNotice}
+        </p>
       ) : null}
 
       {errorText ? (
@@ -336,7 +577,11 @@ export function OpenKitchenSessionsSection({
       ) : null}
 
       {sites.length === 0 ? (
-        <p className="mt-3 text-xs text-app-muted">{t(m.sessionsEmpty)}</p>
+        <p className="mt-3 text-xs text-app-muted">
+          {supportsEnvs
+            ? t(bm.emptyInEnv, { name: activeEnvLabel })
+            : t(m.sessionsEmpty)}
+        </p>
       ) : (
         <ul className="mt-3 divide-y divide-border rounded-lg border border-border">
           {sites.map((site) => {
@@ -386,6 +631,43 @@ export function OpenKitchenSessionsSection({
           })}
         </ul>
       )}
+
+      {editingEnv ? (
+        <BrowserEnvEditModal
+          editing={editingEnv === "create" ? null : editingEnv}
+          onClose={() => setEditingEnv(null)}
+          onSubmit={handleSaveEnv}
+        />
+      ) : null}
+
+      {deletingEnv ? (
+        <BrowserEnvDeleteDialog
+          environment={deletingEnv}
+          onClose={() => setDeletingEnv(null)}
+          onConfirm={handleDeleteEnv}
+        />
+      ) : null}
+
+      {cookieImportOpen ? (
+        <BrowserEnvCookieImportModal
+          environment={activeEnv}
+          onClose={() => setCookieImportOpen(false)}
+          onImported={(nextSites, summary) => {
+            if (nextSites) {
+              setData(normalizeOpenKitchenProfileSites(nextSites));
+            } else {
+              void loadSites(selectedEnvId);
+            }
+            setStatusNotice(
+              t(bm.pasteCookiesSuccess, {
+                count: summary.count,
+                domain: summary.domain,
+                name: activeEnvLabel,
+              }),
+            );
+          }}
+        />
+      ) : null}
     </section>
   );
 }

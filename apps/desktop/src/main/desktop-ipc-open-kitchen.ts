@@ -205,6 +205,85 @@ const domainSchema = z
   .transform((v) => v.replace(/^\.+/, "").toLowerCase())
   .refine((v) => RFC1123_DOMAIN_RE.test(v), "Invalid site domain");
 
+const browserEnvColorSchema = z.enum([
+  "blue",
+  "green",
+  "orange",
+  "red",
+  "purple",
+  "pink",
+  "teal",
+  "yellow",
+]);
+
+const browserEnvIdSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(1)
+  .max(40)
+  .regex(/^[a-z0-9][a-z0-9-]{0,39}$/, "Invalid browser environment ID")
+  .refine(
+    (v) =>
+      v !== "__proto__" &&
+      v !== "constructor" &&
+      v !== "prototype" &&
+      v !== "tostring" &&
+      v !== "valueof",
+    "Invalid browser environment ID",
+  );
+
+const customBrowserEnvIdSchema = browserEnvIdSchema.refine(
+  (v) => v !== "default",
+  "The default browser environment cannot be modified or deleted",
+);
+
+const browserEnvNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(40)
+  .refine((v) => {
+    for (let i = 0; i < v.length; i += 1) {
+      const code = v.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return false;
+    }
+    return true;
+  }, "Invalid browser environment name");
+
+const createBrowserEnvSchema = z
+  .object({
+    name: browserEnvNameSchema,
+    color: browserEnvColorSchema,
+  })
+  .strict();
+
+const updateBrowserEnvSchema = z
+  .object({
+    id: customBrowserEnvIdSchema,
+    name: browserEnvNameSchema,
+    color: browserEnvColorSchema,
+  })
+  .strict();
+
+const cookieImportSchema = z
+  .object({
+    envId: browserEnvIdSchema,
+    domain: z.string().trim().min(1).max(253),
+    rawText: z.string().max(64 * 1024),
+  })
+  .strict();
+
+const clearSiteRequestSchema = z.union([
+  domainSchema.transform((domain) => ({ domain, envId: undefined })),
+  z
+    .object({
+      domain: domainSchema,
+      envId: browserEnvIdSchema.optional(),
+    })
+    .strict(),
+]);
+
 interface ObservableWebContentsLike {
   on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
   removeListener?: (
@@ -313,14 +392,53 @@ export function registerOpenKitchenIpcHandlers(
   handleMainFrame(IPC.openKitchenStopSession, (sessionId) =>
     bridge.stopSession(sessionIdSchema.parse(sessionId)),
   );
-  handleMainFrame(IPC.openKitchenListProfileSites, () =>
-    bridge.listProfileSites(),
+  handleMainFrame(IPC.openKitchenListProfileSites, (envId) =>
+    bridge.listProfileSites(
+      envId === undefined ? undefined : browserEnvIdSchema.parse(envId),
+    ),
   );
-  handleMainFrame(IPC.openKitchenClearSiteSession, (domain) =>
-    bridge.clearSiteSession(domainSchema.parse(domain)),
+  handleMainFrame(IPC.openKitchenClearSiteSession, (request, legacyEnvId) => {
+    if (typeof request === "string") {
+      return bridge.clearSiteSession(
+        domainSchema.parse(request),
+        legacyEnvId === undefined
+          ? undefined
+          : browserEnvIdSchema.parse(legacyEnvId),
+      );
+    }
+    const parsed = clearSiteRequestSchema.parse(rejectForbiddenKeys(request));
+    return bridge.clearSiteSession(parsed.domain, parsed.envId);
+  });
+  handleMainFrame(IPC.openKitchenClearAllSessions, (envId) =>
+    bridge.clearAllSessions(
+      envId === undefined ? undefined : browserEnvIdSchema.parse(envId),
+    ),
   );
-  handleMainFrame(IPC.openKitchenClearAllSessions, () =>
-    bridge.clearAllSessions(),
+  handleMainFrame(IPC.openKitchenListEnvironments, () =>
+    bridge.listEnvironments(),
+  );
+  handleMainFrame(IPC.openKitchenCreateEnvironment, (request) =>
+    bridge.createEnvironment(
+      createBrowserEnvSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.openKitchenUpdateEnvironment, (request) =>
+    bridge.updateEnvironment(
+      updateBrowserEnvSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.openKitchenDeleteEnvironment, (id) =>
+    bridge.deleteEnvironment(customBrowserEnvIdSchema.parse(id)),
+  );
+  handleMainFrame(IPC.openKitchenPreviewCookieImport, (request) =>
+    bridge.previewCookieImport(
+      cookieImportSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.openKitchenImportCookies, (request) =>
+    bridge.importCookies(
+      cookieImportSchema.parse(rejectForbiddenKeys(request)),
+    ),
   );
 
   return () => {

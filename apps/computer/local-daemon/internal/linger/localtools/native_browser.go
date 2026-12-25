@@ -2,8 +2,6 @@ package localtools
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -56,6 +54,8 @@ func withoutEnvKey(env []string, key string) []string {
 }
 
 type nativeBrowser struct {
+	agentID           string
+	envID             string
 	endpoint          string
 	webSocketEndpoint string
 	profile           string
@@ -63,6 +63,17 @@ type nativeBrowser struct {
 	stop              context.CancelFunc
 	done              chan struct{}
 	err               error
+}
+
+func (b *nativeBrowser) effectiveEnvID() string {
+	if b == nil {
+		return DefaultBrowserEnvironmentID
+	}
+	id := strings.ToLower(strings.TrimSpace(b.envID))
+	if id == "" {
+		return DefaultBrowserEnvironmentID
+	}
+	return id
 }
 
 // nativeBrowserLaunchArgs builds Chromium launch arguments for the managed
@@ -106,21 +117,27 @@ func nativeBrowserLaunchArgs(profile string, airgapEnabled bool) []string {
 	return args
 }
 
-// nativeBrowserFor returns the Agent's running Chrome or starts it. Only
-// calls in the Agent's browser lane start it, so one Agent never starts two;
-// m.mu guards just the table, and a start does not hold up other Agents.
-func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*nativeBrowser, error) {
+// nativeBrowserForEnv returns the Agent's running Chrome for the given
+// isolated browser environment, or starts it. Only calls in that Agent+env
+// browser lane start it, so one pair never starts two; m.mu guards just the
+// table, and a start does not hold up other Agents or environments.
+func (m *Manager) nativeBrowserForEnv(ctx context.Context, agentID, rawEnvID string) (*nativeBrowser, error) {
+	envID, err := normalizeBrowserEnvID(rawEnvID, true)
+	if err != nil {
+		return nil, err
+	}
+	mapKey := browserInstanceMapKey(agentID, envID)
 	airgapOn := airgap.Enabled()
 	var replaceExisting *nativeBrowser
 	m.mu.Lock()
-	if existing := m.browsers[agentID]; existing != nil {
+	if existing := m.browsers[mapKey]; existing != nil {
 		select {
 		case <-existing.done:
 			if err := existing.cleanupError(); err != nil {
 				m.mu.Unlock()
 				return existing, err
 			}
-			delete(m.browsers, agentID)
+			delete(m.browsers, mapKey)
 		default:
 			if existing.airgapFenced == airgapOn {
 				m.mu.Unlock()
@@ -131,7 +148,7 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 	}
 	m.mu.Unlock()
 	if replaceExisting != nil {
-		if err := m.stopNativeBrowser(agentID, replaceExisting); err != nil {
+		if err := m.stopNativeBrowserByKey(mapKey, replaceExisting); err != nil {
 			return replaceExisting, err
 		}
 	}
@@ -144,12 +161,11 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 	if err := checkBrowserDisplay(m.env); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(agentID))
 	root := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-profiles")
 	if snap := snapProfileRoot(executable, environmentValue(m.env, "HOME")); snap != "" {
 		root = snap
 	}
-	profile := filepath.Join(root, hex.EncodeToString(sum[:]))
+	profile := nativeBrowserProfileDir(root, agentID, envID)
 	if err := privatefs.EnsureDir(profile); err != nil {
 		return nil, err
 	}
@@ -174,9 +190,9 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 	}
 	// Stdio stays on /dev/null. A pipe would stay open in Chrome's detached
 	// crashpad handler and turn every clean stop into a WaitDelay error.
-	browser := &nativeBrowser{profile: profile, airgapFenced: airgapOn, stop: stop, done: make(chan struct{})}
+	browser := &nativeBrowser{agentID: agentID, envID: envID, profile: profile, airgapFenced: airgapOn, stop: stop, done: make(chan struct{})}
 	go func() { browser.err = process.RunWindowed(processCtx, cmd, time.Second); close(browser.done) }()
-	return m.awaitNativeBrowser(ctx, agentID, browser, portFile)
+	return m.awaitNativeBrowser(ctx, mapKey, browser, portFile)
 }
 
 // awaitNativeBrowser publishes the started browser, or retains a process
@@ -207,6 +223,7 @@ func (m *Manager) awaitNativeBrowser(ctx context.Context, agentID string, browse
 				if requestErr == nil {
 					_ = response.Body.Close()
 					if response.StatusCode == http.StatusOK {
+						_ = m.applyImportedCookiesToBrowser(readyCtx, browser.effectiveEnvID(), browser.endpoint)
 						m.publishBrowser(agentID, browser)
 						return browser, nil
 					}
@@ -250,12 +267,16 @@ func snapProfileRoot(executable, home string) string {
 // stopNativeBrowser stops an Agent's Chrome. A later call for the Agent
 // starts a new one with the same profile.
 func (m *Manager) stopNativeBrowser(agentID string, browser *nativeBrowser) error {
+	return m.stopNativeBrowserByKey(browserInstanceMapKey(agentID, browser.effectiveEnvID()), browser)
+}
+
+func (m *Manager) stopNativeBrowserByKey(mapKey string, browser *nativeBrowser) error {
 	if err := browser.close(); err != nil {
 		return err
 	}
 	m.mu.Lock()
-	if m.browsers[agentID] == browser {
-		delete(m.browsers, agentID)
+	if m.browsers[mapKey] == browser {
+		delete(m.browsers, mapKey)
 	}
 	m.mu.Unlock()
 	return nil

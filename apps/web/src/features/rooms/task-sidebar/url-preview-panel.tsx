@@ -25,6 +25,7 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { BrowserEnvSwitcher } from "@/features/open-kitchen/browser-env-lingerx/browser-env-switcher";
 import { shouldOpenUrlExternally } from "../url-preview-policy";
 import {
   teachTaskEntryMessages,
@@ -57,7 +58,7 @@ type PreviewCommand = "back" | "forward" | "reload";
 
 // The desktop app's native previews (see its PreviewViews).
 interface DesktopPreviewView {
-  open(id: string, url: string): Promise<void>;
+  open(id: string, url: string, envId?: string): Promise<void>;
   place(id: string, bounds: PreviewBounds): Promise<void>;
   hide(id: string): Promise<void>;
   command(id: string, command: PreviewCommand): Promise<void>;
@@ -152,9 +153,11 @@ function PreviewToolbar({
   canGoForward,
   canReload,
   currentUrl,
+  envId,
   invalidAddress,
   onAddressChange,
   onBack,
+  onEnvChange,
   onForward,
   onReload,
   onSubmit,
@@ -166,9 +169,11 @@ function PreviewToolbar({
   canGoForward: boolean;
   canReload: boolean;
   currentUrl: string | undefined;
+  envId?: string;
   invalidAddress: boolean;
   onAddressChange: (value: string) => void;
   onBack: () => void;
+  onEnvChange?: (envId: string) => void;
   onForward: () => void;
   onReload: () => void;
   onSubmit: () => void;
@@ -207,6 +212,9 @@ function PreviewToolbar({
         >
           <Icon icon={RotateClockwiseIcon} size={14} />
         </button>
+        {previewViewId && envId && onEnvChange ? (
+          <BrowserEnvSwitcher envId={envId} onChange={onEnvChange} />
+        ) : null}
         <form
           className="min-w-0 flex-1"
           onSubmit={(event) => {
@@ -325,6 +333,7 @@ function NativeUrlPreview({
   );
   const [state, setState] = useState<PreviewViewState | null>(null);
   const [address, setAddress] = useState(initialUrl ?? "");
+  const [envId, setEnvId] = useState("default");
   const [invalidAddress, setInvalidAddress] = useState(false);
   const shownUrl = useRef(initialUrl);
   const unavailable = useEffectEvent(onUnavailable);
@@ -348,8 +357,12 @@ function NativeUrlPreview({
 
   useEffect(() => {
     if (!request) return;
-    view.open(id, request.url).catch(() => unavailable());
-  }, [id, request, view]);
+    const promise =
+      envId && envId !== "default"
+        ? view.open(id, request.url, envId)
+        : view.open(id, request.url);
+    promise.catch(() => unavailable());
+  }, [envId, id, request, view]);
 
   useEffect(
     () => () => {
@@ -386,9 +399,20 @@ function NativeUrlPreview({
         canGoForward={state?.canGoForward ?? false}
         canReload={Boolean(request)}
         currentUrl={currentUrl}
+        envId={envId}
         invalidAddress={invalidAddress}
         onAddressChange={setAddress}
         onBack={() => command("back")}
+        onEnvChange={(nextEnvId) => {
+          setEnvId(nextEnvId);
+          const targetUrl = currentUrl ?? request?.url;
+          if (targetUrl) {
+            setRequest((previous) => ({
+              url: targetUrl,
+              seq: (previous?.seq ?? 0) + 1,
+            }));
+          }
+        }}
         onForward={() => command("forward")}
         onReload={() => command("reload")}
         onSubmit={submit}

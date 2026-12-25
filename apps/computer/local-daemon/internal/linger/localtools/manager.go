@@ -189,6 +189,7 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	browserEnvMu       sync.Mutex
 	// humanTakeover coordinates passive physical mouse/keyboard auto-pause and
 	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
 	humanTakeover      *uiruntime.HumanTakeoverController
@@ -376,6 +377,7 @@ type operation struct {
 	preview       *workspacePreview
 	nativeBrowser *nativeBrowser
 	nativeProxy   *nativeCDPProxy
+	browserEnvID  string
 	cua           *cuaSession
 	// computerErr reports a missing desktop driver. Browser and file tools
 	// stay available without it.

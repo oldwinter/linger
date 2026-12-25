@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -6979,8 +6977,10 @@ func (c *cuaSession) isOwnedBrowserPID(ctx context.Context, pid int) bool {
 	}
 	m := c.op.manager
 	if c.op.spec.AgentID != "" && strings.TrimSpace(m.options.StateDirectory) != "" {
+		envID := c.op.getBrowserEnvID()
+		mapKey := browserInstanceMapKey(c.op.spec.AgentID, envID)
 		m.mu.Lock()
-		nb := m.browsers[c.op.spec.AgentID]
+		nb := m.browsers[mapKey]
 		m.mu.Unlock()
 		if nb != nil && nb.done != nil {
 			select {
@@ -6990,8 +6990,11 @@ func (c *cuaSession) isOwnedBrowserPID(ctx context.Context, pid int) bool {
 			}
 		}
 		if nb != nil {
-			sum := sha256.Sum256([]byte(c.op.spec.AgentID))
-			profile := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-profiles", hex.EncodeToString(sum[:]))
+			profile := nb.profile
+			if profile == "" {
+				root := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-profiles")
+				profile = nativeBrowserProfileDir(root, c.op.spec.AgentID, envID)
+			}
 			if ownPID, _, err := agentChromePID(ctx, profile); err == nil && ownPID > 0 && ownPID == pid {
 				return true
 			}

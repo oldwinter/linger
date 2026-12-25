@@ -55,29 +55,32 @@ func openKitchenOrPackNotRunStatus(err error) string {
 // OpenKitchenSessionView is the serialized JSON representation of one active or
 // recently settled browser session surfaced to Desktop and Web clients.
 type OpenKitchenSessionView struct {
-	SessionID     string              `json:"session_id"`
-	AgentID       string              `json:"agent_id,omitempty"`
-	RoomID        string              `json:"room_id,omitempty"`
-	RunRef        string              `json:"run_ref,omitempty"`
-	TaskID        string              `json:"task_id,omitempty"`
-	State         OpenKitchenState    `json:"state"`
-	PageTitle     string              `json:"page_title,omitempty"`
-	DisplayURL    string              `json:"display_url,omitempty"`
-	Domain        string              `json:"domain,omitempty"`
-	StepKind      string              `json:"step_kind,omitempty"`
-	StepSummary   string              `json:"step_summary,omitempty"`
-	Cursor        *OpenKitchenCursor  `json:"cursor,omitempty"`
-	Blocker       *OpenKitchenBlocker `json:"blocker,omitempty"`
-	FrameSeq      uint64              `json:"frame_seq"`
-	FrameDataURL  string              `json:"frame_data_url,omitempty"`
-	FrameWidth    int                 `json:"frame_width,omitempty"`
-	FrameHeight   int                 `json:"frame_height,omitempty"`
-	CanTakeOver   bool                `json:"can_take_over"`
-	Interactive   bool                `json:"interactive"`
-	Isolated      bool                `json:"isolated"`
-	UpdatedAt     string              `json:"updated_at"`
-	ErrorMessage  string              `json:"error_message,omitempty"`
-	TakeoverCount int                 `json:"takeover_count,omitempty"`
+	SessionID       string              `json:"session_id"`
+	AgentID         string              `json:"agent_id,omitempty"`
+	RoomID          string              `json:"room_id,omitempty"`
+	RunRef          string              `json:"run_ref,omitempty"`
+	TaskID          string              `json:"task_id,omitempty"`
+	State           OpenKitchenState    `json:"state"`
+	PageTitle       string              `json:"page_title,omitempty"`
+	DisplayURL      string              `json:"display_url,omitempty"`
+	Domain          string              `json:"domain,omitempty"`
+	StepKind        string              `json:"step_kind,omitempty"`
+	StepSummary     string              `json:"step_summary,omitempty"`
+	Cursor          *OpenKitchenCursor  `json:"cursor,omitempty"`
+	Blocker         *OpenKitchenBlocker `json:"blocker,omitempty"`
+	FrameSeq        uint64              `json:"frame_seq"`
+	FrameDataURL    string              `json:"frame_data_url,omitempty"`
+	FrameWidth      int                 `json:"frame_width,omitempty"`
+	FrameHeight     int                 `json:"frame_height,omitempty"`
+	CanTakeOver     bool                `json:"can_take_over"`
+	Interactive     bool                `json:"interactive"`
+	Isolated        bool                `json:"isolated"`
+	BrowserEnvID    string              `json:"browser_env_id,omitempty"`
+	BrowserEnvName  string              `json:"browser_env_name,omitempty"`
+	BrowserEnvColor string              `json:"browser_env_color,omitempty"`
+	UpdatedAt       string              `json:"updated_at"`
+	ErrorMessage    string              `json:"error_message,omitempty"`
+	TakeoverCount   int                 `json:"takeover_count,omitempty"`
 }
 
 // OpenKitchenSnapshot is the wire payload returned by GET /open-kitchen/state
@@ -130,6 +133,9 @@ type openKitchenSessionRecord struct {
 	watching         bool
 	watchUntil       time.Time
 	isolated         bool
+	browserEnvID     string
+	browserEnvName   string
+	browserEnvColor  string
 	errorMessage     string
 	takeoverCount    int
 	updatedAt        time.Time
@@ -309,19 +315,19 @@ func (h *openKitchenHub) handleAirgapChanged(enabled bool) {
 	// external tabs and WebSockets cannot continue networking in Flight Mode.
 	if h.manager != nil {
 		type runningBrowser struct {
-			agentID string
-			nb      *nativeBrowser
+			mapKey string
+			nb     *nativeBrowser
 		}
 		h.manager.mu.Lock()
 		running := make([]runningBrowser, 0, len(h.manager.browsers))
-		for agentID, nb := range h.manager.browsers {
+		for mapKey, nb := range h.manager.browsers {
 			if nb != nil && !nb.airgapFenced {
-				running = append(running, runningBrowser{agentID: agentID, nb: nb})
+				running = append(running, runningBrowser{mapKey: mapKey, nb: nb})
 			}
 		}
 		h.manager.mu.Unlock()
 		for _, entry := range running {
-			_ = h.manager.stopNativeBrowser(entry.agentID, entry.nb)
+			_ = h.manager.stopNativeBrowserByKey(entry.mapKey, entry.nb)
 		}
 	}
 }
@@ -561,6 +567,21 @@ func (h *openKitchenHub) ensureSessionLocked(op *operation) *openKitchenSessionR
 		rec.browserEndpoint = nb.endpoint
 		rec.browserProfile = nb.profile
 	}
+	if isolated && h.manager != nil {
+		envID := op.getBrowserEnvID()
+		if nb != nil && nb.effectiveEnvID() != "" {
+			envID = nb.effectiveEnvID()
+		}
+		if env, err := h.manager.ResolveBrowserEnvironment(envID); err == nil {
+			rec.browserEnvID = env.ID
+			rec.browserEnvName = env.Name
+			rec.browserEnvColor = env.Color
+		} else {
+			rec.browserEnvID = DefaultBrowserEnvironmentID
+			rec.browserEnvName = DefaultBrowserEnvironmentName
+			rec.browserEnvColor = DefaultBrowserEnvironmentColor
+		}
+	}
 	h.activeSessionID = id
 	h.pruneLocked()
 	return rec
@@ -624,26 +645,29 @@ func (h *openKitchenHub) buildSnapshotLocked(includeFrame bool, minSeq uint64, r
 	views := make([]OpenKitchenSessionView, 0, len(h.sessions))
 	for _, rec := range h.sessions {
 		view := OpenKitchenSessionView{
-			SessionID:     rec.sessionID,
-			AgentID:       rec.agentID,
-			RoomID:        rec.roomID,
-			RunRef:        rec.runRef,
-			TaskID:        rec.taskID,
-			State:         rec.state,
-			PageTitle:     rec.pageTitle,
-			DisplayURL:    rec.displayURL,
-			Domain:        rec.domain,
-			StepKind:      rec.stepKind,
-			StepSummary:   rec.stepSummary,
-			FrameSeq:      rec.frameSeq,
-			FrameWidth:    rec.frameWidth,
-			FrameHeight:   rec.frameHeight,
-			CanTakeOver:   rec.isolated && (rec.state == OpenKitchenStateBrowsing || rec.state == OpenKitchenStateNeedsTakeover),
-			Interactive:   rec.isolated && rec.state == OpenKitchenStateUserTakingOver && rec.browserEndpoint != "",
-			Isolated:      rec.isolated,
-			UpdatedAt:     rec.updatedAt.UTC().Format(time.RFC3339),
-			ErrorMessage:  rec.errorMessage,
-			TakeoverCount: rec.takeoverCount,
+			SessionID:       rec.sessionID,
+			AgentID:         rec.agentID,
+			RoomID:          rec.roomID,
+			RunRef:          rec.runRef,
+			TaskID:          rec.taskID,
+			State:           rec.state,
+			PageTitle:       rec.pageTitle,
+			DisplayURL:      rec.displayURL,
+			Domain:          rec.domain,
+			StepKind:        rec.stepKind,
+			StepSummary:     rec.stepSummary,
+			FrameSeq:        rec.frameSeq,
+			FrameWidth:      rec.frameWidth,
+			FrameHeight:     rec.frameHeight,
+			CanTakeOver:     rec.isolated && (rec.state == OpenKitchenStateBrowsing || rec.state == OpenKitchenStateNeedsTakeover),
+			Interactive:     rec.isolated && rec.state == OpenKitchenStateUserTakingOver && rec.browserEndpoint != "",
+			Isolated:        rec.isolated,
+			BrowserEnvID:    rec.browserEnvID,
+			BrowserEnvName:  rec.browserEnvName,
+			BrowserEnvColor: rec.browserEnvColor,
+			UpdatedAt:       rec.updatedAt.UTC().Format(time.RFC3339),
+			ErrorMessage:    rec.errorMessage,
+			TakeoverCount:   rec.takeoverCount,
 		}
 		if rec.cursor != nil {
 			cursorCopy := *rec.cursor
@@ -1806,6 +1830,47 @@ func (h *openKitchenHub) StopAllSessions(ctx context.Context) {
 	}
 }
 
+// StopSessionsForEnv stops every active Open Kitchen session currently running
+// inside the given isolated browser environment.
+func (h *openKitchenHub) StopSessionsForEnv(ctx context.Context, rawEnvID string) {
+	if h == nil {
+		return
+	}
+	envID, err := normalizeBrowserEnvID(rawEnvID, true)
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	now := h.now()
+	var targets []openKitchenExactStopTarget
+	for _, rec := range h.sessions {
+		if !isActiveOpenKitchenState(rec.state) {
+			continue
+		}
+		recEnv := rec.browserEnvID
+		if recEnv == "" && rec.op != nil {
+			recEnv = rec.op.getBrowserEnvID()
+		}
+		if recEnv == "" {
+			recEnv = DefaultBrowserEnvironmentID
+		}
+		if recEnv == envID {
+			targets = append(targets, h.markSessionStoppedLocked(rec, now))
+		}
+	}
+	if len(targets) > 0 {
+		h.broadcastLocked(h.snapshotLocked(true, 0))
+	}
+	h.mu.Unlock()
+	for _, target := range targets {
+		h.teardownExactOperationAndBrowser(target.op, target.agentID, target.opNB, true)
+	}
+}
+
 // StopSessionsForLeases stops ONLY active Open Kitchen browser sessions whose
 // exact non-reusable human-takeover LeaseToken appears in leases. Matching,
 // state transition, and target capture happen atomically inside ONE h.mu
@@ -1927,11 +1992,12 @@ func (h *openKitchenHub) teardownExactOperationAndBrowser(op *operation, agentID
 	// instance belonging to the stopped operation so a newer replacement
 	// operation reusing the same agentID/sessionID is never disrupted.
 	if h.manager != nil && agentID != "" && opNB != nil {
+		mapKey := browserInstanceMapKey(agentID, opNB.effectiveEnvID())
 		h.manager.mu.Lock()
-		nb := h.manager.browsers[agentID]
+		nb := h.manager.browsers[mapKey]
 		h.manager.mu.Unlock()
 		if nb != nil && nb == opNB {
-			_ = h.manager.stopNativeBrowser(agentID, nb)
+			_ = h.manager.stopNativeBrowserByKey(mapKey, nb)
 			opNB = nil
 		}
 	}
@@ -1965,11 +2031,18 @@ func (h *openKitchenHub) teardownOperationAndBrowser(op *operation, agentID stri
 		}
 	}
 	if h.manager != nil && agentID != "" {
+		envID := DefaultBrowserEnvironmentID
+		if op != nil {
+			envID = op.getBrowserEnvID()
+		} else if opNB != nil {
+			envID = opNB.effectiveEnvID()
+		}
+		mapKey := browserInstanceMapKey(agentID, envID)
 		h.manager.mu.Lock()
-		nb := h.manager.browsers[agentID]
+		nb := h.manager.browsers[mapKey]
 		h.manager.mu.Unlock()
 		if nb != nil {
-			_ = h.manager.stopNativeBrowser(agentID, nb)
+			_ = h.manager.stopNativeBrowserByKey(mapKey, nb)
 			if nb == opNB {
 				opNB = nil
 			}
@@ -2341,7 +2414,7 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 			)
 		}
 		if op.getUserChrome() == nil && op.manager != nil {
-			op.manager.recordOpenKitchenVisitedSite(effectiveURL)
+			op.manager.recordOpenKitchenVisitedSiteForEnv(op.getBrowserEnvID(), effectiveURL)
 		}
 	}
 
@@ -2392,7 +2465,7 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 						freshText, _, _ := extractToolResultTextAndFrames(fresh)
 						freshURL, freshTitle := extractPageURLAndTitle(freshText)
 						if freshURL != "" && op.getUserChrome() == nil && op.manager != nil {
-							op.manager.recordOpenKitchenVisitedSite(freshURL)
+							op.manager.recordOpenKitchenVisitedSiteForEnv(op.getBrowserEnvID(), freshURL)
 						}
 						hub.RecordStepResultForHandle(ctx, stepHandle, "browser_snapshot", freshURL, freshTitle, true)
 						hub.markBrowsingAfterResumeForHandle(stepHandle)
