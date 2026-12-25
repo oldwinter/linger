@@ -392,6 +392,7 @@ function LifeAlchemyPageContent({ tenantId }: { readonly tenantId: string }) {
               </div>
               <button
                 className="life-alchemy-btn life-alchemy-btn--primary"
+                data-voice-risk="never"
                 disabled={generateTicket.isPending}
                 onClick={() => void handleGenerateMonth()}
                 type="button"
@@ -407,6 +408,7 @@ function LifeAlchemyPageContent({ tenantId }: { readonly tenantId: string }) {
                 aria-pressed={redact}
                 className={`life-alchemy-btn ${redact ? "life-alchemy-btn--ghost" : "life-alchemy-btn--warn"}`}
                 data-testid="life-alchemy-redact-toggle"
+                data-voice-risk={redact ? "never" : undefined}
                 onClick={handleRedactionToggleClick}
                 type="button"
               >
@@ -440,6 +442,7 @@ function LifeAlchemyPageContent({ tenantId }: { readonly tenantId: string }) {
                 </button>
                 <button
                   className="life-alchemy-btn life-alchemy-btn--primary"
+                  data-voice-risk="never"
                   onClick={handleConfirmUnredact}
                   type="button"
                 >

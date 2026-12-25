@@ -173,10 +173,11 @@ const riskyName =
 /**
  * Extended English high-risk verbs blocked at runtime when a control lacks an
  * explicit `data-voice-risk` marker. Word boundaries prevent benign matches
- * such as "skill", "desktop", or "swipe".
+ * such as "skill", "desktop", or "swipe". Mirrors the Simplified Chinese verb
+ * list below (including restore, revert, and restart).
  */
 const extendedEnglishHighRiskName =
-  /\b(?:stop(?:ping|ped)?|kill(?:ing|ed)?|terminat(?:e|ed|ing)|disconnect(?:ed|ing)?|clear(?:ed|ing)?|rollback|trash(?:ed|ing)?|revoke(?:d|s)?|publish(?:ed|ing)?|relaunch(?:ed|ing)?|purge(?:d|s)?|wip(?:e|ed|es|ing)|overwrite(?:s|n)?|blacklist(?:ed|ing)?|reveal(?:ed|ing|s)?|reset(?:ting)?|uninstall(?:ed|ing)?|confirm(?:ed|ing)?|approve(?:d|s)?)\b/iu;
+  /\b(?:stop(?:ping|ped)?|kill(?:ing|ed)?|terminat(?:e|ed|ing)|disconnect(?:ed|ing)?|clear(?:ed|ing)?|rollback|restor(?:e|ed|es|ing)|revert(?:ed|s|ing)?|restart(?:ed|s|ing)?|trash(?:ed|ing)?|revoke(?:d|s)?|publish(?:ed|ing)?|relaunch(?:ed|ing)?|purge(?:d|s)?|wip(?:e|ed|es|ing)|overwrite(?:s|n)?|blacklist(?:ed|ing)?|reveal(?:ed|ing|s)?|reset(?:ting)?|uninstall(?:ed|ing)?|confirm(?:ed|ing)?|approve(?:d|s)?)\b/iu;
 /**
  * Simplified Chinese high-risk verbs blocked at runtime when a control lacks an
  * explicit `data-voice-risk` marker (Unicode escapes keep the repository
@@ -191,12 +192,22 @@ const zhHighRiskName =
 /** Leaving Voice Mode itself is never confirmed. */
 const leavesVoiceMode = /^(?:exit|leave|end|close) voice(?: mode)?$/iu;
 /**
- * Pure read-only search, filter, or view resets are not high-risk actions,
- * including scoped filter chips such as "Clear country filter (JP)" and its
- * Simplified Chinese counterpart.
+ * Sensitive nouns or compound-clause connectors that must NEVER be exempted by
+ * `safeReadOnlyName` (both English and Simplified Chinese Unicode escapes).
+ */
+const unsafeReadOnlyToken =
+  /\b(?:and|or|then|passwords?|secrets?|tokens?|keys?|credentials?|data|records?|accounts?|rules?|files?|history|caches?|sessions?|backups?|snapshots?|permissions?|vaults?|mnemonics?|cookies?|logs?|storage)\b|\u5BC6\u7801|\u5BC6\u94A5|\u4EE4\u724C|\u6570\u636E|\u8BB0\u5F55|\u8D26\u6237|\u8D26\u53F7|\u89C4\u5219|\u6587\u4EF6|\u5386\u53F2|\u5168\u90E8|\u7F13\u5B58|\u4F1A\u8BDD|\u6743\u9650|\u5907\u4EFD|\u5FEB\u7167|\u51ED\u8BC1|\u8BC1\u4E66|\u52A9\u8BB0\u8BCD|\u5E76|\u548C|\u53CA|\u4E0E|\u4E14/iu;
+/**
+ * Pure read-only search, filter, or view resets are not high-risk actions.
+ * Uses strictly enumerated harmless UI scope nouns (no wildcards) so compound
+ * or sensitive labels cannot bypass high-risk blocking.
  */
 const safeReadOnlyName =
-  /^(?:clear (?:search|query|(?:[a-z0-9-]+ )?filters?(?: \([^)]{1,24}\))?)|reset (?:filters?|zoom|view)|\u6E05\u9664.{0,24}(?:\u641C\u7D22|\u7B5B\u9009|\u8FC7\u6EE4)|\u91CD\u7F6E(?:\u7B5B\u9009|\u8FC7\u6EE4|\u7F29\u653E|\u89C6\u56FE))$/iu;
+  /^(?:clear (?:search|query|filters?|(?:all|active|agent|audit|category|channel|computer|country|daily report|date|domain|event|folder|goal|group|kind|language|list|member|model|note|page|period|pinned message|priority|region|room|scope|severity|shortcuts|source|stage|status|tab|tag|time|title|topic|transcript|trigger|type|view|weekly report) (?:search|filters?)(?: \([a-z0-9 _-]{1,20}\))?)|reset (?:(?:all |active )?filters?|zoom|view)|(?:\u6E05\u9664|\u6E05\u7A7A)(?:(?:\u6240\u6709|\u5F53\u524D|\u56FD\u5BB6|\u5730\u533A|\u8BED\u8A00|\u7C7B\u578B|\u72B6\u6001|\u6807\u7B7E|\u5206\u7C7B|\u7C7B\u522B|\u65F6\u95F4|\u65E5\u671F|\u8303\u56F4|\u5BA1\u8BA1|\u623F\u95F4|\u9891\u9053|\u52A9\u624B|\u6210\u5458|\u6765\u6E90|\u7EA7\u522B|\u89E6\u53D1|\u9636\u6BB5|\u6A21\u578B|\u5206\u7EC4|\u9875\u9762|\u76EE\u6807|\u6807\u9898|\u76EE\u5F55|\u7B14\u8BB0|\u5FEB\u6377\u952E|\u8F6C\u5199|\u7535\u8111|\u65E5\u62A5|\u5468\u62A5)?(?:\u641C\u7D22|\u7B5B\u9009|\u8FC7\u6EE4)|[\u4E00-\u9FFF]{1,12}(?:\uFF08|\()[A-Z]{2,3}(?:\uFF09|\))(?:\u7B5B\u9009|\u8FC7\u6EE4))|\u91CD\u7F6E(?:(?:\u6240\u6709|\u5F53\u524D)?(?:\u7B5B\u9009|\u8FC7\u6EE4)|\u7F29\u653E|\u89C6\u56FE))$/iu;
+
+function isSafeReadOnlyName(trimmed: string) {
+  return !unsafeReadOnlyToken.test(trimmed) && safeReadOnlyName.test(trimmed);
+}
 
 function markedRisk(element: HTMLElement | undefined): VoiceRisk | undefined {
   const risk = element?.dataset.voiceRisk;
@@ -214,7 +225,7 @@ export function voiceRiskyTarget(
 ) {
   if (markedRisk(element)) return true;
   const trimmed = name.trim();
-  if (leavesVoiceMode.test(trimmed) || safeReadOnlyName.test(trimmed))
+  if (leavesVoiceMode.test(trimmed) || isSafeReadOnlyName(trimmed))
     return false;
   return (
     riskyName.test(name) ||
@@ -238,7 +249,7 @@ function destructive(element: HTMLElement, name: string) {
   const risk = markedRisk(element);
   if (risk) return risk === "never";
   const trimmed = name.trim();
-  if (leavesVoiceMode.test(trimmed) || safeReadOnlyName.test(trimmed))
+  if (leavesVoiceMode.test(trimmed) || isSafeReadOnlyName(trimmed))
     return false;
   return (
     destructiveName.test(name) ||

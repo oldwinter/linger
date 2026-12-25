@@ -1034,7 +1034,6 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                 {edition && (edition.hidden_count ?? 0) > 0 ? (
                   <button
                     className="rounded-md border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    data-voice-close={includeHidden || undefined}
                     onClick={() => setIncludeHidden((v) => !v)}
                     type="button"
                   >

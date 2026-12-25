@@ -113,6 +113,7 @@ export function ActionHomeCard({
       id: `ignore:${item.id}`,
       label: t(m.ignoreOnce),
       onSelect: () => onIgnoreOnce(item),
+      voiceRisk: "never" as const,
     },
     ...(item.can_mute && item.mute_key
       ? [
@@ -177,6 +178,7 @@ export function ActionHomeCard({
               aria-label={t(m.ignoreOnce)}
               className="inline-flex h-6 items-center rounded-md px-1.5 text-[11px] font-medium text-muted-foreground opacity-80 transition-colors hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-sm:hidden"
               data-testid={`action-home-ignore-${item.id}`}
+              data-voice-risk="never"
               disabled={busy}
               onClick={() => onIgnoreOnce(item)}
               type="button"

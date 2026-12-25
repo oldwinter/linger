@@ -292,6 +292,7 @@ function CoachCardRow({
               : t(ux.pinCardAria, { title: card.title })
           }
           aria-pressed={card.pinned}
+          data-voice-risk="never"
           disabled={disabled}
           onClick={() => {
             void onTogglePin(card.id, !card.pinned);

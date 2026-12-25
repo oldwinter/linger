@@ -1869,6 +1869,7 @@ function GoalInspectorPanel({
                       <button
                         aria-label={t(m.goalUnlinkWorkItem)}
                         className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                        data-voice-risk="never"
                         disabled={isMutating}
                         onClick={() =>
                           void onUpdate({ unlink_work_item_id: wi.id })
@@ -1902,6 +1903,7 @@ function GoalInspectorPanel({
                     <button
                       aria-label={t(m.goalUnlinkWorkItem)}
                       className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      data-voice-risk="never"
                       disabled={isMutating}
                       onClick={() =>
                         void onUpdate({ unlink_work_item_id: wiId })
@@ -1923,6 +1925,7 @@ function GoalInspectorPanel({
 
           <Button
             className="rounded-lg"
+            data-voice-risk="never"
             disabled={isDeleting}
             loading={isSpawning}
             onClick={() =>

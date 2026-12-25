@@ -523,6 +523,7 @@ export function VaultRecoveryPage({
               {t(m.downloadZip)}
             </Button>
             <Button
+              data-voice-risk="never"
               loading={syncMutation.isPending}
               onClick={() => void handleSyncNow()}
               size="compact"
@@ -635,6 +636,7 @@ export function VaultRecoveryPage({
         >
           <p className="font-medium text-app-ink">{t(m.undoRollbackBanner)}</p>
           <Button
+            data-voice-risk="never"
             loading={restoreMutation.isPending}
             onClick={() =>
               void handleRestoreSnapshot(undoRollbackSafetyId, true)
@@ -773,6 +775,7 @@ export function VaultRecoveryPage({
                 {t(m.cancel)}
               </Button>
               <Button
+                data-voice-risk="never"
                 form="vault-recovery-create-backup-form"
                 loading={createSnapshotMutation.isPending}
                 tone="primary"

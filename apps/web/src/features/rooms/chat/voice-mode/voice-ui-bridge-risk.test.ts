@@ -114,6 +114,9 @@ describe("voice-ui-bridge EN + ZH high-risk fallback heuristics", () => {
     "Confirm action",
     "Archive room",
     "Uninstall pack",
+    "Restore backup",
+    "Revert changes",
+    "Restart engine",
   ];
 
   it("blocks unannotated English high-risk controls from auto-click and requires confirmation", () => {
@@ -123,6 +126,30 @@ describe("voice-ui-bridge EN + ZH high-risk fallback heuristics", () => {
       highRiskEnglishLabels.length,
     );
     for (const label of highRiskEnglishLabels) {
+      expect(voiceRiskyTarget(undefined, label), label).toBe(true);
+    }
+  });
+
+  it("blocks adversarial compound and sensitive clear/reset labels from bypassing safeReadOnlyName", () => {
+    const adversarialBypassLabels = [
+      // Chinese: Clear passwords and search, Clear keys and filter, Empty tokens and filter, Empty account and filter, Clear all data and search
+      "\u6E05\u9664\u5BC6\u7801\u5E76\u641C\u7D22",
+      "\u6E05\u9664\u5BC6\u94A5\u5E76\u7B5B\u9009",
+      "\u6E05\u7A7A\u4EE4\u724C\u5E76\u8FC7\u6EE4",
+      "\u6E05\u7A7A\u8D26\u6237\u5E76\u8FC7\u6EE4",
+      "\u6E05\u9664\u5168\u90E8\u6570\u636E\u5E76\u641C\u7D22",
+      "Clear passwords and search",
+      "Clear token search",
+      "Clear API key filter",
+      "Reset all data and filters",
+      "Clear sessions and filters",
+    ];
+    mountButtons(adversarialBypassLabels);
+    expect(collectVoiceElements()).toEqual([]);
+    expect(collectVoiceElements(120, { riskyTargets: true })).toHaveLength(
+      adversarialBypassLabels.length,
+    );
+    for (const label of adversarialBypassLabels) {
       expect(voiceRiskyTarget(undefined, label), label).toBe(true);
     }
   });
@@ -188,17 +215,26 @@ describe("voice-ui-bridge EN + ZH high-risk fallback heuristics", () => {
       "Clear search",
       "Clear filters",
       "Clear country filter (JP)",
+      "Clear audit filter",
+      "Clear room search",
+      "Reset all filters",
       "Reset zoom",
       "Exit Voice Mode",
       "Copy link",
       "Expand details",
-      // Chinese: Close, Cancel, Search, Settings, Clear search, Clear filters, Clear country filter
+      // Chinese: Close, Cancel, Search, Settings, Empty search/filter, Clear search/filter, Reset filters, Reset all filters, Clear country filter
       "\u5173\u95ED",
       "\u53D6\u6D88",
       "\u641C\u7D22",
       "\u8BBE\u7F6E",
+      "\u6E05\u7A7A\u641C\u7D22",
+      "\u6E05\u7A7A\u7B5B\u9009",
+      "\u6E05\u7A7A\u8FC7\u6EE4",
       "\u6E05\u9664\u641C\u7D22",
       "\u6E05\u9664\u7B5B\u9009",
+      "\u6E05\u9664\u8FC7\u6EE4",
+      "\u91CD\u7F6E\u7B5B\u9009",
+      "\u91CD\u7F6E\u6240\u6709\u7B5B\u9009",
       "\u6E05\u9664\u65E5\u672C\uFF08JP\uFF09\u7B5B\u9009",
     ];
     mountButtons(safeLabels);

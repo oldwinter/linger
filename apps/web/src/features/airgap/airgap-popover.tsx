@@ -201,6 +201,7 @@ export default function AirgapPopover({
         </span>
         <Button
           data-testid="airgap-popover-toggle"
+          data-voice-risk="never"
           disabled={airgap.busy || disableLockedByOrg}
           onClick={() => void airgap.toggle("topbar")}
           size="compact"

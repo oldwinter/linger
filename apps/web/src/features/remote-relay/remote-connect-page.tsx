@@ -686,6 +686,7 @@ export function RemoteConnectPage({
 
             {activeClient ? (
               <Button
+                data-voice-risk="never"
                 onClick={() => wipeAndResetSession(true)}
                 size="compact"
                 tone="danger"
@@ -875,6 +876,7 @@ export function RemoteConnectPage({
 
                 <Button
                   className="w-full"
+                  data-voice-risk="never"
                   disabled={!pairUriInput.trim()}
                   loading={phase === "connecting"}
                   onClick={() => void handleConnect()}
@@ -936,6 +938,7 @@ export function RemoteConnectPage({
               <div className="mt-6">
                 <Button
                   className="w-full"
+                  data-voice-risk="never"
                   onClick={() => wipeAndResetSession(true)}
                   tone="secondary"
                 >
@@ -1140,7 +1143,7 @@ export function RemoteConnectPage({
                               {isPending ? (
                                 <div className="flex shrink-0 items-center gap-2">
                                   <Button
-                                    data-voice-risk="confirm"
+                                    data-voice-risk="never"
                                     disabled={Boolean(submittingDecisionId)}
                                     loading={
                                       isBusy && submittingAction === "approve"
@@ -1165,7 +1168,7 @@ export function RemoteConnectPage({
                                     </span>
                                   </Button>
                                   <Button
-                                    data-voice-risk="confirm"
+                                    data-voice-risk="never"
                                     disabled={Boolean(submittingDecisionId)}
                                     loading={
                                       isBusy && submittingAction === "deny"
@@ -1338,7 +1341,7 @@ export function RemoteConnectPage({
                                 {isCardPending ? (
                                   <div className="mt-2.5 flex items-center gap-2">
                                     <Button
-                                      data-voice-risk="confirm"
+                                      data-voice-risk="never"
                                       disabled={Boolean(submittingDecisionId)}
                                       loading={
                                         Boolean(isCardBusy) &&
@@ -1359,7 +1362,7 @@ export function RemoteConnectPage({
                                       {t(m.approveButton)}
                                     </Button>
                                     <Button
-                                      data-voice-risk="confirm"
+                                      data-voice-risk="never"
                                       disabled={Boolean(submittingDecisionId)}
                                       loading={
                                         Boolean(isCardBusy) &&

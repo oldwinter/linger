@@ -544,6 +544,7 @@ function RecoveryTimelinePanelContent({
                     <Icon icon={Delete02Icon} size={14} />
                   </Button>
                   <Button
+                    data-voice-risk="never"
                     loading={restorePending}
                     onClick={() =>
                       setRestoreConfirm({
@@ -646,6 +647,7 @@ function RecoveryTimelinePanelContent({
                 {t(m.cancel)}
               </Button>
               <Button
+                data-voice-risk="never"
                 loading={restorePending}
                 onClick={() => {
                   const target = restoreConfirmId;

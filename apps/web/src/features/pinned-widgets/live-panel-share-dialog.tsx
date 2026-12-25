@@ -282,6 +282,7 @@ function LivePanelShareDialogContent({
             {t(commonMessages.close)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={busy !== null}
             onClick={() => void handlePublish(true)}
             size="compact"
@@ -292,6 +293,7 @@ function LivePanelShareDialogContent({
           </Button>
           <Button
             data-testid="live-panel-share-submit"
+            data-voice-risk="never"
             disabled={busy !== null}
             onClick={() => void handlePublish(false)}
             size="compact"
@@ -522,7 +524,7 @@ function LivePanelShareDialogContent({
                     </p>
                   </div>
                   <Button
-                    data-voice-risk="confirm"
+                    data-voice-risk="never"
                     disabled={revokingId === share.id}
                     onClick={() => void handleRevoke(share.id)}
                     size="compact"

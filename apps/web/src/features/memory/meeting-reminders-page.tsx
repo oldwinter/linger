@@ -276,7 +276,7 @@ function MeetingRemindersPageContent({
             </p>
           ) : null}
           {roomId && remaining.length > 0 ? (
-            <Button disabled={pending} type="submit">
+            <Button data-voice-risk="never" disabled={pending} type="submit">
               {pending ? t(m.creatingReminders) : t(m.createReminders)}
             </Button>
           ) : null}

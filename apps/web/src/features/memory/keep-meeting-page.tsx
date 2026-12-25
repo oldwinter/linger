@@ -150,6 +150,7 @@ export function KeepMeetingPage() {
             </label>
             <Button
               className="mt-4"
+              data-voice-risk="never"
               disabled={!title.trim() || keep.isPending}
               tone="primary"
               type="submit"

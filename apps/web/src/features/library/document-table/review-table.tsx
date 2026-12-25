@@ -99,7 +99,6 @@ export function ReviewTable({
                             column: column + 1,
                             state,
                           })}
-                          data-voice-risk="never"
                           disabled={batch.active !== undefined}
                           className="flex w-full flex-col items-start gap-1 p-3 sm:min-h-20 text-left hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
                           onClick={() => setEditing({ index, column })}

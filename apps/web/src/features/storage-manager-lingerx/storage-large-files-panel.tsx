@@ -289,6 +289,7 @@ export function StorageLargeFilesPanel({
               </span>
               <Button
                 data-testid="storage-batch-trash-button"
+                data-voice-risk="never"
                 disabled={busy}
                 loading={busy}
                 onClick={requestBatchTrash}
@@ -489,6 +490,7 @@ export function StorageLargeFilesPanel({
               </Button>
               <Button
                 data-testid="storage-non-owner-trash-confirm"
+                data-voice-risk="never"
                 disabled={busy || confirmDrifted}
                 onClick={() => {
                   if (confirmDrifted) return;

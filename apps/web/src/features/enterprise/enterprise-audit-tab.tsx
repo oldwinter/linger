@@ -584,7 +584,7 @@ export function EnterpriseAuditTab({
                   <SelectItem value="allowlisted">
                     {t(m.auditBoundaryAllowlisted)}
                   </SelectItem>
-                  <SelectItem data-voice-risk="confirm" value="internet">
+                  <SelectItem value="internet">
                     {t(m.auditBoundaryInternet)}
                   </SelectItem>
                 </Select>

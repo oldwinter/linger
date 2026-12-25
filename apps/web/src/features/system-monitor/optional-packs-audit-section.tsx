@@ -457,7 +457,7 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
             <Button
               size="compact"
               tone="secondary"
-              data-voice-risk="never"
+              data-voice-close=""
               onClick={() => setPreviewPlan(null)}
             >
               {t(m.packCancelAction)}
