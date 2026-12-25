@@ -71,7 +71,7 @@ var (
 		regexp.MustCompile(`(?i)(?:id_rsa|id_ed25519|credentials\.json|service[-_]?account.*\.json)`),
 	}
 
-	executingShellRe = regexp.MustCompile(`(?i)\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b`)
+	executingShellRe = regexp.MustCompile(`(?i)(?:\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|worktree\s+remove|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b|\bgit\b[^\n;|&]*\s(?:--(?:git-dir|work-tree|config-env|exec-path|namespace|super-prefix)(?:=|\b)|--bare\b|branch\b[^\n;|&]*\s(?:-[dDfFmMcC]\b|--(?:delete|force|move|copy)\b))|\bgit(?:\s+--?[a-z0-9-]+(?:=[^\s;&|]+)?)*\s+-[cC](?:\b|[^\s;&|])|\bGIT_(?:DIR|WORK_TREE|CONFIG(?:_PARAMETERS|_GLOBAL|_SYSTEM|_NOSYSTEM|_COUNT)?|EXEC_PATH|SSH(?:_COMMAND)?|NAMESPACE|SUPER_PREFIX|INDEX_FILE|COMMON_DIR)=)`)
 	// Match command-specific execution and configuration options within a
 	// single shell step. These require review even without a known boundary.
 	dispatchShellRe = regexp.MustCompile(`(?i)\b(?:` +
@@ -85,7 +85,7 @@ var (
 	connectedCLIRe          = regexp.MustCompile(teamhubCLI + `(?:apps|mail|connected-apps?|connectors?)\b`)
 	connectedSlugRe         = regexp.MustCompile(`(?i)(?:^|\s)--(?:tool[-_]?slug|slug|action)(?:=|\s+)([a-z0-9][a-z0-9_.:/-]*)`)
 	connectedDeleteRe       = regexp.MustCompile(teamhubCLI + `(?:gdrive|gmail|outlook)\b[^\n;|&]*\s(?:delete|remove|purge)\b`)
-	destructiveShellRe      = regexp.MustCompile(`(?i)(?:(?:^|[;&|(\n` + "`" + `])\s*(?:(?:then|do|else|sudo|env|command|xargs|nice|nohup|time|exec|git|(?:ba|da|z|k)?sh\s+-[a-z]*c)\b[^\n;|&]*\s+|find\b[^\n;|&]*\s-exec(?:dir)?\s+)?(?:[^\s;&|]+/)?rm\s+-[^\n]*[rf]|\b(?:rmdir|unlink|shred|git\s+push\b[^\n;|&]*\s(?:--force(?:-(?:with-lease|if-includes))?(?:=|\b)|-f\b)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b)`)
+	destructiveShellRe      = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git\s+push\b[^\n;|&]*\s(?:--force(?:-(?:with-lease|if-includes))?(?:=|\b)|-f\b)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
 	securityPolicyShellRe   = regexp.MustCompile(`(?i)\b(?:tccutil\b|osascript\b[^\n]*(?:system settings|system preferences|com\.apple\.(?:preference\.security|systempreferences))|chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|defaults\s+(?:write|delete)|launchctl\s+(?:load|unload|bootout|bootstrap)|spctl\b|csrutil\b|security\s+(?:find-(?:generic|internet)-password|add-trusted-cert|delete-certificate|unlock-keychain))`)
 	outboundSendShellRe     = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s)|teamhub\s+(?:[a-z0-9_-]+\s+){1,3}(?:send|post|reply|publish|broadcast|forward|dispatch|invite)\b)`)
 	paymentHintRe           = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|refund|transfer|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)(?:$|[^a-z0-9])`)
@@ -886,31 +886,26 @@ func isSafeGitPushDeleteRefTarget(raw string) bool {
 	return isSafeNonDefaultGitBranchArg(raw)
 }
 
-func isSafeWorktreeTargetArg(target string) bool {
-	if target == "" || target != strings.TrimSpace(target) || !utf8.ValidString(target) {
+// isSafeOrcaWorktreeName accepts only a single-segment logical worktree name
+// (no slashes, backslashes, path prefixes, traversal, or default branch names)
+// so symlinks or path arguments can never escape managed worktree cleanup.
+func isSafeOrcaWorktreeName(name string) bool {
+	if name == "" || len(name) > 128 || name != strings.TrimSpace(name) || !utf8.ValidString(name) {
 		return false
 	}
-	if strings.HasPrefix(target, "-") || strings.HasPrefix(target, "/") || strings.HasPrefix(target, "~") {
+	if strings.Contains(name, "..") {
 		return false
 	}
-	if strings.Contains(target, `\`) || strings.Contains(target, ":") || strings.Contains(target, "//") {
+	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") || strings.EqualFold(name, "HEAD") {
 		return false
 	}
-	if target == "." || target == "./" || strings.HasSuffix(target, "/") {
-		return false
-	}
-	for _, seg := range strings.Split(target, "/") {
-		segTrim := strings.TrimRight(strings.ToLower(seg), ". ")
-		if seg == "" || seg == "." || seg == ".." || segTrim == ".git" || segTrim == ".ssh" || segTrim == ".env" || strings.HasPrefix(segTrim, ".env.") {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
 			return false
 		}
-	}
-	for _, r := range target {
-		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) {
-			return false
-		}
-		switch r {
-		case '?', '*', '[', '\'', '"', '|', ';', '&', '<', '>', '$', '`', '(', ')', '{', '}':
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
 			return false
 		}
 	}
@@ -964,14 +959,6 @@ func isSafeGitPushDeleteBranchTokens(tokens []string) bool {
 	}
 }
 
-func isSafeGitWorktreeRemoveTokens(tokens []string) bool {
-	return len(tokens) == 4 &&
-		strings.EqualFold(tokens[0], "git") &&
-		strings.EqualFold(tokens[1], "worktree") &&
-		tokens[2] == "remove" &&
-		isSafeWorktreeTargetArg(tokens[3])
-}
-
 func isSafeOrcaWorktreeRmTokens(tokens []string) bool {
 	if len(tokens) < 4 || len(tokens) > 5 ||
 		!strings.EqualFold(tokens[0], "orca") ||
@@ -993,10 +980,16 @@ func isSafeOrcaWorktreeRmTokens(tokens []string) bool {
 			return false
 		}
 	}
-	if strings.EqualFold(target, "main") || strings.EqualFold(target, "master") {
+	return isSafeOrcaWorktreeName(target)
+}
+
+func isGitGlobalFlagWithValue(tok string) bool {
+	switch tok {
+	case "-c", "-C", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--super-prefix", "--config-env":
+		return true
+	default:
 		return false
 	}
-	return isSafeWorktreeTargetArg(target)
 }
 
 func hasGitBranchDashD(command string) bool {
@@ -1008,7 +1001,7 @@ func hasGitBranchDashD(command string) bool {
 		branchIdx := -1
 		for j := i + 1; j < len(tokens); j++ {
 			tok := tokens[j]
-			if tok == "-c" || tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--exec-path" {
+			if isGitGlobalFlagWithValue(tok) {
 				j++
 				continue
 			}
@@ -1037,10 +1030,10 @@ func hasGitBranchDashD(command string) bool {
 }
 
 // classifyStructuredGitOrWorktreeShell handles single-command non-default git
-// branch deletions and worktree removals with strict literal validation so
-// routine cleanup lands in rememberable medium-risk categories while protected
-// branches, force flags, gh pr merge, and compound commands stay high or
-// irreversible.
+// branch deletions and single-command Orca worktree removals with strict
+// literal validation so routine cleanup lands in rememberable medium-risk
+// categories while protected branches, git worktree remove, global git flags,
+// force flags, gh pr merge, and compound commands stay high or irreversible.
 func classifyStructuredGitOrWorktreeShell(cmd, unquoted, domain string) (ActionClassification, bool) {
 	hasMeta := strings.ContainsAny(cmd, "|;&<>`$\n\r(){}\\'\"*?[")
 	if !hasMeta {
@@ -1097,28 +1090,6 @@ func classifyStructuredGitOrWorktreeShell(cmd, unquoted, domain string) (ActionC
 					DefaultDecision: DecisionAsk,
 				}, true
 			}
-			if exe == "git" && sub == "worktree" && len(tokens) >= 3 && tokens[2] == "remove" {
-				if isSafeGitWorktreeRemoveTokens(tokens) {
-					return ActionClassification{
-						Surface:         "shell",
-						ActionCategory:  "shell.cmd.git.worktree_remove",
-						RiskTier:        RiskMedium,
-						TargetDomain:    domain,
-						ReasonCode:      "git_worktree_remove_review",
-						Rationale:       "Removing a workspace git worktree requires review and can be remembered.",
-						DefaultDecision: DecisionAsk,
-					}, true
-				}
-				return ActionClassification{
-					Surface:         "shell",
-					ActionCategory:  "shell.worktree_force_remove",
-					RiskTier:        RiskHigh,
-					TargetDomain:    domain,
-					ReasonCode:      "worktree_remove_high_risk",
-					Rationale:       "Forceful or outside-workspace git worktree removal requires explicit confirmation.",
-					DefaultDecision: DecisionAsk,
-				}, true
-			}
 			if exe == "orca" && sub == "worktree" && len(tokens) >= 3 && tokens[2] == "rm" {
 				if isSafeOrcaWorktreeRmTokens(tokens) {
 					return ActionClassification{
@@ -1133,11 +1104,11 @@ func classifyStructuredGitOrWorktreeShell(cmd, unquoted, domain string) (ActionC
 				}
 				return ActionClassification{
 					Surface:         "shell",
-					ActionCategory:  "shell.worktree_force_remove",
+					ActionCategory:  "shell.code_execution",
 					RiskTier:        RiskHigh,
 					TargetDomain:    domain,
 					ReasonCode:      "worktree_remove_high_risk",
-					Rationale:       "Forceful or protected Orca worktree removal requires explicit confirmation.",
+					Rationale:       "Forceful, path-based, or protected Orca worktree removal requires explicit confirmation.",
 					DefaultDecision: DecisionAsk,
 				}, true
 			}

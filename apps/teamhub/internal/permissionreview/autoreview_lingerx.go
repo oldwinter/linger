@@ -166,9 +166,6 @@ func classifyServerShellAction(action Action) (category, riskTier, boundary stri
 	if exe == "git" && sub == "push" && isSafeGitPushDeleteBranchTokens(tokens) {
 		return "shell.cmd.git.push_delete_branch", "medium", ""
 	}
-	if exe == "git" && sub == "worktree" && isSafeGitWorktreeRemoveTokens(tokens) {
-		return "shell.cmd.git.worktree_remove", "medium", ""
-	}
 	if exe == "orca" && isSafeOrcaWorktreeRmTokens(tokens) {
 		return "shell.cmd.orca.worktree_rm", "medium", ""
 	}
@@ -263,7 +260,7 @@ func isDangerousShellFlag(exe, flagPart string) bool {
 		"overrideini", "confcutdir", "rootdir", "basetemp", "junitxml", "logfile",
 		"pyargs", "doctestmodules", "importmode",
 		"manifestpath", "targetdir",
-		"execpath", "gitdir", "worktree", "extdiff", "textconv", "output", "uploadpack", "receivepack",
+		"execpath", "gitdir", "worktree", "namespace", "superprefix", "bare", "extdiff", "textconv", "output", "uploadpack", "receivepack",
 		"ldflags", "gcflags", "asmflags", "gccgoflags", "pkgdir",
 		"modfile", "workfile", "buildmode", "compiler",
 		"shell", "before", "oldfile", "whatif", "ignorescripts", "noignorescripts":
@@ -607,36 +604,30 @@ func isSafeGitPushDeleteBranchTokens(tokens []string) bool {
 	}
 }
 
-func isSafeWorktreeTargetArg(target string) bool {
-	if target == "" || target != strings.TrimSpace(target) || !utf8.ValidString(target) {
+// isSafeOrcaWorktreeName accepts only a single-segment logical worktree name
+// (no slashes, backslashes, path prefixes, traversal, or default branch names)
+// so symlinks or path arguments can never escape the managed worktree scope.
+func isSafeOrcaWorktreeName(name string) bool {
+	if name == "" || len(name) > 128 || name != strings.TrimSpace(name) || !utf8.ValidString(name) {
 		return false
 	}
-	if strings.HasPrefix(target, "-") || strings.HasPrefix(target, "/") || strings.HasPrefix(target, "~") {
+	if strings.Contains(name, "..") {
 		return false
 	}
-	if strings.Contains(target, `\`) || strings.Contains(target, ":") || strings.Contains(target, "//") || hasPathTraversal(target) {
+	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") || strings.EqualFold(name, "HEAD") {
 		return false
 	}
-	if target == "." || target == "./" || strings.HasSuffix(target, "/") {
-		return false
-	}
-	for _, r := range target {
-		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
 			return false
 		}
-		switch r {
-		case '?', '*', '[', '\'', '"', '|', ';', '&', '<', '>', '$', '`', '(', ')', '{', '}':
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
 			return false
 		}
 	}
-	return !isSensitiveOrEscapingFilePath(target, "")
-}
-
-func isSafeGitWorktreeRemoveTokens(tokens []string) bool {
-	if len(tokens) != 4 || !strings.EqualFold(tokens[0], "git") || !strings.EqualFold(tokens[1], "worktree") || tokens[2] != "remove" {
-		return false
-	}
-	return isSafeWorktreeTargetArg(tokens[3])
+	return true
 }
 
 func isSafeOrcaWorktreeRmTokens(tokens []string) bool {
@@ -660,10 +651,16 @@ func isSafeOrcaWorktreeRmTokens(tokens []string) bool {
 			return false
 		}
 	}
-	if strings.EqualFold(target, "main") || strings.EqualFold(target, "master") {
+	return isSafeOrcaWorktreeName(target)
+}
+
+func isGitGlobalFlagWithValue(tok string) bool {
+	switch tok {
+	case "-c", "-C", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--super-prefix", "--config-env":
+		return true
+	default:
 		return false
 	}
-	return isSafeWorktreeTargetArg(target)
 }
 
 func hasGitBranchForceDeleteFlag(lowerText, rawCommand string) bool {
@@ -678,7 +675,7 @@ func hasGitBranchForceDeleteFlag(lowerText, rawCommand string) bool {
 		branchIdx := -1
 		for j := i + 1; j < len(tokens); j++ {
 			tok := tokens[j]
-			if tok == "-c" || tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--exec-path" {
+			if isGitGlobalFlagWithValue(tok) {
 				j++
 				continue
 			}
@@ -739,7 +736,7 @@ func hasGitPushForceFlag(rawCommand string) bool {
 		pushIdx := -1
 		for j := i + 1; j < len(tokens); j++ {
 			tok := tokens[j]
-			if tok == "-c" || tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--exec-path" {
+			if isGitGlobalFlagWithValue(tok) {
 				j++
 				continue
 			}
