@@ -548,15 +548,24 @@ describe("CompanionGateway end-to-end", () => {
     const { token: newToken } = JSON.parse(rotated.body) as { token: string };
     expect(newToken).not.toBe(paired.token);
 
-    // During the bounded grace window, in-flight read requests with the old
-    // token succeed while lifecycle mutations require the new active token.
+    // Companion control-plane endpoints (/status, /token/rotate, /unpair)
+    // immediately reject the rotated-out token with 401 while proxied /v0/*
+    // data-plane requests remain accepted during the bounded grace window.
     const oldStatusDuringGrace = await requestRaw({
       tls: false,
       port: h2.port,
       path: "/companion/v1/status",
       headers: { authorization: `Bearer ${paired.token}` },
     });
-    expect(oldStatusDuringGrace.status).toBe(200);
+    expect(oldStatusDuringGrace.status).toBe(401);
+
+    const oldMeDuringGrace = await requestRaw({
+      tls: false,
+      port: h2.port,
+      path: "/v0/me",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(oldMeDuringGrace.status).toBe(200);
 
     const oldRotateDuringGrace = await requestRaw({
       tls: false,
@@ -576,15 +585,15 @@ describe("CompanionGateway end-to-end", () => {
     });
     expect(oldUnpairDuringGrace.status).toBe(401);
 
-    // After the grace TTL expires, the old token is rejected with 401.
+    // After the grace TTL expires, even proxied /v0/* requests reject the old token with 401.
     clock += TOKEN_ROTATION_GRACE_MS;
-    const oldStatusAfterGrace = await requestRaw({
+    const oldMeAfterGrace = await requestRaw({
       tls: false,
       port: h2.port,
-      path: "/companion/v1/status",
+      path: "/v0/me",
       headers: { authorization: `Bearer ${paired.token}` },
     });
-    expect(oldStatusAfterGrace.status).toBe(401);
+    expect(oldMeAfterGrace.status).toBe(401);
 
     // Unpair revokes the device cleanly.
     const unpair = await requestRaw({
@@ -2643,7 +2652,7 @@ describe("CompanionGateway end-to-end", () => {
     try {
       for (let i = 0; i < iterations; i += 1) {
         const oldToken = currentToken;
-        const [rotRes, sseRes, meRes, statusRes] = await Promise.all([
+        const [rotRes, sseRes, meRes, tenantsRes] = await Promise.all([
           requestRaw({
             tls: false,
             port: h.port,
@@ -2661,7 +2670,7 @@ describe("CompanionGateway end-to-end", () => {
           requestRaw({
             tls: false,
             port: h.port,
-            path: "/companion/v1/status",
+            path: "/v0/tenants",
             headers: { authorization: `Bearer ${oldToken}` },
           }),
         ]);
@@ -2676,13 +2685,13 @@ describe("CompanionGateway end-to-end", () => {
         if (
           sseRes.status === 401 ||
           meRes.status === 401 ||
-          statusRes.status === 401
+          tenantsRes.status === 401
         ) {
           spurious401Count += 1;
         }
         expect(sseRes.status).toBe(200);
         expect(meRes.status).toBe(200);
-        expect(statusRes.status).toBe(200);
+        expect(tenantsRes.status).toBe(200);
 
         // Smooth transition: new token works immediately, and an out-of-order
         // racing old-token request arriving right after still succeeds inside grace.
@@ -2778,7 +2787,28 @@ describe("CompanionGateway end-to-end", () => {
     const tokenA1 = devA.token;
     const tokenA2 = (JSON.parse(rot1.body) as { token: string }).token;
 
-    // Negative control 1: grace token cannot perform lifecycle mutations (rotate, unpair, revoke).
+    // Negative control 1: grace token is rejected on Companion control-plane
+    // endpoints (/status, /health, /devices, /token/rotate, /unpair, /revoke).
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          path: "/companion/v1/status",
+          headers: { authorization: `Bearer ${tokenA1}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          path: "/companion/v1/health",
+          headers: { authorization: `Bearer ${tokenA1}` },
+        })
+      ).status,
+    ).toBe(401);
     expect(
       (
         await requestRaw({
@@ -2886,7 +2916,7 @@ describe("CompanionGateway end-to-end", () => {
         await requestRaw({
           tls: false,
           port: h.port,
-          path: "/companion/v1/status",
+          path: "/v0/me",
           headers: { authorization: `Bearer ${tokenA3}` },
         })
       ).status,
