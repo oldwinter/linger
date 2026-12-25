@@ -1907,4 +1907,250 @@ describe("14-day retired-line anti-resurrection guard", () => {
       "merge_drop",
     ]);
   });
+
+  it("preserves protected duplicates and whitespace variants in Stage-0, rejects >500 retire/demote batches atomically, blocks prompt-tag variants, preserves indented keep echoes, prevents truncated journal collisions, and keeps Dream prompt <= 2,700 B with undated-constraint guidance (R2 P1-1, P1-2, P2-1, P2-3, P2-5, P2-6)", () => {
+    // R2 P1-1: Stage-0 must never dedupe or alter protected permanent rules (full-width,
+    // indented duplicates, or inline code double-space variants).
+    const stage0ProtectedDoc = [
+      "## Standing Rules",
+      "",
+      "- [pinned] Keep \uff21.txt untouched.",
+      "- [pinned] Keep \uff21.txt untouched.",
+      "  - [pinned] Keep \uff21.txt untouched.",
+      "- [pinned] Preserve `\u03b1  \u03b2` literally.",
+      "- [pinned] Preserve `\u03b1 \u03b2` literally.",
+      "",
+    ].join("\n");
+    const stage0Res = salvageEphemeralStatusLines(stage0ProtectedDoc, {
+      nowMs: NOW,
+    });
+    expect(stage0Res.dedupedCount).toBe(0);
+    expect(stage0Res.salvaged).toHaveLength(0);
+    expect(stage0Res.cleanedMemory).toBe(stage0ProtectedDoc);
+    expect(
+      verifyProtectedRulesPreserved(
+        stage0ProtectedDoc,
+        stage0Res.cleanedMemory,
+      ),
+    ).toBe(true);
+
+    // R2 P1-2: > 500 retired/demoted ops (e.g. 1,001 demotes) must fail closed atomically
+    // instead of deleting source lines while truncating journals or retired entries.
+    const hugeDemoteLines = [
+      "## Logs",
+      "",
+      ...Array.from({ length: 1_005 }, (_, i) => `- 2026-12-01 log entry ${i}`),
+      "",
+    ].join("\n");
+    const hugeAnn = annotateMemoryLines(hugeDemoteLines);
+    const demote1001Ops = hugeAnn.lines.slice(0, 1_001).map((line) => ({
+      op: "demote",
+      keep: null,
+      drop: null,
+      merged_text: null,
+      target: line.ref,
+      reason: null,
+      month_key: "2026-12",
+    }));
+    for (const mode of ["throw", "skip"] as const) {
+      expect(() =>
+        applyMemoryLineOps(hugeDemoteLines, demote1001Ops, {
+          expectedMemorySha256: hugeAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+          onProtectedViolation: mode,
+        }),
+      ).toThrow(/exceeding the per-pass/iu);
+    }
+
+    // R2 P2-1: All 5 prompt-metadata prefix variants must be rejected in BOTH strict and skip modes.
+    const variantDoc = [
+      "## Rules",
+      "",
+      "- [permanent] Keep secrets safe.",
+      "",
+      "## Notes",
+      "",
+      "- Ordinary note 1.",
+      "- Ordinary note 2.",
+      "  - Indented ordinary child.",
+      "  - Duplicate indented ordinary child.",
+      "  - [pinned] Indented pinned child.",
+      "  - Duplicate ordinary child note to drop.",
+      "",
+    ].join("\n");
+    const varAnn = annotateMemoryLines(variantDoc, { markProtected: true });
+    const ord1 = varAnn.lines.find(
+      (l) => l.rawLine === "- Ordinary note 1.",
+    )!.ref;
+    const ord2 = varAnn.lines.find(
+      (l) => l.rawLine === "- Ordinary note 2.",
+    )!.ref;
+    const permRef = varAnn.lines.find((l) =>
+      l.rawLine.includes("Keep secrets safe"),
+    )!.ref;
+
+    const promptVariants = [
+      "[protected] note",
+      `- [${ord1}] [PROTECTED] note`,
+      `[${ord1.toUpperCase()}] note`,
+      "[PROTECTED]- note",
+      "[ PROTECTED ] note",
+    ];
+    for (const badMergedText of promptVariants) {
+      for (const mode of ["throw", "skip"] as const) {
+        expect(
+          () =>
+            applyMemoryLineOps(
+              variantDoc,
+              [
+                {
+                  op: "merge",
+                  keep: ord1,
+                  drop: [ord2],
+                  merged_text: badMergedText,
+                  target: null,
+                  reason: null,
+                  month_key: null,
+                },
+                {
+                  op: "retire",
+                  keep: null,
+                  drop: null,
+                  merged_text: null,
+                  target: permRef,
+                  reason: "stale",
+                  month_key: null,
+                },
+              ],
+              {
+                expectedMemorySha256: varAnn.memorySha256,
+                nowMs: NOW,
+                protectPermanentRules: true,
+                onProtectedViolation: mode,
+              },
+            ),
+          `variant ${badMergedText} in ${mode} mode`,
+        ).toThrow(/prompt annotation prefixes/iu);
+      }
+    }
+
+    // R2 P2-3: Echoing an indented keep verbatim as merged_text must preserve indentation
+    // on ordinary lines AND not trigger a false protected rewrite on indented [pinned] lines.
+    const indentedOrdKeep = varAnn.lines.find(
+      (l) => l.rawLine === "  - Indented ordinary child.",
+    )!.ref;
+    const indentedOrdDrop = varAnn.lines.find(
+      (l) => l.rawLine === "  - Duplicate indented ordinary child.",
+    )!.ref;
+    const indentedPinnedKeep = varAnn.lines.find(
+      (l) => l.rawLine === "  - [pinned] Indented pinned child.",
+    )!.ref;
+    const indentedOrdDrop2 = varAnn.lines.find(
+      (l) => l.rawLine === "  - Duplicate ordinary child note to drop.",
+    )!.ref;
+
+    const echoedOrdinary = applyMemoryLineOps(
+      variantDoc,
+      [
+        {
+          op: "merge",
+          keep: indentedOrdKeep,
+          drop: [indentedOrdDrop],
+          merged_text: "  - Indented ordinary child.",
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: varAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(echoedOrdinary.markdown.split("\n")).toContain(
+      "  - Indented ordinary child.",
+    );
+
+    const echoedPinned = applyMemoryLineOps(
+      variantDoc,
+      [
+        {
+          op: "merge",
+          keep: indentedPinnedKeep,
+          drop: [indentedOrdDrop2],
+          merged_text: "  - [pinned] Indented pinned child.",
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: varAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(echoedPinned.markdown.split("\n")).toContain(
+      "  - [pinned] Indented pinned child.",
+    );
+
+    // R2 P2-5: Two long multibyte+emoji lines with identical 1,100+ byte prefix and
+    // distinct tails (`first` vs `second`) must truncate to <= 1,000 B with distinct hashes.
+    const sharedPrefix = `${"\u4e2d".repeat(340)}\ud83d\ude80`.repeat(1);
+    const longFirst = `- 2026-12-24 ${sharedPrefix} first`;
+    const longSecond = `- 2026-12-24 ${sharedPrefix} second`;
+    const collisionDoc = `## Notes\n\n${longFirst}\n${longSecond}\n`;
+    const colAnn = annotateMemoryLines(collisionDoc);
+    const demotedBoth = applyMemoryLineOps(
+      collisionDoc,
+      [
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: colAnn.lines[0]!.ref,
+          reason: null,
+          month_key: "2026-12",
+        },
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: colAnn.lines[1]!.ref,
+          reason: null,
+          month_key: "2026-12",
+        },
+      ],
+      { expectedMemorySha256: colAnn.memorySha256, nowMs: NOW },
+    );
+    expect(demotedBoth.demotedJournals).toHaveLength(2);
+    const [j1, j2] = demotedBoth.demotedJournals;
+    expect(Buffer.byteLength(j1!.entryLine, "utf8")).toBeLessThanOrEqual(
+      MAX_SALVAGED_JOURNAL_ENTRY_BYTES,
+    );
+    expect(Buffer.byteLength(j2!.entryLine, "utf8")).toBeLessThanOrEqual(
+      MAX_SALVAGED_JOURNAL_ENTRY_BYTES,
+    );
+    expect(j1!.entryLine).not.toBe(j2!.entryLine);
+    expect(j1!.entryLine).toMatch(/\[#[0-9a-f]{8}\]$/u);
+    expect(j2!.entryLine).toMatch(/\[#[0-9a-f]{8}\]$/u);
+
+    // R2 P2-6: Dream prompt preserves explicit non-retirement of unmarked decisions,
+    // owner preferences, and undated constraints while staying <= 2,700 B total overhead.
+    const dreamPrompt = memoryDreamInstructions();
+    expect(dreamPrompt).toContain(
+      "NEVER retire unmarked explicit decisions, owner preferences, or undated constraints",
+    );
+    const dreamOverhead =
+      Buffer.byteLength(dreamPrompt, "utf8") +
+      Buffer.byteLength(
+        JSON.stringify(memoryOutputSchema("consolidate")),
+        "utf8",
+      );
+    expect(dreamOverhead).toBeLessThanOrEqual(2_700);
+  });
 });

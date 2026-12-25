@@ -560,4 +560,141 @@ describe("Agent memory anti-silent-delete guardrail", () => {
       { section: "Notes", line: "  * Indented child item." },
     ]);
   });
+
+  it("preserves internal spaces in guardrail comparison/authorization, handles explicit nested forget without mis-deleting top-level items, and avoids duplicating mixed bullets on valid demote (R2 P1-3, P1-4, P2-2)", () => {
+    // R2 P1-3: Double-space literal inside inline code must NOT collapse to single space.
+    const codeSpaceBaseline = [
+      "# Agent memory",
+      "",
+      "## Literals",
+      "",
+      "- Keep `\u03b1  \u03b2`.",
+      "- Keep `\u03b1 \u03b2`.",
+      "",
+    ].join("\n");
+    const singleOnly = applyMemoryEdits(codeSpaceBaseline, [
+      {
+        op: "replace",
+        heading: "Literals",
+        content: "- Keep `\u03b1 \u03b2`.",
+      },
+    ]);
+    const restoredDouble = reconcileSilentMemoryDeletions(
+      codeSpaceBaseline,
+      singleOnly,
+    );
+    expect(restoredDouble.restored).toBe(true);
+    expect(restoredDouble.restoredEntries).toEqual([
+      { section: "Literals", line: "- Keep `\u03b1  \u03b2`." },
+    ]);
+
+    // Authorizing deletion of ONLY the single-space line when both lines are omitted
+    // must restore the double-space line (not let double-space consume single-space auth).
+    const droppedBothLiterals = applyMemoryEdits(codeSpaceBaseline, [
+      { op: "replace", heading: "Literals", content: "- New note." },
+    ]);
+    const guardedLiteralAuth = reconcileSilentMemoryDeletions(
+      codeSpaceBaseline,
+      droppedBothLiterals,
+      {
+        authorizedExactSectionLines: [
+          { section: "Literals", line: "- Keep `\u03b1 \u03b2`." },
+        ],
+      },
+    );
+    expect(guardedLiteralAuth.restored).toBe(true);
+    expect(guardedLiteralAuth.restoredEntries).toEqual([
+      { section: "Literals", line: "- Keep `\u03b1  \u03b2`." },
+    ]);
+    expect(guardedLiteralAuth.markdown).toContain("- Keep `\u03b1  \u03b2`.");
+    expect(guardedLiteralAuth.markdown).not.toContain(
+      "- Keep `\u03b1 \u03b2`.",
+    );
+
+    // R2 P1-4: Explicit nested `forget` via sections.ts + guardrail and MemoryTurnGuard.
+    const nestedOnlyBaseline = [
+      "# Agent memory",
+      "",
+      "## Tasks",
+      "",
+      "  - Nested child task.",
+      "- Top-level task.",
+      "",
+    ].join("\n");
+    const forgetNestedEdits = [
+      { op: "forget", heading: "Tasks", content: "  - Nested child task." },
+    ];
+    const afterNestedForget = applyMemoryEdits(
+      nestedOnlyBaseline,
+      forgetNestedEdits,
+    );
+    const guardedNestedOnly = reconcileSilentMemoryDeletions(
+      nestedOnlyBaseline,
+      afterNestedForget,
+      extractExplicitForgetsFromEdits(forgetNestedEdits),
+    );
+    expect(guardedNestedOnly.restored).toBe(false);
+    expect(guardedNestedOnly.markdown).not.toContain("Nested child task.");
+    expect(guardedNestedOnly.markdown).toContain("- Top-level task.");
+
+    // Same text at both top-level and nested indent: forgetting nested must keep top-level!
+    const sameTextBaseline = [
+      "# Agent memory",
+      "",
+      "## Tasks",
+      "",
+      "- Same task.",
+      "  - Same task.",
+      "",
+    ].join("\n");
+    const forgetInnerOnly = [
+      { op: "forget", heading: "Tasks", content: "  - Same task." },
+    ];
+    const afterInnerForget = applyMemoryEdits(
+      sameTextBaseline,
+      forgetInnerOnly,
+    );
+    const guardedInnerForget = reconcileSilentMemoryDeletions(
+      sameTextBaseline,
+      afterInnerForget,
+      extractExplicitForgetsFromEdits(forgetInnerOnly),
+    );
+    expect(guardedInnerForget.restored).toBe(false);
+    expect(guardedInnerForget.markdown.split("\n")).toContain("- Same task.");
+    expect(guardedInnerForget.markdown.split("\n")).not.toContain(
+      "  - Same task.",
+    );
+
+    // Same check through MemoryTurnGuard.recordExplicitForget + reconcileTurn.
+    const turnGuard = new MemoryTurnGuard();
+    turnGuard.captureBaseline("agent-nested", sameTextBaseline);
+    turnGuard.recordExplicitForget("agent-nested", {
+      forgottenSectionLines: [{ section: "Tasks", line: "  - Same task." }],
+    });
+    const turnAfterInner = turnGuard.reconcileTurn(
+      "agent-nested",
+      afterInnerForget,
+    );
+    expect(turnAfterInner.restored).toBe(false);
+    expect(turnAfterInner.markdown.split("\n")).toContain("- Same task.");
+    expect(turnAfterInner.markdown.split("\n")).not.toContain("  - Same task.");
+
+    // R2 P2-2: Coexisting `- note` and `* note` in either order: legitimately removing
+    // one must NOT duplicate the surviving sibling.
+    for (const [firstLine, secondLine, removedLine, keptLine] of [
+      ["- note", "* note", "- note", "* note"],
+      ["* note", "- note", "- note", "* note"],
+      ["- note", "* note", "* note", "- note"],
+    ] as const) {
+      const mixedBulletDoc = `# Agent memory\n\n## Notes\n\n${firstLine}\n${secondLine}\n`;
+      const afterDemote = `# Agent memory\n\n## Notes\n\n${keptLine}\n`;
+      const res = reconcileSilentMemoryDeletions(mixedBulletDoc, afterDemote, {
+        authorizedExactSectionLines: [{ section: "Notes", line: removedLine }],
+      });
+      expect(res.restored).toBe(false);
+      expect(
+        res.markdown.split("\n").filter((l) => l === keptLine),
+      ).toHaveLength(1);
+    }
+  });
 });

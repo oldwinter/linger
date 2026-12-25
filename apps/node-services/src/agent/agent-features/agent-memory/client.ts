@@ -78,9 +78,15 @@ export function createMemoryClient(
           document.salvaged_journals.length > 0) ||
         (document.retired_entries !== undefined &&
           document.retired_entries.length > 0);
+      const hasEmptyRollingSidecars =
+        (document.salvaged_journals !== undefined &&
+          document.salvaged_journals.length === 0) ||
+        (document.retired_entries !== undefined &&
+          document.retired_entries.length === 0);
       const hasLosslessRollingFields =
         document.pending?.target !== undefined ||
-        document.revision_source !== undefined;
+        document.revision_source !== undefined ||
+        hasEmptyRollingSidecars;
       if (
         response.status === 400 &&
         hasLosslessRollingFields &&

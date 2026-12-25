@@ -1503,4 +1503,96 @@ describe("Orca-aligned daily Dream scheduling and pruning", () => {
       await f.coordinator.close();
     }
   });
+
+  it("keeps all 5 protected duplicates and inline-space variants intact through Stage-0 even when Dream model returns bad JSON, and rejects >500 demotes atomically (R2 P1-1, P1-2)", async () => {
+    const start = new Date(2026, 11, 20, 12, 0, 0).getTime();
+    const fiveProtectedDoc = [
+      "## Standing Rules",
+      "",
+      "- [pinned] Keep \uff21.txt untouched.",
+      "- [pinned] Keep \uff21.txt untouched.",
+      "  - [pinned] Keep \uff21.txt untouched.",
+      "- [pinned] Preserve `\u03b1  \u03b2` literally.",
+      "- [pinned] Preserve `\u03b1 \u03b2` literally.",
+      "",
+    ].join("\n");
+    const f = createDreamFixture({ startNow: start });
+    f.documents.set("A", {
+      revision: 3,
+      summary: "Five protected rules",
+      memory: fiveProtectedDoc,
+      sessions: {},
+      cursors: {},
+    });
+    f.respond.mockRejectedValue(
+      new ModelCallError("invalid_output", "it is not valid JSON"),
+    );
+
+    try {
+      const started = f.coordinator.tidy("A");
+      expect(started.status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.logger.log).toHaveBeenCalledWith(
+          "warn",
+          "agent_memory.reconcile_failed",
+          expect.objectContaining({ agentId: "A" }),
+        ),
+      );
+      expect(f.memory.commit).not.toHaveBeenCalled();
+      expect(f.documents.get("A")!.memory).toBe(fiveProtectedDoc);
+    } finally {
+      await f.coordinator.close();
+    }
+
+    // R2 P1-2: 1,001 demote ops in one Dream response must fail closed with 0 lines lost.
+    const f2 = createDreamFixture({ startNow: start });
+    const hugeDoc = [
+      "## Logs",
+      "",
+      ...Array.from({ length: 1_005 }, (_, i) => `- 2026-12-01 entry-${i}`),
+      "",
+    ].join("\n");
+    f2.documents.set("A", {
+      revision: 1,
+      summary: "Huge logs",
+      memory: hugeDoc,
+      sessions: {},
+      cursors: {},
+    });
+    f2.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refs = [
+        ...parsed.annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
+      ].map((m) => m[1]!);
+      return {
+        summary: "Huge logs",
+        edits: [],
+        ops: refs.slice(0, 1_001).map((target) => ({
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target,
+          reason: null,
+          month_key: "2026-12",
+        })),
+      };
+    });
+
+    try {
+      const started = f2.coordinator.tidy("A");
+      expect(started.status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f2.logger.log).toHaveBeenCalledWith(
+          "warn",
+          "agent_memory.reconcile_failed",
+          expect.objectContaining({ agentId: "A" }),
+        ),
+      );
+      expect(f2.memory.commit).not.toHaveBeenCalled();
+      expect(f2.documents.get("A")!.memory).toBe(hugeDoc);
+    } finally {
+      await f2.coordinator.close();
+    }
+  });
 });

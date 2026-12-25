@@ -4,7 +4,12 @@ import {
   AgentMemoryCoordinator,
   type AgentMemoryHost,
 } from "../../../../src/agent/agent-features/agent-memory/coordinator.js";
-import { salvageConservativeConsolidate } from "../../../../src/agent/agent-features/agent-memory/coordinator-tidyup.js";
+import {
+  buildConsolidateCommitExtras,
+  salvageConservativeConsolidate,
+  verifyConsolidateCandidate,
+} from "../../../../src/agent/agent-features/agent-memory/coordinator-tidyup.js";
+import { makeRetiredMemoryEntry } from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
 import type {
   MemoryClient,
   MemoryDocument,
@@ -2421,5 +2426,79 @@ describe("Agent memory coordinator tidy-up and concurrency", () => {
     });
     // Zero new items -> conservatively returns undefined instead of duplicating into Recent Notes.
     expect(duplicateAttempt).toBeUndefined();
+  });
+
+  it("prioritizes newly retired/forgotten entries when retired_entries is already at the 500-entry cap so new forgets resist resurrection (R2 P2-4)", () => {
+    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const existing500 = Array.from({ length: 500 }, (_, i) =>
+      makeRetiredMemoryEntry(
+        `- Legacy retired note ${i}`,
+        "retired",
+        now - (i + 1) * 60_000,
+      ),
+    );
+    const extras = buildConsolidateCommitExtras({
+      existingRetired: existing500,
+      opsResult: undefined,
+      explicitForgetLines: ["- Brand new forgotten secret rule."],
+      nowMs: now,
+    });
+    expect(extras.retired_entries).toHaveLength(500);
+    expect(extras.retired_entries![0]!.normalized_text).toBe(
+      "- Brand new forgotten secret rule.",
+    );
+
+    // Unbacked re-introduction of the newly forgotten line is blocked by the 14-day guard.
+    const verified = verifyConsolidateCandidate({
+      previous: "## Rules\n\n- Keep baseline.\n",
+      candidate: {
+        summary: "Attempt resurrection",
+        edits: [
+          {
+            op: "replace",
+            heading: "Rules",
+            content: "- Keep baseline.\n- Brand new forgotten secret rule.",
+          },
+        ],
+        ops: [],
+      },
+      promptMeta: {
+        baseMemorySha256: sha256Hex("## Rules\n\n- Keep baseline.\n"),
+        evidenceTexts: ["Unrelated fresh note about weather."],
+        rawMemoryTexts: ["Unrelated fresh note about weather."],
+        extractions: [],
+      },
+      retiredEntries: extras.retired_entries,
+      memoryLimit: 24_576,
+      nowMs: now + 60_000,
+    });
+    expect(verified.blocked).toHaveLength(1);
+    expect(verified.markdown).not.toContain(
+      "- Brand new forgotten secret rule.",
+    );
+  });
+
+  it("preserves top-level item when verifyConsolidateCandidate explicitly forgets a same-text nested child line (R2 P1-4)", () => {
+    const previous = "## Tasks\n\n- Same task.\n  - Same task.\n";
+    const verified = verifyConsolidateCandidate({
+      previous,
+      candidate: {
+        summary: "Forgot nested only",
+        edits: [{ op: "forget", heading: "Tasks", content: "  - Same task." }],
+        ops: [],
+      },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(previous),
+        evidenceTexts: [],
+        rawMemoryTexts: [],
+        extractions: [],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 1_000,
+    });
+    expect(verified.guarded.restored).toBe(false);
+    expect(verified.markdown.split("\n")).toContain("- Same task.");
+    expect(verified.markdown.split("\n")).not.toContain("  - Same task.");
   });
 });

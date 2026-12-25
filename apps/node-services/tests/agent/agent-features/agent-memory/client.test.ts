@@ -168,4 +168,45 @@ describe("createMemoryClient rolling-deploy pending.target retry", () => {
     ).rejects.toThrow("Agent memory request failed (400)");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("retries once without empty retired_entries/salvaged_journals arrays on legacy HTTP 400 without data loss (R2 P3-1)", async () => {
+    const sentBodies: MemoryDocument[] = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        const body = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as MemoryDocument;
+        sentBodies.push(body);
+        if (
+          body.retired_entries !== undefined ||
+          body.salvaged_journals !== undefined
+        ) {
+          return new Response(
+            JSON.stringify({ error: { code: "invalid_request" } }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        return Response.json({ ...body, revision: 4 });
+      });
+
+    const client = createMemoryClient({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "token-1",
+    });
+
+    const committed = await client.commit("agent-1", {
+      revision: 3,
+      summary: "No sidecars",
+      memory: "## Notes\n",
+      cursors: {},
+      sessions: {},
+      retired_entries: [],
+      salvaged_journals: [],
+    });
+    expect(committed.revision).toBe(4);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(sentBodies[1]?.retired_entries).toBeUndefined();
+    expect(sentBodies[1]?.salvaged_journals).toBeUndefined();
+  });
 });

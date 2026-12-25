@@ -22,6 +22,9 @@ import {
   filterResurrectedMemoryLines,
   isEphemeralStatusLine,
   makeRetiredMemoryEntry,
+  MAX_RETIRED_ENTRIES_PER_COMMIT,
+  MAX_SALVAGED_JOURNALS_PER_COMMIT,
+  MAX_SALVAGED_LINES_PER_PASS,
   salvageEphemeralStatusLines,
   verifyProtectedRulesPreserved,
   type ApplyMemoryLineOpsResult,
@@ -199,8 +202,24 @@ export async function runStage0SalvageWithStats<
 }): Promise<Stage0RunOutcome<TDoc>> {
   const { agentId, document, memory, nowMs, signal, logger, memoryTurnGuard } =
     options;
-  const salvageResult = salvageEphemeralStatusLines(document.memory, { nowMs });
+  const salvageResult = salvageEphemeralStatusLines(document.memory, {
+    nowMs,
+    maxLines: Math.min(
+      MAX_SALVAGED_LINES_PER_PASS,
+      MAX_RETIRED_ENTRIES_PER_COMMIT,
+    ),
+  });
   if (salvageResult.salvaged.length === 0 && salvageResult.dedupedCount === 0) {
+    return {
+      document,
+      salvagedCount: 0,
+      dedupedCount: 0,
+      bytesSaved: 0,
+    };
+  }
+  if (
+    !verifyProtectedRulesPreserved(document.memory, salvageResult.cleanedMemory)
+  ) {
     return {
       document,
       salvagedCount: 0,
@@ -427,6 +446,15 @@ export function verifyConsolidateCandidate(options: {
   });
   const edited = applyMemoryEdits(appliedOps.markdown, candidate.edits);
   const explicitForgets = extractExplicitForgetsFromEdits(candidate.edits);
+  const forgottenLines = collectExplicitForgottenTexts(explicitForgets);
+  if (
+    appliedOps.retiredLines.length + forgottenLines.length >
+    MAX_RETIRED_ENTRIES_PER_COMMIT
+  ) {
+    throw new InvalidMemoryOutputError(
+      `Consolidation produced ${appliedOps.retiredLines.length + forgottenLines.length} retired/forgotten entries, exceeding the per-pass retired ledger limit (${MAX_RETIRED_ENTRIES_PER_COMMIT})`,
+    );
+  }
   const combinedForgets = combineExplicitForgetOptions(
     explicitForgets,
     appliedOps.authorizedRemovedSectionLines,
@@ -454,7 +482,7 @@ export function verifyConsolidateCandidate(options: {
     guarded,
     ops: appliedOps,
     blocked: antiRes.blocked,
-    forgottenLines: collectExplicitForgottenTexts(explicitForgets),
+    forgottenLines,
   };
 }
 
@@ -1461,13 +1489,26 @@ export function buildConsolidateCommitExtras(options: {
       makeRetiredMemoryEntry(line, "forgotten", nowMs),
     ),
   ];
+  if (newlyRetired.length > MAX_RETIRED_ENTRIES_PER_COMMIT) {
+    throw new InvalidMemoryOutputError(
+      `Commit produced ${newlyRetired.length} newly retired entries, exceeding the per-commit limit (${MAX_RETIRED_ENTRIES_PER_COMMIT})`,
+    );
+  }
+  if (
+    opsResult &&
+    opsResult.demotedJournals.length > MAX_SALVAGED_JOURNALS_PER_COMMIT
+  ) {
+    throw new InvalidMemoryOutputError(
+      `Commit produced ${opsResult.demotedJournals.length} demoted journals, exceeding the per-commit limit (${MAX_SALVAGED_JOURNALS_PER_COMMIT})`,
+    );
+  }
   const nextRetiredEntries =
     newlyRetired.length > 0
       ? mergeRetiredEntries(existingRetired, newlyRetired, nowMs)
       : undefined;
   const demotedJournals =
     opsResult && opsResult.demotedJournals.length > 0
-      ? opsResult.demotedJournals.slice(0, 1_000).map((entry) => ({
+      ? opsResult.demotedJournals.map((entry) => ({
           month_key: entry.monthKey,
           entry_line: entry.entryLine,
           occurred_at: new Date(nowMs).toISOString(),
@@ -1579,11 +1620,18 @@ function mergeRetiredEntries(
   nowMs: number,
 ): RetiredMemoryEntry[] {
   const byFp = new Map<string, RetiredMemoryEntry>();
-  for (const entry of activeRetiredEntries(existing, nowMs)) {
-    byFp.set(entry.fingerprint, entry);
-  }
+  // Prioritize newly retired/forgotten/salvaged entries first so a full 500-slot
+  // ledger never evicts the current batch's entries and lets them resurrect.
   for (const entry of additions) {
     byFp.set(entry.fingerprint, entry);
   }
-  return [...byFp.values()].slice(0, 500);
+  const activeExisting = activeRetiredEntries(existing, nowMs).sort(
+    (a, b) => (Date.parse(b.retired_at) || 0) - (Date.parse(a.retired_at) || 0),
+  );
+  for (const entry of activeExisting) {
+    if (!byFp.has(entry.fingerprint)) {
+      byFp.set(entry.fingerprint, entry);
+    }
+  }
+  return [...byFp.values()].slice(0, MAX_RETIRED_ENTRIES_PER_COMMIT);
 }

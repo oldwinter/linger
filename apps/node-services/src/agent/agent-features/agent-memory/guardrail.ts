@@ -124,31 +124,29 @@ function collectDurableLines(lines: readonly string[]): string[] {
 }
 
 /**
- * Exact indentation- and bullet-preserving key used for deletion authorization
- * so authorizing removal of a top-level `- Rule` never extends to an indented
- * child `* Rule` or `- Rule` line.
+ * Exact line key preserving leading indentation, exact bullet marker, and all
+ * internal whitespace (including consecutive spaces inside inline code). Only
+ * strips trailing CR and trailing horizontal whitespace.
  */
-function exactIndentedLineKey(line: string): string {
-  const match = /^([ \t]*)(.*)$/u.exec(line.replace(/\r$/u, ""));
-  const indent = match?.[1] ?? "";
-  const rest = (match?.[2] ?? "").trim().replace(/\s+/gu, " ");
-  return rest ? `${indent}${rest}` : "";
+export function exactPreservedLineKey(line: string): string {
+  const withoutTrailing = line.replace(/\r$/u, "").replace(/[ \t]+$/u, "");
+  return withoutTrailing.trim().length > 0 ? withoutTrailing : "";
 }
 
 /**
- * Bullet-style equivalence key used only for baseline-vs-candidate presence
- * checks: preserves leading indentation and treats `* ` and `- ` unordered
- * list bullets at the SAME indentation level as equivalent without touching
- * `**bold**` or distinct indentation levels.
+ * Bullet-style equivalence key used only for Phase-1B baseline-vs-candidate
+ * presence checks: preserves leading indentation and ALL internal spaces, and
+ * treats `* ` and `- ` unordered list bullets at the SAME indentation level as
+ * equivalent without touching `**bold**` or distinct indentation levels.
  */
 function bulletEquivalenceKey(line: string): string {
-  const exact = exactIndentedLineKey(line);
+  const exact = exactPreservedLineKey(line);
   return exact ? exact.replace(/^([ \t]*)\* /u, "$1- ") : "";
 }
 
 function toCountedScopedLineMap(
   values: readonly ScopedForgottenLine[] | undefined,
-  keyFn: (line: string) => string = exactIndentedLineKey,
+  keyFn: (line: string) => string = exactPreservedLineKey,
 ): Map<string, Map<string, number>> {
   const scoped = new Map<string, Map<string, number>>();
   if (!values) return scoped;
@@ -168,7 +166,7 @@ function toCountedScopedLineMap(
 
 function toNormalizedSet(
   values: readonly string[] | ReadonlySet<string> | undefined,
-  keyFn: (line: string) => string = normalizeMemoryLine,
+  keyFn: (line: string) => string = exactPreservedLineKey,
 ): Set<string> {
   const set = new Set<string>();
   if (!values) return set;
@@ -196,7 +194,7 @@ function toScopedLineMap(
     | readonly ScopedForgottenLine[]
     | ReadonlyMap<string, ReadonlySet<string>>
     | undefined,
-  keyFn: (line: string) => string = normalizeMemoryLine,
+  keyFn: (line: string) => string = exactPreservedLineKey,
 ): Map<string, Set<string>> {
   const scoped = new Map<string, Set<string>>();
   if (!values) return scoped;
@@ -253,78 +251,108 @@ export function reconcileSilentMemoryDeletions(
   }
   const forgottenLines = toNormalizedSet(
     options?.forgottenLines,
-    exactIndentedLineKey,
+    exactPreservedLineKey,
   );
   const forgottenSectionLines = toScopedLineMap(
     options?.forgottenSectionLines,
-    exactIndentedLineKey,
+    exactPreservedLineKey,
   );
   const authorizedExactSectionLines = toCountedScopedLineMap(
     options?.authorizedExactSectionLines,
-    exactIndentedLineKey,
+    exactPreservedLineKey,
   );
   const forgottenHeadings = toHeadingSet(options?.forgottenHeadings);
 
   const baseline = parseDocument(baselineMarkdown);
   const candidate = parseDocument(candidateMarkdown);
 
-  // Build per-section frequency maps of durable lines remaining in candidate so
-  // same-section lines match before considering cross-section moves.
-  const sectionRemainingCounts = new Map<string, Map<string, number>>();
-  const countLinesInSection = (
+  // Two-phase per-section candidate matching:
+  // Phase 1A matches exact preserved lines (indent + bullet + internal spaces)
+  // first so a legitimately deleted `- note` never steals a surviving `* note`.
+  const sectionExactCounts = new Map<string, Map<string, number>>();
+  const countExactInSection = (
     sectionHeading: string,
     lines: readonly string[],
   ): void => {
-    let bucket = sectionRemainingCounts.get(sectionHeading);
+    let bucket = sectionExactCounts.get(sectionHeading);
     if (!bucket) {
       bucket = new Map<string, number>();
-      sectionRemainingCounts.set(sectionHeading, bucket);
+      sectionExactCounts.set(sectionHeading, bucket);
     }
     for (const line of collectDurableLines(lines)) {
-      const key = bulletEquivalenceKey(line);
-      bucket.set(key, (bucket.get(key) ?? 0) + 1);
+      const key = exactPreservedLineKey(line);
+      if (key) bucket.set(key, (bucket.get(key) ?? 0) + 1);
     }
   };
-  countLinesInSection("", candidate.preamble);
+  countExactInSection("", candidate.preamble);
   for (const section of candidate.sections) {
-    countLinesInSection(section.heading, section.lines.slice(1));
+    countExactInSection(section.heading, section.lines.slice(1));
   }
 
-  // Pass 1: consume exact same-section matches first so a section-scoped forget
-  // in Section A cannot steal a remaining copy from Section B.
-  const unmatchedBaseline: {
+  interface BaselineEntry {
     readonly sectionHeading: string;
     readonly rawLine: string;
-    readonly presenceKey: string;
     readonly exactKey: string;
-  }[] = [];
-  const checkSameSection = (sectionHeading: string, rawLine: string): void => {
-    const presenceKey = bulletEquivalenceKey(rawLine);
-    const bucket = sectionRemainingCounts.get(sectionHeading);
-    const remaining = bucket?.get(presenceKey) ?? 0;
+    readonly bulletKey: string;
+  }
+  const afterExactPass: BaselineEntry[] = [];
+  const checkExactSameSection = (
+    sectionHeading: string,
+    rawLine: string,
+  ): void => {
+    const exactKey = exactPreservedLineKey(rawLine);
+    const bucket = sectionExactCounts.get(sectionHeading);
+    const remaining = bucket?.get(exactKey) ?? 0;
     if (remaining > 0) {
-      bucket!.set(presenceKey, remaining - 1);
+      bucket!.set(exactKey, remaining - 1);
       return;
     }
-    unmatchedBaseline.push({
+    afterExactPass.push({
       sectionHeading,
       rawLine,
-      presenceKey,
-      exactKey: exactIndentedLineKey(rawLine),
+      exactKey,
+      bulletKey: bulletEquivalenceKey(rawLine),
     });
   };
   for (const line of collectDurableLines(baseline.preamble)) {
-    checkSameSection("", line);
+    checkExactSameSection("", line);
   }
   for (const section of baseline.sections) {
     for (const line of collectDurableLines(section.lines.slice(1))) {
-      checkSameSection(section.heading, line);
+      checkExactSameSection(section.heading, line);
     }
+  }
+
+  // Phase 1B: build per-section bullet-equivalence pools from ONLY the
+  // candidate lines left unconsumed after Phase 1A exact matching.
+  const sectionBulletCounts = new Map<string, Map<string, number>>();
+  for (const [sectionHeading, exactBucket] of sectionExactCounts.entries()) {
+    let bulletBucket = sectionBulletCounts.get(sectionHeading);
+    if (!bulletBucket) {
+      bulletBucket = new Map<string, number>();
+      sectionBulletCounts.set(sectionHeading, bulletBucket);
+    }
+    for (const [exactKey, count] of exactBucket.entries()) {
+      if (count <= 0) continue;
+      const bKey = bulletEquivalenceKey(exactKey);
+      bulletBucket.set(bKey, (bulletBucket.get(bKey) ?? 0) + count);
+    }
+  }
+
+  const unmatchedBaseline: BaselineEntry[] = [];
+  for (const entry of afterExactPass) {
+    const bulletBucket = sectionBulletCounts.get(entry.sectionHeading);
+    const remaining = bulletBucket?.get(entry.bulletKey) ?? 0;
+    if (remaining > 0) {
+      bulletBucket!.set(entry.bulletKey, remaining - 1);
+      continue;
+    }
+    unmatchedBaseline.push(entry);
   }
 
   // Pool any still-unconsumed candidate lines to allow legitimate cross-section moves.
   const crossSectionPool = new Map<string, number>();
-  for (const bucket of sectionRemainingCounts.values()) {
+  for (const bucket of sectionBulletCounts.values()) {
     for (const [key, count] of bucket.entries()) {
       if (count > 0) {
         crossSectionPool.set(key, (crossSectionPool.get(key) ?? 0) + count);
@@ -346,12 +374,12 @@ export function reconcileSilentMemoryDeletions(
   for (const {
     sectionHeading,
     rawLine,
-    presenceKey,
+    bulletKey,
     exactKey,
   } of unmatchedBaseline) {
-    const movedRemaining = crossSectionPool.get(presenceKey) ?? 0;
+    const movedRemaining = crossSectionPool.get(bulletKey) ?? 0;
     if (movedRemaining > 0) {
-      crossSectionPool.set(presenceKey, movedRemaining - 1);
+      crossSectionPool.set(bulletKey, movedRemaining - 1);
       continue;
     }
     if (forgottenLines.has(exactKey)) continue;
@@ -444,10 +472,10 @@ export function applyExplicitForget(
         kept.push(line);
         continue;
       }
-      const norm = normalizeMemoryLine(line);
+      const exactKey = exactPreservedLineKey(line);
       if (
         isDurableContentLine(line, fence !== undefined) &&
-        (forgottenLines.has(norm) || sectionTargets?.has(norm) === true)
+        (forgottenLines.has(exactKey) || sectionTargets?.has(exactKey) === true)
       ) {
         removedEntries.push({ section: sectionHeading, line });
         continue;

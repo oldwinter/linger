@@ -43,9 +43,9 @@ export function memoryDreamInstructions(): string {
   return `${boundary}
 Scheduled Dream pruning pass: keep MEMORY.md a compact working index (target <= target_bytes UTF-8 bytes, <= target_lines durable lines; hard ceiling hard_lines).
 - Emit ONLY line-hash "ops" using exact [L<n>#<hash>] refs from annotated_memory; keep "edits": [] and set inapplicable op fields to null.
-- merge: keep + drop (keep NOT in drop) + merged_text (string|null); NEVER include [L<n>#<hash>] or [PROTECTED] prefixes in merged_text.
-- retire: target + reason ("stale|done|wrong|superseded"); cap merge+retire <=25% of durable lines; NEVER set "keep", "drop" (including []), "merged_text", or "month_key" on a "retire" op.
-- demote: target + month_key ("YYYY-MM"|null); uncapped, moves historical logs/release/PR/SHA status verbatim to monthly journal.
+- merge: keep + drop (keep NOT in drop) + merged_text (string|null); deduplicate overlapping lines; NEVER include [L<n>#<hash>] or [PROTECTED] prefixes in merged_text.
+- retire: target + reason ("stale|done|wrong|superseded"); retire only obsolete transient facts (cap merge+retire <=25% of durable lines; NEVER use "retire" to deduplicate, NEVER retire unmarked explicit decisions, owner preferences, or undated constraints, and NEVER set "keep", "drop" (including []), "merged_text", or "month_key" on a "retire" op).
+- demote: target + month_key ("YYYY-MM"|null); uncapped up to per-pass ledger cap, moves historical logs/release/PR/SHA status verbatim to monthly journal.
 - [PROTECTED] lines ([permanent]/[pinned], Node/Go/pnpm/runtime version floors, ENV=value pins, security/standing rules): NEVER retire or mark as "stale", NEVER demote, NEVER rewrite via merged_text, NEVER merge.drop unless same-section exact text with merged_text=null.
 - If already clean, return "ops": [] and keep "summary" unchanged (<= ${AGENT_MEMORY_NOTE_MAX_BYTES} UTF-8 bytes). Return {"summary":string,"edits":[],"ops":[...]}.`;
 }

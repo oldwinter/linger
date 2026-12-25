@@ -25,6 +25,12 @@ export {
 /** Maximum status lines salvaged deterministically in one Stage-0 pass. */
 export const MAX_SALVAGED_LINES_PER_PASS = 1_000;
 
+/** Maximum salvaged_journals entries accepted by TeamHub in a single commit. */
+export const MAX_SALVAGED_JOURNALS_PER_COMMIT = 1_000;
+
+/** Maximum retired_entries records accepted by TeamHub in a single commit. */
+export const MAX_RETIRED_ENTRIES_PER_COMMIT = 500;
+
 /** Maximum UTF-8 byte length accepted by TeamHub for salvaged_journals[].entry_line. */
 export const MAX_SALVAGED_JOURNAL_ENTRY_BYTES = 1_000;
 
@@ -48,8 +54,17 @@ export class ProtectedRuleViolationError extends InvalidMemoryOutputError {
   }
 }
 
-const PROMPT_LINE_REF_PREFIX = /^\[L[1-9]\d*#[a-f0-9]{4}\](?:\s|$)/u;
-const PROMPT_PROTECTED_PREFIX = /^(?:[-*]\s+)?\[PROTECTED\](?:\s|$)/u;
+const PROMPT_LINE_REF_PREFIX =
+  /^(?:[ \t]*[-*][ \t]+)?\[\s*l[1-9]\d*#[0-9a-f]{4}\s*\]/iu;
+const PROMPT_PROTECTED_PREFIX = /^(?:[ \t]*[-*][ \t]+)?\[\s*protected\s*\]/iu;
+
+function hasPromptLineRefPrefix(line: string): boolean {
+  return PROMPT_LINE_REF_PREFIX.test(line);
+}
+
+function hasPromptProtectedPrefix(line: string): boolean {
+  return PROMPT_PROTECTED_PREFIX.test(line);
+}
 
 const HEADING = /^## +(.*\S)\s*$/u;
 const DOC_TITLE = /^# +\S/u;
@@ -404,7 +419,10 @@ function formatSalvagedJournalLine(line: string, fallbackDate: string): string {
   if (utf8Length(formatted) <= MAX_SALVAGED_JOURNAL_ENTRY_BYTES) {
     return formatted;
   }
-  const suffix = "...";
+  // Embed an 8-hex deterministic hash of the full untruncated entry so two
+  // long lines sharing an identical prefix never collide on monthly dedupe.
+  const hash8 = sha256Hex(formatted).slice(0, 8);
+  const suffix = `... [#${hash8}]`;
   const budget = MAX_SALVAGED_JOURNAL_ENTRY_BYTES - utf8Length(suffix);
   let low = 0;
   let high = formatted.length;
@@ -424,8 +442,11 @@ function formatSalvagedJournalLine(line: string, fallbackDate: string): string {
 /**
  * Stage-0 deterministic pre-pruning (0 LLM tokens).
  * Scans MEMORY.md outside fenced code blocks and headings:
- * 1. Deduplicates exact normalized duplicate durable lines (keeping the first).
- * 2. Moves ephemeral work-state lines matching >= 2 structural markers (and no
+ * 1. Leaves protected permanent rule lines 100% untouched (never deduplicated,
+ *    rewritten, or salvaged in Stage-0).
+ * 2. Deduplicates exact normalized duplicate non-protected durable lines within
+ *    the same section (keeping the first).
+ * 3. Moves ephemeral work-state lines matching >= 2 structural markers (and no
  *    preference exemption terms) into monthly journal entries.
  */
 export function salvageEphemeralStatusLines(
@@ -464,6 +485,10 @@ export function salvageEphemeralStatusLines(
       continue;
     }
     if (isDurableLine(line, false)) {
+      if (isProtectedPermanentMemoryLine(line)) {
+        kept.push(line);
+        continue;
+      }
       const normalizedLine = normalizeMemoryLine(line);
       let sectionSet = seenInSection.get(section);
       if (!sectionSet) {
@@ -889,34 +914,40 @@ export function applyMemoryLineOps(
           `ops[${opIndex}]: merge op requires at least one drop line ref distinct from keep: ${keepEntry.ref}`,
         );
       }
-      let cleanedMergedText: string | undefined;
+      const keepRawWithoutCr = keepEntry.rawLine.replace(/\r$/u, "");
+      let replacementMergedText: string | undefined;
       if (record.merged_text !== undefined && record.merged_text !== null) {
         if (typeof record.merged_text !== "string") {
           throw new InvalidMemoryOutputError(
             `ops[${opIndex}]: merge.merged_text must be a string: ${keepEntry.ref}`,
           );
         }
-        const cleaned = record.merged_text.trim();
+        const rawMerged = record.merged_text.replace(/\r$/u, "");
+        const trimmedMerged = rawMerged.trim();
         if (
-          !cleaned ||
-          cleaned.includes("\n") ||
-          HEADING.test(cleaned) ||
-          DOC_TITLE.test(cleaned)
+          !trimmedMerged ||
+          rawMerged.includes("\n") ||
+          HEADING.test(trimmedMerged) ||
+          DOC_TITLE.test(trimmedMerged)
         ) {
           throw new InvalidMemoryOutputError(
             `ops[${opIndex}]: merge.merged_text must be a single non-heading line: ${keepEntry.ref}`,
           );
         }
         if (
-          PROMPT_LINE_REF_PREFIX.test(cleaned) ||
-          (PROMPT_PROTECTED_PREFIX.test(cleaned) &&
-            !PROMPT_PROTECTED_PREFIX.test(keepEntry.rawLine.trim()))
+          (hasPromptLineRefPrefix(rawMerged) &&
+            !hasPromptLineRefPrefix(keepRawWithoutCr)) ||
+          (hasPromptProtectedPrefix(rawMerged) &&
+            !hasPromptProtectedPrefix(keepRawWithoutCr))
         ) {
           throw new InvalidMemoryOutputError(
             `ops[${opIndex}]: merge.merged_text must not include prompt annotation prefixes ([L<n>#<hash>] or [PROTECTED]): ${keepEntry.ref}`,
           );
         }
-        cleanedMergedText = cleaned;
+        replacementMergedText =
+          rawMerged === keepRawWithoutCr
+            ? keepRawWithoutCr
+            : rawMerged.replace(/[ \t]+$/u, "");
       }
       const dropEntries: AnnotatedMemoryLine[] = [];
       const seenDropInOp = new Set<number>();
@@ -936,10 +967,9 @@ export function applyMemoryLineOps(
         dropEntries.push(dropEntry);
       }
 
-      const keepRawWithoutCr = keepEntry.rawLine.replace(/\r$/u, "");
       const keepRewritten =
-        cleanedMergedText !== undefined &&
-        cleanedMergedText !== keepRawWithoutCr;
+        replacementMergedText !== undefined &&
+        replacementMergedText !== keepRawWithoutCr;
 
       const opProtectedDetails: {
         readonly kind: ProtectedMemoryOpViolationKind;
@@ -1000,10 +1030,10 @@ export function applyMemoryLineOps(
 
       claim(keepEntry, "merge.keep");
       if (
-        cleanedMergedText !== undefined &&
-        cleanedMergedText !== keepRawWithoutCr
+        replacementMergedText !== undefined &&
+        replacementMergedText !== keepRawWithoutCr
       ) {
-        replacements.set(keepEntry.lineNumber, cleanedMergedText);
+        replacements.set(keepEntry.lineNumber, replacementMergedText);
         authorizedRemovedSectionLines.push({
           section: keepEntry.section,
           line: keepEntry.rawLine,
@@ -1191,7 +1221,21 @@ export function applyMemoryLineOps(
     throw new ProtectedRuleViolationError(summary, strictProtectedViolations);
   }
 
-  // Enforce the <= 25% merge+retire cap per pass (demote is uncapped).
+  // Enforce TeamHub per-commit durable sidecar capacity bounds atomically so
+  // source lines are never deleted when their journal or retired entries cannot
+  // be persisted intact.
+  if (demotedJournals.length > MAX_SALVAGED_JOURNALS_PER_COMMIT) {
+    throw new InvalidMemoryOutputError(
+      `Ops-diff produced ${demotedJournals.length} demoted journal entries, exceeding the per-pass limit (${MAX_SALVAGED_JOURNALS_PER_COMMIT}) — split demotions across multiple passes so no journal entry is lost`,
+    );
+  }
+  if (retiredLines.length > MAX_RETIRED_ENTRIES_PER_COMMIT) {
+    throw new InvalidMemoryOutputError(
+      `Ops-diff produced ${retiredLines.length} retired/demoted entries, exceeding the per-pass retired ledger limit (${MAX_RETIRED_ENTRIES_PER_COMMIT}) — reduce retire+demote ops to <= ${MAX_RETIRED_ENTRIES_PER_COMMIT} per pass`,
+    );
+  }
+
+  // Enforce the <= 25% merge+retire cap per pass (demote is uncapped up to the per-commit ledger cap).
   if (
     mergeAndRetireCount > 0 &&
     (annotated.totalDurableLines === 0 ||
