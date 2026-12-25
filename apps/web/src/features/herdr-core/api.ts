@@ -8,6 +8,16 @@ import {
 import type {
   DesktopHerdrCoreApi,
   DesktopHerdrCoreBridgeInfo,
+  HerdrCoreConversationAgentV2,
+  HerdrCoreConversationItem,
+  HerdrCoreConversationPageResponse,
+  HerdrCoreConversationPendingSubagent,
+  HerdrCoreConversationQuery,
+  HerdrCoreConversationQueuedMessage,
+  HerdrCoreConversationSettings,
+  HerdrCoreConversationStreamHandlers,
+  HerdrCoreConversationStreamMessage,
+  HerdrCoreConversationTodo,
   HerdrCoreDocResponse,
   HerdrCoreEventsHandlers,
   HerdrCoreEventStreamMessage,
@@ -26,6 +36,7 @@ import type {
   HerdrCoreSendResponse,
   HerdrCoreSessionRepairResponse,
   HerdrCoreStatusResponse,
+  HerdrCoreSubagentConversationQuery,
   HerdrCoreTemplate,
   HerdrCoreTemplatesResponse,
   HerdrCoreTerminal,
@@ -46,6 +57,11 @@ import type {
   HerdrCoreWorktreeTreeQuery,
   HerdrCoreWorktreeTreeResponse,
 } from "./types";
+
+export const VALID_HERDR_IMAGE_NAME_RE =
+  /^[0-9a-f]{32}\.(png|jpg|jpeg|webp|gif)$/u;
+
+export const VALID_HERDR_TOOL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 
 export type HerdrCoreApiErrorKind =
   | "not_implemented"
@@ -171,6 +187,23 @@ export interface HerdrCoreClient {
     handlers: HerdrCoreEventsHandlers,
     signal?: AbortSignal,
   ): Promise<void>;
+  getConversation?(
+    query: HerdrCoreConversationQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreConversationPageResponse>;
+  getSubagentConversation?(
+    query: HerdrCoreSubagentConversationQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreConversationPageResponse>;
+  subscribeConversationStream?(
+    params: {
+      readonly address: string;
+      readonly from?: number;
+    },
+    handlers: HerdrCoreConversationStreamHandlers,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  fetchConversationImage?(name: string, signal?: AbortSignal): Promise<Blob>;
 }
 
 export function getDesktopHerdrCoreApi(): DesktopHerdrCoreApi | undefined {
@@ -1227,7 +1260,570 @@ export function createHerdrCoreClient(
         reader.releaseLock();
       }
     },
+    getConversation: async (query, signal) =>
+      normalizeConversationPageResponse(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreConversationPageResponse>(() =>
+              teamHubApi.GET(
+                "/api/v1/computers/{computerId}/herdr-core/terminal/conversation",
+                {
+                  params: {
+                    path: { computerId },
+                    query: {
+                      address: query.address,
+                      before: query.before,
+                      since: query.since,
+                      limit: query.limit,
+                    },
+                  },
+                  signal,
+                },
+              ),
+            )
+          : requestJson<HerdrCoreConversationPageResponse>(
+              "/terminal/conversation",
+              {
+                query: {
+                  address: query.address,
+                  before: query.before,
+                  since: query.since,
+                  limit: query.limit,
+                },
+                signal,
+              },
+            )),
+      ),
+    getSubagentConversation: async (query, signal) => {
+      const toolId = query.tool_id.trim();
+      if (!VALID_HERDR_TOOL_ID_RE.test(toolId) || toolId.includes("..")) {
+        throw new HerdrCoreApiError({
+          status: 400,
+          kind: "error",
+          code: "INVALID_REQUEST",
+          message: "Invalid subagent identifier.",
+        });
+      }
+      return normalizeConversationPageResponse(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreConversationPageResponse>(() =>
+              teamHubApi.GET(
+                "/api/v1/computers/{computerId}/herdr-core/terminal/conversation/subagent",
+                {
+                  params: {
+                    path: { computerId },
+                    query: {
+                      address: query.address,
+                      tool_id: toolId,
+                      before: query.before,
+                      limit: query.limit,
+                    },
+                  },
+                  signal,
+                },
+              ),
+            )
+          : requestJson<HerdrCoreConversationPageResponse>(
+              "/terminal/conversation/subagent",
+              {
+                query: {
+                  address: query.address,
+                  tool_id: toolId,
+                  before: query.before,
+                  limit: query.limit,
+                },
+                signal,
+              },
+            )),
+      );
+    },
+    fetchConversationImage: async (name, signal) => {
+      const trimmed = name.trim();
+      if (!VALID_HERDR_IMAGE_NAME_RE.test(trimmed)) {
+        throw new HerdrCoreApiError({
+          status: 400,
+          kind: "error",
+          code: "INVALID_REQUEST",
+          message: "Invalid image name.",
+        });
+      }
+      if (teamHubApi) {
+        const blob = await runTeamHub<Blob>(() =>
+          teamHubApi.GET(
+            "/api/v1/computers/{computerId}/herdr-core/image/{name}",
+            {
+              params: { path: { computerId, name: trimmed } },
+              parseAs: "blob",
+              signal,
+            },
+          ),
+        );
+        if (!(blob instanceof Blob)) {
+          throw new HerdrCoreApiError({
+            status: 502,
+            kind: "error",
+            message: "Invalid image payload.",
+          });
+        }
+        return blob;
+      }
+      const url = `${apiBase}/image/${encodeURIComponent(trimmed)}`;
+      const headers: Record<string, string> = {};
+      if (direct?.token) {
+        headers.authorization = `Bearer ${direct.token}`;
+      }
+      let response: Response;
+      try {
+        response = await fetchImpl(url, {
+          method: "GET",
+          headers,
+          credentials: direct ? "omit" : "include",
+          signal,
+        });
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          throw error;
+        }
+        throw new HerdrCoreApiError({
+          status: 0,
+          kind: "offline",
+          message:
+            error instanceof Error
+              ? error.message
+              : "Network request for image failed.",
+        });
+      }
+      if (!response.ok) {
+        throw new HerdrCoreApiError({
+          status: response.status,
+          kind: classifyHttpError(response.status, undefined),
+          message: `Image request failed (${response.status})`,
+        });
+      }
+      return await response.blob();
+    },
+    subscribeConversationStream: async (params, handlers, signal) => {
+      let response: Response;
+      if (teamHubApi) {
+        try {
+          const result = await teamHubApi.GET(
+            "/api/v1/computers/{computerId}/herdr-core/terminal/conversation/stream",
+            {
+              params: {
+                path: { computerId },
+                query: {
+                  address: params.address,
+                  from: params.from,
+                },
+              },
+              headers: {
+                accept: "text/event-stream",
+              },
+              parseAs: "stream",
+              cache: "no-store",
+              signal,
+            },
+          );
+          response = result.response;
+        } catch (error) {
+          mapTeamHubError(error);
+        }
+      } else {
+        const url = new URL(`${apiBase}/terminal/conversation/stream`);
+        url.searchParams.set("address", params.address);
+        if (params.from !== undefined && params.from >= 0) {
+          url.searchParams.set("from", String(params.from));
+        }
+        const headers: Record<string, string> = {
+          accept: "text/event-stream",
+        };
+        if (direct?.token) {
+          headers.authorization = `Bearer ${direct.token}`;
+        }
+        try {
+          response = await fetchImpl(url.toString(), {
+            method: "GET",
+            headers,
+            credentials: direct ? "omit" : "include",
+            cache: "no-store",
+            signal,
+          });
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") {
+            throw error;
+          }
+          throw new HerdrCoreApiError({
+            status: 0,
+            kind: "offline",
+            message:
+              error instanceof Error
+                ? error.message
+                : "Network error opening conversation stream.",
+          });
+        }
+      }
+
+      if (!response.ok) {
+        let code: string | undefined;
+        let message = `Conversation stream failed (${response.status})`;
+        try {
+          const parsed = (await response.json()) as {
+            readonly error?: {
+              readonly code?: string;
+              readonly message?: string;
+            };
+          };
+          if (parsed.error?.code) code = parsed.error.code;
+          if (parsed.error?.message) message = parsed.error.message;
+        } catch {
+          // Non-JSON error body.
+        }
+        throw new HerdrCoreApiError({
+          status: response.status,
+          kind:
+            response.status === 404 && code?.toUpperCase() === "NOT_FOUND"
+              ? "not_implemented"
+              : classifyHttpError(response.status, code, message),
+          code,
+          message,
+        });
+      }
+
+      const body = response.body;
+      if (
+        !body ||
+        response.headers
+          .get("content-type")
+          ?.split(";")[0]
+          ?.trim()
+          .toLowerCase() !== "text/event-stream"
+      ) {
+        void body?.cancel().catch(() => undefined);
+        throw new HerdrCoreApiError({
+          status: response.status,
+          kind: "unavailable",
+          message: "Expected a conversation event stream.",
+        });
+      }
+
+      const reader = body.getReader();
+      let opened = false;
+      const cancel = () => {
+        void reader.cancel().catch(() => undefined);
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let currentEvent = "message";
+      let dataLines: string[] = [];
+
+      const flushEvent = () => {
+        if (dataLines.length === 0) {
+          currentEvent = "message";
+          return;
+        }
+        const rawData = dataLines.join("\n");
+        const eventType = currentEvent;
+        currentEvent = "message";
+        dataLines = [];
+        const parsed = parseHerdrCoreConversationSseEvent(eventType, rawData);
+        if (parsed && !signal?.aborted) {
+          if (!opened) {
+            opened = true;
+            handlers.onOpen?.();
+          }
+          handlers.onMessage(parsed);
+        }
+      };
+
+      const consumeLines = (chunk: string) => {
+        buffer += chunk;
+        let nl = buffer.indexOf("\n");
+        while (nl !== -1) {
+          let line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (line.endsWith("\r")) {
+            line = line.slice(0, -1);
+          }
+          if (line === "") {
+            flushEvent();
+          } else if (line.startsWith(":")) {
+            // Keepalive comment line.
+          } else if (line.startsWith("event:")) {
+            currentEvent = line.slice("event:".length).trim() || "message";
+          } else if (line.startsWith("data:")) {
+            const value = line.slice("data:".length);
+            dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+          }
+          nl = buffer.indexOf("\n");
+        }
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            consumeLines(decoder.decode(value, { stream: true }));
+          }
+        }
+        const tail = decoder.decode();
+        if (tail) consumeLines(tail);
+        if (buffer.length > 0) {
+          consumeLines("\n");
+        }
+        flushEvent();
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+        reader.releaseLock();
+      }
+    },
   };
+}
+
+const VALID_CONVERSATION_AGENTS = new Set<HerdrCoreConversationAgentV2>([
+  "claude",
+  "codex",
+  "pi",
+  "omp",
+  "agy",
+  "opencode",
+  "grok",
+]);
+
+function normalizeAgentV2(
+  value: unknown,
+): HerdrCoreConversationAgentV2 | undefined {
+  if (typeof value !== "string") return undefined;
+  const lowered = value.trim().toLowerCase() as HerdrCoreConversationAgentV2;
+  return VALID_CONVERSATION_AGENTS.has(lowered) ? lowered : undefined;
+}
+
+function normalizeNonNegNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+function isValidConversationItem(
+  value: unknown,
+): value is HerdrCoreConversationItem {
+  return (
+    isNonNullObject(value) &&
+    typeof value.id === "string" &&
+    value.id.length > 0 &&
+    typeof value.kind === "string" &&
+    typeof value.text === "string"
+  );
+}
+
+function isValidTodo(value: unknown): value is HerdrCoreConversationTodo {
+  return (
+    isNonNullObject(value) &&
+    typeof value.content === "string" &&
+    typeof value.status === "string"
+  );
+}
+
+function isValidQueued(
+  value: unknown,
+): value is HerdrCoreConversationQueuedMessage {
+  return (
+    isNonNullObject(value) &&
+    typeof value.id === "string" &&
+    typeof value.text === "string"
+  );
+}
+
+function isValidPendingSubagent(
+  value: unknown,
+): value is HerdrCoreConversationPendingSubagent {
+  return (
+    isNonNullObject(value) &&
+    typeof value.tool_id === "string" &&
+    value.tool_id.length > 0 &&
+    typeof value.running === "boolean"
+  );
+}
+
+function normalizeSettings(
+  value: unknown,
+): HerdrCoreConversationSettings | undefined {
+  if (!isNonNullObject(value)) return undefined;
+  const out: {
+    model?: string;
+    effort?: string;
+    permission_mode?: string;
+    context_tokens?: number;
+    git_branch?: string;
+  } = {};
+  if (typeof value.model === "string" && value.model.trim()) {
+    out.model = value.model.trim();
+  }
+  if (typeof value.effort === "string" && value.effort.trim()) {
+    out.effort = value.effort.trim();
+  }
+  if (
+    typeof value.permission_mode === "string" &&
+    value.permission_mode.trim()
+  ) {
+    out.permission_mode = value.permission_mode.trim();
+  }
+  if (
+    typeof value.context_tokens === "number" &&
+    Number.isFinite(value.context_tokens) &&
+    value.context_tokens >= 0
+  ) {
+    out.context_tokens = Math.floor(value.context_tokens);
+  }
+  if (typeof value.git_branch === "string" && value.git_branch.trim()) {
+    out.git_branch = value.git_branch.trim();
+  }
+  return out;
+}
+
+export function normalizeConversationPageResponse(
+  raw: HerdrCoreConversationPageResponse | null | undefined,
+): HerdrCoreConversationPageResponse {
+  if (!raw || typeof raw !== "object") {
+    return {
+      supported: false,
+      start: 0,
+      end: 0,
+      has_more: false,
+      items: [],
+    };
+  }
+  const agent = normalizeAgentV2(raw.agent);
+  const sessionId =
+    typeof raw.session_id === "string" && raw.session_id.length > 0
+      ? raw.session_id
+      : undefined;
+  const items = Array.isArray(raw.items)
+    ? raw.items.filter(isValidConversationItem)
+    : [];
+  const todos = Array.isArray(raw.todos)
+    ? raw.todos.filter(isValidTodo)
+    : undefined;
+  const queued = Array.isArray(raw.queued)
+    ? raw.queued.filter(isValidQueued)
+    : undefined;
+  const settings = normalizeSettings(raw.settings);
+  const pendingSubagents = Array.isArray(raw.pending_subagents)
+    ? raw.pending_subagents.filter(isValidPendingSubagent)
+    : undefined;
+  return {
+    supported: Boolean(raw.supported),
+    ...(agent ? { agent } : {}),
+    ...(sessionId ? { session_id: sessionId } : {}),
+    start: normalizeNonNegNumber(raw.start, 0),
+    end: normalizeNonNegNumber(raw.end, 0),
+    has_more: Boolean(raw.has_more),
+    items,
+    ...(todos ? { todos } : {}),
+    ...(queued ? { queued } : {}),
+    ...(settings ? { settings } : {}),
+    ...(pendingSubagents ? { pending_subagents: pendingSubagents } : {}),
+  };
+}
+
+export function parseHerdrCoreConversationSseEvent(
+  eventType: string,
+  rawData: string,
+): HerdrCoreConversationStreamMessage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawData);
+  } catch {
+    return null;
+  }
+  if (!isNonNullObject(parsed)) return null;
+  const obj = parsed;
+
+  switch (eventType) {
+    case "items": {
+      const items = Array.isArray(obj.items)
+        ? obj.items.filter(isValidConversationItem)
+        : [];
+      const agent = normalizeAgentV2(obj.agent);
+      const sessionId =
+        typeof obj.session_id === "string" && obj.session_id.length > 0
+          ? obj.session_id
+          : undefined;
+      return {
+        kind: "items",
+        data: {
+          ...(agent ? { agent } : {}),
+          ...(sessionId ? { session_id: sessionId } : {}),
+          start: normalizeNonNegNumber(obj.start, 0),
+          end: normalizeNonNegNumber(obj.end, 0),
+          has_more: Boolean(obj.has_more),
+          items,
+        },
+      };
+    }
+    case "todos":
+      return {
+        kind: "todos",
+        todos: Array.isArray(obj.todos) ? obj.todos.filter(isValidTodo) : [],
+      };
+    case "queued":
+      return {
+        kind: "queued",
+        queued: Array.isArray(obj.queued)
+          ? obj.queued.filter(isValidQueued)
+          : [],
+      };
+    case "settings": {
+      const settings = normalizeSettings(obj.settings ?? obj);
+      return settings ? { kind: "settings", settings } : null;
+    }
+    case "subagents":
+      return {
+        kind: "subagents",
+        pending_subagents: Array.isArray(obj.pending_subagents)
+          ? obj.pending_subagents.filter(isValidPendingSubagent)
+          : [],
+      };
+    case "session_changed": {
+      const agent = normalizeAgentV2(obj.agent);
+      const sessionId =
+        typeof obj.session_id === "string" && obj.session_id.length > 0
+          ? obj.session_id
+          : undefined;
+      return {
+        kind: "session_changed",
+        data: {
+          ...(agent ? { agent } : {}),
+          ...(sessionId ? { session_id: sessionId } : {}),
+          start: normalizeNonNegNumber(obj.start, 0),
+          end: normalizeNonNegNumber(obj.end, 0),
+        },
+      };
+    }
+    case "tick": {
+      const agent = normalizeAgentV2(obj.agent);
+      const sessionId =
+        typeof obj.session_id === "string" && obj.session_id.length > 0
+          ? obj.session_id
+          : undefined;
+      return {
+        kind: "tick",
+        data: {
+          ...(typeof obj.supported === "boolean"
+            ? { supported: obj.supported }
+            : {}),
+          ...(agent ? { agent } : {}),
+          ...(sessionId ? { session_id: sessionId } : {}),
+          ...(typeof obj.offset === "number" && Number.isFinite(obj.offset)
+            ? { offset: obj.offset }
+            : {}),
+        },
+      };
+    }
+    default:
+      return null;
+  }
 }
 
 function parseHerdrCoreSseEvent(

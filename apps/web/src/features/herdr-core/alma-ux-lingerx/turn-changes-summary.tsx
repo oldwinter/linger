@@ -10,13 +10,17 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import type { HerdrCoreConversation } from "../types";
+import type {
+  HerdrCoreConversation,
+  HerdrCoreConversationItem,
+} from "../types";
 import { parseUnifiedDiff, type UnifiedDiffLine } from "../unified-diff";
 import { useHerdrClipboard } from "../use-herdr-clipboard";
 import { herdrCoreUxMessages as ux } from "./herdr-core-ux.messages";
 
 export type HerdrCoreConversationEntry =
-  HerdrCoreConversation["entries"][number];
+  | HerdrCoreConversation["entries"][number]
+  | HerdrCoreConversationItem;
 
 const MAX_COLLAPSED_DIFF_LINES = 400;
 
@@ -141,8 +145,37 @@ function parseRawDiffLines(
   return { filePath, added, removed, lines };
 }
 
+function readV2Tool(
+  entry: HerdrCoreConversationEntry,
+): HerdrCoreConversationItem["tool"] | undefined {
+  if ("tool" in entry && entry.tool && typeof entry.tool === "object") {
+    return entry.tool;
+  }
+  return undefined;
+}
+
+function readLegacyField(
+  entry: HerdrCoreConversationEntry,
+  key: "name" | "result",
+): string {
+  const val = (entry as Record<string, unknown>)[key];
+  return typeof val === "string" ? val : "";
+}
+
 function inferToolFilePath(entry: HerdrCoreConversationEntry): string {
-  const text = typeof entry.text === "string" ? entry.text.trim() : "";
+  const v2Tool = readV2Tool(entry);
+  if (v2Tool?.input && typeof v2Tool.input === "object") {
+    for (const key of ["file_path", "path", "filePath", "target_file"]) {
+      const candidate = v2Tool.input[key];
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        return candidate.trim();
+      }
+    }
+  }
+  const summaryText =
+    typeof v2Tool?.summary === "string" ? v2Tool.summary.trim() : "";
+  const text =
+    summaryText || (typeof entry.text === "string" ? entry.text.trim() : "");
   const firstLine = text.split(/\r?\n/u)[0]?.trim() ?? "";
   const updateMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/iu.exec(
     firstLine,
@@ -159,9 +192,64 @@ function inferToolFilePath(entry: HerdrCoreConversationEntry): string {
   ) {
     return firstLine;
   }
-  return typeof entry.name === "string" && entry.name.trim()
-    ? entry.name.trim()
-    : "file";
+  const fallbackName =
+    v2Tool?.name?.trim() || readLegacyField(entry, "name").trim();
+  return fallbackName || "file";
+}
+
+function synthesizeEditInputDiff(
+  filePath: string,
+  input: Record<string, unknown> | undefined,
+): TurnFileChange | null {
+  if (!input) return null;
+  const oldStr =
+    typeof input.old_string === "string"
+      ? input.old_string
+      : typeof input.old_str === "string"
+        ? input.old_str
+        : null;
+  const newStr =
+    typeof input.new_string === "string"
+      ? input.new_string
+      : typeof input.new_str === "string"
+        ? input.new_str
+        : null;
+  if (oldStr === null && newStr === null) return null;
+  const lines: UnifiedDiffLine[] = [];
+  let removed = 0;
+  let added = 0;
+  if (oldStr) {
+    oldStr
+      .replace(/\r\n/gu, "\n")
+      .split("\n")
+      .forEach((line, idx) => {
+        removed += 1;
+        lines.push({
+          id: `${filePath}:in-del:${idx}`,
+          kind: "remove",
+          oldLine: idx + 1,
+          newLine: null,
+          raw: `-${line}`,
+        });
+      });
+  }
+  if (newStr) {
+    newStr
+      .replace(/\r\n/gu, "\n")
+      .split("\n")
+      .forEach((line, idx) => {
+        added += 1;
+        lines.push({
+          id: `${filePath}:in-add:${idx}`,
+          kind: "add",
+          oldLine: null,
+          newLine: idx + 1,
+          raw: `+${line}`,
+        });
+      });
+  }
+  if (added === 0 && removed === 0) return null;
+  return { filePath, added, removed, lines };
 }
 
 function extractEntryChanges(
@@ -169,10 +257,7 @@ function extractEntryChanges(
 ): TurnFileChange[] {
   if (entry.kind === "diff") {
     const safeText = typeof entry.text === "string" ? entry.text : "";
-    const fallbackName =
-      typeof entry.name === "string" && entry.name.trim()
-        ? entry.name.trim()
-        : "changes";
+    const fallbackName = readLegacyField(entry, "name").trim() || "changes";
     const parsed = parseUnifiedDiff(safeText, fallbackName);
     if (
       parsed.length > 0 &&
@@ -190,18 +275,24 @@ function extractEntryChanges(
   }
 
   if (entry.kind === "tool") {
-    const toolName =
-      typeof entry.name === "string" ? entry.name.trim().toLowerCase() : "";
-    if (!FILE_EDIT_TOOL_NAMES.has(toolName)) return [];
+    const v2Tool = readV2Tool(entry);
+    const rawName = v2Tool?.name ?? readLegacyField(entry, "name");
+    const toolName = rawName.trim().toLowerCase();
+    const explicitDiff = typeof v2Tool?.diff === "string" ? v2Tool.diff : "";
+    if (!explicitDiff && !FILE_EDIT_TOOL_NAMES.has(toolName)) return [];
 
     const text = typeof entry.text === "string" ? entry.text : "";
-    const result = typeof entry.result === "string" ? entry.result : "";
-    const candidateDiff =
-      result.includes("@@") ||
-      result.includes("\n+") ||
-      result.includes("\n-") ||
-      result.startsWith("+") ||
-      result.startsWith("-")
+    const result =
+      typeof v2Tool?.result === "string"
+        ? v2Tool.result
+        : readLegacyField(entry, "result");
+    const candidateDiff = explicitDiff
+      ? explicitDiff
+      : result.includes("@@") ||
+          result.includes("\n+") ||
+          result.includes("\n-") ||
+          result.startsWith("+") ||
+          result.startsWith("-")
         ? result
         : text;
     const fallbackPath = inferToolFilePath(entry);
@@ -222,8 +313,19 @@ function extractEntryChanges(
     const rawFallback = parseRawDiffLines(fallbackPath, candidateDiff);
     if (rawFallback) return [rawFallback];
 
-    if ((toolName === "write" || toolName === "write_file") && text) {
-      const contentLines = result ? result.split(/\r?\n/u) : [];
+    if (v2Tool?.input) {
+      const fromInput = synthesizeEditInputDiff(fallbackPath, v2Tool.input);
+      if (fromInput) return [fromInput];
+    }
+
+    if (
+      (toolName === "write" || toolName === "write_file") &&
+      (text || v2Tool?.input)
+    ) {
+      const inputContent =
+        typeof v2Tool?.input?.content === "string" ? v2Tool.input.content : "";
+      const body = inputContent || result;
+      const contentLines = body ? body.split(/\r?\n/u) : [];
       if (contentLines.length > 0 && contentLines.some((l) => l.length > 0)) {
         return [
           {
