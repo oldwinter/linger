@@ -2477,21 +2477,21 @@ export function RoomSecondaryNavigation({
                     );
                   }
                   const peer = room.direct_peer!;
-                  const name =
-                    typeof peer.display_name === "string"
-                      ? peer.display_name
-                      : "";
                   const displayName = actorDisplayName(peer, t);
                   const isWorking = runningRooms.has(room.id);
                   const agentComputer = layout.identity(peer.id);
                   if (isRenamingRow && renaming.kind === "agent") {
+                    const name =
+                      typeof peer.display_name === "string"
+                        ? peer.display_name
+                        : "";
                     return (
                       <NavRowInlineRename
                         avatar={
                           <ActorAvatar
                             actorId={peer.id}
                             kind={peer.kind}
-                            name={name}
+                            name={displayName}
                             size="nav"
                           />
                         }
@@ -2606,7 +2606,7 @@ export function RoomSecondaryNavigation({
                         {!isDirectCollapsed && roomTasks.length > 0 ? (
                           <RoomRunningTasksBadge
                             now={workingClock.now}
-                            roomName={name}
+                            roomName={displayName}
                             tasks={roomTasks}
                           />
                         ) : null}
@@ -2615,7 +2615,7 @@ export function RoomSecondaryNavigation({
                             accountId={accountId}
                             failedRun={directFailedRun}
                             onNavigate={onCloseMobile}
-                            roomName={name}
+                            roomName={displayName}
                             tenantId={tenant.id}
                           />
                         ) : null}
@@ -2638,7 +2638,7 @@ export function RoomSecondaryNavigation({
                             }
                             expanded={isSideChatsExpanded}
                             listId={sideChatListId}
-                            name={name}
+                            name={displayName}
                             onToggle={() => toggleSideChatParent(room.id)}
                             rollup={sideChatRollup}
                             roomId={room.id}
@@ -2656,7 +2656,7 @@ export function RoomSecondaryNavigation({
                             {canCreateForAgent ? (
                               <button
                                 aria-label={t(roomListMessages.newSideChatFor, {
-                                  name,
+                                  name: displayName,
                                 })}
                                 className="flex shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                                 data-testid={`agent-new-side-chat-${room.id}`}
@@ -2767,7 +2767,7 @@ export function RoomSecondaryNavigation({
                           activityTitle={parentActivityTitle}
                           computerIdentity={agentComputer}
                           draftName={
-                            draftRoomIds.has(room.id) ? name : undefined
+                            draftRoomIds.has(room.id) ? displayName : undefined
                           }
                           duration={durationFor(room.id)}
                           failed={
@@ -2797,7 +2797,7 @@ export function RoomSecondaryNavigation({
                             archiveSideChatMutation.mutate(sideChat)
                           }
                           onNavigate={completeNavigation}
-                          parentName={name}
+                          parentName={displayName}
                           parentRoomId={room.id}
                           relativeNow={relativeNow}
                           runningRoomIds={runningRooms}
@@ -3264,39 +3264,41 @@ function SnoozedRoomsLine({
       {expanded ? (
         <>
           <ul className="mt-0.5 space-y-0.5 pr-2 pb-1 pl-6">
-            {rooms.map((room) => (
-              <li
-                className="flex items-center gap-2 text-xs leading-4 text-muted-foreground"
-                key={room.id}
-              >
-                <span className="min-w-0 flex-1 truncate">{room.name}</span>
-                {room.pinned_at ? <RoomPinnedMarker /> : null}
-                {room.pinned_at ? (
-                  // Pinning is the only thing this removes; the Room stays
-                  // snoozed, and Bring back never touches the pin.
+            {rooms.map((room) => {
+              const name =
+                room.kind === "direct"
+                  ? actorDisplayName(room.direct_peer, t) || room.name
+                  : room.name;
+              return (
+                <li
+                  className="flex items-center gap-2 text-xs leading-4 text-muted-foreground"
+                  key={room.id}
+                >
+                  <span className="min-w-0 flex-1 truncate">{name}</span>
+                  {room.pinned_at ? <RoomPinnedMarker /> : null}
+                  {room.pinned_at ? (
+                    // Pinning is the only thing this removes; the Room stays
+                    // snoozed, and Bring back never touches the pin.
+                    <button
+                      aria-label={t(roomListMessages.unpinChat, { name })}
+                      className="shrink-0 rounded-sm font-medium text-foreground underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => onUnpin(room.id)}
+                      type="button"
+                    >
+                      {t(roomListMessages.unpin)}
+                    </button>
+                  ) : null}
                   <button
-                    aria-label={t(roomListMessages.unpinChat, {
-                      name: room.name,
-                    })}
+                    aria-label={t(roomListMessages.bringBackRoom, { name })}
                     className="shrink-0 rounded-sm font-medium text-foreground underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => onUnpin(room.id)}
+                    onClick={() => onBringBack(room.id)}
                     type="button"
                   >
-                    {t(roomListMessages.unpin)}
+                    {t(roomListMessages.bringBack)}
                   </button>
-                ) : null}
-                <button
-                  aria-label={t(roomListMessages.bringBackRoom, {
-                    name: room.name,
-                  })}
-                  className="shrink-0 rounded-sm font-medium text-foreground underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={() => onBringBack(room.id)}
-                  type="button"
-                >
-                  {t(roomListMessages.bringBack)}
-                </button>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
           {unpinFailed ? (
             <p
@@ -3873,11 +3875,7 @@ function AnotherMeCard({
 }) {
   const t = useT();
   const { resolved: resolvedTheme } = useTheme();
-  const name =
-    typeof room.direct_peer?.display_name === "string" &&
-    room.direct_peer.display_name
-      ? room.direct_peer.display_name
-      : "Another Me";
+  const name = actorDisplayName(room.direct_peer, t) || "Another Me";
   const quiet = useAnotherMeQuiet(accountId);
   const agentRecord = useAgentAvatarRecord(room.direct_peer?.id);
   const brand = agentAvatarAppearance(
