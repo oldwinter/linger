@@ -30,14 +30,11 @@ const (
 	antigravityInstallationIDName   = "installation_id"
 )
 
-// antigravityBootstrapFiles lists the managed config, auth, and identity files
-// seeded into an isolated Antigravity app data directory.
-var antigravityBootstrapFiles = []string{
-	"settings.json",
-	"antigravity-oauth-token",
-	".linger-auth-source.sha256",
-	antigravityInstallationIDName,
-}
+// Protect every login path even when Keychain prevents staging the files.
+var (
+	antigravityConfigFiles    = []string{"settings.json", antigravityInstallationIDName}
+	antigravityBootstrapFiles = slices.Concat(antigravityConfigFiles, daemonws.AntigravityOAuthFilesAndMarkers())
+)
 
 var (
 	antigravityURLPattern           = regexp.MustCompile(`https?://[^\s"'<>)\]]+`)
@@ -173,7 +170,7 @@ func prepareAntigravityLaunchEnv(profile Profile, spec RunSpec, hookDir string, 
 //
 // Security invariants across platforms:
 //   - Workspace, hookDir, and realRuntimeHome (holding the real settings.json,
-//     antigravity-oauth-token, .linger-auth-source.sha256, and installation_id)
+//     OAuth files, source markers, and installation_id)
 //     are always locked in ReadOnlyPaths and never placed in WritablePaths.
 //   - On macOS Seatbelt (last-match-wins), the staged bootstrap files inside
 //     sweepHome are additionally locked in ReadOnlyPaths so Seatbelt emits
@@ -329,15 +326,22 @@ func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, profile Profil
 			return "", err
 		}
 	}
+	var seed daemonws.AntigravityRuntimeHomeOptions
+	if realRuntimeHome == "" || runtime.GOOS == "darwin" && !profile.AntigravityFileWrapper {
+		seed = *antigravityBackgroundSeed(context.Background(), profile.Env, profile.AntigravityFileWrapper, false, daemonws.AntigravityFileLogin{})
+	}
 	if realRuntimeHome == "" {
-		seed := antigravityBackgroundSeed(context.Background(), profile.Env, profile.AntigravityFileWrapper, false, daemonws.AntigravityFileLogin{})
-		if err := daemonws.SeedAntigravityAppDataDirWithOptions(sweepAppData, profile.Env, *seed); err != nil {
+		if err := daemonws.SeedAntigravityAppDataDirWithOptions(sweepAppData, profile.Env, seed); err != nil {
 			return "", err
 		}
 		return sweepAppData, nil
 	}
+	// A fresh sweep has no confirmed login to preserve during a store outage.
+	if seed.PreserveLogin {
+		return "", daemonws.ErrAntigravityLoginUnavailable
+	}
 	sourceAppData := daemonws.AntigravityAppDataDir(realRuntimeHome)
-	if err := copyAntigravityBootstrapFiles(sourceAppData, sweepAppData); err != nil {
+	if err := copyAntigravityBootstrapFiles(sourceAppData, sweepAppData, seed.UseHostKeychain); err != nil {
 		return "", err
 	}
 	if err := ensureAntigravitySweepInstallationID(sweepAppData); err != nil {
@@ -346,7 +350,7 @@ func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, profile Profil
 	return sweepAppData, nil
 }
 
-func copyAntigravityBootstrapFiles(sourceAppData, destAppData string) error {
+func copyAntigravityBootstrapFiles(sourceAppData, destAppData string, useHostKeychain bool) error {
 	info, err := os.Lstat(sourceAppData)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -363,7 +367,11 @@ func copyAntigravityBootstrapFiles(sourceAppData, destAppData string) error {
 	}
 	defer root.Close()
 
-	for _, name := range antigravityBootstrapFiles {
+	files := antigravityBootstrapFiles
+	if useHostKeychain {
+		files = antigravityConfigFiles
+	}
+	for _, name := range files {
 		data, ok, readErr := readRegularFileFromRoot(root, name, antigravitySweepSeedMaxBytes)
 		if readErr != nil {
 			return readErr
@@ -374,6 +382,10 @@ func copyAntigravityBootstrapFiles(sourceAppData, destAppData string) error {
 		if err := privfs.WriteFile(filepath.Join(destAppData, name), data, true); err != nil {
 			return err
 		}
+	}
+	if useHostKeychain {
+		// A stale keyring-unavailable marker would force agy back to file storage.
+		return nil
 	}
 	markerRel := filepath.Join(antigravityCacheSubdir, daemonws.AntigravityKeyringUnavailableFile)
 	if cacheInfo, cacheErr := root.Lstat(antigravityCacheSubdir); cacheErr == nil && cacheInfo.Mode()&os.ModeSymlink == 0 && cacheInfo.IsDir() {

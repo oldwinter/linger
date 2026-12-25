@@ -42,11 +42,22 @@ const (
 // unsafe (for example a symlink or EPERM under sandbox restrictions).
 var ErrRuntimeHomeUnwritable = errors.New(FailureCodeRuntimeHomeUnwritable)
 
-var antigravitySeedFiles = []string{
+var antigravityOAuthFiles = [...]string{
 	antigravityOAuthTokenFile,
 	antigravityUnifiedOAuthTokenFile,
 	antigravityUnifiedOAuthSessionFile,
-	antigravitySettingsFile,
+}
+
+var antigravitySeedFiles = append(antigravityOAuthFiles[:], antigravitySettingsFile)
+
+// AntigravityOAuthFilesAndMarkers returns the app data filenames for file
+// logins and their per-file source digests. Each caller gets a fresh slice.
+func AntigravityOAuthFilesAndMarkers() []string {
+	files := make([]string, 0, 2*len(antigravityOAuthFiles))
+	for _, name := range antigravityOAuthFiles {
+		files = append(files, name, antigravityLoginMarker("", name))
+	}
+	return files
 }
 
 // antigravitySettingsAllowedKeys defines the strict allowlist of non-security
@@ -268,7 +279,7 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
 	retain := options.IndependentWrapper
 	if options.PreserveLogin || retain {
-		for _, name := range []string{antigravityOAuthTokenFile, antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthSessionFile} {
+		for _, name := range antigravityOAuthFiles {
 			info, err := homeRoot.Lstat(filepath.Join(appDataRel, name))
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -570,9 +581,9 @@ func antigravityCredentialRevision(environment map[string]string, sourceDir stri
 	}
 
 	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
-	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityOAuthTokenFile, antigravityOAuthTokenFile)
-	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthTokenFile)
-	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityUnifiedOAuthSessionFile, antigravityUnifiedOAuthSessionFile)
+	for _, name := range antigravityOAuthFiles {
+		writeAntigravitySeedFileHash(sum, environment, sourceDir, name, name)
+	}
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
