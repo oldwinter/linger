@@ -477,6 +477,70 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
       }),
     ).rejects.toThrow(/Canvas 2D context unavailable/i);
   });
+
+  it("localizes default names and formats large night-watch counts in exported cards", async () => {
+    await setLanguage("zh-CN");
+    const drawnTexts: string[] = [];
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+      createMockCanvas2DContext(drawnTexts),
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) =>
+      cb(null),
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+    );
+    const summary = makeRichLiveSummary();
+    summary.crew.topAgents[0]!.name = "New Agent";
+    summary.crew.highlightRoom!.title = "New Agent";
+    summary.rhythm.afterHoursAutonomyCount = 5707;
+    const zhText = zhCN.wrappedLingerx;
+
+    try {
+      await exporter.exportSummarySnapshot({
+        summary,
+        privacy: false,
+        shaderCanvas: null,
+        labels: {
+          wrappedWord: zhText.act5MedallionWrapped,
+          periodPill30d: zhText.act5PeriodPill30d,
+          samplePreviewWatermark: zhText.samplePill,
+          installedEyebrow: zhText.act1InstalledEyebrow,
+          installedUnknown: zhText.act1InstalledUnknown,
+          messagesLabel: zhText.act1MessagesAwakened,
+          automationsLabel: zhText.act5AutomationsShort,
+          collaborationsLabel: zhText.act2CollaborationsLabel,
+          peakHourLabel: zhText.act1PeakHourLabel,
+          peakDayLabel: zhText.act1PeakWeekdayLabel,
+          topAgentEyebrow: zhText.act5TopAgentShort,
+          topRoomShort: zhText.act5TopRoomShort,
+          activeDaysLabel: zhText.act5ActiveDaysShort,
+          localPurityLabel: zhText.act5LocalPurityShort,
+          streakLabel: zhText.act5StreakShort,
+          streakUnit: zhText.act2StreakUnit,
+          dailyPaceLabel: zhText.act5DailyPaceShort,
+          nightWatchLabel: zhText.act5AfterHoursShort,
+          archetypeEyebrow: zhText.act2ArchetypeEyebrow,
+          archetypeTitle: zhText.archetypeLocalSovereignTitle,
+          archetypeDesc: zhText.archetypeLocalSovereignDesc,
+          peakWeekdayText: zhText.weekdayThu,
+          redactedAgent: "Agent",
+          redactedRoom: zhText.redactedRoom,
+          redactedDate: "•••• ••",
+          locale: "zh-CN",
+        },
+      });
+    } finally {
+      await setLanguage("en");
+    }
+    expect(drawnTexts).toContain("5,707");
+    expect(
+      drawnTexts.filter((text) => text === zhCN.starterAgent.newAgentName),
+    ).toHaveLength(1);
+    expect(drawnTexts).toContain(
+      `${zhText.act5TopRoomShort}: ${zhCN.starterAgent.newAgentName}`,
+    );
+  });
 });
 
 function createMemoryStorage(): Storage {
@@ -596,6 +660,122 @@ describe("WrappedLingerxPage & entry components", () => {
     const strip = await screen.findByTestId("wrapped-sample-strip");
     expect(strip).toBeVisible();
     expect(within(strip).getByTestId("wrapped-sample-pill")).toBeVisible();
+  });
+
+  it("keeps the intro title as one accessible label and exposes period state", async () => {
+    await setLanguage("en");
+    renderWrappedPage({ summaryResponse: makeRichLiveSummary() });
+
+    const intro = screen.getByTestId("wrapped-stage-intro");
+    const heading = within(intro).getByRole("heading", {
+      level: 1,
+      name: "Your 2026 LingerX Wrapped",
+    });
+    expect(heading).toHaveAttribute("aria-label", "Your 2026 LingerX Wrapped");
+    expect(
+      heading.querySelectorAll(".lxw-intro-word-bright[aria-hidden='true']"),
+    ).toHaveLength(2);
+    expect(screen.getByTestId("wrapped-period-30d")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    fireEvent.click(screen.getByTestId("wrapped-period-30d"));
+    expect(screen.getByTestId("wrapped-period-30d")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("isolates inactive Wrapped stages from the accessibility tree and keyboard focus", async () => {
+    await setLanguage("en");
+    renderWrappedPage({ summaryResponse: makeRichLiveSummary() });
+
+    const stageIds = [
+      "wrapped-stage-intro",
+      "wrapped-stage-rhythm",
+      "wrapped-stage-crew",
+      "wrapped-stage-local",
+      "wrapped-stage-wallpaper",
+      "wrapped-stage-summary",
+    ];
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveAttribute(
+      "aria-hidden",
+      "false",
+    );
+    expect(screen.getByTestId("wrapped-stage-intro")).not.toHaveAttribute(
+      "inert",
+    );
+    for (const stageId of stageIds.slice(1)) {
+      expect(screen.getByTestId(stageId)).toHaveAttribute(
+        "aria-hidden",
+        "true",
+      );
+      expect(screen.getByTestId(stageId)).toHaveAttribute("inert", "");
+    }
+
+    const start = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
+    expect(screen.getByTestId("wrapped-stage-rhythm")).toHaveAttribute(
+      "aria-hidden",
+      "false",
+    );
+    expect(screen.getByTestId("wrapped-stage-rhythm")).not.toHaveAttribute(
+      "inert",
+    );
+  });
+
+  it("localizes default names and channel IDs in zh-CN and formats Act 5 counts", async () => {
+    await setLanguage("zh-CN");
+    const summary = makeRichLiveSummary();
+    summary.crew.topAgents[0]!.name = "New Agent";
+    summary.crew.highlightRoom!.title = "New Agent";
+    summary.rhythm.afterHoursAutonomyCount = 5707;
+    const zhText = zhCN.wrappedLingerx;
+    summary.localAutonomy.channelsUsed = [
+      { id: "wechat", label: "WeChat", active: true },
+      { id: "mobile", label: "Mobile", active: true },
+      { id: "mobile_app", label: "Mobile App", active: true },
+      { id: "dingtalk", label: "DingTalk", active: true },
+      { id: "unknown_channel", label: "Custom Channel", active: true },
+    ];
+    renderWrappedPage({ summaryResponse: summary });
+
+    const start = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    fireEvent.click(screen.getByTestId("wrapped-pill-2"));
+    const act2 = screen.getByTestId("wrapped-stage-crew");
+    expect(
+      within(act2).getAllByText(zhCN.starterAgent.newAgentName).length,
+    ).toBeGreaterThanOrEqual(2);
+
+    fireEvent.click(screen.getByTestId("wrapped-pill-3"));
+    const act3 = screen.getByTestId("wrapped-stage-local");
+    expect(within(act3).getByText(zhText.act3ChannelWechat)).toBeVisible();
+    expect(within(act3).getAllByText(zhText.act3ChannelMobile)).toHaveLength(2);
+    expect(within(act3).getByText(zhText.act3ChannelDingTalk)).toBeVisible();
+    expect(within(act3).getByText("Custom Channel")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("wrapped-pill-5"));
+    const act5 = screen.getByTestId("wrapped-stage-summary");
+    expect(
+      within(act5).getAllByText(zhCN.starterAgent.newAgentName),
+    ).toHaveLength(2);
+    expect(within(act5).getByText("5,707")).toBeVisible();
+    fireEvent.click(screen.getByTestId("wrapped-privacy-btn"));
+    expect(screen.getByTestId("wrapped-popover-period-year")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("wrapped-popover-period-30d")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
   });
 
   it("sends IANA tz, navigates all 5 acts with active-only canvases, enforces full Privacy Blur across every act, and opens highlight room", async () => {

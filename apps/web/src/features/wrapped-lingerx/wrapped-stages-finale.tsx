@@ -9,6 +9,7 @@ import {
 import { useEffect, useId, useLayoutEffect, useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { shouldIgnoreWrappedKeyboardEvent } from "./wrapped-keyboard";
@@ -55,6 +56,33 @@ import { wrappedLingerxMessages as m } from "./wrapped.messages";
 
 export type WrappedTelemetryStatus = "hidden" | "live" | "stale" | "offline";
 
+const CHANNEL_LABEL_MESSAGES = {
+  desktop: m.act3ChannelDesktop,
+  desktop_web: m.act3ChannelDesktopWeb,
+  dingtalk: m.act3ChannelDingTalk,
+  discord: m.act3ChannelDiscord,
+  feishu: m.act3ChannelFeishu,
+  imessage: m.act3ChannelIMessage,
+  lark: m.act3ChannelLark,
+  matrix: m.act3ChannelMatrix,
+  mattermost: m.act3ChannelMattermost,
+  mobile: m.act3ChannelMobile,
+  mobile_app: m.act3ChannelMobile,
+  signal: m.act3ChannelSignal,
+  slack: m.act3ChannelSlack,
+  telegram: m.act3ChannelTelegram,
+  web: m.act3ChannelWeb,
+  wechat: m.act3ChannelWechat,
+  whatsapp: m.act3ChannelWhatsapp,
+} as const;
+
+function channelMessageId(id: string): keyof typeof CHANNEL_LABEL_MESSAGES {
+  return id
+    .trim()
+    .toLowerCase()
+    .replaceAll("-", "_") as keyof typeof CHANNEL_LABEL_MESSAGES;
+}
+
 export function Act3LocalAutonomyStage({
   active,
   summary,
@@ -69,6 +97,10 @@ export function Act3LocalAutonomyStage({
   readonly privacy: boolean;
 }) {
   const t = useT();
+  const channelLabel = (id: string, fallback: string): string =>
+    CHANNEL_LABEL_MESSAGES[channelMessageId(id)]
+      ? t(CHANNEL_LABEL_MESSAGES[channelMessageId(id)])
+      : fallback;
   const la = summary.localAutonomy;
   const kg = la.knowledgeGrowth;
   const stampLabel =
@@ -148,8 +180,10 @@ export function Act3LocalAutonomyStage({
   return (
     <section
       aria-label={t(m.act3HeroTitle)}
+      aria-hidden={!active}
       className={`lxw-stage ${active ? "is-active" : ""}`}
       data-testid="wrapped-stage-local"
+      inert={!active}
     >
       <div className="lxw-grid-local">
         {/* Col 1 Row 1: Local-First Purity Gauge */}
@@ -287,7 +321,9 @@ export function Act3LocalAutonomyStage({
                 la.channelsUsed.map((ch) => (
                   <span className="lxw-channel-chip max-w-full" key={ch.id}>
                     <span aria-hidden="true" className="lxw-channel-dot" />
-                    <span className="[overflow-wrap:anywhere]">{ch.label}</span>
+                    <span className="[overflow-wrap:anywhere]">
+                      {channelLabel(ch.id, ch.label)}
+                    </span>
                   </span>
                 ))
               ) : (
@@ -467,8 +503,10 @@ export function Act4WallpaperStage({
   return (
     <section
       aria-label={t(m.act4Title)}
+      aria-hidden={!active}
       className={`lxw-stage lxw-stage-wallpaper ${active ? "is-active" : ""} ${revealed ? "is-revealed" : ""}`}
       data-testid="wrapped-stage-wallpaper"
+      inert={!active}
     >
       {/* Phase B: Full-bleed deterministic fluted wallpaper */}
       <div className="lxw-wallpaper-canvas-layer">
@@ -588,6 +626,10 @@ export function Act5SummaryStage({
     summary.meta.activeDays,
   );
   const topAgent = summary.crew.topAgents[0];
+  const topAgentName = topAgent ? agentDisplayName(topAgent.name, t) : "—";
+  const highlightRoomTitle = summary.crew.highlightRoom
+    ? agentDisplayName(summary.crew.highlightRoom.title, t)
+    : undefined;
   const pillText = formatPeriodPillText(
     summary.meta.period,
     summary.meta.year,
@@ -597,8 +639,10 @@ export function Act5SummaryStage({
   return (
     <section
       aria-label={t(m.chapterSummary)}
+      aria-hidden={!active}
       className={`lxw-stage ${active ? "is-active" : ""}`}
       data-testid="wrapped-stage-summary"
+      inert={!active}
     >
       <div className="lxw-grid-summary">
         {/* 1. Installed & Active Days (cols 1-2, rows 1-2) */}
@@ -743,15 +787,13 @@ export function Act5SummaryStage({
           <div className="lxw-metric-block">
             <div className="lxw-metric-eyebrow">{t(m.act5TopAgentShort)}</div>
             <div className="lxw-metric-value lxw-sensitive">
-              {topAgent ? (privacy ? t(m.redactedAgent) : topAgent.name) : "—"}
+              {topAgent ? (privacy ? t(m.redactedAgent) : topAgentName) : "—"}
             </div>
             {summary.crew.highlightRoom ? (
               <div className="lxw-metric-label lxw-sensitive">
                 {t(m.act5TopRoomShort)}:{" "}
                 <strong>
-                  {privacy
-                    ? t(m.redactedRoom)
-                    : summary.crew.highlightRoom.title}
+                  {privacy ? t(m.redactedRoom) : highlightRoomTitle}
                 </strong>
               </div>
             ) : null}
@@ -823,7 +865,7 @@ export function Act5SummaryStage({
           <div className="lxw-metric-block">
             <div className="lxw-metric-value lxw-sensitive">
               {redactText(
-                String(summary.rhythm.afterHoursAutonomyCount),
+                summary.rhythm.afterHoursAutonomyCount.toLocaleString(),
                 privacy,
               )}
             </div>
