@@ -35,7 +35,6 @@ import {
 } from "./at-app-discovery-lingerx";
 import type { RoomDraftScope } from "../room-drafts";
 import type { ComposerDraft } from "./use-composer-draft";
-import type { ComposerReferenceInsertion } from "./use-composer-reference-insertion";
 
 const mentionTabs = ["all", "people", "docs"] as const;
 const mentionTabsWithApps = ["all", "people", "docs", "apps"] as const;
@@ -433,9 +432,9 @@ export function useComposerPicker({
         }
       : undefined;
 
-  function wrapInsertion(
-    insertion: ComposerReferenceInsertion,
-  ): ComposerReferenceInsertion {
+  function wrapInsertion<
+    T extends { insertAtPickerItem: (item: AtPickerItem) => void },
+  >(insertion: T): T {
     return {
       ...insertion,
       insertAtPickerItem(item: AtPickerItem) {

@@ -26,10 +26,15 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubExternalAppList,
   TeamHubExternalConnectionList,
+  TeamHubActorRef,
 } from "@/features/teamhub/teamhub-types";
+import type { TeamHubMessageSkillReference } from "@/features/teamhub/teamhub-message-content";
+import type {
+  RoomComposerDocumentContext,
+  RoomComposerDocumentReference,
+} from "@/features/rooms/room-drafts";
 import { useT } from "@/i18n/use-translation";
 
-import type { ComposerDraft } from "../use-composer-draft";
 import {
   connectExternalAppPath,
   filterUnconnectedApps,
@@ -86,9 +91,21 @@ export interface AtAppDiscoveryMenuState {
   readonly visibleApps: readonly UnconnectedAppDiscoveryItem[];
 }
 
+export interface AtAppDiscoveryDraft {
+  readonly bodyRef: { readonly current: string };
+  readonly documentContexts: RoomComposerDocumentContext[];
+  readonly resolveReferences: (nextBody: string) => {
+    readonly documentReferences: RoomComposerDocumentReference[];
+    readonly selectedMentions: TeamHubActorRef[];
+    readonly selectedMentionTokens: Record<string, string>;
+    readonly skillReferences: TeamHubMessageSkillReference[];
+  };
+  readonly updateBody: (nextBody: string) => void;
+}
+
 export interface UseAtAppDiscoveryInput {
   readonly closePicker: () => void;
-  readonly draft: ComposerDraft;
+  readonly draft: AtAppDiscoveryDraft;
   readonly historyScope?: RoomDraftScope;
   readonly open: boolean;
   readonly query: string;
