@@ -39,6 +39,7 @@ export interface RoomDraftScope {
 }
 
 export interface RoomComposerDraft {
+  blockQuote?: RoomBlockQuote;
   contextMessages?: TeamHubMessage[];
   voiceMaterials?: VoiceDocumentSelection[];
   documentContexts: RoomComposerDocumentContext[];
@@ -47,6 +48,14 @@ export interface RoomComposerDraft {
   mentions: TeamHubActorRef[];
   mentionTokens?: Record<string, string>;
   skillReferences: TeamHubMessageSkillReference[];
+}
+
+/** Local draft metadata. Only the quoted Markdown travels with the Message. */
+export interface RoomBlockQuote {
+  kind: "code" | "diagram" | "table";
+  messageId: string;
+  start: number;
+  markdown: string;
 }
 
 /** A sent message the composer can bring back: its text and the references
@@ -130,6 +139,7 @@ export function writeRoomComposerDraft(
       .map(sanitizeDraftContextMessage);
     if (
       !draft.body &&
+      !draft.blockQuote &&
       draft.documentContexts.length === 0 &&
       !draft.voiceMaterials?.length &&
       !contextMessages?.length
@@ -449,6 +459,9 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
     }
     const mentionTokens = parseMentionTokens(candidate.mentionTokens);
     return {
+      ...(isBlockQuote(candidate.blockQuote)
+        ? { blockQuote: candidate.blockQuote }
+        : {}),
       ...(Array.isArray(candidate.contextMessages)
         ? {
             contextMessages: candidate.contextMessages
@@ -482,6 +495,22 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
   } catch {
     return emptyComposerDraft();
   }
+}
+
+function isBlockQuote(value: unknown): value is RoomBlockQuote {
+  return (
+    isRecord(value) &&
+    (value.kind === "table" ||
+      value.kind === "diagram" ||
+      value.kind === "code") &&
+    typeof value.messageId === "string" &&
+    !!value.messageId &&
+    typeof value.start === "number" &&
+    Number.isSafeInteger(value.start) &&
+    value.start >= 0 &&
+    typeof value.markdown === "string" &&
+    !!value.markdown
+  );
 }
 
 export function isVoiceDocumentSelection(

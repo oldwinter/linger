@@ -11,16 +11,22 @@ import {
   computeMaxComposerHeight,
 } from "./chat-ux-lingerx/chat-ux-preferences";
 import type { MessageComposerHandle } from "./message-composer";
+import { translate } from "@/i18n/language";
+import { chatMessages } from "./chat.messages";
 import type { ComposerAttachments } from "./use-composer-attachments";
 import type { ComposerDraft } from "./use-composer-draft";
 import type { ComposerPicker } from "./use-composer-picker";
-import type { ComposerQuoteReply } from "./use-composer-quote-reply";
+import type {
+  ComposerBlockQuote,
+  ComposerQuoteReply,
+} from "./use-composer-quote-reply";
 import type { ComposerReferenceInsertion } from "./use-composer-reference-insertion";
 import { useVoiceModeTextareaLayout } from "./voice-mode/use-voice-mode-textarea-layout";
 
 const maximumComposerHeight = 400;
 
 export interface ComposerTextareaInput {
+  blockQuote: ComposerBlockQuote;
   attachments: ComposerAttachments;
   customHeight?: number | null;
   draft: ComposerDraft;
@@ -33,6 +39,7 @@ export interface ComposerTextareaInput {
 
 /** Exposes the composer handle and keeps the editor's size and caret in sync. */
 export function useComposerTextarea({
+  blockQuote,
   attachments: {
     addFiles,
     attachmentIntentKeyRef,
@@ -77,6 +84,7 @@ export function useComposerTextarea({
       selectedSkillsRef.current = [];
     },
     clearDraft: () => {
+      blockQuote.remove();
       setDocumentContexts([]);
       updateBody("", []);
       setAttachmentError(null);
@@ -137,7 +145,20 @@ export function useComposerTextarea({
       updateBody(nextBody);
       textareaRef.current?.focus();
     },
-    stageQuoteReply,
+    stageQuoteReply: (reply) => {
+      if (
+        blockQuote.quote &&
+        blockQuote.quote.messageId === reply.sourceMessageId
+      ) {
+        setMessageError(translate(chatMessages.quoteConflict));
+        return;
+      }
+      stageQuoteReply(reply);
+    },
+    stageBlockQuote: blockQuote.stage,
+    confirmBlockQuote: blockQuote.quote
+      ? () => !!blockQuote.quote && blockQuote.validate(blockQuote.quote)
+      : undefined,
   }));
 
   useVoiceModeTextareaLayout({

@@ -47,6 +47,23 @@ export const chatMessages = defineMessages("chat", {
   messageMenuCopySaveSection: "Copy & save",
   copySelectedText: "Copy selected text",
   quoteSelectedText: "Quote selected text",
+  quoteTable: "Quote this table",
+  quoteCode: "Quote this code block",
+  quoteDiagram: "Quote this diagram",
+  quoteTablePreview: "Quoted table",
+  quoteCodePreview: "Quoted code",
+  quoteDiagramPreview: "Quoted diagram",
+  quoteSource: "Go to source message",
+  quoteRemove: "Remove quoted block",
+  quoteUnmapped: "The exact source of this block could not be verified.",
+  quoteUnavailable:
+    "The original message is unavailable or has changed. Remove the quote to continue.",
+  quoteNotReady:
+    "The composer is unavailable. Try again when you can write here.",
+  quoteConflict:
+    "Remove the conflicting reply, material or quoted block to continue.",
+  quoteReference:
+    "A reference in this block could notify someone or link another resource. Your draft is unchanged.",
   copyMoreFormats: "Copy more formats",
   saveAndRoute: "Save & route",
   sending: "Sending...",

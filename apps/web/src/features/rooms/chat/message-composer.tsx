@@ -130,7 +130,13 @@ import {
   useComposerPicker,
 } from "./use-composer-picker";
 import type { StagedQuoteReply } from "./quote-reply";
-import { useComposerQuoteReply } from "./use-composer-quote-reply";
+import { BlockQuotePreview } from "./block-quote-preview";
+import {
+  useComposerQuoteReply,
+  useComposerBlockQuote,
+  type BlockQuoteOptions,
+} from "./use-composer-quote-reply";
+import type { RoomBlockQuote } from "../room-drafts";
 import { useComposerReferenceInsertion } from "./use-composer-reference-insertion";
 import { useComposerSend } from "./use-composer-send";
 import {
@@ -214,9 +220,12 @@ export interface MessageComposerHandle {
     mentionTokens?: Readonly<Record<string, string>>;
   }) => void;
   stageQuoteReply: (reply: StagedQuoteReply) => void;
+  stageBlockQuote?: (quote: RoomBlockQuote) => void;
+  confirmBlockQuote?: () => boolean;
 }
 
 export interface MessageComposerProps {
+  blockQuotes?: BlockQuoteOptions;
   voiceModeTarget?: VoiceModeTarget;
   isVoiceDraftCurrent?: (expectedText: string) => boolean;
   ariaLabel?: string;
@@ -390,6 +399,7 @@ function useMessageComposer(
     attachmentDraftKey,
     attachmentEnabled = false,
     autoFocus = false,
+    blockQuotes,
     commandHints = false,
     directAgent,
     disabled = false,
@@ -550,7 +560,19 @@ function useMessageComposer(
     : undefined;
   const chatComposer = ariaLabel === undefined;
   const restoreFocusAfterSendRef = useRef(false);
+  const quoteReply = useComposerQuoteReply({ draft });
+  const blockQuote = useComposerBlockQuote({
+    options: blockQuotes,
+    draft,
+    directAgent,
+    disabled: disabled || voice.voiceMode.entered,
+    stagedSourceId: quoteReply.stagedQuoteReply?.sourceMessageId,
+    conflict:
+      selectedContextMessages.length > 0 ||
+      Boolean(voice.voiceMaterials?.materials.length),
+  });
   const sending = useComposerSend({
+    blockQuote,
     attachments,
     deliveryMode: activeDeliveryMode,
     disabled,
@@ -678,7 +700,6 @@ function useMessageComposer(
     submitLabel,
     voice.voiceMode.entered,
   ]);
-  const quoteReply = useComposerQuoteReply({ draft });
   const clearReplyContext =
     selectedContextMessages.length > 0 && onRemoveContextMessage
       ? () => {
@@ -724,6 +745,7 @@ function useMessageComposer(
   );
   const resize = useComposerResizeViewport(resizeEnabled);
   useComposerTextarea({
+    blockQuote,
     attachments,
     customHeight: resize.customHeight,
     draft,
@@ -748,6 +770,7 @@ function useMessageComposer(
   const { body, currentReferences, updateBody } = draft;
   return {
     ...voiceTurn,
+    blockQuote,
     activeMentionIndex: picker.activeMentionIndex,
     activePickerLength: templateTarget?.open ? 0 : picker.activePickerLength,
     availableMentionTabs: picker.availableMentionTabs,
@@ -906,6 +929,7 @@ function MessageComposerView({
       ).filter((agent) => !agentPeek.busyAgentIds.includes(agent.id))
     : [];
   const compact =
+    !controller.blockQuote.quote &&
     documentContexts.length === 0 &&
     controller.unresolvedDocuments.length === 0 &&
     selectedContextMessages.length === 0 &&
@@ -1005,6 +1029,12 @@ function MessageComposerView({
         <StagedQuoteStrip
           onDismiss={dismissQuoteReply}
           reply={stagedQuoteReply}
+        />
+        <BlockQuotePreview
+          {...controller.blockQuote}
+          disabled={
+            controller.disabled || voiceMode.entered || controller.submitting
+          }
         />
         <AttachmentError
           message={attachmentError ?? failedUploadMessage(selectedFiles, t)}
@@ -1401,6 +1431,7 @@ function ComposerCommandHints({
 function ComposerSendControls({
   controller: {
     attachmentEnabled,
+    blockQuote,
     body,
     deliveryMode,
     disabled,
@@ -1474,7 +1505,7 @@ function ComposerSendControls({
       voiceModeControls={
         voiceModeTarget &&
         (!voiceOff || slimVoicePackInstallable) &&
-        ((voiceModeEmpty && !draftHasMentions) ||
+        ((voiceModeEmpty && !draftHasMentions && !blockQuote.quote) ||
           voiceMode.entered ||
           voiceSessionActiveHere) ? (
           <Suspense fallback={null}>
@@ -1502,6 +1533,7 @@ function ComposerSendControls({
         body.trim().length > TEAMHUB_MESSAGE_MAX_LENGTH ||
         selectedFiles.some((attachment) => attachment.status !== "ready") ||
         (!body.trim() &&
+          !blockQuote.quote &&
           selectedFiles.length === 0 &&
           documentContexts.length === 0)
       }
