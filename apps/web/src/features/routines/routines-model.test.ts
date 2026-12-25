@@ -5,6 +5,7 @@ import type {
   TeamHubRoutine,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import { loadTranslation } from "@/i18n/language";
 
 import {
   compareUpcomingRoutines,
@@ -65,6 +66,39 @@ function makeRoutine(overrides: Partial<TeamHubRoutine> = {}): TeamHubRoutine {
 }
 
 describe("routines-model", () => {
+  it("localizes only built-in target names and keeps raw two-argument labels", async () => {
+    const { t } = await loadTranslation("zh-CN");
+    const peer = { ...makeRoom().created_by, display_name: "New Agent" };
+    const direct = makeRoom({
+      kind: "direct",
+      direct_peer: { ...peer, kind: "agent" },
+    });
+    const wechat = makeRoom({ channel: "wechat", name: "WeChat" });
+    expect(roomLabelFor(direct, direct.id)).toBe("New Agent");
+    expect(roomLabelFor(wechat, wechat.id)).toBe("WeChat");
+    expect(roomLabelFor(direct, direct.id, t)).toBe("\u65b0 Agent");
+    expect(roomLabelFor(wechat, wechat.id, t)).toBe("\u5fae\u4fe1");
+    expect(roomLabelFor({ ...direct, direct_peer: peer }, direct.id, t)).toBe(
+      "New Agent",
+    );
+    const renamed = { ...peer, kind: "agent" as const, display_name: "Pilot" };
+    expect(
+      roomLabelFor({ ...direct, direct_peer: renamed }, direct.id, t),
+    ).toBe("Pilot");
+    expect(roomLabelFor({ ...wechat, name: "Team inbox" }, wechat.id, t)).toBe(
+      "Team inbox",
+    );
+    expect(roomLabelFor(makeRoom({ name: "WeChat" }), "id", t)).toBe("WeChat");
+    expect(
+      roomLabelFor(
+        makeRoom({ channel: "feishu", name: "Feishu / Lark" }),
+        "id",
+        t,
+      ),
+    ).toBe("\u98de\u4e66");
+    expect(roomLabelFor(makeRoom({ name: "" }), "id", t)).toBe("id");
+  });
+
   it("computes accurate stats across active, paused, event_wait, listener, and done buckets", () => {
     const routines: TeamHubRoutine[] = [
       makeRoutine({ id: "r-active", enabled: true }),

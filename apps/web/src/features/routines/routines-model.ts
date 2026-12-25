@@ -1,15 +1,21 @@
-import type {
-  TeamHubRoomListItem,
-  TeamHubRoutine,
-  TeamHubScheduledRoutine,
-  TeamHubTenantAgent,
-} from "@/features/teamhub/teamhub-types";
+import {
+  channelDisplayName,
+  normalizeChannelProvider,
+} from "@/features/rooms/side-chat/another-me-channels-lingerx/channel-registry";
 import {
   isCompletedOneShotRoutine,
   isScheduled,
   routineEventRules,
   sanitizeExternalTargetDisplay,
 } from "@/features/rooms/task-sidebar/routine-cadence";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
+import type {
+  TeamHubRoomListItem,
+  TeamHubRoutine,
+  TeamHubScheduledRoutine,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
+import { sourceTranslation, type Translate } from "@/i18n/language";
 
 export type RoutineFilterStatus =
   | "all"
@@ -186,15 +192,31 @@ export function computeRoutineStats(
 export function roomLabelFor(
   room: TeamHubRoomListItem | undefined,
   fallbackId: string,
+  t?: Translate,
 ): string {
   const safeFallback = safeTrim(fallbackId);
   if (!room) return safeFallback;
-  const peerName =
-    room.kind === "direct" ? safeTrim(room.direct_peer?.display_name) : "";
-  if (peerName) {
-    return peerName;
+  if (room.kind === "direct") {
+    const peer = room.direct_peer;
+    const peerName = safeTrim(
+      t ? actorDisplayName(peer, t) : peer?.display_name,
+    );
+    if (peerName) return peerName;
   }
-  return safeTrim(room.name) || safeFallback;
+  const name = safeTrim(room.name);
+  if (t && room.channel) {
+    const provider = normalizeChannelProvider(room.channel);
+    // Only translate default Room names. TeamHub creates Feishu Rooms with both brands.
+    if (
+      provider &&
+      (!name ||
+        name === channelDisplayName(provider, sourceTranslation.t) ||
+        (provider === "feishu" && name === "Feishu / Lark"))
+    ) {
+      return channelDisplayName(provider, t);
+    }
+  }
+  return name || safeFallback;
 }
 
 export function isRoutineTargetArchived(
