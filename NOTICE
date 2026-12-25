@@ -202,4 +202,5 @@ README demo materials
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/node-services/src/agent/agent-features/soul-growth-lingerx/ (commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
     License text: third_party/licenses/alma-MIT.txt

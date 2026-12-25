@@ -107,6 +107,12 @@ const fullServices = () => ({
       version: "v1",
     },
   },
+  soulGrowth: {
+    registerAgent: vi.fn(),
+    refreshCache: vi.fn(async () => ({ enabled: true, traits: [] })),
+    getCachedInjectionTraits: vi.fn(() => ({ enabled: true, traits: [] })),
+    recordDirectUserMessage: vi.fn(async () => undefined),
+  },
 });
 
 const boundContext = (

@@ -16,6 +16,7 @@ import { parseWaitingBackgroundIdleTimeoutMs } from "./executor/waiting-backgrou
 /** Everything the Agent Service reads from the environment, read once at start. */
 export interface AgentServiceConfig {
   readonly home: string;
+  readonly soulGrowthDir: string;
   readonly contextHostRoot: string;
   readonly computerReleaseRoot: string;
   /** Root of the local NDJSON log files; absent, logs go to the terminal only. */
@@ -62,9 +63,14 @@ export function readAgentServiceConfig(
   const webPublicOrigin = environment.WEB_PUBLIC_ORIGIN?.trim() || undefined;
   const disableMemoryMaintenance =
     environment.LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE?.trim().toLowerCase();
+  const configuredSoulGrowthDir = environment.LINGER_SOUL_GROWTH_DIR?.trim();
+  const soulGrowthDir = configuredSoulGrowthDir
+    ? path.resolve(configuredSoulGrowthDir)
+    : path.join(home, "soul-growth");
   const gateway = parseRunnerGatewayConfiguration(environment);
   return {
     home,
+    soulGrowthDir,
     contextHostRoot: contextHostRoot(environment),
     computerReleaseRoot: computerReleaseRoot(environment),
     ...(logDirectory ? { logDirectory } : {}),

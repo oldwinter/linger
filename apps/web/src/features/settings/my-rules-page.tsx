@@ -6,7 +6,7 @@ import {
   PinOffIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { QuietRemindersControl } from "@/features/rooms/another-me-quiet-control";
@@ -45,6 +45,12 @@ import {
   shadowRuleIds,
 } from "./shadow-rule-review";
 import { SettingsPageHeading } from "./settings-page-heading";
+
+const SoulGrowthCard = lazy(() =>
+  import("@/features/soul-growth-lingerx/soul-growth-card").then((module) => ({
+    default: module.SoulGrowthCard,
+  })),
+);
 
 const mandateLabel: Record<TeamHubProactiveMandate, Message<string>> = {
   none: m.mandateNone,
@@ -151,6 +157,9 @@ export function MyRulesPage() {
           tenantId={tenantId}
         />
       )}
+      <Suspense fallback={null}>
+        <SoulGrowthCard agentId="anotherme" context="anotherme" />
+      </Suspense>
     </div>
   );
 }

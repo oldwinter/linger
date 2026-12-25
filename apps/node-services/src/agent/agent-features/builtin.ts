@@ -46,6 +46,10 @@ import {
 } from "./room-reply-guard/feature.js";
 import { createRunStatusFeature } from "./run-status/feature.js";
 import {
+  createSoulGrowthFeature,
+  type SoulGrowthFeatureDeps,
+} from "./soul-growth-lingerx/feature.js";
+import {
   createUserMemoryFeature,
   type UserMemoryResolver,
   type UserMemoryTracker,
@@ -114,6 +118,8 @@ export interface BuiltinFeatureServices {
   readonly replyRhythm?: { readonly settings?: ReplyRhythmSettings };
   /** Confirms persisted Room replies on Runtime stop; absent disables it. */
   readonly roomReplyGuard?: Pick<RoomReplyGuardFeatureDeps, "readReplyStatus">;
+  /** Independent sidecar soul-growth traits injection; absent disables it. */
+  readonly soulGrowth?: SoulGrowthFeatureDeps["service"];
   /**
    * Domain merger for per-message text contributions. Defaults to the
    * prompt-domain notification-sentinel merger.
@@ -278,6 +284,15 @@ const MODULE_ASSEMBLY: Record<AgentFeatureModuleName, BuiltinModuleAssembly> = {
   },
   "run-status": {
     service: () => createRunStatusFeature(),
+  },
+  "soul-growth-lingerx": {
+    service: (services) =>
+      services.soulGrowth
+        ? createSoulGrowthFeature({
+            service: services.soulGrowth,
+            logger: services.logger,
+          })
+        : undefined,
   },
   "user-memory": {
     service: (services) =>

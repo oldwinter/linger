@@ -97,6 +97,8 @@ export interface BootstrapAgentManagerOptions {
    * again.
    */
   modelCall?: RuntimeModelCall;
+  /** Independent sidecar soul-growth service; off when absent. */
+  soulGrowth?: import("../agent-features/builtin.js").BuiltinFeatureServices["soulGrowth"];
 }
 
 export interface AgentManagerApplication {
@@ -186,6 +188,7 @@ export const bootstrapAgentManager = async (
     ...(memoryModelCall
       ? { agentMemoryMaintenance: { modelCall: memoryModelCall } }
       : {}),
+    ...(options.soulGrowth ? { soulGrowth: options.soulGrowth } : {}),
     identityResolver:
       options.identityResolver ??
       createAgentIdentityHttpResolver({

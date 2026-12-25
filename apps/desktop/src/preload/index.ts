@@ -46,6 +46,7 @@ import {
   type TeachTaskSessionSnapshot,
 } from "../shared/teach-task.js";
 import { WRAPPED_IPC } from "../shared/wrapped.js";
+import { createSoulGrowthPreloadApi } from "../shared/soul-growth-lingerx.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -774,6 +775,7 @@ const api: LingerDesktopApi = {
       };
     },
   },
+  soulGrowth: createSoulGrowthPreloadApi(ipcRenderer),
 };
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);

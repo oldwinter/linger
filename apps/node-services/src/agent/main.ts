@@ -39,6 +39,10 @@ import {
   createAgentLogger,
   setAgentLogDirectory,
 } from "./observability/agent-log.js";
+import {
+  mountSoulGrowthRoutes,
+  SoulGrowthService,
+} from "./agent-features/soul-growth-lingerx/index.js";
 import { loadComputerRelease } from "./runner-gateway/computer-release.js";
 import {
   createComputerInstallRoute,
@@ -114,6 +118,8 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
     createComputerInstallRoute(computerInstallation),
   );
   let runnerGateway: RunnerGateway | undefined;
+  let soulGrowthService: SoulGrowthService | undefined;
+  let unmountSoulGrowthRoutes: (() => void) | undefined;
   try {
     const localComputerRegistry = config.runnerGateway
       ? createTeamHubLocalComputerRegistry(runtimeStateClient)
@@ -225,6 +231,26 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
         }),
       });
 
+    const soulGrowthLogger = createAgentLogger({ component: "soul-growth" });
+    soulGrowthService = new SoulGrowthService({
+      storageDir: config.soulGrowthDir,
+      logger: soulGrowthLogger,
+      ...(modelCall ? { modelCall } : {}),
+      ...(runnerGateway
+        ? {
+            getLocalModelsSnapshot: (computerId) =>
+              runnerGateway?.localModelsSnapshot(computerId),
+          }
+        : {}),
+    });
+    unmountSoulGrowthRoutes = mountSoulGrowthRoutes({
+      http: host.http,
+      service: soulGrowthService,
+      serviceToken: inboundServiceToken,
+      logger: soulGrowthLogger,
+    });
+    soulGrowthService.start();
+
     await removeRetiredAgentState(config.home, config.contextHostRoot);
     signal.throwIfAborted();
     const application = await bootstrapAgentManager({
@@ -244,6 +270,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       disableMemoryMaintenance: config.disableMemoryMaintenance,
       waitingBackgroundIdleTimeoutMs: config.waitingBackgroundIdleTimeoutMs,
       ...(modelCall ? { modelCall } : {}),
+      soulGrowth: soulGrowthService,
       serviceToken,
       inboundServiceToken,
       runtimeStateClient,
@@ -278,6 +305,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       ...(modelQueueControls ? { modelQueueControls } : {}),
       stop: async () => {
         try {
+          unmountSoulGrowthRoutes?.();
+          unmountSoulGrowthRoutes = undefined;
+          await soulGrowthService?.stop();
           await application.close();
         } finally {
           runnerGateway?.close();
@@ -286,6 +316,8 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       },
     };
   } catch (error) {
+    unmountSoulGrowthRoutes?.();
+    await soulGrowthService?.stop().catch(() => undefined);
     runnerGateway?.close();
     unmountInstall();
     throw error;
