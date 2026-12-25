@@ -744,3 +744,337 @@ func TestRunBoundedAntigravityUsageCommandEnvAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func cliUsageJSONWithExtraGeminiBucket(extraBucketJSON string, reset5h, resetWeekly string) string {
+	return fmt.Sprintf(`{
+		"conversation_id": "",
+		"status": "SUCCESS",
+		"command": {
+			"name": "usage",
+			"data": {
+				"groups": [
+					{
+						"name": "Gemini Models",
+						"buckets": [
+							{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6,"reset_time":%q},
+							{"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":%q},
+							%s
+						]
+					},
+					{
+						"name": "Claude and GPT models",
+						"buckets": [
+							{"id":"3p-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":%q},
+							{"id":"3p-5h","window":"5h","remaining_fraction":1}
+						]
+					}
+				]
+			}
+		}
+	}`, resetWeekly, reset5h, extraBucketJSON, resetWeekly)
+}
+
+func TestAntigravityQuotaCLIAdditionalAndUnmodeledWindows(t *testing.T) {
+	exe := fakeOfficialAgyBinary(t)
+	newExecutor := func(now *time.Time, payload string, cliCalls *atomic.Int32) (*QuotaCooldownTracker, string, QuotaLimitEvent, Executor, OperationSpec, pinnedOperationIdentity) {
+		q, key, event := testLoginQuota(now)
+		t.Cleanup(q.Close)
+		inspector := NewAntigravityAccountInspector(AntigravityAccountInspectorOptions{
+			Environment: func() map[string]string { return map[string]string{"HOME": t.TempDir()} },
+			ResolveOrca: func(string, map[string]string) string { return "" },
+			RunCLIUsage: func(context.Context, string, map[string]string) ([]byte, error) {
+				cliCalls.Add(1)
+				return []byte(payload), nil
+			},
+		})
+		pin := pinnedOperationIdentity{
+			accountKeyHash:        "login-a",
+			credFingerprint:       "fp-a",
+			hasHostActiveIdentity: true,
+			hostKeychainActive:    true,
+			hostActiveIdentity:    ws.AntigravityPublicIdentity{Subject: "sub-a", AccountKeyHash: "login-a"},
+		}
+		spec := OperationSpec{
+			Provider:               "antigravity",
+			Model:                  "gemini-4-neon",
+			ExecutablePath:         exe,
+			AntigravityLoginSource: ws.AntigravityStorageKeychain,
+		}
+		exec := Executor{
+			QuotaCooldown:                    q,
+			AntigravityQuotaInspector:        inspector,
+			AntigravityCredentialFingerprint: func(map[string]string) string { return "fp-a" },
+		}
+		return q, key, event, exec, spec, pin
+	}
+
+	t.Run("exhausted_daily_retains_and_tightens_cooldown_with_suppression", func(t *testing.T) {
+		now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
+		dailyReset := now.Add(4 * time.Hour)
+		payload := cliUsageJSONWithExtraGeminiBucket(
+			fmt.Sprintf(`{"id":"gemini-daily","window":"daily","remaining_fraction":0,"reset_time":%q}`, dailyReset.Format(time.RFC3339)),
+			now.Add(2*time.Hour).Format(time.RFC3339),
+			now.Add(24*time.Hour).Format(time.RFC3339),
+		)
+		var cliCalls atomic.Int32
+		q, key, _, exec, spec, pin := newExecutor(&now, payload, &cliCalls)
+
+		now = now.Add(time.Minute)
+		_, active, cooling := exec.checkLoginQuota(t.Context(), spec, pin)
+		if !cooling {
+			t.Fatal("exhausted gemini-daily falsely cleared cooldown")
+		}
+		if !active.ResetsAt.Equal(dailyReset) || !active.ParsedResetTime {
+			t.Fatalf("resetsAt = (%v, %v), want (%v, true)", active.ResetsAt, active.ParsedResetTime, dailyReset)
+		}
+		if cliCalls.Load() != 1 {
+			t.Fatalf("cliCalls = %d, want 1", cliCalls.Load())
+		}
+
+		// Repeat within 5m freshness window must stay blocked without re-probing.
+		now = now.Add(2 * time.Minute)
+		if _, _, cooling := exec.checkLoginQuota(t.Context(), spec, pin); !cooling || cliCalls.Load() != 1 {
+			t.Fatalf("repeat during suppression: cooling=%v cliCalls=%d, want true/1", cooling, cliCalls.Load())
+		}
+		if _, ok := q.Active(key); !ok {
+			t.Fatal("cooldown entry disappeared while daily bucket remained exhausted")
+		}
+	})
+
+	t.Run("exhausted_daily_missing_reset_fails_closed", func(t *testing.T) {
+		now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
+		payload := cliUsageJSONWithExtraGeminiBucket(
+			`{"id":"gemini-daily","window":"daily","remaining_fraction":0}`,
+			now.Add(2*time.Hour).Format(time.RFC3339),
+			now.Add(24*time.Hour).Format(time.RFC3339),
+		)
+		var cliCalls atomic.Int32
+		_, _, event, exec, spec, pin := newExecutor(&now, payload, &cliCalls)
+
+		now = now.Add(time.Minute)
+		_, active, cooling := exec.checkLoginQuota(t.Context(), spec, pin)
+		if !cooling || !active.ResetsAt.Equal(event.ResetsAt) {
+			t.Fatalf("missing daily reset_time altered cooldown: cooling=%v resets=%v want=%v", cooling, active.ResetsAt, event.ResetsAt)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		bucket string
+	}{
+		{
+			name:   "unknown_window_monthly_exhausted_with_reset",
+			bucket: `{"id":"gemini-monthly","window":"monthly","remaining_fraction":0,"reset_time":"2026-12-28T00:00:00Z"}`,
+		},
+		{
+			name:   "unknown_window_monthly_exhausted_without_reset",
+			bucket: `{"id":"gemini-monthly","window":"monthly","remaining_fraction":0}`,
+		},
+		{
+			name:   "unknown_window_24h_exhausted",
+			bucket: `{"id":"gemini-24h","window":"24h","remaining_fraction":0,"reset_time":"2026-12-26T21:00:00Z"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
+			payload := cliUsageJSONWithExtraGeminiBucket(
+				tc.bucket,
+				now.Add(2*time.Hour).Format(time.RFC3339),
+				now.Add(24*time.Hour).Format(time.RFC3339),
+			)
+			var cliCalls atomic.Int32
+			_, _, event, exec, spec, pin := newExecutor(&now, payload, &cliCalls)
+
+			now = now.Add(time.Minute)
+			_, active, cooling := exec.checkLoginQuota(t.Context(), spec, pin)
+			if !cooling || !active.ResetsAt.Equal(event.ResetsAt) {
+				t.Fatalf("unmodeled exhausted bucket did not fail closed: cooling=%v resets=%v want=%v", cooling, active.ResetsAt, event.ResetsAt)
+			}
+		})
+	}
+
+	t.Run("all_buckets_including_daily_with_headroom_clears", func(t *testing.T) {
+		now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
+		payload := cliUsageJSONWithExtraGeminiBucket(
+			fmt.Sprintf(`{"id":"gemini-daily","window":"daily","remaining_fraction":0.4,"reset_time":%q}`, now.Add(4*time.Hour).Format(time.RFC3339)),
+			now.Add(2*time.Hour).Format(time.RFC3339),
+			now.Add(24*time.Hour).Format(time.RFC3339),
+		)
+		var cliCalls atomic.Int32
+		q, key, _, exec, spec, pin := newExecutor(&now, payload, &cliCalls)
+
+		now = now.Add(time.Minute)
+		if _, _, cooling := exec.checkLoginQuota(t.Context(), spec, pin); cooling {
+			t.Fatal("expected cooldown to clear when 5h, weekly, and daily all have headroom")
+		}
+		if _, active := q.Active(key); active {
+			t.Fatal("cooldown entry remained after all windows reported headroom")
+		}
+	})
+}
+
+func TestAntigravityQuotaSingleflightSurvivesFirstCallerCancel(t *testing.T) {
+	now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
+	q, key, _ := testLoginQuota(&now)
+	t.Cleanup(q.Close)
+	now = now.Add(time.Minute)
+	exe := fakeOfficialAgyBinary(t)
+
+	var cliCalls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	probeSawCancel := make(chan bool, 1)
+	inspector := NewAntigravityAccountInspector(AntigravityAccountInspectorOptions{
+		Environment: func() map[string]string { return map[string]string{"HOME": t.TempDir()} },
+		ResolveOrca: func(string, map[string]string) string { return "" },
+		RunCLIUsage: func(ctx context.Context, _ string, _ map[string]string) ([]byte, error) {
+			cliCalls.Add(1)
+			close(started)
+			select {
+			case <-release:
+				probeSawCancel <- (ctx.Err() != nil)
+			case <-ctx.Done():
+				probeSawCancel <- true
+				return nil, ctx.Err()
+			}
+			return []byte(cliUsageJSON(0.85, 0.6, 1.0, 0.5, now.Add(time.Hour).Format(time.RFC3339), now.Add(24*time.Hour).Format(time.RFC3339))), nil
+		},
+	})
+	pin := pinnedOperationIdentity{
+		accountKeyHash:        "login-a",
+		credFingerprint:       "fp-a",
+		hasHostActiveIdentity: true,
+		hostKeychainActive:    true,
+		hostActiveIdentity:    ws.AntigravityPublicIdentity{Subject: "sub-a", AccountKeyHash: "login-a"},
+	}
+	spec := OperationSpec{
+		Provider:               "antigravity",
+		Model:                  "gemini-4-neon",
+		ExecutablePath:         exe,
+		AntigravityLoginSource: ws.AntigravityStorageKeychain,
+	}
+	executor := Executor{
+		QuotaCooldown:                    q,
+		AntigravityQuotaInspector:        inspector,
+		AntigravityCredentialFingerprint: func(map[string]string) string { return "fp-a" },
+	}
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	doneA := make(chan bool, 1)
+	go func() {
+		_, _, cooling := executor.checkLoginQuota(ctxA, spec, pin)
+		doneA <- cooling
+	}()
+	<-started
+
+	// Caller B joins while the shared probe is in flight.
+	doneB := make(chan bool, 1)
+	go func() {
+		_, _, cooling := executor.checkLoginQuota(t.Context(), spec, pin)
+		doneB <- cooling
+	}()
+
+	// Cancel Caller A mid-probe: Caller A must return promptly without aborting the shared probe.
+	cancelA()
+	select {
+	case <-doneA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled Caller A did not return promptly")
+	}
+
+	// Caller C arrives slightly after Caller A canceled and shares the same in-flight probe.
+	doneC := make(chan bool, 1)
+	go func() {
+		_, _, cooling := executor.checkLoginQuota(t.Context(), spec, pin)
+		doneC <- cooling
+	}()
+
+	close(release)
+	if <-probeSawCancel {
+		t.Fatal("canceling Caller A aborted the detached singleflight probe context")
+	}
+	if coolingB := <-doneB; coolingB {
+		t.Fatal("Caller B remained blocked after detached singleflight probe cleared cooldown")
+	}
+	if coolingC := <-doneC; coolingC {
+		t.Fatal("Caller C remained blocked after detached singleflight probe cleared cooldown")
+	}
+	if cliCalls.Load() != 1 {
+		t.Fatalf("cliCalls = %d, want 1 shared probe", cliCalls.Load())
+	}
+	if _, active := q.Active(key); active {
+		t.Fatal("cooldown entry remained after singleflight probe succeeded")
+	}
+}
+
+func TestAntigravityQuotaDetachedProbeShutdownCleanup(t *testing.T) {
+	now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
+	q, key, _ := testLoginQuota(&now)
+	now = now.Add(time.Minute)
+	exe := fakeOfficialAgyBinary(t)
+
+	started := make(chan struct{})
+	probeExited := make(chan error, 1)
+	inspector := NewAntigravityAccountInspector(AntigravityAccountInspectorOptions{
+		Environment: func() map[string]string { return map[string]string{"HOME": t.TempDir()} },
+		ResolveOrca: func(string, map[string]string) string { return "" },
+		RunCLIUsage: func(ctx context.Context, _ string, _ map[string]string) ([]byte, error) {
+			close(started)
+			<-ctx.Done()
+			probeExited <- ctx.Err()
+			return nil, ctx.Err()
+		},
+	})
+	pin := pinnedOperationIdentity{
+		accountKeyHash:        "login-a",
+		credFingerprint:       "fp-a",
+		hasHostActiveIdentity: true,
+		hostKeychainActive:    true,
+		hostActiveIdentity:    ws.AntigravityPublicIdentity{Subject: "sub-a", AccountKeyHash: "login-a"},
+	}
+	spec := OperationSpec{
+		Provider:               "antigravity",
+		Model:                  "gemini-4-neon",
+		ExecutablePath:         exe,
+		AntigravityLoginSource: ws.AntigravityStorageKeychain,
+	}
+	executor := Executor{
+		QuotaCooldown:                    q,
+		AntigravityQuotaInspector:        inspector,
+		AntigravityCredentialFingerprint: func(map[string]string) string { return "fp-a" },
+	}
+
+	// Caller A cancels with zero other callers remaining.
+	ctxA, cancelA := context.WithCancel(t.Context())
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		executor.checkLoginQuota(ctxA, spec, pin)
+	}()
+	<-started
+	cancelA()
+	select {
+	case <-doneA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Caller A did not return on cancellation")
+	}
+
+	// Closing the tracker cancels the detached probe and cleans up cleanly with no leaked goroutines.
+	q.Close()
+	select {
+	case err := <-probeExited:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("detached probe exit err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("detached probe did not exit on tracker Close()")
+	}
+
+	q.mu.Lock()
+	entry := q.entries[key]
+	remainingProbes := len(q.activeProbes)
+	probeDone := entry.probeDone
+	q.mu.Unlock()
+	if remainingProbes != 0 || probeDone != nil {
+		t.Fatalf("shutdown cleanup incomplete: activeProbes=%d probeDone=%v", remainingProbes, probeDone)
+	}
+}

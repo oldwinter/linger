@@ -1119,6 +1119,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 		_, _ = native.StopAllParkedResidents()
 		_ = native.CloseAntigravitySharedHookEndpoint()
+		d.executor.QuotaCooldown.Close()
 		if d.stateDirectory != "" {
 			native.ConfigureAntigravityHookTempBase("")
 		}

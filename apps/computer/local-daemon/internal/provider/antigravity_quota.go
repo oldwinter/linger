@@ -124,22 +124,19 @@ func parseAntigravityCLIUsage(raw []byte, now time.Time) (*orcaRateLimitSnapshot
 	buckets := make([]orcaRateLimitBucket, 0, 4)
 	for _, group := range resp.Command.Data.Groups {
 		for _, item := range group.Buckets {
-			id := strings.TrimSpace(item.ID)
+			id := strings.ToLower(strings.TrimSpace(item.ID))
 			bucketGroup, windowFromID, found := strings.Cut(id, "-")
 			if !found || windowFromID == "" || (bucketGroup != AntigravityQuotaBucketGemini && bucketGroup != AntigravityQuotaBucket3P) {
 				return nil, false
 			}
 			window := strings.ToLower(strings.TrimSpace(item.Window))
-			if window != "" && window != strings.ToLower(windowFromID) {
+			if window != "" && window != windowFromID {
 				return nil, false
 			}
 			if window == "" {
-				window = strings.ToLower(windowFromID)
+				window = windowFromID
 			}
 			windowMinutes := antigravityCLIWindowMinutes(window)
-			if windowMinutes == 0 {
-				windowMinutes = 1
-			}
 			if item.RemainingFraction == nil {
 				return nil, false
 			}
@@ -190,24 +187,33 @@ func (r *orcaRateLimitSnapshot) quotaDeadline(bucket string, now time.Time) (dea
 	var short, weekly bool
 	seen := make(map[string]bool)
 	for _, b := range r.Buckets {
-		group, window, found := strings.Cut(b.ID, "-")
+		id := strings.ToLower(strings.TrimSpace(b.ID))
+		group, window, found := strings.Cut(id, "-")
 		if !found || window == "" || group != AntigravityQuotaBucketGemini && group != AntigravityQuotaBucket3P {
 			return time.Time{}, false
 		}
 		if group != bucket {
 			continue
 		}
-		if seen[b.ID] || b.WindowMinutes <= 0 || b.UsedPercent == nil || *b.UsedPercent < 0 || *b.UsedPercent > 100 {
+		if seen[id] || b.WindowMinutes <= 0 || b.UsedPercent == nil || *b.UsedPercent < 0 || *b.UsedPercent > 100 {
 			return time.Time{}, false
 		}
-		seen[b.ID] = true
+		seen[id] = true
 		switch window {
 		case "5h":
 			short = b.WindowMinutes == 300
 		case "weekly":
 			weekly = b.WindowMinutes == 10080
+		case "daily":
+			if b.WindowMinutes != 1440 {
+				return time.Time{}, false
+			}
+		default:
+			// Fail closed on unmodeled windows in the target family so an
+			// unrecognized quota window can never falsely clear a cooldown.
+			return time.Time{}, false
 		}
-		if *b.UsedPercent == 100 {
+		if *b.UsedPercent >= 100 {
 			if b.ResetsAt == nil {
 				return time.Time{}, false
 			}
@@ -428,22 +434,30 @@ func (t *QuotaCooldownTracker) verifyAntigravityQuotaWithCLI(
 	inspector *AntigravityAccountInspector,
 	cliProbe *antigravityCLIQuotaProbe,
 ) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	now := t.currentTime()
+	waitTimeout := antigravityQuotaTimeout
+	if cliProbe != nil {
+		waitTimeout = antigravityQuotaTimeout + antigravityCLIQuotaTimeout
+	}
+
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
 	entry := t.entries[key]
 	if entry == nil || entry.antigravitySubject != subject || !entry.resetsAt.After(now) ||
 		!entry.verifiedAt.IsZero() && !entry.verifiedAt.Before(entry.limitedAt) && now.Sub(entry.verifiedAt) < antigravityQuotaFreshness {
 		t.mu.Unlock()
 		return
 	}
-	waitTimeout := antigravityQuotaTimeout
-	if cliProbe != nil {
-		waitTimeout = antigravityQuotaTimeout + antigravityCLIQuotaTimeout
-	}
-	waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
-	defer cancelWait()
 	if done := entry.probeDone; done != nil {
 		t.mu.Unlock()
+		waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
+		defer cancelWait()
 		select {
 		case <-done:
 		case <-waitCtx.Done():
@@ -466,29 +480,66 @@ func (t *QuotaCooldownTracker) verifyAntigravityQuotaWithCLI(
 		return
 	}
 	read := t.quotaReadLocked(key, entry)
-	entry.probeDone = make(chan struct{})
+	done := make(chan struct{})
+	entry.probeDone = done
 	entry.probeBackoff = min(max(15*time.Second, 2*entry.probeBackoff), antigravityQuotaFreshness)
 	entry.probeAfter = now.Add(entry.probeBackoff)
+	// Detach the shared singleflight probe from the initiating caller's
+	// cancellation so canceling Caller A never aborts the refresh for Caller B,
+	// while still bounding the probe via timeouts and tracker Close().
+	probeCtx, probeCancel := context.WithCancel(context.WithoutCancel(ctx))
+	if t.activeProbes == nil {
+		t.activeProbes = make(map[uint64]context.CancelFunc)
+	}
+	t.nextProbeID++
+	probeID := t.nextProbeID
+	t.activeProbes[probeID] = probeCancel
+	t.probeWG.Add(1)
 	t.mu.Unlock()
 
-	defer func() {
-		t.mu.Lock()
-		close(entry.probeDone)
-		entry.probeDone = nil
-		t.mu.Unlock()
+	go func() {
+		defer func() {
+			probeCancel()
+			t.mu.Lock()
+			delete(t.activeProbes, probeID)
+			if entry.probeDone == done {
+				entry.probeDone = nil
+			}
+			close(done)
+			t.mu.Unlock()
+			t.probeWG.Done()
+		}()
+		t.runAntigravityQuotaProbe(probeCtx, key, subject, entry, read, cooldownAge, inspector, cliProbe)
 	}()
 
+	waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
+	defer cancelWait()
+	select {
+	case <-done:
+	case <-waitCtx.Done():
+	}
+}
+
+func (t *QuotaCooldownTracker) runAntigravityQuotaProbe(
+	probeCtx context.Context,
+	key, subject string,
+	entry *quotaCooldownEntry,
+	read antigravityQuotaRead,
+	cooldownAge time.Duration,
+	inspector *AntigravityAccountInspector,
+	cliProbe *antigravityCLIQuotaProbe,
+) {
 	applied := false
 	if subject != "" && inspector != nil {
 		// Use the daemon's trusted inspector environment, never a Run's PATH.
-		orcaCtx, cancelOrca := context.WithTimeout(ctx, antigravityQuotaTimeout)
+		orcaCtx, cancelOrca := context.WithTimeout(probeCtx, antigravityQuotaTimeout)
 		snapshot, err := inspector.inspect(orcaCtx, nil, true)
 		cancelOrca()
-		if err == nil && ctx.Err() == nil {
+		if err == nil && probeCtx.Err() == nil {
 			applied = t.applyAntigravityQuota(read, snapshot)
 		}
 	}
-	if applied || cliProbe == nil || inspector == nil || ctx.Err() != nil || airgap.Enabled() {
+	if applied || cliProbe == nil || inspector == nil || probeCtx.Err() != nil || airgap.Enabled() {
 		return
 	}
 	if cooldownAge < antigravityCLIMinCooldownAge {
@@ -509,10 +560,10 @@ func (t *QuotaCooldownTracker) verifyAntigravityQuotaWithCLI(
 		return
 	}
 	probeEnv := buildAntigravityCLIUsageEnv(inspector.effectiveEnv(nil), cliProbe.loginSource)
-	cliCtx, cancelCLI := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)
+	cliCtx, cancelCLI := context.WithTimeout(probeCtx, antigravityCLIQuotaTimeout)
 	raw, err := inspector.runCLIQuota(cliCtx, cliProbe.executable, probeEnv)
 	cancelCLI()
-	if err != nil || ctx.Err() != nil {
+	if err != nil || probeCtx.Err() != nil {
 		return
 	}
 	if cliProbe.verifyStillCurrent != nil && !cliProbe.verifyStillCurrent() {
