@@ -285,6 +285,13 @@ describe("SandboxPassport sanitizer and extractor", () => {
     );
 
     expect(extractSandboxPassportFromComputers([offline])).toBeNull();
+    // Strict multi-computer isolation: explicit placement on offline computer must NOT borrow another online computer's passport.
+    expect(
+      extractSandboxPassportFromComputers([offline, online], {
+        computer_id: "comp-offline",
+        runtime_type: "codex",
+      }),
+    ).toBeNull();
     const extracted = extractSandboxPassportFromComputers([offline, online], {
       computer_id: "comp-linux-1",
       runtime_type: "codex",

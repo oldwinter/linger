@@ -70,9 +70,14 @@ const MAX_DENIED_CATEGORIES = 32;
 const MAX_GIT_GATEWAY_REPOS = 32;
 
 const CREDENTIAL_DENIED_CATEGORIES = new Set<string>([
+  "cloud_credentials",
+  "container_credentials",
   "credentials",
   "env_secrets",
+  "gateway_secrets",
   "git_credentials",
+  "gpg_keys",
+  "host_keychain",
   "keychain",
   "keychains",
   "netrc",
@@ -256,13 +261,13 @@ export function extractSandboxPassportFromComputers(
     const placedComputer = onlineComputers.find(
       (item) => item.computer_id === targetComputerId,
     );
-    if (placedComputer) {
-      const placedPassport = extractPassportFromComputer(
-        placedComputer,
-        targetRuntimeType || undefined,
-      );
-      if (placedPassport) return placedPassport;
-    }
+    // Strict multi-computer isolation: never borrow another computer's passport
+    // when the Agent's placed computer is offline or omits a passport.
+    if (!placedComputer) return null;
+    return extractPassportFromComputer(
+      placedComputer,
+      targetRuntimeType || undefined,
+    );
   }
 
   for (const computer of onlineComputers) {
@@ -340,6 +345,8 @@ export function formatSandboxScopeLabel(symbol: string, t: Translate): string {
       return t(m.sandboxScopeTemp);
     case "playground":
       return t(m.sandboxScopePlayground);
+    case "runtime_home":
+      return t(m.sandboxScopeRuntimeHome);
     default:
       return symbol.replace(/[_-]+/g, " ");
   }
@@ -353,16 +360,26 @@ export function formatSandboxDeniedCategory(
     case "ssh":
     case "ssh_keys":
       return t(m.sandboxDeniedSsh);
+    case "gpg_keys":
+      return t(m.sandboxDeniedGpg);
+    case "host_keychain":
     case "keychain":
     case "keychains":
       return t(m.sandboxDeniedKeychain);
+    case "cloud_credentials":
+      return t(m.sandboxDeniedCloudCredentials);
+    case "container_credentials":
+      return t(m.sandboxDeniedContainerCredentials);
     case "credentials":
     case "git_credentials":
     case "netrc":
       return t(m.sandboxDeniedCredentials);
     case "env_secrets":
+    case "gateway_secrets":
     case "secrets":
       return t(m.sandboxDeniedSecrets);
+    case "desktop_bridge":
+      return t(m.sandboxDeniedDesktopBridge);
     case "browser_profiles":
       return t(m.sandboxDeniedBrowserProfiles);
     default:
