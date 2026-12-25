@@ -51,7 +51,7 @@ import type {
   HerdrCoreWorktreeStatusResponse,
 } from "./types";
 import {
-  collectDiffSnippet,
+  collectDiffSnippetRange,
   formatDiffLineAnnotation,
   parseUnifiedDiff,
   type UnifiedDiffFile,
@@ -76,6 +76,7 @@ export interface WorktreeDiffStepInViewProps {
   readonly onSendToRoomChat?: (text: string) => boolean;
   readonly onStageQuote?: (input: NewFileQuoteInput) => void;
   readonly focusTarget?: WorktreeDiffFocusTarget | null;
+  readonly onFocusTargetConsumed?: () => void;
   readonly onRefreshWorkbench: () => void;
 }
 
@@ -85,6 +86,8 @@ interface AnnotationAnchor {
   readonly lineNumber: number | null;
   readonly side: "old" | "new";
   readonly snippet: readonly string[];
+  readonly snippetStartLine: number | null;
+  readonly snippetEndLine: number | null;
 }
 
 interface SavedDraftEntry {
@@ -194,6 +197,7 @@ export function WorktreeDiffStepInView({
   onSendToRoomChat,
   onStageQuote,
   focusTarget = null,
+  onFocusTargetConsumed,
   onRefreshWorkbench,
 }: WorktreeDiffStepInViewProps) {
   const t = useT();
@@ -225,6 +229,10 @@ export function WorktreeDiffStepInView({
   const [treeRelPath, setTreeRelPath] = useState("");
   const [treeSearch, setTreeSearch] = useState("");
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
+  const [focusedLineAnchor, setFocusedLineAnchor] = useState<{
+    readonly filePath: string;
+    readonly lineNumber: number;
+  } | null>(null);
   const [annotation, setAnnotation] = useState<AnnotationAnchor | null>(null);
   const [commentText, setCommentText] = useState("");
   const [draftsByLineId, setDraftsByLineId] = useState<
@@ -258,6 +266,7 @@ export function WorktreeDiffStepInView({
     setNotice(null);
     setSelectedDiffPath("");
     setPreviewFilePath(null);
+    setFocusedLineAnchor(null);
   }, [terminal.address, terminal.created_ms]);
 
   const statusQuery = useQuery({
@@ -394,10 +403,13 @@ export function WorktreeDiffStepInView({
       return;
     }
     lastFocusNonceRef.current = focusTarget.nonce;
-    const matchesChanged = statusFiles.some(
+    const matchedChange = statusFiles.find(
       (change) => change.path === focusTarget.filePath,
     );
-    if (matchesChanged) {
+    if (matchedChange) {
+      if (stagedOnly && !matchedChange.staged) {
+        setStagedOnly(false);
+      }
       setPaneTab("changes");
       setPreviewFilePath(null);
       setSelectedDiffPath(focusTarget.filePath);
@@ -405,7 +417,35 @@ export function WorktreeDiffStepInView({
       setPaneTab("files");
       setPreviewFilePath(focusTarget.filePath);
     }
-  }, [focusTarget, statusFiles, statusQuery.isPending]);
+    if (
+      typeof focusTarget.lineNumber === "number" &&
+      focusTarget.lineNumber > 0
+    ) {
+      setFocusedLineAnchor({
+        filePath: focusTarget.filePath,
+        lineNumber: focusTarget.lineNumber,
+      });
+    } else {
+      setFocusedLineAnchor(null);
+    }
+    onFocusTargetConsumed?.();
+  }, [
+    focusTarget,
+    onFocusTargetConsumed,
+    stagedOnly,
+    statusFiles,
+    statusQuery.isPending,
+  ]);
+
+  useEffect(() => {
+    if (!focusedLineAnchor || paneTab !== "changes") return;
+    const focusedRow = rootRef.current?.querySelector<HTMLElement>(
+      '[data-diff-line-focused="true"]',
+    );
+    if (focusedRow && typeof focusedRow.scrollIntoView === "function") {
+      focusedRow.scrollIntoView({ block: "center" });
+    }
+  }, [focusedLineAnchor, paneTab, parsedDiffFiles]);
 
   function stageQuoteItem(input: NewFileQuoteInput) {
     if (!onStageQuote) return;
@@ -422,20 +462,24 @@ export function WorktreeDiffStepInView({
     readonly startLine: number | null;
     readonly endLine: number | null;
     readonly snippet: string;
+    readonly hasCodeLines: boolean;
   } {
     const codeLines = file.lines.filter(
       (line) => line.kind !== "meta" && line.kind !== "hunk",
     );
-    const lineNumbers = codeLines
+    const collectedLines = codeLines.slice(0, 20);
+    const lineNumbers = collectedLines
       .map((line) => line.newLine ?? line.oldLine)
       .filter((num): num is number => typeof num === "number" && num > 0);
     const startLine = lineNumbers.length > 0 ? Math.min(...lineNumbers) : null;
     const endLine = lineNumbers.length > 0 ? Math.max(...lineNumbers) : null;
-    const snippet = codeLines
-      .slice(0, 20)
-      .map((line) => line.raw)
-      .join("\n");
-    return { startLine, endLine, snippet };
+    const snippet = collectedLines.map((line) => line.raw).join("\n");
+    return {
+      startLine,
+      endLine,
+      snippet,
+      hasCodeLines: collectedLines.length > 0 && snippet.trim().length > 0,
+    };
   }
 
   const canOpenLocally = Boolean(
@@ -529,12 +573,15 @@ export function WorktreeDiffStepInView({
     );
     const side: "old" | "new" = line.kind === "remove" ? "old" : "new";
     const lineNumber = side === "old" ? line.oldLine : line.newLine;
+    const collectedSnippet = collectDiffSnippetRange(file.lines, lineIdx, 2);
     const nextAnchor: AnnotationAnchor = {
       lineId: line.id,
       filePath: file.filePath,
       lineNumber,
       side,
-      snippet: collectDiffSnippet(file.lines, lineIdx, 2),
+      snippet: collectedSnippet.lines,
+      snippetStartLine: collectedSnippet.startLine,
+      snippetEndLine: collectedSnippet.endLine,
     };
     const existingDraft = draftsByLineId[line.id]?.text ?? "";
     setAnnotation(nextAnchor);
@@ -1563,406 +1610,427 @@ export function WorktreeDiffStepInView({
                   className="workspace-scrollbar flex-1 overflow-auto font-mono text-xs leading-5"
                   data-testid="worktree-unified-diff"
                 >
-                  {parsedDiffFiles.map((file) => (
-                    <div
-                      className="border-b border-border last:border-b-0"
-                      key={file.filePath}
-                    >
-                      <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/85 px-3 py-1 backdrop-blur-xs">
-                        <span className="truncate text-[11px] font-semibold text-foreground">
-                          {file.filePath}
-                        </span>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {onStageQuote ? (
-                            <div className="flex items-center gap-1 font-sans">
-                              <button
-                                className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                data-testid={`diff-file-quote-${file.filePath}`}
-                                onClick={() => {
-                                  const range = resolveFileLineRange(file);
-                                  stageQuoteItem({
-                                    kind: "quote",
-                                    filePath: file.filePath,
-                                    startLine: range.startLine,
-                                    endLine: range.endLine,
-                                    snippet: range.snippet,
-                                  });
-                                }}
-                                type="button"
-                              >
-                                {t(ux.diffQuoteSnippetAction)}
-                              </button>
-                              <button
-                                className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                data-testid={`diff-file-ref-${file.filePath}`}
-                                onClick={() => {
-                                  const range = resolveFileLineRange(file);
-                                  stageQuoteItem({
-                                    kind: "reference",
-                                    filePath: file.filePath,
-                                    startLine: range.startLine,
-                                    endLine: range.endLine,
-                                  });
-                                }}
-                                type="button"
-                              >
-                                {t(ux.diffReferencePathAction)}
-                              </button>
-                            </div>
-                          ) : null}
-                          <span className="flex shrink-0 items-center gap-1.5 text-[10px] tabular-nums">
-                            <span className="text-[var(--app-status-success-text)]">
-                              +{file.additions}
-                            </span>
-                            <span className="text-[var(--app-status-danger-text)]">
-                              -{file.deletions}
-                            </span>
+                  {parsedDiffFiles.map((file) => {
+                    const fileRange = resolveFileLineRange(file);
+                    return (
+                      <div
+                        className="border-b border-border last:border-b-0"
+                        key={file.filePath}
+                      >
+                        <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/85 px-3 py-1 backdrop-blur-xs">
+                          <span className="truncate text-[11px] font-semibold text-foreground">
+                            {file.filePath}
                           </span>
-                        </div>
-                      </div>
-
-                      <div>
-                        {file.lines.map((line, lineIdx) => {
-                          const isAnnotatable =
-                            line.kind !== "meta" && line.kind !== "hunk";
-                          const isSelectedLine = annotation?.lineId === line.id;
-                          const hasSavedDraft = Boolean(
-                            draftsByLineId[line.id]?.text.trim(),
-                          );
-                          const displayLineNo =
-                            line.newLine ?? line.oldLine ?? lineIdx + 1;
-                          return (
-                            <div key={line.id}>
-                              {isAnnotatable ? (
-                                <div
-                                  className={cn(
-                                    "group grid w-full min-w-max grid-cols-[1.75rem_2.5rem_2.5rem_1fr] items-center transition-colors hover:bg-muted/60",
-                                    diffLineToneClass(line.kind),
-                                    isSelectedLine &&
-                                      "ring-1 ring-inset ring-ring",
-                                  )}
-                                  data-testid={`diff-line-${line.id}`}
-                                >
-                                  <span className="flex select-none items-center justify-center">
-                                    <button
-                                      aria-expanded={isSelectedLine}
-                                      aria-label={
-                                        hasSavedDraft
-                                          ? t(m.annotateLineHasDraft, {
-                                              line: displayLineNo,
-                                            })
-                                          : t(m.annotateLineButton, {
-                                              line: displayLineNo,
-                                            })
-                                      }
-                                      className={cn(
-                                        "flex size-6 items-center justify-center rounded transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:opacity-100",
-                                        isSelectedLine || hasSavedDraft
-                                          ? "opacity-100"
-                                          : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
-                                        hasSavedDraft && !isSelectedLine
-                                          ? "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
-                                          : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                                      )}
-                                      data-testid={`diff-line-annotate-${line.id}`}
-                                      onClick={() =>
-                                        openLineAnnotation(file, line, lineIdx)
-                                      }
-                                      type="button"
-                                    >
-                                      <Icon
-                                        icon={
-                                          hasSavedDraft
-                                            ? Comment01Icon
-                                            : Add01Icon
-                                        }
-                                        size={12}
-                                      />
-                                    </button>
-                                  </span>
-                                  <span className="select-none px-1.5 text-right text-[10px] text-muted-foreground/80 tabular-nums">
-                                    {line.oldLine ?? ""}
-                                  </span>
-                                  <span className="select-none border-r border-border/50 px-1.5 text-right text-[10px] text-muted-foreground/80 tabular-nums">
-                                    {line.newLine ?? ""}
-                                  </span>
-                                  <code className="select-text whitespace-pre px-2.5 font-mono">
-                                    {line.raw || " "}
-                                  </code>
-                                </div>
-                              ) : (
-                                <div
-                                  className={cn(
-                                    "grid min-w-max grid-cols-[1.75rem_2.5rem_2.5rem_1fr]",
-                                    diffLineToneClass(line.kind),
-                                  )}
-                                >
-                                  <span className="select-none" />
-                                  <span className="select-none px-1.5" />
-                                  <span className="select-none border-r border-border/50 px-1.5" />
-                                  <code className="select-text whitespace-pre px-2.5 font-mono">
-                                    {line.raw || " "}
-                                  </code>
-                                </div>
-                              )}
-
-                              {isSelectedLine && annotation ? (
-                                <form
-                                  className="border-y border-border bg-muted/40 p-2.5 font-sans"
-                                  data-testid="diff-line-annotation-form"
-                                  onSubmit={(event) =>
-                                    void handleSendAnnotationToTerminal(event)
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {onStageQuote ? (
+                              <div className="flex items-center gap-1 font-sans">
+                                {fileRange.hasCodeLines ? (
+                                  <button
+                                    className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                    data-testid={`diff-file-quote-${file.filePath}`}
+                                    onClick={() =>
+                                      stageQuoteItem({
+                                        kind: "quote",
+                                        filePath: file.filePath,
+                                        startLine: fileRange.startLine,
+                                        endLine: fileRange.endLine,
+                                        snippet: fileRange.snippet,
+                                      })
+                                    }
+                                    type="button"
+                                  >
+                                    {t(ux.diffQuoteSnippetAction)}
+                                  </button>
+                                ) : null}
+                                <button
+                                  className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  data-testid={`diff-file-ref-${file.filePath}`}
+                                  onClick={() =>
+                                    stageQuoteItem({
+                                      kind: "reference",
+                                      filePath: file.filePath,
+                                      startLine: fileRange.startLine,
+                                      endLine: fileRange.endLine,
+                                    })
                                   }
+                                  type="button"
                                 >
-                                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                                    <span className="font-mono text-[11px] font-medium text-foreground">
-                                      {t(m.annotateLineTitle, {
-                                        location:
-                                          formatAnnotationLocation(annotation),
-                                      })}
+                                  {t(ux.diffReferencePathAction)}
+                                </button>
+                              </div>
+                            ) : null}
+                            <span className="flex shrink-0 items-center gap-1.5 text-[10px] tabular-nums">
+                              <span className="text-[var(--app-status-success-text)]">
+                                +{file.additions}
+                              </span>
+                              <span className="text-[var(--app-status-danger-text)]">
+                                -{file.deletions}
+                              </span>
+                            </span>
+                          </div>
+                        </div>
+
+                        <div>
+                          {file.lines.map((line, lineIdx) => {
+                            const isAnnotatable =
+                              line.kind !== "meta" && line.kind !== "hunk";
+                            const isSelectedLine =
+                              annotation?.lineId === line.id;
+                            const hasSavedDraft = Boolean(
+                              draftsByLineId[line.id]?.text.trim(),
+                            );
+                            const displayLineNo =
+                              line.newLine ?? line.oldLine ?? lineIdx + 1;
+                            const isFocusedLine = Boolean(
+                              focusedLineAnchor &&
+                              focusedLineAnchor.filePath === file.filePath &&
+                              (line.newLine === focusedLineAnchor.lineNumber ||
+                                (line.newLine === null &&
+                                  line.oldLine ===
+                                    focusedLineAnchor.lineNumber)),
+                            );
+                            return (
+                              <div key={line.id}>
+                                {isAnnotatable ? (
+                                  <div
+                                    className={cn(
+                                      "group grid w-full min-w-max grid-cols-[1.75rem_2.5rem_2.5rem_1fr] items-center transition-colors hover:bg-muted/60",
+                                      diffLineToneClass(line.kind),
+                                      (isSelectedLine || isFocusedLine) &&
+                                        "ring-1 ring-inset ring-ring",
+                                    )}
+                                    data-diff-line={displayLineNo}
+                                    data-diff-line-focused={
+                                      isFocusedLine ? "true" : undefined
+                                    }
+                                    data-testid={`diff-line-${line.id}`}
+                                  >
+                                    <span className="flex select-none items-center justify-center">
+                                      <button
+                                        aria-expanded={isSelectedLine}
+                                        aria-label={
+                                          hasSavedDraft
+                                            ? t(m.annotateLineHasDraft, {
+                                                line: displayLineNo,
+                                              })
+                                            : t(m.annotateLineButton, {
+                                                line: displayLineNo,
+                                              })
+                                        }
+                                        className={cn(
+                                          "flex size-6 items-center justify-center rounded transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:opacity-100",
+                                          isSelectedLine || hasSavedDraft
+                                            ? "opacity-100"
+                                            : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                                          hasSavedDraft && !isSelectedLine
+                                            ? "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
+                                            : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                                        )}
+                                        data-testid={`diff-line-annotate-${line.id}`}
+                                        onClick={() =>
+                                          openLineAnnotation(
+                                            file,
+                                            line,
+                                            lineIdx,
+                                          )
+                                        }
+                                        type="button"
+                                      >
+                                        <Icon
+                                          icon={
+                                            hasSavedDraft
+                                              ? Comment01Icon
+                                              : Add01Icon
+                                          }
+                                          size={12}
+                                        />
+                                      </button>
                                     </span>
-                                    <button
-                                      aria-label={t(m.dismissNotice)}
-                                      className="rounded p-0.5 text-muted-foreground hover:text-foreground"
-                                      data-voice-close
-                                      onClick={() => {
-                                        const preserved =
-                                          persistCurrentDraftIfNonEmpty(
-                                            annotation,
-                                            commentText,
-                                          );
-                                        setAnnotation(null);
-                                        setCommentText("");
-                                        if (preserved) {
-                                          setNotice({
-                                            resumeDraft: annotation,
-                                            text: t(
-                                              m.annotateDraftSavedNotice,
-                                              {
-                                                location:
-                                                  formatAnnotationLocation(
-                                                    annotation,
-                                                  ),
-                                              },
+                                    <span className="select-none px-1.5 text-right text-[10px] text-muted-foreground/80 tabular-nums">
+                                      {line.oldLine ?? ""}
+                                    </span>
+                                    <span className="select-none border-r border-border/50 px-1.5 text-right text-[10px] text-muted-foreground/80 tabular-nums">
+                                      {line.newLine ?? ""}
+                                    </span>
+                                    <code className="select-text whitespace-pre px-2.5 font-mono">
+                                      {line.raw || " "}
+                                    </code>
+                                  </div>
+                                ) : (
+                                  <div
+                                    className={cn(
+                                      "grid min-w-max grid-cols-[1.75rem_2.5rem_2.5rem_1fr]",
+                                      diffLineToneClass(line.kind),
+                                    )}
+                                  >
+                                    <span className="select-none" />
+                                    <span className="select-none px-1.5" />
+                                    <span className="select-none border-r border-border/50 px-1.5" />
+                                    <code className="select-text whitespace-pre px-2.5 font-mono">
+                                      {line.raw || " "}
+                                    </code>
+                                  </div>
+                                )}
+
+                                {isSelectedLine && annotation ? (
+                                  <form
+                                    className="border-y border-border bg-muted/40 p-2.5 font-sans"
+                                    data-testid="diff-line-annotation-form"
+                                    onSubmit={(event) =>
+                                      void handleSendAnnotationToTerminal(event)
+                                    }
+                                  >
+                                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                                      <span className="font-mono text-[11px] font-medium text-foreground">
+                                        {t(m.annotateLineTitle, {
+                                          location:
+                                            formatAnnotationLocation(
+                                              annotation,
                                             ),
-                                            tone: "warning",
-                                          });
+                                        })}
+                                      </span>
+                                      <button
+                                        aria-label={t(m.dismissNotice)}
+                                        className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+                                        data-voice-close
+                                        onClick={() => {
+                                          const preserved =
+                                            persistCurrentDraftIfNonEmpty(
+                                              annotation,
+                                              commentText,
+                                            );
+                                          setAnnotation(null);
+                                          setCommentText("");
+                                          if (preserved) {
+                                            setNotice({
+                                              resumeDraft: annotation,
+                                              text: t(
+                                                m.annotateDraftSavedNotice,
+                                                {
+                                                  location:
+                                                    formatAnnotationLocation(
+                                                      annotation,
+                                                    ),
+                                                },
+                                              ),
+                                              tone: "warning",
+                                            });
+                                          }
+                                        }}
+                                        type="button"
+                                      >
+                                        <Icon icon={Cancel01Icon} size={12} />
+                                      </button>
+                                    </div>
+                                    <textarea
+                                      aria-label={t(m.annotateLinePlaceholder)}
+                                      className="w-full rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                      data-testid="diff-annotation-input"
+                                      disabled={sendingAnnotation}
+                                      onChange={(event) =>
+                                        updateCommentText(event.target.value)
+                                      }
+                                      onKeyDown={(event) => {
+                                        if (
+                                          event.nativeEvent.isComposing ||
+                                          event.keyCode === 229
+                                        ) {
+                                          return;
+                                        }
+                                        if (event.key === "Escape") {
+                                          event.preventDefault();
+                                          event.stopPropagation();
+                                          const lineId = annotation.lineId;
+                                          const preserved =
+                                            persistCurrentDraftIfNonEmpty(
+                                              annotation,
+                                              commentText,
+                                            );
+                                          setAnnotation(null);
+                                          setCommentText("");
+                                          if (preserved) {
+                                            setNotice({
+                                              resumeDraft: annotation,
+                                              text: t(
+                                                m.annotateDraftSavedNotice,
+                                                {
+                                                  location:
+                                                    formatAnnotationLocation(
+                                                      annotation,
+                                                    ),
+                                                },
+                                              ),
+                                              tone: "warning",
+                                            });
+                                          }
+                                          const restoreTarget = () => {
+                                            const selector =
+                                              typeof CSS !== "undefined" &&
+                                              typeof CSS.escape === "function"
+                                                ? `[data-testid="diff-line-annotate-${CSS.escape(lineId)}"]`
+                                                : `[data-testid="diff-line-annotate-${lineId.replace(/"/gu, '\\"')}"]`;
+                                            rootRef.current
+                                              ?.querySelector<HTMLButtonElement>(
+                                                selector,
+                                              )
+                                              ?.focus();
+                                          };
+                                          if (
+                                            typeof window !== "undefined" &&
+                                            typeof window.requestAnimationFrame ===
+                                              "function"
+                                          ) {
+                                            window.requestAnimationFrame(
+                                              restoreTarget,
+                                            );
+                                          } else {
+                                            restoreTarget();
+                                          }
+                                          return;
+                                        }
+                                        if (
+                                          event.key === "Enter" &&
+                                          (event.metaKey || event.ctrlKey)
+                                        ) {
+                                          event.preventDefault();
+                                          if (isLive) {
+                                            void handleSendAnnotationToTerminal();
+                                          } else if (onSendToRoomChat) {
+                                            handleSendAnnotationToRoomChat();
+                                          }
                                         }
                                       }}
-                                      type="button"
-                                    >
-                                      <Icon icon={Cancel01Icon} size={12} />
-                                    </button>
-                                  </div>
-                                  <textarea
-                                    aria-label={t(m.annotateLinePlaceholder)}
-                                    className="w-full rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                    data-testid="diff-annotation-input"
-                                    disabled={sendingAnnotation}
-                                    onChange={(event) =>
-                                      updateCommentText(event.target.value)
-                                    }
-                                    onKeyDown={(event) => {
-                                      if (
-                                        event.nativeEvent.isComposing ||
-                                        event.keyCode === 229
-                                      ) {
-                                        return;
-                                      }
-                                      if (event.key === "Escape") {
-                                        event.preventDefault();
-                                        event.stopPropagation();
-                                        const lineId = annotation.lineId;
-                                        const preserved =
-                                          persistCurrentDraftIfNonEmpty(
-                                            annotation,
-                                            commentText,
-                                          );
-                                        setAnnotation(null);
-                                        setCommentText("");
-                                        if (preserved) {
-                                          setNotice({
-                                            resumeDraft: annotation,
-                                            text: t(
-                                              m.annotateDraftSavedNotice,
-                                              {
-                                                location:
-                                                  formatAnnotationLocation(
-                                                    annotation,
-                                                  ),
-                                              },
-                                            ),
-                                            tone: "warning",
-                                          });
-                                        }
-                                        const restoreTarget = () => {
-                                          const selector =
-                                            typeof CSS !== "undefined" &&
-                                            typeof CSS.escape === "function"
-                                              ? `[data-testid="diff-line-annotate-${CSS.escape(lineId)}"]`
-                                              : `[data-testid="diff-line-annotate-${lineId.replace(/"/gu, '\\"')}"]`;
-                                          rootRef.current
-                                            ?.querySelector<HTMLButtonElement>(
-                                              selector,
-                                            )
-                                            ?.focus();
-                                        };
-                                        if (
-                                          typeof window !== "undefined" &&
-                                          typeof window.requestAnimationFrame ===
-                                            "function"
-                                        ) {
-                                          window.requestAnimationFrame(
-                                            restoreTarget,
-                                          );
-                                        } else {
-                                          restoreTarget();
-                                        }
-                                        return;
-                                      }
-                                      if (
-                                        event.key === "Enter" &&
-                                        (event.metaKey || event.ctrlKey)
-                                      ) {
-                                        event.preventDefault();
-                                        if (isLive) {
-                                          void handleSendAnnotationToTerminal();
-                                        } else if (onSendToRoomChat) {
-                                          handleSendAnnotationToRoomChat();
-                                        }
-                                      }
-                                    }}
-                                    placeholder={t(m.annotateLinePlaceholder)}
-                                    rows={2}
-                                    value={commentText}
-                                  />
-                                  <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      {onStageQuote ? (
-                                        <>
+                                      placeholder={t(m.annotateLinePlaceholder)}
+                                      rows={2}
+                                      value={commentText}
+                                    />
+                                    <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {onStageQuote ? (
+                                          <>
+                                            <Button
+                                              data-testid="diff-line-quote-btn"
+                                              onClick={() =>
+                                                stageQuoteItem({
+                                                  kind: "quote",
+                                                  filePath: annotation.filePath,
+                                                  startLine:
+                                                    annotation.snippetStartLine ??
+                                                    annotation.lineNumber,
+                                                  endLine:
+                                                    annotation.snippetEndLine ??
+                                                    annotation.lineNumber,
+                                                  snippet:
+                                                    annotation.snippet.join(
+                                                      "\n",
+                                                    ),
+                                                })
+                                              }
+                                              size="compact"
+                                              tone="secondary"
+                                              type="button"
+                                            >
+                                              {t(ux.diffQuoteSnippetAction)}
+                                            </Button>
+                                            <Button
+                                              data-testid="diff-line-ref-btn"
+                                              onClick={() =>
+                                                stageQuoteItem({
+                                                  kind: "reference",
+                                                  filePath: annotation.filePath,
+                                                  startLine:
+                                                    annotation.lineNumber,
+                                                  endLine:
+                                                    annotation.lineNumber,
+                                                })
+                                              }
+                                              size="compact"
+                                              tone="ghost"
+                                              type="button"
+                                            >
+                                              {t(ux.diffReferencePathAction)}
+                                            </Button>
+                                          </>
+                                        ) : null}
+                                        {commentText.trim() ? (
                                           <Button
-                                            data-testid="diff-line-quote-btn"
-                                            onClick={() =>
-                                              stageQuoteItem({
-                                                kind: "quote",
-                                                filePath: annotation.filePath,
-                                                startLine:
-                                                  annotation.lineNumber,
-                                                endLine:
-                                                  annotation.lineNumber !== null
-                                                    ? annotation.lineNumber +
-                                                      Math.max(
-                                                        0,
-                                                        annotation.snippet
-                                                          .length - 1,
-                                                      )
-                                                    : null,
-                                                snippet:
-                                                  annotation.snippet.join("\n"),
-                                              })
-                                            }
-                                            size="compact"
-                                            tone="secondary"
-                                            type="button"
-                                          >
-                                            {t(ux.diffQuoteSnippetAction)}
-                                          </Button>
-                                          <Button
-                                            data-testid="diff-line-ref-btn"
-                                            onClick={() =>
-                                              stageQuoteItem({
-                                                kind: "reference",
-                                                filePath: annotation.filePath,
-                                                startLine:
-                                                  annotation.lineNumber,
-                                                endLine: annotation.lineNumber,
-                                              })
-                                            }
+                                            data-testid="diff-annotation-discard"
+                                            data-voice-risk="never"
+                                            onClick={discardCurrentDraft}
                                             size="compact"
                                             tone="ghost"
                                             type="button"
                                           >
-                                            {t(ux.diffReferencePathAction)}
+                                            {t(m.annotateDraftDiscard)}
                                           </Button>
-                                        </>
-                                      ) : null}
-                                      {commentText.trim() ? (
+                                        ) : null}
+                                      </div>
+                                      <div className="flex flex-wrap items-center justify-end gap-1.5">
                                         <Button
-                                          data-testid="diff-annotation-discard"
-                                          data-voice-risk="never"
-                                          onClick={discardCurrentDraft}
+                                          data-testid="diff-annotation-copy"
+                                          disabled={!commentText.trim()}
+                                          onClick={handleCopyAnnotation}
                                           size="compact"
                                           tone="ghost"
-                                          type="button"
-                                        >
-                                          {t(m.annotateDraftDiscard)}
-                                        </Button>
-                                      ) : null}
-                                    </div>
-                                    <div className="flex flex-wrap items-center justify-end gap-1.5">
-                                      <Button
-                                        data-testid="diff-annotation-copy"
-                                        disabled={!commentText.trim()}
-                                        onClick={handleCopyAnnotation}
-                                        size="compact"
-                                        tone="ghost"
-                                      >
-                                        <Icon
-                                          icon={
-                                            clipboard.state.status === "copied"
-                                              ? Tick02Icon
-                                              : ClipboardCopyIcon
-                                          }
-                                          size={12}
-                                        />
-                                        <span>{t(m.annotateCopy)}</span>
-                                      </Button>
-                                      {onSendToRoomChat ? (
-                                        <Button
-                                          data-testid="diff-annotation-send-room"
-                                          data-voice-risk="never"
-                                          disabled={!commentText.trim()}
-                                          onClick={
-                                            handleSendAnnotationToRoomChat
-                                          }
-                                          size="compact"
-                                          tone="secondary"
                                         >
                                           <Icon
-                                            icon={Message01Icon}
+                                            icon={
+                                              clipboard.state.status ===
+                                              "copied"
+                                                ? Tick02Icon
+                                                : ClipboardCopyIcon
+                                            }
                                             size={12}
                                           />
-                                          <span>
-                                            {t(m.annotateSendToRoomChat)}
-                                          </span>
+                                          <span>{t(m.annotateCopy)}</span>
                                         </Button>
-                                      ) : null}
-                                      {isLive ? (
-                                        <Button
-                                          data-testid="diff-annotation-send-terminal"
-                                          data-voice-risk="never"
-                                          disabled={!commentText.trim()}
-                                          loading={sendingAnnotation}
-                                          size="compact"
-                                          tone="primary"
-                                          type="submit"
-                                        >
-                                          <Icon icon={SentIcon} size={12} />
-                                          <span>
-                                            {t(m.annotateSendToTerminal)}
-                                          </span>
-                                        </Button>
-                                      ) : null}
+                                        {onSendToRoomChat ? (
+                                          <Button
+                                            data-testid="diff-annotation-send-room"
+                                            data-voice-risk="never"
+                                            disabled={!commentText.trim()}
+                                            onClick={
+                                              handleSendAnnotationToRoomChat
+                                            }
+                                            size="compact"
+                                            tone="secondary"
+                                          >
+                                            <Icon
+                                              icon={Message01Icon}
+                                              size={12}
+                                            />
+                                            <span>
+                                              {t(m.annotateSendToRoomChat)}
+                                            </span>
+                                          </Button>
+                                        ) : null}
+                                        {isLive ? (
+                                          <Button
+                                            data-testid="diff-annotation-send-terminal"
+                                            data-voice-risk="never"
+                                            disabled={!commentText.trim()}
+                                            loading={sendingAnnotation}
+                                            size="compact"
+                                            tone="primary"
+                                            type="submit"
+                                          >
+                                            <Icon icon={SentIcon} size={12} />
+                                            <span>
+                                              {t(m.annotateSendToTerminal)}
+                                            </span>
+                                          </Button>
+                                        ) : null}
+                                      </div>
                                     </div>
-                                  </div>
-                                </form>
-                              ) : null}
-                            </div>
-                          );
-                        })}
+                                  </form>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}

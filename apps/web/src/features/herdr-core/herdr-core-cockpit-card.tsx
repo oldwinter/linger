@@ -59,6 +59,7 @@ export interface HerdrCoreCockpitCardProps {
   readonly className?: string;
   readonly onOpenWorkbench?: () => void;
   readonly onSelectTerminal?: (address: string) => void;
+  readonly onStatusRefresh?: () => void;
 }
 
 function formatCoreIdentity(status: HerdrCoreStatusResponse): string | null {
@@ -103,6 +104,7 @@ export function HerdrCoreCockpitCard({
   className,
   onOpenWorkbench,
   onSelectTerminal,
+  onStatusRefresh,
 }: HerdrCoreCockpitCardProps) {
   const t = useT();
   const simple = Boolean(useHerdrInterfaceMode()?.simple);
@@ -270,9 +272,14 @@ export function HerdrCoreCockpitCard({
           <SessionRepairBar
             client={client}
             compact
+            key={`${client.transportMode}:${client.computerId}`}
             loginSession={resolvedStatus?.login_session}
             onRepaired={() => {
-              void statusQuery.refetch();
+              if (providedStatus === undefined) {
+                void statusQuery.refetch();
+              } else {
+                onStatusRefresh?.();
+              }
             }}
           />
           <PtyCapacityAlert
@@ -500,6 +507,7 @@ function CockpitBlockedSection({
   readonly isCompact: boolean;
   readonly onOpenWorkbench?: () => void;
   readonly onSelectTerminal?: (address: string) => void;
+  readonly onStatusRefresh?: () => void;
 }) {
   const t = useT();
   const visibleBlocked = blockedTerminals.slice(0, isCompact ? 2 : 5);
@@ -581,6 +589,7 @@ function CockpitVerboseDetails({
   readonly machines: readonly HerdrCoreMachine[];
   readonly onOpenWorkbench?: () => void;
   readonly onSelectTerminal?: (address: string) => void;
+  readonly onStatusRefresh?: () => void;
 }) {
   const t = useT();
   return (

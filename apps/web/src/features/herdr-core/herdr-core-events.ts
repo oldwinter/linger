@@ -391,9 +391,16 @@ export function applyHerdrCoreEvent(
     case "turn": {
       const turn = readNumber(data?.turn);
       const stateWord = readString(data?.state);
-      const nextStatus: HerdrCoreTerminalStatus | null = stateWord
-        ? { ...(existing.status ?? {}), state: stateWord }
-        : (existing.status ?? null);
+      const nextStatus: HerdrCoreTerminalStatus | null =
+        data && "status" in data
+          ? data.status === null
+            ? null
+            : isRecord(data.status)
+              ? normalizeTerminalStatus(data.status)
+              : (existing.status ?? null)
+          : stateWord
+            ? { ...(existing.status ?? {}), state: stateWord }
+            : (existing.status ?? null);
       const hasHealth = Boolean(data && "health" in data);
       const nextHealth = hasHealth
         ? data!.health === null

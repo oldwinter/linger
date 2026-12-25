@@ -685,6 +685,7 @@ export const TerminalLightView = memo(function TerminalLightView({
       !canWrite ||
       !commandText ||
       !isLive ||
+      replyLocked ||
       !onSwitchToLiveTerminal ||
       busyActionRef.current !== null ||
       busyAction !== null
@@ -1392,6 +1393,7 @@ export const TerminalLightView = memo(function TerminalLightView({
                 command={detectedSlashCommand}
                 onSwitchAndSend={handleSlashSwitchAndSend}
                 onSwitchToLiveTerminal={onSwitchToLiveTerminal}
+                sendDisabled={replyLocked}
                 sending={busyAction === "send"}
               />
             ) : null}

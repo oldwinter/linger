@@ -934,6 +934,7 @@ export function TerminalWorkspace({
       </div>
       <SessionRepairBar
         client={client}
+        key={`${client.transportMode}:${client.computerId}`}
         loginSession={status?.login_session}
         onRepaired={refresh}
       />
@@ -1080,8 +1081,17 @@ export function TerminalWorkspace({
                 (paneWriteGrants[pane.id] ??
                   (isLive ? pane.owned && canResumeShell(term) : pane.owned)),
               );
-              const setPaneMode = (nextMode: PaneViewMode) =>
+              const setPaneMode = (nextMode: PaneViewMode) => {
+                if (nextMode !== "changes") {
+                  setDiffFocusByPane((prev) => {
+                    if (!(pane.id in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[pane.id];
+                    return next;
+                  });
+                }
                 setPaneViews((prev) => ({ ...prev, [pane.id]: nextMode }));
+              };
               const focusPaneToolbar = () => {
                 const buttons =
                   root.current?.querySelectorAll<HTMLButtonElement>(
@@ -1546,6 +1556,14 @@ export function TerminalWorkspace({
                               focusTarget={diffFocusByPane[pane.id] ?? null}
                               isDesktopLocalComputer={isDesktopLocalComputer}
                               key={`${term.address}:${term.created_ms ?? ""}`}
+                              onFocusTargetConsumed={() => {
+                                setDiffFocusByPane((prev) => {
+                                  if (!(pane.id in prev)) return prev;
+                                  const next = { ...prev };
+                                  delete next[pane.id];
+                                  return next;
+                                });
+                              }}
                               onRefreshWorkbench={refresh}
                               onSendToRoomChat={onSendToRoomChat}
                               onStageQuote={(input: NewFileQuoteInput) => {
@@ -1602,6 +1620,15 @@ export function TerminalWorkspace({
                                       setPaneMode("changes");
                                     }
                                   : undefined
+                              }
+                              onReconnect={
+                                isLive
+                                  ? () => {
+                                      refresh();
+                                      setPaneWrite(pane.id, true);
+                                      setPaneMode("terminal");
+                                    }
+                                  : refresh
                               }
                               onRefreshList={refresh}
                               onRemoveQuote={(id) => {

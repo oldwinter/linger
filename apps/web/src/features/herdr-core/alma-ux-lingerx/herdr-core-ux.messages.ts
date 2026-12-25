@@ -89,8 +89,14 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
     "Could not confirm the local terminal session state. Please retry from LingerX Desktop.",
   sessionRepairIncompleteVerificationFailed:
     "Repair ran, but the desktop session could not be verified as healthy yet.",
+  sessionRepairIncompleteStillBackground:
+    "The local terminal service is still outside a desktop graphical session. Open LingerX Desktop on this Mac and try again.",
+  sessionRepairIncompleteHoldersRemaining:
+    "Some older terminal sessions could not be transferred yet. Try Repair again in a moment.",
   sessionRepairIncompleteFallback:
     "Session repair did not finish cleanly. Check the details and try again.",
+  sessionRepairFailedSimple:
+    "Could not repair the desktop terminal session right now. Please try again from LingerX Desktop.",
   sessionRepairNonGuiError:
     "Open LingerX Desktop inside an active Mac desktop session, then retry Repair.",
   sessionRepairCooldownNotice:

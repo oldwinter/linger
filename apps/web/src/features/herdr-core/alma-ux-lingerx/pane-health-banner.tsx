@@ -223,7 +223,9 @@ export function PaneHealthBanner({
         </span>
       </div>
       <p className="leading-snug text-foreground/90 [overflow-wrap:anywhere]">
-        {health.message?.trim() || t(ux.paneHealthUsageLimitFallbackBody)}
+        {simple
+          ? t(ux.paneHealthUsageLimitFallbackBody)
+          : health.message?.trim() || t(ux.paneHealthUsageLimitFallbackBody)}
       </p>
     </div>
   );
@@ -239,9 +241,13 @@ export function SidebarHealthBadge({
   readonly health: HerdrCoreTerminalHealth | null | undefined;
 }) {
   const t = useT();
+  const simple = Boolean(useHerdrInterfaceMode()?.simple);
   if (!health || health.kind === "ok") return null;
 
   const isDisconnected = health.kind === "disconnected";
+  const label = t(
+    isDisconnected ? ux.sidebarHealthDisconnected : ux.sidebarHealthUsageLimit,
+  );
   return (
     <span
       className={cn(
@@ -252,7 +258,7 @@ export function SidebarHealthBadge({
       )}
       data-health-kind={health.kind}
       data-testid={`herdr-sidebar-health-${health.kind}`}
-      title={health.message || undefined}
+      title={simple ? label : health.message?.trim() || label}
     >
       <span
         aria-hidden="true"
@@ -263,13 +269,7 @@ export function SidebarHealthBadge({
             : "bg-[var(--app-status-warning-text)]",
         )}
       />
-      <span>
-        {t(
-          isDisconnected
-            ? ux.sidebarHealthDisconnected
-            : ux.sidebarHealthUsageLimit,
-        )}
-      </span>
+      <span>{label}</span>
     </span>
   );
 }

@@ -124,7 +124,11 @@ export function serializeFileQuotesWithDraft(
   const blocks = items.map((item) => {
     const location = formatQuoteLocation(item);
     if (item.kind === "quote" && item.snippet) {
-      const fence = item.snippet.includes("```") ? "~~~~" : "```";
+      const longestTicks =
+        item.snippet
+          .match(/`+/gu)
+          ?.reduce((max, run) => Math.max(max, run.length), 0) ?? 0;
+      const fence = "`".repeat(Math.max(3, longestTicks + 1));
       return `Quote (${location}):\n${fence}\n${item.snippet}\n${fence}`;
     }
     return `Reference: ${location}`;
@@ -302,6 +306,7 @@ export interface InteractiveSlashBridgeNoticeProps {
   readonly onSwitchToLiveTerminal: () => void;
   readonly onSwitchAndSend?: () => void;
   readonly sending?: boolean;
+  readonly sendDisabled?: boolean;
   readonly className?: string;
 }
 
@@ -316,6 +321,7 @@ export function InteractiveSlashBridgeNotice({
   onSwitchToLiveTerminal,
   onSwitchAndSend,
   sending = false,
+  sendDisabled = false,
   className,
 }: InteractiveSlashBridgeNoticeProps) {
   const t = useT();
@@ -351,7 +357,7 @@ export function InteractiveSlashBridgeNotice({
           <Button
             data-testid="herdr-slash-bridge-send"
             data-voice-risk="never"
-            disabled={sending}
+            disabled={sending || sendDisabled}
             loading={sending}
             onClick={onSwitchAndSend}
             size="compact"

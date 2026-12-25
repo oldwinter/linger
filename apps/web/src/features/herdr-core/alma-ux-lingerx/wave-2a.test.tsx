@@ -27,6 +27,7 @@ import type {
   HerdrCoreTerminalHealthWindowKind,
   HerdrCoreWorktreeStatusResponse,
 } from "../types";
+import { TerminalWorkspace } from "../terminal-workspace";
 import { WorktreeDiffStepInView } from "../worktree-diff-view";
 import { areTerminalPaneFieldsEqual } from "./conversation-stability";
 import {
@@ -269,36 +270,69 @@ describe("Wave 2A: B1 Session Repair Bar & Client Transport", () => {
     });
     expect(onRepaired).toHaveBeenCalledTimes(3);
 
-    // 200 repaired: false branches MUST NOT fake healthy or trigger onRepaired
-    for (const [reason, expectedFragment] of [
-      ["unverified_holders_skipped", "could not be verified"],
-      ["unconfirmed_session", "Could not confirm"],
-      ["verification_failed", "could not be verified as healthy"],
+    // 200 repaired: false branches MUST NOT fake healthy, MUST NOT trigger
+    // onRepaired, and MUST NEVER leak raw backend jargon in Everyday mode
+    for (const [reason, rawMessage, expectedFragment] of [
+      [
+        "unverified_holders_skipped",
+        "herdr-core skipped unverified SSH holder in Background session",
+        "could not be verified",
+      ],
+      [
+        "unconfirmed_session",
+        "Could not confirm Aqua login session for herdr-core",
+        "Could not confirm",
+      ],
+      [
+        "verification_failed",
+        "Socket restart timed out verifying Aqua session in herdr-core.",
+        "could not be verified as healthy",
+      ],
+      [
+        "still_background",
+        "herdr-core is still running in Background manager instead of Aqua",
+        "still outside a desktop graphical session",
+      ],
+      [
+        "holders_remaining",
+        "2 retired SSH holder processes remain attached to Background",
+        "could not be transferred yet",
+      ],
     ] as const) {
-      repairSession.mockResolvedValueOnce({ repaired: false, reason });
+      repairSession.mockResolvedValueOnce({
+        repaired: false,
+        reason,
+        message: rawMessage,
+      });
       fireEvent.click(btn);
       await waitFor(() => {
-        expect(
-          screen.getByTestId("herdr-session-repair-feedback").textContent,
-        ).toContain(expectedFragment);
+        const text =
+          screen.getByTestId("herdr-session-repair-feedback").textContent ?? "";
+        expect(text).toContain(expectedFragment);
+        expect(text).not.toMatch(/herdr-core|Aqua|Background|SSH holder/i);
       });
     }
-    // Honest custom server message
-    repairSession.mockResolvedValueOnce({
-      repaired: false,
-      reason: "verification_failed",
-      message: "Socket restart timed out verifying Aqua session.",
-    });
+    // Non-409/429 raw backend error also stays sanitized in Everyday mode
+    repairSession.mockRejectedValueOnce(
+      new HerdrCoreApiError({
+        status: 501,
+        kind: "not_implemented",
+        code: "HERDR_CORE_SESSION_REPAIR_UNSUPPORTED",
+        message: "herdr-core session repair is unsupported on this daemon",
+      }),
+    );
     fireEvent.click(btn);
     await waitFor(() => {
-      expect(
-        screen.getByTestId("herdr-session-repair-feedback").textContent,
-      ).toContain("Socket restart timed out verifying Aqua session.");
+      const text =
+        screen.getByTestId("herdr-session-repair-feedback").textContent ?? "";
+      expect(text).toContain("Could not repair the desktop terminal session");
+      expect(text).not.toMatch(/herdr-core|daemon/i);
     });
     expect(onRepaired).toHaveBeenCalledTimes(3);
     unmount();
 
-    // Engineering mode shows manager_name + retired_ssh_holders
+    // Engineering mode shows manager_name + retired_ssh_holders and technical
+    // server details for incomplete repairs
     renderWithProviders(
       <SessionRepairBar
         client={client}
@@ -314,6 +348,24 @@ describe("Wave 2A: B1 Session Repair Bar & Client Transport", () => {
     expect(meta.textContent).toContain("Background");
     expect(meta.textContent).toContain("3");
     expect(meta.className).toContain("tabular-nums");
+
+    // Responsive mobile stacking classes (P3-1)
+    const repairInnerRow = screen.getByTestId("herdr-session-repair-bar")
+      .firstElementChild as HTMLElement | null;
+    expect(repairInnerRow?.className).toContain("flex-col");
+    expect(repairInnerRow?.className).toContain("sm:flex-row");
+
+    repairSession.mockResolvedValueOnce({
+      repaired: false,
+      reason: "still_background",
+      message: "herdr-core stayed in Background manager",
+    });
+    fireEvent.click(screen.getByTestId("herdr-session-repair-btn"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("herdr-session-repair-feedback-detail").textContent,
+      ).toContain("herdr-core stayed in Background manager");
+    });
   });
 
   it("handles 409 HERDR_CORE_NON_GUI_SESSION, 429 HERDR_CORE_REPAIR_COOLDOWN countdown + unmount cleanup, and synchronous double-click guard", async () => {
@@ -395,10 +447,100 @@ describe("Wave 2A: B1 Session Repair Bar & Client Transport", () => {
     });
     expect(secondBtn.textContent).toContain("Retry in 2s");
 
+    // Reaching 0 clears cooldown feedback instead of bouncing back to "Wait 60s..." (P2-3)
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(secondBtn).not.toBeDisabled();
+    expect(
+      screen.queryByText(/please wait \d+s before trying again/i),
+    ).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+
     // Unmount cleans up interval with zero lingering timers
     unmount();
     expect(vi.getTimerCount()).toBe(0);
     vi.useRealTimers();
+  });
+
+  it("isolates SessionRepairBar requests and cooldown across computer switches (P1-2)", async () => {
+    let rejectA!: (reason?: unknown) => void;
+    const repairA = vi.fn(
+      () =>
+        new Promise<HerdrCoreSessionRepairResponse>((_, reject) => {
+          rejectA = reject;
+        }),
+    );
+    const repairB = vi.fn(async () => ({
+      repaired: true,
+      handed_off_holders: 1,
+    }));
+    const onRepairedA = vi.fn();
+    const onRepairedB = vi.fn();
+
+    const clientA = createMockClient({
+      computerId: "comp-a",
+      repairSession: repairA,
+    });
+    const clientB = createMockClient({
+      computerId: "comp-b",
+      repairSession: repairB,
+    });
+
+    const { rerender } = renderWithProviders(
+      <SessionRepairBar
+        client={clientA}
+        loginSession={{
+          gui: false,
+          manager_name: "Background",
+          retired_ssh_holders: 1,
+        }}
+        onRepaired={onRepairedA}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("herdr-session-repair-btn"));
+    expect(repairA).toHaveBeenCalledTimes(1);
+
+    // Switch to Computer B while Computer A's repair is still in flight
+    rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <SessionRepairBar
+          client={clientB}
+          loginSession={{
+            gui: false,
+            manager_name: "Background",
+            retired_ssh_holders: 2,
+          }}
+          onRepaired={onRepairedB}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Computer A rejects late with 429 cooldown — MUST NOT lock or pollute B!
+    await act(async () => {
+      rejectA(
+        new HerdrCoreApiError({
+          status: 429,
+          kind: "rate_limited",
+          code: "HERDR_CORE_REPAIR_COOLDOWN",
+          message: "cooldown",
+          retryAfterSeconds: 60,
+        }),
+      );
+    });
+
+    const btnB = screen.getByTestId("herdr-session-repair-btn");
+    expect(btnB).not.toBeDisabled();
+    expect(screen.queryByTestId("herdr-session-repair-feedback")).toBeNull();
+    expect(onRepairedA).not.toHaveBeenCalled();
+    expect(onRepairedB).not.toHaveBeenCalled();
+
+    // Computer B can still trigger its own repair cleanly
+    fireEvent.click(btnB);
+    await waitFor(() => {
+      expect(onRepairedB).toHaveBeenCalledTimes(1);
+    });
   });
 });
 
@@ -516,12 +658,19 @@ describe("Wave 2A: PTY Capacity Watermark & 503 pty_exhausted Translation", () =
     });
   });
 
-  it("mounts SessionRepairBar and PtyCapacityAlert cleanly inside HerdrCoreCockpitCard", () => {
-    const client = createMockClient();
+  it("mounts SessionRepairBar and PtyCapacityAlert cleanly inside HerdrCoreCockpitCard and calls onStatusRefresh for external status (P3-2)", async () => {
+    const repairSession = vi.fn(async () => ({
+      repaired: true,
+      handed_off_holders: 0,
+    }));
+    const onStatusRefresh = vi.fn();
+    const getStatus = vi.fn();
+    const client = createMockClient({ repairSession, getStatus });
     renderWithProviders(
       <HerdrCoreCockpitCard
         client={client}
         computerId="comp-1"
+        onStatusRefresh={onStatusRefresh}
         status={{
           available: true,
           version: "0.1.21",
@@ -549,6 +698,69 @@ describe("Wave 2A: PTY Capacity Watermark & 503 pty_exhausted Translation", () =
     expect(screen.getByTestId("herdr-pty-capacity-pill").textContent).toContain(
       "430 / 511",
     );
+    fireEvent.click(screen.getByTestId("herdr-session-repair-btn"));
+    await waitFor(() => {
+      expect(onStatusRefresh).toHaveBeenCalledTimes(1);
+    });
+    expect(getStatus).not.toHaveBeenCalled();
+  });
+
+  it("clears sidebar filters and focuses the sidebar container when clicking View open terminals on desktop (P2-5)", async () => {
+    const t1 = sampleTerminal({
+      address: "t-open-1",
+      name: "alpha-agent",
+    });
+    const t2 = sampleTerminal({
+      address: "t-open-2",
+      name: "beta-agent",
+    });
+    const client = createMockClient({
+      getStatus: vi.fn(async () => ({
+        available: true,
+        version: "0.1.21",
+        core_id: "core-1",
+        core_name: "mac-studio",
+        pid: 1234,
+        uptime_ms: 42_000,
+        live_count: 2,
+        finished_count: 0,
+        blocked_count: 0,
+        working_count: 0,
+        machines: [],
+        features: ["herdr_core_v1", "herdr_core_pane_health_v1"],
+        pty_usage: { used: 450, max: 511, reserve: 96 },
+      })),
+      listTerminals: vi.fn(async () => ({
+        terminals: [t1, t2],
+        machines: [],
+      })),
+    });
+
+    renderWithProviders(
+      <HerdrCoreWorkbench client={client} computerId="comp-1" />,
+      { simple: false },
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("herdr-pty-view-terminals-btn"),
+      ).toBeInTheDocument();
+    });
+
+    // Apply a restrictive search filter that hides beta-agent
+    const searchInput = screen.getByPlaceholderText(/search terminals/i);
+    fireEvent.change(searchInput, { target: { value: "alpha" } });
+    expect((searchInput as HTMLInputElement).value).toBe("alpha");
+
+    const aside = screen.getByTestId("herdr-sidebar-aside");
+    const focusSpy = vi.spyOn(aside, "focus");
+
+    fireEvent.click(screen.getByTestId("herdr-pty-view-terminals-btn"));
+
+    await waitFor(() => {
+      expect((searchInput as HTMLInputElement).value).toBe("");
+      expect(focusSpy).toHaveBeenCalled();
+    });
   });
 });
 
@@ -641,6 +853,70 @@ describe("Wave 2A: Pane Health Banner, Sidebar Health Badges, SSE & Equality", (
     expect(
       computeRemainingSecondsFromIso("2026-12-25T09:00:00Z", baseNow),
     ).toBe(0);
+
+    // Everyday mode hides raw JSONL/error health.message in PaneHealthBanner & SidebarHealthBadge (P1-3)
+    const rawErrorLine =
+      '{"type":"error","message":"ECONNRESET PTY socket EOF"}';
+    const { unmount: unmountSimpleLimit } = renderWithProviders(
+      <>
+        <PaneHealthBanner
+          health={{
+            kind: "usage_limit",
+            window_kind: "5h",
+            message: rawErrorLine,
+          }}
+        />
+        <SidebarHealthBadge
+          health={{
+            kind: "usage_limit",
+            window_kind: "5h",
+            message: rawErrorLine,
+          }}
+        />
+      </>,
+      { simple: true },
+    );
+    expect(
+      screen.getByTestId("herdr-pane-health-banner").textContent,
+    ).not.toContain("ECONNRESET");
+    expect(
+      screen.getByTestId("herdr-pane-health-banner").textContent,
+    ).not.toContain("PTY socket");
+    expect(
+      screen
+        .getByTestId("herdr-sidebar-health-usage_limit")
+        .getAttribute("title"),
+    ).not.toContain("ECONNRESET");
+    unmountSimpleLimit();
+
+    // Engineering mode shows raw health.message
+    renderWithProviders(
+      <>
+        <PaneHealthBanner
+          health={{
+            kind: "usage_limit",
+            window_kind: "5h",
+            message: rawErrorLine,
+          }}
+        />
+        <SidebarHealthBadge
+          health={{
+            kind: "usage_limit",
+            window_kind: "5h",
+            message: rawErrorLine,
+          }}
+        />
+      </>,
+      { simple: false },
+    );
+    expect(
+      screen.getByTestId("herdr-pane-health-banner").textContent,
+    ).toContain("ECONNRESET");
+    expect(
+      screen
+        .getByTestId("herdr-sidebar-health-usage_limit")
+        .getAttribute("title"),
+    ).toContain("ECONNRESET");
   });
 
   it("renders static SidebarHealthBadge (zero pulsing/breathing classes) and detects health transitions in areTerminalPaneFieldsEqual & SSE", () => {
@@ -762,6 +1038,32 @@ describe("Wave 2A: Pane Health Banner, Sidebar Health Badges, SSE & Equality", (
       window_kind: "daily",
       reset_at: "2026-12-26T00:00:00Z",
     });
+
+    // SSE turn event consumes Desktop LocalBridge data.status to clear stale blocked state (P2-4)
+    const tBlocked = sampleTerminal({
+      address: "t-blk",
+      name: "agent-blk",
+      status: {
+        state: "blocked",
+        kind: "permission",
+        msg: "Approve command",
+      },
+    });
+    const turnCleared = applyHerdrCoreEvent(
+      { terminals: [tBlocked], machines: [] },
+      {
+        seq: 43,
+        terminal: "t-blk",
+        type: "turn",
+        data: {
+          turn: 7,
+          status: { state: "idle" },
+        },
+      },
+      { includeFinished: false },
+    );
+    expect(turnCleared.next?.terminals[0]?.status?.state).toBe("idle");
+    expect(turnCleared.next?.terminals[0]?.status?.kind).toBeUndefined();
   });
 });
 
@@ -793,6 +1095,18 @@ describe("Wave 2A: Alma Multi-File Quote Tray & Interactive Slash Command Bridge
     expect(serialized).toContain("const mode = 'aqua'");
     expect(serialized).toContain("Reference: src/pty.ts:44-52");
     expect(serialized).toContain("Please review both changes");
+
+    // Dynamic backtick fence length handles snippets containing both ``` and ~~~~ (P2-1)
+    const trickyItems = addFileQuoteItem([], {
+      kind: "quote",
+      filePath: "docs/example.md",
+      startLine: 1,
+      endLine: 4,
+      snippet: "```ts\nconst x = 1;\n```\n~~~~\nend",
+    });
+    const trickySerialized = serializeFileQuotesWithDraft(trickyItems, "");
+    expect(trickySerialized).toContain("````\n```ts");
+    expect(trickySerialized).toContain("\n~~~~\nend\n````");
 
     const onRemove = vi.fn();
     const onJump = vi.fn();
@@ -974,6 +1288,330 @@ describe("Wave 2A: Alma Multi-File Quote Tray & Interactive Slash Command Bridge
 
     fireEvent.click(switchBtn);
     expect(onSwitch).toHaveBeenCalledTimes(1);
+  });
+
+  it("computes exact diff quote ranges for truncated multi-hunk files, hides Quote on binary diffs, and consumes Jump-to-Source lineNumber + stagedOnly override (P2-1 & P2-2)", async () => {
+    const stagedQuotes: Array<{
+      kind: string;
+      filePath: string;
+      startLine?: number | null;
+      endLine?: number | null;
+      snippet?: string;
+    }> = [];
+    const onFocusConsumed = vi.fn();
+
+    // Build a multi-hunk diff (>20 code lines across lines 10..460) + a binary file
+    const firstHunkLines = Array.from(
+      { length: 22 },
+      (_, idx) => `+const line${10 + idx} = ${10 + idx};`,
+    );
+    const multiHunkDiff = [
+      "diff --git a/src/long.ts b/src/long.ts",
+      "--- a/src/long.ts",
+      "+++ b/src/long.ts",
+      "@@ -10,0 +10,22 @@",
+      ...firstHunkLines,
+      "@@ -460,1 +482,1 @@",
+      "-const tail = 0;",
+      "+const tail = 1;",
+      "diff --git a/assets/icon.png b/assets/icon.png",
+      "Binary files a/assets/icon.png and b/assets/icon.png differ",
+    ].join("\n");
+
+    const term = sampleTerminal({ address: "t-diff", name: "diff-agent" });
+    const client = createMockClient({
+      getWorktreeStatus: vi.fn(async () => ({
+        ...sampleWorktreeStatus(),
+        files: [
+          {
+            path: "src/staged.ts",
+            index_status: "M",
+            worktree_status: ".",
+            staged: true,
+            untracked: false,
+            additions: 1,
+            deletions: 0,
+          },
+          {
+            path: "src/long.ts",
+            index_status: ".",
+            worktree_status: "M",
+            staged: false,
+            untracked: false,
+            additions: 23,
+            deletions: 1,
+          },
+          {
+            path: "assets/icon.png",
+            index_status: ".",
+            worktree_status: "M",
+            staged: false,
+            untracked: false,
+            additions: 0,
+            deletions: 0,
+          },
+        ],
+        diff: multiHunkDiff,
+      })),
+    });
+
+    const scrollSpy = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      const { queryClient, rerender } = renderWithProviders(
+        <WorktreeDiffStepInView
+          client={client}
+          isDesktopLocalComputer={false}
+          onFocusTargetConsumed={onFocusConsumed}
+          onRefreshWorkbench={vi.fn()}
+          onStageQuote={(input) => stagedQuotes.push(input)}
+          terminal={term}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("diff-file-quote-src/long.ts"),
+        ).toBeInTheDocument();
+      });
+
+      // Binary file hides Quote button while keeping Reference button
+      expect(
+        screen.queryByTestId("diff-file-quote-assets/icon.png"),
+      ).toBeNull();
+      expect(
+        screen.getByTestId("diff-file-ref-assets/icon.png"),
+      ).toBeInTheDocument();
+
+      // Multi-hunk >20 lines: Quote range strictly matches the 20 collected lines (10..29, NOT 10..482)
+      fireEvent.click(screen.getByTestId("diff-file-quote-src/long.ts"));
+      expect(stagedQuotes[0]).toMatchObject({
+        kind: "quote",
+        filePath: "src/long.ts",
+        startLine: 10,
+        endLine: 29,
+      });
+
+      // Line annotation Quote on line 12 (centered radius 2 => lines 10..14)
+      const line12Annotate = document.querySelector<HTMLButtonElement>(
+        '[data-diff-line="12"] button',
+      );
+      expect(line12Annotate).not.toBeNull();
+      fireEvent.click(line12Annotate!);
+      fireEvent.click(screen.getByTestId("diff-line-quote-btn"));
+      expect(stagedQuotes[1]).toMatchObject({
+        kind: "quote",
+        filePath: "src/long.ts",
+        startLine: 10,
+        endLine: 14,
+      });
+
+      // Enable Staged filter, then jump to unstaged src/long.ts line 15 -> disables stagedOnly, highlights line 15, calls scrollIntoView & onFocusTargetConsumed
+      fireEvent.click(screen.getByRole("button", { name: /^staged$/i }));
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <WorktreeDiffStepInView
+            client={client}
+            focusTarget={{
+              filePath: "src/long.ts",
+              lineNumber: 15,
+              nonce: 99,
+            }}
+            isDesktopLocalComputer={false}
+            onFocusTargetConsumed={onFocusConsumed}
+            onRefreshWorkbench={vi.fn()}
+            onStageQuote={(input) => stagedQuotes.push(input)}
+            terminal={term}
+          />
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(onFocusConsumed).toHaveBeenCalledTimes(1);
+        const focusedRow = document.querySelector<HTMLElement>(
+          '[data-diff-line="15"][data-diff-line-focused="true"]',
+        );
+        expect(focusedRow).not.toBeNull();
+        expect(scrollSpy).toHaveBeenCalled();
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it("preserves write permission on slash-bridge switch and wires real onReconnect in HerdrCoreWorkbench & TerminalWorkspace (P1-4 & P3-2)", async () => {
+    const term = sampleTerminal({
+      address: "t-live-1",
+      name: "claude-live",
+      coding_assistant: true,
+      health: { kind: "disconnected", resume_cmd: "claude --resume abc" },
+    });
+    const listTerminals = vi.fn(async () => ({
+      terminals: [term],
+      machines: [],
+    }));
+    const client = createMockClient({
+      listTerminals,
+      readTerminal: vi.fn(async () => ({
+        text: "",
+        complete: true,
+        conversation: {
+          agent: "claude" as const,
+          entries: [{ id: "e1", kind: "assistant" as const, text: "Ready." }],
+        },
+      })),
+    });
+
+    const { unmount } = renderWithProviders(
+      <HerdrCoreWorkbench client={client} computerId="comp-1" />,
+      { simple: false },
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("herdr-pane-health-reconnect"),
+      ).toBeInTheDocument();
+    });
+
+    const callsBeforeReconnect = listTerminals.mock.calls.length;
+    // Click Reconnect on PaneHealthBanner -> refreshes state AND enters writable Live Terminal (NOT Observe)
+    fireEvent.click(screen.getByTestId("herdr-pane-health-reconnect"));
+    await waitFor(() => {
+      expect(listTerminals.mock.calls.length).toBeGreaterThan(
+        callsBeforeReconnect,
+      );
+      expect(
+        screen.getByRole("button", { name: /^terminal$/i }),
+      ).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByTestId("herdr-xterm-view")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("herdr-observe-banner")).toBeNull();
+
+    // Switch back to Conversation, take over write access, trigger slash bridge (/model -> Switch to Live Terminal) -> still writable (NOT Observe)
+    fireEvent.click(screen.getByRole("button", { name: /conversation/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /take over/i }),
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /take over/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("textbox")).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "/model" },
+    });
+    fireEvent.click(screen.getByTestId("herdr-slash-bridge-switch"));
+    await waitFor(() => {
+      expect(screen.getByTestId("herdr-xterm-view")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("herdr-observe-banner")).toBeNull();
+    unmount();
+
+    // Verify TerminalWorkspace wires onReconnect into TerminalLightView
+    const refresh = vi.fn();
+    renderWithProviders(
+      <TerminalWorkspace
+        client={client}
+        coreId="core-1"
+        dialogOpen
+        error={false}
+        eventsConnected
+        initialTarget={{ address: term.address }}
+        isDesktopLocalComputer={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={refresh}
+        renderLaunch={() => null}
+        renderList={() => null}
+        status={{
+          available: true,
+          version: "0.1.21",
+          core_id: "core-1",
+          core_name: "mac-studio",
+          pid: 1,
+          uptime_ms: 1000,
+          live_count: 1,
+          finished_count: 0,
+          blocked_count: 0,
+          working_count: 0,
+          machines: [],
+        }}
+        terminals={[term]}
+        visible={[term]}
+      />,
+      { simple: false },
+    );
+    // Switch pane to Conversation mode to see PaneHealthBanner inside TerminalLightView
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /conversation/i }),
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /conversation/i }));
+    await waitFor(() => {
+      expect(
+        screen.getAllByTestId("herdr-pane-health-reconnect").length,
+      ).toBeGreaterThanOrEqual(2);
+    });
+    const reconnectButtons = screen.getAllByTestId(
+      "herdr-pane-health-reconnect",
+    );
+    // Last button belongs to TerminalLightView (Conversation mode)
+    fireEvent.click(reconnectButtons[reconnectButtons.length - 1]!);
+    expect(refresh).toHaveBeenCalled();
+
+    // P3-2: replyLocked disables slash-bridge send button when a blocked prompt was already answered
+    cleanup();
+    const blockedTerm = sampleTerminal({
+      address: "t-blocked-lock",
+      name: "claude-blocked",
+      coding_assistant: true,
+      turn: 1,
+      status_ms: 1_000,
+      status: {
+        state: "blocked",
+        kind: "question",
+        msg: "Continue?",
+      },
+    });
+    const sendPromptLock = vi.fn(async () => ({ started: true, turn: 1 }));
+    const blockedClient = createMockClient({
+      getTerminal: vi.fn(async () => ({ terminal: blockedTerm })),
+      sendPrompt: sendPromptLock,
+      readTerminal: vi.fn(async () => ({
+        text: "",
+        complete: true,
+        conversation: {
+          agent: "claude" as const,
+          entries: [
+            { id: "e1", kind: "assistant" as const, text: "Continue?" },
+          ],
+        },
+      })),
+    });
+    renderWithProviders(
+      <TerminalLightView
+        canWrite
+        client={blockedClient}
+        draft="/model"
+        onDraftChange={vi.fn()}
+        onRefreshList={vi.fn()}
+        onSwitchToLiveTerminal={vi.fn()}
+        onToggleWrite={vi.fn()}
+        terminal={blockedTerm}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("herdr-slash-bridge-send")).not.toBeDisabled();
+    });
+    // Submit the first reply for this blocked since_ms -> replyLocked becomes true
+    fireEvent.submit(screen.getByRole("textbox").closest("form")!);
+    await waitFor(() => {
+      expect(sendPromptLock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("herdr-slash-bridge-send")).toBeDisabled();
+    });
   });
 });
 

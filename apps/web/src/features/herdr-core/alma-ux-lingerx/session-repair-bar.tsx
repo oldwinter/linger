@@ -30,7 +30,9 @@ import {
 
 interface RepairFeedback {
   readonly tone: "success" | "warning" | "danger";
+  readonly kind?: "cooldown" | "result" | "error";
   readonly text: string;
+  readonly detail?: string;
 }
 
 export interface SessionRepairBarProps {
@@ -44,20 +46,40 @@ export interface SessionRepairBarProps {
 function mapIncompleteRepairReason(
   result: HerdrCoreSessionRepairResponse,
   t: ReturnType<typeof useT>,
-): string {
-  if (result.message && result.message.trim().length > 0) {
-    return result.message.trim();
-  }
+  simple: boolean,
+): { readonly text: string; readonly detail?: string } {
+  const rawMessage = result.message?.trim() || undefined;
+  let localized: string | null = null;
   switch (result.reason) {
     case "unverified_holders_skipped":
-      return t(ux.sessionRepairIncompleteUnverifiedHolders);
+      localized = t(ux.sessionRepairIncompleteUnverifiedHolders);
+      break;
     case "unconfirmed_session":
-      return t(ux.sessionRepairIncompleteUnconfirmed);
+      localized = t(ux.sessionRepairIncompleteUnconfirmed);
+      break;
     case "verification_failed":
-      return t(ux.sessionRepairIncompleteVerificationFailed);
+      localized = t(ux.sessionRepairIncompleteVerificationFailed);
+      break;
+    case "still_background":
+      localized = t(ux.sessionRepairIncompleteStillBackground);
+      break;
+    case "holders_remaining":
+      localized = t(ux.sessionRepairIncompleteHoldersRemaining);
+      break;
     default:
-      return t(ux.sessionRepairIncompleteFallback);
+      break;
   }
+
+  if (localized) {
+    return {
+      text: localized,
+      ...(!simple && rawMessage ? { detail: rawMessage } : {}),
+    };
+  }
+  if (!simple && rawMessage) {
+    return { text: rawMessage };
+  }
+  return { text: t(ux.sessionRepairIncompleteFallback) };
 }
 
 /**
@@ -80,6 +102,8 @@ export function SessionRepairBar({
   const [feedback, setFeedback] = useState<RepairFeedback | null>(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
+  const requestEpochRef = useRef(0);
+  const targetKeyRef = useRef(`${client.transportMode}:${client.computerId}`);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -87,6 +111,19 @@ export function SessionRepairBar({
       mountedRef.current = false;
     };
   }, []);
+
+  // Isolate repair state, cooldown timers, and in-flight responses strictly per
+  // (computerId, transportMode) so switching computers never leaks state.
+  useEffect(() => {
+    const nextKey = `${client.transportMode}:${client.computerId}`;
+    if (targetKeyRef.current === nextKey) return;
+    targetKeyRef.current = nextKey;
+    requestEpochRef.current += 1;
+    inFlightRef.current = false;
+    setRepairing(false);
+    setCooldownSeconds(0);
+    setFeedback(null);
+  }, [client.computerId, client.transportMode]);
 
   const isCoolingDown = cooldownSeconds > 0;
   useEffect(() => {
@@ -96,6 +133,13 @@ export function SessionRepairBar({
     }, 1_000);
     return () => window.clearInterval(timer);
   }, [isCoolingDown]);
+
+  // Clear cooldown banner cleanly once the countdown reaches 0.
+  useEffect(() => {
+    if (cooldownSeconds === 0) {
+      setFeedback((curr) => (curr?.kind === "cooldown" ? null : curr));
+    }
+  }, [cooldownSeconds]);
 
   const needsRepair = needsLoginSessionRepair(loginSession);
   if (!needsRepair && !feedback) {
@@ -111,12 +155,13 @@ export function SessionRepairBar({
     ) {
       return;
     }
+    const epoch = requestEpochRef.current;
     inFlightRef.current = true;
     setRepairing(true);
     setFeedback(null);
     try {
       const result = await client.repairSession();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestEpochRef.current !== epoch) return;
 
       if (result.repaired) {
         const handedOff =
@@ -126,6 +171,7 @@ export function SessionRepairBar({
             : 0;
         setFeedback({
           tone: "success",
+          kind: "result",
           text:
             handedOff > 0
               ? t(ux.sessionRepairSuccessWithHolders, { count: handedOff })
@@ -135,20 +181,25 @@ export function SessionRepairBar({
       } else if (result.already_healthy) {
         setFeedback({
           tone: "success",
+          kind: "result",
           text: t(ux.sessionRepairAlreadyHealthy),
         });
         onRepaired?.();
       } else {
+        const mapped = mapIncompleteRepairReason(result, t, simple);
         setFeedback({
           tone: "warning",
-          text: mapIncompleteRepairReason(result, t),
+          kind: "result",
+          text: mapped.text,
+          ...(mapped.detail ? { detail: mapped.detail } : {}),
         });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestEpochRef.current !== epoch) return;
       if (isNonGuiSessionError(error)) {
         setFeedback({
           tone: "danger",
+          kind: "error",
           text: t(ux.sessionRepairNonGuiError),
         });
       } else if (isRepairCooldownError(error)) {
@@ -156,18 +207,26 @@ export function SessionRepairBar({
         setCooldownSeconds(seconds);
         setFeedback({
           tone: "warning",
+          kind: "cooldown",
           text: t(ux.sessionRepairCooldownNotice, { seconds }),
         });
       } else {
+        const rawError =
+          error instanceof Error ? error.message.trim() : String(error).trim();
         setFeedback({
           tone: "danger",
-          text: error instanceof Error ? error.message : String(error),
+          kind: "error",
+          text: simple
+            ? t(ux.sessionRepairFailedSimple)
+            : rawError || t(ux.sessionRepairFailedSimple),
         });
       }
     } finally {
-      inFlightRef.current = false;
-      if (mountedRef.current) {
-        setRepairing(false);
+      if (requestEpochRef.current === epoch) {
+        inFlightRef.current = false;
+        if (mountedRef.current) {
+          setRepairing(false);
+        }
       }
     }
   }
@@ -188,7 +247,7 @@ export function SessionRepairBar({
       role={feedback?.tone === "danger" ? "alert" : "status"}
     >
       {needsRepair && loginSession ? (
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex min-w-0 flex-1 items-start gap-2">
             <Icon
               className="mt-0.5 shrink-0 text-[var(--app-status-warning-text)]"
@@ -220,7 +279,7 @@ export function SessionRepairBar({
 
           {canRepair ? (
             <Button
-              className="shrink-0 tabular-nums"
+              className="shrink-0 self-start tabular-nums sm:self-auto"
               data-testid="herdr-session-repair-btn"
               data-voice-risk="never"
               disabled={repairing || cooldownSeconds > 0}
@@ -246,7 +305,7 @@ export function SessionRepairBar({
       {feedback ? (
         <div
           className={cn(
-            "flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[11px] tabular-nums",
+            "flex items-start justify-between gap-2 rounded-md border px-2 py-1 text-[11px] tabular-nums",
             feedback.tone === "success"
               ? "border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]"
               : feedback.tone === "warning"
@@ -255,9 +314,9 @@ export function SessionRepairBar({
           )}
           data-testid="herdr-session-repair-feedback"
         >
-          <span className="flex min-w-0 items-center gap-1.5">
+          <span className="flex min-w-0 flex-1 items-start gap-1.5">
             <Icon
-              className="shrink-0"
+              className="mt-0.5 shrink-0"
               icon={
                 feedback.tone === "success"
                   ? CheckmarkCircle02Icon
@@ -265,12 +324,22 @@ export function SessionRepairBar({
               }
               size={12}
             />
-            <span className="min-w-0 break-words">
-              {cooldownSeconds > 0 && feedback.tone === "warning"
-                ? t(ux.sessionRepairCooldownNotice, {
-                    seconds: cooldownSeconds,
-                  })
-                : feedback.text}
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5 break-words">
+              <span>
+                {feedback.kind === "cooldown" && cooldownSeconds > 0
+                  ? t(ux.sessionRepairCooldownNotice, {
+                      seconds: cooldownSeconds,
+                    })
+                  : feedback.text}
+              </span>
+              {!simple && feedback.detail ? (
+                <span
+                  className="font-mono text-[10px] opacity-80"
+                  data-testid="herdr-session-repair-feedback-detail"
+                >
+                  {feedback.detail}
+                </span>
+              ) : null}
             </span>
           </span>
           <button
@@ -352,7 +421,7 @@ export function PtyCapacityAlert({
   return (
     <div
       className={cn(
-        "flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/75 px-3 py-1.5 text-xs text-[var(--app-status-warning-text)] tabular-nums",
+        "flex shrink-0 flex-col gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/75 px-3 py-1.5 text-xs text-[var(--app-status-warning-text)] tabular-nums sm:flex-row sm:items-center sm:justify-between",
         className,
       )}
       data-testid="herdr-pty-capacity-banner"
@@ -383,7 +452,7 @@ export function PtyCapacityAlert({
 
       {onViewTerminals ? (
         <Button
-          className="shrink-0"
+          className="shrink-0 self-start sm:self-auto"
           data-testid="herdr-pty-view-terminals-btn"
           onClick={onViewTerminals}
           size="compact"
