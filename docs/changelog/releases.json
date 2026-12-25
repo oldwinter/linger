@@ -5,40 +5,40 @@
       "version": "0.14.0",
       "publishedAt": "2026-12-25",
       "zh": {
-        "headline": "手机先看待办，长对话随时回看，本地模型轻松换盘",
-        "summary": "打开手机就能看到哪些请求在等你确认。在电脑上可以回看问题、切换模型，也能查看支持的本地模型回复等了多久才显示第一个字。",
+        "headline": "临时聊几句，长对话只引用需要的那一段",
+        "summary": "随手一问可以用临时对话，离开页面就清空。聊得久了，可以从用量环压缩上下文，也可以只挑一张表格接着问。常用命令行工具在一台电脑上装一次，助手就能共用。",
         "highlights": [
           {
             "icon": "shield",
-            "module": "settings",
-            "actionPath": "settings/phones",
-            "title": "在手机上找到需要你确认的事",
-            "summary": "从待处理请求回到助手和会话。换电脑或账号后，手机先核对工作区，再读取缓存或发送排队消息。附件和截图也按工作区分开。Android 断网或换连接时，旧连接停止发送下一条消息，未发消息保留排队位置和剩余重试次数。"
+            "module": "rooms",
+            "actionPath": "temporary-chat",
+            "title": "不写入历史的临时对话",
+            "summary": "离开或刷新页面后，临时消息就会消失，也不会写入搜索和记忆。选择云端模型时，服务商仍会收到消息。飞行模式下只能使用本地模型。"
           },
           {
             "icon": "message",
             "module": "rooms",
             "actionPath": "rooms",
-            "title": "回看问题，接着写下一条",
-            "summary": "打开「提问目录」跳到之前的问题，再回到刚才的位置。输入 / 选「填空模板」，就能起草邮件、列清单或比较两个选择。填好后由你发送。"
+            "title": "只引用一张表、一段代码或一幅图",
+            "summary": "选中回复里的一个区块就能追问。表格可以直接复制，长代码可以换行阅读。支持压缩的对话在回复结束后，点上下文用量环就能立即压缩，也可按模型支持情况调整自动压缩阈值。"
           },
           {
-            "icon": "cpu",
-            "module": "models",
-            "actionPath": "settings/models",
-            "title": "把本地模型搬到另一块盘",
-            "summary": "在桌面端停止运行模型和下载任务后，就能迁移模型文件夹。跨盘复制后会先校验文件。移除时默认尝试放入回收站。在 Windows 上或回收站不可用时会停下，永久删除要另行勾选。"
+            "icon": "wrench",
+            "module": "settings",
+            "actionPath": "settings/tools/cli-tools",
+            "title": "集中管理助手共用的命令行工具",
+            "summary": "打开「设置」里的「通用命令行工具」，查看这台电脑装了哪些工具、哪些需要更新。电脑所有者可以安装、更新或卸载支持的工具，也能查看操作记录。"
           }
         ],
         "fixes": [
-          "常用模型可在本机置顶和排序。遇到部分模型错误时，可换模型并选择是否重发。排队的追问会先暂停，撤回后旧标签页也不会再发。",
-          "回答问题后，提问卡会折叠成回执，点开就能回看。邮件草稿保存前，发送按钮不可用。",
-          "在电脑上批量删除资料库文件前，可以逐项核对文件名。选择或权限变了，需要重新确认。删除共享文件会影响原件。",
-          "在设置里查看本地模型的平均生成速度。支持的回复还可单独查看首字响应时间。本地模型日志会遮住常见的邮箱地址和个人文件夹路径。",
-          "本地模型意外退出时，默认 10 分钟内最多尝试重新加载 3 次。手动卸载、内存不足或缺少文件时不会重试。中断的回复需要重新提问。",
-          "Codex 更新后，LingerX 会重新查找它的启动位置。原会话使用的服务暂时不可用时，会保留会话，方便稍后重试。",
-          "macOS 桌面端的「数据与迁移」和「手机」设置改用按钮切换视图，减少辅助工具误改页签状态的风险。",
-          "macOS 上的 Codex 只读巡检使用独立的临时存储，降低巡检在启动时退出的风险。"
+          "在支持的私聊里，点模型旁的胶囊按钮即可调整思考强度。九款工具有了各自的官方图标，常用模型也能置顶排序。",
+          "左侧栏可按状态排列对话。命令面板支持置顶常用操作和拼音搜索。鼠标悬停在链接上，Glance 会显示目标网站，网页和 HTML 预览还能原地缩放。",
+          "群聊加入新成员后，待发内容会先暂停，方便你检查或修改。向原聊天范围外的联系人分享前，可以核对对方会看到什么。",
+          "清理闲置旁聊时会保留有草稿或未读消息的对话。正在编辑的消息被移除时，未保存的文字可以找回，已有草稿不会被覆盖。",
+          "助手可在不同对话中参考同一张背景资料卡。所有与它直聊的人都能看到这张卡。恢复旧版技能时，说明和素材会一起保存为新版本。",
+          "macOS 关窗后可选择隐藏 Dock 图标，从菜单栏重新打开。集成终端会检查断连和额度用尽等情况。电脑磁盘写满时，启动提示会说明如何腾出空间再试。",
+          "Antigravity 会重新检查已恢复的额度和登录状态。手机端可以直接查看待确认的请求，更新连接令牌时有短暂宽限。自建中继需要主动启用。",
+          "在电脑上可把本地模型搬到另一块盘，复制后会先校验文件。遇到部分模型错误时，可以换模型，再决定是否重发。"
         ],
         "knownIssues": [
           "在 macOS 上，辅助工具强制设置「数据与迁移」页签的值曾导致应用退出。仍需在正式安装包中复验。",
@@ -47,40 +47,40 @@
         ]
       },
       "en": {
-        "headline": "Review requests on your phone, revisit questions and move local models",
-        "summary": "See which requests need your approval on your phone. On your computer, revisit questions, switch models or check how long a supported local reply took to start.",
+        "headline": "Start a temporary chat or ask about just one part of a reply",
+        "summary": "Use a temporary chat for a quick question. In longer conversations, quote a single table or make room for more context. Assistants can now share command-line tools installed once on your computer.",
         "highlights": [
           {
             "icon": "shield",
-            "module": "settings",
-            "actionPath": "settings/phones",
-            "title": "Find requests that need your attention",
-            "summary": "Follow a request to its bot and conversation. After you switch computers or accounts, the Mobile App checks the workspace before reading the cache or sending queued messages. Attachments and screenshots stay with their workspace. On Android, the old connection stops sending when you switch networks or go offline. Unsent messages keep their place and remaining retries."
+            "module": "rooms",
+            "actionPath": "temporary-chat",
+            "title": "Keep a quick question out of your history",
+            "summary": "Leaving or refreshing the page clears the chat. Messages stay out of search and memory. If you choose a cloud model, its provider still receives your messages. Air-Gapped Mode only allows local models."
           },
           {
             "icon": "message",
             "module": "rooms",
             "actionPath": "rooms",
-            "title": "Revisit a question and draft your next message",
-            "summary": "Use Prompt history to jump to a question and back to where you were. Type / and choose Templates to draft an email, make a checklist or compare two options. Fill in the blanks and send when ready."
+            "title": "Quote one table, code block or diagram",
+            "summary": "Ask about just that part of a reply, copy a table or wrap long lines of code. In supported chats, open the context gauge after a reply to compact the conversation. Some models also let you set when this happens automatically."
           },
           {
-            "icon": "cpu",
-            "module": "models",
-            "actionPath": "settings/models",
-            "title": "Move local models to another drive",
-            "summary": "Stop running models and downloads in the desktop app, then move the folder. LingerX verifies the copies before switching drives. Removal tries the Trash first. On Windows or if Trash is unavailable, it stops unless you choose permanent deletion."
+            "icon": "wrench",
+            "module": "settings",
+            "actionPath": "settings/tools/cli-tools",
+            "title": "Manage shared command-line tools",
+            "summary": "Open Shared CLI Tools in Settings to see what’s installed and what needs an update. The computer owner can install, update or remove supported tools and review the activity log."
           }
         ],
         "fixes": [
-          "Pin and reorder models on this device. After some model errors, switch models with or without resending your question. Queued follow-ups pause, and older tabs no longer send withdrawn messages.",
-          "Answered questions collapse into receipts you can reopen. Send stays disabled until your email draft is saved.",
-          "On your computer, review file names before deleting multiple Library files. Confirm again if your selection or permissions change. Deleting a shared file affects the original.",
-          "See average generation speed for local models in Settings and time to first token on supported replies. Local model logs mask common email addresses and home folder paths.",
-          "If a local model crashes, LingerX can try to reload it up to three times in ten minutes by default. It skips retries after a manual unload, when memory runs out or when files are missing. Ask again to restart an interrupted reply.",
-          "LingerX looks for Codex again after an update. If the original service is unavailable, LingerX keeps the session so you can retry later.",
-          "In the macOS desktop app, Data & Migration and Phones use buttons to switch views, reducing the risk of accessibility tools changing tab values by mistake.",
-          "On macOS, read-only Codex checks use isolated temporary storage to reduce the risk of exiting at startup."
+          "Use the thinking depth button beside the model in supported direct chats. Official icons help you tell nine tools apart. Pin and reorder your favorite models on this device.",
+          "Group sidebar conversations by status. Pin actions and search by pinyin in the command palette. Hover over a link to see its destination in Glance, and zoom in on webpage and HTML previews in place.",
+          "When someone joins a group chat, pending messages pause for review. Edit them before sending, or check exactly what a contact outside the chat will see before you share.",
+          "Cleaning up idle side chats keeps those with drafts or unread messages. If a message disappears while you edit it, recover your changes without overwriting an existing draft.",
+          "An assistant can use one background card across chats. Anyone who chats directly with that assistant can read it. Restoring a skill saves its earlier instructions and files as a new version.",
+          "On macOS, you can hide the Dock icon when you close the window and reopen LingerX from the menu bar. The built-in terminal checks for lost connections and usage limits. If the disk fills up, startup guidance explains how to free space and retry.",
+          "Antigravity rechecks sign-in and quota availability. The Mobile App brings pending requests to the front. Companion allows a short grace period when connection tokens change. Self-hosted Relay is opt-in.",
+          "Move local models to another drive on desktop. LingerX checks the files before switching. After some model errors, you can switch models and choose whether to resend."
         ],
         "knownIssues": [
           "On macOS, forcing a tab value through accessibility tools in Data & Migration once closed the app. We still need to retest this in a packaged build.",
