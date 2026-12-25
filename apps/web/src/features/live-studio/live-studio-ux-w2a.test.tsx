@@ -246,9 +246,13 @@ describe("Live Studio Wave 2A UX regressions", () => {
     }));
 
     let narrowOverlay = true;
+    const originalMatchMedia = Object.getOwnPropertyDescriptor(
+      window,
+      "matchMedia",
+    );
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
-      value: vi.fn((query: string) => ({
+      value: (query: string) => ({
         addEventListener: vi.fn(),
         addListener: vi.fn(),
         dispatchEvent: vi.fn(),
@@ -257,95 +261,103 @@ describe("Live Studio Wave 2A UX regressions", () => {
         onchange: null,
         removeEventListener: vi.fn(),
         removeListener: vi.fn(),
-      })),
+      }),
       writable: true,
     });
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const focusAgent = makeAgent({
-      actor_id: "agent-focus",
-      decision_id: "dec-focus-1",
-      display_name: "Agent Focus",
-      room_id: "room-focus",
-    });
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const focusAgent = makeAgent({
+        actor_id: "agent-focus",
+        decision_id: "dec-focus-1",
+        display_name: "Agent Focus",
+        room_id: "room-focus",
+      });
 
-    const renderHost = (open: boolean) => (
-      <QueryClientProvider client={queryClient}>
-        <TeamHubRuntimeProvider runtime={runtime}>
-          <MemoryRouter>
-            <button data-testid="drawer-opener-trigger" type="button">
-              Open Focus Agent
-            </button>
-            {open ? (
-              <StudioApprovalDrawer
-                agent={focusAgent}
-                onClose={vi.fn()}
-                onDecisionResolved={vi.fn()}
-                tenantId={TENANT_ID}
-              />
-            ) : null}
-          </MemoryRouter>
-        </TeamHubRuntimeProvider>
-      </QueryClientProvider>
-    );
+      const renderHost = (open: boolean) => (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <button data-testid="drawer-opener-trigger" type="button">
+                Open Focus Agent
+              </button>
+              {open ? (
+                <StudioApprovalDrawer
+                  agent={focusAgent}
+                  onClose={vi.fn()}
+                  onDecisionResolved={vi.fn()}
+                  tenantId={TENANT_ID}
+                />
+              ) : null}
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
 
-    const { rerender } = render(renderHost(false));
-    const opener = screen.getByTestId("drawer-opener-trigger");
-    opener.focus();
-    expect(document.activeElement).toBe(opener);
+      const { rerender } = render(renderHost(false));
+      const opener = screen.getByTestId("drawer-opener-trigger");
+      opener.focus();
+      expect(document.activeElement).toBe(opener);
 
-    // Mount drawer -> captures opener and focuses drawer
-    rerender(renderHost(true));
-    const drawer = await screen.findByTestId("live-studio-approval-drawer");
-    expect(document.activeElement).toBe(drawer);
-    const closeBtn = within(drawer).getByRole("button", {
-      name: "Close panel",
-    });
-    const openRoomLink = await within(drawer).findByRole("link", {
-      name: "Open in Room",
-    });
+      // Mount drawer -> captures opener and focuses drawer
+      rerender(renderHost(true));
+      const drawer = await screen.findByTestId("live-studio-approval-drawer");
+      expect(document.activeElement).toBe(drawer);
+      const closeBtn = within(drawer).getByRole("button", {
+        name: "Close panel",
+      });
+      const openRoomLink = await within(drawer).findByRole("link", {
+        name: "Open in Room",
+      });
 
-    // At < xl (narrowOverlay=true): Tab on last focusable wraps to first, Shift+Tab on first wraps to last
-    openRoomLink.focus();
-    const tabForward = new KeyboardEvent("keydown", {
-      bubbles: true,
-      cancelable: true,
-      key: "Tab",
-    });
-    window.dispatchEvent(tabForward);
-    expect(tabForward.defaultPrevented).toBe(true);
-    expect(document.activeElement).toBe(closeBtn);
+      // At < xl (narrowOverlay=true): Tab on last focusable wraps to first, Shift+Tab on first wraps to last
+      openRoomLink.focus();
+      const tabForward = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Tab",
+      });
+      window.dispatchEvent(tabForward);
+      expect(tabForward.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(closeBtn);
 
-    const tabBackward = new KeyboardEvent("keydown", {
-      bubbles: true,
-      cancelable: true,
-      key: "Tab",
-      shiftKey: true,
-    });
-    window.dispatchEvent(tabBackward);
-    expect(tabBackward.defaultPrevented).toBe(true);
-    expect(document.activeElement).toBe(openRoomLink);
+      const tabBackward = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Tab",
+        shiftKey: true,
+      });
+      window.dispatchEvent(tabBackward);
+      expect(tabBackward.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(openRoomLink);
 
-    // At >= xl (narrowOverlay=false): Tab is NOT trapped
-    narrowOverlay = false;
-    openRoomLink.focus();
-    const desktopTab = new KeyboardEvent("keydown", {
-      bubbles: true,
-      cancelable: true,
-      key: "Tab",
-    });
-    window.dispatchEvent(desktopTab);
-    expect(desktopTab.defaultPrevented).toBe(false);
-    expect(document.activeElement).toBe(openRoomLink);
+      // At >= xl (narrowOverlay=false): Tab is NOT trapped
+      narrowOverlay = false;
+      openRoomLink.focus();
+      const desktopTab = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Tab",
+      });
+      window.dispatchEvent(desktopTab);
+      expect(desktopTab.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(openRoomLink);
 
-    // Closing/unmounting restores focus to original trigger via microtask
-    rerender(renderHost(false));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(document.activeElement).toBe(opener);
+      // Closing/unmounting restores focus to original trigger via microtask
+      rerender(renderHost(false));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      if (originalMatchMedia) {
+        Object.defineProperty(window, "matchMedia", originalMatchMedia);
+      } else {
+        Reflect.deleteProperty(window, "matchMedia");
+      }
+    }
   });
 
   it("keeps Living Flight Pill alive when Tabbing from a non-last midpoint button onto Open Room", () => {
