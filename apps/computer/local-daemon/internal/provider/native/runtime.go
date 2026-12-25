@@ -42,15 +42,22 @@ func Open(kind string, profile Profile) (Runtime, error) {
 	}
 	switch kind {
 	case "claude":
-		return newClaudeRuntime(profile), nil
+		return wrapRunCommunicationRuntime("claude", profile, newClaudeRuntime(profile)), nil
 	case "codex":
 		return newCodexRuntime(profile), nil
 	case "pi":
-		return newPiRuntime(profile), nil
+		return wrapRunCommunicationRuntime("pi", profile, newPiRuntime(profile)), nil
 	case "antigravity":
-		return newAntigravityRuntime(profile), nil
+		return wrapRunCommunicationRuntime("antigravity", profile, newAntigravityRuntime(profile)), nil
 	case "gemini", "cursor", "opencode", "hermes", "dsh":
-		return newBYORACPRuntime(kind, profile)
+		rt, err := newBYORACPRuntime(kind, profile)
+		if err != nil {
+			return nil, err
+		}
+		if kind == "dsh" {
+			return wrapRunCommunicationRuntime("dsh", profile, rt), nil
+		}
+		return rt, nil
 	}
 	return nil, fmt.Errorf("native runtime %q is unsupported", kind)
 }

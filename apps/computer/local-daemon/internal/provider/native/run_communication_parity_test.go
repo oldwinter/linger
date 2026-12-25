@@ -1,0 +1,248 @@
+package native
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/runcommunication"
+)
+
+type stubInnerRuntime struct {
+	seenSpec RunSpec
+	outcome  chan Outcome
+}
+
+func (s *stubInnerRuntime) Start(_ context.Context, _ string, spec RunSpec) (*Run, error) {
+	s.seenSpec = spec
+	events := make(chan Event)
+	close(events)
+	return &Run{
+		Events:  events,
+		Outcome: s.outcome,
+	}, nil
+}
+
+func newParityRunClient(t *testing.T, hubURL string, standard bool) *runcommunication.Client {
+	t.Helper()
+	client := runcommunication.New(
+		clicredential.RunTokenRequest{
+			TenantID: "tenant_parity", AgentID: "agent_parity",
+			RunID: "run_parity", ContextKind: "room", ContextID: "room_parity", PolicyMode: "default",
+		},
+		clicredential.IssuedRunToken{
+			AccessToken:           "th_run_synthetic.parityfixture",
+			CommunicationGrant:    "grant_synthetic_parity",
+			CommunicationStandard: standard,
+			RunID:                 "run_parity", ContextKind: "room", ContextID: "room_parity", PolicyMode: "default",
+			ExpiresAt: time.Now().Add(5 * time.Minute),
+			Profile:   clicredential.Profile{TenantID: "tenant_parity", AgentID: "agent_parity", URL: hubURL},
+		},
+	)
+	if client == nil {
+		t.Fatalf("failed to create parity runcommunication.Client")
+	}
+	return client
+}
+
+func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
+	for _, kind := range []string{"codex", "claude", "antigravity", "pi", "dsh"} {
+		if !RuntimeSupportsRunCommunication(kind) {
+			t.Fatalf("runtime %q must support unified run communication", kind)
+		}
+	}
+
+	// Verify Codex retains its native tool surface contract.
+	t.Run("codex_native_contract_preserved", func(t *testing.T) {
+		spec := RunSpec{
+			CodexVersion:        "codex-cli 0.179.0",
+			Communication:       newParityRunClient(t, "http://127.0.0.1:1", true),
+			CodexPermissionHook: &permission.CodexHook{StopHook: true},
+		}
+		if !codexRunToolsEnabled(spec) {
+			t.Fatalf("expected Codex native run tools enabled")
+		}
+		// ReadOnlySweep must disable Codex run tools fail-closed.
+		sweep := spec
+		sweep.CodexPermissionHook = &permission.CodexHook{StopHook: true, ReadOnlySweep: true}
+		if codexRunToolsEnabled(sweep) {
+			t.Fatalf("Codex ReadOnlySweep must disable run tools")
+		}
+	})
+
+	// Parameterized parity matrix across all 4 newly unified runtimes.
+	for _, kind := range []string{"claude", "antigravity", "pi", "dsh"} {
+		t.Run(kind, func(t *testing.T) {
+			var upstreamHits atomic.Int32
+			var statusCode atomic.Int32
+			statusCode.Store(http.StatusOK)
+
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamHits.Add(1)
+				if r.Header.Get("X-TeamHub-Run-Grant") != "grant_synthetic_parity" {
+					http.Error(w, "bad grant", http.StatusForbidden)
+					return
+				}
+				code := int(statusCode.Load())
+				if code != http.StatusOK {
+					w.WriteHeader(code)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"state":"confirmed"}`))
+			}))
+			defer hub.Close()
+
+			profile := Profile{ManagedMCPExtension: "/abs/pi-managed-mcp-ext.mjs"}
+			review := &runCommunicationReviewer{verdict: permission.Allow}
+			reviewer := &permission.Reviewer{
+				Requester:   review,
+				Environment: permission.Environment{RuntimeVersion: "1.0.0"},
+			}
+			spec := RunSpec{
+				Communication:      newParityRunClient(t, hub.URL, true),
+				PermissionReviewer: reviewer,
+				SystemPrompt:       "Base system prompt.",
+				MCPServers:         json.RawMessage(`{"mcpServers":{"existing":{"type":"http","url":"http://127.0.0.1:9999/mcp"}}}`),
+			}
+			if kind == "claude" {
+				spec.ClaudePolicy = &ClaudeToolPolicy{Workspace: t.TempDir()}
+			}
+
+			// 1. ReadOnlySweep must NEVER start a bridge or expose MCP run tools.
+			sweepSpec := spec
+			if kind == "claude" {
+				sweepSpec.ClaudePolicy = &ClaudeToolPolicy{Workspace: t.TempDir(), ReadOnlySweep: true}
+			} else {
+				sweepSpec.PermissionReviewer = &permission.Reviewer{
+					Requester:   review,
+					Environment: permission.Environment{RuntimeVersion: "1.0.0", PolicyMode: permission.PolicyModeReadOnlySweep},
+				}
+			}
+			if b, _, enabled, err := StartRunCommunicationBridgeForSpec(kind, profile, sweepSpec); err != nil || enabled || b != nil {
+				t.Fatalf("%s ReadOnlySweep unexpectedly mounted bridge: enabled=%v err=%v", kind, enabled, err)
+			}
+
+			// 2. PrepareOnly must NEVER start a bridge.
+			prepSpec := spec
+			prepSpec.PrepareOnly = true
+			if b, _, enabled, err := StartRunCommunicationBridgeForSpec(kind, profile, prepSpec); err != nil || enabled || b != nil {
+				t.Fatalf("%s PrepareOnly unexpectedly mounted bridge: enabled=%v err=%v", kind, enabled, err)
+			}
+
+			// 3. Normal Room Run mounts bridge cleanly, preserves existing MCP servers,
+			//    keeps residentMCPShape & acpMCPServers compatible, and revokes on Outcome.
+			inner := &stubInnerRuntime{outcome: make(chan Outcome, 1)}
+			wrapped := wrapRunCommunicationRuntime(kind, profile, inner)
+			run, err := wrapped.Start(context.Background(), "hello", spec)
+			if err != nil {
+				t.Fatalf("%s wrapped Start: %v", kind, err)
+			}
+
+			// Confirm instructions and MCP server entry were injected cleanly.
+			if !strings.Contains(inner.seenSpec.SystemPrompt, "teamhub_run_reply") {
+				t.Fatalf("%s missing run tool instructions in SystemPrompt", kind)
+			}
+			_, servers, ok := decodeMCPDocument(inner.seenSpec.MCPServers)
+			if !ok {
+				t.Fatalf("%s produced invalid MCPServers JSON", kind)
+			}
+			if servers["existing"] == nil || servers[RunCommunicationMCPServerName] == nil {
+				t.Fatalf("%s missing existing or %s server: %+v", kind, RunCommunicationMCPServerName, servers)
+			}
+			bridgeURL := servers[RunCommunicationMCPServerName].(map[string]any)["url"].(string)
+
+			// Verify residentMCPShape compatibility (Claude, Antigravity, Pi) and ACP compatibility (Antigravity, DSH).
+			shape, targets, eligible := residentMCPShape(inner.seenSpec.MCPServers)
+			if !eligible || shape == "" || targets[RunCommunicationMCPServerName] != bridgeURL {
+				t.Fatalf("%s bridge broke residentMCPShape: eligible=%v targets=%+v", kind, eligible, targets)
+			}
+			if kind == "antigravity" || kind == "dsh" {
+				acpServers, acpErr := acpMCPServersWithOptions(inner.seenSpec.MCPServers, acpMCPOptions{SkipUnsupportedHTTPTransports: true})
+				if acpErr != nil || len(acpServers) != 2 {
+					t.Fatalf("%s acpMCPServersWithOptions failed: len=%d err=%v", kind, len(acpServers), acpErr)
+				}
+			}
+			if kind == "claude" {
+				wantTool := "mcp__" + RunCommunicationMCPServerName + "__teamhub_run_reply"
+				if !slices.Contains(inner.seenSpec.ClaudePolicy.MCPToolNames, wantTool) {
+					t.Fatalf("claude policy missing authorized MCP tool %q: %+v", wantTool, inner.seenSpec.ClaudePolicy.MCPToolNames)
+				}
+			}
+
+			// Execute real Streamable-HTTP MCP tool calls against the live bridge.
+			callTool := func(id int, toolName string, args map[string]any) (int, map[string]any) {
+				payload, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"method":  "tools/call",
+					"params":  map[string]any{"name": toolName, "arguments": args},
+				})
+				res, postErr := http.Post(bridgeURL, "application/json", bytes.NewReader(payload))
+				if postErr != nil {
+					return 0, nil
+				}
+				defer res.Body.Close()
+				var body map[string]any
+				_ = json.NewDecoder(res.Body).Decode(&body)
+				return res.StatusCode, body
+			}
+
+			// Tampered room_id rejected with 0 upstream TeamHub hits.
+			httpCode, tamperResp := callTool(1, "teamhub_run_reply", map[string]any{"text": "hi", "room_id": "room_hijack"})
+			if httpCode != http.StatusOK || tamperResp["result"].(map[string]any)["isError"] != true || upstreamHits.Load() != 0 {
+				t.Fatalf("%s tampered room_id was not blocked: code=%d resp=%+v hits=%d", kind, httpCode, tamperResp, upstreamHits.Load())
+			}
+
+			// Authorized reply succeeds through PermissionReviewer + pinned TeamHub.
+			httpCode, replyResp := callTool(2, "teamhub_run_reply", map[string]any{"text": "Hello from " + kind})
+			if httpCode != http.StatusOK || replyResp["result"].(map[string]any)["isError"] != false || upstreamHits.Load() != 1 {
+				t.Fatalf("%s valid reply failed: code=%d resp=%+v hits=%d", kind, httpCode, replyResp, upstreamHits.Load())
+			}
+
+			// #1941 Denied write latch: 403 once -> next write returns denied with 0 upstream hits.
+			statusCode.Store(http.StatusForbidden)
+			_, denyResp := callTool(3, "teamhub_run_progress", map[string]any{"text": "progress 1"})
+			if denyResp["result"].(map[string]any)["isError"] != true {
+				t.Fatalf("%s expected denied error on 403", kind)
+			}
+			hitsAfterDeny := upstreamHits.Load()
+			statusCode.Store(http.StatusOK)
+			_, latchedResp := callTool(4, "teamhub_run_progress", map[string]any{"text": "retry should latch"})
+			if latchedResp["result"].(map[string]any)["isError"] != true || upstreamHits.Load() != hitsAfterDeny {
+				t.Fatalf("%s denied latch failed to block retry: resp=%+v hits=%d vs %d", kind, latchedResp, upstreamHits.Load(), hitsAfterDeny)
+			}
+
+			// Complete the Operation Outcome and verify immediate bridge revocation.
+			inner.outcome <- Outcome{Status: statusCompleted}
+			close(inner.outcome)
+			out := <-run.Outcome
+			if out.Status != statusCompleted {
+				t.Fatalf("%s outcome status=%q, want completed", kind, out.Status)
+			}
+			// Wait briefly for deferred bridge.Close() to close the listener.
+			deadline := time.Now().Add(2 * time.Second)
+			revoked := false
+			for time.Now().Before(deadline) {
+				code, _ := callTool(5, "teamhub_run_status", map[string]any{"receipt": "reply"})
+				if code == 0 || code == http.StatusServiceUnavailable {
+					revoked = true
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !revoked {
+				t.Fatalf("%s bridge was not revoked after Operation outcome settled", kind)
+			}
+		})
+	}
+}
