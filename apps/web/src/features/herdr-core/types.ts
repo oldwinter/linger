@@ -3,6 +3,108 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 export type HerdrCoreConversation =
   components["schemas"]["HerdrCoreConversation"];
 
+export type HerdrCoreConversationAgentV2 =
+  components["schemas"]["HerdrCoreConversationAgentV2"];
+
+export type HerdrCoreConversationItemKind =
+  components["schemas"]["HerdrCoreConversationItemKind"];
+
+export type HerdrCoreConversationImageRef =
+  components["schemas"]["HerdrCoreConversationImageRef"];
+
+export type HerdrCoreConversationToolCall =
+  components["schemas"]["HerdrCoreConversationToolCall"];
+
+export type HerdrCoreConversationItem =
+  components["schemas"]["HerdrCoreConversationItem"];
+
+export type HerdrCoreConversationTodo =
+  components["schemas"]["HerdrCoreConversationTodo"];
+
+export type HerdrCoreConversationQueuedMessage =
+  components["schemas"]["HerdrCoreConversationQueuedMessage"];
+
+export type HerdrCoreConversationSettings =
+  components["schemas"]["HerdrCoreConversationSettings"];
+
+export type HerdrCoreConversationPendingSubagent =
+  components["schemas"]["HerdrCoreConversationPendingSubagent"];
+
+export type HerdrCoreConversationPageResponse =
+  components["schemas"]["HerdrCoreConversationPageResponse"];
+
+export interface HerdrCoreConversationQuery {
+  readonly address: string;
+  readonly before?: number;
+  readonly since?: number;
+  readonly limit?: number;
+}
+
+export interface HerdrCoreSubagentConversationQuery {
+  readonly address: string;
+  readonly tool_id: string;
+  readonly before?: number;
+  readonly limit?: number;
+}
+
+export interface HerdrCoreConversationStreamItemsPayload {
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly start: number;
+  readonly end: number;
+  readonly has_more: boolean;
+  readonly items: readonly HerdrCoreConversationItem[];
+}
+
+export interface HerdrCoreConversationStreamSessionChangedPayload {
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface HerdrCoreConversationStreamTickPayload {
+  readonly supported?: boolean;
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly offset?: number;
+}
+
+export type HerdrCoreConversationStreamMessage =
+  | {
+      readonly kind: "items";
+      readonly data: HerdrCoreConversationStreamItemsPayload;
+    }
+  | {
+      readonly kind: "todos";
+      readonly todos: readonly HerdrCoreConversationTodo[];
+    }
+  | {
+      readonly kind: "queued";
+      readonly queued: readonly HerdrCoreConversationQueuedMessage[];
+    }
+  | {
+      readonly kind: "settings";
+      readonly settings: HerdrCoreConversationSettings;
+    }
+  | {
+      readonly kind: "subagents";
+      readonly pending_subagents: readonly HerdrCoreConversationPendingSubagent[];
+    }
+  | {
+      readonly kind: "session_changed";
+      readonly data: HerdrCoreConversationStreamSessionChangedPayload;
+    }
+  | {
+      readonly kind: "tick";
+      readonly data: HerdrCoreConversationStreamTickPayload;
+    };
+
+export interface HerdrCoreConversationStreamHandlers {
+  readonly onOpen?: () => void;
+  readonly onMessage: (message: HerdrCoreConversationStreamMessage) => void;
+}
+
 export type HerdrCoreTerminalStatusWord =
   | "idle"
   | "working"

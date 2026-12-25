@@ -6315,6 +6315,81 @@ paths:
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/gallery:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [Documents]
+      operationId: listLibraryGalleryImages
+      summary: List cross-conversation raster images visible to the current Human in one Tenant.
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
+        - name: origin
+          in: query
+          schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryOriginFilter' }
+        - name: room_id
+          in: query
+          schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: Paginated accessible conversation images excluding per-account soft-hidden items.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryPage' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/gallery/clear:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    post:
+      tags: [Documents]
+      operationId: clearLibraryGalleryImages
+      summary: Soft-hide currently visible gallery images for the current Account without modifying source conversations.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryClearRequest' }
+      responses:
+        '200':
+          description: Count of gallery images newly hidden for the current Account.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryClearResult' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/gallery/{documentVersionId}:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+      - name: documentVersionId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    delete:
+      tags: [Documents]
+      operationId: hideLibraryGalleryImage
+      summary: Soft-hide one image version from the current Account's gallery without deleting the source Message or Document.
+      responses:
+        '204':
+          description: Image hidden from the caller's gallery.
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
   /v0/tenants/{tenantId}/library/trash:
     parameters:
       - name: tenantId
