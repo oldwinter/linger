@@ -138,8 +138,46 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
+	case "/v1/storage/assistant-workspaces/drop-inbox":
+		if !s.verifyRequestInstanceID(w, r) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			agentID := strings.TrimSpace(r.URL.Query().Get("agent_id"))
+			status, err := s.AssistantDropInboxStatus(r.Context(), agentID)
+			if err != nil {
+				writeDropInboxError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, status)
+		case http.MethodPut:
+			var req DropInboxConfigUpdateRequest
+			if !decodeStrictJSON(w, r, &req) {
+				return
+			}
+			status, err := s.ConfigureAssistantDropInbox(r.Context(), req)
+			if err != nil {
+				writeDropInboxError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, status)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+		}
 	default:
 		writeJSONError(w, http.StatusNotFound, "not_found", "Storage manager route not found")
+	}
+}
+
+func writeDropInboxError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidAgentID):
+		writeJSONError(w, http.StatusBadRequest, "invalid_agent_id", err.Error())
+	case errors.Is(err, ErrUnsafeWorkspacePath):
+		writeJSONError(w, http.StatusBadRequest, "unsafe_workspace_path", err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "drop_inbox_failed", err.Error())
 	}
 }
 
