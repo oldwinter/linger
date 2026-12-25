@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -29,9 +31,40 @@ type agentSideChatService interface {
 }
 
 type agentSideChatIdempotencyService interface {
+	CreateSideChatWithOperationID(ctx context.Context, accountID, roomID string, request httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error)
 	UpdateSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest, operationID string) (httpapi.SideChatSummary, error)
 	DeleteSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID, operationID string) error
 	RecapSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatRecapRequest, operationID string) (httpapi.SideChatRecapResult, error)
+}
+
+func resolveSideChatCreateOperationID(c *gin.Context, bodyOperationID *string) (string, bool) {
+	rawHeader := c.GetHeader("X-TeamHub-Operation-Id")
+	headerOp := strings.TrimSpace(rawHeader)
+	if rawHeader != "" && (headerOp == "" || !utf8.ValidString(headerOp) || !cliOperationIDPattern.MatchString(headerOp)) {
+		return "", false
+	}
+	rawIdem := c.GetHeader("Idempotency-Key")
+	idemOp := strings.TrimSpace(rawIdem)
+	if rawIdem != "" && (idemOp == "" || !utf8.ValidString(idemOp) || !cliOperationIDPattern.MatchString(idemOp)) {
+		return "", false
+	}
+	bodyOp := ""
+	if bodyOperationID != nil {
+		bodyOp = strings.TrimSpace(*bodyOperationID)
+		if bodyOp == "" || !utf8.ValidString(bodyOp) || !cliOperationIDPattern.MatchString(bodyOp) {
+			return "", false
+		}
+	}
+	if headerOp != "" && idemOp != "" && headerOp != idemOp {
+		return "", false
+	}
+	if headerOp != "" && bodyOp != "" && headerOp != bodyOp {
+		return "", false
+	}
+	if headerOp == "" && idemOp != "" && bodyOp != "" && idemOp != bodyOp {
+		return "", false
+	}
+	return resolveSidebarOperationID(c, bodyOperationID), true
 }
 
 type sideChatDeleteConfirmParams struct {
@@ -114,6 +147,11 @@ func (a *App) createAgentSideChat(c *gin.Context) {
 	if !valid {
 		return
 	}
+	operationID, validOp := resolveSideChatCreateOperationID(c, req.OperationId)
+	if !validOp {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "operation_id must be a matching 1 to 128 character identifier")
+		return
+	}
 	svc := a.sideChatService()
 	if svc == nil {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Side Chat service is unavailable")
@@ -141,8 +179,14 @@ func (a *App) createAgentSideChat(c *gin.Context) {
 		effort := httpapi.AgentReasoningEffort(*req.ReasoningEffortOverride)
 		request.ReasoningEffortOverride = &effort
 	}
-	created, err := svc.CreateSideChat(c.Request.Context(), auth.SponsorAccountID, roomID, request)
-	if a.writeAgentSideChatError(c, "create Agent Side Chat", err) {
+	var created httpapi.SideChatSummary
+	var createErr error
+	if idempotent, ok := svc.(agentSideChatIdempotencyService); ok {
+		created, createErr = idempotent.CreateSideChatWithOperationID(c.Request.Context(), auth.SponsorAccountID, roomID, request, operationID)
+	} else {
+		created, createErr = svc.CreateSideChat(c.Request.Context(), auth.SponsorAccountID, roomID, request)
+	}
+	if a.writeAgentSideChatError(c, "create Agent Side Chat", createErr) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -483,4 +527,7 @@ func projectAgentSideChatComparison(comparison httpapi.ChatBranchComparison, all
 	return teamhubagentapi.AgentSideChatComparison{TenantId: comparison.TenantId, Title: comparison.Title, Context: project(comparison.Context), Main: project(comparison.Main), Branch: project(comparison.Branch)}
 }
 
-var _ agentSideChatService = (*collaboration.Service)(nil)
+var (
+	_ agentSideChatService            = (*collaboration.Service)(nil)
+	_ agentSideChatIdempotencyService = (*collaboration.Service)(nil)
+)

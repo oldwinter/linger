@@ -275,3 +275,141 @@ func TestAgentSideChatCreateDomainErrors(t *testing.T) {
 		})
 	}
 }
+
+type fakeIdempotentAgentSideChatService struct {
+	*fakeAgentSideChatService
+	createOpCalls int
+	lastCreateOp  string
+	replays       map[string]struct {
+		payload string
+		summary httpapi.SideChatSummary
+	}
+}
+
+func (f *fakeIdempotentAgentSideChatService) CreateSideChatWithOperationID(_ context.Context, _, roomID string, req httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error) {
+	f.createOpCalls++
+	f.lastCreateOp = operationID
+	if f.createErr != nil {
+		return httpapi.SideChatSummary{}, f.createErr
+	}
+	if operationID != "" {
+		if f.replays == nil {
+			f.replays = make(map[string]struct {
+				payload string
+				summary httpapi.SideChatSummary
+			})
+		}
+		raw, _ := json.Marshal(struct {
+			RoomID  string
+			Request httpapi.SideChatCreateRequest
+		}{roomID, req})
+		if prev, ok := f.replays[operationID]; ok {
+			if prev.payload != string(raw) {
+				return httpapi.SideChatSummary{}, idempotency.ErrConflict
+			}
+			return prev.summary, nil
+		}
+		created := f.created
+		created.Id = fmt.Sprintf("side_%d", len(f.replays)+1)
+		f.replays[operationID] = struct {
+			payload string
+			summary httpapi.SideChatSummary
+		}{payload: string(raw), summary: created}
+		return created, nil
+	}
+	f.createCalls++
+	return f.created, nil
+}
+
+func (f *fakeIdempotentAgentSideChatService) UpdateSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID string, req httpapi.SideChatUpdateRequest, _ string) (httpapi.SideChatSummary, error) {
+	return f.UpdateSideChat(ctx, accountID, roomID, sideChatID, req)
+}
+
+func (f *fakeIdempotentAgentSideChatService) DeleteSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID, _ string) error {
+	return f.DeleteSideChat(ctx, accountID, roomID, sideChatID)
+}
+
+func (f *fakeIdempotentAgentSideChatService) RecapSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID string, req httpapi.SideChatRecapRequest, _ string) (httpapi.SideChatRecapResult, error) {
+	return f.RecapSideChat(ctx, accountID, roomID, sideChatID, req)
+}
+
+func TestAgentSideChatCreateForwardsOperationIDAndValidatesInput(t *testing.T) {
+	t.Parallel()
+	baseSvc := &fakeAgentSideChatService{
+		rooms:   map[string]httpapi.Room{"room_ctx": sampleRoom("room_ctx", "tenant_1", "Direct")},
+		created: sideChatTestSummary(),
+	}
+	svc := &fakeIdempotentAgentSideChatService{fakeAgentSideChatService: baseSvc}
+	auth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	app, _ := newSideChatTestApp(auth, baseSvc)
+	app.agentSideChats = svc
+
+	// Header + matching body operation_id replays identically on retry.
+	first := invokeSideChatJSONWithOperationID(app.createAgentSideChat, http.MethodPost, "/api/agent/v1/side-chats/create", map[string]any{
+		"title":        "Review branch",
+		"operation_id": "op_create_1",
+	}, "op_create_1")
+	if first.Code != http.StatusCreated || svc.lastCreateOp != "op_create_1" {
+		t.Fatalf("first create status=%d op=%q body=%s", first.Code, svc.lastCreateOp, first.Body.String())
+	}
+	second := invokeSideChatJSONWithOperationID(app.createAgentSideChat, http.MethodPost, "/api/agent/v1/side-chats/create", map[string]any{
+		"title":        "Review branch",
+		"operation_id": "op_create_1",
+	}, "op_create_1")
+	if second.Code != http.StatusCreated || second.Body.String() != first.Body.String() {
+		t.Fatalf("replay mismatch: first=%s second=%d %s", first.Body.String(), second.Code, second.Body.String())
+	}
+
+	// Body-only operation_id is forwarded and rejects changed payload with 409 idempotency_conflict.
+	conflict := invokeAgentJSON(app.createAgentSideChat, http.MethodPost, "/api/agent/v1/side-chats/create", map[string]any{
+		"title":        "Different branch",
+		"operation_id": "op_create_1",
+	})
+	code, requestID := decodeAgentAPIError(t, conflict)
+	if conflict.Code != http.StatusConflict || code != "idempotency_conflict" || requestID == "" {
+		t.Fatalf("conflict status=%d code=%q body=%s", conflict.Code, code, conflict.Body.String())
+	}
+
+	// Header-only operation_id works without body operation_id.
+	headerOnly := invokeSideChatJSONWithOperationID(app.createAgentSideChat, http.MethodPost, "/api/agent/v1/side-chats/create", map[string]any{
+		"title": "Header scoped",
+	}, "op_create_header_only")
+	if headerOnly.Code != http.StatusCreated || svc.lastCreateOp != "op_create_header_only" {
+		t.Fatalf("header-only status=%d op=%q body=%s", headerOnly.Code, svc.lastCreateOp, headerOnly.Body.String())
+	}
+
+	// Reject mismatched header/body, blank body, blank header, and invalid characters before hitting the service.
+	callsBeforeRejects := svc.createOpCalls
+	for _, tc := range []struct {
+		name   string
+		header string
+		body   map[string]any
+	}{
+		{"mismatched header and body", "op_header_a", map[string]any{"title": "X", "operation_id": "op_body_b"}},
+		{"blank body operation_id", "", map[string]any{"title": "X", "operation_id": "   "}},
+		{"blank header operation_id", "   ", map[string]any{"title": "X"}},
+		{"overlong operation_id", "", map[string]any{"title": "X", "operation_id": strings.Repeat("a", 129)}},
+		{"control chars in operation_id", "", map[string]any{"title": "X", "operation_id": "op\nbad"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			raw, _ := json.Marshal(tc.body)
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/side-chats/create", bytes.NewReader(raw))
+			req.Header.Set("Authorization", "Bearer th_run_test")
+			req.Header.Set("Content-Type", "application/json")
+			if tc.header != "" {
+				req.Header.Set("X-TeamHub-Operation-Id", tc.header)
+			}
+			c.Request = req
+			app.createAgentSideChat(c)
+			errCode, reqID := decodeAgentAPIError(t, rec)
+			if rec.Code != http.StatusBadRequest || errCode != "invalid_request" || reqID == "" {
+				t.Fatalf("%s status=%d code=%q body=%s", tc.name, rec.Code, errCode, rec.Body.String())
+			}
+		})
+	}
+	if svc.createOpCalls != callsBeforeRejects {
+		t.Fatalf("invalid operation_id calls reached service: before=%d after=%d", callsBeforeRejects, svc.createOpCalls)
+	}
+}
