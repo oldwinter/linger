@@ -17,7 +17,7 @@ import {
   TEAMHUB_MESSAGE_MAX_LENGTH,
 } from "./use-composer-draft";
 import type { ComposerHistory } from "./use-composer-history";
-import type { ComposerBlockQuote } from "./composer-block-quote";
+import type { ComposerBlockQuote } from "./use-composer-quote-reply";
 import type { ComposerPicker } from "./use-composer-picker";
 import type { ComposerVoiceState } from "./use-composer-voice";
 import { withVoiceMaterials } from "./voice-mode/voice-material-composition";

@@ -1,7 +1,28 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 
-import type { StagedQuoteReply } from "./quote-reply";
-import type { ComposerDraft } from "./use-composer-draft";
+import { findEveryoneMentionMatchesInPlainText } from "@/features/teamhub/everyone-mention";
+import {
+  findTeamHubMessageTokenMatches,
+  teamHubActorMentionTokens,
+} from "@/features/teamhub/teamhub-message-content";
+import type {
+  TeamHubActorRef,
+  TeamHubMessage,
+} from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+
+import type { RoomBlockQuote } from "../room-drafts";
+import { chatMessages as m } from "./chat.messages";
+import {
+  quotedBlockText,
+  sourceBlock,
+  type StagedQuoteReply,
+} from "./quote-reply";
+import {
+  messageLengthError,
+  TEAMHUB_MESSAGE_MAX_LENGTH,
+  type ComposerDraft,
+} from "./use-composer-draft";
 
 export interface ComposerQuoteReplyInput {
   draft: ComposerDraft;
@@ -54,3 +75,117 @@ function withoutStagedQuote(body: string, quote: string | undefined) {
   if (body === quote) return "";
   return body;
 }
+
+export interface BlockQuoteOptions {
+  initial?: RoomBlockQuote;
+  messages: readonly TeamHubMessage[];
+  onChange: (quote?: RoomBlockQuote) => void;
+  onJump: (messageId: string) => boolean;
+}
+
+function bodyWithQuote(quote: RoomBlockQuote, body: string) {
+  return [quotedBlockText(quote), body].filter(Boolean).join("\n\n");
+}
+
+export function useComposerBlockQuote({
+  options,
+  draft,
+  disabled,
+  conflict,
+  stagedSourceId,
+  directAgent,
+}: {
+  options?: BlockQuoteOptions;
+  draft: ComposerDraft;
+  disabled: boolean;
+  conflict: boolean;
+  stagedSourceId?: string;
+  directAgent?: TeamHubActorRef;
+}) {
+  const t = useT();
+  const [quote, setQuote] = useState(options?.initial);
+  const current = useRef(quote);
+  const { setMessageError } = draft;
+
+  function available(value: RoomBlockQuote) {
+    const message = options?.messages.find(
+      (item) => item.id === value.messageId,
+    );
+    const source = message && sourceBlock(message, value.start);
+    return source?.kind === value.kind && source.markdown === value.markdown;
+  }
+
+  function validate(next: RoomBlockQuote) {
+    if (!options || disabled || draft.submitting) {
+      setMessageError(t(m.quoteNotReady));
+      return false;
+    }
+    if (conflict || stagedSourceId === next.messageId) {
+      setMessageError(t(m.quoteConflict));
+      return false;
+    }
+    if (!available(next)) {
+      setMessageError(t(m.quoteUnavailable));
+      return false;
+    }
+    const refs = draft.currentReferences;
+    const peer = directAgent
+      ? teamHubActorMentionTokens(directAgent, refs.mentionTokens)
+      : [];
+    const text = quotedBlockText(next);
+    if (
+      bodyWithQuote(next, draft.bodyRef.current).length +
+        (peer[0] ? peer[0].length + 1 : 0) >
+      TEAMHUB_MESSAGE_MAX_LENGTH
+    ) {
+      setMessageError(messageLengthError());
+      return false;
+    }
+    // A quoted token must never acquire a mention, document grant or skill
+    // by matching an existing structured reference in the written draft.
+    const tokens = [
+      ...peer,
+      ...refs.mentions.flatMap((actor) =>
+        teamHubActorMentionTokens(actor, refs.mentionTokens),
+      ),
+      ...refs.documentReferences.map((ref) => ref.token),
+      ...refs.skillReferences.map((ref) => ref.token),
+    ];
+    if (
+      findEveryoneMentionMatchesInPlainText(text).length ||
+      findTeamHubMessageTokenMatches(text, tokens).length
+    ) {
+      setMessageError(t(m.quoteReference));
+      return false;
+    }
+    return true;
+  }
+
+  function change(next?: RoomBlockQuote) {
+    current.current = next;
+    setQuote(next);
+    options?.onChange(next);
+    setMessageError(null);
+    draft.textareaRef.current?.focus({ preventScroll: true });
+  }
+
+  return {
+    bodyWithQuote,
+    quote,
+    unavailable: Boolean(quote && !available(quote)),
+    validate,
+    stage(next: RoomBlockQuote) {
+      if (current.current) setMessageError(t(m.quoteConflict));
+      else if (validate(next)) change(next);
+    },
+    remove() {
+      if (current.current) change();
+    },
+    jump() {
+      if (!quote || !available(quote) || !options?.onJump(quote.messageId))
+        setMessageError(t(m.quoteUnavailable));
+    },
+  };
+}
+
+export type ComposerBlockQuote = ReturnType<typeof useComposerBlockQuote>;

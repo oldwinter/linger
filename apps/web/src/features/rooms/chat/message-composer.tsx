@@ -130,12 +130,12 @@ import {
   useComposerPicker,
 } from "./use-composer-picker";
 import type { StagedQuoteReply } from "./quote-reply";
-import { useComposerQuoteReply } from "./use-composer-quote-reply";
+import { BlockQuotePreview } from "./block-quote-preview";
 import {
-  BlockQuotePreview,
+  useComposerQuoteReply,
   useComposerBlockQuote,
   type BlockQuoteOptions,
-} from "./composer-block-quote";
+} from "./use-composer-quote-reply";
 import type { RoomBlockQuote } from "../room-drafts";
 import { useComposerReferenceInsertion } from "./use-composer-reference-insertion";
 import { useComposerSend } from "./use-composer-send";

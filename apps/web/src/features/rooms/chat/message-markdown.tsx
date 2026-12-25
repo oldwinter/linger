@@ -489,25 +489,26 @@ function BlockQuoteButton({
       : start === 0 && end === renderedMarkdown.length) &&
     renderedMarkdown.slice(start, end).replaceAll("\r\n", "\n") ===
       block.markdown.replaceAll("\r\n", "\n");
-  const label = t(
+  const quoteActionLabel = t(
     kind === "table"
       ? chatMessages.quoteTable
       : kind === "diagram"
         ? chatMessages.quoteDiagram
         : chatMessages.quoteCode,
   );
-  const reason = t(chatMessages.quoteUnmapped);
+  const quoteDisabledReason = t(chatMessages.quoteUnmapped);
   return (
     <button
       type="button"
       className="message-code-action-btn message-quote-block"
-      aria-label={label}
+      data-voice-risk="confirm"
+      aria-label={quoteActionLabel}
       aria-disabled={!exact}
-      aria-description={!exact ? reason : undefined}
-      title={exact ? label : reason}
+      aria-description={!exact ? quoteDisabledReason : undefined}
+      title={exact ? quoteActionLabel : quoteDisabledReason}
       onClick={() => {
         if (exact) quote.stage(block);
-        else showToast({ message: reason, tone: "danger" });
+        else showToast({ message: quoteDisabledReason, tone: "danger" });
       }}
     >
       <Icon icon={TextQuoteIcon} size={15} />

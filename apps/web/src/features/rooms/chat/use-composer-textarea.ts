@@ -11,13 +11,15 @@ import {
   computeMaxComposerHeight,
 } from "./chat-ux-lingerx/chat-ux-preferences";
 import type { MessageComposerHandle } from "./message-composer";
-import type { ComposerBlockQuote } from "./composer-block-quote";
 import { translate } from "@/i18n/language";
 import { chatMessages } from "./chat.messages";
 import type { ComposerAttachments } from "./use-composer-attachments";
 import type { ComposerDraft } from "./use-composer-draft";
 import type { ComposerPicker } from "./use-composer-picker";
-import type { ComposerQuoteReply } from "./use-composer-quote-reply";
+import type {
+  ComposerBlockQuote,
+  ComposerQuoteReply,
+} from "./use-composer-quote-reply";
 import type { ComposerReferenceInsertion } from "./use-composer-reference-insertion";
 import { useVoiceModeTextareaLayout } from "./voice-mode/use-voice-mode-textarea-layout";
 
