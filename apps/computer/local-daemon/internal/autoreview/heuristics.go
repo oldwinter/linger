@@ -71,7 +71,7 @@ var (
 		regexp.MustCompile(`(?i)(?:id_rsa|id_ed25519|credentials\.json|service[-_]?account.*\.json)`),
 	}
 
-	executingShellRe = regexp.MustCompile(`(?i)(?:\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|worktree\s+remove|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b|\bgit\b[^\n;|&]*\s(?:--(?:git-dir|work-tree|config-env|exec-path|namespace|super-prefix)(?:=|\b)|--bare\b|branch\b[^\n;|&]*\s(?:-[dDfFmMcC]\b|--(?:delete|force|move|copy)\b))|\bgit(?:\s+--?[a-z0-9-]+(?:=[^\s;&|]+)?)*\s+-[cC](?:\b|[^\s;&|])|\bGIT_(?:DIR|WORK_TREE|CONFIG(?:_PARAMETERS|_GLOBAL|_SYSTEM|_NOSYSTEM|_COUNT)?|EXEC_PATH|SSH(?:_COMMAND)?|NAMESPACE|SUPER_PREFIX|INDEX_FILE|COMMON_DIR)=)`)
+	executingShellRe = regexp.MustCompile(`(?i)(?:\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|worktree\s+remove|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b|\borca\b[^\n;|&]*\sworktree\b|\bgit(?:\s+--?[a-z0-9-]+(?:=[^\s;&|]+)?)*\s+(?:-[cC](?:\b|[^\s;&|])|push\b|worktree\s+(?:remove|prune|add|move|lock|unlock|repair)\b)|\bgit\b[^\n;|&]*\s(?:--(?:git-dir|work-tree|config-env|exec-path|namespace|super-prefix)(?:=|\b)|--bare\b|branch\b[^\n;|&]*\s(?:-[dDfFmMcC]\b|--(?:delete|force|move|copy)\b))|\bGIT_(?:CONFIG(?:_[A-Z0-9_]+)?|DIR|WORK_TREE|SSH(?:_COMMAND)?|EXEC_PATH|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|TEMPLATE_DIR|EXTERNAL_DIFF|ASKPASS|NAMESPACE|SUPER_PREFIX|UPLOAD_PACK|RECEIVE_PACK|PROXY_COMMAND|SEQUENCE_EDITOR|EDITOR)=)`)
 	// Match command-specific execution and configuration options within a
 	// single shell step. These require review even without a known boundary.
 	dispatchShellRe = regexp.MustCompile(`(?i)\b(?:` +
@@ -992,10 +992,18 @@ func isGitGlobalFlagWithValue(tok string) bool {
 	}
 }
 
+func isGitExecutableToken(tok string) bool {
+	base := tok
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return strings.EqualFold(base, "git") || strings.EqualFold(base, "git.exe")
+}
+
 func hasGitBranchDashD(command string) bool {
 	tokens := strings.Fields(command)
 	for i := 0; i < len(tokens); i++ {
-		if !strings.EqualFold(tokens[i], "git") {
+		if !isGitExecutableToken(tokens[i]) {
 			continue
 		}
 		branchIdx := -1

@@ -663,13 +663,21 @@ func isGitGlobalFlagWithValue(tok string) bool {
 	}
 }
 
+func isGitExecutableToken(tok string) bool {
+	base := tok
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return strings.EqualFold(base, "git") || strings.EqualFold(base, "git.exe")
+}
+
 func hasGitBranchForceDeleteFlag(lowerText, rawCommand string) bool {
 	if strings.Contains(lowerText, "git branch -d") && strings.Contains(rawCommand, "-D") {
 		return true
 	}
 	tokens := strings.Fields(rawCommand)
 	for i := 0; i < len(tokens); i++ {
-		if !strings.EqualFold(tokens[i], "git") {
+		if !isGitExecutableToken(tokens[i]) {
 			continue
 		}
 		branchIdx := -1
@@ -730,7 +738,7 @@ func isUnsafeGitBranchForceDelete(lowerText, rawCommand string) bool {
 func hasGitPushForceFlag(rawCommand string) bool {
 	tokens := strings.Fields(rawCommand)
 	for i := 0; i < len(tokens); i++ {
-		if !strings.EqualFold(tokens[i], "git") {
+		if !isGitExecutableToken(tokens[i]) {
 			continue
 		}
 		pushIdx := -1
