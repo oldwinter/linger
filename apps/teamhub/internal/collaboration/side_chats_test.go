@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func TestDeriveSideChatTitle(t *testing.T) {
@@ -228,5 +229,14 @@ func TestSideChatSummaryModelIncludesQuickAskMetadata(t *testing.T) {
 	}
 	if regular.ReasoningEffortOverride != nil {
 		t.Fatalf("expected nil ReasoningEffortOverride for regular side chat, got %v", *regular.ReasoningEffortOverride)
+	}
+}
+
+func TestCreateSideChatWithOperationIDRejectsOverlongOperationID(t *testing.T) {
+	t.Parallel()
+	svc := &Service{}
+	_, err := svc.CreateSideChatWithOperationID(t.Context(), "acct_1", "room_1", httpapi.SideChatCreateRequest{}, strings.Repeat("a", 129))
+	if !errors.Is(err, ErrSideChatInvalidInput) {
+		t.Fatalf("overlong operation_id err = %v, want ErrSideChatInvalidInput", err)
 	}
 }
