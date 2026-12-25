@@ -37,9 +37,17 @@ LingerX 通过本地守护进程桥接 **Herdr Core（`hc`）**，在聊天旁�
   - 通过 **Open in…** 菜单一键在 **VS Code / Cursor / Finder / Explorer / Files** 中打开该工作树目录或复制路径。
   - 审查完毕后可直接移除 Worktree（有未提交变更时需强制移除二次确认，并可勾选同步删除 `linger/*` 分支）。
 
-### 终端实时状态与编码助手跟随
+### 终端实时状态、7 引擎转录、Prompt 卡、面板健康与多文件引用托盘
 
-近期版本的终端工作台会通过实时事件流更新终端状态，减少手动刷新。终端列表可按机器、状态、房间和 Work Item 筛选，打开一个终端后可以查看连续输出、在终端内用 `Cmd/Ctrl+F` 搜索，并使用鼠标选择、复制、滚动和上下文菜单。对正在终端中工作的 Claude Code、Codex 或 Pi，可从 Conversation 视图跟随其输出；终端渲染支持可见窗格 WebGL、网格尺寸同步、紧凑分屏和内置等宽字体。默认仍以旁观模式连接，只有点击 **Take Over** 后才会把键盘控制权交给你。
+近期版本的 Herdr Core 终端工作台在可靠性、多引擎跟随与审查协作上全面升级：
+
+- **7 引擎 Transcript v2、零 Fork 探测与状态融合**：Conversation 视图升级为零 Fork 系统进程/文件探测与 SSE 增量分页转录，现已支持跟随 **7 大编码引擎**——**Claude Code、Codex、Pi、Oh-My-Pi（`omp`）、Antigravity（`agy`）、OpenCode、Grok CLI**，同步融合跨源运行状态；支持终端图片安全本地存储（`ImageStore`，单图上限 8 MiB，工具输入密钥自动脱敏），侧栏支持按 **树形（Tree）/ 状态（Needs you / Working / Done）/ 时间** 分组筛选。
+- **交互式 Prompt 卡与单轮 Turn Diff 抽屉**：当终端内的编码助手弹出选择或确认提示时，对话视图会自动将其解析为**交互式 Prompt 卡**（点选选项或输入自定义回复，提交前自动复核屏幕内容是否变化以防误触，并支持切换原始屏幕预览；旁观模式下提示先点 **Take Over** 再作答）；每轮输出下方附带**文件变更折叠条与单轮 Turn Diff 抽屉**，支持一键复制回复与展开完整差异；终端内支持 `Cmd/Ctrl+F` 搜索、可见窗格 WebGL 渲染、内置等宽字体，全屏终端通过持久化 Portal 稳定呈现在侧栏之上并加固 `Esc` 防误关护栏。
+- **macOS Aqua 会话修复、面板健康与 PTY 容量预警**：
+  - **macOS Aqua 会话修复条**：当检测到本机终端服务未运行在图形桌面会话（可能无法读取系统钥匙串登录凭据）或仍有旧 SSH 会话待平滑交接时，顶部浮现 **Repair session** 修复条一键恢复图形会话；
+  - **面板健康横幅（Pane health）**：自动识别终端断连（提供一键 **Reconnect** 与恢复命令）与配额耗尽（明确展示对应周期窗口及重置倒计时）；
+  - **主机 PTY 槽位容量指示与告警**：实时显示本机 `已用 / 上限` 终端槽位，接近保留阈值或耗尽（`503 pty_exhausted`）时提醒关闭闲置终端以释放槽位，同时内置流控防锁死机制。
+- **多文件引用托盘与斜杠命令桥接**：在 Worktree Diff 视图中可对任意代码片段点击 **Quote（引用）** 或对文件点击 **Reference（引用路径）**，自动暂存到输入框上方的**多文件引用托盘**（支持展开预览、跳回来源文件或逐条清除）；当检测到需要交互式终端选择器的斜杠命令时，界面会温和提示一键切换至 **Live Terminal** 发送。默认仍以旁观模式连接，只有点击 **Take Over** 后才会把键盘控制权交给你。
 
 ## 跨设备协同与外部通道
 
@@ -73,7 +81,7 @@ LingerX Mobile（Android 原生 Jetpack Compose + 共享 Go 核心 `liblingercor
 2. **一行胶囊切换三种方式**：二维码下方支持一键切换 **LAN Direct（Same Wi-Fi，推荐）**、**Encrypted Relay（离开 Wi-Fi 也能连）** 与 **6-Digit Code（6 位 PIN 码 + 桌面地址与 TLS 指纹）**。桌面端自动生成 ECDSA P-256 证书，并在二维码中嵌入 **SHA-256 SPKI 指纹**；配对窗口有效 5 分钟，连续失败 5 次自动锁定（`PAIRING_LOCKED`）。若通过 Relay 配对，弹层内可直接核对 6 位确认码并原地点击 **Approve phone** 完成授权（已完成确认码流转修复，防止手机扫码后卡在确认码界面）；桌面端 **Settings › Phones** 的中继区域也会明确区分 **未连接，将自动重试（请检查网络与 DNS）** 与 **飞行模式下已暂停** 两种状态，避免误判。
 3. **三层透明路由角标与 Companion 状态**：Android 端每次连接均严格校验 TLS 1.3 SPKI 或 Noise_XK 密钥锁定，并在连接页与 **More** 首页实时展示透明路由角标——**`LAN 直连`** / **`Tailscale`** / **`E2EE 中继`**（附实时往返延迟 `ms`、端到端加密锁图标、中继域名及静态公钥/SPKI 锁定标识）；当前走中继时还提供一键尝试升级回 LAN 直连按钮。前往 **More › Companion 同步与权益** 可只读查看当前方案、部署模式、端到端保险库解锁状态、云端快照数与保留期（修改同步与恢复短语需在桌面端操作）。已配对设备随时可在桌面端 **Settings › Phones** 或 **Settings › Companion** 中轮换或撤销访问令牌。
 
-Android Mobile App 现在使用统一的 Graphite 工作区布局。顶部保留搜索与电脑切换，底部提供 **Messages、Live、Work、Library、More** 入口；**More** 集中连接状态、助手、任务、语音与可搜索设置。待处理请求可以直接回到原消息，Library 先打开文件列表，Live 显示运行概览。连接器草稿支持 **Edit draft › Review changes**，送出前核对收件人和正文，收件人缺失或送达状态未知时会禁用或提示重查。聊天或附件菜单也可以 **Draft automation**，从当前对话建立空白自动化草稿，不会带入消息内容和附件，手机端此入口需要连接电脑后才能创建。
+Android Mobile App 现采用统一的 Graphite 工作区布局，并将 **Bot、待你处理请求与会话**置于导航与首页体验中心：顶部保留搜索与已保存设备/本机端侧切换，底部提供 **Messages、Live、Work、Library、More** 入口（按 Bot 聚合会话、待审批请求、任务、文件、自动化与模型权限，并在切换主机或生物识别锁定时严格按已验证工作区隔离离线缓存、附件与草稿）；**More** 集中连接状态、助手、任务、语音与可搜索设置。待处理请求可直接回到原消息，聊天区同步支持 **8 秒停止重试反馈与上下文压缩期保留停止按钮**。连接器草稿支持 **Edit draft › Review changes**，送出前核对收件人和正文，收件人缺失或送达状态未知时会禁用或提示重查。聊天或附件菜单也可以 **Draft automation**，从当前对话建立空白自动化草稿，不会带入消息内容和附件，手机端此入口需要连接电脑后才能创建。
 
 ### Android 原生端侧模型与手机 Pi 助手
 
@@ -87,7 +95,7 @@ Android Mobile App 现在使用统一的 Graphite 工作区布局。顶部保留
 
 仓库 `mobile/ios/` 现已合入完整的原生 **Swift 6 / SwiftUI iOS 客户端**（支持 **iOS 17.0+** 的 iPhone 与 iPad，Bundle ID `dev.oldwinter.lingerx.ios` 及小组件扩展 `dev.oldwinter.lingerx.ios.widgets`，复用同一套 Go `LingerCore.xcframework` 核心）：
 
-- **已完成 Waves 1–9 功能对齐**：覆盖 Graphite 视觉与双界面模式、多主机配对与隔离、Face ID / Touch ID 应用锁、房间流式 Markdown 与附件、14+1 类决策卡片与外发草稿核对、Live Ops 运行观察与算力遥测、Work Center / Automations 编辑与历史 / My Helpers 管理、Library / 文档 / 个人 Wiki / 全局搜索 / Herdr 终端与工作区 Diff、LiveKit 实时语音 / QuickTalk / 通勤简报 / World Radio / 置顶卡片、深度设置与搜索，以及 WidgetKit 桌面小组件、Live Activities 实时活动、App Intents、Share Intake 与 APNs 推送桥接。
+- **已完成 Waves 1–9 与 Bot 中心主界面对齐**：覆盖 Graphite 视觉、以 **Bot、待处理请求与会话为中心**的导航与会话详情、双界面模式、多主机配对与工作区附件/截图严格隔离、Face ID / Touch ID 应用锁、房间流式 Markdown 与附件、8 秒停止重试与压缩期保留停止按钮、14+1 类决策卡片与外发草稿核对、Live Ops 运行观察与算力遥测、Work Center / Automations 编辑与历史 / My Helpers 管理、Library / 文档 / 个人 Wiki / 全局搜索 / Herdr 终端与工作区 Diff、LiveKit 实时语音 / QuickTalk / 通勤简报 / World Radio / 置顶卡片、深度设置与搜索，以及 WidgetKit 桌面小组件、Live Activities 实时活动、App Intents、Share Intake 与 APNs 推送桥接。
 - **当前分发定位**：上述全部能力均已在 `main` 分支源码落地并通过模拟器验证闭环；由于 Apple Developer 团队签名与中继 APNs `.p8` 凭据属于外部发版配置，GitHub Releases 暂未提供预签名 IPA 或公开 TestFlight，目前需在 macOS（Xcode 16+）上通过 `mobile/ios/Makefile`（`make core && make gen`）从源码自行签名构建。
 
 ### 外部个人 IM 渠道（9 大通道，融入 Another Me 旁聊树）
@@ -108,9 +116,10 @@ Android Mobile App 现在使用统一的 Graphite 工作区布局。顶部保留
 - **Telegram / Discord**：各自提供 3 步引导向导，粘贴 Bot Token（Discord 须在 Developer Portal 开启 **Message Content Intent**）后通过私聊发送一次性 6 位配对码绑定私密机器人。
 - **Matrix / Mattermost（纯出站自托管个人 IM）**：Matrix 基于 Client-Server API `/sync` 长轮询（填入 **Homeserver URL** 与 **Access Token**），Mattermost 基于 API v4 + WebSocket（填入 **Server URL** 与 **Bot Access Token**），均通过 6 位配对码完成单人认主。默认仅接受公网 `https://`（`wss://`）地址，可按需勾选 **允许私网/局域网自托管地址**，同时始终阻断云元数据端点与含凭据 URL。7 种纯出站配置型通道的完整配对规则、决策卡审批与安全边界详见 [07 · 外部个人 IM 通道](./07-messaging-channels.md)。
 
-### Chrome 浏览器扩展、语音通话与 Bean 语音硬件
+### Chrome 浏览器扩展、电脑操控防打扰、语音通话与 Bean 语音硬件
 
-- **Chrome 扩展（`apps/chrome-extension`）**：通过 `linger-computer` 内置的 Native Messaging Host 桥接你日常已登录的 Chrome 浏览器，让授权助手直接在你现有的浏览器会话中协作（无需重复登录）。可在 **Settings › Computers** 中连接与管理。
+- **Chrome 扩展、助手标签页分组与隔离浏览切换（`apps/chrome-extension`）**：通过 `linger-computer` 内置的 Native Messaging Host 桥接你日常已登录的 Chrome 浏览器，两步引导即可完成连接（在 Chrome 启用 LingerX 扩展 + 核对 4 位确认码）。助手在 Chrome 打开的标签页会自动归入独立标签组方便整理——界面会如实说明**标签分组只负责整理页面，不会隔离你在个人 Chrome 中的登录账号、Cookie 或网站权限**；如需与个人账号彻底隔离，可随时一键切换为**内置隔离浏览器**（无需扩展、不共享个人登录态）。可在 **Settings › 扩展 › 工具 › 浏览器** 或 **Settings › Computers** 中连接与管理。
+- **电脑操控（CUA）人类接管自动暂停（仅桌面端本机）**：在 **Settings › 扩展 › 工具 › 电脑操作** 中开启 **动鼠键自动暂停电脑操作** 后，当助手正在操控桌面时，只要你移动鼠标或敲击键盘即刻自动暂停并让出控制权，不与你抢光标；停止键鼠操作 **3 秒**后自动平滑恢复续跑。该监听仅在本机感知活动状态，**绝不记录任何按键或输入内容**。
 - **语音设置、Standard Live 超时优化与 Bean 可穿戴麦克风**：前往 **Settings › Voice**（`/t/:tenantId/settings/voice`）配置本地 STT/TTS、会议录制与朗读语音（Read aloud）；支持连接 Linger 专用可穿戴麦克风 **Bean** 将实时语音流送至 Mobile App。Standard Live 语音模式的单轮模型等待超时已放宽至 **45 秒**以保护较慢回复不被误断，并按识别出的主要语音语种时长自动选用对应语言的超时提示。
 
 ### Open Kitchen 浏览器协作与人工接管
@@ -149,9 +158,10 @@ Android Mobile App 现在使用统一的 Graphite 工作区布局。顶部保留
 - 在 **Wiki › Public Garden** 导出弹窗或 **Settings › Companion** 中，可一键将经过白名单审核的 Wiki 页面发布为托管静态站点（`https://<companion-host>/g/<slug>/`），也可继续免费 **Export local bundle (Free)** 本地导出。
 - 发布前强制执行本地密钥扫描（命中即 `HTTP 422` 阻断）并剥离原始脚本，托管页面以严格安全头（`Content-Security-Policy: script-src 'none'`、零外部 CDN）提供访问；随时点击 **Unpublish** 立即撤回（返回 `404`）。专家模式下支持绑定自定义域名（通过 `_linger-garden.<domain>` DNS `TXT` 校验与 `CNAME` 指向）。
 
-### 4. 离线 Ed25519 权益验证（`LGRENT1`）与自托管切换
+### 4. 离线 Ed25519 权益验证（`LGRENT1`）、自建中继主动启用与信任网络本地态
 
-- 在 **Plan, Quotas & Self-Hosted** 区块中可在 **Local only / Self-hosted Companion / Official Companion Cloud** 三种模式间切换；支持配置自定义服务器地址、锁定自托管 Ed25519 公钥（`<kid>:<public_key>`）、兑换凭证码（`LGRX-XXXX-XXXX`）或安装完全离线验签的 `LGRENT1` 令牌（含 14 天到期宽限期）。自托管模式（`companion-cloud serve --mode self-hosted`）默认自动签发无限制 `self_hosted` 权益。
+- **自建中继主动 Opt-in 与令牌轮换宽限**：LingerX 已退役内置默认上游中继路由——在 **Plan, Quotas & Self-Hosted** 区块中默认保持 **Local only**，自托管 Companion / Relay 须由你主动配置服务器地址与可选公钥锁定（`<kid>:<public_key>`）后启用；兑换凭证码（`LGRX-XXXX-XXXX`）或安装完全离线验签的 `LGRENT1` 令牌（含 14 天到期宽限期），自托管模式（`companion-cloud serve --mode self-hosted`）默认自动签发无限制 `self_hosted` 权益。当桌面端更新或轮换 Companion 访问令牌时，提供有界宽限窗口以防移动端瞬时断连。
+- **信任网络（Trust Network）本地态徽章**：前往 **Settings › 信任网络**（`/t/:tenantId/settings/trust-network`）时，若尚未配置 Companion 中继或尚未登录，顶部会清晰展示 **仅本地 · 未配置中继**（或 **未登录 Companion**）状态徽章并禁用远端同步按钮，避免误判为正在云端同步。
 
 ## 本地可读镜像与时光机回滚
 
@@ -207,11 +217,11 @@ LingerX Desktop 同时注册了 `lingerx://` 与 `linger://` 深度链接协议�
 
 ## EvolutionAtlas进化星图
 
-在 **Settings › About** 点击 **Evolution Atlas**、从托盘菜单打开，或直接访问 `/t/:tenantId/evolution`，即可查看 **LingerX Evolution Atlas** 轨道演进星图（现已同步至 **`v0.11.0`**）：
+在 **Settings › About** 点击 **Evolution Atlas**、从托盘菜单打开，或直接访问 `/t/:tenantId/evolution`，即可查看 **LingerX Evolution Atlas** 轨道演进星图（现已同步至 **`v0.14.0`**）：
 
 - 以 5 个演进纪元（`Genesis / Silicon / Airlock / Craft / Horizon`）与 6 条能力谱系（`Sovereignty / Craft / Orchestration / Workbench / Knowledge / Horizon`，支持数字键 `1`–`6` 快捷聚焦）直观呈现 LingerX 从分叉起点至今的全部真实里程碑，并严格区分已发布版本（`released`）、当前 `main` 已合入（`on_main`）与开发中方向（`horizon`）。
 - 点击任意节点可查看关联的 PR/提交因果脉络，并可直接点击按钮跳转到对应真实功能页面或实验室设置。
-- **次版本演示视频影院（Release Film Theater）与 R2 按需代理网关**：演进主轴刻度与版本详情抽屉现已完整上线 **`v0.1.0` 至 `v0.11.0` 全部 11 个次版本**（含最新发布的 `v0.10.0` 与 `v0.11.0` 演示影片元数据、封面与 SHA-256 校验），点击即可在影院弹窗中观看。在桌面端，影片由本机 `local-daemon` 内置的 **R2 按需代理网关**（仅绑定 `127.0.0.1`，单影片上限 64 MiB，支持环境变量 `LINGERX_ATLAS_VIDEO_BASE_URL` 覆盖源址）按需拉取并持久缓存到本地以供离线回放；每次按需拉取均会记入 **Network Activity**，开启 **Air-Gapped Mode** 时仅播放已缓存影片、未缓存影片保持零出站阻断。
+- **次版本演示视频影院（Release Film Theater）与 R2 按需代理网关**：演进主轴刻度与版本详情抽屉现已完整上线 **`v0.1.0` 至 `v0.13.0` 共 13 个次版本**正式演示影片元数据、封面与 SHA-256 校验（`v0.14.0` 里程碑节点已入图，绝不借用旧版本影片），点击即可在影院弹窗中观看。在桌面端，影片由本机 `local-daemon` 内置的 **R2 按需代理网关**（仅绑定 `127.0.0.1`，单影片上限 64 MiB，支持环境变量 `LINGERX_ATLAS_VIDEO_BASE_URL` 覆盖源址）按需拉取并持久缓存到本地以供离线回放；每次按需拉取均会记入 **Network Activity**，开启 **Air-Gapped Mode** 时仅播放已缓存影片、未缓存影片保持零出站阻断。
 
 ## 核心模块生命周期开关CoreModules
 
