@@ -332,13 +332,10 @@ func (r *SessionRepairer) executeRepair(ctx context.Context, client SessionClien
 
 	// Confirm final recovery from live core state; never fabricate Aqua/0 holders.
 	finalProbe := currentProbe
-	finalConfirmed := currentConfirmed && currentProbe.Status.GUI && currentProbe.Status.RetiredSSHHolders == 0
-	if !finalConfirmed {
-		probe, ok := r.pollConfirm(ctx, client, func(p SessionProbeResult) bool {
+	if !currentConfirmed || !currentProbe.Status.GUI || currentProbe.Status.RetiredSSHHolders != 0 {
+		finalProbe, _ = r.pollConfirm(ctx, client, func(p SessionProbeResult) bool {
 			return p.CoreConfirmed && p.Status.GUI && p.Status.RetiredSSHHolders == 0
 		})
-		finalProbe = probe
-		finalConfirmed = ok
 	}
 
 	if !finalProbe.CoreConfirmed {
