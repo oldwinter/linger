@@ -89,12 +89,21 @@ export function GalleryLightbox({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const item = items[activeIndex] ?? null;
-  const [zoomMode, setZoomMode] = useState<"fit" | "actual" | "scale">("fit");
-  const [zoomScale, setZoomScale] = useState<number>(1);
+  const [zoomState, setZoomState] = useState<{
+    readonly mode: "fit" | "actual" | "scale";
+    readonly scale: number;
+    readonly versionId: string | null;
+  }>({ mode: "fit", scale: 1, versionId: null });
   const [annotatingSessionId, setAnnotatingSessionId] = useState<number | null>(
     null,
   );
   const [downloading, setDownloading] = useState(false);
+
+  const activeVersionId = item?.document_version_id ?? null;
+  const zoomMode =
+    zoomState.versionId === activeVersionId ? zoomState.mode : "fit";
+  const zoomScale =
+    zoomState.versionId === activeVersionId ? zoomState.scale : 1;
 
   const image = useGalleryImageBlob({
     client,
@@ -102,12 +111,6 @@ export function GalleryLightbox({
     item,
     revocationEpoch,
   });
-
-  // Reset zoom when switching images.
-  useEffect(() => {
-    setZoomMode("fit");
-    setZoomScale(1);
-  }, [item?.document_version_id]);
 
   // Automatically prefetch the next gallery page when nearing the end.
   useEffect(() => {
@@ -132,36 +135,43 @@ export function GalleryLightbox({
   }, [activeIndex, hasMore, items.length, onLoadMore, onSelectIndex]);
 
   const handleZoomIn = useCallback(() => {
-    setZoomMode("scale");
-    setZoomScale((current) => {
-      const next = ZOOM_STEPS.find((step) => step > current + 0.05);
-      return next ?? ZOOM_STEPS[ZOOM_STEPS.length - 1]!;
+    setZoomState((current) => {
+      const baseScale =
+        current.versionId === activeVersionId ? current.scale : 1;
+      const next = ZOOM_STEPS.find((step) => step > baseScale + 0.05);
+      return {
+        mode: "scale",
+        scale: next ?? ZOOM_STEPS[ZOOM_STEPS.length - 1]!,
+        versionId: activeVersionId,
+      };
     });
-  }, []);
+  }, [activeVersionId]);
 
   const handleZoomOut = useCallback(() => {
-    setZoomScale((current) => {
+    setZoomState((current) => {
+      const baseScale =
+        current.versionId === activeVersionId ? current.scale : 1;
       const lower = [...ZOOM_STEPS]
         .reverse()
-        .find((step) => step < current - 0.05);
+        .find((step) => step < baseScale - 0.05);
       if (!lower || lower <= 1) {
-        setZoomMode("fit");
-        return 1;
+        return { mode: "fit", scale: 1, versionId: activeVersionId };
       }
-      setZoomMode("scale");
-      return lower;
+      return { mode: "scale", scale: lower, versionId: activeVersionId };
     });
-  }, []);
+  }, [activeVersionId]);
 
   const handleToggleActualSize = useCallback(() => {
-    if (zoomMode === "actual") {
-      setZoomMode("fit");
-      setZoomScale(1);
-    } else {
-      setZoomMode("actual");
-      setZoomScale(1);
-    }
-  }, [zoomMode]);
+    setZoomState((current) => {
+      const currentMode =
+        current.versionId === activeVersionId ? current.mode : "fit";
+      return {
+        mode: currentMode === "actual" ? "fit" : "actual",
+        scale: 1,
+        versionId: activeVersionId,
+      };
+    });
+  }, [activeVersionId]);
 
   useEffect(() => {
     if (!item || annotatingSessionId !== null) return;
@@ -182,13 +192,20 @@ export function GalleryLightbox({
         handleZoomOut();
       } else if (event.key === "0") {
         event.preventDefault();
-        setZoomMode("fit");
-        setZoomScale(1);
+        setZoomState({ mode: "fit", scale: 1, versionId: activeVersionId });
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [annotatingSessionId, goNext, goPrev, handleZoomIn, handleZoomOut, item]);
+  }, [
+    activeVersionId,
+    annotatingSessionId,
+    goNext,
+    goPrev,
+    handleZoomIn,
+    handleZoomOut,
+    item,
+  ]);
 
   if (!item) return null;
 
