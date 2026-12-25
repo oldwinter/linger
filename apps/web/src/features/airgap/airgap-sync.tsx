@@ -78,12 +78,16 @@ function readTenantIdFromLocation(): string | undefined {
 
 export default function AirgapSyncController({
   onPatch,
+  tenantId: tenantIdProp,
 }: {
   readonly onPatch: (patch: Partial<AirgapSyncHandlers>) => void;
+  readonly tenantId?: string;
 }) {
   const runtime = useOptionalTeamHubRuntime();
   const desktopBridge = getDesktopAirgapBridge();
   const setEnabledInFlightRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const resolvedTenantId = tenantIdProp ?? readTenantIdFromLocation();
   const localHttpAvailable = Boolean(
     runtime && isLocalClient(runtime.client.api),
   );
@@ -107,8 +111,8 @@ export default function AirgapSyncController({
     boolean | undefined
   > => {
     if (!runtime) return undefined;
-    const tenantId = readTenantIdFromLocation();
-    if (!tenantId) return undefined;
+    const tenantId = tenantIdProp ?? readTenantIdFromLocation();
+    if (!tenantId) return false;
     try {
       const policy = await teamHubData(
         runtime.client.api.GET(
@@ -129,15 +133,17 @@ export default function AirgapSyncController({
     } catch {
       return false;
     }
-  }, [runtime]);
+  }, [runtime, tenantIdProp]);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     const lockPromise = fetchEnterpriseAirgapLock();
     if (desktopBridge) {
       const [orgPolicyLocked, desktopResult] = await Promise.all([
         lockPromise,
         desktopBridge.getState().catch(() => undefined),
       ]);
+      if (refreshSeqRef.current !== seq) return;
       const patch: Partial<AirgapSyncHandlers> = {
         ...(orgPolicyLocked !== undefined ? { orgPolicyLocked } : {}),
         ...(desktopResult
@@ -158,6 +164,7 @@ export default function AirgapSyncController({
     }
     if (!localHttpAvailable || !runtime) {
       const orgPolicyLocked = await lockPromise;
+      if (refreshSeqRef.current !== seq) return;
       if (orgPolicyLocked !== undefined) {
         onPatch({ orgPolicyLocked });
       }
@@ -169,6 +176,7 @@ export default function AirgapSyncController({
         () => undefined,
       ),
     ]);
+    if (refreshSeqRef.current !== seq) return;
     const patch: Partial<AirgapSyncHandlers> = {
       ...(orgPolicyLocked !== undefined ? { orgPolicyLocked } : {}),
       ...(localResult ? localAirgapPatch(localResult) : {}),
@@ -235,6 +243,7 @@ export default function AirgapSyncController({
   }, [available, onPatch, refresh, setEnabled]);
 
   useEffect(() => {
+    onPatch({ orgPolicyLocked: false });
     if (!available) return;
     if (desktopBridge) {
       void refresh();
@@ -257,7 +266,14 @@ export default function AirgapSyncController({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [applyDesktopPayload, available, desktopBridge, refresh]);
+  }, [
+    applyDesktopPayload,
+    available,
+    desktopBridge,
+    onPatch,
+    refresh,
+    resolvedTenantId,
+  ]);
 
   return null;
 }

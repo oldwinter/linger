@@ -6,7 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useT } from "@/i18n/use-translation";
+import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 
 import { validateRe2RegexRule } from "./enterprise-audit-utils";
 import { enterpriseMessages as m } from "./enterprise.messages";
@@ -131,6 +132,18 @@ function splitTokens(raw: string): string[] {
     .filter(Boolean);
 }
 
+function policyFingerprint(
+  tenantId: string,
+  policy: EnterpriseSecurityPolicy,
+): string {
+  return JSON.stringify({
+    tenantId,
+    version: policy.policy_version,
+    updatedAt: policy.updated_at ?? "",
+    draft: draftFromPolicy(policy),
+  });
+}
+
 export function EnterprisePolicyTab({
   canWrite,
   client,
@@ -146,7 +159,10 @@ export function EnterprisePolicyTab({
   );
   const savePolicyPendingRef = useRef(false);
 
-  const [draft, setDraft] = useState<PolicyDraft | null>(null);
+  const [draft, setDraftState] = useState<PolicyDraft | null>(null);
+  const [isDirty, setIsDirty] = useState(false);
+  const [remoteUpdatedWhileDirty, setRemoteUpdatedWhileDirty] = useState(false);
+  const syncedPolicyKeyRef = useRef<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -159,11 +175,46 @@ export function EnterprisePolicyTab({
   const [newRegexReplacement, setNewRegexReplacement] = useState("");
   const [regexSample, setRegexSample] = useState("");
 
+  const setDraft: typeof setDraftState = useCallback((updater) => {
+    setIsDirty(true);
+    setDraftState(updater);
+  }, []);
+
   useEffect(() => {
-    if (policyQuery.data) {
-      setDraft(draftFromPolicy(policyQuery.data));
+    setDraftState(null);
+    setIsDirty(false);
+    setRemoteUpdatedWhileDirty(false);
+    syncedPolicyKeyRef.current = null;
+    setNotice(null);
+    setErrorBanner(null);
+    setNewGlossaryTerm("");
+    setNewRegexName("");
+    setNewRegexPattern("");
+    setNewRegexReplacement("");
+    setRegexSample("");
+  }, [tenantId]);
+
+  useEffect(() => {
+    if (!policyQuery.data) return;
+    const nextKey = policyFingerprint(tenantId, policyQuery.data);
+    if (syncedPolicyKeyRef.current === nextKey) return;
+    if (!isDirty || syncedPolicyKeyRef.current === null) {
+      syncedPolicyKeyRef.current = nextKey;
+      setDraftState(draftFromPolicy(policyQuery.data));
+      setRemoteUpdatedWhileDirty(false);
+      return;
     }
-  }, [policyQuery.data]);
+    setRemoteUpdatedWhileDirty(true);
+  }, [isDirty, policyQuery.data, tenantId]);
+
+  function handleReloadLatestPolicy() {
+    if (!policyQuery.data) return;
+    syncedPolicyKeyRef.current = policyFingerprint(tenantId, policyQuery.data);
+    setDraftState(draftFromPolicy(policyQuery.data));
+    setIsDirty(false);
+    setRemoteUpdatedWhileDirty(false);
+    setNotice(null);
+  }
 
   const regexValidation = validateRe2RegexRule(newRegexPattern, regexSample);
 
@@ -333,7 +384,15 @@ export function EnterprisePolicyTab({
         },
       },
       {
-        onSuccess: () => setNotice(t(m.policySavedNotice)),
+        onSuccess: (saved) => {
+          setIsDirty(false);
+          setRemoteUpdatedWhileDirty(false);
+          if (saved) {
+            syncedPolicyKeyRef.current = policyFingerprint(tenantId, saved);
+            setDraftState(draftFromPolicy(saved));
+          }
+          setNotice(t(m.policySavedNotice));
+        },
         onError: (err) => setErrorBanner(errorMessage(err)),
         onSettled: () => {
           savePolicyPendingRef.current = false;
@@ -437,6 +496,23 @@ export function EnterprisePolicyTab({
         <FormFeedback tone="danger">{errorBanner}</FormFeedback>
       ) : null}
       {notice ? <FormFeedback tone="info">{notice}</FormFeedback> : null}
+      {remoteUpdatedWhileDirty ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs text-foreground"
+          data-enterprise-policy-remote-updated="true"
+          role="status"
+        >
+          <span>{t(uxm.policyRemoteUpdatedNotice)}</span>
+          <Button
+            onClick={handleReloadLatestPolicy}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(uxm.policyReloadLatestAction)}
+          </Button>
+        </div>
+      ) : null}
 
       <SettingsGroup label={t(m.policyNetworkHeading)}>
         <SettingsRow>

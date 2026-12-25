@@ -18,25 +18,46 @@ export function readWorkflowTemplateStorage(key: string): unknown {
 
 export function writeWorkflowTemplateStorage(key: string, value: unknown) {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(key, JSON.stringify(value));
-  window.dispatchEvent(new Event(WORKFLOW_TEMPLATE_STORAGE_EVENT));
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+    window.dispatchEvent(new Event(WORKFLOW_TEMPLATE_STORAGE_EVENT));
+  } catch {
+    // Storage can be full or blocked in privacy-restricted browser contexts.
+  }
 }
 
 export function clearWorkflowTemplates() {
   if (typeof window === "undefined") return;
-  for (const key of Object.keys(window.localStorage)) {
-    if (key.startsWith(`${WORKFLOW_TEMPLATE_STORAGE_PREFIX}:`)) {
-      window.localStorage.removeItem(key);
+  try {
+    const storage = window.localStorage;
+    const prefix = `${WORKFLOW_TEMPLATE_STORAGE_PREFIX}:`;
+    for (let index = storage.length - 1; index >= 0; index -= 1) {
+      const key = storage.key(index);
+      if (key?.startsWith(prefix)) {
+        storage.removeItem(key);
+      }
     }
+  } catch {
+    // Storage can be blocked in privacy-restricted browser contexts.
   }
   window.dispatchEvent(new Event(WORKFLOW_TEMPLATE_STORAGE_EVENT));
 }
 
 export function hasWorkflowTemplates() {
   if (typeof window === "undefined") return false;
-  return Object.keys(window.localStorage).some((key) =>
-    key.startsWith(`${WORKFLOW_TEMPLATE_STORAGE_PREFIX}:`),
-  );
+  try {
+    const storage = window.localStorage;
+    const prefix = `${WORKFLOW_TEMPLATE_STORAGE_PREFIX}:`;
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (key?.startsWith(prefix)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function subscribeWorkflowTemplates(listener: () => void) {

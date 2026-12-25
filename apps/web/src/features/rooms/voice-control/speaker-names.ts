@@ -97,6 +97,22 @@ export function writeSpeakerNames(captureId: string, names: SpeakerNameMap) {
   for (const listener of listeners) listener();
 }
 
+export function clearAllSpeakerNames() {
+  cache.clear();
+  try {
+    const storage = localStorage;
+    for (let index = storage.length - 1; index >= 0; index -= 1) {
+      const key = storage.key(index);
+      if (key?.startsWith(storagePrefix)) {
+        storage.removeItem(key);
+      }
+    }
+  } catch {
+    // Storage can be blocked in privacy-restricted browser contexts.
+  }
+  for (const listener of listeners) listener();
+}
+
 export function subscribeSpeakerNames(listener: () => void) {
   listeners.add(listener);
   return () => listeners.delete(listener);

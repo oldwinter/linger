@@ -273,8 +273,10 @@ export function PrivacyRouterPage({
     );
   }
 
-  function handleUpdateGlossary(entries: readonly GlossaryEntry[]) {
-    if (glossaryInFlightRef.current || updateGlossary.isPending) return;
+  async function handleUpdateGlossary(
+    entries: readonly GlossaryEntry[],
+  ): Promise<boolean> {
+    if (glossaryInFlightRef.current || updateGlossary.isPending) return false;
     setMutationError(null);
     if (enterpriseLock?.active && enterpriseLock.orgGlossary.length > 0) {
       const lockedTerms = new Set(
@@ -288,16 +290,19 @@ export function PrivacyRouterPage({
       );
       if (droppedLockedTerm) {
         setMutationError(t(enterpriseMessages.privacyLockGlossaryLockedHint));
-        return;
+        return false;
       }
     }
     glossaryInFlightRef.current = true;
-    updateGlossary.mutate(entries, {
-      onError: reportMutationError,
-      onSettled: () => {
-        glossaryInFlightRef.current = false;
-      },
-    });
+    try {
+      await updateGlossary.mutateAsync(entries);
+      return true;
+    } catch (error) {
+      reportMutationError(error);
+      return false;
+    } finally {
+      glossaryInFlightRef.current = false;
+    }
   }
 
   function handleSelectReferenceModel(modelId: string) {
@@ -513,6 +518,7 @@ export function PrivacyRouterPage({
           <PrivacyAirlockSettingsPanel
             classifierStatus={overview.classifier_status}
             decisionNotice={decisionNotice}
+            enterpriseLock={enterpriseLock}
             glossary={glossaryEntries}
             isPurging={purgeSession.isPending}
             isSubmittingDecision={submitDecision.isPending}
@@ -521,6 +527,7 @@ export function PrivacyRouterPage({
               updatePolicy.isPending ||
               Boolean(enterpriseLock?.privacyAirlockLocked)
             }
+            key={`airlock-panel:${computerId ?? ""}`}
             onLocalClassifierChange={handleLocalClassifierChange}
             onPolicyModeChange={handlePolicyModeChange}
             onPurgeSession={handlePurgeSession}
@@ -540,6 +547,7 @@ export function PrivacyRouterPage({
             }
             compareResult={compareClassifiers.data ?? null}
             isComparing={compareClassifiers.isPending}
+            key={`dry-run:${computerId ?? ""}`}
             onRunTest={handleRunDryRun}
             policy={overview.policy}
           />

@@ -7,7 +7,7 @@ import {
   Note01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type {
@@ -221,17 +221,7 @@ function AttemptCard({
   );
 }
 
-export function HandoffBriefPanel({
-  failedRooms,
-  inbox,
-  onClose,
-  onOpenApproval,
-  onOpenConversation,
-  onOpenResult,
-  runningTasks,
-  tenantId,
-  workItems,
-}: {
+export interface HandoffBriefPanelProps {
   failedRooms: readonly TenantFailedRoomRun[];
   inbox: TeamHubNeedsYouInbox;
   onClose: () => void;
@@ -241,7 +231,23 @@ export function HandoffBriefPanel({
   runningTasks: readonly TenantRunningTask[];
   tenantId: string;
   workItems: readonly TeamHubWorkItem[];
-}) {
+}
+
+export function HandoffBriefPanel(props: HandoffBriefPanelProps) {
+  return <HandoffBriefPanelBody key={props.tenantId} {...props} />;
+}
+
+function HandoffBriefPanelBody({
+  failedRooms,
+  inbox,
+  onClose,
+  onOpenApproval,
+  onOpenConversation,
+  onOpenResult,
+  runningTasks,
+  tenantId,
+  workItems,
+}: HandoffBriefPanelProps) {
   const { t } = useTranslation();
   const [startValue, setStartValue] = useState(defaultStartValue);
   const [brief, setBrief] = useState<HandoffBrief | null>(null);
@@ -255,6 +261,15 @@ export function HandoffBriefPanel({
     () => new Map(Object.entries(readHandoffBriefState(tenantId).snoozedUntil)),
   );
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     writeHandoffBriefState(tenantId, {
@@ -320,10 +335,19 @@ export function HandoffBriefPanel({
 
   const copyDraft = () => {
     if (!draft || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(draft).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2_000);
-    });
+    void navigator.clipboard
+      .writeText(draft)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copyTimerRef.current = null;
+        }, 2_000);
+      })
+      .catch(() => undefined);
   };
 
   return (

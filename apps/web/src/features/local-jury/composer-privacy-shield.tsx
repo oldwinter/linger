@@ -7,6 +7,7 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
+import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
 import {
   type CSSProperties,
@@ -22,10 +23,17 @@ import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
+import {
+  enterpriseSecurityPolicyQueryOptions,
+  extractEffectivePrivacyPolicyLock,
+  isPrivacyModeAllowedByOrgFloor,
+} from "@/features/enterprise/enterprise-discovery";
+import { enterpriseMessages } from "@/features/enterprise/enterprise.messages";
 import {
   fetchLocalGatewayStatus,
   localGatewayQueryKey,
@@ -62,6 +70,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 import { cn } from "@/lib/cn";
 
 import { BackendAirlockEventsList } from "./airlock-room-feedback";
@@ -604,6 +613,9 @@ export function ComposerPrivacyShield({
   >(null);
   const [lastRemovedGlossaryEntry, setLastRemovedGlossaryEntry] =
     useState<GlossaryEntry | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const submittingDecisionIdsRef = useRef(new Set<string>());
+  const purgeInFlightRef = useRef(false);
 
   const activeComputer = useActiveComputer({
     tenantIdOverride: tenantId,
@@ -614,6 +626,41 @@ export function ComposerPrivacyShield({
     activeComputer.computerId ??
     (clientOverride ? "injected" : undefined);
   const queryComputerScope = computerId ?? "";
+
+  useEffect(() => {
+    setMutationError(null);
+    setLastRemovedGlossaryEntry(null);
+    setPendingDowngradeMode(null);
+    setConfirmPurgeOpen(false);
+  }, [queryComputerScope, tenantId]);
+
+  const enterprisePolicyQuery = useQuery({
+    ...(teamHubClient && tenantId
+      ? enterpriseSecurityPolicyQueryOptions(teamHubClient, tenantId)
+      : {
+          queryKey: [
+            "enterprise",
+            "disabled",
+            "composer-privacy-shield",
+          ] as const,
+          queryFn: async () => null,
+        }),
+    enabled: Boolean(teamHubClient && tenantId),
+    retry: false,
+  });
+  const enterpriseLock = useMemo(
+    () => extractEffectivePrivacyPolicyLock(enterprisePolicyQuery.data),
+    [enterprisePolicyQuery.data],
+  );
+  const orgLockedTerms = useMemo(
+    () =>
+      new Set(
+        (enterpriseLock?.active ? enterpriseLock.orgGlossary : []).map(
+          (entry) => entry.term.toLowerCase(),
+        ),
+      ),
+    [enterpriseLock],
+  );
 
   const client = useMemo(
     () =>
@@ -924,25 +971,68 @@ export function ComposerPrivacyShield({
               body: t(m.shieldChannelMixedBody),
             };
 
+  function isModeLockedByOrg(modeOption: PrivacyPolicyMode): boolean {
+    if (!enterpriseLock?.active) return false;
+    return (
+      enterpriseLock.privacyAirlockLocked ||
+      !isPrivacyModeAllowedByOrgFloor(modeOption, enterpriseLock.minMode)
+    );
+  }
+
+  function isGlossaryTermLockedByOrg(term: string): boolean {
+    return orgLockedTerms.has(term.toLowerCase());
+  }
+
   function handleSelectPolicyMode(next: PrivacyPolicyMode) {
     if (next === policy.mode) return;
+    setMutationError(null);
+    if (isModeLockedByOrg(next)) {
+      setMutationError(
+        t(enterpriseMessages.privacyLockDowngradeBlocked, {
+          floor: enterpriseLock?.minMode ?? "strict",
+        }),
+      );
+      return;
+    }
     if (isPolicyDowngrade(policy.mode, next)) {
       setPendingDowngradeMode(next);
       return;
     }
-    updatePolicy.mutate({ mode: next });
+    updatePolicy.mutate(
+      { mode: next },
+      {
+        onError: (err) =>
+          setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
+      },
+    );
   }
 
   function handleConfirmPolicyDowngrade() {
     if (!pendingDowngradeMode) return;
     const targetMode = pendingDowngradeMode;
     setPendingDowngradeMode(null);
-    updatePolicy.mutate({ mode: targetMode });
+    setMutationError(null);
+    if (isModeLockedByOrg(targetMode)) {
+      setMutationError(
+        t(enterpriseMessages.privacyLockDowngradeBlocked, {
+          floor: enterpriseLock?.minMode ?? "strict",
+        }),
+      );
+      return;
+    }
+    updatePolicy.mutate(
+      { mode: targetMode },
+      {
+        onError: (err) =>
+          setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
+      },
+    );
   }
 
   function handleAddGlossaryTerm() {
     const trimmed = newTerm.trim();
     if (trimmed.length < 2) return;
+    setMutationError(null);
     const exists = glossary.some(
       (entry) => entry.term.toLowerCase() === trimmed.toLowerCase(),
     );
@@ -955,29 +1045,86 @@ export function ComposerPrivacyShield({
     ) {
       setLastRemovedGlossaryEntry(null);
     }
-    updateGlossary.mutate([
-      ...glossary,
-      { term: trimmed, category: newCategory, whole_word: true },
-    ]);
-    setNewTerm("");
+    updateGlossary.mutate(
+      [...glossary, { term: trimmed, category: newCategory, whole_word: true }],
+      {
+        onSuccess: () => setNewTerm(""),
+        onError: (err) =>
+          setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
+      },
+    );
   }
 
   function handleRemoveGlossaryTerm(entry: GlossaryEntry) {
-    setLastRemovedGlossaryEntry(entry);
+    setMutationError(null);
+    if (isGlossaryTermLockedByOrg(entry.term)) {
+      setMutationError(t(enterpriseMessages.privacyLockGlossaryLockedHint));
+      return;
+    }
     updateGlossary.mutate(
       glossary.filter((current) => current.term !== entry.term),
+      {
+        onSuccess: () => setLastRemovedGlossaryEntry(entry),
+        onError: (err) =>
+          setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
+      },
     );
   }
 
   function handleUndoRemoveGlossaryTerm() {
     if (!lastRemovedGlossaryEntry) return;
     const restored = lastRemovedGlossaryEntry;
-    setLastRemovedGlossaryEntry(null);
+    setMutationError(null);
     const alreadyPresent = glossary.some(
       (entry) => entry.term.toLowerCase() === restored.term.toLowerCase(),
     );
-    if (alreadyPresent) return;
-    updateGlossary.mutate([...glossary, restored]);
+    if (alreadyPresent) {
+      setLastRemovedGlossaryEntry(null);
+      return;
+    }
+    updateGlossary.mutate([...glossary, restored], {
+      onSuccess: () => setLastRemovedGlossaryEntry(null),
+      onError: (err) =>
+        setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
+    });
+  }
+
+  function handleSubmitDecision(
+    decisionId: string,
+    choice: "pseudonymize_and_send" | "fallback_local" | "abort",
+  ) {
+    if (submittingDecisionIdsRef.current.has(decisionId)) return;
+    submittingDecisionIdsRef.current.add(decisionId);
+    setMutationError(null);
+    submitDecision.mutate(
+      { decisionId, choice },
+      {
+        onError: (err) =>
+          setMutationError(errorMessage(err) || t(uxm.shieldDecisionFailed)),
+        onSettled: () => {
+          submittingDecisionIdsRef.current.delete(decisionId);
+        },
+      },
+    );
+  }
+
+  function handleConfirmPurgeSession() {
+    if (purgeInFlightRef.current || purgeSession.isPending) return;
+    purgeInFlightRef.current = true;
+    setMutationError(null);
+    purgeSession.mutate(sessionAudit.session_id, {
+      onSuccess: () => {
+        purgeVolatileAirlockMessages();
+        setConfirmPurgeOpen(false);
+      },
+      onError: (err) => {
+        setConfirmPurgeOpen(false);
+        setMutationError(errorMessage(err) || t(uxm.shieldPurgeFailed));
+      },
+      onSettled: () => {
+        purgeInFlightRef.current = false;
+      },
+    });
   }
 
   const quickPolicyModes: readonly PrivacyPolicyMode[] =
@@ -1109,6 +1256,37 @@ export function ComposerPrivacyShield({
             </div>
           </div>
 
+          {/* Enterprise Organization Policy Lock Indicator */}
+          {enterpriseLock?.active ? (
+            <div
+              className="flex items-start gap-2 rounded-xl border border-border bg-muted/45 px-3 py-2 text-[11px] text-app-ink"
+              data-privacy-org-lock="true"
+              role="status"
+            >
+              <Icon
+                className="mt-0.5 shrink-0 text-app-muted"
+                icon={LockIcon}
+                size={13}
+              />
+              <div className="min-w-0 flex-1">
+                <p className="font-semibold text-app-ink">
+                  {t(enterpriseMessages.privacyLockBannerTitle)}
+                </p>
+                <p className="mt-0.5 text-app-muted">
+                  {t(enterpriseMessages.privacyLockBannerDescription, {
+                    version: enterpriseLock.policyVersion,
+                  })}
+                </p>
+              </div>
+            </div>
+          ) : null}
+
+          {mutationError ? (
+            <div data-privacy-shield-error="true">
+              <FormFeedback tone="danger">{mutationError}</FormFeedback>
+            </div>
+          ) : null}
+
           {/* Pending High-Risk Decisions */}
           {pendingDecisions.length > 0 ? (
             <section
@@ -1151,10 +1329,10 @@ export function ComposerPrivacyShield({
                       data-voice-risk="never"
                       disabled={submitDecision.isPending}
                       onClick={() =>
-                        submitDecision.mutate({
-                          decisionId: decision.decision_id,
-                          choice: "pseudonymize_and_send",
-                        })
+                        handleSubmitDecision(
+                          decision.decision_id,
+                          "pseudonymize_and_send",
+                        )
                       }
                       size="compact"
                       tone="primary"
@@ -1162,12 +1340,13 @@ export function ComposerPrivacyShield({
                       {t(pr.decisionPseudonymizeAndSend)}
                     </Button>
                     <Button
+                      data-voice-risk="confirm"
                       disabled={submitDecision.isPending}
                       onClick={() =>
-                        submitDecision.mutate({
-                          decisionId: decision.decision_id,
-                          choice: "fallback_local",
-                        })
+                        handleSubmitDecision(
+                          decision.decision_id,
+                          "fallback_local",
+                        )
                       }
                       size="compact"
                       tone="secondary"
@@ -1178,10 +1357,7 @@ export function ComposerPrivacyShield({
                       data-voice-risk="never"
                       disabled={submitDecision.isPending}
                       onClick={() =>
-                        submitDecision.mutate({
-                          decisionId: decision.decision_id,
-                          choice: "abort",
-                        })
+                        handleSubmitDecision(decision.decision_id, "abort")
                       }
                       size="compact"
                       tone="danger"
@@ -1209,6 +1385,7 @@ export function ComposerPrivacyShield({
             >
               {quickPolicyModes.map((modeOption) => {
                 const selected = policy.mode === modeOption;
+                const lockedByOrg = isModeLockedByOrg(modeOption) && !selected;
                 const voiceRisk =
                   modeOption === "off"
                     ? "never"
@@ -1219,16 +1396,24 @@ export function ComposerPrivacyShield({
                   <button
                     aria-pressed={selected}
                     className={cn(
-                      "rounded-lg px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "rounded-lg px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
                       selected
                         ? "bg-background text-app-ink shadow-xs"
                         : "text-app-muted hover:text-app-ink",
                     )}
+                    data-policy-mode-locked={lockedByOrg ? "true" : undefined}
                     data-policy-mode-option={modeOption}
                     data-voice-risk={voiceRisk}
-                    disabled={updatePolicy.isPending}
+                    disabled={updatePolicy.isPending || lockedByOrg}
                     key={modeOption}
                     onClick={() => handleSelectPolicyMode(modeOption)}
+                    title={
+                      lockedByOrg
+                        ? t(enterpriseMessages.privacyLockDowngradeBlocked, {
+                            floor: enterpriseLock?.minMode ?? "strict",
+                          })
+                        : undefined
+                    }
                     type="button"
                   >
                     {t(policyModeBadgeMessage(modeOption))}
@@ -1444,26 +1629,45 @@ export function ComposerPrivacyShield({
                 className="flex flex-wrap gap-1.5"
                 data-privacy-glossary-list="true"
               >
-                {glossary.map((entry) => (
-                  <li
-                    className="inline-flex max-w-full items-center gap-1 rounded-full bg-muted py-0.5 pl-2.5 pr-1 text-[11px] text-app-ink"
-                    key={`${entry.category}:${entry.term}`}
-                  >
-                    <span className="truncate font-medium">{entry.term}</span>
-                    <button
-                      aria-label={t(pr.glossaryRemoveAria, {
-                        term: entry.term,
-                      })}
-                      className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      data-voice-risk="never"
-                      disabled={updateGlossary.isPending}
-                      onClick={() => handleRemoveGlossaryTerm(entry)}
-                      type="button"
+                {glossary.map((entry) => {
+                  const orgLocked = isGlossaryTermLockedByOrg(entry.term);
+                  return (
+                    <li
+                      className="inline-flex max-w-full items-center gap-1 rounded-full bg-muted py-0.5 pl-2.5 pr-1 text-[11px] text-app-ink"
+                      data-privacy-org-locked-term={
+                        orgLocked ? "true" : undefined
+                      }
+                      key={`${entry.category}:${entry.term}`}
                     >
-                      <Icon icon={Cancel01Icon} size={11} />
-                    </button>
-                  </li>
-                ))}
+                      {orgLocked ? (
+                        <Icon
+                          className="shrink-0 text-app-muted"
+                          icon={LockIcon}
+                          size={10}
+                        />
+                      ) : null}
+                      <span className="truncate font-medium">{entry.term}</span>
+                      {orgLocked ? (
+                        <span className="shrink-0 rounded-full bg-background/80 px-1.5 py-px text-[10px] font-medium text-app-muted">
+                          {t(uxm.shieldOrgLockedBadge)}
+                        </span>
+                      ) : (
+                        <button
+                          aria-label={t(pr.glossaryRemoveAria, {
+                            term: entry.term,
+                          })}
+                          className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          data-voice-risk="never"
+                          disabled={updateGlossary.isPending}
+                          onClick={() => handleRemoveGlossaryTerm(entry)}
+                          type="button"
+                        >
+                          <Icon icon={Cancel01Icon} size={11} />
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             ) : null}
             {lastRemovedGlossaryEntry ? (
@@ -1539,6 +1743,7 @@ export function ComposerPrivacyShield({
               footer={
                 <>
                   <Button
+                    data-voice-close=""
                     disabled={purgeSession.isPending}
                     onClick={() => setConfirmPurgeOpen(false)}
                     tone="secondary"
@@ -1548,11 +1753,7 @@ export function ComposerPrivacyShield({
                   <Button
                     data-voice-risk="never"
                     loading={purgeSession.isPending}
-                    onClick={() => {
-                      setConfirmPurgeOpen(false);
-                      purgeVolatileAirlockMessages();
-                      purgeSession.mutate(sessionAudit.session_id);
-                    }}
+                    onClick={handleConfirmPurgeSession}
                     tone="danger"
                   >
                     {t(pr.shieldPurgeConfirmAction)}

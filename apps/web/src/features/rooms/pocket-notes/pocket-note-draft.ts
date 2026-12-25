@@ -112,6 +112,26 @@ export function clearPocketNoteDraft(scope: PocketNoteDraftScope): void {
   }
 }
 
+/** Removes all persisted Pocket Note local drafts and sync markers on logout. */
+export function clearAllPocketNoteDrafts(): void {
+  try {
+    const storage = resolveLocalStorage();
+    if (!storage) return;
+    for (let index = storage.length - 1; index >= 0; index -= 1) {
+      const key = storage.key(index);
+      if (
+        key &&
+        (key.startsWith(pocketNoteDraftPrefix) ||
+          key.startsWith(pocketNoteSyncPrefix))
+      ) {
+        storage.removeItem(key);
+      }
+    }
+  } catch {
+    // Storage can be blocked in privacy-restricted browser contexts.
+  }
+}
+
 /**
  * Notifies other open tabs of the same account and tenant that today's Pocket
  * Note changed on the server. Uses BroadcastChannel in memory and triggers a

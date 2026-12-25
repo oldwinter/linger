@@ -9,8 +9,8 @@ import {
   RefreshIcon,
   Undo02Icon,
 } from "@hugeicons/core-free-icons";
-import { useCallback, useMemo, useState } from "react";
-import { useParams } from "react-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -348,7 +348,12 @@ function ReviewCardTile({
 
 export function ProfileReviewCardsPage() {
   const { tenantId = "" } = useParams();
+  return <ProfileReviewCardsPageBody key={tenantId} tenantId={tenantId} />;
+}
+
+function ProfileReviewCardsPageBody({ tenantId }: { tenantId: string }) {
   const { client } = useTeamHubRuntime();
+  const navigate = useNavigate();
   const t = useT();
   const [store, setStore] = useState<ProfileReviewCardStore>(() =>
     loadReviewCardStore(tenantId),
@@ -362,11 +367,29 @@ export function ProfileReviewCardsPage() {
   );
   const [revealed, setRevealed] = useState<Set<string>>(new Set());
   const [checkingSources, setCheckingSources] = useState(false);
+  const checkingSourcesRef = useRef(false);
+  const checkSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      checkSeqRef.current += 1;
+    };
+  }, []);
 
   const persist = useCallback(
-    (next: ProfileReviewCardStore) => {
-      setStore(next);
-      saveReviewCardStore(tenantId, next);
+    (
+      updater:
+        | ProfileReviewCardStore
+        | ((current: ProfileReviewCardStore) => ProfileReviewCardStore),
+    ) => {
+      setStore((current) => {
+        const next = typeof updater === "function" ? updater(current) : updater;
+        saveReviewCardStore(tenantId, next);
+        return next;
+      });
     },
     [tenantId],
   );
@@ -388,48 +411,70 @@ export function ProfileReviewCardsPage() {
     source: ReviewCardSelection;
   }) => {
     const editing = editor?.card;
-    const next = editing
-      ? updateReviewCard(store, editing.id, input, new Date())
-      : createReviewCard(store, {
-          ...input,
-          id: `review-card-${crypto.randomUUID()}`,
-          now: new Date(),
-        });
-    persist(next);
+    persist((current) =>
+      editing
+        ? updateReviewCard(current, editing.id, input, new Date())
+        : createReviewCard(current, {
+            ...input,
+            id: `review-card-${crypto.randomUUID()}`,
+            now: new Date(),
+          }),
+    );
     setEditor(null);
   };
   const locateCard = (card: ProfileReviewCard) => {
     if (!card.source.documentId || card.source.documentId === "local-selection")
       return;
-    window.location.assign(wikiDocumentPath(tenantId, card.source.documentId));
+    void navigate(wikiDocumentPath(tenantId, card.source.documentId));
   };
   const checkSources = async () => {
+    if (checkingSourcesRef.current) return;
+    checkingSourcesRef.current = true;
+    const seq = ++checkSeqRef.current;
+    const targets = store.cards
+      .filter(
+        (card) =>
+          Boolean(card.source.documentId) &&
+          card.source.documentId !== "local-selection" &&
+          card.status !== "hidden",
+      )
+      .map((card) => ({
+        cardId: card.id,
+        documentId: card.source.documentId,
+        excerpt: card.source.excerpt,
+      }));
     setCheckingSources(true);
     try {
-      let next = store;
-      for (const card of store.cards) {
-        if (
-          !card.source.documentId ||
-          card.source.documentId === "local-selection"
-        )
-          continue;
+      const changedByCardId = new Map<string, boolean>();
+      for (const target of targets) {
+        if (!mountedRef.current || checkSeqRef.current !== seq) {
+          return;
+        }
         try {
           const content = await client.downloadLatestDocument(
-            card.source.documentId,
+            target.documentId,
           );
           const text = await content.blob.text();
-          next = markSourceChanged(
-            next,
-            card.id,
-            !text.includes(card.source.excerpt),
-          );
+          changedByCardId.set(target.cardId, !text.includes(target.excerpt));
         } catch {
-          next = markSourceChanged(next, card.id, true);
+          changedByCardId.set(target.cardId, true);
         }
       }
-      persist(next);
+      if (!mountedRef.current || checkSeqRef.current !== seq) {
+        return;
+      }
+      persist((current) => {
+        let next = current;
+        for (const [cardId, changed] of changedByCardId) {
+          next = markSourceChanged(next, cardId, changed);
+        }
+        return next;
+      });
     } finally {
-      setCheckingSources(false);
+      if (mountedRef.current && checkSeqRef.current === seq) {
+        setCheckingSources(false);
+      }
+      checkingSourcesRef.current = false;
     }
   };
 
@@ -476,6 +521,7 @@ export function ProfileReviewCardsPage() {
       {editor ? (
         <ReviewCardEditor
           initial={editor.card}
+          key={editor.card?.id ?? "new"}
           onCancel={() => setEditor(null)}
           onSave={saveCard}
           selection={selection}
@@ -521,7 +567,7 @@ export function ProfileReviewCardsPage() {
         {store.lastRatingUndo ? (
           <Button
             className="ml-auto"
-            onClick={() => persist(undoLastRating(store))}
+            onClick={() => persist((current) => undoLastRating(current))}
             size="compact"
             tone="ghost"
             type="button"
@@ -557,10 +603,12 @@ export function ProfileReviewCardsPage() {
               card={card}
               key={card.id}
               onEdit={() => setEditor({ card })}
-              onHide={() => persist(hideReviewCard(store, card.id))}
+              onHide={() =>
+                persist((current) => hideReviewCard(current, card.id))
+              }
               onLocate={() => locateCard(card)}
               onRate={(rating) => {
-                persist(rateReviewCard(store, card.id, rating));
+                persist((current) => rateReviewCard(current, card.id, rating));
                 setRevealed((current) => {
                   const next = new Set(current);
                   next.delete(card.id);
@@ -575,7 +623,7 @@ export function ProfileReviewCardsPage() {
                 })
               }
               onTogglePause={() =>
-                persist(toggleReviewCardPaused(store, card.id))
+                persist((current) => toggleReviewCardPaused(current, card.id))
               }
               revealed={revealed.has(card.id)}
               t={t}
