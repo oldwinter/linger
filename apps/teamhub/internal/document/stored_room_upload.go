@@ -76,7 +76,8 @@ func (s *Service) CreateStoredRoomUploadTx(
 		}
 		return getVersionTx(ctx, tx, versionID)
 	}
-	if err := insertStoredUpload(ctx, tx, tenantID, actorID, documentID, versionID, input.Filename, input.RepresentationFormat, input.MediaType, input.Object); err != nil {
+	imageWidth, imageHeight := s.probeStoredImageDimensions(ctx, input.MediaType, input.Object.Key)
+	if err := insertStoredUpload(ctx, tx, tenantID, actorID, documentID, versionID, input.Filename, input.RepresentationFormat, input.MediaType, input.Object, imageWidth, imageHeight); err != nil {
 		return Version{}, err
 	}
 	bindingID := stableCreateID("document_binding_", documentID, uploadDocumentContextRoom, roomID)
@@ -100,6 +101,7 @@ func insertStoredUpload(
 	tx pgx.Tx,
 	tenantID, actorID, documentID, versionID, filename, representationFormat, mediaType string,
 	object artifactstore.Object,
+	imageWidth, imageHeight *int,
 ) error {
 	sha256 := hex.EncodeToString(object.SHA256[:])
 	if _, err := tx.Exec(ctx, `INSERT INTO documents(
@@ -111,10 +113,10 @@ func insertStoredUpload(
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO document_versions(
 		id,tenant_id,document_id,version_number,filename,representation_format,media_type,
-		size_bytes,sha256,content_object_id,source,created_by_actor_id
-	) VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$9,'ordinary_upload',$10)`,
+		size_bytes,sha256,content_object_id,source,created_by_actor_id,image_width,image_height
+	) VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$9,'ordinary_upload',$10,$11,$12)`,
 		versionID, tenantID, documentID, filename, representationFormat,
-		mediaType, object.Size, sha256, object.Key, actorID); err != nil {
+		mediaType, object.Size, sha256, object.Key, actorID, imageWidth, imageHeight); err != nil {
 		return err
 	}
 	command, err := tx.Exec(ctx, `UPDATE documents SET current_version_id=$2,updated_at=GREATEST(updated_at,clock_timestamp())

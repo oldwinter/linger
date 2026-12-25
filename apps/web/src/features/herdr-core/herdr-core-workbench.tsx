@@ -2064,6 +2064,7 @@ export function HerdrCoreWorkbench({
                     client={client}
                     key={selectedId}
                     canWrite={canWrite}
+                    status={statusQuery.data}
                     draft={
                       draftByTerminal[selectedId ?? selectedTerminal.address] ??
                       ""

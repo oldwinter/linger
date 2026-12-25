@@ -270,3 +270,52 @@ func TestPhoneAlertGateConcurrentRace(t *testing.T) {
 		t.Fatalf("expected 0 tracked terminals after prune, got %d", got)
 	}
 }
+
+func TestPhoneAlertGateSuppressesMutedPaneAndWorkspace(t *testing.T) {
+	now := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+	gate := NewPhoneAlertGate(PhoneAlertGateOptions{
+		Now: func() time.Time { return now },
+		IsMuted: func(address, workspace string) bool {
+			return address == "t-muted" || workspace == "ws-quiet"
+		},
+	})
+	now = now.Add(5 * time.Minute)
+	gate.ObserveStatus("t-muted", herdrcore.StatusWorking)
+	gate.ObserveStatus("t-ws", herdrcore.StatusWorking)
+	gate.ObserveStatus("t-live", herdrcore.StatusWorking)
+	now = now.Add(3 * time.Minute)
+
+	if allowed, reason := gate.Allow(herdrcore.Event{
+		Kind:    herdrcore.EventBlocked,
+		Address: "t-muted",
+		Status:  &herdrcore.Status{State: herdrcore.StatusBlocked},
+	}); allowed || reason != GateReasonMuted {
+		t.Fatalf("expected muted pane suppressed with reason=muted, got allowed=%v reason=%q", allowed, reason)
+	}
+
+	if allowed, reason := gate.Allow(herdrcore.Event{
+		Kind:    herdrcore.EventBlocked,
+		Address: "t-ws",
+		Labels:  map[string]string{"herdr.space": "ws-quiet"},
+		Status:  &herdrcore.Status{State: herdrcore.StatusBlocked},
+	}); allowed || reason != GateReasonMuted {
+		t.Fatalf("expected muted workspace suppressed with reason=muted, got allowed=%v reason=%q", allowed, reason)
+	}
+
+	// Non-blocked terminal_changed still flows through so TeamHub never loses state.
+	if allowed, _ := gate.Allow(herdrcore.Event{
+		Kind:    herdrcore.EventTerminalChanged,
+		Address: "t-muted",
+		Status:  &herdrcore.Status{State: herdrcore.StatusIdle},
+	}); !allowed {
+		t.Fatal("expected non-blocked terminal_changed on muted pane to pass through")
+	}
+
+	if allowed, reason := gate.Allow(herdrcore.Event{
+		Kind:    herdrcore.EventBlocked,
+		Address: "t-live",
+		Status:  &herdrcore.Status{State: herdrcore.StatusBlocked},
+	}); !allowed || reason != "" {
+		t.Fatalf("expected unmuted pane allowed, got allowed=%v reason=%q", allowed, reason)
+	}
+}

@@ -236,6 +236,12 @@ describe("desktop macOS traffic-light clearance", () => {
     expect(wrappedStyles).toMatch(
       /:root\[data-desktop-chrome="overlay"\]\s+\.lxw-sample-strip\s*\{[^}]*padding-right:\s*var\(--caption-space,\s*154px\);/u,
     );
+    expect(wrappedStyles).toMatch(
+      /:root\[data-desktop-chrome="inset"\]\s+\.lxw-root:not\(\.has-sample-strip\)\s+\.lxw-stage\s*\{[^}]*top:\s*var\(--desktop-inset-top,\s*38px\);[^}]*height:\s*calc\(100%\s*-\s*var\(--desktop-inset-top,\s*38px\)\);/u,
+    );
+    expect(wrappedStyles).not.toMatch(
+      /:root\[data-desktop-chrome="inset"\]\s+\.lxw-stage\s*\{/u,
+    );
   });
 });
 

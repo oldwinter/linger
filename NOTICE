@@ -194,12 +194,20 @@ README demo materials
     Copyright (c) 2025-2026 yetone. MIT License.
     Source: https://github.com/yetone/alma
     Reference commits:
-      - e5e84ba580b0196df01ff47992bf2cacbb267dd1 (herdr-core terminal UX)
+      - e5e84ba580b0196df01ff47992bf2cacbb267dd1 (herdr-core prompt/terminal UX patterns)
       - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (desktop floating Watch PiP stack,
-        dismiss cooldown, non-focus-stealing display, macOS workspace flags,
-        and color-tagged multi-environment isolated browser containers /
-        single-domain manual cookie paste workflow)
-    Adapted/inspired files in this repository:
+        dismiss cooldown, non-focus-stealing display, and macOS workspace flags;
+        cross-conversation image gallery, per-account soft-hide table, and
+        row-major masonry layout invariants; color-tagged multi-environment
+        isolated browser containers and single-domain manual cookie paste
+        workflow)
+    Reference scope: shared/lib/herdr/prompt.ts, terminal UX patterns
+    (structured interactive prompt detection, double-check pre-send guards,
+    per-turn change summaries, and conversation stability invariants), desktop
+    floating Watch PiP stack, server-go/internal/gallery +
+    postmortem/020-gallery-masonry-layout.md patterns, and browser environment
+    model / manual cookie import UX.
+    Adapted / inspired files in this repository:
       apps/computer/local-daemon/internal/linger/localtools/browser_environments_lingerx.go
       apps/desktop/src/main/browser-environments-lingerx.ts
       apps/web/src/features/open-kitchen/browser-env-lingerx/
@@ -216,4 +224,25 @@ README demo materials
       apps/desktop/src/shell/watch-pip-lingerx.messages.ts
       apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-controls.tsx
       apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-lingerx.messages.ts
+      apps/teamhub/migrations/01044_library_image_gallery.sql
+      apps/teamhub/internal/store/queries/library_gallery.sql
+      apps/teamhub/internal/document/gallery.go
+      apps/teamhub/internal/document/gallery_dimensions.go
+      apps/teamhub/internal/app/handlers_library_gallery.go
+      apps/web/src/features/library/gallery-lingerx/gallery-page.tsx
+      apps/web/src/features/library/gallery-lingerx/gallery-masonry-layout.ts
+      apps/web/src/features/library/gallery-lingerx/gallery-masonry-grid.tsx
+      apps/web/src/features/library/gallery-lingerx/gallery-lightbox.tsx
+      apps/web/src/features/library/gallery-lingerx/use-library-gallery.ts
+      apps/web/src/features/library/gallery-lingerx/gallery-lingerx.messages.ts
     License text: third_party/licenses/alma-MIT.txt
+
+13. herdr-app (herdrdev/herdr-app)
+    Copyright the herdr authors. Apache License 2.0.
+    Source: https://github.com/herdrdev/herdr-app (https://herdr.dev)
+    The one-line desktop installer UX and homepage layout under apps/homepage/
+    are inspired by herdr-app's cross-platform installer workflow. All code in
+    apps/homepage/ (Cloudflare Worker, Ed25519 manifest verifier, POSIX sh and
+    PowerShell installers, and Town-styled landing page) is clean-room written
+    for LingerX without copying upstream source files.
+    License text: third_party/licenses/Apache-2.0.txt

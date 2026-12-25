@@ -5458,6 +5458,64 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/library/gallery": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List cross-conversation raster images visible to the current Human in one Tenant. */
+    get: operations["listLibraryGalleryImages"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/library/gallery/clear": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Soft-hide currently visible gallery images for the current Account without modifying source conversations. */
+    post: operations["clearLibraryGalleryImages"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Soft-hide one image version from the current Account's gallery without deleting the source Message or Document. */
+    delete: operations["hideLibraryGalleryImage"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/library/trash": {
     parameters: {
       query?: never;
@@ -8331,6 +8389,374 @@ export interface paths {
     put?: never;
     /** Prune stale Git worktree metadata entries on an owned Local Computer. */
     post: operations["pruneHerdrCoreWorktrees"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/sleep-settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read opt-in tiered idle sleep and PTY emergency archive settings. */
+    get: operations["getHerdrCoreSleepSettings"];
+    /** Update opt-in tiered idle sleep and PTY emergency archive settings (owner-only). */
+    put: operations["updateHerdrCoreSleepSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List internal archived tabs merged with strictly read-only external past sessions. */
+    get: operations["listHerdrCoreArchive"];
+    put?: never;
+    /** Explicitly archive a herdr-core terminal record into LingerX state (owner-only). */
+    post: operations["createHerdrCoreArchive"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/archive/conversation": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read a zero-terminal, strictly redacted transcript preview for an archived tab or read-only past session. */
+    get: operations["getHerdrCoreArchiveConversation"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/archive/reopen": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Reopen an archived tab or past session in its validated working directory (owner-only). */
+    post: operations["reopenHerdrCoreArchive"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/archive/{id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+        id: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete one internal LingerX archive record (never deletes external disk session files; owner-only). */
+    delete: operations["deleteHerdrCoreArchive"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/rewind/points": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List shadow Git checkpoint points available for rewind on a terminal. */
+    get: operations["listHerdrCoreRewindPoints"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/rewind/preview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Preview affected file count and +/- line stats for rewinding to a checkpoint. */
+    get: operations["previewHerdrCoreRewind"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/rewind": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Rewind code and/or conversation state using zero-intrusion shadow Git checkpoints with mandatory before-rewind undo snapshot (owner-only). */
+    post: operations["executeHerdrCoreRewind"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/branch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Non-destructively fork a conversation into a new tab before or after a message (owner-only). */
+    post: operations["branchHerdrCoreSession"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Search across indexed live and archived sessions with NFD accent folding and redacted 90-char snippets. */
+    get: operations["searchHerdrCoreSessions"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/mutes": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Update per-pane or per-workspace phone push mute flags (owner-only). */
+    put: operations["updateHerdrCoreMutes"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/pins": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Update cross-device synced pin state for a terminal pane (owner-only). */
+    put: operations["updateHerdrCorePins"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/scheduled-send": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List queued scheduled sends for terminals on this Computer. */
+    get: operations["listHerdrCoreScheduledSends"];
+    /** Queue or update a scheduled send guarded by 3s busy/blocked rechecks (owner-only). */
+    put: operations["putHerdrCoreScheduledSend"];
+    post?: never;
+    /** Cancel scheduled send(s) by id or terminal address (owner-only). */
+    delete: operations["deleteHerdrCoreScheduledSend"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/schedule-resume": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Schedule quota auto-resume at reset_at + 30s or window backoff with 60s anti-bounce guard and optional snooze (owner-only). */
+    post: operations["scheduleHerdrCoreResume"];
+    /** Cancel a scheduled quota auto-resume for a terminal (owner-only). */
+    delete: operations["deleteHerdrCoreScheduledResume"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/models": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List SWR-cached agent models and effort levels. */
+    get: operations["listHerdrCoreModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/permission-mode": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Set unified permission mode (ask, auto, or bypass) for a terminal (owner-only). */
+    post: operations["setHerdrCorePermissionMode"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/recap": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Fetch a 1-2 sentence redacted return recap when away >= 5m. */
+    get: operations["getHerdrCoreRecap"];
+    put?: never;
+    /** Generate a redacted 1-2 sentence return recap on demand (owner-only). */
+    post: operations["generateHerdrCoreRecap"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/replies": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Generate 0-3 concise redacted quick replies with singleflight deduplication (owner-only). */
+    post: operations["suggestHerdrCoreReplies"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/landed": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Detect merged, squash-landed, or diverged branch status with zero writes to .git/objects. */
+    get: operations["checkHerdrCoreLanded"];
+    put?: never;
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -22700,6 +23126,46 @@ export interface components {
     SharedDocumentTree: {
       items: components["schemas"]["DocumentPlacementNode"][];
     };
+    /** @enum {string} */
+    LibraryGalleryOriginFilter: "all" | "generated" | "uploaded";
+    /** @enum {string} */
+    LibraryGalleryItemOrigin: "generated" | "uploaded";
+    LibraryGalleryItem: {
+      document_version_id: components["schemas"]["Id"];
+      document_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      parent_room_id?: components["schemas"]["Id"];
+      filename: string;
+      media_type: string;
+      /** Format: int64 */
+      size_bytes: number;
+      sha256: string;
+      image_width?: number;
+      image_height?: number;
+      origin: components["schemas"]["LibraryGalleryItemOrigin"];
+      author: components["schemas"]["UnifiedDocumentActor"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    LibraryGalleryRoomSummary: {
+      id: components["schemas"]["Id"];
+      name: string;
+      image_count: number;
+    };
+    LibraryGalleryPage: {
+      items: components["schemas"]["LibraryGalleryItem"][];
+      total_count: number;
+      rooms: components["schemas"]["LibraryGalleryRoomSummary"][];
+      page: components["schemas"]["PageMeta"];
+    };
+    LibraryGalleryClearRequest: {
+      origin?: components["schemas"]["LibraryGalleryOriginFilter"];
+      room_id?: components["schemas"]["Id"];
+    };
+    LibraryGalleryClearResult: {
+      hidden_count: number;
+    };
     LibraryTrashDocument: {
       id: components["schemas"]["Id"];
       title: string;
@@ -24862,7 +25328,7 @@ export interface components {
       blocked_count: number;
       working_count: number;
       machines: components["schemas"]["HerdrCoreMachine"][];
-      /** @description Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1, herdr_core_conversation_v2). */
+      /** @description Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1, herdr_core_conversation_v2, herdr_core_sleep_v1, herdr_core_archive_v1, herdr_core_rewind_v1, herdr_core_search_v1). */
       features?: string[];
       login_session?: components["schemas"]["HerdrCoreLoginSession"];
       pty_usage?: components["schemas"]["HerdrCorePtyUsage"];
@@ -24914,6 +25380,11 @@ export interface components {
       /** @description Human-readable health summary. */
       message?: string;
     };
+    /**
+     * @description Unified permission policy for a herdr-core terminal.
+     * @enum {string}
+     */
+    HerdrCorePermissionMode: "ask" | "auto" | "bypass";
     /** @description Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab. */
     HerdrCoreTerminal: {
       /** @description Local address (for example t7) or remote address (for example vps/t7). */
@@ -24947,6 +25418,14 @@ export interface components {
       finished_ms: number | null;
       exit_code: number | null;
       health?: components["schemas"]["HerdrCoreTerminalHealth"];
+      /** @description Whether proactive phone push notifications are muted for this terminal or its workspace. */
+      muted?: boolean;
+      /** @description Whether this terminal is pinned across devices. */
+      pinned?: boolean;
+      /** @description Whether this terminal is currently in opt-in idle sleep or rest-shell state. */
+      sleeping?: boolean;
+      /** @description Unified permission mode configured for this terminal. */
+      permission_mode?: components["schemas"]["HerdrCorePermissionMode"];
     };
     HerdrCoreTerminalsResponse: {
       terminals: components["schemas"]["HerdrCoreTerminal"][];
@@ -25342,6 +25821,278 @@ export interface components {
     HerdrCoreWorktreePruneResponse: {
       pruned_repos: string[];
       removed_paths: string[];
+    };
+    /** @description Owner opt-in tiered idle sleep and PTY emergency archive configuration (both automatic flags default to false). */
+    HerdrCoreSleepSettings: {
+      auto_sleep_enabled: boolean;
+      pty_emergency_archive_enabled: boolean;
+      idle_timeout_seconds: number;
+      rest_shell_timeout_seconds: number;
+    };
+    HerdrCoreSleepSettingsUpdateRequest: {
+      auto_sleep_enabled?: boolean;
+      pty_emergency_archive_enabled?: boolean;
+      idle_timeout_seconds?: number;
+      rest_shell_timeout_seconds?: number;
+    };
+    HerdrCoreArchiveEntry: {
+      id: string;
+      /** @enum {string} */
+      source: "archive" | "past_session";
+      address?: string;
+      name?: string;
+      title?: string;
+      preview?: string;
+      agent?: string;
+      session_id?: string;
+      cwd?: string;
+      resume_cmd?: string;
+      archived_at: string;
+      updated_at?: string;
+      read_only: boolean;
+      labels?: {
+        [key: string]: string;
+      };
+    };
+    HerdrCoreArchiveListResponse: {
+      entries: components["schemas"]["HerdrCoreArchiveEntry"][];
+    };
+    HerdrCoreArchiveCreateRequest: {
+      address: string;
+      name?: string;
+      title?: string;
+      preview?: string;
+      agent?: string;
+      session_id?: string;
+      cwd?: string;
+      resume_cmd?: string;
+      labels?: {
+        [key: string]: string;
+      };
+    };
+    HerdrCoreArchiveCreateResponse: {
+      entry: components["schemas"]["HerdrCoreArchiveEntry"];
+    };
+    HerdrCoreArchiveReopenRequest: {
+      id: string;
+      cwd?: string;
+    };
+    HerdrCoreArchiveReopenResponse: {
+      reopened_id: string;
+      cwd: string;
+      terminal: components["schemas"]["HerdrCoreTerminal"];
+    };
+    HerdrCoreArchiveDeleteResponse: {
+      deleted: boolean;
+      id: string;
+    };
+    HerdrCoreCheckpointPoint: {
+      id: string;
+      address: string;
+      message_id: string;
+      label?: string;
+      commit_oid: string;
+      tree_oid: string;
+      repo_root: string;
+      created_at: string;
+      skipped_large_files?: number;
+      skipped_untracked?: boolean;
+      captured_file_count: number;
+      is_undo_before_rewind?: boolean;
+    };
+    HerdrCoreRewindPointsResponse: {
+      address: string;
+      points: components["schemas"]["HerdrCoreCheckpointPoint"][];
+    };
+    HerdrCoreRewindPreviewResponse: {
+      checkpoint_id: string;
+      message_id: string;
+      affected_files: number;
+      lines_added: number;
+      lines_removed: number;
+      files: string[];
+    };
+    /** @enum {string} */
+    HerdrCoreRewindMode: "both" | "conversation" | "code";
+    HerdrCoreRewindRequest: {
+      address: string;
+      message_id: string;
+      mode: components["schemas"]["HerdrCoreRewindMode"];
+      cwd?: string;
+    };
+    HerdrCoreRewindResponse: {
+      address: string;
+      message_id: string;
+      mode: components["schemas"]["HerdrCoreRewindMode"];
+      undo_checkpoint_id?: string;
+      affected_files: number;
+      lines_added: number;
+      lines_removed: number;
+      conversation_cut: boolean;
+      code_restored: boolean;
+      rewound_at: string;
+    };
+    /** @enum {string} */
+    HerdrCoreBranchMode: "after" | "before";
+    HerdrCoreBranchRequest: {
+      address: string;
+      message_id: string;
+      mode: components["schemas"]["HerdrCoreBranchMode"];
+    };
+    HerdrCoreBranchResponse: {
+      branch_id: string;
+      source_address: string;
+      new_address?: string;
+      message_id: string;
+      mode: components["schemas"]["HerdrCoreBranchMode"];
+      seed_item_count: number;
+      created_at: string;
+    };
+    HerdrCoreSearchHit: {
+      session_key: string;
+      address?: string;
+      archive_id?: string;
+      message_id?: string;
+      title?: string;
+      agent?: string;
+      cwd?: string;
+      snippet: string;
+      updated_at?: string;
+      score: number;
+    };
+    HerdrCoreSearchResponse: {
+      query: string;
+      hits: components["schemas"]["HerdrCoreSearchHit"][];
+    };
+    HerdrCoreMutesUpdateRequest: {
+      address?: string;
+      workspace?: string;
+      muted: boolean;
+    };
+    HerdrCoreMutesPinsResponse: {
+      muted_panes: string[];
+      muted_workspaces: string[];
+      pinned_panes: string[];
+      updated_at: string;
+    };
+    HerdrCorePinsUpdateRequest: {
+      address: string;
+      pinned: boolean;
+    };
+    HerdrCoreScheduledSendItem: {
+      id: string;
+      address: string;
+      text: string;
+      scheduled_for: string;
+      next_check_at: string;
+      /** @enum {string} */
+      status: "pending" | "deferred_busy" | "deferred_blocked" | "sent";
+      attempts: number;
+      created_at: string;
+      last_checked_at?: string;
+    };
+    HerdrCoreScheduledSendListResponse: {
+      items: components["schemas"]["HerdrCoreScheduledSendItem"][];
+    };
+    HerdrCoreScheduledSendPutRequest: {
+      id?: string;
+      address: string;
+      text: string;
+      scheduled_for?: string;
+    };
+    HerdrCoreScheduledSendPutResponse: {
+      item: components["schemas"]["HerdrCoreScheduledSendItem"];
+    };
+    HerdrCoreScheduledSendDeleteResponse: {
+      deleted: boolean;
+      removed_count: number;
+    };
+    HerdrCoreScheduleResumeRequest: {
+      address: string;
+      resume_cmd?: string;
+      reset_at?: string;
+      window_kind?: string;
+      snooze_seconds?: number;
+    };
+    HerdrCoreScheduledResumeItem: {
+      address: string;
+      resume_cmd: string;
+      window_kind?: string;
+      reset_at?: string;
+      resume_at: string;
+      snoozed_until?: string;
+      last_fired_at?: string;
+      /** @enum {string} */
+      status: "scheduled" | "snoozed" | "resumed";
+      created_at: string;
+    };
+    HerdrCoreScheduleResumeResponse: {
+      resume: components["schemas"]["HerdrCoreScheduledResumeItem"];
+    };
+    HerdrCoreScheduleResumeDeleteResponse: {
+      deleted: boolean;
+    };
+    HerdrCoreModelOption: {
+      id: string;
+      display_name: string;
+      agent: string;
+      efforts: string[];
+      default_effort?: string;
+      fast?: boolean;
+    };
+    HerdrCoreModelsResponse: {
+      agent?: string;
+      models: components["schemas"]["HerdrCoreModelOption"][];
+      cached: boolean;
+      stale: boolean;
+      fetched_at: string;
+    };
+    HerdrCorePermissionModeRequest: {
+      address: string;
+      mode: components["schemas"]["HerdrCorePermissionMode"];
+    };
+    HerdrCorePermissionModeResponse: {
+      address: string;
+      mode: components["schemas"]["HerdrCorePermissionMode"];
+      updated_at: string;
+    };
+    HerdrCoreRecapResponse: {
+      address: string;
+      eligible: boolean;
+      summary: string;
+      /** Format: int64 */
+      away_seconds: number;
+      generated_at: string;
+    };
+    HerdrCoreRecapRequest: {
+      address: string;
+      /** Format: int64 */
+      away_seconds?: number;
+      force?: boolean;
+    };
+    HerdrCoreRepliesRequest: {
+      address: string;
+    };
+    HerdrCoreRepliesResponse: {
+      address: string;
+      /** Format: int64 */
+      turn: number;
+      replies: string[];
+      deduped?: boolean;
+      generated_at: string;
+    };
+    HerdrCoreLandedResponse: {
+      repo_root: string;
+      branch: string;
+      base: string;
+      branch_oid: string;
+      base_oid: string;
+      landed: boolean;
+      /** @enum {string} */
+      status: "merged" | "squashed" | "diverged" | "not_landed" | "unknown";
+      conflict_files?: string[];
+      cached: boolean;
+      checked_at: string;
     };
     BenchmarkSubmissionRecord: {
       id: string;
@@ -39831,6 +40582,90 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  listLibraryGalleryImages: {
+    parameters: {
+      query?: {
+        cursor?: string;
+        limit?: number;
+        origin?: components["schemas"]["LibraryGalleryOriginFilter"];
+        room_id?: components["schemas"]["Id"];
+        q?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paginated accessible conversation images excluding per-account soft-hidden items. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LibraryGalleryPage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  clearLibraryGalleryImages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LibraryGalleryClearRequest"];
+      };
+    };
+    responses: {
+      /** @description Count of gallery images newly hidden for the current Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LibraryGalleryClearResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  hideLibraryGalleryImage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Image hidden from the caller's gallery. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   listLibraryTrashDocuments: {
     parameters: {
       query?: {
@@ -45440,6 +46275,783 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+    };
+  };
+  getHerdrCoreSleepSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current sleep settings (both automatic flags default to false). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreSleepSettings"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateHerdrCoreSleepSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreSleepSettingsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated sleep settings. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreSleepSettings"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listHerdrCoreArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Merged archived tabs and read-only external past sessions. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreArchiveListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createHerdrCoreArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreArchiveCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created internal archive entry. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreArchiveCreateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getHerdrCoreArchiveConversation: {
+    parameters: {
+      query: {
+        id: string;
+        before?: number;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted read-only transcript preview page. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreConversationPageResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  reopenHerdrCoreArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreArchiveReopenRequest"];
+      };
+    };
+    responses: {
+      /** @description Reopened terminal details. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreArchiveReopenResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteHerdrCoreArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deletion confirmation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreArchiveDeleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listHerdrCoreRewindPoints: {
+    parameters: {
+      query: {
+        address: string;
+        cwd?: string;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Available shadow Git rewind points. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreRewindPointsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  previewHerdrCoreRewind: {
+    parameters: {
+      query: {
+        address: string;
+        message_id: string;
+        cwd?: string;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Shadow Git diff preview summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreRewindPreviewResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  executeHerdrCoreRewind: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreRewindRequest"];
+      };
+    };
+    responses: {
+      /** @description Rewind result including undo_checkpoint_id. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreRewindResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  branchHerdrCoreSession: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreBranchRequest"];
+      };
+    };
+    responses: {
+      /** @description Created branch tab details. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreBranchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  searchHerdrCoreSessions: {
+    parameters: {
+      query: {
+        q: string;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted cross-session search hits. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreSearchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateHerdrCoreMutes: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreMutesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated mutes and pins snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreMutesPinsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateHerdrCorePins: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCorePinsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated mutes and pins snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreMutesPinsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listHerdrCoreScheduledSends: {
+    parameters: {
+      query?: {
+        address?: string;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Queued scheduled send items. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreScheduledSendListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  putHerdrCoreScheduledSend: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreScheduledSendPutRequest"];
+      };
+    };
+    responses: {
+      /** @description Stored scheduled send item. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreScheduledSendPutResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteHerdrCoreScheduledSend: {
+    parameters: {
+      query?: {
+        id?: string;
+        address?: string;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deletion summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreScheduledSendDeleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  scheduleHerdrCoreResume: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreScheduleResumeRequest"];
+      };
+    };
+    responses: {
+      /** @description Scheduled resume entry. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreScheduleResumeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteHerdrCoreScheduledResume: {
+    parameters: {
+      query: {
+        address: string;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deletion result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreScheduleResumeDeleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listHerdrCoreModels: {
+    parameters: {
+      query?: {
+        agent?: string;
+        cwd?: string;
+        fast?: boolean;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Agent model and effort catalog. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreModelsResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  setHerdrCorePermissionMode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCorePermissionModeRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated permission mode record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCorePermissionModeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getHerdrCoreRecap: {
+    parameters: {
+      query: {
+        address: string;
+        away_seconds?: number;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Return recap payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreRecapResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  generateHerdrCoreRecap: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreRecapRequest"];
+      };
+    };
+    responses: {
+      /** @description Generated return recap payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreRecapResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  suggestHerdrCoreReplies: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreRepliesRequest"];
+      };
+    };
+    responses: {
+      /** @description Redacted quick reply suggestions. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreRepliesResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  checkHerdrCoreLanded: {
+    parameters: {
+      query: {
+        cwd: string;
+        branch?: string;
+        base?: string;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Zero-write branch landed evaluation result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreLandedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   submitLocalBenchmark: {

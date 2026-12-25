@@ -1195,6 +1195,7 @@ function WorkloadRouteCard({
 
           <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
             <Button
+              aria-label={t(m.saveLabel, { workload: workloadTitle })}
               disabled={busy || !dirty || !canSaveCustom}
               loading={
                 pendingAction === "save" || (saving && pendingAction === null)
@@ -1207,6 +1208,7 @@ function WorkloadRouteCard({
             </Button>
             {item.mode === "custom" ? (
               <Button
+                aria-label={t(m.resetLabel, { workload: workloadTitle })}
                 disabled={busy}
                 loading={pendingAction === "reset"}
                 onClick={() => void handleResetToAnotherMe()}
