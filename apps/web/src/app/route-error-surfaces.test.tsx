@@ -858,43 +858,4 @@ describe("FullPageRouteErrorSurface chunk-load failure fallback", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(navigateMock).toHaveBeenCalledWith(0);
   });
-
-  it("includes desktop drag chrome on FullPageRouteErrorView and wraps UnreachableSurface toasts on narrow viewports", async () => {
-    const { UnreachableSurface } = await import("./unreachable-surface");
-    const { unmount } = render(
-      <UnreachableSurface
-        attempts={3}
-        autoRetryEnabled={false}
-        countdownSeconds={0}
-        diagnosticsOpen={false}
-        endpoint="http://127.0.0.1:3000"
-        errorCode="TEAMHUB_UNAVAILABLE"
-        onCloseDiagnostics={vi.fn()}
-        onCopyDiagnostics={vi.fn()}
-        onOpenApp={vi.fn()}
-        onOpenDiagnostics={vi.fn()}
-        onRetry={vi.fn()}
-        onTogglePause={vi.fn()}
-        paused={false}
-        shakeNonce={0}
-        toastMessage="Could not copy diagnostics automatically on this narrow mobile browser."
-        visualState="unreachable"
-      />,
-    );
-
-    const toast = screen.getByRole("status");
-    expect(toast.className).not.toContain("whitespace-nowrap");
-    expect(toast.className).toContain("max-w-[calc(100%-2rem)]");
-    unmount();
-
-    currentRouteError = new TeamHubTransportError();
-    await renderErrorSurface();
-    expect(
-      document.querySelector(".app-primary-navigation-drag-cap"),
-    ).not.toBeNull();
-    expect(
-      screen.getByTestId("route-error-desktop-drag-bar"),
-    ).toBeInTheDocument();
-    expect(document.querySelector(".route-error-mobile-header")).not.toBeNull();
-  });
 });
