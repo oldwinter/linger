@@ -906,6 +906,19 @@ function createLibraryRoute(): RouteObject {
     throw redirect(`/t/${tenantId}/library${new URL(request.url).search}`);
   };
 
+  const redirectToGallery = ({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }): never => {
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    const nextParams = new URLSearchParams(new URL(request.url).search);
+    nextParams.set("tab", "gallery");
+    throw redirect(`/t/${tenantId}/library?${nextParams.toString()}`);
+  };
+
   const requireMeetingEntry = ({
     params,
     request,
@@ -927,6 +940,7 @@ function createLibraryRoute(): RouteObject {
       { loader: redirectToLibrary, path: "my-documents" },
       { loader: redirectToLibrary, path: "shared-with-me" },
       { loader: redirectToLibrary, path: "documents" },
+      { loader: redirectToGallery, path: "gallery" },
       {
         ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("wiki-collection"),

@@ -191,6 +191,11 @@ func (s *Service) upload(
 		}
 	}()
 
+	var imageWidth, imageHeight *int
+	if !native && object.Key != "" {
+		imageWidth, imageHeight = s.probeStoredImageDimensions(ctx, input.MediaType, object.Key)
+	}
+
 	operation := uploadOperation(target.Kind)
 	requestHash := uploadDocumentRequestHash(input, target, object)
 	connection, unlockUploader, lockErr := s.lockUploader(ctx, input.AccountID)
@@ -283,10 +288,10 @@ func (s *Service) upload(
 			resourceID, resourceKind = documentID, "document"
 		} else if _, insertErr := tx.Exec(ctx, `INSERT INTO document_versions(
 			id,tenant_id,document_id,version_number,filename,representation_format,media_type,
-			size_bytes,sha256,content_object_id,source,created_by_actor_id
-		) VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$9,'ordinary_upload',$10)`, versionID, tenantID,
+			size_bytes,sha256,content_object_id,source,created_by_actor_id,image_width,image_height
+		) VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$9,'ordinary_upload',$10,$11,$12)`, versionID, tenantID,
 			documentID, input.Filename, input.RepresentationFormat, input.MediaType, object.Size,
-			hex.EncodeToString(object.SHA256[:]), object.Key, actorID); insertErr != nil {
+			hex.EncodeToString(object.SHA256[:]), object.Key, actorID, imageWidth, imageHeight); insertErr != nil {
 			return UploadDocumentResult{}, false, insertErr
 		}
 		if markdownImport {

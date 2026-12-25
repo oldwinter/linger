@@ -826,3 +826,17 @@ export type TeamHubHelperFromConversationRequest =
   components["schemas"]["HelperFromConversationRequest"];
 export type TeamHubHelperFromConversationResponse =
   components["schemas"]["HelperFromConversationResponse"];
+export type TeamHubLibraryGalleryOriginFilter =
+  components["schemas"]["LibraryGalleryOriginFilter"];
+export type TeamHubLibraryGalleryItemOrigin =
+  components["schemas"]["LibraryGalleryItemOrigin"];
+export type TeamHubLibraryGalleryRoomSummary =
+  components["schemas"]["LibraryGalleryRoomSummary"];
+export type TeamHubLibraryGalleryItem =
+  components["schemas"]["LibraryGalleryItem"];
+export type TeamHubLibraryGalleryPage =
+  components["schemas"]["LibraryGalleryPage"];
+export type TeamHubLibraryGalleryClearRequest =
+  components["schemas"]["LibraryGalleryClearRequest"];
+export type TeamHubLibraryGalleryClearResult =
+  components["schemas"]["LibraryGalleryClearResult"];

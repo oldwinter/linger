@@ -7491,7 +7491,32 @@ export interface components {
       | "worktree_tree"
       | "worktree_file"
       | "worktree_remove"
-      | "worktree_prune";
+      | "worktree_prune"
+      | "sleep_settings_get"
+      | "sleep_settings_set"
+      | "archive_list"
+      | "archive_create"
+      | "archive_conversation"
+      | "archive_reopen"
+      | "archive_delete"
+      | "rewind_points"
+      | "rewind_preview"
+      | "rewind"
+      | "branch"
+      | "search"
+      | "mutes_set"
+      | "pins_set"
+      | "scheduled_send_list"
+      | "scheduled_send_set"
+      | "scheduled_send_delete"
+      | "schedule_resume_set"
+      | "schedule_resume_delete"
+      | "models_list"
+      | "permission_mode_set"
+      | "recap_get"
+      | "recap_generate"
+      | "replies_generate"
+      | "landed_check";
     AgentHerdrCoreCallRequest: {
       /** @description Optional idempotency key for mutating herdr_core tool calls. */
       operation_id?: string;

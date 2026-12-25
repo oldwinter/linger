@@ -70,6 +70,7 @@ func (s *Service) UploadVersion(
 		}
 	}()
 
+	imageWidth, imageHeight := s.probeStoredImageDimensions(ctx, input.MediaType, object.Key)
 	requestHash := uploadDocumentVersionRequestHash(input, object)
 	tx, beginErr := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if beginErr != nil {
@@ -124,11 +125,12 @@ func (s *Service) UploadVersion(
 	versionNumber := currentVersionNumber + 1
 	if _, insertErr := tx.Exec(ctx, `INSERT INTO document_versions(
 		id,tenant_id,document_id,version_number,filename,representation_format,media_type,
-		size_bytes,sha256,content_object_id,source,created_by_actor_id,base_version_id
-	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'replacement_upload',$11,$12)`,
+		size_bytes,sha256,content_object_id,source,created_by_actor_id,base_version_id,
+		image_width,image_height
+	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'replacement_upload',$11,$12,$13,$14)`,
 		versionID, tenantID, input.DocumentID, versionNumber, input.Filename,
 		input.RepresentationFormat, input.MediaType, object.Size, hex.EncodeToString(object.SHA256[:]),
-		object.Key, actorID, *currentVersionID); insertErr != nil {
+		object.Key, actorID, *currentVersionID, imageWidth, imageHeight); insertErr != nil {
 		return UploadDocumentVersionResult{}, insertErr
 	}
 	command, updateErr := tx.Exec(ctx, `UPDATE documents SET current_version_id=$2,title=$5,updated_at=GREATEST(updated_at,clock_timestamp())

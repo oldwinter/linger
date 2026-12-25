@@ -269,31 +269,33 @@ type computerUseController interface {
 }
 
 type Daemon struct {
-	controlPlane          transport.ControlPlane
-	identityStore         transport.IdentityStore
-	executor              provider.Executor
-	protocolVersion       string
-	computerID            string
-	operationResolver     OperationResolver
-	enabledRuntimes       []string
-	ledger                OperationLedgerStore
-	registrations         registration.Store
-	assignments           assignment.Store
-	contextViews          *lingercontext.ViewStore
-	localSkills           LocalSkillCatalog
-	localTools            LocalToolBinder
-	localVaults           *localVaultService
-	herdrPanes            HerdrPanes
-	herdrCoreMu           sync.Mutex
-	herdrCoreProbeFlight  *herdrCoreProbeFlight
-	herdrCoreLastProbe    time.Time
-	herdrCore             HerdrCoreClient
-	herdrCoreDiscover     func() (HerdrCoreClient, bool)
-	herdrCoreRepairer     *herdrcore.SessionRepairer
-	herdrCorePaneHealth   *herdrcore.PaneHealthEvaluator
-	herdrCoreTranscript   *transcript.Engine
-	herdrCorePTYUsage     func() (*lifecycle.PTYUsage, error)
-	herdrCoreStreamTarget HerdrCoreStreamTarget
+	controlPlane            transport.ControlPlane
+	identityStore           transport.IdentityStore
+	executor                provider.Executor
+	protocolVersion         string
+	computerID              string
+	operationResolver       OperationResolver
+	enabledRuntimes         []string
+	ledger                  OperationLedgerStore
+	registrations           registration.Store
+	assignments             assignment.Store
+	contextViews            *lingercontext.ViewStore
+	localSkills             LocalSkillCatalog
+	localTools              LocalToolBinder
+	localVaults             *localVaultService
+	herdrPanes              HerdrPanes
+	herdrCoreMu             sync.Mutex
+	herdrCoreProbeFlight    *herdrCoreProbeFlight
+	herdrCoreLastProbe      time.Time
+	herdrCore               HerdrCoreClient
+	herdrCoreDiscover       func() (HerdrCoreClient, bool)
+	herdrCoreRepairer       *herdrcore.SessionRepairer
+	herdrCorePaneHealth     *herdrcore.PaneHealthEvaluator
+	herdrCoreTranscript     *transcript.Engine
+	herdrCoreUX             *herdrCoreUXState
+	herdrCoreUXTickInterval time.Duration
+	herdrCorePTYUsage       func() (*lifecycle.PTYUsage, error)
+	herdrCoreStreamTarget   HerdrCoreStreamTarget
 	// gatewayOrigin is the Hub's HTTP(S) origin derived from a non-loopback
 	// Runner Gateway URL, used to rescue loopback URLs from older Hubs.
 	gatewayOrigin string
