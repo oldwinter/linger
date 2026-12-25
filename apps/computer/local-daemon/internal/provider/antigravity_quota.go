@@ -2,15 +2,23 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"log/slog"
+	"maps"
+	"math"
+	"os"
 	"strings"
 	"time"
 
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
-	antigravityQuotaFreshness = 5 * time.Minute
-	antigravityQuotaTimeout   = 2 * time.Second
+	antigravityQuotaFreshness    = 5 * time.Minute
+	antigravityQuotaTimeout      = 2 * time.Second
+	antigravityCLIQuotaTimeout   = 8 * time.Second
+	antigravityCLIMinCooldownAge = 15 * time.Second
 )
 
 // Bind the public subject to the exact login key chosen for this connection.
@@ -66,6 +74,114 @@ func orcaQuotaReadings(accounts []orcaAntigravityAccount, limits *orcaRateLimits
 		out[account.Subject] = r
 	}
 	return out
+}
+
+type antigravityCLIUsageResponse struct {
+	Status  string `json:"status"`
+	Command *struct {
+		Name string `json:"name"`
+		Data *struct {
+			Groups []struct {
+				Name    string `json:"name"`
+				Buckets []struct {
+					ID                string   `json:"id"`
+					Window            string   `json:"window"`
+					RemainingFraction *float64 `json:"remaining_fraction"`
+					ResetTime         string   `json:"reset_time"`
+				} `json:"buckets"`
+			} `json:"groups"`
+		} `json:"data"`
+	} `json:"command"`
+}
+
+func antigravityCLIWindowMinutes(window string) int {
+	switch strings.ToLower(strings.TrimSpace(window)) {
+	case "5h":
+		return 300
+	case "weekly":
+		return 10080
+	case "daily":
+		return 1440
+	default:
+		return 0
+	}
+}
+
+// parseAntigravityCLIUsage strictly validates `agy usage --json` output into
+// the shared rate-limit snapshot representation used by quotaDeadline.
+func parseAntigravityCLIUsage(raw []byte, now time.Time) (*orcaRateLimitSnapshot, bool) {
+	var resp antigravityCLIUsageResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(resp.Status), "SUCCESS") ||
+		resp.Command == nil ||
+		!strings.EqualFold(strings.TrimSpace(resp.Command.Name), "usage") ||
+		resp.Command.Data == nil ||
+		len(resp.Command.Data.Groups) == 0 {
+		return nil, false
+	}
+	buckets := make([]orcaRateLimitBucket, 0, 4)
+	for _, group := range resp.Command.Data.Groups {
+		for _, item := range group.Buckets {
+			id := strings.TrimSpace(item.ID)
+			bucketGroup, windowFromID, found := strings.Cut(id, "-")
+			if !found || windowFromID == "" || (bucketGroup != AntigravityQuotaBucketGemini && bucketGroup != AntigravityQuotaBucket3P) {
+				return nil, false
+			}
+			window := strings.ToLower(strings.TrimSpace(item.Window))
+			if window != "" && window != strings.ToLower(windowFromID) {
+				return nil, false
+			}
+			if window == "" {
+				window = strings.ToLower(windowFromID)
+			}
+			windowMinutes := antigravityCLIWindowMinutes(window)
+			if windowMinutes == 0 {
+				windowMinutes = 1
+			}
+			if item.RemainingFraction == nil {
+				return nil, false
+			}
+			remaining := *item.RemainingFraction
+			if math.IsNaN(remaining) || math.IsInf(remaining, 0) || remaining < 0 || remaining > 1 {
+				return nil, false
+			}
+			var used float64
+			switch {
+			case remaining <= 0:
+				used = 100
+			case remaining >= 1:
+				used = 0
+			default:
+				used = (1 - remaining) * 100
+			}
+			var resetsAt *int64
+			if resetRaw := strings.TrimSpace(item.ResetTime); resetRaw != "" {
+				parsed, err := time.Parse(time.RFC3339Nano, resetRaw)
+				if err != nil {
+					return nil, false
+				}
+				ms := parsed.UTC().UnixMilli()
+				resetsAt = &ms
+			}
+			buckets = append(buckets, orcaRateLimitBucket{
+				ID:            id,
+				UsedPercent:   &used,
+				WindowMinutes: windowMinutes,
+				ResetsAt:      resetsAt,
+			})
+		}
+	}
+	if len(buckets) == 0 {
+		return nil, false
+	}
+	return &orcaRateLimitSnapshot{
+		Provider:  "antigravity",
+		Status:    "ok",
+		UpdatedAt: now.UTC().UnixMilli(),
+		Buckets:   buckets,
+	}, true
 }
 
 // A zero deadline with ok=true means every window explicitly has headroom.
@@ -139,34 +255,139 @@ func (t *QuotaCooldownTracker) BeginAntigravityQuotaRefresh() func(AntigravitySt
 	}
 }
 
-func (t *QuotaCooldownTracker) applyAntigravityQuota(read antigravityQuotaRead, snapshot AntigravityStatusSnapshot) {
+func (t *QuotaCooldownTracker) applyAntigravityQuota(read antigravityQuotaRead, snapshot AntigravityStatusSnapshot) bool {
 	now := t.currentTime()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	entry := t.entries[read.key]
 	if entry != read.entry || entry.version != read.version || t.generations["antigravity"] != read.generation ||
 		!entry.resetsAt.After(now) || snapshot.IdentityInconclusive {
-		return
+		return false
 	}
 	r := snapshot.quotaBySubject[entry.antigravitySubject]
 	if r == nil {
-		return
+		return false
 	}
 	at := time.UnixMilli(r.UpdatedAt)
 	if !at.After(entry.limitedAt) || !at.After(entry.verifiedAt) || at.After(now) || now.Sub(at) >= antigravityQuotaFreshness {
-		return
+		return false
 	}
 	reset, ok := r.quotaDeadline(entry.modelBucket, now)
 	if !ok {
-		return
+		return false
 	}
 	if reset.IsZero() {
 		delete(t.entries, read.key)
-		return
+		return true
 	}
 	entry.version++
 	entry.resetsAt, entry.parsedResetTime = reset, true
 	entry.verifiedAt, entry.probeBackoff, entry.probeAfter = at, 0, time.Time{}
+	return true
+}
+
+func (t *QuotaCooldownTracker) applyAntigravityLiveReading(read antigravityQuotaRead, reading *orcaRateLimitSnapshot) bool {
+	if reading == nil {
+		return false
+	}
+	now := t.currentTime()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry := t.entries[read.key]
+	if entry != read.entry || entry.version != read.version || t.generations["antigravity"] != read.generation ||
+		!entry.resetsAt.After(now) {
+		return false
+	}
+	reset, ok := reading.quotaDeadline(entry.modelBucket, now)
+	if !ok {
+		return false
+	}
+	if reset.IsZero() {
+		delete(t.entries, read.key)
+		slog.Info("runner.quota_cooldown.cleared_by_live_refresh",
+			"provider", "antigravity",
+			"model_bucket", entry.modelBucket,
+			"source", "agy_usage",
+		)
+		return true
+	}
+	entry.version++
+	entry.resetsAt, entry.parsedResetTime = reset, true
+	entry.verifiedAt, entry.probeBackoff, entry.probeAfter = now, 0, time.Time{}
+	return true
+}
+
+type antigravityCLIQuotaProbe struct {
+	executable         string
+	loginSource        ws.AntigravityCredentialStorageMode
+	verifyStillCurrent func() bool
+}
+
+func hasExplicitAntigravityAppDataOverride(env map[string]string) bool {
+	return strings.TrimSpace(ws.EnvLookup(env, "ANTIGRAVITY_APP_DATA_DIR")) != "" ||
+		strings.TrimSpace(ws.EnvLookup(env, "ANTIGRAVITY_HOME")) != ""
+}
+
+func buildAntigravityCLIUsageEnv(baseEnv map[string]string, loginSource ws.AntigravityCredentialStorageMode) map[string]string {
+	var env map[string]string
+	if len(baseEnv) > 0 {
+		env = maps.Clone(baseEnv)
+	} else {
+		raw := os.Environ()
+		env = make(map[string]string, len(raw)+1)
+		for _, entry := range raw {
+			if idx := strings.IndexByte(entry, '='); idx > 0 {
+				env[entry[:idx]] = entry[idx+1:]
+			}
+		}
+	}
+	removeAntigravityAPIKeys(env)
+	maps.DeleteFunc(env, func(name, _ string) bool {
+		return strings.EqualFold(name, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+	})
+	if loginSource == ws.AntigravityStorageFileStore {
+		env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+	}
+	return env
+}
+
+func buildAntigravityCLIQuotaProbe(e Executor, login OperationSpec, pinned pinnedOperationIdentity) *antigravityCLIQuotaProbe {
+	if airgap.Enabled() || e.AntigravityQuotaInspector == nil {
+		return nil
+	}
+	if pinned.fileWrapper || pinned.independentWrapper || pinned.hostStoreUnknown {
+		return nil
+	}
+	if login.AntigravityLoginSource != ws.AntigravityStorageKeychain &&
+		login.AntigravityLoginSource != ws.AntigravityStorageFileStore {
+		return nil
+	}
+	if login.AntigravityLoginSource == ws.AntigravityStorageKeychain && !pinned.hostKeychainActive {
+		return nil
+	}
+	if pinned.hasHostActiveIdentity && pinned.hostActiveIdentity.AccountKeyHash != pinned.accountKeyHash {
+		return nil
+	}
+	executable := strings.TrimSpace(login.ExecutablePath)
+	if executable == "" || ws.IsCustomAntigravityWrapperPath(executable, login.ExecutableOverride) {
+		return nil
+	}
+	// `agy usage --json` always resolves `$HOME/.gemini/antigravity-cli` or the
+	// host Keychain and ignores custom ANTIGRAVITY_APP_DATA_DIR / ANTIGRAVITY_HOME.
+	if hasExplicitAntigravityAppDataOverride(login.Environment) ||
+		hasExplicitAntigravityAppDataOverride(e.AntigravityQuotaInspector.effectiveEnv(nil)) {
+		return nil
+	}
+	credFingerprintFn := e.antigravityCredentialFingerprint()
+	expectedFingerprint := pinned.credFingerprint
+	loginEnv := login.Environment
+	return &antigravityCLIQuotaProbe{
+		executable:  executable,
+		loginSource: login.AntigravityLoginSource,
+		verifyStillCurrent: func() bool {
+			return strings.TrimSpace(credFingerprintFn(loginEnv)) == expectedFingerprint
+		},
+	}
 }
 
 func (e Executor) checkLoginQuota(ctx context.Context, login OperationSpec, pinned pinnedOperationIdentity) (string, QuotaCooldown, bool) {
@@ -176,35 +397,71 @@ func (e Executor) checkLoginQuota(ctx context.Context, login OperationSpec, pinn
 		active.ModelBucket == AntigravityQuotaBucketAll {
 		return key, active, cooling
 	}
-	if subject := pinned.quotaSubject(login); subject != "" {
-		t.verifyAntigravityQuota(ctx, key, subject, e.AntigravityQuotaInspector)
-		// Recheck both keys after the unlocked read, including a concurrent
-		// account-wide limit or a new write to the same bucket.
-		return activeQuotaCooldownForSpecWithIdentity(t, login, pinned.credFingerprint, pinned.accountKeyHash)
+	subject := pinned.quotaSubject(login)
+	allowSubjectlessKeychain := subject == "" &&
+		!pinned.fileWrapper &&
+		!pinned.independentWrapper &&
+		!pinned.hostStoreUnknown &&
+		!pinned.hasHostActiveIdentity &&
+		pinned.hostKeychainActive &&
+		login.AntigravityLoginSource == ws.AntigravityStorageKeychain
+	if subject == "" && !allowSubjectlessKeychain {
+		return key, active, cooling
 	}
-	return key, active, cooling
+	cliProbe := buildAntigravityCLIQuotaProbe(e, login, pinned)
+	if subject == "" && cliProbe == nil {
+		return key, active, cooling
+	}
+	t.verifyAntigravityQuotaWithCLI(ctx, key, subject, e.AntigravityQuotaInspector, cliProbe)
+	// Recheck both keys after the unlocked read, including a concurrent
+	// account-wide limit or a new write to the same bucket.
+	return activeQuotaCooldownForSpecWithIdentity(t, login, pinned.credFingerprint, pinned.accountKeyHash)
 }
 
 func (t *QuotaCooldownTracker) verifyAntigravityQuota(ctx context.Context, key, subject string, inspector *AntigravityAccountInspector) {
+	t.verifyAntigravityQuotaWithCLI(ctx, key, subject, inspector, nil)
+}
+
+func (t *QuotaCooldownTracker) verifyAntigravityQuotaWithCLI(
+	ctx context.Context,
+	key, subject string,
+	inspector *AntigravityAccountInspector,
+	cliProbe *antigravityCLIQuotaProbe,
+) {
 	now := t.currentTime()
 	t.mu.Lock()
 	entry := t.entries[key]
 	if entry == nil || entry.antigravitySubject != subject || !entry.resetsAt.After(now) ||
-		entry.verifiedAt.After(entry.limitedAt) && now.Sub(entry.verifiedAt) < antigravityQuotaFreshness {
+		!entry.verifiedAt.IsZero() && !entry.verifiedAt.Before(entry.limitedAt) && now.Sub(entry.verifiedAt) < antigravityQuotaFreshness {
 		t.mu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, antigravityQuotaTimeout)
-	defer cancel()
+	waitTimeout := antigravityQuotaTimeout
+	if cliProbe != nil {
+		waitTimeout = antigravityQuotaTimeout + antigravityCLIQuotaTimeout
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
+	defer cancelWait()
 	if done := entry.probeDone; done != nil {
 		t.mu.Unlock()
 		select {
 		case <-done:
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 		}
 		return
 	}
 	if now.Before(entry.probeAfter) || ctx.Err() != nil {
+		t.mu.Unlock()
+		return
+	}
+	cooldownAge := now.Sub(entry.limitedAt)
+	if subject == "" && cooldownAge < antigravityCLIMinCooldownAge {
+		// Defer the initial live CLI probe past the burst-429 floor without
+		// escalating backoff so the first retry after 15s checks immediately.
+		earliest := entry.limitedAt.Add(antigravityCLIMinCooldownAge)
+		if entry.probeAfter.IsZero() || earliest.Before(entry.probeAfter) {
+			entry.probeAfter = earliest
+		}
 		t.mu.Unlock()
 		return
 	}
@@ -214,13 +471,56 @@ func (t *QuotaCooldownTracker) verifyAntigravityQuota(ctx context.Context, key, 
 	entry.probeAfter = now.Add(entry.probeBackoff)
 	t.mu.Unlock()
 
-	// Use the daemon's trusted inspector environment, never a Run's PATH.
-	snapshot, err := inspector.inspect(ctx, nil, true)
-	if err == nil && ctx.Err() == nil {
-		t.applyAntigravityQuota(read, snapshot)
+	defer func() {
+		t.mu.Lock()
+		close(entry.probeDone)
+		entry.probeDone = nil
+		t.mu.Unlock()
+	}()
+
+	applied := false
+	if subject != "" && inspector != nil {
+		// Use the daemon's trusted inspector environment, never a Run's PATH.
+		orcaCtx, cancelOrca := context.WithTimeout(ctx, antigravityQuotaTimeout)
+		snapshot, err := inspector.inspect(orcaCtx, nil, true)
+		cancelOrca()
+		if err == nil && ctx.Err() == nil {
+			applied = t.applyAntigravityQuota(read, snapshot)
+		}
 	}
-	t.mu.Lock()
-	close(entry.probeDone)
-	entry.probeDone = nil
-	t.mu.Unlock()
+	if applied || cliProbe == nil || inspector == nil || ctx.Err() != nil || airgap.Enabled() {
+		return
+	}
+	if cooldownAge < antigravityCLIMinCooldownAge {
+		// Orca did not have a post-429 reading yet; schedule the first live CLI
+		// refresh right at the 15s floor instead of waiting a longer backoff.
+		t.mu.Lock()
+		if cur := t.entries[key]; cur == entry {
+			earliest := cur.limitedAt.Add(antigravityCLIMinCooldownAge)
+			if earliest.Before(cur.probeAfter) {
+				cur.probeAfter = earliest
+			}
+			cur.probeBackoff = 0
+		}
+		t.mu.Unlock()
+		return
+	}
+	if cliProbe.verifyStillCurrent != nil && !cliProbe.verifyStillCurrent() {
+		return
+	}
+	probeEnv := buildAntigravityCLIUsageEnv(inspector.effectiveEnv(nil), cliProbe.loginSource)
+	cliCtx, cancelCLI := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)
+	raw, err := inspector.runCLIQuota(cliCtx, cliProbe.executable, probeEnv)
+	cancelCLI()
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	if cliProbe.verifyStillCurrent != nil && !cliProbe.verifyStillCurrent() {
+		return
+	}
+	reading, ok := parseAntigravityCLIUsage(raw, t.currentTime())
+	if !ok {
+		return
+	}
+	t.applyAntigravityLiveReading(read, reading)
 }

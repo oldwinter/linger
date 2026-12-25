@@ -185,6 +185,9 @@ type Options struct {
 	// AntigravityEnv resolves the live host environment for read-only
 	// Antigravity status inspection.
 	AntigravityEnv func() map[string]string
+	// AntigravityCLIExecutable resolves the discovered official `agy` binary
+	// for proactive live quota refreshes when Orca's cached snapshot is stale.
+	AntigravityCLIExecutable func(ctx context.Context, env map[string]string) string
 	// OnAntigravityRefreshRequested notifies the runtime monitor to immediately
 	// re-probe Antigravity when an on-demand inspection observes a newer account
 	// or recovered state.
@@ -759,6 +762,7 @@ func New(options Options) (*Daemon, error) {
 	if antigravityInspector == nil {
 		antigravityInspector = provider.NewAntigravityAccountInspector(provider.AntigravityAccountInspectorOptions{
 			Environment: options.AntigravityEnv,
+			ResolveCLI:  options.AntigravityCLIExecutable,
 		})
 	}
 	executor.AntigravityQuotaInspector = antigravityInspector

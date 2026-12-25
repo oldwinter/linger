@@ -230,8 +230,10 @@ func (t *QuotaCooldownTracker) recordEntryLocked(key string, event QuotaLimitEve
 			ParsedResetTime:      entry.parsedResetTime,
 		}
 	}
-	// Every accepted 429 fences pending reads, even if the deadline stays put.
+	// Every accepted 429 fences pending reads and invalidates prior quota
+	// verification, even if the deadline stays put.
 	existing.version++
+	existing.verifiedAt = time.Time{}
 	if now.After(existing.limitedAt) {
 		existing.limitedAt = now
 	}
