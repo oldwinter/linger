@@ -330,7 +330,66 @@ func (m *Manager) ListOpenKitchenProfileSitesForEnv(ctx context.Context, rawEnvI
 // ClearOpenKitchenSiteSession signs out of one site inside LingerX's default
 // isolated local browser profile without affecting other saved sites.
 func (m *Manager) ClearOpenKitchenSiteSession(ctx context.Context, rawDomain string) error {
-	return m.ClearOpenKitchenSiteSessionForEnv(ctx, DefaultBrowserEnvironmentID, rawDomain)
+	if m == nil {
+		return nil
+	}
+	domain, err := normalizeManageableSiteDomain(rawDomain)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	running := make([]*nativeBrowser, 0, len(m.browsers))
+	runningProfiles := map[string]bool{}
+	for _, b := range m.browsers {
+		if b == nil || b.effectiveEnvID() != DefaultBrowserEnvironmentID {
+			continue
+		}
+		select {
+		case <-b.done:
+			continue
+		default:
+			running = append(running, b)
+			if b.profile != "" {
+				runningProfiles[filepath.Clean(b.profile)] = true
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	var errs []error
+	for _, b := range running {
+		if b.endpoint != "" {
+			extraOrigins := discoverProfileOriginsForDomain(b.profile, domain)
+			if cErr := clearOpenKitchenSiteViaCDP(ctx, b.endpoint, domain, extraOrigins...); cErr != nil {
+				errs = append(errs, cErr)
+			}
+		}
+	}
+	for _, profileDir := range m.offlineProfileDirs(runningProfiles) {
+		if cErr := clearOfflineProfileSiteStorage(ctx, profileDir, domain); cErr != nil {
+			errs = append(errs, cErr)
+			continue
+		}
+		for _, candidate := range profileCookieDBPaths(profileDir) {
+			if cErr := deleteDomainFromSQLiteCookies(ctx, candidate, domain); cErr != nil {
+				errs = append(errs, cErr)
+			}
+		}
+	}
+	if jarErr := m.deleteImportedCookiesDomain(DefaultBrowserEnvironmentID, domain); jarErr != nil {
+		errs = append(errs, jarErr)
+	}
+
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	m.openKitchenSitesMu.Lock()
+	sites := m.loadPersistedSitesForEnvLocked(DefaultBrowserEnvironmentID)
+	delete(sites, domain)
+	saveErr := m.savePersistedSitesForEnvLocked(DefaultBrowserEnvironmentID, sites)
+	m.openKitchenSitesMu.Unlock()
+	return saveErr
 }
 
 // ClearOpenKitchenSiteSessionForEnv signs out of one site strictly inside the
@@ -343,6 +402,9 @@ func (m *Manager) ClearOpenKitchenSiteSessionForEnv(ctx context.Context, rawEnvI
 	env, err := m.ResolveBrowserEnvironment(rawEnvID)
 	if err != nil {
 		return err
+	}
+	if env.ID == DefaultBrowserEnvironmentID {
+		return m.ClearOpenKitchenSiteSession(ctx, rawDomain)
 	}
 	domain, err := normalizeManageableSiteDomain(rawDomain)
 	if err != nil {
@@ -557,6 +619,10 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessionsForEnv(ctx context.Context, 
 	}
 	m.openKitchenSitesMu.Unlock()
 	return errors.Join(errs...)
+}
+
+func (m *Manager) offlineProfileDirs(runningProfiles map[string]bool) []string {
+	return m.offlineProfileDirsForEnv(DefaultBrowserEnvironmentID, runningProfiles)
 }
 
 func (m *Manager) offlineProfileDirsForEnv(envID string, runningProfiles map[string]bool) []string {
