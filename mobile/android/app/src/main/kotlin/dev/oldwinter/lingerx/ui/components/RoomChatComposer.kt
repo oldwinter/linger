@@ -297,11 +297,11 @@ fun DesktopMinimalComposer(
                 }
             } else if (onStop != null) {
                 ComposerCircleButton(
-                    R.drawable.ic_town_stop,
-                    stringResource(R.string.bot_stop),
-                    colors.ink,
-                    colors.canvasChat,
-                    onStop,
+                    iconRes = R.drawable.ic_town_stop,
+                    contentDescription = stringResource(R.string.bot_stop),
+                    containerColor = colors.ink,
+                    tint = colors.canvasChat,
+                    onClick = onStop,
                 )
             }
             Box(

@@ -4,6 +4,7 @@ import dev.oldwinter.lingerx.ui.components.LocalReviewEdits
 import androidx.compose.runtime.key
 import dev.oldwinter.lingerx.ui.screens.ChatRoutineEditor
 import dev.oldwinter.lingerx.core.canStartRoutine
+import dev.oldwinter.lingerx.core.canViewRoomStopControl
 import dev.oldwinter.lingerx.core.source
 import android.Manifest
 import android.content.ContextWrapper
