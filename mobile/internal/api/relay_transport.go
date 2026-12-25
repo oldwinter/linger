@@ -17,8 +17,10 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 	pubRaw := strings.TrimSpace(cfg.HostPublicKey)
 	allRelays := mergeRelayURLs(cfg.RelayURL, cfg.RelayURLs)
 	lanNoise, tsNoise := splitNoiseDirectURLs(cfg.LANNoiseURLs)
+	vpnNoise, tsFromVPN := splitNoiseDirectURLs(cfg.VPNNoiseURLs)
+	tsNoise = append(tsNoise, tsFromVPN...)
 
-	if pubRaw == "" || len(cfg.PhonePrivateKey) == 0 || (len(allRelays) == 0 && len(lanNoise) == 0 && len(tsNoise) == 0) {
+	if pubRaw == "" || len(cfg.PhonePrivateKey) == 0 || (len(allRelays) == 0 && len(lanNoise) == 0 && len(tsNoise) == 0 && len(vpnNoise) == 0) {
 		return nil, "", nil
 	}
 	hostPub, err := relaytransport.ParseKey(pubRaw)
@@ -34,6 +36,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		PhoneKey:              phoneKey,
 		LANEndpoints:          lanNoise,
 		TailscaleEndpoints:    tsNoise,
+		VPNEndpoints:          vpnNoise,
 		RelayEndpoints:        allRelays,
 		ManualRelayURL:        cfg.RelayURL,
 		RelaySPKIPins:         cfg.RelaySPKIPins,
@@ -94,6 +97,8 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		primaryRelay = lanNoise[0]
 	} else if len(tsNoise) > 0 {
 		primaryRelay = tsNoise[0]
+	} else if len(vpnNoise) > 0 {
+		primaryRelay = vpnNoise[0]
 	}
 	return tr, primaryRelay, nil
 }

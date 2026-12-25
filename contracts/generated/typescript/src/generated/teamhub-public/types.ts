@@ -310,8 +310,8 @@ export interface paths {
     options?: never;
     head?: never;
     /**
-     * Turn all outbound Relay links on or off without mutating per-node flags.
-     * @description Pauses or resumes this computer's outbound Relay links atomically while preserving per-node enabled choices; if every listed node was previously disabled when turning Relay on, re-enables official nodes. Answers 503 MOBILE_UNAVAILABLE without a secret seed.
+     * Update deployment-wide outbound Relay switch or host manual virtual LAN addresses.
+     * @description Pauses or resumes this computer's outbound Relay links atomically while preserving per-node enabled choices, and/or updates host-configured manual virtual LAN addresses merged ahead of auto-discovered virtual LAN candidates. Answers 403 RELAY_PRIVATE_FROM_PHONE when a Paired Phone or remote client tries to change manual virtual LAN addresses, and 503 MOBILE_UNAVAILABLE without a secret seed.
      */
     patch: operations["updateMobileRelays"];
     trace?: never;
@@ -12613,6 +12613,8 @@ export interface components {
       relays?: components["schemas"]["MobileRelayEndpoint"][];
       /** @description ws origins the computer answers on in the local network now. */
       lan_urls: string[];
+      /** @description ws origins the computer answers on over discovered or configured virtual LAN networks (EasyTier, ZeroTier, WireGuard, NetBird, Nebula). */
+      vpn_urls?: string[];
     };
     /** @enum {string} */
     PhonePlatform: "ios" | "android";
@@ -12740,11 +12742,20 @@ export interface components {
       lan_addresses?: string[];
       /** @description Shared overlay IPv4 addresses (RFC 6598, 100.64.0.0/10, such as Tailscale) where this computer accepts direct phone connections now. */
       tailscale_addresses?: string[];
+      /** @description Virtual LAN addresses (EasyTier, ZeroTier, WireGuard, NetBird, Nebula, plus host-configured manual virtual LAN addresses) where this computer accepts direct Noise_XK phone connections now. */
+      vpn_addresses?: string[];
+      /** @description Host-configured manual virtual LAN IPv4 addresses or hostnames merged ahead of auto-discovered virtual LAN candidates. */
+      manual_virtual_net_hosts?: string[];
     };
     CreateMobileRelayNodeRequest: {
       /** @description ws or wss origin of a Relay node, such as ws://203.0.113.7:7787. Plain ws is allowed: the session through it is end-to-end encrypted. */
       url: string;
       label?: string;
+    };
+    UpdateMobileRelaysRequest: {
+      enabled?: boolean;
+      /** @description Host-configured manual virtual LAN addresses (EasyTier, ZeroTier, WireGuard, etc.) merged ahead of auto-discovered virtual LAN candidates. Editable on the host computer only; remote phones receive 403 RELAY_PRIVATE_FROM_PHONE. */
+      manual_virtual_net_hosts?: string[];
     };
     UpdateMobileRelayNodeRequest: {
       enabled: boolean;
@@ -28948,6 +28959,8 @@ export interface components {
       connected: boolean;
       lan_addresses: string[];
       tailscale_addresses: string[];
+      vpn_addresses?: string[];
+      manual_virtual_net_hosts?: string[];
     };
     CompanionGardenDeployment: {
       slug: string;
@@ -31053,7 +31066,7 @@ export interface operations {
     };
     requestBody: {
       content: {
-        "application/json": components["schemas"]["UpdateMobileRelayNodeRequest"];
+        "application/json": components["schemas"]["UpdateMobileRelaysRequest"];
       };
     };
     responses: {
@@ -31068,6 +31081,7 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       /** @description The Mobile Gateway is not configured on this deployment. */
       503: {
         headers: {

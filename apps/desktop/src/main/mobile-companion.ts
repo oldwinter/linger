@@ -1,3 +1,4 @@
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -38,6 +39,7 @@ import {
 import { MdnsResponder } from "./companion/mdns.js";
 import {
   discoverAddresses,
+  mergeManualVirtualNetHosts,
   normalizeCustomHost,
   type DiscoveredAddresses,
 } from "./companion/network.js";
@@ -528,6 +530,7 @@ export class MobileCompanionModule implements Module {
       addresses: {
         lan: addresses.lan,
         tailscale: addresses.tailscale,
+        vpn: addresses.vpn ?? [],
       },
       reachableUrls,
       ...(listenPort !== undefined ? { listenPort } : {}),
@@ -774,13 +777,19 @@ export class MobileCompanionModule implements Module {
     }
 
     if (cfg.tls) {
+      const manualHosts =
+        this.#ctx?.config.get().companion?.manualVirtualNetHosts ?? [];
+      const extraIpAddresses = manualHosts.filter((host) => net.isIP(host) > 0);
+      const extraDnsNames = [
+        ...this.#tailscaleDnsNames,
+        ...manualHosts.filter((host) => net.isIP(host) === 0),
+      ];
       try {
         this.#tlsMaterial = ensureTlsMaterial(this.#companionDir, {
           hostname: os.hostname(),
           ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
-          ...(this.#tailscaleDnsNames.length > 0
-            ? { extraDnsNames: this.#tailscaleDnsNames }
-            : {}),
+          ...(extraDnsNames.length > 0 ? { extraDnsNames } : {}),
+          ...(extraIpAddresses.length > 0 ? { extraIpAddresses } : {}),
         });
       } catch (error) {
         this.#lastError =
@@ -924,16 +933,45 @@ export class MobileCompanionModule implements Module {
   }
 
   #discoverAddresses(): DiscoveredAddresses {
-    return this.#options.discoverAddresses
+    const base = this.#options.discoverAddresses
       ? this.#options.discoverAddresses()
       : discoverAddresses();
+    const manualHosts =
+      this.#ctx?.config.get().companion?.manualVirtualNetHosts ?? [];
+    if (manualHosts.length === 0) {
+      return {
+        ...base,
+        vpn: base.vpn ?? [],
+      };
+    }
+    const merged = mergeManualVirtualNetHosts(
+      {
+        lan: base.lan,
+        tailscale: base.tailscale,
+        vpn: base.vpn ?? [],
+      },
+      manualHosts,
+    );
+    return {
+      lan: merged.lan,
+      tailscale: merged.tailscale,
+      vpn: merged.vpn,
+      allIps: Array.from(
+        new Set([...base.allIps, ...merged.tailscale, ...merged.vpn]),
+      ),
+    };
   }
 
   #reachableHost(
     cfg: MobileCompanionConfigState,
     addresses: DiscoveredAddresses,
   ): string | undefined {
-    return cfg.customHost ?? addresses.lan[0] ?? addresses.tailscale[0];
+    return (
+      cfg.customHost ??
+      addresses.lan[0] ??
+      addresses.tailscale[0] ??
+      addresses.vpn?.[0]
+    );
   }
 
   #reachableUrls(
@@ -947,6 +985,7 @@ export class MobileCompanionModule implements Module {
       ...(cfg.customHost ? [cfg.customHost] : []),
       ...addresses.lan,
       ...addresses.tailscale,
+      ...(addresses.vpn ?? []),
     ];
     const seen = new Set<string>();
     const urls: string[] = [];

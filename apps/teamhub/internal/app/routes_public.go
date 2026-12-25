@@ -36,7 +36,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/me/phone/push-preferences", nil, session, a.putPhonePushPreferences),
 		route(http.MethodGet, "/v0/mobile/relays", nil, session, a.listMobileRelayNodes),
 		route(http.MethodPost, "/v0/mobile/relays", nil, session, a.createMobileRelayNode),
-		route(http.MethodPatch, "/v0/mobile/relays", nil, session, a.updateMobileRelays),
+		route(http.MethodPatch, "/v0/mobile/relays", nil, a.requireSessionOrLocalControl(), a.updateMobileRelays),
 		route(http.MethodPatch, "/v0/mobile/relays/:relayId", nil, session, a.updateMobileRelayNode),
 		route(http.MethodDelete, "/v0/mobile/relays/:relayId", nil, session, a.removeMobileRelayNode),
 		route(http.MethodPost, "/v0/auth/logout", nil, a.logout),

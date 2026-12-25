@@ -7,6 +7,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { StatusDot } from "@/features/local-computer/computer-row";
+import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -19,6 +20,7 @@ import {
 } from "./phone-queries";
 import { phonesMessages as m } from "./phones-settings.messages";
 import { SettingsSection, settingsCardClassName } from "./settings-ui";
+import { VirtualLanManualHostsField } from "./virtual-lan-manual-hosts-field";
 
 /**
  * Away-from-Wi-Fi routes (Relay and Tailscale) shown as peer single-layer rows.
@@ -79,6 +81,22 @@ export function AwayFromWifiSection() {
   const switchDisabled = unavailable || toggle.isPending;
   const hasTailscaleField = nodes.data?.tailscale_addresses !== undefined;
   const tailscaleReady = (nodes.data?.tailscale_addresses?.length ?? 0) > 0;
+  const hasVirtualLanField =
+    nodes.data?.vpn_addresses !== undefined ||
+    nodes.data?.manual_virtual_net_hosts !== undefined;
+  const vpnAddresses = Array.isArray(nodes.data?.vpn_addresses)
+    ? nodes.data.vpn_addresses.filter(
+        (addr): addr is string => typeof addr === "string",
+      )
+    : [];
+  const manualVirtualNetHosts = Array.isArray(
+    nodes.data?.manual_virtual_net_hosts,
+  )
+    ? nodes.data.manual_virtual_net_hosts.filter(
+        (host): host is string => typeof host === "string",
+      )
+    : [];
+  const virtualLanReady = vpnAddresses.length > 0;
 
   return (
     <SettingsSection title={t(m.awayFromWifiTitle)}>
@@ -101,7 +119,9 @@ export function AwayFromWifiSection() {
               <label
                 className={cn(
                   "flex min-h-14 w-full items-center gap-4 px-4 py-3 transition-colors duration-150 motion-reduce:transition-none",
-                  hasTailscaleField ? "rounded-t-2xl" : "rounded-2xl",
+                  hasTailscaleField || hasVirtualLanField
+                    ? "rounded-t-2xl"
+                    : "rounded-2xl",
                   switchDisabled
                     ? "cursor-default"
                     : "cursor-pointer hover:bg-muted/45",
@@ -173,6 +193,37 @@ export function AwayFromWifiSection() {
                     <li>{t(m.tailscaleStep3)}</li>
                   </ol>
                 ) : null}
+              </li>
+            ) : null}
+
+            {hasVirtualLanField ? (
+              <li
+                className="flex flex-col gap-3 px-4 py-3"
+                data-testid="phones-virtual-lan-row"
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-foreground">
+                    {t(vl.virtualLanTitle)}
+                  </p>
+                  <p className="mt-0.5 flex items-start gap-1.5 text-xs text-muted-foreground">
+                    <span className="mt-[5px] inline-flex shrink-0">
+                      <StatusDot
+                        tone={virtualLanReady ? "success" : "neutral"}
+                      />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      {virtualLanReady
+                        ? t(vl.virtualLanDetected)
+                        : t(vl.virtualLanNotDetected)}
+                    </span>
+                  </p>
+                </div>
+                <VirtualLanManualHostsField
+                  detectedVpnAddresses={vpnAddresses}
+                  idPrefix="phones-settings"
+                  savedManualHosts={manualVirtualNetHosts}
+                  testIdPrefix="phones-virtual-lan"
+                />
               </li>
             ) : null}
           </ul>

@@ -53,6 +53,7 @@ export interface ParsedPairUri {
   expiresAt?: string;
   lan: string[];
   tailscale: string[];
+  vpn: string[];
   relays: PairRelayEndpoint[];
 }
 
@@ -72,6 +73,7 @@ interface RawPairPayload {
   relay?: unknown;
   relays?: unknown;
   lan?: unknown;
+  vpn?: unknown;
 }
 
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._~-]+$/u;
@@ -263,6 +265,7 @@ export function parsePairUri(rawInput: string): ParsedPairUri {
 
   const lan: string[] = [];
   const tailscale: string[] = [];
+  const vpn: string[] = [];
   const seenDirect = new Set<string>();
   if (Array.isArray(payload.lan)) {
     for (const entry of payload.lan) {
@@ -274,6 +277,19 @@ export function parsePairUri(rawInput: string): ParsedPairUri {
         tailscale.push(cleanUrl);
       } else {
         lan.push(cleanUrl);
+      }
+    }
+  }
+  if (Array.isArray(payload.vpn)) {
+    for (const entry of payload.vpn) {
+      if (typeof entry !== "string" || !entry.trim()) continue;
+      const cleanUrl = validateEndpointUrl(entry);
+      if (seenDirect.has(cleanUrl)) continue;
+      seenDirect.add(cleanUrl);
+      if (isTailscaleHostUrl(cleanUrl)) {
+        tailscale.push(cleanUrl);
+      } else {
+        vpn.push(cleanUrl);
       }
     }
   }
@@ -324,10 +340,15 @@ export function parsePairUri(rawInput: string): ParsedPairUri {
     addRelay(payload.relay, "default", "Relay");
   }
 
-  if (relays.length === 0 && lan.length === 0 && tailscale.length === 0) {
+  if (
+    relays.length === 0 &&
+    lan.length === 0 &&
+    tailscale.length === 0 &&
+    vpn.length === 0
+  ) {
     throw new PairUriError(
       "NO_ENDPOINTS",
-      "Pairing URI contains no relay or LAN endpoints",
+      "Pairing URI contains no relay, LAN, or virtual LAN endpoints",
     );
   }
 
@@ -341,6 +362,7 @@ export function parsePairUri(rawInput: string): ParsedPairUri {
     ...(expiresAt ? { expiresAt } : {}),
     lan,
     tailscale,
+    vpn,
     relays,
   };
 }
@@ -352,6 +374,7 @@ export function formatPairUri(
     invite: string;
     expiresAt?: string;
     lan?: readonly string[];
+    vpn?: readonly string[];
     relays?: readonly PairRelayEndpoint[];
   },
   scheme:
@@ -368,7 +391,8 @@ export function formatPairUri(
       : {}),
   }));
   const lan = (input.lan ?? []).map((url) => validateEndpointUrl(url));
-  if (relays.length === 0 && lan.length === 0) {
+  const vpn = (input.vpn ?? []).map((url) => validateEndpointUrl(url));
+  if (relays.length === 0 && lan.length === 0 && vpn.length === 0) {
     throw new PairUriError(
       "NO_ENDPOINTS",
       "Pairing payload requires at least one endpoint",
@@ -383,6 +407,7 @@ export function formatPairUri(
     ...(relays[0] ? { relay: relays[0].url } : {}),
     relays,
     lan,
+    ...(vpn.length > 0 ? { vpn } : {}),
   };
   const encoded = encodeBase64Url(textEncoder.encode(JSON.stringify(payload)));
   return `${scheme}://${PAIRING_HOST}?d=${encoded}`;

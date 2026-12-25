@@ -15,6 +15,7 @@ import {
   CompanionVaultKeyStore,
   createConfigAirGapAdapter,
   createElectronCompanionVaultKeyStore,
+  syncManualVirtualNetHostsToTeamHub,
   type SafeStorageBackend,
 } from "./companion-vault-keys.js";
 import { ConfigStore, isValidCompanionEndpointUrl } from "./config.js";
@@ -1323,5 +1324,196 @@ describe("DesktopIpcModule companion IPC handlers", () => {
     } finally {
       await host.stop("quit");
     }
+  });
+
+  it("persists companion.manualVirtualNetHosts via IPC, rejects invalid entries, and syncs to TeamHub", async () => {
+    const tmpDir = await makeTempDir();
+    const configPath = path.join(tmpDir, "config.json");
+    const config = new ConfigStore(configPath);
+    const SERVER = "http://127.0.0.1:8080";
+    config.update({ serverUrl: SERVER });
+    const keyStore = new CompanionVaultKeyStore({
+      storageDir: path.join(tmpDir, "vault"),
+      downloadsDir: path.join(tmpDir, "downloads"),
+      safeStorage: createMockAesSafeStorage(),
+    });
+    const syncedSnapshots: (readonly string[])[] = [];
+
+    ipcHandlers.clear();
+    const mainFrame = { origin: SERVER };
+    const contents = {
+      mainFrame,
+      getURL: () => SERVER,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    };
+    const validEvent = { sender: contents, senderFrame: mainFrame };
+
+    const powerGuard = {
+      ...stubModule("PowerGuard"),
+      active: () => false,
+      alwaysOn: () => false,
+      setAlwaysOn: vi.fn(),
+    };
+    const computerDaemon = {
+      ...stubModule("ComputerDaemon"),
+      connection: () => "connected",
+      state: () => "ready",
+      running: () => 0,
+      networkActivity: { read: vi.fn(async () => null) },
+    };
+    const workspaceGrants = {
+      ...stubModule("WorkspaceGrants"),
+      list: () => [],
+      pick: async () => null,
+      revoke: vi.fn(),
+    };
+    const updater = {
+      ...stubModule("Updater"),
+      state: () => ({ kind: "idle" }),
+    };
+    const windowManager = {
+      ...stubModule("WindowManager"),
+      webContents: () => contents,
+      window: () => undefined,
+      show: vi.fn(),
+    };
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        stubModule("Enrollment"),
+        powerGuard,
+        computerDaemon,
+        stubModule("Diagnostics"),
+        workspaceGrants,
+        updater,
+        new LanguageModule({ systemLanguages: () => ["en"] }),
+        windowManager,
+        new DesktopIpcModule({
+          defaultDisplayName: "test-host",
+          companionVaultKeys: keyStore,
+          syncManualVirtualNetHosts: (hosts) => {
+            syncedSnapshots.push([...hosts]);
+          },
+        }),
+      ],
+      {
+        config,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        bus: new EventBus(),
+      },
+    );
+
+    await host.start();
+    try {
+      const invoke = async <T>(
+        channel: string,
+        ...args: unknown[]
+      ): Promise<T> =>
+        (await ipcHandlers.get(channel)!(validEvent, ...args)) as T;
+
+      const updated = await invoke<{ manualVirtualNetHosts?: string[] }>(
+        IPC.companionUpdateSettings,
+        {
+          manualVirtualNetHosts:
+            "10.126.126.2\uff0c10.200.0.5, studio.easytier.local",
+        },
+      );
+      expect(updated.manualVirtualNetHosts).toEqual([
+        "10.126.126.2",
+        "10.200.0.5",
+        "studio.easytier.local",
+      ]);
+      expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+        "10.126.126.2",
+        "10.200.0.5",
+        "studio.easytier.local",
+      ]);
+      expect(syncedSnapshots).toEqual([
+        ["10.126.126.2", "10.200.0.5", "studio.easytier.local"],
+      ]);
+
+      await expect(
+        invoke(IPC.companionUpdateSettings, {
+          manualVirtualNetHosts: ["10.126.126.2:39081"],
+        }),
+      ).rejects.toThrow(/Invalid virtual LAN host/i);
+
+      await expect(
+        invoke(IPC.companionUpdateSettings, {
+          manualVirtualNetHosts: [
+            "10.1.0.1",
+            "10.1.0.2",
+            "10.1.0.3",
+            "10.1.0.4",
+            "10.1.0.5",
+            "10.1.0.6",
+            "10.1.0.7",
+            "10.1.0.8",
+            "10.1.0.9",
+          ],
+        }),
+      ).rejects.toThrow(/At most 8/i);
+
+      const cleared = await invoke<{ manualVirtualNetHosts?: string[] }>(
+        IPC.companionUpdateSettings,
+        { manualVirtualNetHosts: null },
+      );
+      expect(cleared.manualVirtualNetHosts).toEqual([]);
+      expect(syncedSnapshots[syncedSnapshots.length - 1]).toEqual([]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("syncManualVirtualNetHostsToTeamHub sends loopback PATCH with bearer auth and refuses non-loopback targets", async () => {
+    const requests: Array<{
+      url: string;
+      method?: string;
+      auth?: string;
+      body?: string;
+    }> = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      requests.push({
+        url,
+        method: init?.method,
+        auth: headers.get("authorization") ?? undefined,
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      return new Response("{}", { status: 200 });
+    };
+
+    const loopbackRes = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "http://127.0.0.1:8080",
+      hosts: ["10.126.126.2"],
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(loopbackRes).toEqual({ ok: true, status: 200 });
+    expect(requests).toEqual([
+      {
+        url: "http://127.0.0.1:8080/v0/mobile/relays",
+        method: "PATCH",
+        auth: "Bearer local-secret-token",
+        body: JSON.stringify({ manual_virtual_net_hosts: ["10.126.126.2"] }),
+      },
+    ]);
+
+    const remoteRes = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "https://remote.example.com",
+      hosts: ["10.126.126.2"],
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(remoteRes).toEqual({ ok: false });
+    expect(requests).toHaveLength(1);
   });
 });

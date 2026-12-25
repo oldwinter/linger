@@ -277,13 +277,14 @@ describe("CompanionSettingsPage", () => {
       }),
     ).toBeVisible();
 
-    // 3-tier transparent routing topology: LAN -> Tailscale -> E2EE Relay
+    // 4-tier transparent routing topology: LAN -> Tailscale -> Virtual LAN -> E2EE Relay
     const topology = screen.getByTestId("companion-routing-topology");
     expect(within(topology).getByText("1. LAN Direct")).toBeVisible();
     expect(within(topology).getByText("192.168.1.24:9090")).toBeVisible();
-    expect(within(topology).getByText("2. Tailscale Mesh")).toBeVisible();
+    expect(within(topology).getByText("2. Tailscale Direct")).toBeVisible();
     expect(within(topology).getByText("100.88.12.34:9090")).toBeVisible();
-    expect(within(topology).getByText("3. E2EE Relay")).toBeVisible();
+    expect(within(topology).getByText("3. Virtual LAN Direct")).toBeVisible();
+    expect(within(topology).getByText("4. E2EE Relay")).toBeVisible();
 
     // Permanent free commitment copy
     expect(

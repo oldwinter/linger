@@ -1292,11 +1292,13 @@ export interface DesktopCompanionSettings {
   readonly vaultId?: string;
   readonly updatedAt?: string;
   readonly degradedReason?: string;
+  readonly manualVirtualNetHosts?: readonly string[];
 }
 
 export interface DesktopCompanionSettingsPatch {
   readonly companionEndpoint?: string | null;
   readonly companionAutoSync?: boolean;
+  readonly manualVirtualNetHosts?: readonly string[] | string | null;
 }
 
 export interface DesktopCompanionApi {

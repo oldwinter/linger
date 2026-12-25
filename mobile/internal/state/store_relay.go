@@ -123,6 +123,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		RelaySPKIPins:         payload.RelaySPKIPins(),
 		RelayStaticPublicKeys: payload.RelayStaticPublicKeys(),
 		LANNoiseURLs:          payload.LAN,
+		VPNNoiseURLs:          payload.VPN,
 		HostPublicKey:         payload.HostKey,
 		RelayHostID:           hostID,
 		PreferredRoute:        config.RoutePreferenceAuto,
@@ -193,6 +194,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		RelaySPKIPins:         profile.RelaySPKIPins,
 		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
 		LANNoiseURLs:          profile.LANNoiseURLs,
+		VPNNoiseURLs:          profile.VPNNoiseURLs,
 		HostPublicKey:         profile.HostPublicKey,
 		PhonePrivateKey:       phoneKey.Private,
 		PreferredRoute:        profile.PreferredRoute,
@@ -244,6 +246,9 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	}
 	if len(welcome.LAN) > 0 {
 		profile.LANNoiseURLs = append([]string(nil), welcome.LAN...)
+	}
+	if len(welcome.VPN) > 0 {
+		profile.VPNNoiseURLs = append([]string(nil), welcome.VPN...)
 	}
 	profile.SetAdvertisedRelays(welcome.RelayURLs())
 	if nodes := relaytransport.AdvertisedRelays(welcome.Relays, welcome.Relay); len(nodes) > 0 {
@@ -726,6 +731,9 @@ func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time
 		return
 	}
 	updated, _ := s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, w.RelayURLs(), w.PhoneID, "")
+	if len(w.VPN) > 0 {
+		_, _ = s.cfg.UpdateHostVPNNoiseURLs(hostID, w.VPN)
+	}
 	if len(relayPins) > 0 {
 		_, _ = s.cfg.UpdateHostRelaySPKIPins(hostID, relayPins)
 	}
@@ -968,6 +976,12 @@ func cloneCompanionReadOnlySummary(src companion.ReadOnlySummary) companion.Read
 	}
 	if src.TailscaleAddresses != nil {
 		src.TailscaleAddresses = append([]string(nil), src.TailscaleAddresses...)
+	}
+	if src.VPNAddresses != nil {
+		src.VPNAddresses = append([]string(nil), src.VPNAddresses...)
+	}
+	if src.ManualVirtualNetHosts != nil {
+		src.ManualVirtualNetHosts = append([]string(nil), src.ManualVirtualNetHosts...)
 	}
 	if src.ExpiresAt != nil {
 		t := *src.ExpiresAt

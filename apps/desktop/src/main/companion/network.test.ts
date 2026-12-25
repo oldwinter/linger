@@ -1,8 +1,12 @@
+import { readFileSync } from "node:fs";
 import type os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 import {
+  classifyInterfaceEntries,
   discoverAddresses,
   extractHostName,
   isAllowedHostHeader,
@@ -15,7 +19,10 @@ import {
   isPrivateLanHost,
   isPrivateLanIpv6,
   isVirtualOrNonLanInterface,
+  mergeManualVirtualNetHosts,
   normalizeCustomHost,
+  parseManualVirtualNetHosts,
+  type InterfaceAddrEntry,
 } from "./network.js";
 
 function iface(
@@ -255,4 +262,151 @@ describe("gateway Host validation", () => {
       ).toBe(true);
     },
   );
+
+  it("permits configured manualVirtualNetHosts while still rejecting arbitrary or loopback hosts", () => {
+    const options = {
+      peerAddress: "10.126.126.9",
+      localIps: new Set(["127.0.0.1", "192.168.1.10"]),
+      hostname: "studio-mac.local",
+      manualVirtualNetHosts: ["10.126.126.2", "studio.easytier.local"],
+    };
+    expect(isAllowedHostHeader("10.126.126.2:48220", options)).toBe(true);
+    expect(isAllowedHostHeader("studio.easytier.local:48220", options)).toBe(
+      true,
+    );
+    expect(isAllowedHostHeader("evil.example.com:48220", options)).toBe(false);
+    expect(isAllowedHostHeader("127.0.0.1:48220", options)).toBe(false);
+  });
+});
+
+interface GoldenVectorFile {
+  readonly classification_cases: readonly {
+    readonly name: string;
+    readonly interfaces: readonly {
+      readonly name: string;
+      readonly address: string;
+      readonly prefix_bits: number;
+      readonly internal: boolean;
+    }[];
+    readonly expected: {
+      readonly lan: readonly string[];
+      readonly tailscale: readonly string[];
+      readonly vpn: readonly string[];
+      readonly excluded: readonly string[];
+    };
+  }[];
+  readonly manual_host_cases: readonly {
+    readonly name: string;
+    readonly raw_input?: string;
+    readonly auto_lan?: readonly string[];
+    readonly auto_tailscale?: readonly string[];
+    readonly auto_vpn?: readonly string[];
+    readonly expected_valid?: boolean;
+    readonly expected_parsed?: readonly string[];
+    readonly expected_merged_tailscale?: readonly string[];
+    readonly expected_merged_vpn?: readonly string[];
+    readonly invalid_inputs?: readonly string[];
+  }[];
+}
+
+function ifaceWithPrefix(
+  address: string,
+  prefixBits: number,
+  internal = false,
+): os.NetworkInterfaceInfo {
+  const maskNum = prefixBits === 0 ? 0 : (~0 << (32 - prefixBits)) >>> 0;
+  const netmask = [
+    (maskNum >>> 24) & 0xff,
+    (maskNum >>> 16) & 0xff,
+    (maskNum >>> 8) & 0xff,
+    maskNum & 0xff,
+  ].join(".");
+  return {
+    address,
+    netmask,
+    family: "IPv4",
+    mac: "00:11:22:33:44:55",
+    internal,
+    cidr: `${address}/${prefixBits}`,
+  };
+}
+
+describe("virtual LAN 4-bucket shared golden vectors (Go/TS parity)", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const fixturePath = path.resolve(
+    testDir,
+    "../../../../../contracts/fixtures/direct-addrs-virtual-lan-vectors.json",
+  );
+  const fixtures = JSON.parse(
+    readFileSync(fixturePath, "utf8"),
+  ) as GoldenVectorFile;
+
+  it("matches every shared classification golden vector 100% identically to TeamHub Go", () => {
+    expect(fixtures.classification_cases.length).toBeGreaterThan(0);
+    for (const tc of fixtures.classification_cases) {
+      const entries: InterfaceAddrEntry[] = tc.interfaces.map((item) => ({
+        name: item.name,
+        address: item.address,
+        prefixBits: item.prefix_bits,
+        internal: item.internal,
+      }));
+      const actual = classifyInterfaceEntries(entries);
+      expect(actual, tc.name).toEqual(tc.expected);
+    }
+  });
+
+  it("matches every shared manual virtual LAN host parsing and merging golden vector", () => {
+    expect(fixtures.manual_host_cases.length).toBeGreaterThan(0);
+    for (const tc of fixtures.manual_host_cases) {
+      if (tc.invalid_inputs) {
+        for (const bad of tc.invalid_inputs) {
+          const res = parseManualVirtualNetHosts(bad);
+          expect(res.ok, `${tc.name}: ${bad}`).toBe(false);
+        }
+        continue;
+      }
+      const parsed = parseManualVirtualNetHosts(tc.raw_input ?? "");
+      expect(parsed.ok, tc.name).toBe(Boolean(tc.expected_valid));
+      if (!parsed.ok) continue;
+      expect(parsed.hosts, tc.name).toEqual(tc.expected_parsed);
+      const merged = mergeManualVirtualNetHosts(
+        {
+          lan: tc.auto_lan ?? [],
+          tailscale: tc.auto_tailscale ?? [],
+          vpn: tc.auto_vpn ?? [],
+        },
+        parsed.hosts,
+      );
+      expect(merged.tailscale, `${tc.name} tailscale`).toEqual(
+        tc.expected_merged_tailscale,
+      );
+      expect(merged.vpn, `${tc.name} vpn`).toEqual(tc.expected_merged_vpn);
+    }
+  });
+
+  it("discovers EasyTier, ZeroTier, and WireGuard /24 interfaces in vpn while excluding sing-box /30, Clash Fake-IP, Docker, and WSL", () => {
+    const discovered = discoverAddresses({
+      en0: [ifaceWithPrefix("192.168.1.50", 24)],
+      utun4: [ifaceWithPrefix("100.88.1.2", 32)],
+      et_0: [ifaceWithPrefix("10.126.126.1", 24)],
+      utun6: [ifaceWithPrefix("10.126.126.2", 24)],
+      zt3j12: [ifaceWithPrefix("172.24.0.9", 16)],
+      feth0: [ifaceWithPrefix("10.147.20.8", 24)],
+      wg0: [ifaceWithPrefix("10.200.0.2", 24)],
+      utun5: [ifaceWithPrefix("172.19.0.1", 30)],
+      utun9: [ifaceWithPrefix("198.18.0.1", 16)],
+      "br-abc": [ifaceWithPrefix("172.18.0.1", 16)],
+      "vEthernet (WSL)": [ifaceWithPrefix("172.25.16.1", 20)],
+    });
+
+    expect(discovered.lan).toEqual(["192.168.1.50"]);
+    expect(discovered.tailscale).toEqual(["100.88.1.2"]);
+    expect(discovered.vpn).toEqual([
+      "10.126.126.1",
+      "10.147.20.8",
+      "172.24.0.9",
+      "10.126.126.2",
+      "10.200.0.2",
+    ]);
+  });
 });

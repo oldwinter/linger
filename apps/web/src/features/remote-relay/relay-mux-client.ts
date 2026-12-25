@@ -53,8 +53,13 @@ export const SESSION_CLOSE_CODES = {
   IDLE: 4408,
 } as const;
 
-export type RouteTier = "lan" | "tailscale" | "relay";
-export type RoutePreference = "auto" | "relay" | "lan";
+export type RouteTier = "lan" | "tailscale" | "vpn" | "relay";
+export type RoutePreference =
+  | "auto"
+  | "virtual_lan_only"
+  | "skip_virtual_lan"
+  | "relay"
+  | "lan";
 
 export interface RouteCandidate {
   tier: RouteTier;
@@ -87,6 +92,7 @@ export interface WelcomePayload {
   phone_id?: string;
   name?: string;
   lan?: string[];
+  vpn?: string[];
   relay?: string;
   relays?: WelcomeRelayEndpoint[];
   code?: string;
@@ -320,6 +326,11 @@ export function selectRouteCandidates(
       label: "Tailscale",
     }),
   );
+  const vpnCandidates: RouteCandidate[] = pairUri.vpn.map((url) => ({
+    tier: "vpn",
+    url,
+    label: "Virtual LAN",
+  }));
   const relayCandidates: RouteCandidate[] = pairUri.relays.map((relay) => ({
     tier: "relay",
     url: relay.url,
@@ -331,13 +342,27 @@ export function selectRouteCandidates(
     ordered = relayCandidates;
   } else if (preference === "lan") {
     ordered = [...lanCandidates, ...tailscaleCandidates];
+  } else if (preference === "virtual_lan_only") {
+    ordered = [...tailscaleCandidates, ...vpnCandidates];
+  } else if (preference === "skip_virtual_lan") {
+    const allowedLan = isHttpsPage
+      ? lanCandidates.filter((candidate) => isAllowedOnHttpsPage(candidate.url))
+      : lanCandidates;
+    ordered = [...allowedLan, ...relayCandidates];
   } else if (isHttpsPage) {
-    const secureDirect = [...lanCandidates, ...tailscaleCandidates].filter(
-      (candidate) => isAllowedOnHttpsPage(candidate.url),
-    );
+    const secureDirect = [
+      ...lanCandidates,
+      ...tailscaleCandidates,
+      ...vpnCandidates,
+    ].filter((candidate) => isAllowedOnHttpsPage(candidate.url));
     ordered = [...secureDirect, ...relayCandidates];
   } else {
-    ordered = [...lanCandidates, ...tailscaleCandidates, ...relayCandidates];
+    ordered = [
+      ...lanCandidates,
+      ...tailscaleCandidates,
+      ...vpnCandidates,
+      ...relayCandidates,
+    ];
   }
 
   const seen = new Set<string>();

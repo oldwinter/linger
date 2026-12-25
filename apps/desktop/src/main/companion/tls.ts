@@ -507,6 +507,7 @@ export function ensureTlsMaterial(
     "::1",
     ...discovered.lan,
     ...discovered.tailscale,
+    ...discovered.vpn,
     ...(options.extraIpAddresses ?? []),
   ];
 

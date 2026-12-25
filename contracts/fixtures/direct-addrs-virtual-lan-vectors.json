@@ -1,0 +1,429 @@
+{
+  "description": "Shared cross-language golden test vectors for 4-bucket direct address classification (lan, tailscale, vpn, excluded) and host manual virtual LAN address validation between Go TeamHub MobileGateway and Electron Desktop network discovery.",
+  "classification_cases": [
+    {
+      "name": "mixed_desktop_wifi_tailscale_easytier_zerotier_wireguard_and_excluded_adapters",
+      "interfaces": [
+        {
+          "name": "lo0",
+          "address": "127.0.0.1",
+          "prefix_bits": 8,
+          "internal": true
+        },
+        {
+          "name": "en0",
+          "address": "192.168.1.42",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "en1",
+          "address": "10.0.0.5",
+          "prefix_bits": 8,
+          "internal": false
+        },
+        {
+          "name": "en2",
+          "address": "172.20.10.4",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "utun4",
+          "address": "100.88.1.2",
+          "prefix_bits": 32,
+          "internal": false
+        },
+        {
+          "name": "tailscale0",
+          "address": "100.69.249.28",
+          "prefix_bits": 32,
+          "internal": false
+        },
+        {
+          "name": "et_0",
+          "address": "10.126.126.5",
+          "prefix_bits": 32,
+          "internal": false
+        },
+        {
+          "name": "utun6",
+          "address": "10.126.126.2",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "zt3j12",
+          "address": "10.147.20.5",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "feth0",
+          "address": "172.22.0.9",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "wg0",
+          "address": "10.200.0.2",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "wt0",
+          "address": "10.210.0.3",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "nebula1",
+          "address": "192.168.100.5",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "utun5",
+          "address": "172.19.0.1",
+          "prefix_bits": 30,
+          "internal": false
+        },
+        {
+          "name": "tun1",
+          "address": "10.99.0.1",
+          "prefix_bits": 28,
+          "internal": false
+        },
+        {
+          "name": "wg1",
+          "address": "10.200.1.2",
+          "prefix_bits": 32,
+          "internal": false
+        },
+        {
+          "name": "utun3",
+          "address": "198.18.0.1",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "mihomo0",
+          "address": "192.168.250.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "clash0",
+          "address": "10.250.0.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "docker0",
+          "address": "172.17.0.1",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "br-abc",
+          "address": "172.18.0.1",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "vEthernet (WSL)",
+          "address": "172.25.16.1",
+          "prefix_bits": 20,
+          "internal": false
+        },
+        {
+          "name": "vmnet8",
+          "address": "192.168.188.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "vboxnet0",
+          "address": "192.168.56.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "vmenet0",
+          "address": "192.168.65.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "bridge100",
+          "address": "192.168.64.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "awdl0",
+          "address": "169.254.10.2",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "eth0",
+          "address": "8.8.8.8",
+          "prefix_bits": 32,
+          "internal": false
+        }
+      ],
+      "expected": {
+        "lan": ["192.168.1.42", "10.0.0.5", "172.20.10.4"],
+        "tailscale": ["100.69.249.28", "100.88.1.2"],
+        "vpn": [
+          "10.126.126.5",
+          "10.147.20.5",
+          "10.210.0.3",
+          "172.22.0.9",
+          "192.168.100.5",
+          "10.126.126.2",
+          "10.200.0.2"
+        ],
+        "excluded": [
+          "10.200.1.2",
+          "10.250.0.1",
+          "10.99.0.1",
+          "127.0.0.1",
+          "169.254.10.2",
+          "172.17.0.1",
+          "172.18.0.1",
+          "172.19.0.1",
+          "172.25.16.1",
+          "192.168.188.1",
+          "192.168.250.1",
+          "192.168.56.1",
+          "192.168.64.1",
+          "192.168.65.1",
+          "198.18.0.1",
+          "8.8.8.8"
+        ]
+      }
+    },
+    {
+      "name": "dedupes_vpn_addresses_already_present_in_lan",
+      "interfaces": [
+        {
+          "name": "en0",
+          "address": "192.168.1.42",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "utun6",
+          "address": "192.168.1.42",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "easytier0",
+          "address": "192.168.1.42",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "easytier0",
+          "address": "10.126.126.8",
+          "prefix_bits": 24,
+          "internal": false
+        }
+      ],
+      "expected": {
+        "lan": ["192.168.1.42"],
+        "tailscale": [],
+        "vpn": ["10.126.126.8"],
+        "excluded": []
+      }
+    },
+    {
+      "name": "windows_and_linux_virtual_adapters_excluded_while_wireguard_and_netbird_kept",
+      "interfaces": [
+        {
+          "name": "Wi-Fi",
+          "address": "192.168.50.12",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "Hyper-V Virtual Ethernet Adapter",
+          "address": "172.29.0.1",
+          "prefix_bits": 20,
+          "internal": false
+        },
+        {
+          "name": "VMware Network Adapter VMnet1",
+          "address": "192.168.144.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "VirtualBox Host-Only Network",
+          "address": "192.168.56.10",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "Npcap Loopback Adapter",
+          "address": "10.10.10.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "Parallels Shared #0",
+          "address": "10.211.55.2",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "vnic0",
+          "address": "10.37.129.2",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "flannel.1",
+          "address": "10.244.0.0",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "cni0",
+          "address": "10.88.0.1",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "podman0",
+          "address": "10.89.0.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "lxcbr0",
+          "address": "10.0.3.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "lxdbr0",
+          "address": "10.0.4.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "virbr0",
+          "address": "192.168.122.1",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "veth9f12a",
+          "address": "172.18.0.9",
+          "prefix_bits": 16,
+          "internal": false
+        },
+        {
+          "name": "WireGuard Tunnel",
+          "address": "10.200.0.5",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "ZeroTier One [abc123]",
+          "address": "10.147.17.44",
+          "prefix_bits": 24,
+          "internal": false
+        },
+        {
+          "name": "netbird0",
+          "address": "100.101.2.3",
+          "prefix_bits": 16,
+          "internal": false
+        }
+      ],
+      "expected": {
+        "lan": ["192.168.50.12"],
+        "tailscale": ["100.101.2.3"],
+        "vpn": ["10.147.17.44", "10.200.0.5"],
+        "excluded": [
+          "10.0.3.1",
+          "10.0.4.1",
+          "10.10.10.1",
+          "10.211.55.2",
+          "10.244.0.0",
+          "10.37.129.2",
+          "10.88.0.1",
+          "10.89.0.1",
+          "172.18.0.9",
+          "172.29.0.1",
+          "192.168.122.1",
+          "192.168.144.1",
+          "192.168.56.10"
+        ]
+      }
+    },
+    {
+      "name": "airplane_mode_zero_interfaces",
+      "interfaces": [],
+      "expected": {
+        "lan": [],
+        "tailscale": [],
+        "vpn": [],
+        "excluded": []
+      }
+    }
+  ],
+  "manual_host_cases": [
+    {
+      "name": "parses_comma_space_chinese_comma_and_routes_tailscale_to_tailscale_bucket",
+      "raw_input": "10.126.126.9\uff0ceasytier.home.arpa, 100.88.9.9   Mac-Studio.tail123.ts.net",
+      "auto_lan": ["192.168.1.42"],
+      "auto_tailscale": ["100.88.1.2"],
+      "auto_vpn": ["10.126.126.2", "10.126.126.9"],
+      "expected_valid": true,
+      "expected_parsed": [
+        "10.126.126.9",
+        "easytier.home.arpa",
+        "100.88.9.9",
+        "mac-studio.tail123.ts.net"
+      ],
+      "expected_merged_tailscale": [
+        "100.88.9.9",
+        "mac-studio.tail123.ts.net",
+        "100.88.1.2"
+      ],
+      "expected_merged_vpn": [
+        "10.126.126.9",
+        "easytier.home.arpa",
+        "10.126.126.2"
+      ]
+    },
+    {
+      "name": "rejects_path_port_credentials_wildcard_and_reserved_addresses",
+      "invalid_inputs": [
+        "http://10.126.126.9",
+        "10.126.126.9:39081",
+        "10.126.126.9/v1",
+        "user:pass@10.126.126.9",
+        "*.easytier.local",
+        "-bad.host",
+        "bad-.host",
+        ".leading.dot",
+        "trailing.dot.",
+        "double..dot",
+        "127.0.0.1",
+        "localhost",
+        "169.254.1.10",
+        "198.18.0.1",
+        "0.0.0.0",
+        "999.999.999.999",
+        "10.1.1.1,10.1.1.2,10.1.1.3,10.1.1.4,10.1.1.5,10.1.1.6,10.1.1.7,10.1.1.8,10.1.1.9"
+      ]
+    }
+  ]
+}

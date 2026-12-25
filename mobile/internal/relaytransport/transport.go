@@ -14,12 +14,16 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// Route tier names used when ordering and reporting Noise_XK session candidates.
+// Route tier names and preference strategies used when ordering and reporting
+// Noise_XK session candidates.
 const (
-	RouteAuto      = "auto"
-	RouteLAN       = "lan"
-	RouteTailscale = "tailscale"
-	RouteRelay     = "relay"
+	RouteAuto           = "auto"
+	RouteLAN            = "lan"
+	RouteTailscale      = "tailscale"
+	RouteVPN            = "vpn"
+	RouteVirtualLANOnly = "virtual_lan_only"
+	RouteSkipVirtualLAN = "skip_virtual_lan"
+	RouteRelay          = "relay"
 )
 
 // Route transition event kinds reported by Transport.OnRouteEvent and
@@ -75,12 +79,14 @@ type CandidateEndpoint struct {
 }
 
 // TransportConfig configures a reconnecting Noise_XK Transport across direct
-// LAN/Tailscale gateway sockets and apps/relay / Companion Cloud Relay nodes.
+// LAN/Tailscale/virtual LAN gateway sockets and apps/relay / Companion Cloud
+// Relay nodes.
 type TransportConfig struct {
 	HostPublicKey      []byte
 	PhoneKey           KeyPair
 	LANEndpoints       []string
 	TailscaleEndpoints []string
+	VPNEndpoints       []string
 	RelayEndpoints     []string
 	ManualRelayURL     string
 	// RelaySPKIPins maps Relay endpoint URLs to accepted leaf certificate DER
@@ -126,6 +132,7 @@ type Transport struct {
 	mu                    sync.RWMutex
 	lanEndpoints          []string
 	tailscaleEndpoints    []string
+	vpnEndpoints          []string
 	relayEndpoints        []string
 	manualRelayURL        string
 	relaySPKIPins         map[string][]string
@@ -180,6 +187,10 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		dialTimeout = 8 * time.Second
 	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
+	initialVPN, tsFromVPN := splitVPNEndpoints(cfg.VPNEndpoints)
+	initialTailscale := dedupeStrings(append(append([]string{}, cfg.TailscaleEndpoints...), tsFromVPN...))
+	initialLAN := dedupeStrings(cfg.LANEndpoints)
+	initialVPN = excludeEndpoints(dedupeStrings(initialVPN), initialLAN, initialTailscale)
 	return &Transport{
 		hostPublicKey:         append([]byte(nil), cfg.HostPublicKey...),
 		phoneKey:              KeyPair{Private: append([]byte(nil), cfg.PhoneKey.Private...), Public: append([]byte(nil), cfg.PhoneKey.Public...)},
@@ -195,8 +206,9 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		onRevoked:             cfg.OnRevoked,
 		closeCtx:              closeCtx,
 		closeCancel:           closeCancel,
-		lanEndpoints:          dedupeStrings(cfg.LANEndpoints),
-		tailscaleEndpoints:    dedupeStrings(cfg.TailscaleEndpoints),
+		lanEndpoints:          initialLAN,
+		tailscaleEndpoints:    initialTailscale,
+		vpnEndpoints:          initialVPN,
 		relayEndpoints:        dedupeStrings(cfg.RelayEndpoints),
 		manualRelayURL:        cfg.ManualRelayURL,
 		relaySPKIPins:         relayPins,
@@ -206,13 +218,20 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 }
 
 // NormalizePreferredRoute maps user/stored preference values to a canonical
-// route tier ("auto", "lan", "tailscale", or "relay").
+// route strategy ("auto", "lan", "tailscale", "vpn", "virtual_lan_only",
+// "skip_virtual_lan", or "relay").
 func NormalizePreferredRoute(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case RouteLAN:
 		return RouteLAN
 	case RouteTailscale:
 		return RouteTailscale
+	case RouteVPN:
+		return RouteVPN
+	case RouteVirtualLANOnly, "tailscale_vpn", "overlay":
+		return RouteVirtualLANOnly
+	case RouteSkipVirtualLAN, "skip_vpn":
+		return RouteSkipVirtualLAN
 	case RouteRelay:
 		return RouteRelay
 	default:
@@ -460,16 +479,32 @@ func (t *Transport) UpdateEndpoints(lan, tailscale, relays []string) {
 	if len(relays) > 0 {
 		t.relayEndpoints = dedupeStrings(relays)
 	}
+	t.vpnEndpoints = excludeEndpoints(t.vpnEndpoints, t.lanEndpoints, t.tailscaleEndpoints)
+	t.mu.Unlock()
+}
+
+// SetVPNEndpoints replaces the configured virtual LAN candidate endpoints,
+// routing any Tailscale URLs into tailscaleEndpoints and removing duplicates
+// already present in LAN or Tailscale lists.
+func (t *Transport) SetVPNEndpoints(vpn []string) {
+	vpnOnly, tsFromVPN := splitVPNEndpoints(vpn)
+	t.mu.Lock()
+	if len(tsFromVPN) > 0 {
+		t.tailscaleEndpoints = dedupeStrings(append(t.tailscaleEndpoints, tsFromVPN...))
+	}
+	t.vpnEndpoints = excludeEndpoints(dedupeStrings(vpnOnly), t.lanEndpoints, t.tailscaleEndpoints)
 	t.mu.Unlock()
 }
 
 // Candidates returns the ordered list of endpoints to try given the current
-// PreferredRoute.
+// PreferredRoute. In airplane mode or with zero configured endpoints it returns
+// an empty non-nil slice without panicking.
 func (t *Transport) Candidates() []CandidateEndpoint {
 	t.mu.RLock()
 	pref := t.preferredRoute
 	lan := append([]string(nil), t.lanEndpoints...)
 	ts := append([]string(nil), t.tailscaleEndpoints...)
+	vpn := append([]string(nil), t.vpnEndpoints...)
 	relays := append([]string(nil), t.relayEndpoints...)
 	t.mu.RUnlock()
 
@@ -482,17 +517,26 @@ func (t *Transport) Candidates() []CandidateEndpoint {
 		return dst
 	}
 
-	var out []CandidateEndpoint
+	out := []CandidateEndpoint{}
 	switch pref {
 	case RouteLAN:
 		out = appendTier(out, RouteLAN, lan)
 	case RouteTailscale:
 		out = appendTier(out, RouteTailscale, ts)
+	case RouteVPN:
+		out = appendTier(out, RouteVPN, vpn)
+	case RouteVirtualLANOnly:
+		out = appendTier(out, RouteTailscale, ts)
+		out = appendTier(out, RouteVPN, vpn)
+	case RouteSkipVirtualLAN:
+		out = appendTier(out, RouteLAN, lan)
+		out = appendTier(out, RouteRelay, relays)
 	case RouteRelay:
 		out = appendTier(out, RouteRelay, relays)
 	default:
 		out = appendTier(out, RouteLAN, lan)
 		out = appendTier(out, RouteTailscale, ts)
+		out = appendTier(out, RouteVPN, vpn)
 		out = appendTier(out, RouteRelay, relays)
 	}
 	return out
@@ -749,9 +793,9 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			}
 		}
 		timeout := t.dialTimeout
-		if cand.Tier == RouteLAN && timeout > 2500*time.Millisecond {
-			// Keep LAN failover snappy when away from home, unless user explicitly
-			// pinned LAN-only mode.
+		if (cand.Tier == RouteLAN || cand.Tier == RouteVPN) && timeout > 2500*time.Millisecond {
+			// Keep LAN and virtual LAN failover snappy when away from home,
+			// unless user explicitly pinned that tier.
 			t.mu.RLock()
 			pref := t.preferredRoute
 			t.mu.RUnlock()
@@ -782,7 +826,7 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			return nil, ErrSessionClosed
 		}
 		lastErr = err
-		if cand.Tier == RouteLAN || cand.Tier == RouteTailscale {
+		if cand.Tier == RouteLAN || cand.Tier == RouteTailscale || cand.Tier == RouteVPN {
 			hadHigherTierFailure = true
 		}
 		// A cryptographic refusal from the computer itself (e.g. PHONE_REMOVED,
@@ -808,8 +852,10 @@ func routeTierRank(tier string) int {
 		return 1
 	case RouteTailscale:
 		return 2
-	case RouteRelay:
+	case RouteVPN:
 		return 3
+	case RouteRelay:
+		return 4
 	default:
 		return 99
 	}
@@ -839,8 +885,8 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 		t.lastRTT = srtt
 	}
 	t.updatedAt = now
-	// Merge newly advertised LAN and Relay URLs from the host while keeping
-	// user-configured relay URLs intact.
+	// Merge newly advertised LAN, virtual LAN (VPN), and Relay URLs from the
+	// host while keeping user-configured relay URLs intact.
 	if len(welcome.LAN) > 0 {
 		lan, ts := splitDirectEndpoints(welcome.LAN)
 		if len(lan) > 0 {
@@ -848,6 +894,19 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 		}
 		if len(ts) > 0 {
 			t.tailscaleEndpoints = dedupeStrings(append(ts, t.tailscaleEndpoints...))
+		}
+	}
+	if len(welcome.VPN) > 0 {
+		vpn, tsFromVPN := splitVPNEndpoints(welcome.VPN)
+		if len(tsFromVPN) > 0 {
+			t.tailscaleEndpoints = dedupeStrings(append(tsFromVPN, t.tailscaleEndpoints...))
+		}
+		if len(vpn) > 0 {
+			t.vpnEndpoints = excludeEndpoints(
+				dedupeStrings(append(vpn, t.vpnEndpoints...)),
+				t.lanEndpoints,
+				t.tailscaleEndpoints,
+			)
 		}
 	}
 	nodes := AdvertisedRelays(welcome.Relays, welcome.Relay)
@@ -1034,6 +1093,43 @@ func splitDirectEndpoints(urls []string) (lan, tailscale []string) {
 		}
 	}
 	return lan, tailscale
+}
+
+// splitVPNEndpoints separates virtual LAN ws:// URLs into non-Tailscale VPN vs
+// Tailscale (100.64.0.0/10 or *.ts.net) endpoints.
+func splitVPNEndpoints(urls []string) (vpn, tailscale []string) {
+	for _, raw := range urls {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if isTailscaleEndpointURL(trimmed) {
+			tailscale = append(tailscale, trimmed)
+		} else {
+			vpn = append(vpn, trimmed)
+		}
+	}
+	return vpn, tailscale
+}
+
+func excludeEndpoints(in []string, excludedLists ...[]string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	excluded := map[string]struct{}{}
+	for _, list := range excludedLists {
+		for _, item := range list {
+			excluded[item] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(in))
+	for _, item := range in {
+		if _, skip := excluded[item]; skip {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func isTailscaleEndpointURL(raw string) bool {

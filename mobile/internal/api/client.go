@@ -233,6 +233,7 @@ type ClientConfig struct {
 	RelaySPKIPins         map[string][]string
 	RelayStaticPublicKeys map[string]string
 	LANNoiseURLs          []string
+	VPNNoiseURLs          []string
 	HostPublicKey         string
 	PhonePrivateKey       []byte
 	PreferredRoute        string

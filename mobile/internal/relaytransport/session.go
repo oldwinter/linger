@@ -49,6 +49,7 @@ type WelcomePayload struct {
 	PhoneID string          `json:"phone_id,omitempty"`
 	Name    string          `json:"name,omitempty"`
 	LAN     []string        `json:"lan"`
+	VPN     []string        `json:"vpn,omitempty"`
 	Relay   string          `json:"relay,omitempty"`
 	Relays  []RelayEndpoint `json:"relays"`
 	Code    string          `json:"code,omitempty"`

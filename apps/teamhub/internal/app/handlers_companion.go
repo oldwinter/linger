@@ -598,9 +598,15 @@ func (a *App) toCompanionStatusResponse(s companionclient.StatusView) httpapi.Co
 func (a *App) toCompanionRelayStatusResponse(r companionclient.RelayStatusView) httpapi.CompanionRelayStatusResponse {
 	lanAddrs := []string{}
 	tailscaleAddrs := []string{}
+	vpnAddrs := []string{}
+	manualVirtualNetHosts := []string{}
 	connected := false
 	if a.mobileGateway != nil {
-		lanAddrs, tailscaleAddrs = a.mobileGateway.DirectAddresses()
+		buckets := a.mobileGateway.DirectAddressBuckets()
+		lanAddrs = buckets.LAN
+		tailscaleAddrs = buckets.Tailscale
+		vpnAddrs = buckets.VPN
+		manualVirtualNetHosts = a.mobileGateway.ManualVirtualNetHosts()
 		if r.Enabled && !r.AirGapped && r.RelayURL != "" {
 			if origin, err := companionclient.ValidatePublicRelayURL(r.RelayURL); err == nil {
 				connected = a.mobileGateway.RelayConnected(origin)
@@ -612,14 +618,16 @@ func (a *App) toCompanionRelayStatusResponse(r companionclient.RelayStatusView) 
 		pins = []string{}
 	}
 	return httpapi.CompanionRelayStatusResponse{
-		Enabled:            r.Enabled,
-		AirGapped:          r.AirGapped,
-		RelayUrl:           r.RelayURL,
-		StaticPublicKey:    r.StaticPublicKey,
-		SpkiPins:           pins,
-		Connected:          connected,
-		LanAddresses:       lanAddrs,
-		TailscaleAddresses: tailscaleAddrs,
+		Enabled:               r.Enabled,
+		AirGapped:             r.AirGapped,
+		RelayUrl:              r.RelayURL,
+		StaticPublicKey:       r.StaticPublicKey,
+		SpkiPins:              pins,
+		Connected:             connected,
+		LanAddresses:          lanAddrs,
+		TailscaleAddresses:    tailscaleAddrs,
+		VpnAddresses:          &vpnAddrs,
+		ManualVirtualNetHosts: &manualVirtualNetHosts,
 	}
 }
 

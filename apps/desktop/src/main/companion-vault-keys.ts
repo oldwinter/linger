@@ -19,6 +19,11 @@ import {
   type DesktopCompanionStoreVaultKeyRequest,
   type DesktopCompanionStoreVaultKeyResult,
 } from "../shared/api.js";
+import {
+  MAX_MANUAL_VIRTUAL_NET_HOSTS,
+  parseManualVirtualNetHosts,
+  validateManualVirtualNetHosts,
+} from "./companion/network.js";
 import { isValidCompanionEndpointUrl } from "./config.js";
 import {
   rejectForbiddenKeys,
@@ -1183,8 +1188,90 @@ const companionSettingsPatchInput = z
       ])
       .optional(),
     companionAutoSync: z.boolean().optional(),
+    manualVirtualNetHosts: z
+      .union([
+        z.null(),
+        z.string().max(4096),
+        z.array(z.string().max(253)).max(MAX_MANUAL_VIRTUAL_NET_HOSTS * 2),
+      ])
+      .optional(),
   })
   .strict();
+
+function isLoopbackControlUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function syncManualVirtualNetHostsToTeamHub(options: {
+  readonly serverUrl?: string;
+  readonly hosts: readonly string[];
+  readonly resolveAuthToken?: () => string | undefined;
+  readonly resolveSessionCookie?: (
+    serverUrl: string,
+  ) => Promise<string | undefined>;
+  readonly fetchImpl?: typeof fetch;
+  readonly log?: Logger;
+}): Promise<{ readonly ok: boolean; readonly status?: number }> {
+  const serverUrl = options.serverUrl?.trim();
+  if (!serverUrl || !isLoopbackControlUrl(serverUrl)) {
+    return { ok: false };
+  }
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  const token = options.resolveAuthToken?.();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const cookie = await options
+    .resolveSessionCookie?.(serverUrl)
+    .catch(() => undefined);
+  if (cookie) {
+    headers.Cookie = cookie;
+  }
+  const fetchFn = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3_000);
+  timer.unref?.();
+  try {
+    const target = new URL("/v0/mobile/relays", serverUrl).toString();
+    const response = await fetchFn(target, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        manual_virtual_net_hosts: [...options.hosts],
+      }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      options.log?.warn("companion.manual_virtual_net_hosts_sync_rejected", {
+        status: response.status,
+      });
+    }
+    return { ok: response.ok, status: response.status };
+  } catch (error) {
+    options.log?.warn("companion.manual_virtual_net_hosts_sync_failed", {
+      error: sanitizeErrorForRenderer(error),
+    });
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const companionRecoveryKitInput = z
   .object({
@@ -1209,6 +1296,9 @@ export function registerCompanionVaultIpc(options: {
   readonly ctx: ModuleContext;
   readonly store: CompanionVaultKeysHost;
   readonly airGap?: CompanionAirGapAdapter;
+  readonly syncManualVirtualNetHosts?: (
+    hosts: readonly string[],
+  ) => Promise<void> | void;
 }): void {
   const { handle, ctx, store } = options;
   const airGap =
@@ -1234,6 +1324,7 @@ export function registerCompanionVaultIpc(options: {
       ...(keyStatus.degradedReason
         ? { degradedReason: keyStatus.degradedReason }
         : {}),
+      manualVirtualNetHosts: cfg.companion?.manualVirtualNetHosts ?? [],
     };
   };
 
@@ -1307,8 +1398,43 @@ export function registerCompanionVaultIpc(options: {
     if (parsed.companionAutoSync !== undefined) {
       nextPatch.companionAutoSync = parsed.companionAutoSync;
     }
+    let validatedManualVirtualNetHosts: readonly string[] | undefined;
+    if (parsed.manualVirtualNetHosts !== undefined) {
+      if (parsed.manualVirtualNetHosts === null) {
+        validatedManualVirtualNetHosts = [];
+      } else {
+        const validation =
+          typeof parsed.manualVirtualNetHosts === "string"
+            ? parseManualVirtualNetHosts(parsed.manualVirtualNetHosts)
+            : validateManualVirtualNetHosts(parsed.manualVirtualNetHosts);
+        if (!validation.ok) {
+          throw new Error(
+            validation.code === "TOO_MANY_HOSTS"
+              ? `At most ${MAX_MANUAL_VIRTUAL_NET_HOSTS} manual virtual LAN hosts are allowed.`
+              : `Invalid virtual LAN host "${validation.invalidValue ?? ""}".`,
+          );
+        }
+        validatedManualVirtualNetHosts = validation.hosts;
+      }
+      nextPatch.companion = {
+        ...ctx.config.get().companion,
+        manualVirtualNetHosts: [...validatedManualVirtualNetHosts],
+      };
+    }
     if (Object.keys(nextPatch).length > 0) {
       ctx.config.update(nextPatch);
+    }
+    if (
+      validatedManualVirtualNetHosts !== undefined &&
+      options.syncManualVirtualNetHosts
+    ) {
+      try {
+        await options.syncManualVirtualNetHosts(validatedManualVirtualNetHosts);
+      } catch (error) {
+        ctx.log.warn("companion.manual_virtual_net_hosts_sync_failed", {
+          error: sanitizeErrorForRenderer(error),
+        });
+      }
     }
     if (parsed.companionAutoSync === true && airGap.isAirGapped()) {
       recordCompanionActivity({

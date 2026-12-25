@@ -537,6 +537,9 @@ export class DesktopIpcModule implements Module {
   readonly #optionalPacks: OptionalPackManager | undefined;
   readonly #companionVaultKeys: CompanionVaultKeysHost | undefined;
   readonly #companionAirGap: CompanionAirGapAdapter | undefined;
+  readonly #syncManualVirtualNetHosts:
+    | ((hosts: readonly string[]) => Promise<void> | void)
+    | undefined;
   readonly #localVaultsHost: DesktopLocalVaultsIpcHost | undefined;
   readonly #developerModeHost: DesktopDeveloperModeHost | undefined;
   readonly #setupTelemetry: SetupTelemetryHost | undefined;
@@ -564,6 +567,9 @@ export class DesktopIpcModule implements Module {
     optionalPacks?: OptionalPackManager;
     companionVaultKeys?: CompanionVaultKeysHost;
     companionAirGap?: CompanionAirGapAdapter;
+    syncManualVirtualNetHosts?: (
+      hosts: readonly string[],
+    ) => Promise<void> | void;
     localVaultsHost?: DesktopLocalVaultsIpcHost;
     developerModeHost?: DesktopDeveloperModeHost;
     setupTelemetry?: SetupTelemetryHost;
@@ -601,6 +607,7 @@ export class DesktopIpcModule implements Module {
     this.#optionalPacks = options.optionalPacks;
     this.#companionVaultKeys = options.companionVaultKeys;
     this.#companionAirGap = options.companionAirGap;
+    this.#syncManualVirtualNetHosts = options.syncManualVirtualNetHosts;
     this.#localVaultsHost = options.localVaultsHost;
     this.#developerModeHost = options.developerModeHost;
     this.#setupTelemetry = options.setupTelemetry;
@@ -1512,7 +1519,25 @@ export class DesktopIpcModule implements Module {
           log: ctx.log,
         }),
       ...(this.#companionAirGap ? { airGap: this.#companionAirGap } : {}),
+      ...(this.#syncManualVirtualNetHosts
+        ? { syncManualVirtualNetHosts: this.#syncManualVirtualNetHosts }
+        : {}),
     });
+
+    if (this.#syncManualVirtualNetHosts) {
+      const syncSavedManualHosts = (): void => {
+        const saved = ctx.config.get().companion?.manualVirtualNetHosts;
+        if (!saved || saved.length === 0) return;
+        void Promise.resolve(this.#syncManualVirtualNetHosts?.(saved)).catch(
+          () => undefined,
+        );
+      };
+      this.#unsubscribe.push(
+        ctx.bus.on("local-server.changed", syncSavedManualHosts),
+        ctx.bus.on("server.changed", syncSavedManualHosts),
+      );
+      syncSavedManualHosts();
+    }
 
     registerAgentPackagesIpcHandlers(handleMainFrame, this.#agentPackages);
 

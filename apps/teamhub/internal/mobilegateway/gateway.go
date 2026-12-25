@@ -114,6 +114,11 @@ type Config struct {
 	// stay open before the Gateway rechecks approval or closes with
 	// PAIRING_EXPIRED. Zero defaults to defaultPendingTimeout (10 minutes).
 	PendingTimeout time.Duration
+	// ManualVirtualNetHostsPath optionally persists host-configured virtual LAN
+	// addresses across restarts without a database migration.
+	ManualVirtualNetHostsPath string
+	// InterfaceAddrsFunc optionally overrides OS interface discovery in tests.
+	InterfaceAddrsFunc func() []InterfaceAddrEntry
 }
 
 // Gateway owns every live phone session.
@@ -136,14 +141,17 @@ type Gateway struct {
 	spareIdleTimeout time.Duration
 	pendingTimeout   time.Duration
 	// relayDialOpts customizes relay dialer options in tests (nil in production).
-	relayDialOpts func(relayDialOptions) relayDialOptions
+	relayDialOpts             func(relayDialOptions) relayDialOptions
+	manualVirtualNetHostsPath string
+	interfaceAddrsFn          func() []InterfaceAddrEntry
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
 	lanURLs  []string
 	// lanPort is set when the listener takes every address; the URLs are then
 	// read from the interfaces each time, since the machine's IP can change.
-	lanPort int
+	lanPort               int
+	manualVirtualNetHosts []string
 	// relays is the node list in order; links holds one link per node URL
 	// once Run has started.
 	relays         []Relay
@@ -167,14 +175,18 @@ func cloneRelays(src []Relay) []Relay {
 
 // New builds a Gateway that dispatches into handler. It starts nothing.
 func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *Gateway {
+	manualHosts := loadManualVirtualNetHostsFile(cfg.ManualVirtualNetHostsPath)
 	return &Gateway{
 		key: cfg.Key, computerName: cfg.ComputerName, lanAddress: cfg.LANAddress,
 		relays: cloneRelays(cfg.Relays), voiceBridgeURL: cfg.VoiceBridgeURL,
 		voiceBridgeToken: cfg.VoiceBridgeToken, activityLedger: cfg.ActivityLedger,
 		airGappedFn: cfg.AirGapped, handler: handler, phones: phones,
 		logger: logger, sessions: map[*session]struct{}{}, links: map[string]*relayLink{},
-		pairing:        newRateLimiter(pairingPerMinute, time.Minute),
-		pendingTimeout: cfg.PendingTimeout,
+		pairing:                   newRateLimiter(pairingPerMinute, time.Minute),
+		pendingTimeout:            cfg.PendingTimeout,
+		manualVirtualNetHostsPath: cfg.ManualVirtualNetHostsPath,
+		interfaceAddrsFn:          cfg.InterfaceAddrsFunc,
+		manualVirtualNetHosts:     manualHosts,
 	}
 }
 
@@ -399,11 +411,74 @@ func (g *Gateway) untrack(s *session) {
 // LANEndpoints lists the ws:// URLs the LAN listener answers on now.
 func (g *Gateway) LANEndpoints() []string { return g.lanEndpoints() }
 
+// VPNEndpoints lists the ws:// URLs for discovered and host-configured virtual
+// LAN adapters (EasyTier, ZeroTier, WireGuard, NetBird, Nebula).
+func (g *Gateway) VPNEndpoints() []string { return g.vpnEndpoints() }
+
+// ManualVirtualNetHosts returns a defensive copy of host-configured virtual LAN
+// addresses.
+func (g *Gateway) ManualVirtualNetHosts() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.manualVirtualNetHosts) == 0 {
+		return []string{}
+	}
+	return append([]string{}, g.manualVirtualNetHosts...)
+}
+
+// SetManualVirtualNetHosts validates, saves, and applies host-configured
+// virtual LAN addresses.
+func (g *Gateway) SetManualVirtualNetHosts(rawHosts []string) ([]string, error) {
+	validated, err := ValidateManualVirtualNetHosts(rawHosts)
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	path := g.manualVirtualNetHostsPath
+	if err := saveManualVirtualNetHostsFile(path, validated); err != nil {
+		g.mu.Unlock()
+		return nil, err
+	}
+	g.manualVirtualNetHosts = append([]string{}, validated...)
+	g.mu.Unlock()
+	return validated, nil
+}
+
+// DirectAddressBuckets lists active lan, tailscale, vpn, and excluded host
+// addresses with host-configured manual virtual LAN addresses merged ahead of
+// auto-discovered candidates.
+func (g *Gateway) DirectAddressBuckets() DirectAddressBuckets {
+	g.mu.Lock()
+	port := g.lanPort
+	urls := append([]string{}, g.lanURLs...)
+	manualHosts := append([]string{}, g.manualVirtualNetHosts...)
+	ifaceFn := g.interfaceAddrsFn
+	g.mu.Unlock()
+
+	if port != 0 {
+		var entries []InterfaceAddrEntry
+		if ifaceFn != nil {
+			entries = ifaceFn()
+		} else {
+			entries = collectOSInterfaceEntries()
+		}
+		return MergeManualVirtualNetHosts(ClassifyInterfaceEntries(entries), manualHosts)
+	}
+	lan, tailscale := classifyDirectAddresses(urls)
+	return MergeManualVirtualNetHosts(DirectAddressBuckets{
+		LAN:       lan,
+		Tailscale: tailscale,
+		VPN:       []string{},
+		Excluded:  []string{},
+	}, manualHosts)
+}
+
 // DirectAddresses lists the active private LAN (RFC 1918) and shared overlay
 // (RFC 6598 100.64.0.0/10, such as Tailscale) IPv4 addresses where the direct
 // listener accepts phone connections now.
 func (g *Gateway) DirectAddresses() (lan []string, tailscale []string) {
-	return classifyDirectAddresses(g.lanEndpoints())
+	buckets := g.DirectAddressBuckets()
+	return buckets.LAN, buckets.Tailscale
 }
 
 func (g *Gateway) lanEndpoints() []string {
@@ -411,9 +486,21 @@ func (g *Gateway) lanEndpoints() []string {
 	port, urls := g.lanPort, append([]string{}, g.lanURLs...)
 	g.mu.Unlock()
 	if port != 0 {
-		return lanURLs(port)
+		buckets := g.DirectAddressBuckets()
+		hosts := append(append([]string{}, buckets.LAN...), buckets.Tailscale...)
+		return buildDirectWebSocketURLs(hosts, port)
 	}
 	return urls
+}
+
+func (g *Gateway) vpnEndpoints() []string {
+	g.mu.Lock()
+	port := g.lanPort
+	g.mu.Unlock()
+	if port == 0 {
+		return []string{}
+	}
+	return buildDirectWebSocketURLs(g.DirectAddressBuckets().VPN, port)
 }
 
 func (g *Gateway) setLANEndpoints(urls []string) {

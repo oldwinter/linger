@@ -47,4 +47,57 @@ it("accepts only Tailscale IPs (and optional loopback) as mesh peers", () => {
   expect(
     isAllowedMeshPeerIp("8.8.8.8", { allowLan: true, allowLoopback: false }),
   ).toBe(false);
+
+  // Virtual LAN mode (EasyTier / ZeroTier / WireGuard / NetBird / Nebula)
+  // permits private RFC 1918 / ULA overlay peers while strictly rejecting
+  // arbitrary public IPs, proxy Fake-IP (198.18.0.0/15), and link-local peers.
+  expect(
+    isAllowedMeshPeerIp("10.126.126.2", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+    }),
+  ).toBe(true);
+  expect(
+    isAllowedMeshPeerIp("172.24.0.9", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+    }),
+  ).toBe(true);
+  expect(
+    isAllowedMeshPeerIp("10.200.0.2", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+    }),
+  ).toBe(true);
+  expect(
+    isAllowedMeshPeerIp("fd12:3456::9", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+    }),
+  ).toBe(true);
+  expect(
+    isAllowedMeshPeerIp("1.1.1.1", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+    }),
+  ).toBe(false);
+  expect(
+    isAllowedMeshPeerIp("198.18.0.1", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+    }),
+  ).toBe(false);
+  expect(
+    isAllowedMeshPeerIp("169.254.10.2", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+    }),
+  ).toBe(false);
 });
