@@ -117,3 +117,8 @@ export const documentPageMessages = defineMessages("documentPage", {
   restoreAction: "Restore",
   alreadyLatestCheckpoint: "Already the latest checkpoint",
 });
+
+export const documentLocalCopyMessages = defineMessages("documentLocalCopy", {
+  unavailable:
+    "The local copy is unavailable. Allow this site to store data and check your device’s free space, then retry.",
+});
