@@ -1,15 +1,17 @@
 import type { TeamHubLocalTtsVoice } from "@/features/teamhub/teamhub-types";
-
-export interface VoiceHostPlatform {
-  readonly arch?: string | null;
-  readonly os?: string | null;
-}
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import type { LocalModelHost } from "../local-models-queries";
 import { localModelsVoiceEnginesMessages as m } from "./voice-engines.messages";
+
+export interface VoiceHostPlatform {
+  readonly platform?: LocalModelHost["platform"];
+  readonly arch?: string | null;
+  readonly os?: string | null;
+}
 
 export type Phase3VoiceModelId =
   | "lx-funasr-nano-int8"
@@ -119,14 +121,23 @@ export function phase3VoiceModelDisplayName(
   return meta ? t(meta.name) : undefined;
 }
 
+function appleSiliconSupport(
+  host: VoiceHostPlatform | null | undefined,
+): boolean | undefined {
+  // TeamHub projects LocalModelHost.platform. The audio probe calls it os.
+  const platform = (host?.platform ?? host?.os ?? "").trim().toLowerCase();
+  const arch = (host?.arch ?? "").trim().toLowerCase();
+  if (platform === "windows" || platform === "linux") return false;
+  if (platform !== "darwin") return undefined;
+  if (arch === "arm64" || arch === "aarch64") return true;
+  if (arch === "x86_64" || arch === "amd64" || arch === "x64") return false;
+  return undefined;
+}
+
 export function isHostAppleSilicon(
   host: VoiceHostPlatform | null | undefined,
 ): boolean {
-  if (!host) return false;
-  const os = (host.os ?? "").trim().toLowerCase();
-  const arch = (host.arch ?? "").trim().toLowerCase();
-  if (!os || !arch) return false;
-  return os === "darwin" && (arch === "arm64" || arch === "aarch64");
+  return appleSiliconSupport(host) === true;
 }
 
 export function isPhase3VoiceModelSupportedOnHost(
@@ -160,17 +171,38 @@ export function formatPhase3TtsVoiceLabel(
  * Renders cleanly across desktop 1440px, dark mode, and mobile 390px.
  */
 export function VoiceModelEngineMetadataStrip({
+  hint,
+  hintId,
   host,
   modelId,
 }: {
+  readonly hint?: string;
+  readonly hintId: string;
   readonly host?: VoiceHostPlatform | null;
   readonly modelId: string;
 }) {
   const t = useT();
   const meta = getPhase3VoiceModelMeta(modelId);
-  if (!meta) return null;
-
   const supported = isPhase3VoiceModelSupportedOnHost(modelId, host);
+  const message =
+    hint ??
+    (!supported && meta?.unsupportedHint
+      ? t(
+          appleSiliconSupport(host) === undefined
+            ? m.platformUnknown
+            : meta.unsupportedHint,
+        )
+      : undefined);
+  const description = message ? (
+    <p
+      className="text-xs leading-snug text-(--app-status-warning-text)"
+      data-voice-platform-hint={modelId}
+      id={hintId}
+    >
+      {message}
+    </p>
+  ) : null;
+  if (!meta) return description;
 
   return (
     <div
@@ -210,14 +242,7 @@ export function VoiceModelEngineMetadataStrip({
           {t(m.repoSourcePrefix, { repo: meta.upstreamRepoId })}
         </span>
       </div>
-      {!supported && meta.unsupportedHint ? (
-        <p
-          className="text-[11px] leading-snug text-(--app-status-warning-text)"
-          data-voice-platform-hint={modelId}
-        >
-          {t(meta.unsupportedHint)}
-        </p>
-      ) : null}
+      {description}
     </div>
   );
 }

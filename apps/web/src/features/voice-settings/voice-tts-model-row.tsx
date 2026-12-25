@@ -1,5 +1,5 @@
 import { Delete02Icon, Download01Icon } from "@hugeicons/core-free-icons";
-import { type ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -7,6 +7,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { localModelsMessages } from "@/features/local-models/local-models.messages";
+import type { VoiceDownloadHint } from "@/features/local-models/multi-angle/use-voice-download";
 import {
   isPhase3VoiceModelSupportedOnHost,
   type VoiceHostPlatform,
@@ -47,6 +48,7 @@ export interface VoiceTtsModelRowProps {
   computerId?: string;
   computerName?: string;
   computerOffline: boolean;
+  downloadHint?: (model: TeamHubLocalTtsModel) => VoiceDownloadHint | undefined;
   getPendingAction?: (modelId: string) => string | undefined;
   isError: boolean;
   isLoading: boolean;
@@ -76,6 +78,7 @@ export function VoiceTtsModelRow({
   computerId,
   computerName,
   computerOffline,
+  downloadHint,
   getPendingAction,
   isError,
   isLoading,
@@ -214,6 +217,7 @@ export function VoiceTtsModelRow({
       return (
         <TtsModelListItem
           canAct={canAct && !computerOffline}
+          downloadHint={downloadHint?.(model)}
           host={view?.computer?.host}
           isOwner={view?.viewer_is_owner !== false}
           isSelected={localEngineActive && selectedModel?.id === model.id}
@@ -270,6 +274,7 @@ export function VoiceTtsModelRow({
 
 function TtsModelListItem({
   canAct,
+  downloadHint,
   host,
   isOwner,
   isSelected,
@@ -285,6 +290,7 @@ function TtsModelListItem({
   savingSettings,
 }: {
   canAct: boolean;
+  downloadHint?: VoiceDownloadHint;
   host?: VoiceHostPlatform | null;
   isOwner: boolean;
   isSelected: boolean;
@@ -347,6 +353,15 @@ function TtsModelListItem({
       : undefined;
 
   const supportedOnHost = isPhase3VoiceModelSupportedOnHost(model.id, host);
+  const hintId = useId();
+  const downloadProps = {
+    "aria-describedby": downloadHint || !supportedOnHost ? hintId : undefined,
+    disabled:
+      !canAct ||
+      !supportedOnHost ||
+      downloadHint?.blocked ||
+      pendingAction !== undefined,
+  };
 
   return (
     <ModelChoiceRow
@@ -354,9 +369,7 @@ function TtsModelListItem({
         isAbsent ? (
           <Button
             aria-label={`${t(m.ttsModelActionDownload)} ${label}`}
-            disabled={
-              !canAct || !supportedOnHost || pendingAction !== undefined
-            }
+            {...downloadProps}
             onClick={onDownload}
             size="compact"
             tone="subtle"
@@ -378,9 +391,7 @@ function TtsModelListItem({
         ) : isFailed ? (
           <Button
             aria-label={`${t(m.ttsModelActionRetry)} ${label}`}
-            disabled={
-              !canAct || !supportedOnHost || pendingAction !== undefined
-            }
+            {...downloadProps}
             onClick={onDownload}
             size="compact"
             tone="secondary"
@@ -438,7 +449,12 @@ function TtsModelListItem({
       }
       specs={
         <>
-          <VoiceModelEngineMetadataStrip host={host} modelId={model.id} />
+          <VoiceModelEngineMetadataStrip
+            hint={downloadHint?.message}
+            hintId={hintId}
+            host={host}
+            modelId={model.id}
+          />
           <TtsModelSpecStrip model={model} />
         </>
       }

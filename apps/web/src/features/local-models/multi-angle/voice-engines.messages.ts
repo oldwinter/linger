@@ -20,6 +20,26 @@ export const localModelsVoiceEnginesMessages = defineMessages(
       "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer.",
     platformUnsupportedTtsHint:
       "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer.",
+    platformUnknown:
+      "This computer hasn’t reported its chip yet. Reopen this page in a moment.",
+    downloadChecking: "Checking this computer’s voice support…",
+    downloadUnknown:
+      "Couldn’t confirm voice support. Check the connection and reopen this page.",
+    downloadOffline: "This computer is offline. Reconnect it to download.",
+    downloadAirgap:
+      "Downloads are paused in Air-Gapped Mode. You can still use installed models.",
+    downloadOwner: "Ask this computer’s owner to download the model.",
+    downloadUnavailable:
+      "This model isn’t available to download right now. Check again shortly.",
+    voiceUnavailable:
+      "Voice tools are unavailable on this computer. Check for updates.",
+    engineUnavailable:
+      "The voice tools can’t be installed. Check for updates on this computer.",
+    engineIncluded:
+      "The required voice tools will be installed with the model.",
+    spaceUnknown: "Check the free space on this computer and reopen this page.",
+    spaceLow:
+      "The download needs about {size} GB of free space, including temporary files. Free up space and reopen this page.",
     repoSourcePrefix: "Source: {repo}",
 
     // Bilingual mixed-read TTS preview

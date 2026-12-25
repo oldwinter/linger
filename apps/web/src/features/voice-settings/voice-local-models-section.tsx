@@ -4,7 +4,7 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,10 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { localModelsMessages } from "@/features/local-models/local-models.messages";
+import {
+  useVoiceDownload,
+  type VoiceDownloadHint,
+} from "@/features/local-models/multi-angle/use-voice-download";
 import {
   isPhase3VoiceModelSupportedOnHost,
   type VoiceHostPlatform,
@@ -207,6 +211,13 @@ export function VoiceLocalModelsSection({
   const isOffline =
     computerOffline || (view ? view.computer?.status === "offline" : false);
   const canAct = Boolean(computerId && view?.viewer_is_owner && !isOffline);
+
+  const downloadHint = useVoiceDownload(
+    tenantId,
+    computerId,
+    computerOffline,
+    view,
+  );
 
   const actionMutation = useMutation<
     unknown,
@@ -727,6 +738,7 @@ export function VoiceLocalModelsSection({
           return (
             <SpeechModelRow
               canAct={canAct}
+              downloadHint={downloadHint(model)}
               host={view?.computer?.host}
               isSelected={isSelected}
               key={voiceModelRowKey(computerId, model.id)}
@@ -787,6 +799,7 @@ export function VoiceLocalModelsSection({
 
 function SpeechModelRow({
   canAct,
+  downloadHint,
   host,
   isSelected,
   label,
@@ -800,6 +813,7 @@ function SpeechModelRow({
   rowKey,
 }: {
   canAct: boolean;
+  downloadHint?: VoiceDownloadHint;
   host?: VoiceHostPlatform | null;
   isSelected: boolean;
   label: string;
@@ -854,6 +868,15 @@ function SpeechModelRow({
       : undefined;
 
   const supportedOnHost = isPhase3VoiceModelSupportedOnHost(model.id, host);
+  const hintId = useId();
+  const downloadProps = {
+    "aria-describedby": downloadHint || !supportedOnHost ? hintId : undefined,
+    disabled:
+      !canAct ||
+      !supportedOnHost ||
+      downloadHint?.blocked ||
+      pendingAction !== undefined,
+  };
 
   return (
     <ModelChoiceRow
@@ -861,9 +884,7 @@ function SpeechModelRow({
         isAbsent ? (
           <Button
             aria-label={`${t(m.actionDownload)} ${label}`}
-            disabled={
-              !canAct || !supportedOnHost || pendingAction !== undefined
-            }
+            {...downloadProps}
             onClick={onDownload}
             size="compact"
             tone="subtle"
@@ -885,9 +906,7 @@ function SpeechModelRow({
         ) : isFailed ? (
           <Button
             aria-label={`${t(m.actionRetry)} ${label}`}
-            disabled={
-              !canAct || !supportedOnHost || pendingAction !== undefined
-            }
+            {...downloadProps}
             onClick={onDownload}
             size="compact"
             tone="secondary"
@@ -946,7 +965,12 @@ function SpeechModelRow({
       }
       specs={
         <>
-          <VoiceModelEngineMetadataStrip host={host} modelId={model.id} />
+          <VoiceModelEngineMetadataStrip
+            hint={downloadHint?.message}
+            hintId={hintId}
+            host={host}
+            modelId={model.id}
+          />
           <SpeechModelSpecStrip model={model} />
         </>
       }
