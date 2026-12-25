@@ -611,7 +611,7 @@ function RecoveryTimelinePanelContent({
                     </div>
                   ) : (
                     <div className="space-y-3">
-                      <p className="text-xs text-app-muted">
+                      <p className="text-xs text-app-muted tabular-nums">
                         {t(m.snapshotDiffFilesChanged, {
                           count: diffFiles.length,
                         })}

@@ -320,6 +320,8 @@ export class ResourceManagerBridge {
     Promise<DesktopResourceActionResult>
   >();
   #cachedHealth: DesktopResourceHealth | undefined;
+  #cachedHealthFetchedAtMs: number | undefined;
+  #healthInFlight: Promise<DesktopResourceHealth> | undefined;
   #lastNativeServicesBytes = 0;
 
   constructor(options: ResourceManagerBridgeOptions) {
@@ -547,7 +549,35 @@ export class ResourceManagerBridge {
     return { services, nodes, totalBytes };
   }
 
-  async getHealth(): Promise<DesktopResourceHealth> {
+  async getHealth(options?: {
+    readonly maxAgeMs?: number;
+  }): Promise<DesktopResourceHealth> {
+    const maxAgeMs = options?.maxAgeMs;
+    if (
+      typeof maxAgeMs === "number" &&
+      Number.isFinite(maxAgeMs) &&
+      maxAgeMs > 0 &&
+      this.#cachedHealth &&
+      this.#cachedHealthFetchedAtMs !== undefined
+    ) {
+      const ageMs = this.#now() - this.#cachedHealthFetchedAtMs;
+      if (ageMs >= 0 && ageMs < maxAgeMs) {
+        return this.#cachedHealth;
+      }
+    }
+    if (this.#healthInFlight) {
+      return this.#healthInFlight;
+    }
+    const promise = this.#fetchHealth().finally(() => {
+      if (this.#healthInFlight === promise) {
+        this.#healthInFlight = undefined;
+      }
+    });
+    this.#healthInFlight = promise;
+    return promise;
+  }
+
+  async #fetchHealth(): Promise<DesktopResourceHealth> {
     const now = this.#now();
     const electron = this.#collectElectronMetrics();
     let daemonBody: RawDaemonHealth | undefined;
@@ -615,6 +645,7 @@ export class ResourceManagerBridge {
         electron.totalBytes + nativeBytes + knownOrphanBytes,
     };
     this.#cachedHealth = health;
+    this.#cachedHealthFetchedAtMs = this.#now();
     this.#options.onHealthUpdated?.(health);
     return health;
   }

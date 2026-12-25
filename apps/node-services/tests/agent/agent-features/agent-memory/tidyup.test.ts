@@ -9,19 +9,25 @@ import {
   annotateMemoryLines,
   ANTI_RESURRECTION_WINDOW_MS,
   applyMemoryLineOps,
+  buildBoundedAnnotatedMemory,
   evidenceGroundingScore,
   filterResurrectedMemoryLines,
   isEphemeralStatusLine,
   isProtectedPermanentMemoryLine,
+  legacyMemoryLineFingerprint,
   makeRetiredMemoryEntry,
+  MAX_SALVAGED_JOURNAL_ENTRY_BYTES,
   memoryLineSimilarity,
+  ProtectedRuleViolationError,
   purifyExtractedMemory,
   salvageEphemeralStatusLines,
+  verifyProtectedRulesPreserved,
 } from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
 import {
   applyExplicitForget,
   MemoryTurnGuard,
   nextFenceState,
+  normalizeMemoryLine,
   reconcileSilentMemoryDeletions,
 } from "../../../../src/agent/agent-features/agent-memory/guardrail.js";
 import { InvalidMemoryOutputError } from "../../../../src/agent/agent-features/agent-memory/sections.js";
@@ -1255,5 +1261,1283 @@ describe("14-day retired-line anti-resurrection guard", () => {
     const nullOps = applyMemoryLineOps(sample, null, { nowMs: NOW });
     expect(nullOps.markdown).toBe(sample);
     expect(nullOps.mergeAndRetireCount).toBe(0);
+  });
+
+  it("annotates [PROTECTED] from the single classifier source of truth without mutating refs, hashes, or raw lines", () => {
+    const doc = [
+      "## Standing Rules",
+      "",
+      "- [permanent] Keep secrets in ignored root .env.",
+      "- Pin GOTOOLCHAIN=go1.26.5 for local Go builds.",
+      "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0.",
+      "- Always run pnpm typecheck before opening a PR.",
+      "",
+      "## Notes",
+      "",
+      "- 2026-12-10 Benchmark trial ran in 42ms.",
+      "- Team meets on Thursdays.",
+      "",
+    ].join("\n");
+
+    const plain = annotateMemoryLines(doc);
+    const marked = annotateMemoryLines(doc, { markProtected: true });
+
+    expect(marked.memorySha256).toBe(plain.memorySha256);
+    expect(marked.lines).toHaveLength(plain.lines.length);
+
+    for (let i = 0; i < plain.lines.length; i += 1) {
+      const a = plain.lines[i]!;
+      const b = marked.lines[i]!;
+      expect(b.ref).toBe(a.ref);
+      expect(b.hash).toBe(a.hash);
+      expect(b.rawLine).toBe(a.rawLine);
+      expect(b.normalizedLine).toBe(a.normalizedLine);
+      expect(b.protected).toBe(
+        isProtectedPermanentMemoryLine(b.normalizedLine),
+      );
+    }
+
+    const markedLines = marked.annotatedMarkdown.split("\n");
+    for (const entry of marked.lines) {
+      const rendered = markedLines[entry.lineNumber - 1]!;
+      expect(rendered.startsWith(`[${entry.ref}] `)).toBe(true);
+      if (entry.protected) {
+        expect(rendered).toBe(`[${entry.ref}] [PROTECTED] ${entry.rawLine}`);
+      } else {
+        expect(rendered).toBe(`[${entry.ref}] ${entry.rawLine}`);
+      }
+    }
+
+    const bounded = buildBoundedAnnotatedMemory(doc, 10_000, {
+      markProtected: true,
+    });
+    expect(bounded.text).toContain("[PROTECTED] - [permanent] Keep secrets");
+    expect(bounded.text).not.toContain("[PROTECTED] - Team meets on Thursdays");
+  });
+
+  it("reports all protected-rule violations together in strict mode and atomically skips only protected violations in skip mode while never weakening protection", () => {
+    const doc = [
+      "## Standing Rules",
+      "",
+      "- [permanent] Never publish private reports externally.",
+      "- Pin GOTOOLCHAIN=go1.26.5 in CI.",
+      "- Go 1.26.5",
+      "- Always run tests before commit.",
+      "",
+      "## Staging",
+      "",
+      "- [permanent] Require two approvals before deploy.",
+      "",
+      "## Production",
+      "",
+      "- [permanent] Require two approvals before deploy.",
+      "",
+      "## Work Notes",
+      "",
+      "- 2026-12-01 Checked staging logs for latency.",
+      "- 2026-12-02 Checked staging logs for latency again.",
+      "- 2026-12-03 Old scratch benchmark output.",
+      "- 2026-12-04 Untouched scratch note attached to bad merge.",
+      "- 2026-12-05 Another archived release note.",
+      "- 2026-12-06 Yet another archived release note.",
+      "- 2026-12-07 Yet another note for 25% ratio headroom.",
+      "- 2026-12-08 Final note for ratio headroom.",
+      "",
+    ].join("\n");
+
+    const ann = annotateMemoryLines(doc, { markProtected: true });
+    const refFor = (needle: string): string => {
+      const entry = ann.lines.find((line) => line.rawLine.includes(needle));
+      if (!entry) throw new Error(`Missing line for ${needle}`);
+      return entry.ref;
+    };
+    const stagingApproval = ann.lines.find(
+      (line) =>
+        line.section === "Staging" &&
+        line.rawLine.includes("Require two approvals"),
+    )!.ref;
+    const prodApproval = ann.lines.find(
+      (line) =>
+        line.section === "Production" &&
+        line.rawLine.includes("Require two approvals"),
+    )!.ref;
+
+    const neverRef = refFor("Never publish private reports");
+    const envRef = refFor("GOTOOLCHAIN=go1.26.5");
+    const goRef = refFor("- Go 1.26.5");
+    const alwaysRef = refFor("Always run tests before commit.");
+    const note1 = refFor("Checked staging logs for latency.");
+    const note2 = refFor("Checked staging logs for latency again.");
+    const note3 = refFor("Old scratch benchmark output.");
+    const note4 = refFor("Untouched scratch note attached to bad merge.");
+
+    const adversarialMixedOps = [
+      // Valid ordinary merge
+      {
+        op: "merge",
+        keep: note1,
+        drop: [note2],
+        merged_text: "- 2026-12-02 Checked staging logs for latency.",
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+      // Valid ordinary demote
+      {
+        op: "demote",
+        keep: null,
+        drop: null,
+        merged_text: null,
+        target: note3,
+        reason: null,
+        month_key: "2026-12",
+      },
+      // Adversarial 1: retire [permanent] rule
+      {
+        op: "retire",
+        keep: null,
+        drop: null,
+        merged_text: null,
+        target: neverRef,
+        reason: "stale",
+        month_key: null,
+      },
+      // Adversarial 2: demote ENV=value pin
+      {
+        op: "demote",
+        keep: null,
+        drop: null,
+        merged_text: null,
+        target: envRef,
+        reason: null,
+        month_key: "2026-12",
+      },
+      // Adversarial 3: rewrite Go version pin via merged_text while dropping an ordinary note
+      {
+        op: "merge",
+        keep: goRef,
+        drop: [note4],
+        merged_text: "- Go 1.26.50",
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+      // Adversarial 4: drop standing policy via merge into ordinary keep
+      {
+        op: "merge",
+        keep: refFor("Another archived release note."),
+        drop: [alwaysRef],
+        merged_text: null,
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+      // Adversarial 5: cross-section merge.drop of identical [permanent] rule
+      {
+        op: "merge",
+        keep: stagingApproval,
+        drop: [prodApproval],
+        merged_text: null,
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+    ];
+
+    // Strict mode (default) reports ALL 5 protected-rule refs in a single error.
+    let strictError: unknown;
+    try {
+      applyMemoryLineOps(doc, adversarialMixedOps, {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      });
+    } catch (error) {
+      strictError = error;
+    }
+    expect(strictError).toBeInstanceOf(InvalidMemoryOutputError);
+    const strictMessage = (strictError as Error).message;
+    for (const ref of [neverRef, envRef, goRef, alwaysRef, prodApproval]) {
+      expect(strictMessage).toContain(ref);
+    }
+
+    // Skip mode atomically drops ONLY the 5 adversarial ops and applies the 2 valid ops.
+    const salvaged = applyMemoryLineOps(doc, adversarialMixedOps, {
+      expectedMemorySha256: ann.memorySha256,
+      nowMs: NOW,
+      protectPermanentRules: true,
+      onProtectedViolation: "skip",
+    });
+
+    expect(salvaged.skippedProtectedOps).toHaveLength(5);
+    expect(salvaged.skippedProtectedOps.map((item) => item.kind)).toEqual([
+      "retire",
+      "demote",
+      "merge_rewrite",
+      "merge_drop",
+      "merge_drop",
+    ]);
+    expect(salvaged.mergeAndRetireCount).toBe(1);
+    expect(salvaged.demoteCount).toBe(1);
+
+    // Every single protected permanent rule survived 100% byte-for-byte intact.
+    expect(verifyProtectedRulesPreserved(doc, salvaged.markdown)).toBe(true);
+    expect(salvaged.markdown).toContain(
+      "- [permanent] Never publish private reports externally.",
+    );
+    expect(salvaged.markdown).toContain("- Pin GOTOOLCHAIN=go1.26.5 in CI.");
+    expect(salvaged.markdown).toContain("- Go 1.26.5");
+    expect(salvaged.markdown).not.toContain("- Go 1.26.50");
+    expect(salvaged.markdown).toContain("- Always run tests before commit.");
+    expect(
+      salvaged.markdown.match(
+        /- \[permanent\] Require two approvals before deploy\./gu,
+      ),
+    ).toHaveLength(2);
+
+    // Valid ops landed cleanly; ordinary line tied to skipped bad merge stayed untouched.
+    expect(salvaged.markdown).toContain(
+      "- 2026-12-02 Checked staging logs for latency.",
+    );
+    expect(salvaged.markdown).not.toContain(
+      "Checked staging logs for latency again.",
+    );
+    expect(salvaged.markdown).not.toContain("Old scratch benchmark output.");
+    expect(salvaged.markdown).toContain(
+      "Untouched scratch note attached to bad merge.",
+    );
+
+    // Structural corruption (e.g. unknown ref or duplicate target) STILL throws even in skip mode.
+    expect(() =>
+      applyMemoryLineOps(
+        doc,
+        [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: envRef,
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: "L9999#dead",
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+        {
+          expectedMemorySha256: ann.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+          onProtectedViolation: "skip",
+        },
+      ),
+    ).toThrow(/Unknown or stale memory line ref/iu);
+
+    expect(() =>
+      applyMemoryLineOps(
+        doc,
+        [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: note3,
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "merge",
+            keep: note3,
+            drop: [alwaysRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: ann.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+          onProtectedViolation: "skip",
+        },
+      ),
+    ).toThrow(/Memory line targeted twice/iu);
+
+    // verifyProtectedRulesPreserved detects any tampering or deletion.
+    expect(
+      verifyProtectedRulesPreserved(
+        doc,
+        doc.replace("- Go 1.26.5", "- Go 1.26.50"),
+      ),
+    ).toBe(false);
+    expect(
+      verifyProtectedRulesPreserved(
+        doc,
+        doc.replace(
+          "- [permanent] Never publish private reports externally.\n",
+          "",
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it("blocks NFKC full-width rewrites, inline double-space collapse, ordinary-keep substitution of protected drops, and unauthorized duplicate drops (P1-1)", () => {
+    const fullWidthRule = "- [pinned] Keep \uff21.txt untouched.";
+    const doubleSpaceRule = "- [pinned] Preserve `\u03b1  \u03b2` literally.";
+    const dupRule = "- [permanent] Never skip verification.";
+    const doc = [
+      "## Standing Rules",
+      "",
+      fullWidthRule,
+      doubleSpaceRule,
+      dupRule,
+      dupRule,
+      "",
+      "## Notes",
+      "",
+      "- Ordinary note alpha.",
+      "- Ordinary note beta.",
+      "- Ordinary note gamma.",
+      "- Ordinary note delta.",
+      "- Ordinary note epsilon.",
+      "- Ordinary note zeta.",
+      "- Ordinary note eta.",
+      "- Ordinary note theta.",
+      "",
+    ].join("\n");
+
+    const ann = annotateMemoryLines(doc, { markProtected: true });
+    const fullWidthRef = ann.lines.find(
+      (l) => l.rawLine === fullWidthRule,
+    )!.ref;
+    const doubleSpaceRef = ann.lines.find(
+      (l) => l.rawLine === doubleSpaceRule,
+    )!.ref;
+    const dupRefs = ann.lines
+      .filter((l) => l.rawLine === dupRule)
+      .map((l) => l.ref);
+    const ordinaryAlpha = ann.lines.find((l) =>
+      l.rawLine.includes("Ordinary note alpha."),
+    )!.ref;
+    const ordinaryBeta = ann.lines.find((l) =>
+      l.rawLine.includes("Ordinary note beta."),
+    )!.ref;
+
+    // 1. NFKC rewrite of full-width A -> ASCII A via merged_text must fail in strict mode and skip in skip mode.
+    const nfkcRewriteOp = {
+      op: "merge",
+      keep: fullWidthRef,
+      drop: [ordinaryAlpha],
+      merged_text: "- [pinned] Keep A.txt untouched.",
+      target: null,
+      reason: null,
+      month_key: null,
+    };
+    expect(() =>
+      applyMemoryLineOps(doc, [nfkcRewriteOp], {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      }),
+    ).toThrow(ProtectedRuleViolationError);
+    const skippedNfkc = applyMemoryLineOps(doc, [nfkcRewriteOp], {
+      expectedMemorySha256: ann.memorySha256,
+      nowMs: NOW,
+      protectPermanentRules: true,
+      onProtectedViolation: "skip",
+    });
+    expect(skippedNfkc.skippedProtectedOps).toHaveLength(1);
+    expect(skippedNfkc.markdown).toContain(fullWidthRule);
+    expect(skippedNfkc.markdown).not.toContain("Keep A.txt");
+
+    // 2. Ordinary keep + non-null merged_text attempting to replace protected double-space drop must be rejected.
+    const ordinaryKeepReplaceProtected = {
+      op: "merge",
+      keep: ordinaryBeta,
+      drop: [doubleSpaceRef],
+      merged_text: "- [pinned] Preserve `\u03b1 \u03b2` literally.",
+      target: null,
+      reason: null,
+      month_key: null,
+    };
+    expect(() =>
+      applyMemoryLineOps(doc, [ordinaryKeepReplaceProtected], {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      }),
+    ).toThrow(ProtectedRuleViolationError);
+    const skippedSpace = applyMemoryLineOps(
+      doc,
+      [ordinaryKeepReplaceProtected],
+      {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+        onProtectedViolation: "skip",
+      },
+    );
+    expect(skippedSpace.skippedProtectedOps).toHaveLength(1);
+    expect(skippedSpace.markdown).toContain(doubleSpaceRule);
+
+    // 3. Even exact-text merged_text on an ordinary keep cannot drop a protected line.
+    const ordinaryKeepExactReplace = {
+      op: "merge",
+      keep: ordinaryBeta,
+      drop: [doubleSpaceRef],
+      merged_text: doubleSpaceRule,
+      target: null,
+      reason: null,
+      month_key: null,
+    };
+    expect(() =>
+      applyMemoryLineOps(doc, [ordinaryKeepExactReplace], {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      }),
+    ).toThrow(ProtectedRuleViolationError);
+
+    // 4. verifyProtectedRulesPreserved rejects NFKC folding, double-space collapse, and unauthorized duplicate count drop.
+    expect(
+      verifyProtectedRulesPreserved(doc, doc.replace("\uff21.txt", "A.txt")),
+    ).toBe(false);
+    expect(
+      verifyProtectedRulesPreserved(
+        doc,
+        doc.replace("`\u03b1  \u03b2`", "`\u03b1 \u03b2`"),
+      ),
+    ).toBe(false);
+    expect(
+      verifyProtectedRulesPreserved(doc, doc.replace(`${dupRule}\n`, "")),
+    ).toBe(false);
+
+    // Authorized exact same-section duplicate merge with merged_text=null passes post-condition.
+    const deduped = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "merge",
+          keep: dupRefs[0]!,
+          drop: [dupRefs[1]!],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(
+      verifyProtectedRulesPreserved(
+        doc,
+        deduped.markdown,
+        deduped.authorizedProtectedDrops,
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects [PROTECTED] and [L<n>#<hash>] prompt-prefix leakage in merged_text, enforces UTF-8 byte caps on multibyte journals/retired entries, keeps Dream prompt lean, and reports overflow + multi-drop telemetry accurately (P1-4, P2-1, P2-2, P3-1, P3-2)", () => {
+    // P2-2: Dream instructions + output schema must stay well under 3,050 UTF-8 bytes
+    // so an 8K small model shrinking to 4,096 B still has generous room for refs.
+    const dreamOverhead =
+      Buffer.byteLength(memoryDreamInstructions(), "utf8") +
+      Buffer.byteLength(
+        JSON.stringify(memoryOutputSchema("consolidate")),
+        "utf8",
+      );
+    expect(dreamOverhead).toBeLessThanOrEqual(3_050);
+
+    // P1-4: 400 three-byte UTF-8 chars (1,200 bytes, < 1,000 UTF-16 code units)
+    // and 800 three-byte UTF-8 chars (2,400 bytes, < 2,000 UTF-16 code units)
+    // must strictly obey TeamHub's 1000-byte journal and 2000-byte retired UTF-8 limits.
+    const longMultibyteNote = `- 2026-12-24 ${"\u4e2d".repeat(400)}`;
+    const veryLongMultibyteNote = `- 2026-12-24 ${"\u4e2d".repeat(800)}`;
+    expect(longMultibyteNote.length).toBeLessThan(1_000);
+    expect(Buffer.byteLength(longMultibyteNote, "utf8")).toBeGreaterThan(1_000);
+
+    const mbDoc = [
+      "## Notes",
+      "",
+      longMultibyteNote,
+      "- Ordinary note A.",
+      "- Ordinary note B.",
+      "",
+      "## Rules",
+      "",
+      ...Array.from(
+        { length: 10 },
+        (_, i) => `- [permanent] Standing invariant ${i}.`,
+      ),
+      "",
+    ].join("\n");
+    const mbAnn = annotateMemoryLines(mbDoc, { markProtected: true });
+    const mbNoteRef = mbAnn.lines[0]!.ref;
+    const noteARef = mbAnn.lines[1]!.ref;
+    const noteBRef = mbAnn.lines[2]!.ref;
+    const ruleRefs = mbAnn.lines.slice(3).map((l) => l.ref);
+
+    const demotedMb = applyMemoryLineOps(
+      mbDoc,
+      [
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: mbNoteRef,
+          reason: null,
+          month_key: "2026-12",
+        },
+      ],
+      {
+        expectedMemorySha256: mbAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(demotedMb.demotedJournals).toHaveLength(1);
+    expect(
+      Buffer.byteLength(demotedMb.demotedJournals[0]!.entryLine, "utf8"),
+    ).toBeLessThanOrEqual(MAX_SALVAGED_JOURNAL_ENTRY_BYTES);
+
+    const retiredMb = makeRetiredMemoryEntry(
+      veryLongMultibyteNote,
+      "salvaged",
+      NOW,
+    );
+    expect(
+      Buffer.byteLength(retiredMb.normalized_text, "utf8"),
+    ).toBeLessThanOrEqual(2_000);
+
+    // P2-1: Echoing [PROTECTED] or [L<n>#<hash>] into merged_text throws a structural
+    // error in BOTH strict mode and skip mode.
+    for (const leaked of [
+      "[PROTECTED] - Ordinary note merged.",
+      "- [PROTECTED] Ordinary note merged.",
+      `${noteARef.startsWith("[") ? noteARef : `[${noteARef}]`} - Ordinary note merged.`,
+    ]) {
+      const leakOp = {
+        op: "merge",
+        keep: noteARef,
+        drop: [noteBRef],
+        merged_text: leaked,
+        target: null,
+        reason: null,
+        month_key: null,
+      };
+      for (const mode of ["throw", "skip"] as const) {
+        expect(() =>
+          applyMemoryLineOps(mbDoc, [leakOp], {
+            expectedMemorySha256: mbAnn.memorySha256,
+            nowMs: NOW,
+            protectPermanentRules: true,
+            onProtectedViolation: mode,
+          }),
+        ).toThrow(/prompt annotation prefixes/iu);
+      }
+    }
+
+    // P3-1: > 8 protected violations reports exact omitted count instead of silently dropping.
+    let overflowError: unknown;
+    try {
+      applyMemoryLineOps(
+        mbDoc,
+        ruleRefs.map((target) => ({
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target,
+          reason: null,
+          month_key: "2026-12",
+        })),
+        {
+          expectedMemorySha256: mbAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      );
+    } catch (error) {
+      overflowError = error;
+    }
+    expect(overflowError).toBeInstanceOf(ProtectedRuleViolationError);
+    expect((overflowError as Error).message).toContain(
+      "(+2 more protected-rule violations omitted)",
+    );
+
+    // P3-2: Single merge op dropping 2 protected lines counts as 1 skipped op with 2 refs.
+    const multiDropSkipped = applyMemoryLineOps(
+      mbDoc,
+      [
+        {
+          op: "merge",
+          keep: noteARef,
+          drop: [ruleRefs[0]!, ruleRefs[1]!],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: mbAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+        onProtectedViolation: "skip",
+      },
+    );
+    expect(multiDropSkipped.skippedProtectedOps).toHaveLength(1);
+    expect(multiDropSkipped.skippedProtectedOps[0]!.refs).toEqual([
+      ruleRefs[0]!,
+      ruleRefs[1]!,
+    ]);
+    expect(multiDropSkipped.skippedProtectedOps[0]!.kinds).toEqual([
+      "merge_drop",
+    ]);
+  });
+
+  it("preserves protected duplicates and whitespace variants in Stage-0, rejects >500 retire/demote batches atomically, blocks prompt-tag variants, preserves indented keep echoes, prevents truncated journal collisions, and keeps Dream prompt <= 2,700 B with undated-constraint guidance (R2 P1-1, P1-2, P2-1, P2-3, P2-5, P2-6)", () => {
+    // R2 P1-1: Stage-0 must never dedupe or alter protected permanent rules (full-width,
+    // indented duplicates, or inline code double-space variants).
+    const stage0ProtectedDoc = [
+      "## Standing Rules",
+      "",
+      "- [pinned] Keep \uff21.txt untouched.",
+      "- [pinned] Keep \uff21.txt untouched.",
+      "  - [pinned] Keep \uff21.txt untouched.",
+      "- [pinned] Preserve `\u03b1  \u03b2` literally.",
+      "- [pinned] Preserve `\u03b1 \u03b2` literally.",
+      "",
+    ].join("\n");
+    const stage0Res = salvageEphemeralStatusLines(stage0ProtectedDoc, {
+      nowMs: NOW,
+    });
+    expect(stage0Res.dedupedCount).toBe(0);
+    expect(stage0Res.salvaged).toHaveLength(0);
+    expect(stage0Res.cleanedMemory).toBe(stage0ProtectedDoc);
+    expect(
+      verifyProtectedRulesPreserved(
+        stage0ProtectedDoc,
+        stage0Res.cleanedMemory,
+      ),
+    ).toBe(true);
+
+    // R2 P1-2: > 500 retired/demoted ops (e.g. 1,001 demotes) must fail closed atomically
+    // instead of deleting source lines while truncating journals or retired entries.
+    const hugeDemoteLines = [
+      "## Logs",
+      "",
+      ...Array.from({ length: 1_005 }, (_, i) => `- 2026-12-01 log entry ${i}`),
+      "",
+    ].join("\n");
+    const hugeAnn = annotateMemoryLines(hugeDemoteLines);
+    const demote1001Ops = hugeAnn.lines.slice(0, 1_001).map((line) => ({
+      op: "demote",
+      keep: null,
+      drop: null,
+      merged_text: null,
+      target: line.ref,
+      reason: null,
+      month_key: "2026-12",
+    }));
+    for (const mode of ["throw", "skip"] as const) {
+      expect(() =>
+        applyMemoryLineOps(hugeDemoteLines, demote1001Ops, {
+          expectedMemorySha256: hugeAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+          onProtectedViolation: mode,
+        }),
+      ).toThrow(/exceeding the per-pass/iu);
+    }
+
+    // R2 P2-1: All 5 prompt-metadata prefix variants must be rejected in BOTH strict and skip modes.
+    const variantDoc = [
+      "## Rules",
+      "",
+      "- [permanent] Keep secrets safe.",
+      "",
+      "## Notes",
+      "",
+      "- Ordinary note 1.",
+      "- Ordinary note 2.",
+      "  - Indented ordinary child.",
+      "  - Duplicate indented ordinary child.",
+      "  - [pinned] Indented pinned child.",
+      "  - Duplicate ordinary child note to drop.",
+      "",
+    ].join("\n");
+    const varAnn = annotateMemoryLines(variantDoc, { markProtected: true });
+    const ord1 = varAnn.lines.find(
+      (l) => l.rawLine === "- Ordinary note 1.",
+    )!.ref;
+    const ord2 = varAnn.lines.find(
+      (l) => l.rawLine === "- Ordinary note 2.",
+    )!.ref;
+    const permRef = varAnn.lines.find((l) =>
+      l.rawLine.includes("Keep secrets safe"),
+    )!.ref;
+
+    const promptVariants = [
+      "[protected] note",
+      `- [${ord1}] [PROTECTED] note`,
+      `[${ord1.toUpperCase()}] note`,
+      "[PROTECTED]- note",
+      "[ PROTECTED ] note",
+    ];
+    for (const badMergedText of promptVariants) {
+      for (const mode of ["throw", "skip"] as const) {
+        expect(
+          () =>
+            applyMemoryLineOps(
+              variantDoc,
+              [
+                {
+                  op: "merge",
+                  keep: ord1,
+                  drop: [ord2],
+                  merged_text: badMergedText,
+                  target: null,
+                  reason: null,
+                  month_key: null,
+                },
+                {
+                  op: "retire",
+                  keep: null,
+                  drop: null,
+                  merged_text: null,
+                  target: permRef,
+                  reason: "stale",
+                  month_key: null,
+                },
+              ],
+              {
+                expectedMemorySha256: varAnn.memorySha256,
+                nowMs: NOW,
+                protectPermanentRules: true,
+                onProtectedViolation: mode,
+              },
+            ),
+          `variant ${badMergedText} in ${mode} mode`,
+        ).toThrow(/prompt annotation prefixes/iu);
+      }
+    }
+
+    // R2 P2-3: Echoing an indented keep verbatim as merged_text must preserve indentation
+    // on ordinary lines AND not trigger a false protected rewrite on indented [pinned] lines.
+    const indentedOrdKeep = varAnn.lines.find(
+      (l) => l.rawLine === "  - Indented ordinary child.",
+    )!.ref;
+    const indentedOrdDrop = varAnn.lines.find(
+      (l) => l.rawLine === "  - Duplicate indented ordinary child.",
+    )!.ref;
+    const indentedPinnedKeep = varAnn.lines.find(
+      (l) => l.rawLine === "  - [pinned] Indented pinned child.",
+    )!.ref;
+    const indentedOrdDrop2 = varAnn.lines.find(
+      (l) => l.rawLine === "  - Duplicate ordinary child note to drop.",
+    )!.ref;
+
+    const echoedOrdinary = applyMemoryLineOps(
+      variantDoc,
+      [
+        {
+          op: "merge",
+          keep: indentedOrdKeep,
+          drop: [indentedOrdDrop],
+          merged_text: "  - Indented ordinary child.",
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: varAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(echoedOrdinary.markdown.split("\n")).toContain(
+      "  - Indented ordinary child.",
+    );
+
+    const echoedPinned = applyMemoryLineOps(
+      variantDoc,
+      [
+        {
+          op: "merge",
+          keep: indentedPinnedKeep,
+          drop: [indentedOrdDrop2],
+          merged_text: "  - [pinned] Indented pinned child.",
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: varAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(echoedPinned.markdown.split("\n")).toContain(
+      "  - [pinned] Indented pinned child.",
+    );
+
+    // R2 P2-5: Two long multibyte+emoji lines with identical 1,100+ byte prefix and
+    // distinct tails (`first` vs `second`) must truncate to <= 1,000 B with distinct hashes.
+    const sharedPrefix = `${"\u4e2d".repeat(340)}\ud83d\ude80`.repeat(1);
+    const longFirst = `- 2026-12-24 ${sharedPrefix} first`;
+    const longSecond = `- 2026-12-24 ${sharedPrefix} second`;
+    const collisionDoc = `## Notes\n\n${longFirst}\n${longSecond}\n`;
+    const colAnn = annotateMemoryLines(collisionDoc);
+    const demotedBoth = applyMemoryLineOps(
+      collisionDoc,
+      [
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: colAnn.lines[0]!.ref,
+          reason: null,
+          month_key: "2026-12",
+        },
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: colAnn.lines[1]!.ref,
+          reason: null,
+          month_key: "2026-12",
+        },
+      ],
+      { expectedMemorySha256: colAnn.memorySha256, nowMs: NOW },
+    );
+    expect(demotedBoth.demotedJournals).toHaveLength(2);
+    const [j1, j2] = demotedBoth.demotedJournals;
+    expect(Buffer.byteLength(j1!.entryLine, "utf8")).toBeLessThanOrEqual(
+      MAX_SALVAGED_JOURNAL_ENTRY_BYTES,
+    );
+    expect(Buffer.byteLength(j2!.entryLine, "utf8")).toBeLessThanOrEqual(
+      MAX_SALVAGED_JOURNAL_ENTRY_BYTES,
+    );
+    expect(j1!.entryLine).not.toBe(j2!.entryLine);
+    expect(j1!.entryLine).toMatch(/\[#[0-9a-f]{8}\]$/u);
+    expect(j2!.entryLine).toMatch(/\[#[0-9a-f]{8}\]$/u);
+
+    // R2 P2-6: Dream prompt preserves explicit non-retirement of unmarked decisions,
+    // owner preferences, and undated constraints while staying <= 2,700 B total overhead.
+    const dreamPrompt = memoryDreamInstructions();
+    expect(dreamPrompt).toContain(
+      "NEVER retire unmarked explicit decisions, owner preferences, or undated constraints",
+    );
+    const dreamOverhead =
+      Buffer.byteLength(dreamPrompt, "utf8") +
+      Buffer.byteLength(
+        JSON.stringify(memoryOutputSchema("consolidate")),
+        "utf8",
+      );
+    expect(dreamOverhead).toBeLessThanOrEqual(2_700);
+  });
+
+  it("preserves ordinary indented, bullet, and inline-space variants in Stage-0 while deduplicating truly identical lines (R3 P1-A)", () => {
+    // Child before top-level and top-level before child must both stay intact.
+    const childFirst = "## Notes\n\n- Parent\n  - note\n- note\n";
+    const childFirstRes = salvageEphemeralStatusLines(childFirst, {
+      nowMs: NOW,
+    });
+    expect(childFirstRes.dedupedCount).toBe(0);
+    expect(childFirstRes.salvaged).toHaveLength(0);
+    expect(childFirstRes.cleanedMemory).toBe(childFirst);
+
+    const topFirst = "## Notes\n\n- Parent\n- note\n  - note\n";
+    const topFirstRes = salvageEphemeralStatusLines(topFirst, { nowMs: NOW });
+    expect(topFirstRes.dedupedCount).toBe(0);
+    expect(topFirstRes.salvaged).toHaveLength(0);
+    expect(topFirstRes.cleanedMemory).toBe(topFirst);
+
+    // Inline consecutive spaces and distinct bullet markers must not collide.
+    const spaceAndBullet = [
+      "## Notes",
+      "",
+      "- `\u03b1 \u03b2`",
+      "- `\u03b1  \u03b2`",
+      "- note",
+      "* note",
+      "",
+    ].join("\n");
+    const spaceRes = salvageEphemeralStatusLines(spaceAndBullet, {
+      nowMs: NOW,
+    });
+    expect(spaceRes.dedupedCount).toBe(0);
+    expect(spaceRes.cleanedMemory).toBe(spaceAndBullet);
+
+    // Truly exact duplicate ordinary lines (ignoring trailing horizontal spaces) dedupe normally.
+    const exactDup = [
+      "## Notes",
+      "",
+      "- Keep workspace clean   ",
+      "- Keep workspace clean",
+      "  - Keep workspace clean",
+      "",
+    ].join("\n");
+    const exactDupRes = salvageEphemeralStatusLines(exactDup, { nowMs: NOW });
+    expect(exactDupRes.dedupedCount).toBe(1);
+    expect(exactDupRes.cleanedMemory.split("\n")).toContain(
+      "  - Keep workspace clean",
+    );
+    expect(
+      exactDupRes.cleanedMemory
+        .split("\n")
+        .filter((l) => l.trimEnd() === "- Keep workspace clean"),
+    ).toHaveLength(1);
+  });
+
+  it("rejects indented unbulleted prompt annotation prefixes across strict and skip modes while keeping mid-line brackets and indented merges intact (R3 P2-A)", () => {
+    const doc = [
+      "## Notes",
+      "",
+      "  - Indented ordinary line A",
+      "- Ordinary duplicate B",
+      "- [permanent] Keep secrets private.",
+      "- Ordinary context line C",
+      "- Ordinary context line D",
+      "",
+    ].join("\n");
+    const ann = annotateMemoryLines(doc);
+    const keepRef = ann.lines.find(
+      (l) => l.rawLine === "  - Indented ordinary line A",
+    )!.ref;
+    const dropRef = ann.lines.find(
+      (l) => l.rawLine === "- Ordinary duplicate B",
+    )!.ref;
+    const protRef = ann.lines.find(
+      (l) => l.rawLine === "- [permanent] Keep secrets private.",
+    )!.ref;
+
+    for (const badMergedText of [
+      "  [PROTECTED] note",
+      "  [L3#23c1] note",
+      "\t[protected] note",
+      `\t[${keepRef}] note`,
+    ]) {
+      const badMergeOp = {
+        op: "merge",
+        keep: keepRef,
+        drop: [dropRef],
+        merged_text: badMergedText,
+        target: null,
+        reason: null,
+        month_key: null,
+      };
+      // 1. Normal mode (protectPermanentRules: false)
+      expect(() =>
+        applyMemoryLineOps(doc, [badMergeOp], {
+          expectedMemorySha256: ann.memorySha256,
+          nowMs: NOW,
+        }),
+      ).toThrow(/prompt annotation prefixes/iu);
+
+      // 2. Mixed fallback mode (protectPermanentRules: true, onProtectedViolation: "skip")
+      expect(() =>
+        applyMemoryLineOps(
+          doc,
+          [
+            {
+              op: "retire",
+              keep: null,
+              drop: null,
+              merged_text: null,
+              target: protRef,
+              reason: "should skip",
+              month_key: null,
+            },
+            badMergeOp,
+          ],
+          {
+            expectedMemorySha256: ann.memorySha256,
+            nowMs: NOW,
+            protectPermanentRules: true,
+            onProtectedViolation: "skip",
+          },
+        ),
+      ).toThrow(/prompt annotation prefixes/iu);
+    }
+
+    // Positive: mid-line [brackets] and indented keep retain exact leading indentation.
+    const valid = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "merge",
+          keep: keepRef,
+          drop: [dropRef],
+          merged_text: "  - Indented ordinary line [brackets] kept",
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      { expectedMemorySha256: ann.memorySha256, nowMs: NOW },
+    );
+    expect(valid.markdown.split("\n")).toContain(
+      "  - Indented ordinary line [brackets] kept",
+    );
+    expect(valid.appliedOpsCount).toBe(1);
+  });
+
+  it("preserves distinct retired fingerprints for punctuation-sensitive facts (C vs C++) and counts multi-drop merge as 1 applied op (R3 P2-C, P3-A)", () => {
+    const doc = [
+      "## Build",
+      "",
+      "- compiled using C",
+      "- compiled using C++",
+      "- keep merged summary",
+      "- redundant copy 1",
+      "- redundant copy 2",
+      "- unrelated line 1",
+      "- unrelated line 2",
+      "- unrelated line 3",
+      "- unrelated line 4",
+      "- unrelated line 5",
+      "- unrelated line 6",
+      "- unrelated line 7",
+      "- unrelated line 8",
+      "- unrelated line 9",
+      "- unrelated line 10",
+      "- unrelated line 11",
+      "- unrelated line 12",
+      "- unrelated line 13",
+      "",
+    ].join("\n");
+    const ann = annotateMemoryLines(doc);
+    const refFor = (raw: string) =>
+      ann.lines.find((l) => l.rawLine === raw)!.ref;
+
+    const retiredBoth = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "retire",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: refFor("- compiled using C"),
+          reason: "obsolete",
+          month_key: null,
+        },
+        {
+          op: "retire",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: refFor("- compiled using C++"),
+          reason: "obsolete",
+          month_key: null,
+        },
+      ],
+      { expectedMemorySha256: ann.memorySha256, nowMs: NOW },
+    );
+    expect(retiredBoth.retiredLines).toHaveLength(2);
+    expect(retiredBoth.retiredLines[0]!.fingerprint).not.toBe(
+      retiredBoth.retiredLines[1]!.fingerprint,
+    );
+    const entryC = makeRetiredMemoryEntry("- compiled using C", "retired", NOW);
+    const entryCpp = makeRetiredMemoryEntry(
+      "- compiled using C++",
+      "retired",
+      NOW,
+    );
+    expect(entryC.fingerprint).not.toBe(entryCpp.fingerprint);
+
+    // P3-A: 1 merge with 2 drops -> appliedOpsCount=1, mergeAndRetireCount=2.
+    const multiDropMerge = applyMemoryLineOps(
+      doc,
+      [
+        {
+          op: "merge",
+          keep: refFor("- keep merged summary"),
+          drop: [refFor("- redundant copy 1"), refFor("- redundant copy 2")],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      { expectedMemorySha256: ann.memorySha256, nowMs: NOW },
+    );
+    expect(multiDropMerge.appliedOpsCount).toBe(1);
+    expect(multiDropMerge.mergeAndRetireCount).toBe(2);
+  });
+
+  it("blocks >2,000 B retired lines across bullet swaps and origin/main legacy fingerprints without merging C vs C++ or false-blocking distinct endings (R4 P2-2)", () => {
+    // 1. Storage fingerprints for C vs C++ stay distinct (2 separate entries).
+    const entryC = makeRetiredMemoryEntry("- compiled using C", "retired", NOW);
+    const entryCpp = makeRetiredMemoryEntry(
+      "- compiled using C++",
+      "retired",
+      NOW,
+    );
+    expect(entryC.fingerprint).not.toBe(entryCpp.fingerprint);
+
+    const baseline = "## Notes\n\n- unrelated baseline fact\n";
+
+    // 2. 2,003 B URL line written by HEAD: bullet swap `- ` <-> `* ` is blocked;
+    //    same 2,000 B prefix with a different last character is allowed.
+    const longUrlDash = `- https://example.test/${"z".repeat(1980)}`;
+    const longUrlStar = `* https://example.test/${"z".repeat(1980)}`;
+    const longUrlDiffEnd = `* https://example.test/${"z".repeat(1979)}y`;
+    expect(Buffer.byteLength(longUrlDash, "utf8")).toBe(2_003);
+
+    const headUrlRetired = [
+      makeRetiredMemoryEntry(longUrlDash, "forgotten", NOW),
+    ];
+    const swapDashToStar = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longUrlStar}\n`,
+      headUrlRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(swapDashToStar.blocked).toHaveLength(1);
+    expect(swapDashToStar.markdown).not.toContain(longUrlStar);
+
+    const headUrlStarRetired = [
+      makeRetiredMemoryEntry(longUrlStar, "forgotten", NOW),
+    ];
+    const swapStarToDash = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longUrlDash}\n`,
+      headUrlStarRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(swapStarToDash.blocked).toHaveLength(1);
+    expect(swapStarToDash.markdown).not.toContain(longUrlDash);
+
+    const urlDiffEndingAllowed = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longUrlDiffEnd}\n`,
+      headUrlRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(urlDiffEndingAllowed.blocked).toHaveLength(0);
+    expect(urlDiffEndingAllowed.markdown).toContain(longUrlDiffEnd);
+
+    // 3. 3,671 B space-separated line written by HEAD: verbatim and bullet-swap
+    //    are both blocked, while same >2,000 B prefix + different substantive
+    //    ending is NOT falsely blocked.
+    const labelsAll = Array.from({ length: 420 }, (_, i) => `label${i}`);
+    const longSpacedDash = `- ${labelsAll.join(" ")}`;
+    const longSpacedStar = `* ${labelsAll.join(" ")}`;
+    const longSpacedDiffEnd = `- ${[
+      ...labelsAll.slice(0, 230),
+      ...Array.from({ length: 190 }, (_, i) => `other${230 + i}`),
+    ].join(" ")}`;
+    expect(Buffer.byteLength(longSpacedDash, "utf8")).toBe(3_671);
+
+    const headSpacedRetired = [
+      makeRetiredMemoryEntry(longSpacedDash, "forgotten", NOW),
+    ];
+    const spacedVerbatim = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedDash}\n`,
+      headSpacedRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(spacedVerbatim.blocked).toHaveLength(1);
+    expect(spacedVerbatim.markdown).not.toContain(longSpacedDash);
+
+    const spacedSwapped = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedStar}\n`,
+      headSpacedRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(spacedSwapped.blocked).toHaveLength(1);
+    expect(spacedSwapped.markdown).not.toContain(longSpacedStar);
+
+    const spacedDiffEndAllowed = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedDiffEnd}\n`,
+      headSpacedRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(spacedDiffEndAllowed.blocked).toHaveLength(0);
+    expect(spacedDiffEndAllowed.markdown).toContain(longSpacedDiffEnd);
+
+    // 4. Legacy origin/main-format retired entries (semantic fingerprint +
+    //    2,000-char truncated text) replayed to HEAD still block verbatim and
+    //    bullet-swapped re-adds while permitting different endings.
+    const makeLegacyEntry = (line: string) => ({
+      normalized_text: normalizeMemoryLine(line).slice(0, 2_000),
+      fingerprint: legacyMemoryLineFingerprint(line),
+      reason: "forgotten" as const,
+      retired_at: new Date(NOW).toISOString(),
+      expires_at: new Date(NOW + ANTI_RESURRECTION_WINDOW_MS).toISOString(),
+    });
+    const legacyRetired = [
+      makeLegacyEntry(longUrlDash),
+      makeLegacyEntry(longSpacedDash),
+    ];
+
+    const legacyUrlVerbatim = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longUrlDash}\n`,
+      legacyRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(legacyUrlVerbatim.blocked).toHaveLength(1);
+    expect(legacyUrlVerbatim.markdown).not.toContain(longUrlDash);
+
+    const legacySpacedVerbatim = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedDash}\n`,
+      legacyRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(legacySpacedVerbatim.blocked).toHaveLength(1);
+    expect(legacySpacedVerbatim.markdown).not.toContain(longSpacedDash);
+
+    const legacySpacedSwapped = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedStar}\n`,
+      legacyRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(legacySpacedSwapped.blocked).toHaveLength(1);
+
+    const legacyDiffEndAllowed = filterResurrectedMemoryLines(
+      baseline,
+      `${baseline}${longSpacedDiffEnd}\n`,
+      legacyRetired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(legacyDiffEndAllowed.blocked).toHaveLength(0);
+    expect(legacyDiffEndAllowed.markdown).toContain(longSpacedDiffEnd);
   });
 });

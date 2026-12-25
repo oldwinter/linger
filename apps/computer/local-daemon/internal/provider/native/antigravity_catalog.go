@@ -20,9 +20,10 @@ import (
 const maxAntigravityContextWindow = 100_000_000
 
 var (
-	antigravityProbeUsageWait   = 250 * time.Millisecond
-	antigravityProbeUsageSettle = 40 * time.Millisecond
-	antigravityProbeCatalogWait = 500 * time.Millisecond
+	antigravityProbeUsageWait        = 250 * time.Millisecond
+	antigravityProbeUsageSettle      = 40 * time.Millisecond
+	antigravityProbeCatalogWait      = 1200 * time.Millisecond
+	antigravityProbeCatalogRetryWait = 4800 * time.Millisecond
 )
 
 // ErrAntigravityProbePrepare marks failures preparing the isolated local
@@ -289,7 +290,7 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			case !hasModels && !retryHasModels:
 				// Either session can publish its catalog while the retry is in flight.
 				result.Stage = "catalog_retry"
-				session = observer.waitConfigOptions(ctx, retry, session)
+				session = observer.waitConfigOptionsFor(ctx, antigravityCatalogRetryWait(ctx), retry, session)
 			case retryHasModels && (!hasModels || antigravitySessionHasAvailableModels(retry)):
 				session = retry
 			case antigravitySessionHasAvailableModels(retry):
@@ -498,7 +499,37 @@ func (o *antigravityUsageObserver) updatedSession(session acpSession) (acpSessio
 	return session, true
 }
 
+func antigravityCatalogRetryWait(ctx context.Context) time.Duration {
+	wait := antigravityProbeCatalogWait
+	if wait <= 0 {
+		return wait
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return wait
+	}
+	maxRetry := antigravityProbeCatalogRetryWait
+	if scaled := wait * 4; scaled < maxRetry {
+		maxRetry = scaled
+	}
+	if maxRetry <= wait {
+		return wait
+	}
+	// Expand catalog_retry patience when the enclosing probe budget has ample
+	// headroom (such as production 15s-30s probes), leaving room for context
+	// window sweeps and clean shutdown while keeping tight caller budgets
+	// deterministic.
+	if headroom := time.Until(deadline) / 3; headroom > wait {
+		return min(headroom, maxRetry)
+	}
+	return wait
+}
+
 func (o *antigravityUsageObserver) waitConfigOptions(ctx context.Context, primary acpSession, fallbacks ...acpSession) acpSession {
+	return o.waitConfigOptionsFor(ctx, antigravityProbeCatalogWait, primary, fallbacks...)
+}
+
+func (o *antigravityUsageObserver) waitConfigOptionsFor(ctx context.Context, wait time.Duration, primary acpSession, fallbacks ...acpSession) acpSession {
 	check := func() (acpSession, bool) {
 		if session, ok := o.updatedSession(primary); ok {
 			return session, true
@@ -513,7 +544,7 @@ func (o *antigravityUsageObserver) waitConfigOptions(ctx context.Context, primar
 	if session, ok := check(); ok {
 		return session
 	}
-	timer := time.NewTimer(antigravityProbeCatalogWait)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
 		select {

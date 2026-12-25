@@ -75,6 +75,38 @@ const ENGINEERING_ALLOWED_PANEL_SET: ReadonlySet<PanelTabKind> = new Set(
   ENGINEERING_ALLOWED_RIGHT_PANEL_TABS,
 );
 
+/**
+ * Everyday Mode 8-item Settings routes + compatible route aliases.
+ * - Appearance & Habits: `general`, `shortcuts`
+ * - AI & Voice: `models`, `voice`, `my-rules`
+ * - Devices, Files & Privacy: `channels` (aliases `phones`), `system` (aliases
+ *   `resources` and `privacy-router`), `about`
+ */
+export const EVERYDAY_SETTINGS_PRIMARY_SEGMENTS = [
+  "general",
+  "shortcuts",
+  "models",
+  "voice",
+  "my-rules",
+  "channels",
+  "system",
+  "about",
+] as const;
+
+export const EVERYDAY_SETTINGS_ALLOWED_SEGMENTS: ReadonlySet<string> = new Set([
+  ...EVERYDAY_SETTINGS_PRIMARY_SEGMENTS,
+  "phones",
+  "resources",
+  "privacy-router",
+]);
+
+export function isEngineeringOnlySettingsSegment(
+  segment: string | undefined,
+): boolean {
+  if (!segment) return false;
+  return !EVERYDAY_SETTINGS_ALLOWED_SEGMENTS.has(segment);
+}
+
 export interface InterfaceLayoutPolicy {
   readonly mode: InterfaceMode;
   readonly layoutKind: LayoutKind;
@@ -92,6 +124,19 @@ export interface InterfaceLayoutPolicy {
   readonly showSecondarySidebarCrewControls: boolean;
   readonly showSecondarySidebarAdvancedFilters: boolean;
   readonly showPrimaryRailCustomization: boolean;
+  readonly settingsLayout: LayoutKind;
+  readonly showSettingsEngineeringTelemetry: boolean;
+  readonly showModelEngineeringTelemetry: boolean;
+  readonly showVoiceDiagnostics: boolean;
+  readonly showSystemEngineeringTabs: boolean;
+  readonly showComposerTerminalAction: boolean;
+  readonly showIdleComposerNetworkPill: boolean;
+  readonly contextGaugeThresholdPercent: number;
+  readonly defaultNaturalReading: boolean;
+  readonly showTurnCodeDiffDrawer: boolean;
+  readonly showLiveRunCliDetails: boolean;
+  readonly simplifyApprovalCards: boolean;
+  readonly allowEverydayLabsEntries: boolean;
 }
 
 const EVERYDAY_POLICY: InterfaceLayoutPolicy = {
@@ -111,6 +156,19 @@ const EVERYDAY_POLICY: InterfaceLayoutPolicy = {
   showSecondarySidebarCrewControls: false,
   showSecondarySidebarAdvancedFilters: false,
   showPrimaryRailCustomization: false,
+  settingsLayout: "everyday",
+  showSettingsEngineeringTelemetry: false,
+  showModelEngineeringTelemetry: false,
+  showVoiceDiagnostics: false,
+  showSystemEngineeringTabs: false,
+  showComposerTerminalAction: false,
+  showIdleComposerNetworkPill: false,
+  contextGaugeThresholdPercent: 75,
+  defaultNaturalReading: true,
+  showTurnCodeDiffDrawer: false,
+  showLiveRunCliDetails: false,
+  simplifyApprovalCards: true,
+  allowEverydayLabsEntries: true,
 };
 
 const ENGINEERING_POLICY: InterfaceLayoutPolicy = {
@@ -130,6 +188,19 @@ const ENGINEERING_POLICY: InterfaceLayoutPolicy = {
   showSecondarySidebarCrewControls: true,
   showSecondarySidebarAdvancedFilters: true,
   showPrimaryRailCustomization: true,
+  settingsLayout: "engineering",
+  showSettingsEngineeringTelemetry: true,
+  showModelEngineeringTelemetry: true,
+  showVoiceDiagnostics: true,
+  showSystemEngineeringTabs: true,
+  showComposerTerminalAction: true,
+  showIdleComposerNetworkPill: true,
+  contextGaugeThresholdPercent: 60,
+  defaultNaturalReading: false,
+  showTurnCodeDiffDrawer: true,
+  showLiveRunCliDetails: true,
+  simplifyApprovalCards: false,
+  allowEverydayLabsEntries: true,
 };
 
 /**

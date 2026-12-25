@@ -3,6 +3,7 @@ import {
   Attachment01Icon,
   CheckListIcon,
   ComputerTerminal01Icon,
+  Folder01Icon,
   PlayIcon,
   PlusSignIcon,
   UserGroupIcon,
@@ -31,6 +32,10 @@ import type { RoomTool } from "./discovery";
 import { interfaceLayoutMessages as lm } from "./interface-layout.messages";
 import { resolveLayoutPolicyFromContext } from "./layout-policy";
 import { modeMessages as m } from "./mode.messages";
+import {
+  CHOOSE_WORKING_FOLDER_EVENT,
+  hasDesktopWorkingFolderBridge,
+} from "./working-folder-entry";
 import { useInterfaceMode } from "./workspace-context";
 
 function toolMenuIcon(tool: RoomTool) {
@@ -60,7 +65,7 @@ function useTools(): Array<{
   const tools: RoomTool[] = [];
   if (routinesEnabled) tools.push("routines");
   tools.push("agentTasks");
-  if (policy.showEngineeringNavItems && terminalWorkspaceEnabled) {
+  if (policy.showComposerTerminalAction && terminalWorkspaceEnabled) {
     tools.push("terminals");
   }
   if (!mode?.inChat) return [];
@@ -85,8 +90,15 @@ function useTools(): Array<{
 
 export function ComposerTools({ attach }: { attach: () => void }) {
   const t = useT();
+  const mode = useInterfaceMode();
+  const policy = resolveLayoutPolicyFromContext(mode);
   const tools = useTools();
   const teachTask = useOptionalTeachTask();
+  const showWorkingFolder = Boolean(
+    policy.showWorkingFolderHeaderEntry &&
+    mode?.direct &&
+    hasDesktopWorkingFolderBridge(),
+  );
   const currentChatItems: ActionMenuItem[] = [
     {
       icon: <Icon icon={Attachment01Icon} size={14} />,
@@ -94,6 +106,22 @@ export function ComposerTools({ attach }: { attach: () => void }) {
       label: t(m.attach),
       onSelect: attach,
     },
+    ...(showWorkingFolder
+      ? [
+          {
+            icon: <Icon icon={Folder01Icon} size={14} />,
+            id: "composer-working-folder",
+            label: t(lm.composerWorkingFolderAction),
+            onSelect: () => {
+              window.dispatchEvent(
+                new CustomEvent(CHOOSE_WORKING_FOLDER_EVENT, {
+                  cancelable: true,
+                }),
+              );
+            },
+          },
+        ]
+      : []),
     ...(teachTask
       ? [
           {

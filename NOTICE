@@ -194,18 +194,30 @@ README demo materials
     Copyright (c) 2025-2026 yetone. MIT License.
     Source: https://github.com/yetone/alma
     Reference commits:
-      - e5e84ba580b0196df01ff47992bf2cacbb267dd1 (herdr prompt/terminal UX patterns)
-      - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (cross-conversation image gallery,
-        per-account soft-hide table, and row-major masonry layout invariants)
+      - e5e84ba580b0196df01ff47992bf2cacbb267dd1 (herdr-core prompt/terminal UX patterns)
+      - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (desktop floating Watch PiP stack,
+        dismiss cooldown, non-focus-stealing display, and macOS workspace flags;
+        cross-conversation image gallery, per-account soft-hide table, and
+        row-major masonry layout invariants)
     Reference scope: shared/lib/herdr/prompt.ts, terminal UX patterns
     (structured interactive prompt detection, double-check pre-send guards,
-    per-turn change summaries, and conversation stability invariants), and
-    server-go/internal/gallery + postmortem/020-gallery-masonry-layout.md patterns.
+    per-turn change summaries, and conversation stability invariants), desktop
+    floating Watch PiP stack, and server-go/internal/gallery +
+    postmortem/020-gallery-masonry-layout.md patterns.
     Adapted / inspired files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/desktop/src/shared/watch-pip-api.ts
+      apps/desktop/src/main/watch-pip-lingerx/module.ts
+      apps/desktop/src/main/watch-pip-lingerx/window-geometry.ts
+      apps/desktop/src/main/watch-pip-lingerx/ipc.ts
+      apps/desktop/src/preload/watch-pip-lingerx.ts
+      apps/desktop/src/shell/watch-pip-lingerx.html
+      apps/desktop/src/shell/watch-pip-lingerx.messages.ts
+      apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-controls.tsx
+      apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-lingerx.messages.ts
       apps/teamhub/migrations/01044_library_image_gallery.sql
       apps/teamhub/internal/store/queries/library_gallery.sql
       apps/teamhub/internal/document/gallery.go

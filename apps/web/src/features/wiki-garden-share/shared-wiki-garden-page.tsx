@@ -373,7 +373,7 @@ function SharedGardenSurface({ token }: { token: string }) {
                 {snapshot.description}
               </p>
             ) : null}
-            <p className="mt-2 text-xs text-app-muted">
+            <p className="mt-2 text-xs text-app-muted tabular-nums">
               {t(m.pageCount, { count: snapshot.page_count })} &middot;{" "}
               {t(m.snapshotCreatedAt, {
                 date: formatDateTime(
