@@ -752,13 +752,15 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	// InstalledAt and days since install.
 	var installedAt *time.Time
 	daysSinceInstall := 0
-	if snap.InstalledAt != nil && !snap.InstalledAt.IsZero() {
+	hasInstalledAt := snap.InstalledAt != nil && !snap.InstalledAt.IsZero()
+	if hasInstalledAt {
 		utc := snap.InstalledAt.UTC()
 		installedAt = &utc
-		diff := nowUTC.Sub(utc)
-		if diff > 0 {
-			daysSinceInstall = int(diff.Hours()/24) + 1
-		} else {
+		installedLocal := snap.InstalledAt.In(loc)
+		installedDate := time.Date(installedLocal.Year(), installedLocal.Month(), installedLocal.Day(), 0, 0, 0, 0, time.UTC)
+		todayDate := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, time.UTC)
+		daysSinceInstall = int(todayDate.Sub(installedDate).Hours()/24) + 1
+		if daysSinceInstall < 1 {
 			daysSinceInstall = 1
 		}
 	}
@@ -793,6 +795,9 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	}
 
 	activeDays := len(activeDaySet)
+	if hasInstalledAt && activeDays > daysSinceInstall {
+		daysSinceInstall = activeDays
+	}
 	isSparse := totalEvents < 5 || activeDays < 2
 
 	// Deterministic 4-axis fingerprint & archetype.
