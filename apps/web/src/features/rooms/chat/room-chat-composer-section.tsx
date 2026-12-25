@@ -800,6 +800,12 @@ export function RoomChatComposerSection({
   const [hasDocuments, setHasDocuments] = useState(
     Boolean(initialDraft.documentContexts?.length),
   );
+  const [hasBlockQuote, setHasBlockQuote] = useState(
+    Boolean(initialDraft.blockQuote),
+  );
+  useEffect(() => {
+    setHasBlockQuote(Boolean(initialDraft.blockQuote));
+  }, [initialDraft.blockQuote]);
   const privacy = usePrivacyHold({
     accountId: draftScope.accountId,
     tenantId,
@@ -812,6 +818,7 @@ export function RoomChatComposerSection({
       liveDraftBody.trim() ||
       hasFiles ||
       hasDocuments ||
+      hasBlockQuote ||
       (pendingHighRiskSend &&
         !pendingHighRiskSend.composition.validateQueuedSend) ||
       interactions.selectedContextMessages.length,
@@ -977,8 +984,11 @@ export function RoomChatComposerSection({
 
   const confirmHighRiskSend = async (masked: boolean) => {
     const pending = pendingHighRiskSend;
-    if (!pending || !privacy.allowed(pending.composition.validateQueuedSend))
+    if (!pending) return;
+    if (!privacy.allowed(pending.composition.validateQueuedSend)) {
+      setPendingHighRiskSend(null);
       return;
+    }
     setPendingHighRiskSend(null);
     if (pending.confirmStillValid && !pending.confirmStillValid()) return;
     try {
@@ -1458,6 +1468,7 @@ export function RoomChatComposerSection({
                 initial: initialDraft.blockQuote,
                 messages: orderedMessages,
                 onChange: (blockQuote) => {
+                  setHasBlockQuote(Boolean(blockQuote));
                   setPendingHighRiskSend(null);
                   writeRoomComposerDraft(draftScope, {
                     ...readRoomComposerDraft(draftScope),

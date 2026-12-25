@@ -27,6 +27,7 @@ import {
   getLocalQueueSnapshot,
 } from "../chat/model-recovery-lingerx/local-queue-storage";
 import { createRoomProjection } from "../chat/room-projection";
+import { writeRoomComposerDraft } from "../room-drafts";
 import { useRoomRename } from "../room-nav-actions";
 import {
   roomMembersQueryKey,
@@ -228,4 +229,54 @@ it("releases just the reviewed queue item while the composer is held", async () 
   expect(editor).toHaveValue("Private draft");
   expect(screen.getByText("Continue sending")).toBeVisible();
   expect(posts()).toHaveLength(1);
+});
+
+it("holds block quote-only drafts through member joins and body removal", async () => {
+  const { cache, runtime, posts, members } = await chat();
+  const source = runtime.seed.messagesByRoom.get(roomId)![0]!;
+  const markdown = "| Topic | Detail |\n| --- | --- |\n| Hold | Private |";
+  source.raw_message = markdown;
+  source.segments = [{ type: "text", content: markdown }];
+  writeRoomComposerDraft(scope, {
+    body: "",
+    blockQuote: {
+      kind: "table",
+      markdown,
+      messageId: source.id,
+      start: 0,
+    },
+    documentContexts: [],
+    documentReferences: [],
+    mentions: [],
+    skillReferences: [],
+  });
+  await renderRoomChat(runtime, cache);
+  expect(await screen.findByLabelText("Quoted table")).toBeVisible();
+
+  const joined = [
+    ...members,
+    {
+      ...members[1]!,
+      actor: {
+        ...members[1]!.actor,
+        id: "new-participant",
+        display_name: "Sam",
+      },
+    },
+  ];
+  act(() => {
+    cache.setQueryData(roomMembersQueryKey(tenantId, roomId), {
+      items: joined,
+      page: { has_more: false },
+    });
+  });
+  await screen.findByText("Continue sending");
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  expect(posts()).toHaveLength(0);
+
+  const editor = screen.getByLabelText("Message Room");
+  fireEvent.change(editor, { target: { value: "See table" } });
+  fireEvent.change(editor, { target: { value: "" } });
+  expect(screen.getByText("Continue sending")).toBeVisible();
+  expect(screen.getByLabelText("Quoted table")).toBeVisible();
 });
