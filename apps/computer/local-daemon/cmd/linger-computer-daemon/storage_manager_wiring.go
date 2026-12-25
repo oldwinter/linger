@@ -141,6 +141,30 @@ func newDaemonStorageManager(
 			}
 			return toolManager.TryClaimTransientDirForCleanup(dir)
 		},
+		ActiveContextKeys: func() []string {
+			if views == nil {
+				return nil
+			}
+			return views.ActiveExecutionKeySnapshot()
+		},
+		SharedTaskBoundTargets: func(ctx context.Context) (map[string]int, error) {
+			if views == nil {
+				return nil, nil
+			}
+			return views.SharedTaskBoundTargets(ctx)
+		},
+		UnlinkSharedTaskTarget: func(ctx context.Context, removedTargetPath string) (storagemanager.UnlinkedSharedTaskLinksResult, error) {
+			if views == nil {
+				return storagemanager.UnlinkedSharedTaskLinksResult{}, nil
+			}
+			rep, err := views.UnlinkAndPruneSharedTaskLinksForTarget(ctx, removedTargetPath)
+			return storagemanager.UnlinkedSharedTaskLinksResult{
+				UnlinkedSymlinks: rep.UnlinkedSymlinks,
+				PrunedRows:       rep.PrunedRows,
+				SkippedActive:    rep.SkippedActive,
+				SkippedUnsafe:    rep.SkippedUnsafe,
+			}, err
+		},
 	})
 }
 
