@@ -41,7 +41,7 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
-  "/v1/ephemeral-chat": {
+  "/internal/v1/ephemeral-chat": {
     parameters: {
       query?: never;
       header?: never;

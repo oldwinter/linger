@@ -10,6 +10,8 @@ import {
 } from "./airgap-runtime.js";
 import { runPriorities } from "./model-tasks.js";
 
+export const EPHEMERAL_CHAT_PATH = "/internal/v1/ephemeral-chat";
+
 type Invocation = components["schemas"]["EphemeralChatInvocation"];
 type Gateway = Pick<
   RunnerGateway,

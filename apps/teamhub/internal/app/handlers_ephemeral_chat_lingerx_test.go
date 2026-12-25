@@ -79,7 +79,7 @@ func TestEphemeralChatStreamsWithoutPersistence(t *testing.T) {
 	const response = "{\"delta\":\"hi\"}\n{\"done\":\"hi!\"}\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var input nodeapi.EphemeralChatInvocation
-		if r.Header.Get("Authorization") != "Bearer test-service" || r.URL.Path != "/v1/ephemeral-chat" || json.NewDecoder(r.Body).Decode(&input) != nil ||
+		if r.Header.Get("Authorization") != "Bearer test-service" || r.URL.Path != "/internal/v1/ephemeral-chat" || json.NewDecoder(r.Body).Decode(&input) != nil ||
 			input.OwnerActorId != "human" || input.TenantId != "space" || input.AgentId != "delegate" || input.ComputerId != "mac" {
 			t.Error("invalid invocation scope")
 			w.WriteHeader(400)

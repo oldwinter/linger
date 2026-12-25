@@ -77,7 +77,7 @@ paths:
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
       security:
         - agentManagementBearer: []
-  /v1/ephemeral-chat:
+  /internal/v1/ephemeral-chat:
     post:
       summary: List explicit Pi targets or stream one tool-free, unlogged turn on the owner's Computer
       operationId: invokeEphemeralChat

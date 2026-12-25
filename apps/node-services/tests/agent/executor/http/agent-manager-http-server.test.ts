@@ -221,6 +221,24 @@ afterEach(async () => {
 });
 
 describe("AgentManager HTTP adapter", () => {
+  it("authenticates the independent temporary chat route before accepting any prompt", async () => {
+    const { address } = await startServer(new RecordingApi());
+    const url = `${address.url}/internal/v1/ephemeral-chat`;
+    const init = {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        chat: { messages: [{ role: "user", content: "private text" }] },
+      }),
+    };
+    const unauthorized = await fetch(url, init);
+    expect(unauthorized.status).toBe(401);
+    expect(await unauthorized.text()).not.toContain("private text");
+    const invalid = await authorizedFetch(url, init);
+    expect(invalid.status).toBe(400);
+    expect(await invalid.text()).not.toContain("private text");
+  });
+
   it("answers a model call as an object or as text", async () => {
     const modelCall: ModelCall = stubModelCall({
       call: vi.fn<ModelCall["call"]>(async () => ({
