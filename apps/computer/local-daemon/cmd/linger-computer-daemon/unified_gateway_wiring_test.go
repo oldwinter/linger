@@ -265,3 +265,147 @@ func TestSpeechGatewayAdapterRejectsUnsupportedPrompt(t *testing.T) {
 		t.Fatalf("expected 400 GatewayError for unsupported prompt, got %v", err)
 	}
 }
+
+func TestOCRGatewayAdapterLoopbackDescriptorSecurityAndEndToEnd(t *testing.T) {
+	const token = "local-media-test-token-0123456789abcdef"
+	var ocrCalls atomic.Int32
+	var airgapErr atomic.Bool
+
+	localMediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/status":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ocr": map[string]any{
+					"installed":       true,
+					"running":         true,
+					"model":           "pp-ocrv6-medium",
+					"active_provider": "CoreMLExecutionProvider",
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/local-media/ocr":
+			ocrCalls.Add(1)
+			if airgapErr.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":{"code":"AIRGAP_BLOCKED","message":"Air-Gapped Mode blocked OCR fetch"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"text":       "Build passed 100%",
+				"lines":      []map[string]any{{"text": "Build passed 100%", "confidence": 0.99, "box": [][]int{{0, 0}, {100, 0}, {100, 20}, {0, 20}}}},
+				"latency_ms": 18,
+				"provider":   "CoreMLExecutionProvider",
+				"model":      "pp-ocrv6-medium",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer localMediaSrv.Close()
+
+	stateDir := t.TempDir()
+	mediaDir := filepath.Join(stateDir, "local-media")
+	if err := os.MkdirAll(mediaDir, 0o700); err != nil {
+		t.Fatalf("mkdir local-media: %v", err)
+	}
+	descBytes, _ := json.Marshal(map[string]any{
+		"url":   localMediaSrv.URL,
+		"token": token,
+	})
+	descPath := filepath.Join(mediaDir, "gateway.json")
+	if err := os.WriteFile(descPath, descBytes, 0o600); err != nil {
+		t.Fatalf("write gateway.json: %v", err)
+	}
+
+	adapter := &ocrGatewayAdapter{
+		stateDir: stateDir,
+		client:   newLoopbackOnlyGatewayClient(5 * time.Second),
+	}
+	models := adapter.ListOCRModels(context.Background())
+	if len(models) != 1 || models[0].ID != "pp-ocrv6-medium" || models[0].Kind != unifiedgateway.ModelKindOCR {
+		t.Fatalf("unexpected ListOCRModels: %+v", models)
+	}
+
+	// End-to-end via unifiedgateway.Service -> POST /v1/ocr.
+	svc, err := unifiedgateway.NewService(unifiedgateway.Options{
+		StateDirectory:     t.TempDir(),
+		OCR:                adapter,
+		AirgapEnabled:      func() bool { return false },
+		DiscoverLANIPs:     func() []string { return nil },
+		LANRefreshInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close(context.Background())
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	if _, err := svc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{Port: &port}); err != nil {
+		t.Fatalf("UpdateConfig port: %v", err)
+	}
+	status, err := svc.Start()
+	if err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	apiKey, _ := svc.SecretAPIKey()
+	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d}
+	req, _ := http.NewRequest(http.MethodPost, status.BaseURL+"/ocr", strings.NewReader(string(png)))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "image/png")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/ocr: %v", err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK || !strings.Contains(string(raw), "Build passed 100%") || ocrCalls.Load() != 1 {
+		t.Fatalf("unexpected /v1/ocr response: status=%d calls=%d body=%s", res.StatusCode, ocrCalls.Load(), raw)
+	}
+
+	// Airgap error from local-media maps to HTTP 409 airgap_blocked.
+	airgapErr.Store(true)
+	req, _ = http.NewRequest(http.MethodPost, status.BaseURL+"/ocr", strings.NewReader(string(png)))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "image/png")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/ocr airgap: %v", err)
+	}
+	raw, _ = io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusConflict || !strings.Contains(string(raw), "airgap_blocked") {
+		t.Fatalf("expected 409 airgap_blocked, got status=%d body=%s", res.StatusCode, raw)
+	}
+
+	// Non-loopback URL in descriptor must fail closed with zero network dial.
+	badDesc, _ := json.Marshal(map[string]any{
+		"url":   "http://example.com:8080",
+		"token": token,
+	})
+	if err := os.WriteFile(descPath, badDesc, 0o600); err != nil {
+		t.Fatalf("write bad descriptor: %v", err)
+	}
+	if got := adapter.ListOCRModels(context.Background()); len(got) != 0 {
+		t.Fatalf("expected non-loopback descriptor to fail closed, got %+v", got)
+	}
+
+	// Symlinked gateway.json must fail closed.
+	targetFile := filepath.Join(stateDir, "real-gateway.json")
+	_ = os.WriteFile(targetFile, descBytes, 0o600)
+	_ = os.Remove(descPath)
+	if err := os.Symlink(targetFile, descPath); err == nil {
+		if got := adapter.ListOCRModels(context.Background()); len(got) != 0 {
+			t.Fatalf("expected symlinked gateway.json to fail closed, got %+v", got)
+		}
+	}
+}
