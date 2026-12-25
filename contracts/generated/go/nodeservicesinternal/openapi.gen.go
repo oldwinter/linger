@@ -3302,6 +3302,38 @@ func (e CompactAgentContextJSONBodyThresholdPercent) Valid() bool {
 	}
 }
 
+// ActivityGroupSummaryGenerateRequest defines model for ActivityGroupSummaryGenerateRequest.
+type ActivityGroupSummaryGenerateRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id `json:"agent_id,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId   *Id     `json:"computer_id,omitempty"`
+	Instructions *string `json:"instructions,omitempty"`
+
+	// LocalOnly When true, only a currently loaded trusted local model may answer; if none is available, fail closed with AIRGAP_BLOCKED.
+	LocalOnly *bool `json:"local_only,omitempty"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId Id     `json:"owner_actor_id"`
+	Prompt       string `json:"prompt"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId     Id     `json:"room_id"`
+	SegmentKey string `json:"segment_key"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId  Id   `json:"tenant_id"`
+	TimeoutMs *int `json:"timeout_ms,omitempty"`
+}
+
+// ActivityGroupSummaryGenerateResponse defines model for ActivityGroupSummaryGenerateResponse.
+type ActivityGroupSummaryGenerateResponse struct {
+	En    string  `json:"en"`
+	Model *string `json:"model,omitempty"`
+	Zh    string  `json:"zh"`
+}
+
 // AgentDebugHistoryInstructionBlock defines model for AgentDebugHistoryInstructionBlock.
 type AgentDebugHistoryInstructionBlock struct {
 	ContentOrdinal *int   `json:"content_ordinal,omitempty"`
@@ -6426,6 +6458,9 @@ type CompactAgentContextJSONBody struct {
 // CompactAgentContextJSONBodyThresholdPercent defines parameters for CompactAgentContext.
 type CompactAgentContextJSONBodyThresholdPercent int
 
+// GenerateActivityGroupSummaryJSONRequestBody defines body for GenerateActivityGroupSummary for application/json ContentType.
+type GenerateActivityGroupSummaryJSONRequestBody = ActivityGroupSummaryGenerateRequest
+
 // ExportDocumentJSONRequestBody defines body for ExportDocument for application/json ContentType.
 type ExportDocumentJSONRequestBody = ExportDocumentRequest
 
@@ -7663,6 +7698,11 @@ type ClientInterface interface {
 	// GetLlmWikiHealth request
 	GetLlmWikiHealth(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GenerateActivityGroupSummaryWithBody request with any body
+	GenerateActivityGroupSummaryWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	GenerateActivityGroupSummary(ctx context.Context, body GenerateActivityGroupSummaryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// ExportDocumentWithBody request with any body
 	ExportDocumentWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -8011,6 +8051,30 @@ type ClientInterface interface {
 
 func (c *Client) GetLlmWikiHealth(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetLlmWikiHealthRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GenerateActivityGroupSummaryWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGenerateActivityGroupSummaryRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GenerateActivityGroupSummary(ctx context.Context, body GenerateActivityGroupSummaryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGenerateActivityGroupSummaryRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -9640,6 +9704,46 @@ func NewGetLlmWikiHealthRequest(server string) (*http.Request, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	return req, nil
+}
+
+// NewGenerateActivityGroupSummaryRequest calls the generic GenerateActivityGroupSummary builder with application/json body
+func NewGenerateActivityGroupSummaryRequest(server string, body GenerateActivityGroupSummaryJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewGenerateActivityGroupSummaryRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewGenerateActivityGroupSummaryRequestWithBody generates requests for GenerateActivityGroupSummary with any type of body
+func NewGenerateActivityGroupSummaryRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/activity-group-summary")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
 
 	return req, nil
 }
@@ -13515,6 +13619,11 @@ type ClientWithResponsesInterface interface {
 	// GetLlmWikiHealthWithResponse request
 	GetLlmWikiHealthWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetLlmWikiHealthResponse, error)
 
+	// GenerateActivityGroupSummaryWithBodyWithResponse request with any body
+	GenerateActivityGroupSummaryWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateActivityGroupSummaryResponse, error)
+
+	GenerateActivityGroupSummaryWithResponse(ctx context.Context, body GenerateActivityGroupSummaryJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateActivityGroupSummaryResponse, error)
+
 	// ExportDocumentWithBodyWithResponse request with any body
 	ExportDocumentWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ExportDocumentResponse, error)
 
@@ -13887,6 +13996,42 @@ func (r GetLlmWikiHealthResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r GetLlmWikiHealthResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type GenerateActivityGroupSummaryResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *ActivityGroupSummaryGenerateResponse
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *Forbidden
+	JSON502      *ErrorResponse
+	JSON503      *ServiceUnavailable
+	JSON504      *ErrorResponse
+}
+
+// Status returns HTTPResponse.Status
+func (r GenerateActivityGroupSummaryResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GenerateActivityGroupSummaryResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GenerateActivityGroupSummaryResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -16592,6 +16737,23 @@ func (c *ClientWithResponses) GetLlmWikiHealthWithResponse(ctx context.Context, 
 	return ParseGetLlmWikiHealthResponse(rsp)
 }
 
+// GenerateActivityGroupSummaryWithBodyWithResponse request with arbitrary body returning *GenerateActivityGroupSummaryResponse
+func (c *ClientWithResponses) GenerateActivityGroupSummaryWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateActivityGroupSummaryResponse, error) {
+	rsp, err := c.GenerateActivityGroupSummaryWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGenerateActivityGroupSummaryResponse(rsp)
+}
+
+func (c *ClientWithResponses) GenerateActivityGroupSummaryWithResponse(ctx context.Context, body GenerateActivityGroupSummaryJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateActivityGroupSummaryResponse, error) {
+	rsp, err := c.GenerateActivityGroupSummary(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGenerateActivityGroupSummaryResponse(rsp)
+}
+
 // ExportDocumentWithBodyWithResponse request with arbitrary body returning *ExportDocumentResponse
 func (c *ClientWithResponses) ExportDocumentWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ExportDocumentResponse, error) {
 	rsp, err := c.ExportDocumentWithBody(ctx, contentType, body, reqEditors...)
@@ -17757,6 +17919,74 @@ func ParseGetLlmWikiHealthResponse(rsp *http.Response) (*GetLlmWikiHealthRespons
 			return nil, err
 		}
 		response.JSON200 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGenerateActivityGroupSummaryResponse parses an HTTP response from a GenerateActivityGroupSummaryWithResponse call
+func ParseGenerateActivityGroupSummaryResponse(rsp *http.Response) (*GenerateActivityGroupSummaryResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GenerateActivityGroupSummaryResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ActivityGroupSummaryGenerateResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
+		var dest ErrorResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON502 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest ErrorResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 

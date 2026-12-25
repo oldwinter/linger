@@ -38,6 +38,8 @@ import {
   ActivityIconStack,
   ActivityStatusGlyphIcon,
 } from "./activity-status-icon";
+import { activitySummaryMessages as sm } from "./summary-lingerx/activity-summary.messages";
+import { useActivityGroupSummary } from "./summary-lingerx/use-activity-group-summary";
 
 export interface AgentActivityGroupCallbacks {
   readonly onInspectEntry: (entry: ActivityEntry) => void;
@@ -57,6 +59,8 @@ interface AgentActivityGroupProps extends AgentActivityGroupCallbacks {
   readonly focusedMessageId?: string | null;
   readonly focusedMessageNonce?: number | null;
   readonly groupKey: string;
+  readonly roomId?: string;
+  readonly settled?: boolean;
 }
 
 function entryMessageId(entry: ActivityEntry): string | undefined {
@@ -93,6 +97,8 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
   onNavigateWebSearch,
   onOpenDirectChat,
   onOpenProfile,
+  roomId,
+  settled,
 }: AgentActivityGroupProps) {
   const translation = useTranslation();
   const { t } = translation;
@@ -132,9 +138,21 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
     [actorDisplayNames, currentActorId, latestEntry, translation],
   );
 
+  const aiSummary = useActivityGroupSummary({
+    actorDisplayNames,
+    entries,
+    roomId,
+    settled,
+  });
+  const displaySummary = aiSummary.text || latestSummary;
+  const previewTooltip =
+    aiSummary.text && latestSummary
+      ? t(sm.latestStepTooltip, { step: latestSummary })
+      : undefined;
+
   const countLabel = t(m.updatesCount, { count: entries.length });
-  const headerAriaLabel = latestSummary
-    ? t(m.groupAriaLabel, { count: countLabel, preview: latestSummary })
+  const headerAriaLabel = displaySummary
+    ? t(m.groupAriaLabel, { count: countLabel, preview: displaySummary })
     : countLabel;
 
   const handleToggle = () => {
@@ -175,15 +193,29 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
         >
           {countLabel}
         </span>
-        {latestSummary ? (
-          <span
-            aria-hidden="true"
-            className="min-w-0 flex-1 truncate text-app-activity-muted transition-opacity duration-200 motion-reduce:transition-none"
-            data-activity-group-preview="true"
-            key={latestEntry?.id}
-          >
-            {latestSummary}
-          </span>
+        {displaySummary ? (
+          <>
+            <span
+              aria-hidden="true"
+              className="shrink-0 select-none text-app-activity-muted/70"
+            >
+              ·
+            </span>
+            <span
+              aria-hidden="true"
+              className="min-w-0 flex-1 truncate text-app-activity-muted opacity-100 starting:opacity-0 transition-opacity duration-200 motion-reduce:transition-none"
+              data-activity-group-preview="true"
+              data-activity-group-summary-source={
+                aiSummary.text ? "ai" : "fallback"
+              }
+              key={
+                aiSummary.text ? `ai:${aiSummary.segmentKey}` : latestEntry?.id
+              }
+              title={previewTooltip}
+            >
+              {displaySummary}
+            </span>
+          </>
         ) : (
           <span className="min-w-0 flex-1" />
         )}

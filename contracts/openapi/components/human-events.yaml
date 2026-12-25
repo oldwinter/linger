@@ -5,7 +5,9 @@ components:
       description: >-
         What changed. room: the Room summary, unread or read state, or a card shown in the Room
         (id is the Room ID). room-run-status: the active Run statuses shown in a Room changed
-        (id is the Room ID). room-background-tasks: the visible background Tasks or their live
+        (id is the Room ID). room-activity-summaries: cached one-line human summaries for
+        collapsed activity groups in a Room became ready (id is the Room ID).
+        room-background-tasks: the visible background Tasks or their live
         statuses shown in an origin or Voice Live home Room changed (id is the origin/home Room ID).
         document: a Document's metadata, access, comments, or access requests
         (id is the Document ID). document-access: the same, and the Document's access may have been
@@ -24,6 +26,7 @@ components:
         [
           room,
           room-run-status,
+          room-activity-summaries,
           room-background-tasks,
           directory,
           agents,

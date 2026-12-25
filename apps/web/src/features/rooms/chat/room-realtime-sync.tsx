@@ -20,6 +20,7 @@ import {
   withRoomCapabilities,
 } from "../room-queries";
 import { roomSurfaceMessages } from "../room-surface.messages";
+import { notifyRoomActivitySummariesReady } from "./activity-group/summary-lingerx/activity-summary-store";
 import { createRoomProjection } from "./room-projection";
 
 /** How long joining or catching up may take before the header says so. */
@@ -166,6 +167,21 @@ export function RoomRealtimeSync({
       revalidateCurrentRoomAccess,
       roomId,
     ],
+  );
+
+  useEffect(
+    () =>
+      events.subscribeSignals((signal) => {
+        if (
+          signal.type === "stream.resync" ||
+          (signal.type === "resource.invalidated" &&
+            signal.hint.resource === "room-activity-summaries" &&
+            signal.hint.id === roomId)
+        ) {
+          notifyRoomActivitySummariesReady(roomId);
+        }
+      }),
+    [events, roomId],
   );
 
   // Joining or catching up after a load usually settles within a moment; only

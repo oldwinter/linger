@@ -5859,3 +5859,10 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Read-only theatrical annual and 30-day LingerX Wrapped visual review summary for browser and desktop UI.
+  - method: POST
+    path: /v0/rooms/{roomId}/activity-group-summaries/batch
+    operation_id: batchActivityGroupSummaries
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Non-blocking browser UI lookup and background summary queue for collapsed Room activity groups.

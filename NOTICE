@@ -193,13 +193,27 @@ README demo materials
 12. Alma (yetone/alma)
     Copyright (c) 2025-2026 yetone. MIT License.
     Source: https://github.com/yetone/alma
-    Reference commit: e5e84ba580b0196df01ff47992bf2cacbb267dd1
-    Reference scope: shared/lib/herdr/prompt.ts and terminal UX patterns
-    (structured interactive prompt detection, double-check pre-send guards,
-    per-turn change summaries, and conversation stability invariants).
+    Reference commits:
+      e5e84ba580b0196df01ff47992bf2cacbb267dd1
+      b2511c5411ecae7a0f8262b4f86868805a6c8c7c
+    Reference scope:
+      - shared/lib/herdr/prompt.ts and terminal UX patterns (structured
+        interactive prompt detection, double-check pre-send guards, per-turn
+        change summaries, and conversation stability invariants).
+      - server-go/internal/toolgroupsummary/toolgroupsummary.go and desktop
+        client batching patterns (SHA-256 segment keying, bounded tail-first
+        async summary queue, per-key cooldown, provider circuit breaker,
+        anti-generic summary cleaning, and 40ms frame-level client batching).
     Adapted files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/teamhub/internal/activitysummary/segment_key.go
+      apps/teamhub/internal/activitysummary/clean.go
+      apps/teamhub/internal/activitysummary/prompt.go
+      apps/teamhub/internal/activitysummary/service.go
+      apps/node-services/src/activity-group-summary-lingerx.ts
+      apps/web/src/features/rooms/chat/activity-group/summary-lingerx/segment-key.ts
+      apps/web/src/features/rooms/chat/activity-group/summary-lingerx/activity-summary-store.ts
     License text: third_party/licenses/alma-MIT.txt

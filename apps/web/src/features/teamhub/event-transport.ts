@@ -73,6 +73,7 @@ const invalidationResources = {
   "local-tts": true,
   meetings: true,
   room: true,
+  "room-activity-summaries": true,
   "room-background-tasks": true,
   "room-run-status": true,
   "sidebar-organization": true,
