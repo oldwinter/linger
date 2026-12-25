@@ -687,3 +687,127 @@ func TestHumanTakeoverCapsule_ConcurrentEarlyFreshObservationAndSensitiveFreshOb
 		t.Fatalf("expected SensitiveSkipped=true after sensitive FreshObservation, got %+v", secSnap.LastCapsuleOutcome)
 	}
 }
+
+func TestHumanTakeoverCapsule_SecurityHardeningRedTeam(t *testing.T) {
+	t.Parallel()
+
+	// M-01: BrowserURL domain exclusion matches *.corp.internal even with a
+	// benign window title; macOS system auth dialogs trip sensitive_app.
+	exclusions := []PrivacyExclusionRule{{ID: "dom-1", Pattern: "*.corp.internal", Policy: PrivacyExclusionBlockAll}}
+	if d := EvaluateTakeoverSnapshotPrivacy(&TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Home",
+		BrowserURL:  "https://payroll.corp.internal/statements",
+	}, exclusions); !d.Sensitive || d.Reason != "privacy_shield_exclusion" {
+		t.Fatalf("expected BrowserURL domain exclusion to trip privacy fuse, got %+v", d)
+	}
+	for _, sysAuth := range []string{"com.apple.SecurityAgent", "com.apple.CoreAuthUI", "com.apple.LocalAuthentication"} {
+		if d := EvaluateTakeoverSnapshotPrivacy(&TakeoverBoundarySnapshot{
+			AppBundleID: sysAuth,
+			WindowTitle: "Authenticate",
+		}, nil); !d.Sensitive {
+			t.Fatalf("expected macOS auth dialog %s to trip privacy fuse", sysAuth)
+		}
+	}
+
+	// M-01: Summary text re-check rejects payment/banking and private-window text.
+	for _, leakSummary := range []string{
+		"Complete credit card checkout now",
+		"Open Incognito window to sign in",
+	} {
+		if d := evaluateTakeoverSummaryTextPrivacy(leakSummary); !d.Sensitive {
+			t.Fatalf("expected summary %q to fail privacy re-check", leakSummary)
+		}
+	}
+
+	// M-02: Strict room isolation — RememberTakeoverCapsule with room-A must
+	// NEVER accept a capsule belonging to room-B.
+	wsDir := t.TempDir()
+	var step atomic.Int32
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor: &noopInputMonitor{},
+		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+			if step.Add(1)%2 == 1 {
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Report",
+					Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+				}, nil
+			}
+			return TakeoverBoundarySnapshot{
+				AppBundleID: "com.acme.bi",
+				AppName:     "BI Studio",
+				WindowTitle: "Report",
+				Elements:    []TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Export", State: "selected"}},
+			}, nil
+		},
+	})
+	defer ctrl.Close()
+
+	snap := runTakeoverCycle(t, ctrl, HumanTakeoverOperation{
+		OperationID:  "op-room-b",
+		RoomID:       "room-B",
+		AgentID:      "agent-B",
+		WorkspaceDir: wsDir,
+	})
+	if snap.PendingCapsule == nil {
+		t.Fatalf("expected pending capsule for room-B")
+	}
+	if _, _, err := ctrl.RememberTakeoverCapsule(snap.PendingCapsule.CapsuleID, "room-A", ""); !errors.Is(err, ErrCapsuleNotFound) {
+		t.Fatalf("expected ErrCapsuleNotFound on cross-room remember, got %v", err)
+	}
+	// Correct room succeeds.
+	if _, _, err := ctrl.RememberTakeoverCapsule(snap.PendingCapsule.CapsuleID, "room-B", ""); err != nil {
+		t.Fatalf("expected room-B remember to succeed, got %v", err)
+	}
+
+	// H-02: Oversized file rejected via LimitReader and concurrent temporary
+	// CUAHintsStore instances share path-level mutex cleanly under -race.
+	oversizeDir := t.TempDir()
+	big := strings.Repeat("a", MaxCUAHintsFileBytes+64)
+	if err := os.WriteFile(filepath.Join(oversizeDir, CUAHintsFileName), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCUAHintsStore(oversizeDir).List(); !errors.Is(err, ErrCUAHintUnsafePath) {
+		t.Fatalf("expected ErrCUAHintUnsafePath on oversized hints file, got %v", err)
+	}
+
+	// Symlinked workspace root itself must be rejected.
+	realRoot := t.TempDir()
+	linkRoot := filepath.Join(t.TempDir(), "sym-workspace")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCUAHintsStore(linkRoot).Remember(CUAHintEntry{
+		AppBundleID: "com.acme.bi",
+		ConciseHint: "Click Export",
+	}, nil); !errors.Is(err, ErrCUAHintUnsafePath) {
+		t.Fatalf("expected ErrCUAHintUnsafePath on symlinked workspace dir, got %v", err)
+	}
+
+	// Concurrent distinct CUAHintsStore instances sharing the same directory.
+	raceDir := t.TempDir()
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		worker := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				_, _ = NewCUAHintsStore(raceDir).Remember(CUAHintEntry{
+					AppBundleID:        "com.acme.bi",
+					WindowTitlePattern: "Report",
+					ConciseHint:        fmt.Sprintf("Step %d-%d", worker, i),
+				}, nil)
+				_ = NewCUAHintsStore(raceDir).MatchForWindow("com.acme.bi", "Report", nil, 3, true)
+			}
+		}()
+	}
+	wg.Wait()
+	all, err := NewCUAHintsStore(raceDir).List()
+	if err != nil || len(all) == 0 {
+		t.Fatalf("expected persisted hints after concurrent multi-instance access, len=%d err=%v", len(all), err)
+	}
+}

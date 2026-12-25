@@ -49,11 +49,11 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 	defer m.Close()
 
 	ht := m.HumanTakeover()
+	expectedHintsDir := filepath.Join(stateDir, "computer-tools", "cua-hints", "agent-1")
 	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
-		OperationID:  "op-http-1",
-		RoomID:       "room-1",
-		AgentID:      "agent-1",
-		WorkspaceDir: wsDir,
+		OperationID: "op-http-1",
+		RoomID:      "room-1",
+		AgentID:     "agent-1",
 	})
 	defer release()
 
@@ -75,14 +75,37 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 	capsuleID := snap.PendingCapsule.CapsuleID
 
 	// Zero silent writes before explicit remember POST.
-	hintsFile := filepath.Join(wsDir, uiruntime.CUAHintsFileName)
+	hintsFile := filepath.Join(expectedHintsDir, uiruntime.CUAHintsFileName)
 	if _, err := os.Stat(hintsFile); !os.IsNotExist(err) {
 		t.Fatalf("expected no hints file before remember, err=%v", err)
 	}
 
 	handler := m.OpenKitchenHTTPHandler()
 
-	// Explicit POST /open-kitchen/human-takeover/hints/remember.
+	// H-01 red-team check: client-supplied workspace_dir overrides MUST be
+	// rejected on GET, remember, and delete with zero disk side effects.
+	badDir := filepath.Join(wsDir, "forbidden-escape")
+	badGetReq := httptest.NewRequest(http.MethodGet, "/open-kitchen/human-takeover/hints?agent_id=agent-1&workspace_dir="+url.QueryEscape(badDir), nil)
+	badGetRec := httptest.NewRecorder()
+	handler.ServeHTTP(badGetRec, badGetReq)
+	if badGetRec.Code != http.StatusBadRequest || !strings.Contains(badGetRec.Body.String(), "UNSAFE_HINT_PATH") {
+		t.Fatalf("expected 400 UNSAFE_HINT_PATH on GET workspace_dir, got %d: %s", badGetRec.Code, badGetRec.Body.String())
+	}
+	if strings.Contains(badGetRec.Body.String(), badDir) || strings.Contains(badGetRec.Body.String(), stateDir) {
+		t.Fatalf("error response must not leak host paths, got: %s", badGetRec.Body.String())
+	}
+	badRemBody, _ := json.Marshal(map[string]any{"capsule_id": capsuleID, "room_id": "room-1", "workspace_dir": badDir})
+	badRemReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/remember", bytes.NewReader(badRemBody))
+	badRemRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRemRec, badRemReq)
+	if badRemRec.Code != http.StatusBadRequest || !strings.Contains(badRemRec.Body.String(), "UNSAFE_HINT_PATH") {
+		t.Fatalf("expected 400 UNSAFE_HINT_PATH on remember workspace_dir, got %d: %s", badRemRec.Code, badRemRec.Body.String())
+	}
+	if _, err := os.Stat(badDir); !os.IsNotExist(err) {
+		t.Fatalf("rejected workspace_dir must not be created on disk, err=%v", err)
+	}
+
+	// Explicit POST /open-kitchen/human-takeover/hints/remember (server-side path).
 	remBody, _ := json.Marshal(map[string]any{
 		"capsule_id": capsuleID,
 		"room_id":    "room-1",
@@ -103,8 +126,8 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 		t.Fatalf("unexpected remember response: %s", rec.Body.String())
 	}
 
-	// GET /open-kitchen/human-takeover/hints lists the persisted entry.
-	listReq := httptest.NewRequest(http.MethodGet, "/open-kitchen/human-takeover/hints?agent_id=agent-1&workspace_dir="+url.QueryEscape(wsDir), nil)
+	// GET /open-kitchen/human-takeover/hints lists the persisted entry (no workspace_dir param).
+	listReq := httptest.NewRequest(http.MethodGet, "/open-kitchen/human-takeover/hints?agent_id=agent-1", nil)
 	listRec := httptest.NewRecorder()
 	handler.ServeHTTP(listRec, listReq)
 	if listRec.Code != http.StatusOK {
@@ -118,7 +141,7 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 	u := &uiExecution{
 		manager:                   m,
 		humanTakeover:             ht,
-		takeoverHintsWorkspaceDir: wsDir,
+		takeoverHintsWorkspaceDir: expectedHintsDir,
 		goos:                      "darwin",
 	}
 	callArgs := json.RawMessage(`{"bundle_id":"com.acme.bi","window_title":"Quarterly Report"}`)
@@ -151,10 +174,22 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 		t.Fatalf("expected 0 hints recalled after Privacy Shield exclusion, got %d", len(u.pendingTakeoverHints))
 	}
 
+	// H-01 red-team check on delete workspace_dir override.
+	badDelBody, _ := json.Marshal(map[string]any{
+		"hint_id":       remEnv.Data.Hint.ID,
+		"workspace_dir": badDir,
+	})
+	badDelReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/delete", bytes.NewReader(badDelBody))
+	badDelRec := httptest.NewRecorder()
+	handler.ServeHTTP(badDelRec, badDelReq)
+	if badDelRec.Code != http.StatusBadRequest || !strings.Contains(badDelRec.Body.String(), "UNSAFE_HINT_PATH") {
+		t.Fatalf("expected 400 UNSAFE_HINT_PATH on delete workspace_dir, got %d: %s", badDelRec.Code, badDelRec.Body.String())
+	}
+
 	// Explicit DELETE via POST /open-kitchen/human-takeover/hints/delete removes the hint.
 	delBody, _ := json.Marshal(map[string]any{
-		"hint_id":       remEnv.Data.Hint.ID,
-		"workspace_dir": wsDir,
+		"hint_id":  remEnv.Data.Hint.ID,
+		"agent_id": "agent-1",
 	})
 	delReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/delete", bytes.NewReader(delBody))
 	delRec := httptest.NewRecorder()
@@ -162,7 +197,7 @@ func TestOpenKitchenHTTP_HumanTakeoverHintsLifecycleAndRecall(t *testing.T) {
 	if delRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on delete, got %d: %s", delRec.Code, delRec.Body.String())
 	}
-	remaining, err := uiruntime.NewCUAHintsStore(wsDir).List()
+	remaining, err := uiruntime.NewCUAHintsStore(expectedHintsDir).List()
 	if err != nil || len(remaining) != 0 {
 		t.Fatalf("expected 0 remaining hints after delete, got %d (err=%v)", len(remaining), err)
 	}
@@ -340,5 +375,35 @@ func TestTakeoverCapsule_DefaultPathFreshObservationAndLivePrivacySwitch(t *test
 	}
 	if incSnap.LastCapsuleOutcome == nil || !incSnap.LastCapsuleOutcome.SensitiveSkipped {
 		t.Fatalf("expected SensitiveSkipped=true on Incognito switch, got %+v", incSnap.LastCapsuleOutcome)
+	}
+
+	// H-03 red-team check 1: untitled AXSecureTextField rows ("" or no quotes)
+	// MUST set isSecureFocused=true so the privacy fuse never misses password inputs.
+	for _, sample := range []string{
+		`{"text":"[4] AXSecureTextField \"\""}`,
+		`{"text":"[4] AXSecureTextField [focused]"}`,
+		`{"text":"[9] PasswordField [secure]"}`,
+	} {
+		_, secure := parseObservedAXElementsFromResult(json.RawMessage(sample))
+		if !secure {
+			t.Fatalf("expected untitled secure AX row %s to set isSecureFocused=true", sample)
+		}
+	}
+
+	// H-03 red-team check 2: no cross-operation _latest bleed when live probe is
+	// unavailable — op-room-B must NOT inherit op-default-1's cached boundary.
+	restoreNilProbe := setTakeoverLiveForegroundProbeForTest(func(_ context.Context) (uiruntime.TakeoverBoundarySnapshot, bool) {
+		return uiruntime.TakeoverBoundarySnapshot{}, false
+	})
+	defer restoreNilProbe()
+	otherSnap, err := m.captureTakeoverBoundarySnapshot(context.Background(), uiruntime.HumanTakeoverOperation{
+		OperationID: "op-isolated-other-room",
+		RoomID:      "room-other",
+	})
+	if err != nil {
+		t.Fatalf("captureTakeoverBoundarySnapshot unexpected error: %v", err)
+	}
+	if otherSnap.AppBundleID != "" || otherSnap.WindowTitle != "" {
+		t.Fatalf("expected empty boundary for unobserved op (no _latest bleed), got %+v", otherSnap)
 	}
 }

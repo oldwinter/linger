@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	takeoverLiveProbeTimeout = 350 * time.Millisecond
+	takeoverLiveProbeTimeout = 600 * time.Millisecond
 )
 
 const macFrontmostWindowTitleScript = `ObjC.import('CoreGraphics');

@@ -617,11 +617,7 @@ func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
 
 	// Re-run hard privacy fuse on the generated summary (zero sensitive bytes
 	// may ever escape model output or deterministic diff).
-	if d := EvaluateTakeoverTextPrivacy(summary); d.Sensitive {
-		c.recordSensitiveSkipped(pauseID, meta.RoomID)
-		return
-	}
-	if matchesAnyPattern(summary, takeoverOTPPatterns) || matchesAnyPattern(summary, takeoverSecureFieldLabelPatterns) {
+	if d := evaluateTakeoverSummaryTextPrivacy(summary); d.Sensitive {
 		c.recordSensitiveSkipped(pauseID, meta.RoomID)
 		return
 	}
@@ -759,11 +755,16 @@ func (c *HumanTakeoverController) findPendingCapsuleLocked(capsuleID, roomID str
 		if rec := c.roomPendingCapsules[roomID]; rec != nil && rec.capsule.CapsuleID == capsuleID {
 			return rec
 		}
-	}
-	if c.pendingCapsule != nil && c.pendingCapsule.capsule.CapsuleID == capsuleID {
-		if roomID == "" || c.pendingCapsule.capsule.RoomID == "" || c.pendingCapsule.capsule.RoomID == roomID {
+		if c.pendingCapsule != nil &&
+			c.pendingCapsule.capsule.CapsuleID == capsuleID &&
+			c.pendingCapsule.capsule.RoomID == roomID {
 			return c.pendingCapsule
 		}
+		// Never cross room boundaries when a room_id is explicitly specified.
+		return nil
+	}
+	if c.pendingCapsule != nil && c.pendingCapsule.capsule.CapsuleID == capsuleID {
+		return c.pendingCapsule
 	}
 	for _, rec := range c.roomPendingCapsules {
 		if rec != nil && rec.capsule.CapsuleID == capsuleID {
@@ -797,10 +798,10 @@ func (c *HumanTakeoverController) clearPendingCapsuleLocked(capsuleID, roomID st
 }
 
 func (c *HumanTakeoverController) capsuleTripsPrivacyLocked(cap TakeoverHintCapsule, rules []PrivacyExclusionRule) bool {
-	if matchesPrivacyExclusionRules(cap.AppBundleID, cap.AppName, cap.WindowTitlePattern, rules) {
+	if matchesPrivacyExclusionRules(cap.AppBundleID, cap.AppName, cap.WindowTitlePattern, "", rules) {
 		return true
 	}
-	return EvaluateTakeoverTextPrivacy(cap.Summary).Sensitive
+	return evaluateTakeoverSummaryTextPrivacy(cap.Summary).Sensitive
 }
 
 func buildTakeoverSummaryRequest(

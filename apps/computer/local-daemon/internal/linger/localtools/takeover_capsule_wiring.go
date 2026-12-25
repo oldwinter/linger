@@ -23,6 +23,9 @@ var (
 	observedAXStatePattern = regexp.MustCompile(`\[(selected|checked|unchecked|expanded|collapsed|active|disabled|enabled|focused|secure)\]`)
 	// Matches leading window header like `Window "BI Report"` or `window="BI Report"`.
 	observedWindowHeaderPattern = regexp.MustCompile(`(?i)(?:^|\n)\s*window(?:\s+title)?\s*(?:=|:|\s)\s*"([^"\n]{1,160})"`)
+	// Detects secure/password AX roles even when the element has an empty or
+	// omitted title (e.g. `[4] AXSecureTextField ""` or `[4] AXSecureTextField [focused]`).
+	observedSecureLinePattern = regexp.MustCompile(`(?i)\b(axsecuretextfield|securetextfield|secure_text_field|axpasswordfield|passwordfield)\b|input\[type=["']?password["']?\]|\[secure\]`)
 )
 
 func sanitizeHintAgentSegment(agentID string) string {
@@ -89,6 +92,12 @@ func (m *Manager) resolveTakeoverHintsWorkspaceDir(op uiruntime.HumanTakeoverOpe
 					return filepath.Clean(dir)
 				}
 			}
+			if op.RoomID != "" && strings.TrimSpace(candidate.spec.ScopeID) == op.RoomID {
+				if dir := strings.TrimSpace(candidate.spec.ContextWorkspaceDir()); isSafeWorkspaceDirPath(dir) {
+					m.mu.Unlock()
+					return filepath.Clean(dir)
+				}
+			}
 		}
 		m.mu.Unlock()
 	}
@@ -107,13 +116,15 @@ func (m *Manager) recordObservedTakeoverBoundary(opID string, snap uiruntime.Tak
 	if m == nil {
 		return
 	}
+	key := strings.TrimSpace(opID)
+	if key == "" {
+		// Never store into a global cross-operation slot; boundaries remain
+		// strictly scoped to their owning operation.
+		return
+	}
 	sanitized := uiruntime.SanitizeTakeoverBoundarySnapshot(snap)
 	if sanitized.AppBundleID == "" && sanitized.WindowTitle == "" && !sanitized.IsSecureFocused && !sanitized.HasSecureElement && !sanitized.IsPrivateWindow {
 		return
-	}
-	key := strings.TrimSpace(opID)
-	if key == "" {
-		key = "_latest"
 	}
 	m.takeoverBoundaryMu.Lock()
 	if m.takeoverBoundaries == nil {
@@ -123,7 +134,6 @@ func (m *Manager) recordObservedTakeoverBoundary(opID string, snap uiruntime.Tak
 		clear(m.takeoverBoundaries)
 	}
 	m.takeoverBoundaries[key] = sanitized
-	m.takeoverBoundaries["_latest"] = sanitized
 	m.takeoverBoundaryMu.Unlock()
 }
 
@@ -137,12 +147,13 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 	if m.options.HumanTakeoverBoundarySnapshotter != nil {
 		return m.options.HumanTakeoverBoundarySnapshotter(ctx, op)
 	}
-	m.takeoverBoundaryMu.Lock()
-	cached, hasCached := m.takeoverBoundaries[strings.TrimSpace(op.OperationID)]
-	if !hasCached {
-		cached, hasCached = m.takeoverBoundaries["_latest"]
+	var cached uiruntime.TakeoverBoundarySnapshot
+	var hasCached bool
+	if opKey := strings.TrimSpace(op.OperationID); opKey != "" {
+		m.takeoverBoundaryMu.Lock()
+		cached, hasCached = m.takeoverBoundaries[opKey]
+		m.takeoverBoundaryMu.Unlock()
 	}
-	m.takeoverBoundaryMu.Unlock()
 
 	live, hasLive := probeLiveForegroundBoundary(ctx)
 	if hasLive {
@@ -190,6 +201,20 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 	return uiruntime.TakeoverBoundarySnapshot{}, nil
 }
 
+func safeTakeoverHTTPErrorMessage(err error, fallback string) string {
+	switch {
+	case errors.Is(err, uiruntime.ErrCapsuleNotFound),
+		errors.Is(err, uiruntime.ErrCapsuleSensitiveSkipped),
+		errors.Is(err, uiruntime.ErrCapsuleWorkspaceUnavailable),
+		errors.Is(err, uiruntime.ErrCUAHintSensitive),
+		errors.Is(err, uiruntime.ErrCUAHintInvalid),
+		errors.Is(err, uiruntime.ErrCUAHintUnsafePath):
+		return err.Error()
+	default:
+		return fallback
+	}
+}
+
 func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http.Request, subpath string) {
 	if m == nil || m.humanTakeover == nil {
 		writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
@@ -201,15 +226,15 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 			writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 			return
 		}
-		agentID := strings.TrimSpace(r.URL.Query().Get("agent_id"))
-		workspaceDir := strings.TrimSpace(r.URL.Query().Get("workspace_dir"))
-		if workspaceDir != "" && !isSafeWorkspaceDirPath(workspaceDir) {
-			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Invalid workspace directory path")
+		if strings.TrimSpace(r.URL.Query().Get("workspace_dir")) != "" {
+			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Custom workspace_dir overrides are not permitted")
 			return
 		}
+		agentID := strings.TrimSpace(r.URL.Query().Get("agent_id"))
+		roomID := strings.TrimSpace(r.URL.Query().Get("room_id"))
 		resolved := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
-			AgentID:      agentID,
-			WorkspaceDir: workspaceDir,
+			AgentID: agentID,
+			RoomID:  roomID,
 		})
 		hints, err := uiruntime.NewCUAHintsStore(resolved).List()
 		if err != nil {
@@ -217,7 +242,7 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 			if code == "" {
 				code = "HINTS_LIST_FAILED"
 			}
-			writeOpenKitchenError(w, http.StatusBadRequest, code, err.Error())
+			writeOpenKitchenError(w, http.StatusBadRequest, code, safeTakeoverHTTPErrorMessage(err, "Failed to read CUA hints"))
 			return
 		}
 		if hints == nil {
@@ -242,12 +267,11 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 		if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
 			return
 		}
-		ws := strings.TrimSpace(req.WorkspaceDir)
-		if ws != "" && !isSafeWorkspaceDirPath(ws) {
-			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Invalid workspace directory path")
+		if strings.TrimSpace(req.WorkspaceDir) != "" {
+			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Custom workspace_dir overrides are not permitted")
 			return
 		}
-		saved, _, err := m.humanTakeover.RememberTakeoverCapsule(req.CapsuleID, req.RoomID, ws)
+		saved, _, err := m.humanTakeover.RememberTakeoverCapsule(req.CapsuleID, req.RoomID, "")
 		if err != nil {
 			code := uiruntime.ErrorCode(err)
 			if code == "" {
@@ -260,7 +284,7 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 			case errors.Is(err, uiruntime.ErrCapsuleSensitiveSkipped), errors.Is(err, uiruntime.ErrCUAHintSensitive):
 				status = http.StatusForbidden
 			}
-			writeOpenKitchenErrorWithData(w, status, code, err.Error(), m.openKitchen.Snapshot(false, 0))
+			writeOpenKitchenErrorWithData(w, status, code, safeTakeoverHTTPErrorMessage(err, "Failed to save takeover hint"), m.openKitchen.Snapshot(false, 0))
 			return
 		}
 		writeOpenKitchenOK(w, map[string]any{
@@ -297,25 +321,25 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 			HintID       string `json:"hint_id,omitempty"`
 			ClearAll     bool   `json:"clear_all,omitempty"`
 			AgentID      string `json:"agent_id,omitempty"`
+			RoomID       string `json:"room_id,omitempty"`
 			WorkspaceDir string `json:"workspace_dir,omitempty"`
 		}
 		if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
 			return
 		}
-		ws := strings.TrimSpace(req.WorkspaceDir)
-		if ws != "" && !isSafeWorkspaceDirPath(ws) {
-			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Invalid workspace directory path")
+		if strings.TrimSpace(req.WorkspaceDir) != "" {
+			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Custom workspace_dir overrides are not permitted")
 			return
 		}
 		resolved := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
-			AgentID:      strings.TrimSpace(req.AgentID),
-			WorkspaceDir: ws,
+			AgentID: strings.TrimSpace(req.AgentID),
+			RoomID:  strings.TrimSpace(req.RoomID),
 		})
 		store := uiruntime.NewCUAHintsStore(resolved)
 		var removed bool
 		if req.ClearAll {
 			if err := store.ClearAll(); err != nil {
-				writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_CLEAR_FAILED", err.Error())
+				writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_CLEAR_FAILED", safeTakeoverHTTPErrorMessage(err, "Failed to clear CUA hints"))
 				return
 			}
 			removed = true
@@ -327,7 +351,7 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 			var err error
 			removed, err = store.Delete(req.HintID)
 			if err != nil {
-				writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_DELETE_FAILED", err.Error())
+				writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_DELETE_FAILED", safeTakeoverHTTPErrorMessage(err, "Failed to delete CUA hint"))
 				return
 			}
 		}
@@ -423,6 +447,19 @@ func parseObservedAXElementsFromResult(result json.RawMessage) ([]uiruntime.Take
 	for _, rawLine := range lines {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
+			continue
+		}
+		// Inspect secure/password indicators BEFORE the titled-element regex
+		// so untitled fields like `[4] AXSecureTextField ""` or
+		// `[4] AXSecureTextField [focused]` ALWAYS trip the privacy fuse.
+		if observedSecureLinePattern.MatchString(line) {
+			isSecureFocused = true
+			if len(elements) < uiruntime.MaxTakeoverBoundaryElements {
+				elements = append(elements, uiruntime.TakeoverAXElementSummary{
+					Role:     "AXSecureTextField",
+					IsSecure: true,
+				})
+			}
 			continue
 		}
 		m := observedAXRowPattern.FindStringSubmatch(line)
