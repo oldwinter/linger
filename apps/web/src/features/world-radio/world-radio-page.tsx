@@ -733,11 +733,11 @@ export function WorldRadioPage({
     radio.errorCode === "no_matching_stations",
   );
 
-  function removeCountryFilterLabel(code: string): string {
+  function clearCountryFilterLabel(code: string): string {
     const country = formatCountryName(code, language);
     return country === code
-      ? t(countryFilterMessages.removeByCode, { code })
-      : t(countryFilterMessages.remove, { country, code });
+      ? t(countryFilterMessages.clearByCode, { code })
+      : t(countryFilterMessages.clear, { country, code });
   }
 
   function themeName(id: WorldRadioResolvedGlobeTheme): string {
@@ -1399,10 +1399,9 @@ export function WorldRadioPage({
                     </button>
                     {radio.countryLock ? (
                       <button
-                        aria-label={removeCountryFilterLabel(radio.countryLock)}
+                        aria-label={clearCountryFilterLabel(radio.countryLock)}
                         className="wr-chip"
                         data-active="true"
-                        data-voice-risk="never"
                         onClick={() => setWorldRadioCountryLock(null)}
                         type="button"
                       >

@@ -13,7 +13,15 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  assert,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { getBotFmState, resetBotFmForTest } from "@/features/bot-fm/store";
@@ -21,6 +29,7 @@ import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-feat
 import {
   collectVoiceElements,
   resetVoiceUiForTest,
+  voiceClick,
   voiceRiskyTarget,
 } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -1216,24 +1225,27 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
   });
 
   it.each([
-    ["en", true, "AU", "Remove Australia (AU) filter"],
-    ["en", false, "JP", "Remove Japan (JP) filter"],
-    ["zh-CN", true, "JP", "\u79fb\u9664\u65e5\u672c\uff08JP\uff09\u7b5b\u9009"],
+    ["en", true, "AU", "Clear Australia (AU) filter"],
+    ["en", false, "JP", "Clear Japan (JP) filter"],
+    ["zh-CN", true, "JP", "\u6e05\u9664\u65e5\u672c\uff08JP\uff09\u7b5b\u9009"],
     [
       "zh-CN",
       false,
       "AU",
-      "\u79fb\u9664\u6fb3\u5927\u5229\u4e9a\uff08AU\uff09\u7b5b\u9009",
+      "\u6e05\u9664\u6fb3\u5927\u5229\u4e9a\uff08AU\uff09\u7b5b\u9009",
     ],
-    ["en", false, "AA", "Remove AA filter"],
-    ["zh-CN", true, "AA", "\u79fb\u9664 AA \u7b5b\u9009"],
+    ["en", false, "AA", "Clear AA filter"],
+    ["zh-CN", true, "AA", "\u6e05\u9664 AA \u7b5b\u9009"],
   ] as const)(
-    "names and removes the %s country filter (embedded=%s, %s) without tuning",
+    "clears the %s country filter by voice and keyboard (embedded=%s, %s) without tuning",
     async (language, embedded, code, name) => {
       await setLanguage(language);
-      setWorldRadioFetchForTest(
+      const request = vi.fn<typeof fetch>(
         async () => new Response(null, { status: 404 }),
       );
+      setWorldRadioFetchForTest(request);
+      const engine = createDelayedSingletonAudioEngine();
+      setWorldRadioAudioEngineFactoryForTest(() => engine);
       render(
         <QueryClientProvider client={new QueryClient()}>
           <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
@@ -1247,6 +1259,7 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
         expect(getWorldRadioState().catalogLoaded).toBe(true),
       );
       const { currentStation, playbackStatus } = getWorldRadioState();
+      request.mockClear();
       expect(screen.queryByRole("button", { name })).toBeNull();
       act(() => setWorldRadioCountryLock(code));
       const button = screen.getByRole("button", { name });
@@ -1258,18 +1271,31 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
       expect(collectVoiceElements(120, { riskyTargets: true })).toContainEqual(
         expect.objectContaining({ name }),
       );
-      expect(collectVoiceElements()).not.toContainEqual(
-        expect.objectContaining({ name }),
-      );
-      expect(voiceRiskyTarget(button, name)).toBe(true);
-      expect(button).toHaveAttribute("data-voice-risk", "never");
-      fireEvent.click(button);
-      expect(button).not.toBeInTheDocument();
-      expect(getWorldRadioState()).toMatchObject({
-        countryLock: null,
-        currentStation,
-        playbackStatus,
+      expect(voiceRiskyTarget(button, name)).toBe(false);
+      expect(button).not.toHaveAttribute("data-voice-risk");
+      const target = collectVoiceElements().find((item) => item.name === name);
+      assert.isDefined(target);
+      act(() => {
+        expect(voiceClick(target.id)).toBe(name);
       });
+      expect(button).not.toBeInTheDocument();
+      const cleared = { countryLock: null, currentStation, playbackStatus };
+      expect(getWorldRadioState()).toMatchObject(cleared);
+
+      act(() => setWorldRadioCountryLock(code));
+      const focused = screen.getByRole("button", { name });
+      const key = embedded ? "Enter" : " ";
+      focused.focus();
+      expect(focused).toHaveFocus();
+      expect(focused).toHaveAttribute("type", "button");
+      expect(fireEvent.keyDown(focused, { key })).toBe(true);
+      expect(fireEvent.keyUp(focused, { key })).toBe(true);
+      // jsdom does not synthesize the native button click after a key press.
+      fireEvent.click(focused, { detail: 0 });
+      expect(focused).not.toBeInTheDocument();
+      expect(getWorldRadioState()).toMatchObject(cleared);
+      expect(request).not.toHaveBeenCalled();
+      expect(engine.calls.playStream).toEqual([]);
     },
   );
 

@@ -1,6 +1,6 @@
 {
   "worldRadioFilterLingerx": {
-    "remove": "移除{country}（{code}）筛选",
-    "removeByCode": "移除 {code} 筛选"
+    "clear": "清除{country}（{code}）筛选",
+    "clearByCode": "清除 {code} 筛选"
   }
 }
