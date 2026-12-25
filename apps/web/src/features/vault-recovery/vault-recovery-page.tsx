@@ -600,7 +600,7 @@ export function VaultRecoveryPage({
             </StatusPill>
             {status.pending_external_edits > 0 ? (
               <button
-                className="cursor-pointer"
+                className="cursor-pointer tabular-nums"
                 onClick={() => setTab("mirror")}
                 type="button"
               >

@@ -42,7 +42,7 @@ function Result({
   const outcome = verdict(example, trial);
   return (
     <div className="min-w-0 flex-1 basis-44 space-y-1 rounded-md bg-muted/40 p-2">
-      <p className="text-muted-foreground">
+      <p className="text-muted-foreground tabular-nums">
         {t(m.runInfo, {
           label,
           time: trial.elapsed_ms.toLocaleString(formatLocale(language)),
@@ -321,7 +321,7 @@ export default function SkillRehearsal({
         <p className="text-muted-foreground">{t(m.noCases)}</p>
       ) : null}
       {pairs.length ? (
-        <p role="status" className="font-medium">
+        <p role="status" className="font-medium tabular-nums">
           {t(m.summary, {
             better: changes.filter((v) => v === "improved").length,
             worse: changes.filter((v) => v === "regressed").length,
@@ -430,7 +430,7 @@ export default function SkillRehearsal({
       ) : null}
       {running ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <p role="status">
+          <p className="tabular-nums" role="status">
             {t(m.comparing, {
               index: Math.min(pairs.length + 1, cases.length),
               count: cases.length,

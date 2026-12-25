@@ -1002,7 +1002,7 @@ export function ExpertProcessTree({
       {confirmResetNotice ? (
         <div
           className={cn(
-            "border-b px-4 py-2 text-xs",
+            "border-b px-4 py-2 text-xs tabular-nums",
             resourceStatusToneClass("warning"),
           )}
           data-testid="confirm-kill-reset-notice"
@@ -1015,7 +1015,7 @@ export function ExpertProcessTree({
       {feedback ? (
         <div
           className={cn(
-            "border-b px-4 py-2 text-xs",
+            "border-b px-4 py-2 text-xs tabular-nums",
             resourceStatusToneClass(feedback.tone),
           )}
           role="status"
