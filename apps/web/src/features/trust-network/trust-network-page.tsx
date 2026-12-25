@@ -19,7 +19,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -51,7 +51,10 @@ import {
   useTrustNetworkMutations,
   type TrustInviteRecord,
 } from "./trust-network-queries";
-import { trustNetworkMessages as m } from "./trust-network.messages";
+import {
+  trustNetworkMessages as m,
+  trustNetworkRelayStatusMessages as r,
+} from "./trust-network.messages";
 
 type TrustNetworkTab = "contacts" | "approvals" | "groups";
 type ProtocolChoice = "schedule_availability" | "file_transfer" | "task_sync";
@@ -209,6 +212,7 @@ export function TrustNetworkPage() {
 
 function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   const t = useT();
+  const syncHintId = useId();
   const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
   const activeTab = parseTab(searchParams.get("tab"));
@@ -368,6 +372,29 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   }
 
   const status = statusQuery.data;
+  const relayUrl = status.relay_url?.trim() ?? "";
+  const hasRelay = Boolean(relayUrl);
+  const syncDisabled =
+    status.air_gapped || !hasRelay || mutations.syncRelay.isPending;
+  const syncDisabledHint =
+    !status.air_gapped && !hasRelay ? t(r.syncNoRelayHint) : undefined;
+  const relayBadge = status.air_gapped
+    ? {
+        icon: AirplaneModeIcon,
+        label: t(m.airGappedBadge),
+        tone: "warning" as const,
+      }
+    : hasRelay
+      ? {
+          icon: ShieldCheckIcon,
+          label: t(m.onlineBadge),
+          tone: "success" as const,
+        }
+      : {
+          icon: Shield01Icon,
+          label: t(r.localOnlyBadge),
+          tone: "neutral" as const,
+        };
   const invites = Array.isArray(invitesQuery.data?.items)
     ? invitesQuery.data.items.filter(Boolean)
     : [];
@@ -407,6 +434,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   }
 
   async function handleSync() {
+    if (status.air_gapped || !hasRelay) return;
     const res = await runLockedAction("sync", () =>
       mutations.syncRelay.mutateAsync(),
     );
@@ -648,7 +676,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
       data-trust-network-page="true"
     >
       <header className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
+        <div className="min-w-[min(100%,18rem)] flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold text-foreground">
               {t(m.pageTitle)}
@@ -659,13 +687,10 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                 {t(m.ownerGateBadge)}
               </span>
             </StatusPill>
-            <StatusPill tone={status.air_gapped ? "warning" : "success"}>
+            <StatusPill tone={relayBadge.tone}>
               <span className="inline-flex items-center gap-1">
-                <Icon
-                  icon={status.air_gapped ? AirplaneModeIcon : ShieldCheckIcon}
-                  size={12}
-                />
-                {status.air_gapped ? t(m.airGappedBadge) : t(m.onlineBadge)}
+                <Icon icon={relayBadge.icon} size={12} />
+                {relayBadge.label}
               </span>
             </StatusPill>
           </div>
@@ -673,15 +698,31 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
             {t(m.pageDescription)}
           </p>
         </div>
-        <Button
-          disabled={status.air_gapped || mutations.syncRelay.isPending}
-          onClick={() => void handleSync()}
-          size="compact"
-          tone="secondary"
-        >
-          <Icon icon={RefreshIcon} size={14} />
-          {mutations.syncRelay.isPending ? t(m.syncingAction) : t(m.syncAction)}
-        </Button>
+        <div className="flex shrink-0 flex-col items-start gap-1 sm:items-end">
+          <span className="inline-flex" title={syncDisabledHint}>
+            <Button
+              aria-describedby={syncDisabledHint ? syncHintId : undefined}
+              disabled={syncDisabled}
+              onClick={() => void handleSync()}
+              size="compact"
+              title={syncDisabledHint}
+              tone="secondary"
+            >
+              <Icon icon={RefreshIcon} size={14} />
+              {mutations.syncRelay.isPending
+                ? t(m.syncingAction)
+                : t(m.syncAction)}
+            </Button>
+          </span>
+          {syncDisabledHint ? (
+            <p
+              className="max-w-xs text-[11px] leading-snug text-muted-foreground sm:text-right"
+              id={syncHintId}
+            >
+              {syncDisabledHint}
+            </p>
+          ) : null}
+        </div>
       </header>
 
       {status.air_gapped ? (
@@ -708,7 +749,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
         <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.relayLabel)}</p>
           <p className="truncate font-mono text-xs text-foreground">
-            {status.relay_url || t(m.relayLocalOnly)}
+            {relayUrl || t(m.relayLocalOnly)}
           </p>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:col-span-2">

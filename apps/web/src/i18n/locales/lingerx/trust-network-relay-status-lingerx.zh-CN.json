@@ -1,0 +1,6 @@
+{
+  "trustNetworkRelayStatusLingerx": {
+    "localOnlyBadge": "仅本地 · 未配置中继",
+    "syncNoRelayHint": "配置 Companion 中继后可同步"
+  }
+}

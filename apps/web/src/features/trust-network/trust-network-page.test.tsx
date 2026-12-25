@@ -10,6 +10,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
@@ -27,6 +28,7 @@ import type {
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
 });
 
 const NOW = "2026-12-15T09:00:00Z";
@@ -251,14 +253,237 @@ describe("TrustNetworkPage", () => {
 
   it("shows hard-disconnect Air-Gapped banner and disables relay sync when Air-Gapped", async () => {
     const runtime = createTestTeamHubRuntime();
+    const syncSpy = vi.fn(() => ({
+      claimed_invites: 0,
+      received_envelopes: 0,
+    }));
     seedTrustEndpoints(runtime, makeStatus({ air_gapped: true }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/trust-network/sync",
+      syncSpy,
+    );
 
     renderTrustPage(runtime);
 
     expect(
       await screen.findByText(/Air-Gapped Mode or organization relay lock/i),
     ).toBeVisible();
+    const badge = screen
+      .getByText("Air-Gapped · 0 B egress")
+      .closest(".town-badge");
+    expect(badge).toHaveClass("town-badge-warning");
+    expect(screen.queryByText("E2EE Relay Ready")).toBeNull();
+    expect(screen.queryByText("Local-only · No relay")).toBeNull();
+    expect(
+      screen.queryByText("Configure a Companion relay to sync"),
+    ).toBeNull();
+
+    const syncButton = screen.getByRole("button", { name: "Sync relay" });
+    expect(syncButton).toBeDisabled();
+    fireEvent.click(syncButton);
+    expect(syncSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps Air-Gapped badge and disables sync even when relay_url is empty (en and zh-CN)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    seedTrustEndpoints(
+      runtime,
+      makeStatus({
+        air_gapped: true,
+        companion_configured: false,
+        relay_url: "",
+      }),
+    );
+
+    renderTrustPage(runtime);
+
+    expect(await screen.findByText("Air-Gapped · 0 B egress")).toBeVisible();
+    expect(screen.queryByText("Local-only · No relay")).toBeNull();
+    expect(screen.queryByText("E2EE Relay Ready")).toBeNull();
     expect(screen.getByRole("button", { name: "Sync relay" })).toBeDisabled();
+
+    cleanup();
+    await setLanguage("zh-CN");
+
+    renderTrustPage(runtime);
+    expect(
+      await screen.findByText(
+        "\u98de\u884c\u6a21\u5f0f \u00b7 0 B \u5916\u53d1",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(
+        "\u4ec5\u672c\u5730 \u00b7 \u672a\u914d\u7f6e\u4e2d\u7ee7",
+      ),
+    ).toBeNull();
+    expect(screen.queryByText("E2EE \u4e2d\u7ee7\u5c31\u7eea")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "\u540c\u6b65\u4e2d\u7ee7" }),
+    ).toBeDisabled();
+  });
+
+  it.each([
+    { label: "empty relay_url", relayUrl: "" },
+    { label: "whitespace-only relay_url", relayUrl: "   " },
+  ])(
+    "shows neutral local-only badge and disables sync with hint when not air-gapped and $label (en)",
+    async ({ relayUrl }) => {
+      const runtime = createTestTeamHubRuntime();
+      const syncSpy = vi.fn(() => ({
+        claimed_invites: 0,
+        received_envelopes: 0,
+      }));
+      seedTrustEndpoints(
+        runtime,
+        makeStatus({
+          air_gapped: false,
+          companion_configured: false,
+          relay_url: relayUrl,
+        }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/trust-network/sync",
+        syncSpy,
+      );
+
+      renderTrustPage(runtime);
+
+      const badgeLabel = await screen.findByText("Local-only · No relay");
+      expect(badgeLabel).toBeVisible();
+      expect(badgeLabel.closest(".town-badge")).toHaveClass(
+        "town-badge-neutral",
+      );
+      expect(screen.queryByText("E2EE Relay Ready")).toBeNull();
+      expect(screen.getByText("Local-only / offline handoff")).toBeVisible();
+
+      const syncButton = screen.getByRole("button", { name: "Sync relay" });
+      expect(syncButton).toBeDisabled();
+      expect(syncButton).toHaveAttribute(
+        "title",
+        "Configure a Companion relay to sync",
+      );
+      expect(syncButton).toHaveAccessibleDescription(
+        "Configure a Companion relay to sync",
+      );
+      expect(
+        screen.getByText("Configure a Companion relay to sync"),
+      ).toBeVisible();
+
+      fireEvent.click(syncButton);
+      expect(syncSpy).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Synced 0 claimed invites/i)).toBeNull();
+    },
+  );
+
+  it.each([
+    { label: "empty relay_url", relayUrl: "" },
+    { label: "whitespace-only relay_url", relayUrl: "   " },
+  ])(
+    "shows localized local-only badge and disables sync with hint when not air-gapped and $label (zh-CN)",
+    async ({ relayUrl }) => {
+      await setLanguage("zh-CN");
+      const runtime = createTestTeamHubRuntime();
+      const syncSpy = vi.fn(() => ({
+        claimed_invites: 0,
+        received_envelopes: 0,
+      }));
+      seedTrustEndpoints(
+        runtime,
+        makeStatus({
+          air_gapped: false,
+          companion_configured: false,
+          relay_url: relayUrl,
+        }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/trust-network/sync",
+        syncSpy,
+      );
+
+      renderTrustPage(runtime);
+
+      const localOnlyText =
+        "\u4ec5\u672c\u5730 \u00b7 \u672a\u914d\u7f6e\u4e2d\u7ee7";
+      const hintText =
+        "\u914d\u7f6e Companion \u4e2d\u7ee7\u540e\u53ef\u540c\u6b65";
+
+      const badgeLabel = await screen.findByText(localOnlyText);
+      expect(badgeLabel).toBeVisible();
+      expect(badgeLabel.closest(".town-badge")).toHaveClass(
+        "town-badge-neutral",
+      );
+      expect(screen.queryByText("E2EE \u4e2d\u7ee7\u5c31\u7eea")).toBeNull();
+      expect(
+        screen.getByText("\u4ec5\u672c\u5730 / \u79bb\u7ebf\u4ea4\u63a5"),
+      ).toBeVisible();
+
+      const syncButton = screen.getByRole("button", {
+        name: "\u540c\u6b65\u4e2d\u7ee7",
+      });
+      expect(syncButton).toBeDisabled();
+      expect(syncButton).toHaveAttribute("title", hintText);
+      expect(syncButton).toHaveAccessibleDescription(hintText);
+      expect(screen.getByText(hintText)).toBeVisible();
+
+      fireEvent.click(syncButton);
+      expect(syncSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps E2EE Relay Ready badge and working sync button when a valid relay_url is configured (en and zh-CN)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const syncSpy = vi.fn(() => ({
+      claimed_invites: 2,
+      received_envelopes: 3,
+    }));
+    seedTrustEndpoints(runtime, makeStatus());
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/trust-network/sync",
+      syncSpy,
+    );
+
+    renderTrustPage(runtime);
+
+    const readyBadge = await screen.findByText("E2EE Relay Ready");
+    expect(readyBadge).toBeVisible();
+    expect(readyBadge.closest(".town-badge")).toHaveClass("town-badge-success");
+    expect(screen.queryByText("Local-only · No relay")).toBeNull();
+    expect(
+      screen.queryByText("Configure a Companion relay to sync"),
+    ).toBeNull();
+
+    const syncButton = screen.getByRole("button", { name: "Sync relay" });
+    expect(syncButton).toBeEnabled();
+    expect(syncButton).not.toHaveAttribute("aria-describedby");
+    fireEvent.click(syncButton);
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
+    expect(
+      await screen.findByText(
+        "Synced 2 claimed invites and 3 encrypted envelopes.",
+      ),
+    ).toBeVisible();
+
+    cleanup();
+    await setLanguage("zh-CN");
+
+    renderTrustPage(runtime);
+    const zhReadyBadge = await screen.findByText(
+      "E2EE \u4e2d\u7ee7\u5c31\u7eea",
+    );
+    expect(zhReadyBadge).toBeVisible();
+    expect(zhReadyBadge.closest(".town-badge")).toHaveClass(
+      "town-badge-success",
+    );
+    const zhSyncButton = screen.getByRole("button", {
+      name: "\u540c\u6b65\u4e2d\u7ee7",
+    });
+    expect(zhSyncButton).toBeEnabled();
+    fireEvent.click(zhSyncButton);
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(2));
   });
 
   it("survives Go null identity and exchange payload_sha256 without crashing (#1483)", async () => {
