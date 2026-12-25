@@ -688,13 +688,15 @@ export function WorktreeDiffStepInView({
     previewFilePath,
     persistCurrentDraftIfNonEmpty,
   });
-  escapeStateRef.current = {
-    confirmingRemove,
-    annotation,
-    commentText,
-    previewFilePath,
-    persistCurrentDraftIfNonEmpty,
-  };
+  useEffect(() => {
+    escapeStateRef.current = {
+      confirmingRemove,
+      annotation,
+      commentText,
+      previewFilePath,
+      persistCurrentDraftIfNonEmpty,
+    };
+  });
 
   useEffect(() => {
     const rootEl = rootRef.current;

@@ -47,7 +47,7 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   promptCardDismiss: "Hide prompt card",
   turnCopyReply: "Copy reply",
   turnCopied: "Copied",
-  turnChangesToggle: "Toggle file changes ({files} files, +{added} -{removed})",
+  turnChangesToggle: "Toggle file changes ({files} files, +{plus} -{minus})",
   turnChangesFileCount: {
     one: "{count} file changed",
     other: "{count} files changed",

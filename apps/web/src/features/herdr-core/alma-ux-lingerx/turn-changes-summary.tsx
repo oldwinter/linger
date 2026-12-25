@@ -429,8 +429,8 @@ export function TurnChangesSummaryFooter({
             aria-expanded={drawerOpen}
             aria-label={t(ux.turnChangesToggle, {
               files: summary.files.length,
-              added: summary.totalAdded,
-              removed: summary.totalRemoved,
+              plus: summary.totalAdded,
+              minus: summary.totalRemoved,
             })}
             className={cn(
               "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",

@@ -889,11 +889,13 @@ export function HerdrCoreWorkbench({
         canResumeShell(selectedTerminal))),
   );
   const canWriteRef = useRef(canWrite);
-  canWriteRef.current = canWrite;
   const selectedIdRef = useRef(selectedId);
-  selectedIdRef.current = selectedId;
   const ownedRef = useRef(owned);
-  ownedRef.current = owned;
+  useEffect(() => {
+    canWriteRef.current = canWrite;
+    selectedIdRef.current = selectedId;
+    ownedRef.current = owned;
+  }, [canWrite, selectedId, owned]);
   const changeWrite = useCallback(
     (enabled: boolean) => {
       const currentSelectedId = selectedIdRef.current;

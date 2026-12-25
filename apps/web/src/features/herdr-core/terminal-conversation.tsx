@@ -74,7 +74,7 @@ export interface TerminalConversationProps {
   readonly fallbackTimestampMs?: number | null;
 }
 
-export const TerminalConversation = memo(function TerminalConversation({
+function TerminalConversation({
   conversation,
   optimisticBubbles,
   fallbackTimestampMs,
@@ -264,7 +264,10 @@ export const TerminalConversation = memo(function TerminalConversation({
       ))}
     </ol>
   );
-});
+}
+
+const MemoizedTerminalConversation = memo(TerminalConversation);
+export { MemoizedTerminalConversation as TerminalConversation };
 
 type MessageSegment =
   | { readonly kind: "text"; readonly text: string; readonly key: number }

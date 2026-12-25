@@ -38,7 +38,7 @@
     "promptCardDismiss": "隐藏确认卡片",
     "turnCopyReply": "复制回复",
     "turnCopied": "已复制",
-    "turnChangesToggle": "展开或收起文件改动（{files} 个文件，+{added} -{removed}）",
+    "turnChangesToggle": "展开或收起文件改动（{files} 个文件，+{plus} -{minus}）",
     "turnChangesFileCount": {
       "other": "改动了 {count} 个文件"
     },

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import type { HerdrCoreConversation, HerdrCoreTerminal } from "../types";
 
@@ -252,35 +252,57 @@ export function useConversationEmptyGrace(options: {
     hasExplicitPlainTranscript = false,
     isTransientError,
   } = options;
-  const stateRef = useRef<EmptyGraceState>({
+  const [committedState, setCommittedState] = useState<EmptyGraceState>({
     sessionKey,
     retainedConversation: null,
     emptySinceMs: null,
   });
-  const [, setTick] = useState(0);
+  const [tickNowMs, setTickNowMs] = useState<number | null>(null);
 
-  const nowMs = Date.now();
-  const transition = advanceEmptyGraceState(stateRef.current, {
+  const nowMs = tickNowMs ?? Date.now();
+  const transition = advanceEmptyGraceState(committedState, {
     sessionKey,
     incomingConversation,
     hasExplicitPlainTranscript,
     isTransientError,
     nowMs,
   });
-  stateRef.current = transition.state;
 
-  const emptySinceMs = transition.state.emptySinceMs;
+  const nextSessionKey = transition.state.sessionKey;
+  const nextRetained = transition.state.retainedConversation;
+  const nextEmptySinceMs = transition.state.emptySinceMs;
   useEffect(() => {
-    if (emptySinceMs === null) return;
+    if (
+      committedState.sessionKey !== nextSessionKey ||
+      committedState.retainedConversation !== nextRetained ||
+      committedState.emptySinceMs !== nextEmptySinceMs
+    ) {
+      setCommittedState({
+        sessionKey: nextSessionKey,
+        retainedConversation: nextRetained,
+        emptySinceMs: nextEmptySinceMs,
+      });
+    }
+  }, [
+    committedState.emptySinceMs,
+    committedState.retainedConversation,
+    committedState.sessionKey,
+    nextEmptySinceMs,
+    nextRetained,
+    nextSessionKey,
+  ]);
+
+  useEffect(() => {
+    if (nextEmptySinceMs === null) return;
     const remaining = Math.max(
       0,
-      EMPTY_PAGE_GRACE_MS - (Date.now() - emptySinceMs),
+      EMPTY_PAGE_GRACE_MS - (Date.now() - nextEmptySinceMs),
     );
     const timer = window.setTimeout(() => {
-      setTick((value) => value + 1);
+      setTickNowMs(Date.now());
     }, remaining + 10);
     return () => window.clearTimeout(timer);
-  }, [emptySinceMs, sessionKey]);
+  }, [nextEmptySinceMs, sessionKey]);
 
   return {
     conversation: transition.displayedConversation,
@@ -359,11 +381,16 @@ export function areTerminalPaneFieldsEqual(
 export function useStableTerminal(
   terminal: HerdrCoreTerminal | null,
 ): HerdrCoreTerminal | null {
-  const stableRef = useRef<HerdrCoreTerminal | null>(terminal);
-  if (!areTerminalPaneFieldsEqual(stableRef.current, terminal)) {
-    stableRef.current = terminal;
-  }
-  return stableRef.current;
+  const [stable, setStable] = useState<HerdrCoreTerminal | null>(terminal);
+  const unchanged = areTerminalPaneFieldsEqual(stable, terminal);
+
+  useEffect(() => {
+    if (!unchanged) {
+      setStable(terminal);
+    }
+  }, [unchanged, terminal]);
+
+  return unchanged ? stable : terminal;
 }
 
 /**
@@ -374,13 +401,37 @@ export function useStableTerminalLookup(
   terminals: readonly HerdrCoreTerminal[],
   getKey: (terminal: HerdrCoreTerminal) => string,
 ): Map<string, HerdrCoreTerminal> {
-  const prevByKeyRef = useRef<Map<string, HerdrCoreTerminal>>(new Map());
-  const nextByKey = new Map<string, HerdrCoreTerminal>();
-  for (const term of terminals) {
-    const key = getKey(term);
-    const prev = prevByKeyRef.current.get(key);
-    nextByKey.set(key, areTerminalPaneFieldsEqual(prev, term) ? prev! : term);
-  }
-  prevByKeyRef.current = nextByKey;
-  return nextByKey;
+  const [committed, setCommitted] = useState<Map<string, HerdrCoreTerminal>>(
+    () => {
+      const initial = new Map<string, HerdrCoreTerminal>();
+      for (const term of terminals) {
+        initial.set(getKey(term), term);
+      }
+      return initial;
+    },
+  );
+
+  const { nextByKey, changed } = useMemo(() => {
+    const map = new Map<string, HerdrCoreTerminal>();
+    let didChange = committed.size !== terminals.length;
+    for (const term of terminals) {
+      const key = getKey(term);
+      const prev = committed.get(key);
+      if (prev && areTerminalPaneFieldsEqual(prev, term)) {
+        map.set(key, prev);
+      } else {
+        map.set(key, term);
+        didChange = true;
+      }
+    }
+    return { nextByKey: map, changed: didChange };
+  }, [committed, getKey, terminals]);
+
+  useEffect(() => {
+    if (changed) {
+      setCommitted(nextByKey);
+    }
+  }, [changed, nextByKey]);
+
+  return changed ? nextByKey : committed;
 }
