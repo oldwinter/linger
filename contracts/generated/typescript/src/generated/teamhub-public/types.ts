@@ -3669,7 +3669,7 @@ export interface paths {
     get?: never;
     /**
      * Archive or restore a Room as a current owner.
-     * @description Archiving marks a Room read-only, suppresses its unread attention counts, pauses its scheduled Routines and listeners, and keeps full history, files, documents, and search access intact without revoking memberships. Restoring clears the archive timestamp and safely advances past-due recurring Routines to their next future window (closing expired one-shot Routines without backfilling). Idempotent: repeating archive keeps the original archived_at, and restoring an active Room returns 200 without emitting another event. Threads, Work Rooms, and active Direct Rooms cannot be archived.
+     * @description Archiving marks a Room read-only, suppresses its unread attention counts, pauses its scheduled Routines and listeners, and keeps full history, files, documents, and search access intact without revoking memberships. Restoring clears the archive timestamp and safely advances past-due recurring Routines to their next future window (closing expired one-shot Routines without backfilling). Idempotent: repeating archive keeps the original archived_at, and restoring an active Room returns 200 without emitting another event. Threads, Work Rooms, and active Direct Rooms cannot be archived. By default children inherit the archive. With keep_child_side_chats, active non-ephemeral standard Side Chats of a group Room become independent Rooms. The caller must already belong to each one. Restoring the parent does not reattach them. Threads, private cabins and ephemeral Quick Asks stay attached.
      */
     put: operations["updateRoomArchive"];
     post?: never;
@@ -20421,6 +20421,8 @@ export interface components {
     RoomArchiveUpdateRequest: {
       /** @description true to archive the Room; false to restore it. */
       archived: boolean;
+      /** @description Defaults to false. When archiving a group Room, detach active non-ephemeral standard Side Chats as independent Rooms with their existing members. Ignored on restore. */
+      keep_child_side_chats?: boolean;
     };
     MessageActivityInstructionBlock: {
       record_ordinal: number;

@@ -32616,6 +32616,9 @@ type RoomAgentContextTelemetry struct {
 type RoomArchiveUpdateRequest struct {
 	// Archived true to archive the Room; false to restore it.
 	Archived bool `json:"archived"`
+
+	// KeepChildSideChats Defaults to false. When archiving a group Room, detach active non-ephemeral standard Side Chats as independent Rooms with their existing members. Ignored on restore.
+	KeepChildSideChats *bool `json:"keep_child_side_chats,omitempty"`
 }
 
 // RoomBackgroundTask defines model for RoomBackgroundTask.

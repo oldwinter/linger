@@ -328,7 +328,7 @@ export function draftStorageEntries(): [string, string][] {
     const entries: [string, string][] = [];
     for (let index = 0; index < storage.length; index += 1) {
       const key = storage.key(index);
-      if (!key?.startsWith(roomComposerDraftPrefix)) continue;
+      if (!key || !isRoomComposerDraftKey(key)) continue;
       const value = storage.getItem(key);
       if (value !== null) entries.push([key, value]);
     }
@@ -439,6 +439,10 @@ export function appendRoomComposerHistory(
       kept = kept.slice(Math.ceil(kept.length / 2));
     }
   }
+}
+
+export function isRoomComposerDraftKey(key: string) {
+  return key.startsWith(roomComposerDraftPrefix);
 }
 
 function roomComposerDraftKey(scope: RoomDraftScope) {

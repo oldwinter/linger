@@ -13,6 +13,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DesktopBarSlot } from "@/app/desktop-frame";
+import { setCleanupScope } from "@/features/rooms/safe-cleanup-lingerx/cleanup-session";
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import {
   roomRoutinesQueryKey,
@@ -524,6 +525,7 @@ describe("RoutinesPage", () => {
         await screen.findByRole("button", { name: `${remove} ${target}` }),
       );
       expect(deleteCalls).toHaveLength(0);
+      fireEvent.click(screen.getByRole("radio", { checked: false }));
       fireEvent.click(button(`${confirm} ${target}`));
       await waitFor(() =>
         expect(deleteCalls).toMatchObject([{ routineId: "second" }]),
@@ -733,6 +735,32 @@ describe("RoutinesPage", () => {
     expect(screen.getByText("PR #928 CI Watch")).toBeVisible();
   });
 
+  it("recommends pausing and keeps run history without calling DELETE", async () => {
+    const { patchCalls, deleteCalls } = renderRoutinesPage();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Delete automation Morning Briefing",
+      }),
+    );
+    expect(
+      screen.getByRole("radio", { name: /Pause and keep all runs/ }),
+    ).toBeChecked();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Pause automation",
+      }),
+    );
+    await waitFor(() =>
+      expect(patchCalls).toEqual([
+        {
+          routineId: "routine-daily",
+          body: { enabled: false, expected_revision: 3 },
+        },
+      ]),
+    );
+    expect(deleteCalls).toEqual([]);
+  });
+
   it("toggles, runs now, and deletes with confirmation while invalidating tenant and room caches", async () => {
     const { deleteCalls, invalidateSpy, patchCalls, runCalls } =
       renderRoutinesPage();
@@ -776,8 +804,9 @@ describe("RoutinesPage", () => {
       }),
     );
     expect(deleteCalls).toHaveLength(0);
+    fireEvent.click(screen.getByRole("radio", { name: /Delete the schedule/ }));
     fireEvent.click(
-      within(dailyRow).getByRole("button", {
+      screen.getByRole("button", {
         name: "Confirm delete automation Morning Briefing",
       }),
     );
@@ -789,7 +818,54 @@ describe("RoutinesPage", () => {
     await waitFor(() =>
       expect(screen.queryByText("Morning Briefing")).toBeNull(),
     );
+    const toast = getToastsSnapshot().find(
+      (item) => item.action?.label === "View saved conversation",
+    );
+    expect(toast?.durationMs).toBe(8000);
+    await act(async () => toast?.action?.onClick());
+    expect(await screen.findByTestId("room-chat-destination")).toBeVisible();
   });
+
+  it.each([true, false])(
+    "only links to a visible Room in the original Tenant (visible %s)",
+    async (visible) => {
+      const { queryClient, deleteCalls } = renderRoutinesPage({
+        rooms: visible ? sampleRooms() : [],
+      });
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Delete automation Morning Briefing",
+        }),
+      );
+      fireEvent.click(
+        screen.getByRole("radio", { name: /Delete the schedule/ }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Confirm delete automation Morning Briefing",
+        }),
+      );
+      await waitFor(() => expect(deleteCalls).toHaveLength(1));
+      await waitFor(() =>
+        expect(
+          getToastsSnapshot().some((toast) =>
+            toast.message.includes("Your conversation"),
+          ),
+        ).toBe(true),
+      );
+      const toast = getToastsSnapshot().find((item) =>
+        item.message.includes("Your conversation"),
+      )!;
+      if (!visible) {
+        expect(toast.action).toBeUndefined();
+        return;
+      }
+      expect(toast.action?.label).toBe("View saved conversation");
+      setCleanupScope(queryClient, "other-tenant", "other-account");
+      await act(async () => toast.action?.onClick());
+      expect(screen.queryByTestId("room-chat-destination")).toBeNull();
+    },
+  );
 
   it("edits an existing routine through RoutineDialog and invalidates caches", async () => {
     const { invalidateSpy, patchCalls } = renderRoutinesPage();

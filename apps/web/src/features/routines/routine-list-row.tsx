@@ -1,3 +1,4 @@
+import { SafeDeleteDialog } from "./clarity-lingerx/safe-delete-dialog";
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
@@ -804,38 +805,15 @@ export function RoutineListRow({
         {/* Right: Actions & Switch */}
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 pl-5 lg:pl-0">
           {confirmingDelete && deletable ? (
-            <div
-              aria-label={actionLabel(t(rm.confirmRoutineDeletion))}
-              className="flex items-center gap-1.5 rounded-lg border border-destructive/30 bg-(--app-status-danger-surface) px-2 py-1"
-              role="group"
-            >
-              <span className="text-xs font-medium text-foreground">
-                {t(rm.deleteQuestion)}
-              </span>
-              <Button
-                aria-label={actionLabel(t(rm.confirmDeleteRoutine))}
-                data-voice-risk="never"
-                disabled={deleting}
-                loading={deleting}
-                onClick={() => onDelete(routine)}
-                size="compact"
-                tone="danger"
-                type="button"
-              >
-                {deleting ? t(rm.deleting) : t(rm.confirmDelete)}
-              </Button>
-              <Button
-                aria-label={actionLabel(t(commonMessages.cancel))}
-                data-voice-close=""
-                disabled={deleting}
-                onClick={() => setConfirmingDelete(false)}
-                size="compact"
-                tone="ghost"
-                type="button"
-              >
-                {t(commonMessages.cancel)}
-              </Button>
-            </div>
+            <SafeDeleteDialog
+              name={target}
+              confirmLabel={actionLabel(t(rm.confirmDeleteRoutine))}
+              busy={deleting || toggling || running}
+              canPause={routine.enabled && !done}
+              onClose={() => setConfirmingDelete(false)}
+              onDelete={() => onDelete(routine)}
+              onPause={() => onToggle(routine)}
+            />
           ) : (
             <>
               <button
@@ -911,7 +889,7 @@ export function RoutineListRow({
                   aria-label={actionLabel(t(rm.deleteRoutine))}
                   className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 motion-reduce:transition-none"
                   data-voice-risk="never"
-                  disabled={deleting || running}
+                  disabled={deleting || running || toggling}
                   onClick={() => setConfirmingDelete(true)}
                   title={t(rm.deleteRoutine)}
                   type="button"

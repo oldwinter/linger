@@ -108,7 +108,7 @@ func (f *fakeAgentRoomLifecycleService) UpdateRoom(_ context.Context, _, roomID 
 	return room, nil
 }
 
-func (f *fakeAgentRoomLifecycleService) SetRoomArchive(_ context.Context, _, roomID string, archived bool) (httpapi.Room, error) {
+func (f *fakeAgentRoomLifecycleService) SetRoomArchive(_ context.Context, _, roomID string, archived, _ bool) (httpapi.Room, error) {
 	f.archiveCall++
 	if f.archiveErr != nil {
 		return httpapi.Room{}, f.archiveErr

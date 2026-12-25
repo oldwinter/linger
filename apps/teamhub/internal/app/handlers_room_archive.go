@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -20,20 +21,30 @@ func (a *App) updateRoomArchive(c *gin.Context) {
 	// A pointer distinguishes an omitted `archived` field from false so an
 	// empty body cannot silently restore an archived Room.
 	var request struct {
-		Archived *bool `json:"archived"`
+		Archived           *bool           `json:"archived"`
+		KeepChildSideChats json.RawMessage `json:"keep_child_side_chats"`
 	}
 	if decodeJSON(c, &request) != nil || request.Archived == nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "archived must be a boolean")
 		return
 	}
+	var keep bool
+	if raw := request.KeepChildSideChats; raw != nil {
+		if string(raw) == "null" || json.Unmarshal(raw, &keep) != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "keep_child_side_chats must be a boolean")
+			return
+		}
+	}
 	room, err := a.collaboration.SetRoomArchive(
-		c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID, *request.Archived,
+		c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID, *request.Archived, keep,
 	)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "room was not found")
 	case errors.Is(err, collaboration.ErrRoomOwnerRequired):
 		a.writeError(c, http.StatusForbidden, "ROOM_OWNER_REQUIRED", "only a Room owner can archive or restore the Room")
+	case errors.Is(err, collaboration.ErrSideChatMembershipRequired):
+		a.writeError(c, http.StatusConflict, "SIDE_CHAT_MEMBERSHIP_REQUIRED", "keeping Side Chats requires existing membership in each one")
 	case errors.Is(err, collaboration.ErrRoomIsWorkRoom):
 		a.writeError(c, http.StatusConflict, "ROOM_IS_MANAGED", "a Work Room cannot be archived independently from its Work Item")
 	case errors.Is(err, collaboration.ErrDirectRoomImmutable):
