@@ -78,6 +78,7 @@ public final class LingerAppStore {
     public var roomsScope: RoomsScopeDTO = RoomsScopeDTO()
     public var liveScope: LiveScopeDTO = LiveScopeDTO() {
         didSet {
+            recordTerminalRuns(liveScope.activeRuns)
             if runStopRetryState.phase != .idle {
                 reconcileRunStopRetryState(forRoomId: runStopRetryState.roomId)
             }
@@ -130,7 +131,13 @@ public final class LingerAppStore {
     var closedSessions: [String: Set<String>] = [:]
     var draftReplies: [String: MessageDTO] = [:]
     var newSessionActorID: String?
-    public var roomDetailsById: [String: RoomDetailScopeDTO] = [:]
+    public var roomDetailsById: [String: RoomDetailScopeDTO] = [:] {
+        didSet {
+            for detail in roomDetailsById.values {
+                recordTerminalRuns(detail.runStatuses)
+            }
+        }
+    }
     public var roomInspectById: [String: RoomInspectDTO] = [:]
     public var pinnedMessageIdsByRoom: [String: Set<String>] = [:]
     public var mutedRoomIds: Set<String> = []
@@ -206,6 +213,9 @@ public final class LingerAppStore {
     public private(set) var runStopVisitEpoch: UInt64 = 0
     var runStopAttemptCounter: UInt64 = 0
     var runStopTimeoutTask: Task<Void, Never>?
+    static let maxSeenTerminalRuns = 256
+    var seenTerminalRunOrdinalById: [String: Int64] = [:]
+    var seenTerminalRunOrder: [String] = []
 
     internal func advanceRunStopVisitEpoch() {
         runStopVisitEpoch &+= 1

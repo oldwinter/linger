@@ -694,6 +694,36 @@ extension LingerAppStore {
         return existing
     }
 
+    func recordTerminalRun(runId: String, eventOrdinal: Int64 = 0) {
+        let cleanRun = runId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanRun.isEmpty else { return }
+        let normalizedOrd = max(0, eventOrdinal)
+        if let existing = seenTerminalRunOrdinalById[cleanRun] {
+            if normalizedOrd > existing {
+                seenTerminalRunOrdinalById[cleanRun] = normalizedOrd
+            }
+            return
+        }
+        seenTerminalRunOrdinalById[cleanRun] = normalizedOrd
+        seenTerminalRunOrder.append(cleanRun)
+        while seenTerminalRunOrder.count > Self.maxSeenTerminalRuns {
+            let evicted = seenTerminalRunOrder.removeFirst()
+            seenTerminalRunOrdinalById.removeValue(forKey: evicted)
+        }
+    }
+
+    func recordTerminalRuns(_ runs: [RoomRunStatusDTO]) {
+        for run in runs where Self.isTerminalRunStatus(run.status) {
+            recordTerminalRun(runId: run.runId, eventOrdinal: run.eventOrdinal)
+        }
+    }
+
+    func isSupersededBySeenTerminalRun(_ run: RoomRunStatusDTO) -> Bool {
+        guard !Self.isTerminalRunStatus(run.status) else { return false }
+        guard let seenOrdinal = seenTerminalRunOrdinalById[run.runId] else { return false }
+        return seenOrdinal == 0 || run.eventOrdinal <= seenOrdinal
+    }
+
     public func mergedRoomRunStatuses(forRoomId roomId: String) -> [RoomRunStatusDTO] {
         let fromLive = liveScope.activeRuns.filter { $0.roomId == roomId }
         let fromDetail = roomDetailsById[roomId]?.runStatuses ?? []
@@ -712,7 +742,7 @@ extension LingerAppStore {
                 byId[run.runId] = run
             }
         }
-        return Array(byId.values)
+        return byId.values.filter { !isSupersededBySeenTerminalRun($0) }
     }
 
     public func activeStopTargetRun(forRoomId roomId: String) -> RoomRunStatusDTO? {
@@ -858,12 +888,17 @@ extension LingerAppStore {
         let capturedVisitEpoch = visitEpoch ?? runStopVisitEpoch
         guard capturedVisitEpoch == runStopVisitEpoch else { return false }
 
-        if !core.demoMode,
-           let mergedRun = mergedRoomRunStatuses(forRoomId: cleanRoom).first(where: { $0.runId == cleanRun }),
-           !mergedRun.isActive
-        {
-            reconcileRunStopRetryState(forRoomId: cleanRoom)
-            return false
+        if !core.demoMode {
+            if seenTerminalRunOrdinalById[cleanRun] != nil {
+                reconcileRunStopRetryState(forRoomId: cleanRoom)
+                return false
+            }
+            if let mergedRun = mergedRoomRunStatuses(forRoomId: cleanRoom).first(where: { $0.runId == cleanRun }),
+               !mergedRun.isActive
+            {
+                reconcileRunStopRetryState(forRoomId: cleanRoom)
+                return false
+            }
         }
 
         if let expectedRequestId {
@@ -1008,6 +1043,9 @@ extension LingerAppStore {
             )
             runStopRetryState = updated
             if updated.phase == .stopped {
+                let knownOrdinal = mergedRoomRunStatuses(forRoomId: cleanRoom)
+                    .first(where: { $0.runId == cleanRun })?.eventOrdinal ?? 0
+                recordTerminalRun(runId: cleanRun, eventOrdinal: knownOrdinal)
                 runStopTimeoutTask?.cancel()
                 runStopTimeoutTask = nil
             }

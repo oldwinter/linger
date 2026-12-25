@@ -77,6 +77,9 @@ extension LingerAppStore {
                 }
             }
         }
+        if let best, isSupersededBySeenTerminalRun(best) {
+            return nil
+        }
         return best
     }
 

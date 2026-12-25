@@ -915,8 +915,12 @@ func TestCancelRunAlreadyTerminalConcurrentHostRefreshNeverRevertsCompletedRunB(
 			var getSeq atomic.Int32
 			cancelGetStarted := make(chan struct{})
 			releaseCancelGet := make(chan struct{})
+			var releaseCancelOnce sync.Once
+			releaseCancel := func() { releaseCancelOnce.Do(func() { close(releaseCancelGet) }) }
 			hostGetStarted := make(chan struct{})
 			releaseHostGet := make(chan struct{})
+			var releaseHostOnce sync.Once
+			releaseHost := func() { releaseHostOnce.Do(func() { close(releaseHostGet) }) }
 			now := time.Now().UTC().Truncate(time.Second)
 
 			staleGetBody, err := json.Marshal(api.RoomRunStatusList{
@@ -963,6 +967,10 @@ func TestCancelRunAlreadyTerminalConcurrentHostRefreshNeverRevertsCompletedRunB(
 				rp.ServeHTTP(w, r)
 			}))
 			t.Cleanup(proxy.Close)
+			t.Cleanup(func() {
+				releaseCancel()
+				releaseHost()
+			})
 
 			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 			store := NewAppStore(Options{
@@ -1062,25 +1070,25 @@ func TestCancelRunAlreadyTerminalConcurrentHostRefreshNeverRevertsCompletedRunB(
 			}
 
 			if sc.hostFirst {
-				close(releaseHostGet)
+				releaseHost()
 				if err := <-hostDone; err != nil {
 					t.Fatalf("RefreshActiveHost failed: %v", err)
 				}
 				assertRunBCompletedAndIdle("after_host_refresh_first")
 
-				close(releaseCancelGet)
+				releaseCancel()
 				if err := <-cancelDone; err != nil {
 					t.Fatalf("CancelRunWithRequestID failed: %v", err)
 				}
 				assertRunBCompletedAndIdle("after_cancel_followup_second")
 			} else {
-				close(releaseCancelGet)
+				releaseCancel()
 				if err := <-cancelDone; err != nil {
 					t.Fatalf("CancelRunWithRequestID failed: %v", err)
 				}
 				assertRunBCompletedAndIdle("after_cancel_followup_first")
 
-				close(releaseHostGet)
+				releaseHost()
 				if err := <-hostDone; err != nil {
 					t.Fatalf("RefreshActiveHost failed: %v", err)
 				}
@@ -1352,4 +1360,279 @@ func TestCancelRunAlreadyTerminalBlocksLatePaginationGetAnd503Resurrection(t *te
 			}
 		}
 	})
+}
+
+func TestCancelRunAlreadyTerminalDropsRunAAndWorkingImmediatelyBeforeFollowupGetReturns(t *testing.T) {
+	fake, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(fake.Close)
+	fake.SeedAllFixtures()
+
+	targetURL, err := url.Parse(fake.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	var intercept atomic.Bool
+	followupStarted := make(chan struct{})
+	releaseFollowup := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFollowup) }) }
+	var startedOnce sync.Once
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs/run_a/cancel") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"run_id":"run_a","status":"already_terminal"}`))
+			return
+		}
+		if intercept.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/rooms/room_general/run-statuses") {
+			startedOnce.Do(func() { close(followupStarted) })
+			<-releaseFollowup
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[]}`))
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	t.Cleanup(release)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	t.Cleanup(store.Close)
+	if _, err := store.LoginDirect(context.Background(), proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	intercept.Store(true)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	store.mu.Lock()
+	store.activeRuns = []api.RoomRunStatus{
+		{
+			RunID:        "run_a",
+			RoomID:       "room_general",
+			Agent:        api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+			Status:       "active",
+			EventOrdinal: 10,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		},
+	}
+	store.rebuildWorkingRoomsLocked()
+	store.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.CancelRunWithRequestID(context.Background(), "room_general", "run_a", "req-immediate-drop")
+		done <- err
+	}()
+
+	// Wait until the optional follow-up GET is blocked in flight.
+	<-followupStarted
+
+	// Even while the follow-up GET is hung, run_a must ALREADY be dropped and working=false!
+	if store.Snapshot().WorkingRoomIDs["room_general"] {
+		t.Fatalf("expected working=false immediately on already_terminal before follow-up GET returns")
+	}
+	for _, r := range store.RoomRunStatuses("room_general") {
+		if r.RunID == "run_a" && r.Status == "active" {
+			t.Fatalf("expected active run_a dropped immediately before follow-up GET returns, got %+v", r)
+		}
+	}
+
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("CancelRunWithRequestID failed: %v", err)
+	}
+}
+
+func TestStalePaginationAndHostRefreshNeverEraseNewerSSEActiveRunB(t *testing.T) {
+	modes := []string{"load_room_messages", "refresh_active_host"}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			fake, err := testutil.NewFakeServer(false)
+			if err != nil {
+				t.Fatalf("NewFakeServer: %v", err)
+			}
+			t.Cleanup(fake.Close)
+			fake.SeedAllFixtures()
+
+			targetURL, err := url.Parse(fake.URL)
+			if err != nil {
+				t.Fatalf("url.Parse: %v", err)
+			}
+			rp := httputil.NewSingleHostReverseProxy(targetURL)
+			var intercept atomic.Bool
+			var getSeq atomic.Int32
+			staleGetStarted := make(chan struct{})
+			releaseStaleGet := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseStaleGet) }) }
+			now := time.Now().UTC().Truncate(time.Second)
+
+			staleRunABody, err := json.Marshal(api.RoomRunStatusList{
+				Items: []api.RoomRunStatus{
+					{
+						RunID:        "run_a",
+						RoomID:       "room_general",
+						Agent:        api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+						Status:       "active",
+						EventOrdinal: 10,
+						CreatedAt:    now,
+						UpdatedAt:    now,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal staleRunABody: %v", err)
+			}
+
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs/run_a/cancel") {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"run_id":"run_a","status":"already_terminal"}`))
+					return
+				}
+				if intercept.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/room-activity") {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"running_room_ids":["room_general"],"failed_room_ids":[],"running_tasks":[]}`))
+					return
+				}
+				if intercept.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/rooms/room_general/run-statuses") {
+					n := getSeq.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					if n == 1 {
+						close(staleGetStarted)
+						<-releaseStaleGet
+						_, _ = w.Write(staleRunABody)
+						return
+					}
+					// Follow-up GET after already_terminal returns empty list.
+					_, _ = w.Write([]byte(`{"items":[]}`))
+					return
+				}
+				rp.ServeHTTP(w, r)
+			}))
+			t.Cleanup(proxy.Close)
+			t.Cleanup(release)
+
+			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			store := NewAppStore(Options{
+				ConfigStore: cfgStore,
+				DataDir:     t.TempDir(),
+			})
+			t.Cleanup(store.Close)
+			if _, err := store.LoginDirect(context.Background(), proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+				t.Fatalf("LoginDirect: %v", err)
+			}
+			intercept.Store(true)
+
+			// Seed pre-existing Run A and another pre-existing stale Run Old that existed BEFORE the GET
+			// (Run Old is omitted by server GET and must be cleared, unlike newer SSE Run B).
+			store.mu.Lock()
+			connGen := store.connGen
+			store.activeRuns = []api.RoomRunStatus{
+				{
+					RunID:        "run_a",
+					RoomID:       "room_general",
+					Agent:        api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+					Status:       "active",
+					EventOrdinal: 10,
+					CreatedAt:    now,
+					UpdatedAt:    now,
+				},
+				{
+					RunID:        "run_old_omitted",
+					RoomID:       "room_general",
+					Agent:        api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+					Status:       "active",
+					EventOrdinal: 3,
+					CreatedAt:    now.Add(-time.Minute),
+					UpdatedAt:    now.Add(-time.Minute),
+				},
+			}
+			store.rebuildWorkingRoomsLocked()
+			store.mu.Unlock()
+
+			// 1. Start stale LoadRoomMessages or RefreshActiveHost and park its run-statuses GET in flight.
+			staleDone := make(chan error, 1)
+			go func() {
+				if mode == "load_room_messages" {
+					staleDone <- store.LoadRoomMessages(context.Background(), "room_general", true)
+				} else {
+					staleDone <- store.RefreshActiveHost(context.Background())
+				}
+			}()
+			<-staleGetStarted
+
+			// 2. Run A confirms already_terminal with empty follow-up GET.
+			res, err := store.CancelRunWithRequestID(context.Background(), "room_general", "run_a", "req-cancel-a")
+			if err != nil || res.Status != "already_terminal" {
+				t.Fatalf("CancelRunWithRequestID: res=%+v err=%v", res, err)
+			}
+
+			// 3. New Run B starts via SSE AFTER the stale GET was initiated.
+			runBPayload, err := json.Marshal(map[string]any{
+				"kind": "agent_run.status_changed",
+				"run": api.RoomRunStatus{
+					RunID:        "run_b",
+					RoomID:       "room_general",
+					Agent:        api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+					Status:       "active",
+					EventOrdinal: 1,
+					CreatedAt:    now.Add(5 * time.Second),
+					UpdatedAt:    now.Add(5 * time.Second),
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal runBPayload: %v", err)
+			}
+			store.handleLiveRoomEvent(context.Background(), connGen, api.RoomEventEnvelope{
+				RoomID:     "room_general",
+				EventType:  "agent_run.status_changed",
+				OccurredAt: now.Add(5 * time.Second),
+				Payload:    runBPayload,
+			})
+
+			// 4. Release the stale GET carrying only [run_a active/10].
+			release()
+			if err := <-staleDone; err != nil {
+				t.Fatalf("%s failed: %v", mode, err)
+			}
+
+			// Assert: Run B remains active and working=true; Run A and pre-GET omitted Run Old are gone.
+			runs := store.RoomRunStatuses("room_general")
+			var foundB, foundA, foundOld bool
+			for _, r := range runs {
+				switch r.RunID {
+				case "run_b":
+					foundB = r.Status == "active"
+				case "run_a":
+					if r.Status == "active" {
+						foundA = true
+					}
+				case "run_old_omitted":
+					foundOld = true
+				}
+			}
+			if !foundB {
+				t.Fatalf("[%s] stale GET erased newer SSE active run_b; runs=%+v", mode, runs)
+			}
+			if foundA {
+				t.Fatalf("[%s] stale GET resurrected confirmed-terminal run_a; runs=%+v", mode, runs)
+			}
+			if foundOld {
+				t.Fatalf("[%s] pre-GET omitted run_old_omitted should have been cleared; runs=%+v", mode, runs)
+			}
+			if !store.Snapshot().WorkingRoomIDs["room_general"] {
+				t.Fatalf("[%s] room_general must stay working=true while run_b is active; runs=%+v", mode, runs)
+			}
+		})
+	}
 }

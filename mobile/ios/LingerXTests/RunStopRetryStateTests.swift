@@ -475,4 +475,72 @@ final class RunStopRetryStateTests: XCTestCase {
         XCTAssertEqual(store.runStopRetryState.phase, .idle)
         XCTAssertEqual(bridge.recordedCancelCount(), 0)
     }
+
+    @MainActor
+    func testSeenTerminalRunDoesNotResurrectWhenNextLiveFrameOmitsRunWithStaleDetail() async {
+        let bridge = ControlledCancelBridge()
+        let store = makeStore(bridge: bridge)
+        store.core = CoreScopeDTO(demoMode: false, phase: "connected", online: true)
+        let workspace = WorkspaceLease()
+        store.workspaceLease = workspace
+
+        let staleDetailRunA = RoomRunStatusDTO(
+            runId: "run_a",
+            roomId: "room_1",
+            status: "active",
+            eventOrdinal: 10,
+            replied: false,
+            createdAt: "2026-12-25T10:00:00Z",
+            updatedAt: "2026-12-25T10:00:05Z"
+        )
+        let liveCompletedRunA = RoomRunStatusDTO(
+            runId: "run_a",
+            roomId: "room_1",
+            status: "completed",
+            eventOrdinal: 11,
+            replied: true,
+            createdAt: "2026-12-25T10:00:00Z",
+            updatedAt: "2026-12-25T10:00:08Z"
+        )
+
+        // Frame 1: stale detail has A active/10 + retryRequired, then live delivers A completed/11.
+        store.roomDetailsById["room_1"] = RoomDetailScopeDTO(roomId: "room_1", runStatuses: [staleDetailRunA])
+        store.runStopRetryState = RunStopRetryState()
+            .beginStop(roomId: "room_1", runId: "run_a", nowMs: 1_000, requestId: "req_a1", attemptSeq: 1)
+            .onTimeout(roomId: "room_1", runId: "run_a", requestId: "req_a1", nowMs: 9_500, attemptSeq: 1)
+        XCTAssertEqual(store.runStopRetryState.phase, .retryRequired)
+
+        store.liveScope = LiveScopeDTO(activeRuns: [liveCompletedRunA])
+        XCTAssertEqual(store.runStopRetryState.phase, .idle)
+        XCTAssertNil(store.activeStopTargetRun(forRoomId: "room_1"))
+
+        // Frame 2: next liveScope snapshot omits completed run A (normal server protocol),
+        // while roomDetail refresh failed and still retains stale A active/10.
+        store.liveScope = LiveScopeDTO(activeRuns: [])
+
+        XCTAssertTrue(store.mergedRoomRunStatuses(forRoomId: "room_1").filter(\.isActive).isEmpty)
+        XCTAssertNil(store.activeStopTargetRun(forRoomId: "room_1"))
+        XCTAssertNil(store.chatBannerRun(forRoomId: "room_1"))
+        XCTAssertNil(store.runStatus(forRunId: "run_a", roomId: "room_1"))
+        XCTAssertEqual(store.runStopRetryState.phase, .idle)
+
+        // Any tap on stop/retry/cancel paths must dispatch 0 runs.cancel requests.
+        let stopDispatched = await store.stopGenerating(
+            roomId: "room_1",
+            targetRunId: "run_a",
+            expectedRequestId: nil,
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: workspace
+        )
+        XCTAssertFalse(stopDispatched)
+        await store.cancelRun(
+            roomId: "room_1",
+            runId: "run_a",
+            expectedRequestId: nil,
+            visitEpoch: store.runStopVisitEpoch,
+            workspace: workspace
+        )
+        XCTAssertEqual(bridge.recordedCancelCount(), 0)
+        XCTAssertEqual(store.runStopRetryState.phase, .idle)
+    }
 }

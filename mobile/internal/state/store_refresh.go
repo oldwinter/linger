@@ -236,6 +236,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	pinnedStartGen := s.pinnedWidgetsMutGen
 	helperBackend := s.helperBackend
 	currentRoomID := strings.TrimSpace(s.roomBodies.current)
+	preGetRunSeq := s.nextRunMutationSeq
 	s.mu.RUnlock()
 
 	var revokedMu sync.Mutex
@@ -514,12 +515,13 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	// Clone slices so post-unlock cache upserts cannot race with store mutations.
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
 	if roomActivityLoaded {
-		s.mergeHostRefreshRunsLocked(activeRuns, failedRunStatusRooms, sameTenant)
+		s.mergeHostRefreshRunsLocked(activeRuns, failedRunStatusRooms, sameTenant, preGetRunSeq)
 		s.runningTasks = runningTasks
 		s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
 	} else if !sameTenant {
 		s.activeRuns = nil
 		s.pruneCancelAttemptSeqLocked()
+		s.pruneRunMutationSeqLocked()
 		s.runningTasks = nil
 		s.runningTasksByRoom = nil
 	}
