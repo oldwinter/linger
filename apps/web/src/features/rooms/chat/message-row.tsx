@@ -94,6 +94,7 @@ import {
 } from "../files/document-card-metadata";
 import { cn } from "@/lib/cn";
 import { formatDateTime, formatShortTime } from "@/lib/date-format";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 import { artifactFileTypeLabel } from "../files/artifact-file-kind";
 
 import { selectArtifactRenderer } from "../files/artifact-renderer-policy";
@@ -900,7 +901,7 @@ function ConversationMessageRow({
       return (
         <MessageHtmlFragment
           html={html}
-          key={`html-fragment:${title}:${html.length}:${html.slice(0, 32)}`}
+          key={`html-fragment:${title}:${html.length}:${sliceUnicodeCodePoints(html, 32)}`}
           pinContext={{
             tenantId,
             sourceRoomId: message.room_id,
@@ -1614,7 +1615,7 @@ function ConversationMessageActions({
           roomId: message.room_id,
           messageId: message.id,
           agentName: authorName,
-          title: rawMessage.slice(0, 72) || authorName,
+          title: sliceUnicodeCodePoints(rawMessage, 72) || authorName,
           createdAt: message.created_at,
         }),
     });
