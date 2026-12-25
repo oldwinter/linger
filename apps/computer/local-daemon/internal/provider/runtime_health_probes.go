@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/runcommunication"
 )
@@ -71,8 +72,8 @@ func EvaluateRunCommunicationProbe(
 // observation that strictly forbids fake-green reporting whenever OS sandbox
 // enforcement is absent or degraded.
 func EvaluateSandboxReadinessProbe(backend string, enforced bool, degradedReason string) HealthObservation {
-	b := strings.TrimSpace(backend)
-	if !enforced || b == "" || b == "none" {
+	b := sandbox.Backend(strings.TrimSpace(backend))
+	if !enforced || b == "" || b == sandbox.BackendNone {
 		reason := strings.TrimSpace(degradedReason)
 		if reason == "" {
 			reason = "sandbox_not_enforced"
@@ -85,10 +86,10 @@ func EvaluateSandboxReadinessProbe(backend string, enforced bool, degradedReason
 		}
 	}
 	switch b {
-	case "seatbelt", "bwrap", "landlock", "appcontainer", "restricted_token":
+	case sandbox.BackendSeatbelt, sandbox.BackendLandlock, sandbox.BackendBubblewrap, sandbox.BackendWindowsACLJob:
 		return HealthObservation{
 			State:         HealthStateHealthy,
-			Evidence:      "sandbox_enforced_" + b,
+			Evidence:      "sandbox_enforced_" + string(b),
 			FailureReason: "",
 			Next:          "",
 		}

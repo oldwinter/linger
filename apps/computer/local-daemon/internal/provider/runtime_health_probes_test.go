@@ -6,6 +6,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/runcommunication"
 )
 
@@ -66,7 +67,18 @@ func TestEvaluateRunCommunicationAndSandboxProbesNeverFakeGreen(t *testing.T) {
 	if obs := EvaluateSandboxReadinessProbe("seatbelt", false, "nested_sandbox"); obs.State == HealthStateHealthy || obs.FailureReason != "nested_sandbox" {
 		t.Fatalf("enforced=false falsely reported healthy: %+v", obs)
 	}
-	if obs := EvaluateSandboxReadinessProbe("seatbelt", true, ""); obs.State != HealthStateHealthy || obs.Evidence != "sandbox_enforced_seatbelt" {
-		t.Fatalf("enforced seatbelt got %+v", obs)
+	for _, backend := range []sandbox.Backend{
+		sandbox.BackendSeatbelt,
+		sandbox.BackendLandlock,
+		sandbox.BackendBubblewrap,
+		sandbox.BackendWindowsACLJob,
+	} {
+		obs := EvaluateSandboxReadinessProbe(string(backend), true, "")
+		if obs.State != HealthStateHealthy || obs.Evidence != "sandbox_enforced_"+string(backend) {
+			t.Fatalf("enforced %q got %+v", backend, obs)
+		}
+	}
+	if obs := EvaluateSandboxReadinessProbe("bwrap", true, ""); obs.State == HealthStateHealthy {
+		t.Fatalf("non-canonical backend alias falsely reported healthy: %+v", obs)
 	}
 }
