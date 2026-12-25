@@ -140,14 +140,15 @@ func stripANSIEscapes(s string) string {
 	return b.String()
 }
 
-// sanitizeRuntimeCommandText strips ANSI escape sequences and ASCII/Unicode
-// control characters (< 0x20, 0x7f, or unicode.IsControl), collapses
-// newlines/tabs/whitespace to single spaces, and truncates to maxRunes runes.
+// sanitizeRuntimeCommandText strips ANSI escape sequences, redacts host paths
+// and embedded secrets, removes ASCII/Unicode control characters (< 0x20, 0x7f,
+// or unicode.IsControl), collapses newlines/tabs/whitespace to single spaces,
+// and truncates to maxRunes runes.
 func sanitizeRuntimeCommandText(raw string, maxRunes int) string {
 	if maxRunes <= 0 || raw == "" {
 		return ""
 	}
-	cleaned := stripANSIEscapes(raw)
+	cleaned := RedactRoutineRunText(stripANSIEscapes(raw))
 	var b strings.Builder
 	runeCount := 0
 	pendingSpace := false
@@ -181,6 +182,8 @@ func sanitizeRuntimeCommandText(raw string, maxRunes int) string {
 // isLeadingSlashCommandToken reports whether token is a slash-command token
 // (`^/[A-Za-z0-9][A-Za-z0-9_-]*$` with no interior `/`). Genuine filesystem
 // paths such as `/etc/hosts` contain a second `/` and return false.
+// No 64-char upper bound is applied so overlong leading `/<slug>` tokens cannot
+// halt stripping and smuggle trailing `/usage` tokens, matching Local Daemon PR #2260.
 func isLeadingSlashCommandToken(token string) bool {
 	if len(token) < 2 || token[0] != '/' {
 		return false
@@ -188,8 +191,7 @@ func isLeadingSlashCommandToken(token string) bool {
 	if strings.IndexByte(token[1:], '/') >= 0 {
 		return false
 	}
-	normalized := strings.ToLower(token[1:])
-	return len(normalized) <= MaxRuntimeCommandNameRunes && runtimeCommandNamePattern.MatchString(normalized)
+	return runtimeCommandNamePattern.MatchString(strings.ToLower(token[1:]))
 }
 
 // SanitizeRuntimeDirectivePromptBody trims surrounding whitespace and strips
@@ -352,14 +354,10 @@ func NormalizeRuntimeDirectives(raw *httpapi.RuntimeDirectives) (*RuntimeDirecti
 	}
 	if raw.PromptBody != nil {
 		body := *raw.PromptBody
-		if !utf8.ValidString(body) || strings.ContainsRune(body, 0) {
+		if !utf8.ValidString(body) || strings.ContainsRune(body, 0) || utf8.RuneCountInString(body) > MaxRuntimeDirectivePromptBodyRunes {
 			return nil, ErrInvalidRuntimeDirectives
 		}
-		sanitized := SanitizeRuntimeDirectivePromptBody(body)
-		if utf8.RuneCountInString(sanitized) > MaxRuntimeDirectivePromptBodyRunes {
-			return nil, ErrInvalidRuntimeDirectives
-		}
-		result.PromptBody = sanitized
+		result.PromptBody = SanitizeRuntimeDirectivePromptBody(body)
 	}
 	return result, nil
 }
@@ -406,19 +404,24 @@ func normalizeOptionalRFC3339(raw string) (string, error) {
 }
 
 // ResolveTerminalGoalState converts a persisted GoalState into its terminal
-// state when a Run stops, preserving already-terminal states (such as a soft-
-// cancelled Goal Run) and transitioning an active goal to completed or cancelled.
+// state when a Run stops. On clean completion it preserves already-terminal
+// states (such as a soft-cancelled Goal Run) and transitions active -> completed;
+// on failure or cancellation it coerces both active and prematurely-published
+// completed states to cancelled.
 func ResolveTerminalGoalState(prior *GoalState, intent string, now time.Time) *GoalState {
 	if prior == nil {
 		return nil
 	}
 	resolved := *prior
-	if resolved.Status == string(httpapi.GoalStateStatusActive) {
-		if intent == "complete" {
+	if intent == "complete" {
+		if resolved.Status == string(httpapi.GoalStateStatusActive) {
 			resolved.Status = string(httpapi.GoalStateStatusCompleted)
-		} else {
-			resolved.Status = string(httpapi.GoalStateStatusCancelled)
+			if !now.IsZero() {
+				resolved.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
+			}
 		}
+	} else if resolved.Status == string(httpapi.GoalStateStatusActive) || resolved.Status == string(httpapi.GoalStateStatusCompleted) {
+		resolved.Status = string(httpapi.GoalStateStatusCancelled)
 		if !now.IsZero() {
 			resolved.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
 		}
@@ -428,7 +431,8 @@ func ResolveTerminalGoalState(prior *GoalState, intent string, now time.Time) *G
 
 // ExtractGoalStateFromEventPayload decodes goal_state from a persisted
 // status.changed event payload and projects it into the public GoalState model,
-// reconciling active states against terminal Run status when needed.
+// reconciling active states (and prematurely-published completed states on
+// failed/canceled Runs) against terminal Run status when needed.
 func ExtractGoalStateFromEventPayload(raw json.RawMessage, runStatus string, finishedAt pgtype.Timestamptz) *httpapi.GoalState {
 	if len(raw) == 0 {
 		return nil
@@ -443,14 +447,16 @@ func ExtractGoalStateFromEventPayload(raw json.RawMessage, runStatus string, fin
 	if err != nil || normalized == nil {
 		return nil
 	}
-	if normalized.Status == string(httpapi.GoalStateStatusActive) {
-		switch runStatus {
-		case "succeeded":
+	switch runStatus {
+	case "succeeded":
+		if normalized.Status == string(httpapi.GoalStateStatusActive) {
 			normalized.Status = string(httpapi.GoalStateStatusCompleted)
 			if finishedAt.Valid {
 				normalized.UpdatedAt = finishedAt.Time.UTC().Format(time.RFC3339Nano)
 			}
-		case "failed", "canceled":
+		}
+	case "failed", "canceled":
+		if normalized.Status == string(httpapi.GoalStateStatusActive) || normalized.Status == string(httpapi.GoalStateStatusCompleted) {
 			normalized.Status = string(httpapi.GoalStateStatusCancelled)
 			if finishedAt.Valid {
 				normalized.UpdatedAt = finishedAt.Time.UTC().Format(time.RFC3339Nano)

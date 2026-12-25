@@ -20,15 +20,17 @@ export const MAX_WAITING_BACKGROUND_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
 
 /**
  * Resolves the effective `waiting_background` idle timeout for a Run.
- * Antigravity Goal runs elevate the default 15-minute watchdog to 30 minutes
- * while preserving any explicit higher env override. Non-goal runs keep
- * `baseTimeoutMs` unchanged.
+ * Only Antigravity Goal runs (`executingRuntimeType === "antigravity"` with
+ * `"goal"` directives) elevate the default 15-minute watchdog to 30 minutes
+ * while preserving any explicit higher env override. Non-Antigravity and
+ * non-goal runs keep `baseTimeoutMs` unchanged.
  */
 export function resolveWaitingBackgroundIdleTimeoutMs(
   baseTimeoutMs: number,
   directives: RuntimeDirectives | undefined,
+  executingRuntimeType: string | undefined,
 ): number {
-  if (isGoalModeDirectives(directives)) {
+  if (isGoalModeDirectives(directives, executingRuntimeType)) {
     return Math.max(baseTimeoutMs, GOAL_WAITING_BACKGROUND_IDLE_TIMEOUT_MS);
   }
   return baseTimeoutMs;

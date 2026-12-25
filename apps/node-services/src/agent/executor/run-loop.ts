@@ -118,6 +118,7 @@ import {
 import {
   batchHasCancelGoal,
   isGoalModeDirectives,
+  runtimeDirectivesApplyToRuntime,
   selectBatchRuntimeDirectives,
 } from "../prompt/accepted-notification.js";
 
@@ -1626,6 +1627,7 @@ export class RunLoop {
         idleTimeoutMs: resolveWaitingBackgroundIdleTimeoutMs(
           this.#waitingBackgroundIdleTimeoutMs,
           execution.runtimeDirectives,
+          this.#runtimeType,
         ),
         signal: AbortSignal.any([controller.signal, watchdogStop.signal]),
         onTimeout: (snapshot) => {
@@ -1862,9 +1864,18 @@ export class RunLoop {
     const prepareMessagesMs = Math.round(
       performance.now() - prepareMessagesStartedAt,
     );
-    const runtimeDirectives = selectBatchRuntimeDirectives(messages);
+    const candidateDirectives = selectBatchRuntimeDirectives(messages);
+    const runtimeDirectives = runtimeDirectivesApplyToRuntime(
+      candidateDirectives,
+      this.#runtimeType,
+    )
+      ? candidateDirectives
+      : undefined;
     execution.runtimeDirectives = runtimeDirectives;
-    if (isGoalModeDirectives(runtimeDirectives) && !execution.goalState) {
+    if (
+      isGoalModeDirectives(runtimeDirectives, this.#runtimeType) &&
+      !execution.goalState
+    ) {
       const startedAt = new Date().toISOString();
       const trimmedObjective = runtimeDirectives?.prompt_body?.trim();
       const objective =
@@ -2244,13 +2255,16 @@ export class RunLoop {
     const statusDrainStartedAt = performance.now();
     await this.#settleRuntimeStatusEvents(execution);
     await this.#publishFinalUsageUpdate(execution);
-    await this.#transitionGoalState(execution, "completed");
-    const runtimeStatusDrainMs = performance.now() - statusDrainStartedAt;
     const terminal = await this.#completedTerminal(
       execution,
       finalResponse,
       replyDelivery,
     );
+    await this.#transitionGoalState(
+      execution,
+      terminal.type === "succeeded" ? "completed" : "cancelled",
+    );
+    const runtimeStatusDrainMs = performance.now() - statusDrainStartedAt;
     this.#logger.log("info", "local_run.finish_started", {
       runId,
       resultCode: terminal.type,

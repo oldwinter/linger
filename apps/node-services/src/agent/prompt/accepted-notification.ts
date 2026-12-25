@@ -42,6 +42,7 @@ interface AcceptedNotification {
 }
 
 const RUNTIME_COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const LEADING_SLASH_COMMAND_TOKEN_PATTERN = /^[a-z0-9][a-z0-9_-]*$/u;
 const MAX_RUNTIME_DIRECTIVE_COMMANDS = 8;
 const MAX_RUNTIME_DIRECTIVE_PROMPT_BODY_CHARS = 50_000;
 
@@ -49,7 +50,7 @@ const isLeadingSlashCommandToken = (token: string): boolean => {
   if (token.length < 2 || !token.startsWith("/")) return false;
   const slug = token.slice(1);
   if (slug.includes("/")) return false;
-  return RUNTIME_COMMAND_NAME_PATTERN.test(slug.toLowerCase());
+  return LEADING_SLASH_COMMAND_TOKEN_PATTERN.test(slug.toLowerCase());
 };
 
 /**
@@ -125,12 +126,15 @@ export function normalizeRuntimeDirectives(
       : typeof record.promptBody === "string"
         ? record.promptBody
         : undefined;
-  if (rawBody !== undefined && !rawBody.includes("\0")) {
-    const sanitized = sanitizeRuntimeDirectivePromptBody(rawBody);
+  if (rawBody !== undefined) {
     if (
-      sanitized.length > 0 &&
-      [...sanitized].length <= MAX_RUNTIME_DIRECTIVE_PROMPT_BODY_CHARS
+      rawBody.includes("\0") ||
+      [...rawBody].length > MAX_RUNTIME_DIRECTIVE_PROMPT_BODY_CHARS
     ) {
+      return undefined;
+    }
+    const sanitized = sanitizeRuntimeDirectivePromptBody(rawBody);
+    if (sanitized.length > 0) {
       promptBody = sanitized;
     }
   }
@@ -226,15 +230,36 @@ export function batchHasCancelGoal(messages: readonly Message[]): boolean {
 }
 
 /**
+ * Reports whether `directives` may be forwarded to a Run executing on
+ * `executingRuntimeType`. When `directives.runtime` is specified, it must
+ * match `executingRuntimeType` case-insensitively.
+ */
+export function runtimeDirectivesApplyToRuntime(
+  directives: RuntimeDirectives | undefined,
+  executingRuntimeType: string | undefined,
+): boolean {
+  if (!directives || directives.commands.length === 0) return false;
+  const declared = directives.runtime?.trim().toLowerCase() ?? "";
+  if (declared === "") return true;
+  const actual = executingRuntimeType?.trim().toLowerCase() ?? "";
+  return actual !== "" && declared === actual;
+}
+
+/**
  * Reports whether structured `runtime_directives` activate Antigravity Goal
- * Mode (commands include `"goal"` and runtime is empty or `"antigravity"`).
+ * Mode on `executingRuntimeType`. Requires the executing runtime to be
+ * `"antigravity"`, `directives.runtime` to be empty or `"antigravity"`, and
+ * `commands` to include `"goal"`.
  */
 export function isGoalModeDirectives(
   directives: RuntimeDirectives | undefined,
+  executingRuntimeType: string | undefined,
 ): boolean {
   if (!directives || directives.commands.length === 0) return false;
-  const runtime = directives.runtime?.trim().toLowerCase() ?? "";
-  if (runtime !== "" && runtime !== "antigravity") return false;
+  const actual = executingRuntimeType?.trim().toLowerCase() ?? "";
+  if (actual !== "antigravity") return false;
+  const declared = directives.runtime?.trim().toLowerCase() ?? "";
+  if (declared !== "" && declared !== "antigravity") return false;
   return directives.commands.some((command) => {
     const cleaned = command.trim().replace(/^\//u, "").toLowerCase();
     return cleaned === "goal";

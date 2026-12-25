@@ -83,6 +83,23 @@ func TestNormalizeRuntimeCommandsSanitizesDedupesAndCaps(t *testing.T) {
 	if !strings.HasPrefix(hardened[0].Input.Hint, "path /etc/hosts ") {
 		t.Fatalf("hint sanitization unexpected: %q", hardened[0].Input.Hint)
 	}
+
+	// Defense-in-depth (P2): redact embedded secrets and host paths in command description & hint.
+	secret := "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"
+	redactedCmds := NormalizeRuntimeCommands([]RuntimeCommand{{
+		Name:        "goal",
+		Description: "Run with " + secret + " in /Users/alice/private/key.pem",
+		Input:       &RuntimeCommandInput{Hint: "Bearer secret_token_1234567890 /etc/hosts"},
+	}})
+	if len(redactedCmds) != 1 {
+		t.Fatalf("redactedCmds len = %d, want 1", len(redactedCmds))
+	}
+	if strings.Contains(redactedCmds[0].Description, secret) || strings.Contains(redactedCmds[0].Description, "/Users/alice") {
+		t.Fatalf("description leaked secret/path: %q", redactedCmds[0].Description)
+	}
+	if redactedCmds[0].Input == nil || strings.Contains(redactedCmds[0].Input.Hint, "secret_token_1234567890") || !strings.Contains(redactedCmds[0].Input.Hint, "/etc/hosts") {
+		t.Fatalf("hint redaction unexpected: %+v", redactedCmds[0].Input)
+	}
 }
 
 func TestNormalizeRuntimeDiagnosticsCommandsRoundTrip(t *testing.T) {
@@ -187,6 +204,25 @@ func TestNormalizeRuntimeDirectivesValidation(t *testing.T) {
 		t.Fatalf("onlySlashes: got %+v err=%v, want empty PromptBody", strippedEmpty, err)
 	}
 
+	// P1-3: Over-64-char leading slash token must not halt stripping and smuggle /usage.
+	overlongSlashSmuggle := "/" + strings.Repeat("a", 65) + " /usage hello"
+	strippedOverlong, err := NormalizeRuntimeDirectives(&httpapi.RuntimeDirectives{
+		Commands:   []string{"goal"},
+		PromptBody: &overlongSlashSmuggle,
+	})
+	if err != nil || strippedOverlong.PromptBody != "hello" {
+		t.Fatalf("overlongSlashSmuggle: got %+v err=%v, want PromptBody=\"hello\"", strippedOverlong, err)
+	}
+
+	// P1-3: Raw prompt_body length > 50,000 runes must be rejected BEFORE stripping leading tokens.
+	oversizedPadding := strings.Repeat("/usage ", 8000) + "ok" // 56,002 runes
+	if _, err := NormalizeRuntimeDirectives(&httpapi.RuntimeDirectives{
+		Commands:   []string{"goal"},
+		PromptBody: &oversizedPadding,
+	}); !errors.Is(err, ErrInvalidRuntimeDirectives) {
+		t.Fatalf("oversizedPadding (56002 runes): err=%v, want ErrInvalidRuntimeDirectives", err)
+	}
+
 	invalidCases := []struct {
 		name string
 		req  httpapi.RuntimeDirectives
@@ -257,6 +293,26 @@ func TestGoalStatePresentationEventAndRoomRunStatus(t *testing.T) {
 	softCancelled := ResolveTerminalGoalState(&GoalState{Status: "cancelled", Objective: "Ship PR 2"}, "complete", finishedAt.Time)
 	if softCancelled == nil || softCancelled.Status != "cancelled" {
 		t.Fatalf("softCancelled = %+v, want cancelled preserved", softCancelled)
+	}
+
+	// P1-2: Prematurely-published completed goal_state must be coerced to cancelled on failed/canceled runs.
+	completedPayload := json.RawMessage(`{"type":"status.changed","status":"working","goal_state":{"status":"completed","objective":"Ship PR 2","started_at":"` + started + `","updated_at":"` + updated + `"}}`)
+	for _, terminalStatus := range []string{"failed", "canceled"} {
+		coerced := ExtractGoalStateFromEventPayload(completedPayload, terminalStatus, finishedAt)
+		if coerced == nil || coerced.Status != httpapi.GoalStateStatusCancelled || coerced.UpdatedAt == nil || !coerced.UpdatedAt.Equal(finishedAt.Time) {
+			t.Fatalf("ExtractGoalStateFromEventPayload(completed, %s) = %+v, want cancelled", terminalStatus, coerced)
+		}
+	}
+	for _, intent := range []string{"fail", "canceled"} {
+		coerced := ResolveTerminalGoalState(&GoalState{Status: "completed", Objective: "Ship PR 2"}, intent, finishedAt.Time)
+		if coerced == nil || coerced.Status != "cancelled" {
+			t.Fatalf("ResolveTerminalGoalState(completed, %s) = %+v, want cancelled", intent, coerced)
+		}
+	}
+	// Soft-cancelled event payload stays cancelled even on succeeded run.
+	softCancelledPayload := json.RawMessage(`{"type":"status.changed","status":"working","goal_state":{"status":"cancelled","objective":"Ship PR 2","started_at":"` + started + `","updated_at":"` + updated + `"}}`)
+	if preserved := ExtractGoalStateFromEventPayload(softCancelledPayload, "succeeded", finishedAt); preserved == nil || preserved.Status != httpapi.GoalStateStatusCancelled {
+		t.Fatalf("ExtractGoalStateFromEventPayload(cancelled, succeeded) = %+v, want cancelled preserved", preserved)
 	}
 
 	// RoomRunStatus carries GoalState cleanly.
