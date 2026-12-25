@@ -3,6 +3,7 @@ package collaboration
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,10 +19,13 @@ import (
 // ErrRoomArchived reports a write against an archived Room (or a Thread of one).
 var ErrRoomArchived = errors.New("restore this Room before sending messages")
 
+// ErrSideChatMembershipRequired prevents detaching a Room the caller cannot own.
+var ErrSideChatMembershipRequired = errors.New("cannot keep a Side Chat without an existing membership")
+
 // SetRoomArchive archives or restores a Room for its owner. Repeating the
 // current archive state keeps the existing archived_at timestamp and returns
 // the Room without emitting another event.
-func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, archived bool) (httpapi.Room, error) {
+func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, archived, keepChildSideChats bool) (httpapi.Room, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.Room{}, err
@@ -155,7 +159,13 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 				return httpapi.Room{}, err
 			}
 		}
-		if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-mutation|"+roomID); err != nil {
+		// Group Side Chat creation and membership mirroring also take the
+		// parent membership lock before acquiring the sorted child locks.
+		if archived && keepChildSideChats && directPeer == nil && !room.ChannelKind.Valid {
+			if err := detachGroupSideChats(ctx, queries, room, authority.CallerActorID); err != nil {
+				return httpapi.Room{}, err
+			}
+		} else if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-mutation|"+roomID); err != nil {
 			return httpapi.Room{}, err
 		}
 		var archivedAt pgtype.Timestamptz
@@ -188,17 +198,8 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 		if err != nil {
 			return httpapi.Room{}, err
 		}
-		seq, err := roomevent.Append(ctx, queries, roomevent.Input{
-			TenantID: room.TenantID, RoomID: roomID, EventType: "room.updated",
-			ActorID: authority.CallerActorID, ResourceID: roomID,
-			Payload: map[string]any{"kind": "room.updated", "room": model},
-		})
+		seq, err := appendArchiveUpdate(ctx, queries, model, authority.CallerActorID)
 		if err != nil {
-			return httpapi.Room{}, err
-		}
-		if err := roomattention.AppendForTenantHumans(ctx, queries, roomattention.RoomSummaryUpdate{
-			TenantID: room.TenantID, RoomID: roomID, RoomSeq: seq, Reason: "room.archive_changed",
-		}); err != nil {
 			return httpapi.Room{}, err
 		}
 		snapshotRoomSeq = seq
@@ -220,4 +221,87 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 		return httpapi.Room{}, err
 	}
 	return model, nil
+}
+
+// Detach before enumerating inherited archives so pending wakes stay with
+// independent Rooms. Never copy parent membership or recreate a missing epoch.
+func detachGroupSideChats(ctx context.Context, queries *store.Queries, parent store.Room, actorID string) error {
+	ids, err := queries.ListDetachableGroupSideChatIDs(ctx, store.ListDetachableGroupSideChatIDsParams{
+		ParentRoomID: parent.ID, TenantID: parent.TenantID,
+	})
+	if err != nil {
+		return err
+	}
+	if err := roomcreation.LockMemberships(ctx, queries, ids...); err != nil {
+		return err
+	}
+	// Only the archiving Human's existing membership can change. Lock those
+	// rows before any rooms row, in the order returned by the candidate query.
+	promote := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		member, err := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
+			RoomID: id, ActorID: actorID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrSideChatMembershipRequired
+		}
+		if err != nil {
+			return err
+		}
+		promote[id] = member.Role != string(httpapi.Owner)
+	}
+	// Match Room deletion and recap: acquire the mutation fences and then
+	// all sequence rows in canonical order before writing any child or parent.
+	roomIDs := append(slices.Clone(ids), parent.ID)
+	slices.Sort(roomIDs)
+	for _, id := range roomIDs {
+		if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-mutation|"+id); err != nil {
+			return err
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: parent.TenantID, RoomIds: roomIDs,
+	}); err != nil {
+		return err
+	}
+	children, err := queries.DetachActiveGroupSideChats(ctx, store.DetachActiveGroupSideChatsParams{
+		ParentRoomID: parent.ID, TenantID: parent.TenantID, ChildIds: ids,
+	})
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if promote[child.ID] {
+			if _, err := queries.UpdateRoomMemberRole(ctx, store.UpdateRoomMemberRoleParams{
+				RoomID: child.ID, ActorID: actorID, Role: string(httpapi.Owner),
+			}); err != nil {
+				return err
+			}
+		}
+		creator, err := queries.GetActor(ctx, store.GetActorParams{ID: child.CreatedByActorID, TenantID: child.TenantID})
+		if err != nil {
+			return err
+		}
+		if _, err := appendArchiveUpdate(ctx, queries, roomModel(child, creator), actorID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendArchiveUpdate(ctx context.Context, queries *store.Queries, model httpapi.Room, actorID string) (int64, error) {
+	seq, err := roomevent.Append(ctx, queries, roomevent.Input{
+		TenantID: model.TenantId, RoomID: model.Id, EventType: "room.updated",
+		ActorID: actorID, ResourceID: model.Id,
+		Payload: map[string]any{"kind": "room.updated", "room": model},
+	})
+	if err != nil {
+		return 0, err
+	}
+	return seq, roomattention.AppendForTenantHumans(ctx, queries, roomattention.RoomSummaryUpdate{
+		TenantID: model.TenantId, RoomID: model.Id, RoomSeq: seq, Reason: "room.archive_changed",
+	})
 }

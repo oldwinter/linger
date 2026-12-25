@@ -21,7 +21,9 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, useParams, useSearchParams } from "react-router";
+import { captureCleanupSession } from "@/features/rooms/safe-cleanup-lingerx/cleanup-session";
+import { cleanupMessages } from "@/features/rooms/safe-cleanup-lingerx/safe-cleanup.messages";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -165,6 +167,7 @@ function releaseRowLock(
 }
 
 export function RoutinesPage() {
+  const navigate = useNavigate();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams, setSearchParams] = useSearchParams();
   const teachTask = useOptionalTeachTask();
@@ -574,20 +577,40 @@ export function RoutinesPage() {
   });
 
   const deleteMutation = useMutation({
+    onMutate: () => captureCleanupSession(queryClient, tenantId),
     mutationFn: async (routine: TeamHubScheduledRoutine) => {
       await deleteRoomRoutine(client, routine);
       return routine;
     },
-    onSuccess: async (deleted) => {
+    onSuccess: async (deleted, _routine, isCurrent) => {
+      if (!isCurrent()) return;
       await invalidateRoutineQueries(queryClient, tenantId, deleted.room_id);
+      if (!isCurrent()) return;
+      const canOpen = () =>
+        roomsByIdRef.current.has(deleted.room_id) && isCurrent();
       showToast({
-        message: t(m.deletedRoutineToast, {
+        ...(canOpen()
+          ? {
+              durationMs: 8000,
+              action: {
+                label: t(cleanupMessages.view),
+                onClick: () => {
+                  if (!canOpen()) return;
+                  void navigate(
+                    `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(deleted.room_id)}/chat`,
+                  );
+                },
+              },
+            }
+          : {}),
+        message: t(cleanupMessages.removed, {
           name: routineDisplayName(deleted, t(m.untitledAutomation)),
         }),
         tone: "neutral",
       });
     },
-    onError: (cause, routine) => {
+    onError: (cause, routine, isCurrent) => {
+      if (!isCurrent?.()) return;
       void invalidateRoutineQueries(queryClient, tenantId, routine.room_id);
       showToast({
         message:

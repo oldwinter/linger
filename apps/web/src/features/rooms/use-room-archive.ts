@@ -1,4 +1,10 @@
 import {
+  type RoomArchiveIntent,
+  useParentArchiveChoice,
+} from "./safe-cleanup-lingerx/archive-parent-with-children-dialog";
+import { captureCleanupSession } from "./safe-cleanup-lingerx/cleanup-session";
+import { cleanupMessages } from "./safe-cleanup-lingerx/safe-cleanup.messages";
+import {
   type QueryClient,
   useMutation,
   useQueryClient,
@@ -112,21 +118,33 @@ async function requestRoomArchive(
   tenantId: string,
   roomId: string,
   archived: boolean,
+  keepChildIds?: readonly string[],
 ): Promise<TeamHubRoom> {
+  const isCurrent = captureCleanupSession(queryClient, tenantId);
   const updated = await teamHubData(
     client.api.PUT("/v0/rooms/{roomId}/archive", {
       params: { path: { roomId } },
-      body: { archived },
+      body: {
+        archived,
+        ...(archived && keepChildIds?.length
+          ? { keep_child_side_chats: true }
+          : {}),
+      },
     }),
   );
+  if (!isCurrent()) return updated;
   await applyRoomArchiveResult(queryClient, tenantId, updated);
+  if (archived && keepChildIds?.length) {
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: tenantRoomsQueryKey(tenantId),
+      }),
+      ...keepChildIds.map((id) =>
+        queryClient.invalidateQueries({ queryKey: roomQueryKey(tenantId, id) }),
+      ),
+    ]);
+  }
   return updated;
-}
-
-export interface RoomArchiveIntent {
-  archived: boolean;
-  roomId: string;
-  roomName: string;
 }
 
 /**
@@ -142,21 +160,35 @@ export function useRoomArchive(
   const queryClient = useQueryClient();
   const showErrorToast = options?.showErrorToast ?? false;
 
-  return useMutation({
-    mutationFn: ({ archived, roomId }: RoomArchiveIntent) =>
-      requestRoomArchive(client, queryClient, tenantId, roomId, archived),
-    onSuccess: (_updated, variables) => {
+  const mutation = useMutation({
+    onMutate: () => captureCleanupSession(queryClient, tenantId),
+    mutationFn: ({ archived, roomId, keepChildIds }: RoomArchiveIntent) =>
+      requestRoomArchive(
+        client,
+        queryClient,
+        tenantId,
+        roomId,
+        archived,
+        keepChildIds,
+      ),
+    onSuccess: (_updated, variables, isCurrent) => {
+      if (!isCurrent()) return;
       if (variables.archived) {
         let undoInFlight = false;
         showToast({
-          message: translate(roomSurfaceMessages.archivedRoomToast, {
-            name: variables.roomName,
-          }),
+          message: translate(
+            variables.keepChildIds?.length
+              ? cleanupMessages.parentArchived
+              : roomSurfaceMessages.archivedRoomToast,
+            {
+              name: variables.roomName,
+            },
+          ),
           durationMs: ARCHIVE_UNDO_TOAST_DURATION_MS,
           action: {
             label: translate(roomSurfaceMessages.archiveRoomUndo),
             onClick: () => {
-              if (undoInFlight) return;
+              if (undoInFlight || !isCurrent()) return;
               undoInFlight = true;
               void requestRoomArchive(
                 client,
@@ -166,6 +198,7 @@ export function useRoomArchive(
                 false,
               )
                 .then(() => {
+                  if (!isCurrent()) return;
                   showToast({
                     message: translate(roomSurfaceMessages.restoredRoomToast, {
                       name: variables.roomName,
@@ -173,6 +206,7 @@ export function useRoomArchive(
                   });
                 })
                 .catch((error: unknown) => {
+                  if (!isCurrent()) return;
                   showToast({
                     message:
                       error instanceof TeamHubError && error.message
@@ -195,8 +229,8 @@ export function useRoomArchive(
         });
       }
     },
-    onError: (error) => {
-      if (!showErrorToast) return;
+    onError: (error, _variables, isCurrent) => {
+      if (!showErrorToast || !isCurrent?.()) return;
       showToast({
         message:
           error instanceof TeamHubError && error.message
@@ -206,4 +240,14 @@ export function useRoomArchive(
       });
     },
   });
+  const { request, checking, dialog } = useParentArchiveChoice(
+    tenantId,
+    mutation.mutate,
+  );
+  return {
+    ...mutation,
+    request,
+    dialog,
+    isPending: checking || mutation.isPending,
+  };
 }

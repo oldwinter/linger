@@ -1,4 +1,5 @@
 import { usePinnedGlance } from "./glance-preview-lingerx";
+import { IdleSideChatsDialog } from "./safe-cleanup-lingerx/idle-side-chats-dialog";
 import { useRoomRenderTiming } from "./room-render-timing";
 /* oxlint-disable react-doctor/no-giant-component -- Navigation owns Room grouping, activity state, and the create-Agent flow so these controls share one sidebar lifecycle. */
 import {
@@ -692,6 +693,7 @@ export function RoomSecondaryNavigation({
         Date.parse(right.archived_at ?? right.updated_at) -
         Date.parse(left.archived_at ?? left.updated_at),
     );
+  const [cleanupParent, setCleanupParent] = useState<string>();
   const roomArchive = useRoomArchive(tenant.id, { showErrorToast: true });
   const sidebarHelpers = useSidebarHelpers({
     accountId,
@@ -2295,12 +2297,12 @@ export function RoomSecondaryNavigation({
                                 muted={muted}
                                 onArchive={
                                   canArchiveOrRestoreRoom(room)
-                                    ? () =>
-                                        roomArchive.mutate({
-                                          archived: true,
-                                          roomId: room.id,
-                                          roomName: room.name,
-                                        })
+                                    ? () => roomArchive.request(room)
+                                    : undefined
+                                }
+                                onCleanupSideChats={
+                                  canCreateForGroup && hasGroupSideChats
+                                    ? () => setCleanupParent(room.id)
                                     : undefined
                                 }
                                 onCreateSideChat={
@@ -2667,6 +2669,11 @@ export function RoomSecondaryNavigation({
                                   room,
                                 });
                               }}
+                              onCleanupSideChats={
+                                canCreateForAgent && hasSideChats
+                                  ? () => setCleanupParent(room.id)
+                                  : undefined
+                              }
                               onCreateSideChat={
                                 canCreateForAgent
                                   ? () => createSideChatMutation.mutate(room.id)
@@ -3092,6 +3099,17 @@ export function RoomSecondaryNavigation({
           </>
         )}
       </div>
+      {roomArchive.dialog}
+      {cleanupParent && (
+        <IdleSideChatsDialog
+          activeRoomId={activeRoomId}
+          onClose={() => setCleanupParent(undefined)}
+          parentId={cleanupParent}
+          tenantId={tenant.id}
+          runningRoomIds={runningRoomIds}
+          failedRoomIds={failedRoomIds}
+        />
+      )}
       <SidebarHelperDialogsHost
         accountId={accountId}
         actorId={actorId}

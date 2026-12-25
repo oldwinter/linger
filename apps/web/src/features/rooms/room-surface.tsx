@@ -1642,12 +1642,7 @@ function RoomHeader({
               ? roomSurfaceMessages.restoreRoom
               : roomSurfaceMessages.archiveThisRoom,
           ),
-          onSelect: () =>
-            archiveRoom.mutate({
-              archived: !isArchived,
-              roomId,
-              roomName: room.name,
-            }),
+          onSelect: () => archiveRoom.request(room),
           voiceRisk: "never",
         },
         {
@@ -1686,6 +1681,7 @@ function RoomHeader({
         compact ? "gap-1.5 px-2.5" : "gap-2 pl-3 pr-4",
       )}
     >
+      {archiveRoom.dialog}
       <div className="flex min-w-0 items-center">
         {simple ? (
           <RecentChats

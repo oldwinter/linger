@@ -56,6 +56,10 @@ export function composerAttachmentStore(
   return store;
 }
 
+export function hasComposerAttachmentDraft(draftKey: string) {
+  return Boolean(keyedStores.get(draftKey)?.snapshot().length);
+}
+
 export function resetComposerAttachmentDraftsForTest() {
   keyedStores.clear();
 }

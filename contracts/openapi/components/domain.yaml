@@ -1310,6 +1310,9 @@ components:
         archived:
           type: boolean
           description: true to archive the Room; false to restore it.
+        keep_child_side_chats:
+          type: boolean
+          description: Defaults to false. When archiving a group Room, detach active non-ephemeral standard Side Chats as independent Rooms with their existing members. Ignored on restore.
     RoomSidebarSortMode:
       type: string
       enum: [default, running-first, manual]
