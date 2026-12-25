@@ -30,7 +30,9 @@ import {
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard, type ChannelStatusTone } from "./channel-card";
@@ -52,6 +54,20 @@ type IMChannelPairingSession = components["schemas"]["IMChannelPairingSession"];
 
 const CHANNELS_QUERY_KEY = ["teamhub", "im-channels"] as const;
 const PAIRING_POLL_INTERVAL_MS = 1_500;
+
+const CHANNEL_DISPLAY_NAME_MESSAGES: Readonly<
+  Record<KnownChannelProvider, Message<string>>
+> = {
+  wechat: anotherMeChannelsMessages.channelWeChat,
+  imessage: anotherMeChannelsMessages.channelIMessage,
+  telegram: anotherMeChannelsMessages.channelTelegram,
+  discord: anotherMeChannelsMessages.channelDiscord,
+  feishu: anotherMeChannelsMessages.channelFeishu,
+  slack: anotherMeChannelsMessages.channelSlack,
+  dingtalk: anotherMeChannelsMessages.channelDingTalk,
+  matrix: anotherMeChannelsMessages.channelMatrix,
+  mattermost: anotherMeChannelsMessages.channelMattermost,
+};
 
 interface WeChatStatusMeta {
   label?: string;
@@ -727,8 +743,12 @@ export function ChannelsSettingsPage() {
     if (!tenantId) return undefined;
     const roomId = channelRoomIdByProvider.get(provider);
     if (!roomId) return undefined;
+    const channelLabel = t(CHANNEL_DISPLAY_NAME_MESSAGES[provider]);
     return (
       <Link
+        aria-label={t(a11y.viewChannelConversationTarget, {
+          channel: channelLabel,
+        })}
         className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border/80 bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         data-testid={`channel-settings-view-chat-${provider}`}
         to={roomChatPath(tenantId, roomId)}

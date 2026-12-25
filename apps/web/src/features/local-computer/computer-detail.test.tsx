@@ -222,7 +222,10 @@ it("keeps Hint wrappers free of double tab stops on interactive controls", () =>
   );
 
   // HarnessTile renders the interactive Sign in button without a nested Hint wrapper.
-  const signInButton = screen.getByRole("button", { name: "Sign in" });
+  const harnessRegion = screen.getByRole("region", { name: "Harness" });
+  const signInButton = within(harnessRegion).getByRole("button", {
+    name: "Sign in to Codex",
+  });
   expect(signInButton.closest(".group\\/hint")).toBeNull();
 });
 
@@ -261,7 +264,9 @@ it("shows agy update instead of the install script when updating an outdated Ant
     />,
     runtime,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Update Antigravity" }));
+  fireEvent.click(
+    screen.getAllByRole("button", { name: "Update Antigravity" })[0]!,
+  );
   expect(
     screen.getByRole("dialog", { name: /Update Antigravity/ }),
   ).toBeVisible();
@@ -299,7 +304,8 @@ it("tells an older Computer to update Linger instead of offering Antigravity", (
   // Codex can still be added; Antigravity cannot until Linger is updated, and
   // Pi ships with Linger, so it is listed but never offers Add.
   expect(apps).toHaveTextContent("Pi");
-  expect(screen.getAllByRole("button", { name: "Add" })).toHaveLength(1);
+  expect(screen.getAllByRole("button", { name: /^Add / })).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Add Codex" })).toBeVisible();
 });
 
 it("shows live in-app reconnect and status refresh actions for this desktop computer", async () => {
@@ -597,7 +603,9 @@ it("offers an optional Update button on a ready harness only when available_vers
   );
 
   const harnessRegion = screen.getByRole("region", { name: "Harness" });
-  const updateButtons = screen.getAllByRole("button", { name: "Update" });
+  const updateButtons = within(harnessRegion).getAllByRole("button", {
+    name: "Update Codex",
+  });
   expect(updateButtons).toHaveLength(1);
   expect(harnessRegion).not.toHaveTextContent(/In use|Ready/);
   const updateTooltip = screen.getByRole("tooltip", {
@@ -645,9 +653,11 @@ it("offers Update before Sign in when a signed-out harness has an available upda
   );
 
   const harnessRegion = screen.getByRole("region", { name: "Harness" });
-  expect(screen.getByRole("button", { name: "Update Codex" })).toBeVisible();
   expect(
-    within(harnessRegion).getAllByRole("button", { name: "Update" }),
+    screen.getAllByRole("button", { name: "Update Codex" })[0],
+  ).toBeVisible();
+  expect(
+    within(harnessRegion).getAllByRole("button", { name: "Update Codex" }),
   ).toHaveLength(1);
   expect(harnessRegion).not.toHaveTextContent("Sign in");
   expect(
@@ -869,6 +879,8 @@ it("renders runtime health probes and offers a manual re-check", () => {
   expect(screen.getByLabelText("Runtime health")).toHaveTextContent(
     "Retry the default execution probe",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Re-check health" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Re-check Codex health" }),
+  );
   expect(onRefreshStatus).toHaveBeenCalledOnce();
 });

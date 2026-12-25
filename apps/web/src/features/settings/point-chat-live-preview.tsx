@@ -3,10 +3,11 @@ import {
   PinIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 import { firstUnicodeChar } from "@/lib/unicode-slice";
 
@@ -71,6 +72,63 @@ export function PointChatLivePreview({
   const [scenario, setScenario] = useState<PreviewScenarioId>("terminal");
   const [stage, setStage] = useState<PreviewStageId>("composer");
   const [hovered, setHovered] = useState(false);
+  const scenarioRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const stageRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const scenarioItems = [
+    ["terminal", m.previewScenarioTerminal],
+    ["web", m.previewScenarioWeb],
+    ["region", m.previewScenarioRegion],
+  ] as const;
+
+  const stageItems = [
+    ["composer", m.previewStageComposer],
+    ["chat", m.previewStageChat],
+  ] as const;
+
+  function handleScenarioKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % scenarioItems.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + scenarioItems.length) % scenarioItems.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = scenarioItems.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const next = scenarioItems[nextIndex];
+    if (!next) return;
+    setScenario(next[0]);
+    scenarioRefs.current[nextIndex]?.focus();
+  }
+
+  function handleStageKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % stageItems.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + stageItems.length) % stageItems.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = stageItems.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const next = stageItems[nextIndex];
+    if (!next) return;
+    setStage(next[0]);
+    stageRefs.current[nextIndex]?.focus();
+  }
 
   const captureContext = SCENARIO_CONTEXTS[scenario];
   const orderedActions = useMemo(
@@ -130,58 +188,67 @@ export function PointChatLivePreview({
       {/* Top Scenario & Stage Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-2.5">
         <div
+          aria-label={t(a11y.previewScenarioGroupAria)}
           className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-muted/70 p-0.5"
-          role="tablist"
+          role="group"
         >
-          {(
-            [
-              ["terminal", m.previewScenarioTerminal],
-              ["web", m.previewScenarioWeb],
-              ["region", m.previewScenarioRegion],
-            ] as const
-          ).map(([id, msg]) => (
-            <button
-              aria-selected={scenario === id}
-              className={cn(
-                "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                scenario === id
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              data-testid={`preview-scenario-${id}`}
-              key={id}
-              onClick={() => setScenario(id)}
-              role="tab"
-              type="button"
-            >
-              {t(msg)}
-            </button>
-          ))}
+          {scenarioItems.map(([id, msg], index) => {
+            const active = scenario === id;
+            return (
+              <button
+                aria-pressed={active}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  active
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                data-testid={`preview-scenario-${id}`}
+                key={id}
+                onClick={() => setScenario(id)}
+                onKeyDown={(event) => handleScenarioKeyDown(event, index)}
+                ref={(node) => {
+                  scenarioRefs.current[index] = node;
+                }}
+                tabIndex={active ? 0 : -1}
+                type="button"
+              >
+                {t(msg)}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="inline-flex items-center gap-1 rounded-lg bg-muted/70 p-0.5">
-          {(
-            [
-              ["composer", m.previewStageComposer],
-              ["chat", m.previewStageChat],
-            ] as const
-          ).map(([id, msg]) => (
-            <button
-              aria-pressed={stage === id}
-              className={cn(
-                "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
-                stage === id
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              data-testid={`preview-stage-${id}`}
-              key={id}
-              onClick={() => setStage(id)}
-              type="button"
-            >
-              {t(msg)}
-            </button>
-          ))}
+        <div
+          aria-label={t(a11y.previewStageGroupAria)}
+          className="inline-flex items-center gap-1 rounded-lg bg-muted/70 p-0.5"
+          role="group"
+        >
+          {stageItems.map(([id, msg], index) => {
+            const active = stage === id;
+            return (
+              <button
+                aria-pressed={active}
+                className={cn(
+                  "rounded-md px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  active
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                data-testid={`preview-stage-${id}`}
+                key={id}
+                onClick={() => setStage(id)}
+                onKeyDown={(event) => handleStageKeyDown(event, index)}
+                ref={(node) => {
+                  stageRefs.current[index] = node;
+                }}
+                tabIndex={active ? 0 : -1}
+                type="button"
+              >
+                {t(msg)}
+              </button>
+            );
+          })}
         </div>
       </div>
 

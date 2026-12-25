@@ -34,6 +34,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 import { organizerMessages } from "@/features/file-organizer/file-organizer.messages";
 import type { FileOrganizer } from "@linger/service-kit/file-organizer";
@@ -899,6 +900,7 @@ function HarnessTile({
   const topRight = !supported ? null : !installed && isPi ? (
     online && modelsHref ? (
       <Button
+        aria-label={t(a11y.setUpAppTarget, { app: name })}
         onClick={() => void navigate(modelsHref)}
         size="compact"
         tone="subtle"
@@ -908,7 +910,12 @@ function HarnessTile({
     ) : null
   ) : !installed ? (
     online ? (
-      <Button onClick={onSetUp} size="compact" tone="subtle">
+      <Button
+        aria-label={t(a11y.addAppTarget, { app: name })}
+        onClick={onSetUp}
+        size="compact"
+        tone="subtle"
+      >
         {t(computersMessages.add)}
       </Button>
     ) : null
@@ -923,7 +930,12 @@ function HarnessTile({
           version: availableVersion,
         })}
       >
-        <Button onClick={onSetUp} size="compact" tone="subtle">
+        <Button
+          aria-label={t(a11y.updateAppTarget, { app: name })}
+          onClick={onSetUp}
+          size="compact"
+          tone="subtle"
+        >
           {t(computersMessages.update)}
         </Button>
       </Hint>
@@ -939,17 +951,32 @@ function HarnessTile({
           version: availableVersion,
         })}
       >
-        <Button onClick={onSetUp} size="compact" tone="primary">
+        <Button
+          aria-label={t(a11y.updateAppTarget, { app: name })}
+          onClick={onSetUp}
+          size="compact"
+          tone="primary"
+        >
           {t(computersMessages.update)}
         </Button>
       </Hint>
     ) : (
-      <Button onClick={onSetUp} size="compact" tone="primary">
+      <Button
+        aria-label={t(a11y.signInAppTarget, { app: name })}
+        onClick={onSetUp}
+        size="compact"
+        tone="primary"
+      >
         {t(computersMessages.signIn)}
       </Button>
     )
   ) : rawStatus === "incompatible" && !isPi ? (
-    <Button onClick={onSetUp} size="compact" tone="primary">
+    <Button
+      aria-label={t(a11y.updateAppTarget, { app: name })}
+      onClick={onSetUp}
+      size="compact"
+      tone="primary"
+    >
       {t(computersMessages.update)}
     </Button>
   ) : isManagedSetupRuntime(app) ? (
@@ -959,7 +986,12 @@ function HarnessTile({
       placement="top"
       text={runtimeMessage(computer, app, t)}
     >
-      <Button onClick={onSetUp} size="compact" tone="subtle">
+      <Button
+        aria-label={t(a11y.checkAppAgainTarget, { app: name })}
+        onClick={onSetUp}
+        size="compact"
+        tone="subtle"
+      >
         {t(computersMessages.checkAgain)}
       </Button>
     </Hint>
@@ -1042,6 +1074,7 @@ function HarnessTile({
       </Hint>
       {health ? (
         <RuntimeHealthSummary
+          appName={name}
           health={health}
           onRefresh={online ? onRefreshHealth : undefined}
         />
@@ -1051,9 +1084,11 @@ function HarnessTile({
 }
 
 function RuntimeHealthSummary({
+  appName,
   health,
   onRefresh,
 }: {
+  appName: string;
   health: NonNullable<LocalComputer["runtimes"][number]["health"]>;
   onRefresh?: () => Promise<boolean | void> | boolean | void;
 }) {
@@ -1164,6 +1199,7 @@ function RuntimeHealthSummary({
       {onRefresh ? (
         <>
           <Button
+            aria-label={t(a11y.recheckAppHealthTarget, { app: appName })}
             className="h-6 px-1.5 text-[10px]"
             onClick={() => {
               void (async () => {

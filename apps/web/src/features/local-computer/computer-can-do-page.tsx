@@ -503,7 +503,7 @@ export function ComputerCanDoPage() {
     : 0;
 
   return (
-    <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-6 pb-10">
+    <main className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-6 pb-10">
       <header className="space-y-1.5">
         <Link
           className="-ml-2 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
@@ -817,7 +817,7 @@ export function ComputerCanDoPage() {
           {t(computersMessages.permissionStepFailed)}
         </p>
       ) : null}
-    </div>
+    </main>
   );
 }
 

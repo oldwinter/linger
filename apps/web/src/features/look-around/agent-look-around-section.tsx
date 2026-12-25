@@ -22,6 +22,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import {
   AGENT_INFO_CARD_SURFACE_CLASS,
@@ -1349,6 +1350,9 @@ export function AgentLookAroundSection({
                     (item.status === "open" || item.status === "snoozed") ? (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Button
+                          aria-label={t(a11y.promoteSuggestionTarget, {
+                            title: item.title,
+                          })}
                           disabled={busy}
                           onClick={() => handlePromoteSuggestion(item.id)}
                           size="compact"
@@ -1364,6 +1368,9 @@ export function AgentLookAroundSection({
                           </span>
                         </Button>
                         <Button
+                          aria-label={t(a11y.snoozeSuggestionTarget, {
+                            title: item.title,
+                          })}
                           disabled={busy}
                           onClick={() => handleSnoozeSuggestion(item.id)}
                           size="compact"
@@ -1373,6 +1380,9 @@ export function AgentLookAroundSection({
                           {t(m.snoozeButton)}
                         </Button>
                         <Button
+                          aria-label={t(a11y.dismissSuggestionTarget, {
+                            title: item.title,
+                          })}
                           data-voice-close=""
                           disabled={busy}
                           onClick={() => queueDismiss(item)}

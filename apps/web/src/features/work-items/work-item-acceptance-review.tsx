@@ -19,6 +19,7 @@ import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages as common } from "@/i18n/common.messages";
 import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import { needsYouInboxQueryKey } from "../rooms/action-center/needs-you-query-key";
@@ -323,11 +324,21 @@ function Checklist({
             ) : null}
             {editable && !draft ? (
               <div className={actions}>
-                <Button size="compact" onClick={() => begin("bind", row)}>
+                <Button
+                  aria-label={t(
+                    row.evidence_key
+                      ? a11y.replaceEvidenceTarget
+                      : a11y.bindEvidenceTarget,
+                    { row: row.label },
+                  )}
+                  size="compact"
+                  onClick={() => begin("bind", row)}
+                >
                   {t(row.evidence_key ? m.replace : m.bind)}
                 </Button>
                 {row.status !== "passed" ? (
                   <Button
+                    aria-label={t(a11y.passRowTarget, { row: row.label })}
                     size="compact"
                     disabled={!source}
                     onClick={() => begin("pass", row)}
@@ -336,6 +347,7 @@ function Checklist({
                   </Button>
                 ) : null}
                 <Button
+                  aria-label={t(a11y.missingRowTarget, { row: row.label })}
                   size="compact"
                   tone="ghost"
                   onClick={() => begin("missing", row)}
@@ -343,6 +355,7 @@ function Checklist({
                   {t(m.missing)}
                 </Button>
                 <Button
+                  aria-label={t(a11y.editRowTarget, { row: row.label })}
                   size="compact"
                   tone="ghost"
                   onClick={() => begin("edit", row)}
@@ -351,6 +364,7 @@ function Checklist({
                 </Button>
                 {rows.length > 1 && !review.open_rework ? (
                   <Button
+                    aria-label={t(a11y.removeRowTarget, { row: row.label })}
                     data-voice-risk="never"
                     size="compact"
                     tone="ghost"

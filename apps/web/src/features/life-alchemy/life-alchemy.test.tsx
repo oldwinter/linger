@@ -454,7 +454,9 @@ describe("LifeAlchemyPage (#05 light)", () => {
     });
 
     // Flip ticket, try saving secret -> 422 inline alert.
-    fireEvent.click(screen.getByRole("button", { name: "Flip stub" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Flip .* ticket to back$/ }),
+    );
     const textarea = screen.getByLabelText("Margin reflection");
     fireEvent.change(textarea, { target: { value: "sk-proj-secret" } });
     fireEvent.click(screen.getByRole("button", { name: "Save back" }));
@@ -643,18 +645,24 @@ describe("LifeAlchemyPage (#05 light)", () => {
     const cardTwo = screen.getByTestId("life-ticket-2026-11");
 
     // Flip card one, edit reflection and stamp, flip back to front -> draft preserved + dot shown.
-    fireEvent.click(within(cardOne).getByRole("button", { name: "Flip stub" }));
+    fireEvent.click(
+      within(cardOne).getByRole("button", { name: /^Flip .* ticket to back$/ }),
+    );
     fireEvent.click(within(cardOne).getByRole("button", { name: "Compass" }));
     fireEvent.change(within(cardOne).getByLabelText("Margin reflection"), {
       target: { value: "Unsaved draft note" },
     });
     fireEvent.click(
-      within(cardOne).getByRole("button", { name: "Show front" }),
+      within(cardOne).getByRole("button", {
+        name: /^Flip .* ticket to front$/,
+      }),
     );
     expect(within(cardOne).getByTestId("ticket-unsaved-dot")).toBeVisible();
 
     // Flip back to back -> draft note & stamp are still intact.
-    fireEvent.click(within(cardOne).getByRole("button", { name: /Flip stub/ }));
+    fireEvent.click(
+      within(cardOne).getByRole("button", { name: /^Flip .* ticket to back$/ }),
+    );
     expect(within(cardOne).getByLabelText("Margin reflection")).toHaveValue(
       "Unsaved draft note",
     );
@@ -663,7 +671,9 @@ describe("LifeAlchemyPage (#05 light)", () => {
     ).toHaveAttribute("aria-pressed", "true");
 
     // Flip card two as well, start saving card one -> only card one is disabled!
-    fireEvent.click(within(cardTwo).getByRole("button", { name: "Flip stub" }));
+    fireEvent.click(
+      within(cardTwo).getByRole("button", { name: /^Flip .* ticket to back$/ }),
+    );
     fireEvent.click(within(cardOne).getByRole("button", { name: "Save back" }));
 
     await waitFor(() => {

@@ -410,7 +410,7 @@ export function SecureFormDecision({
                     <div className="relative flex items-center">
                       <input
                         autoComplete="off"
-                        className="h-9 w-full rounded-lg border border-border bg-background pr-9 pl-3 text-sm text-foreground focus:border-ring focus:outline-none"
+                        className="h-9 w-full rounded-lg border border-border bg-background pr-9 pl-3 text-sm text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         data-1p-ignore="true"
                         data-secure-form-field={field.id}
                         disabled={busy}
@@ -424,10 +424,11 @@ export function SecureFormDecision({
                       />
                       {masked ? (
                         <button
-                          aria-label={
-                            revealed ? t(m.hideValueAria) : t(m.showValueAria)
-                          }
-                          className="absolute right-2 rounded p-1 text-muted-foreground hover:text-foreground"
+                          aria-label={t(
+                            revealed ? m.hideValueAria : m.showValueAria,
+                          )}
+                          aria-pressed={revealed}
+                          className="absolute right-2 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           data-voice-risk="never"
                           onClick={() =>
                             setRevealedFields((prev) => ({

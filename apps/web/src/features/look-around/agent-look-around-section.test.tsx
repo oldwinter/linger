@@ -234,10 +234,11 @@ describe("AgentLookAroundSection", () => {
     expect(await screen.findByText("Fix flaky CI job")).toBeVisible();
     expect(screen.getByText("2 / 5 active")).toBeVisible();
 
-    const promoteButtons = screen.getAllByRole("button", {
-      name: "Create Work Item",
-    });
-    fireEvent.click(promoteButtons[0]!);
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Promote suggestion: Fix flaky CI job",
+      }),
+    );
     await waitFor(() => expect(promoteSpy).toHaveBeenCalledOnce());
 
     await waitFor(() =>
@@ -245,7 +246,11 @@ describe("AgentLookAroundSection", () => {
     );
     expect(screen.getByText("Review PR #253")).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Snooze 24h" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Snooze suggestion: Review PR #253",
+      }),
+    );
     await waitFor(() =>
       expect(screen.queryByText("Review PR #253")).not.toBeInTheDocument(),
     );
@@ -253,7 +258,11 @@ describe("AgentLookAroundSection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Snoozed" }));
     expect(await screen.findByText("Review PR #253")).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Dismiss suggestion: Review PR #253",
+      }),
+    );
     await waitFor(() =>
       expect(screen.queryByText("Review PR #253")).not.toBeInTheDocument(),
     );
@@ -543,7 +552,11 @@ describe("AgentLookAroundSection", () => {
     expect(openFilter.className).toContain("min-h-9");
     expect(openFilter.className).toContain("md:min-h-8");
 
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Dismiss suggestion: Check stale release branch",
+      }),
+    );
     expect(
       screen.queryByText("Check stale release branch"),
     ).not.toBeInTheDocument();
@@ -554,7 +567,11 @@ describe("AgentLookAroundSection", () => {
     expect(dismissSpy).not.toHaveBeenCalled();
 
     // Dismiss again and switch tabs to flush the pending dismiss.
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Dismiss suggestion: Check stale release branch",
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Dismissed" }));
     await waitFor(() =>
       expect(dismissSpy).toHaveBeenCalledWith("suggestion-undo"),
@@ -642,7 +659,11 @@ describe("AgentLookAroundSection", () => {
     // Switch back to Open, click Dismiss, then unmount before undo countdown expires.
     fireEvent.click(screen.getByRole("button", { name: "Open" }));
     expect(await screen.findByText("Pending dismiss check")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Dismiss suggestion: Pending dismiss check",
+      }),
+    );
     expect(dismissSpy).not.toHaveBeenCalled();
 
     view.unmount();

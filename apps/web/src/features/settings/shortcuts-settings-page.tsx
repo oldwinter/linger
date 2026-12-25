@@ -15,6 +15,7 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import {
   filterKeyboardShortcutGroups,
@@ -619,6 +620,12 @@ function DesktopGlobalShortcutsSection({
               </span>
             )}
             <Button
+              aria-label={t(
+                isRecording
+                  ? a11y.cancelShortcutTarget
+                  : a11y.changeShortcutTarget,
+                { action: label },
+              )}
               disabled={saving}
               onClick={() => {
                 setError(null);
@@ -633,6 +640,7 @@ function DesktopGlobalShortcutsSection({
             </Button>
             {isCustom ? (
               <Button
+                aria-label={t(a11y.resetShortcutTarget, { action: label })}
                 data-voice-risk="confirm"
                 disabled={saving}
                 onClick={() => {

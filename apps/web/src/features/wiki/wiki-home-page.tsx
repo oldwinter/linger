@@ -44,6 +44,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { useWikiDocuments } from "./knowledge-sidebar-trees";
 import { DreamCurationCard } from "./clarity-lingerx/dream-curation-card";
 import { extractSafeUnicodeInitials } from "./clarity-lingerx/dream-curation-model";
@@ -1172,7 +1173,9 @@ function DailyCard({
           />
         </Link>
       ) : null}
-      {entries.length || recall ? <WikiCardMore to={viewAll} /> : null}
+      {entries.length || recall ? (
+        <WikiCardMore section={t(m.dailyReport)} to={viewAll} />
+      ) : null}
     </section>
   );
 }
@@ -1282,7 +1285,7 @@ function EntryCard({
       ) : (
         empty
       )}
-      {entries.length ? <WikiCardMore to={to} /> : null}
+      {entries.length ? <WikiCardMore section={title} to={to} /> : null}
     </section>
   );
 }
@@ -1301,11 +1304,15 @@ function WikiCardPeek({ children }: { children: ReactNode }) {
 }
 
 /** A card's way to its whole section. */
-function WikiCardMore({ to }: { to: string }) {
+function WikiCardMore({ section, to }: { section: string; to: string }) {
   const t = useT();
   return (
     <div className="wiki-card-footer">
-      <Link className="wiki-card-more" to={to}>
+      <Link
+        aria-label={t(a11y.viewAllSectionTarget, { section })}
+        className="wiki-card-more focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        to={to}
+      >
         {t(m.viewAll)}
         <Icon icon={ArrowRight01Icon} size={14} />
       </Link>

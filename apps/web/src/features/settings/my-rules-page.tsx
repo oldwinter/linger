@@ -29,6 +29,7 @@ import { dashboardWorkItemPath } from "@/features/work-items/work-item-routes";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import { myRulesMessages as m } from "./my-rules.messages";
 import {
@@ -371,6 +372,7 @@ function RuleRow({
               ) : null}
               {shadow ? (
                 <Button
+                  aria-label={t(a11y.promoteRuleTarget, { rule: rule.text })}
                   disabled={busy}
                   loading={pendingAction === "promote"}
                   onClick={() =>
@@ -386,7 +388,10 @@ function RuleRow({
                 </Button>
               ) : null}
               <Button
-                aria-label={rule.pinned ? t(m.unpinRule) : t(m.pinRule)}
+                aria-label={t(
+                  rule.pinned ? a11y.unpinRuleTarget : a11y.pinRuleTarget,
+                  { rule: rule.text },
+                )}
                 disabled={busy}
                 loading={pendingAction === "pin"}
                 onClick={() =>
@@ -402,7 +407,7 @@ function RuleRow({
                 <Icon icon={rule.pinned ? PinOffIcon : PinIcon} size={14} />
               </Button>
               <Button
-                aria-label={t(m.editRule)}
+                aria-label={t(a11y.editRuleTarget, { rule: rule.text })}
                 disabled={busy}
                 onClick={() => setDraft(rule.text)}
                 size="compactIcon"
@@ -411,7 +416,7 @@ function RuleRow({
                 <Icon icon={PencilEdit02Icon} size={14} />
               </Button>
               <Button
-                aria-label={t(m.deleteRule)}
+                aria-label={t(a11y.deleteRuleTarget, { rule: rule.text })}
                 data-voice-risk="never"
                 disabled={busy}
                 onClick={onArm}
@@ -485,7 +490,7 @@ function RuleRow({
             {t(m.deleteRuleQuestion)}
           </span>
           <Button
-            aria-label={t(m.confirmDeleteRule)}
+            aria-label={t(a11y.confirmDeleteRuleTarget, { rule: rule.text })}
             data-voice-risk="never"
             disabled={busy}
             loading={pendingAction === "delete"}

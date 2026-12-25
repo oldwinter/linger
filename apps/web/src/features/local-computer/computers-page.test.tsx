@@ -210,7 +210,7 @@ describe("ComputersPage", () => {
         name: "Jenny's Mac details",
       });
       fireEvent.click(
-        within(detail).getByRole("button", { name: "Re-check health" }),
+        within(detail).getByRole("button", { name: /^Re-check .* health$/ }),
       );
       await vi.waitFor(() =>
         expect(recheckRuntimeHealth).toHaveBeenCalledOnce(),

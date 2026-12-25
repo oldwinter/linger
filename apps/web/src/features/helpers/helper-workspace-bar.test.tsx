@@ -126,13 +126,16 @@ describe("HelperWorkspaceBar and HelperArchivedDialog", () => {
     expect(screen.getByText("Transfer electricity")).toBeVisible();
     expect(screen.getByText("Reserve elevator")).toBeVisible();
 
-    const completeButtons = screen.getAllByRole("button", {
-      name: "Complete goal",
+    const completeRunning = screen.getByRole("button", {
+      name: "Mark goal done: Compare movers",
     });
-    expect(completeButtons[0]).toBeDisabled();
-    expect(completeButtons[1]).toBeEnabled();
+    const completeIdle = screen.getByRole("button", {
+      name: "Mark goal done: Transfer electricity",
+    });
+    expect(completeRunning).toBeDisabled();
+    expect(completeIdle).toBeEnabled();
 
-    fireEvent.click(completeButtons[1]!);
+    fireEvent.click(completeIdle);
     expect(onCompleteGoal).toHaveBeenCalledWith(idleItem);
 
     fireEvent.click(screen.getByRole("button", { name: "New goal" }));

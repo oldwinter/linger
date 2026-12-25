@@ -21,6 +21,7 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
 import { formatBytes } from "@/lib/format-bytes";
 
@@ -681,6 +682,9 @@ export function LibraryTrashDrawer({
                         </div>
                       </div>
                       <Button
+                        aria-label={t(a11y.restoreTrashDocumentTarget, {
+                          title: item.title,
+                        })}
                         disabled={busy}
                         loading={isRestoring}
                         onClick={() => void restoreSingle(item)}

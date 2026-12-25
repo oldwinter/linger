@@ -146,12 +146,15 @@ describe("LocalCredentialVaultSection", () => {
     expect(screen.getByText("Electron safeStorage · OS Keychain")).toBeTruthy();
 
     // Reveal login entry manually, verify secret displays, then Hide clears it.
-    const revealButtons = screen.getAllByRole("button", { name: "Reveal" });
-    fireEvent.click(revealButtons[0]!);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
     await waitFor(() => {
       expect(screen.getByText("VaultRevealedPassword!99")).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Mask ERP Production" }),
+    );
     expect(screen.queryByText("VaultRevealedPassword!99")).toBeNull();
 
     // Filter to 2FA / TOTP and reveal live 6-digit code.
@@ -159,7 +162,9 @@ describe("LocalCredentialVaultSection", () => {
     expect(screen.queryByText("ERP Production")).toBeNull();
     expect(screen.getByText("GitHub Authenticator")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Reveal" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal GitHub Authenticator" }),
+    );
     await waitFor(() => {
       expect(screen.getByText("942870")).toBeTruthy();
     });
@@ -206,7 +211,9 @@ describe("LocalCredentialVaultSection", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Delete ERP Production" }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm delete ERP Production" }),
+    );
     await waitFor(() => {
       expect(bridge.delete).toHaveBeenCalledWith("vault_erp_prod");
     });
@@ -284,9 +291,11 @@ describe("LocalCredentialVaultSection", () => {
     await screen.findByText("Work Contact");
 
     // 1. Same-tick double-click Reveal calls bridge.reveal once & localizes contact fields
-    const revealBtns = screen.getAllByRole("button", { name: "Reveal" });
-    revealBtns[2]!.click();
-    revealBtns[2]!.click();
+    const revealWorkContact = screen.getByRole("button", {
+      name: "Reveal Work Contact",
+    });
+    revealWorkContact.click();
+    revealWorkContact.click();
     await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
     revealResolve({
       vault_ref: "vault_contact_work",
@@ -305,9 +314,9 @@ describe("LocalCredentialVaultSection", () => {
 
     // 2. Same-tick double-click Edit calls bridge.reveal once
     vi.mocked(bridge.reveal).mockClear();
-    const editBtns = screen.getAllByRole("button", { name: "Edit" });
-    editBtns[0]!.click();
-    editBtns[0]!.click();
+    const editErp = screen.getByRole("button", { name: "Edit ERP Production" });
+    editErp.click();
+    editErp.click();
     await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
     revealResolve({
       vault_ref: "vault_erp_prod",
@@ -337,7 +346,7 @@ describe("LocalCredentialVaultSection", () => {
       screen.getByRole("button", { name: "Delete ERP Production" }),
     );
     const confirmDeleteBtn = screen.getByRole("button", {
-      name: "Confirm delete",
+      name: "Confirm delete ERP Production",
     });
     confirmDeleteBtn.click();
     confirmDeleteBtn.click();
@@ -345,7 +354,7 @@ describe("LocalCredentialVaultSection", () => {
     deleteResolve({ ok: true });
     await waitFor(() =>
       expect(
-        screen.queryByRole("button", { name: "Confirm delete" }),
+        screen.queryByRole("button", { name: "Confirm delete ERP Production" }),
       ).toBeNull(),
     );
 

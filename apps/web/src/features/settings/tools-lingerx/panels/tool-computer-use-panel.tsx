@@ -10,7 +10,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { isDesktopShell } from "@/app/desktop-shell";
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useCoreModules } from "@/features/core-modules";
 import { computerAppGrantsQueryOptions } from "@/features/local-computer/app-grants-api";
@@ -224,10 +224,14 @@ export function ToolComputerUsePanel() {
             <p className="text-sm text-muted-foreground">
               {t(tm.noComputersConnected)}
             </p>
-            <Link to={computersHref}>
-              <Button size="compact" tone="secondary" type="button">
-                {t(tm.goToComputers)}
-              </Button>
+            <Link
+              className={buttonClassName({
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={computersHref}
+            >
+              {t(tm.goToComputers)}
             </Link>
           </div>
         </SettingsCard>

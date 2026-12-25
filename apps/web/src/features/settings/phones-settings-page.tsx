@@ -238,9 +238,9 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
         data-desktop-relay-phones="true"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-base font-semibold text-foreground">
+          <h1 className="text-base font-semibold text-foreground">
             {t(m.listLabel)}
-          </h2>
+          </h1>
           {pairButton}
         </div>
         {content}

@@ -17,6 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { SourceJumpLink } from "@/features/rooms/source-jump-link";
 import { workItemsMessages } from "@/features/work-items/work-items.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { actionHomeMessages as m } from "./action-home.messages";
@@ -325,9 +326,11 @@ export function ActionHomeFeed({
               </SourceJumpLink>
             ) : null}
             <button
-              aria-label={t(m.collapseStrip)}
-              className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              aria-label={t(a11y.dismissReceipt)}
+              className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-close=""
               onClick={controller.dismissReceipt}
+              title={t(a11y.dismissReceipt)}
               type="button"
             >
               <Icon icon={Cancel01Icon} size={12} />

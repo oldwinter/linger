@@ -76,7 +76,7 @@ describe("DecisionDraftDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clear draft" }));
     expect(screen.queryByDisplayValue("Option A")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Reopen draft: / }));
     expect(screen.getByDisplayValue("Option A")).toBeInTheDocument();
     expect(screen.getByText(/Snapshots \(1\)/)).toBeInTheDocument();
   });

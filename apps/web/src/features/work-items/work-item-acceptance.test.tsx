@@ -116,7 +116,7 @@ describe("Work Item acceptance", () => {
     expect(keys[0]).toBeTruthy();
     expect(keys[0]).toBe(keys[1]);
     expect(
-      screen.getByRole("button", { name: "Mark as passed" }),
+      screen.getByRole("button", { name: "Mark passed: Smoke test" }),
     ).toBeDisabled();
     expect(
       screen.getByRole("button", { name: "Accept delivery" }),
@@ -192,7 +192,7 @@ describe("Work Item acceptance", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "no longer available",
     );
-    await click("Replace evidence");
+    await click("Replace evidence for Build");
     const picker = screen.getByRole("radio", { name: /Build link/ });
     fireEvent.click(picker);
     expect(screen.getByText("javascript:alert(1)").closest("a")).toBeNull();

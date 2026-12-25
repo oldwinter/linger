@@ -23,6 +23,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 import { dateTimeFormat } from "@/lib/date-format";
 
@@ -522,6 +523,12 @@ export function LocalVaultsPanel({
                   <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
                     {onToggleAttach ? (
                       <Button
+                        aria-label={t(
+                          isAttached
+                            ? a11y.detachVaultTarget
+                            : a11y.attachVaultTarget,
+                          { name: vaultName },
+                        )}
                         data-vault-attach-toggle={vault.vault_id}
                         disabled={isBusy}
                         onClick={() => {
@@ -553,6 +560,9 @@ export function LocalVaultsPanel({
                       </Button>
                     ) : null}
                     <Button
+                      aria-label={t(a11y.copyVaultLinkTarget, {
+                        name: vaultName,
+                      })}
                       className="h-8 px-2.5 text-xs"
                       data-vault-copy-deeplink={vault.vault_id}
                       onClick={() => {
@@ -580,6 +590,9 @@ export function LocalVaultsPanel({
                       </span>
                     </Button>
                     <Button
+                      aria-label={t(a11y.reindexVaultTarget, {
+                        name: vaultName,
+                      })}
                       className="h-8 px-2.5 text-xs"
                       data-vault-reindex={vault.vault_id}
                       disabled={isBusy}
@@ -595,6 +608,10 @@ export function LocalVaultsPanel({
                     </Button>
                     {isExpert ? (
                       <Button
+                        aria-expanded={editingVaultId === vault.vault_id}
+                        aria-label={t(a11y.editVaultAccessTarget, {
+                          name: vaultName,
+                        })}
                         className="h-8 px-2.5 text-xs"
                         onClick={() => {
                           if (editingVaultId === vault.vault_id) {
@@ -617,7 +634,9 @@ export function LocalVaultsPanel({
                     ) : null}
                     {desktop && !onToggleAttach ? (
                       <Button
-                        aria-label={t(m.unmountButton)}
+                        aria-label={t(a11y.unmountVaultTarget, {
+                          name: vaultName,
+                        })}
                         className="h-8 px-2 text-xs text-muted-foreground hover:text-destructive"
                         data-vault-unmount={vault.vault_id}
                         data-voice-risk="never"
