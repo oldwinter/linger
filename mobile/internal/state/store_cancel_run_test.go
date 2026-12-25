@@ -170,14 +170,17 @@ func TestCancelRunDoesNotOptimisticallyFlipAbortedOnCancelRequestedOrFailure(t *
 
 func TestLateCancelReceiptForOldRunNeverPollutesNewRun(t *testing.T) {
 	entered := make(chan struct{})
-	release := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
 
 	store, _ := setupCancelTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		close(entered)
-		<-release
+		<-releaseCh
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"run_id":"run_a","status":"canceled"}`))
 	})
+	t.Cleanup(release)
 
 	now := time.Now().UTC()
 	store.mu.Lock()
@@ -226,7 +229,7 @@ func TestLateCancelReceiptForOldRunNeverPollutesNewRun(t *testing.T) {
 	store.rebuildWorkingRoomsLocked()
 	store.mu.Unlock()
 
-	close(release)
+	release()
 	if err := <-errCh; err != nil {
 		t.Fatalf("in-flight cancel returned unexpected error: %v", err)
 	}
@@ -286,15 +289,18 @@ func TestAlreadyTerminalCancelRefreshesAndClearsRoomActiveRunsWithoutCancellatio
 
 func TestStale503CancelNeverPollutesTransientErrorWhenIdleOrSupersededByFollowUp(t *testing.T) {
 	entered := make(chan struct{})
-	release := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
 
 	store, _ := setupCancelTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		close(entered)
-		<-release
+		<-releaseCh
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"error":{"code":"RUN_CANCEL_UNCONFIRMED","message":"503 stale"}}`))
 	})
+	t.Cleanup(release)
 
 	now := time.Now().UTC()
 	store.mu.Lock()
@@ -335,7 +341,7 @@ func TestStale503CancelNeverPollutesTransientErrorWhenIdleOrSupersededByFollowUp
 	store.rebuildWorkingRoomsLocked()
 	store.mu.Unlock()
 
-	close(release)
+	release()
 	if err := <-errCh; err == nil {
 		t.Fatalf("expected 503 error to be returned to caller")
 	}
@@ -427,6 +433,8 @@ func TestCancelRunAlreadyTerminalStaleRefreshPreservesConcurrentNewActiveRunB(t 
 	var interceptRefresh atomic.Bool
 	refreshStarted := make(chan struct{})
 	releaseRefresh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRefresh) }) }
 	var startedOnce sync.Once
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs/run_a/cancel") {
@@ -445,6 +453,7 @@ func TestCancelRunAlreadyTerminalStaleRefreshPreservesConcurrentNewActiveRunB(t 
 		rp.ServeHTTP(w, r)
 	}))
 	t.Cleanup(proxy.Close)
+	t.Cleanup(release)
 
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	store := NewAppStore(Options{
@@ -492,7 +501,7 @@ func TestCancelRunAlreadyTerminalStaleRefreshPreservesConcurrentNewActiveRunB(t 
 	store.rebuildWorkingRoomsLocked()
 	store.mu.Unlock()
 
-	close(releaseRefresh)
+	release()
 	if err := <-done; err != nil {
 		t.Fatalf("CancelRunWithRequestID failed: %v", err)
 	}
@@ -509,6 +518,8 @@ func TestCancelRunAlreadyTerminalStaleRefreshPreservesConcurrentNewActiveRunB(t 
 func TestCancelRunSameActiveRunAttempt1Late503DoesNotPolluteTransientErrorAfterAttempt2(t *testing.T) {
 	attempt1Started := make(chan struct{})
 	releaseAttempt1 := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseAttempt1) }) }
 	var callNum int32
 	store, _ := setupCancelTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -522,6 +533,7 @@ func TestCancelRunSameActiveRunAttempt1Late503DoesNotPolluteTransientErrorAfterA
 		}
 		_, _ = w.Write([]byte(`{"run_id":"run_a","status":"cancel_requested"}`))
 	})
+	t.Cleanup(release)
 
 	now := time.Now().UTC()
 	store.mu.Lock()
@@ -554,7 +566,7 @@ func TestCancelRunSameActiveRunAttempt1Late503DoesNotPolluteTransientErrorAfterA
 
 	// Now Attempt 1 finishes late with 503 -> must return error to Attempt 1 caller,
 	// but MUST NOT overwrite global transientError!
-	close(releaseAttempt1)
+	release()
 	if err1 := <-attempt1Done; err1 == nil {
 		t.Fatalf("expected attempt 1 to return 503 error to caller")
 	}
@@ -608,6 +620,8 @@ func TestCancelRunAlreadyTerminalNonEmptyStaleGetNeverRevertsCompletedRunB(t *te
 			var interceptRefresh atomic.Bool
 			refreshStarted := make(chan struct{})
 			releaseRefresh := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseRefresh) }) }
 			var startedOnce sync.Once
 			now := time.Now().UTC().Truncate(time.Second)
 
@@ -644,6 +658,7 @@ func TestCancelRunAlreadyTerminalNonEmptyStaleGetNeverRevertsCompletedRunB(t *te
 				rp.ServeHTTP(w, r)
 			}))
 			t.Cleanup(proxy.Close)
+			t.Cleanup(release)
 
 			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 			store := NewAppStore(Options{
@@ -740,7 +755,7 @@ func TestCancelRunAlreadyTerminalNonEmptyStaleGetNeverRevertsCompletedRunB(t *te
 				UpdatedAt:    now.Add(3 * time.Second),
 			}, now.Add(3*time.Second))
 
-			close(releaseRefresh)
+			release()
 			if err := <-done; err != nil {
 				t.Fatalf("CancelRunWithRequestID failed: %v", err)
 			}
@@ -1116,6 +1131,8 @@ func TestCancelRunAlreadyTerminalBlocksLatePaginationGetAnd503Resurrection(t *te
 		var getSeq atomic.Int32
 		paginationGetStarted := make(chan struct{})
 		releasePaginationGet := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releasePaginationGet) }) }
 		now := time.Now().UTC().Truncate(time.Second)
 
 		staleRunABody, err := json.Marshal(api.RoomRunStatusList{
@@ -1158,6 +1175,7 @@ func TestCancelRunAlreadyTerminalBlocksLatePaginationGetAnd503Resurrection(t *te
 			rp.ServeHTTP(w, r)
 		}))
 		t.Cleanup(proxy.Close)
+		t.Cleanup(release)
 
 		cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 		store := NewAppStore(Options{
@@ -1203,7 +1221,7 @@ func TestCancelRunAlreadyTerminalBlocksLatePaginationGetAnd503Resurrection(t *te
 		}
 
 		// 3. Release the stale pagination GET carrying run_a active/10 -> must NOT resurrect run_a or working=true.
-		close(releasePaginationGet)
+		release()
 		if err := <-loadDone; err != nil {
 			t.Fatalf("LoadRoomMessages failed: %v", err)
 		}
@@ -1634,5 +1652,204 @@ func TestStalePaginationAndHostRefreshNeverEraseNewerSSEActiveRunB(t *testing.T)
 				t.Fatalf("[%s] room_general must stay working=true while run_b is active; runs=%+v", mode, runs)
 			}
 		})
+	}
+}
+
+func TestPreGetSeqPerRoomClearsPreRunStatusesSSEAndPreservesOn503(t *testing.T) {
+	type runStatusesOutcome string
+	const (
+		outcomeOtherFailed runStatusesOutcome = "other_failed"
+		outcomeEmptyList   runStatusesOutcome = "empty_list"
+		outcomeError503    runStatusesOutcome = "error_503"
+	)
+
+	modes := []string{"load_room_messages", "refresh_active_host"}
+	outcomes := []runStatusesOutcome{outcomeOtherFailed, outcomeEmptyList, outcomeError503}
+
+	for _, mode := range modes {
+		for _, outcome := range outcomes {
+			name := mode + "/" + string(outcome)
+			t.Run(name, func(t *testing.T) {
+				fake, err := testutil.NewFakeServer(false)
+				if err != nil {
+					t.Fatalf("NewFakeServer: %v", err)
+				}
+				t.Cleanup(fake.Close)
+				fake.SeedAllFixtures()
+
+				targetURL, err := url.Parse(fake.URL)
+				if err != nil {
+					t.Fatalf("url.Parse: %v", err)
+				}
+				rp := httputil.NewSingleHostReverseProxy(targetURL)
+				var intercept atomic.Bool
+				preReqStarted := make(chan struct{})
+				releasePreReq := make(chan struct{})
+				var preStartedOnce sync.Once
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(releasePreReq) }) }
+				var runStatusesCalls atomic.Int32
+				now := time.Now().UTC().Truncate(time.Second)
+
+				otherFailedBody, err := json.Marshal(api.RoomRunStatusList{
+					Items: []api.RoomRunStatus{
+						{
+							RunID:        "run_other",
+							RoomID:       "room_general",
+							Agent:        api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+							Status:       "failed",
+							EventOrdinal: 2,
+							CreatedAt:    now.Add(-2 * time.Minute),
+							UpdatedAt:    now.Add(-time.Minute),
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("marshal otherFailedBody: %v", err)
+				}
+
+				proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if intercept.Load() && r.Method == http.MethodGet {
+						if mode == "load_room_messages" && strings.HasSuffix(r.URL.Path, "/rooms/room_general/messages") {
+							preStartedOnce.Do(func() { close(preReqStarted) })
+							<-releasePreReq
+							rp.ServeHTTP(w, r)
+							return
+						}
+						if mode == "refresh_active_host" && strings.HasSuffix(r.URL.Path, "/room-activity") {
+							preStartedOnce.Do(func() { close(preReqStarted) })
+							<-releasePreReq
+							w.Header().Set("Content-Type", "application/json")
+							_, _ = w.Write([]byte(`{"running_room_ids":["room_general"],"failed_room_ids":[],"running_tasks":[]}`))
+							return
+						}
+						if strings.HasSuffix(r.URL.Path, "/rooms/room_general/run-statuses") {
+							runStatusesCalls.Add(1)
+							w.Header().Set("Content-Type", "application/json")
+							switch outcome {
+							case outcomeOtherFailed:
+								_, _ = w.Write(otherFailedBody)
+							case outcomeEmptyList:
+								_, _ = w.Write([]byte(`{"items":[]}`))
+							case outcomeError503:
+								w.WriteHeader(http.StatusServiceUnavailable)
+								_, _ = w.Write([]byte(`{"error":{"code":"UNAVAILABLE","message":"temporary 503"}}`))
+							}
+							return
+						}
+					}
+					rp.ServeHTTP(w, r)
+				}))
+				t.Cleanup(proxy.Close)
+				t.Cleanup(release)
+
+				cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+				store := NewAppStore(Options{
+					ConfigStore: cfgStore,
+					DataDir:     t.TempDir(),
+				})
+				t.Cleanup(store.Close)
+				if _, err := store.LoginDirect(context.Background(), proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+					t.Fatalf("LoginDirect: %v", err)
+				}
+
+				store.mu.Lock()
+				connGen := store.connGen
+				store.activeRuns = nil
+				store.rebuildWorkingRoomsLocked()
+				store.mu.Unlock()
+
+				intercept.Store(true)
+
+				done := make(chan error, 1)
+				go func() {
+					if mode == "load_room_messages" {
+						done <- store.LoadRoomMessages(context.Background(), "room_general", true)
+					} else {
+						done <- store.RefreshActiveHost(context.Background())
+					}
+				}()
+
+				// Wait until the prerequisite request (/messages or /room-activity) is blocked
+				// BEFORE /run-statuses has been issued.
+				<-preReqStarted
+				if got := runStatusesCalls.Load(); got != 0 {
+					t.Fatalf("[%s] expected 0 /run-statuses calls while prerequisite request is blocked, got %d", name, got)
+				}
+
+				// Deliver run_old/active via SSE BEFORE /run-statuses is issued.
+				oldPayload, err := json.Marshal(map[string]any{
+					"kind": "agent_run.status_changed",
+					"run": api.RoomRunStatus{
+						RunID:        "run_old",
+						RoomID:       "room_general",
+						Agent:        api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+						Status:       "active",
+						EventOrdinal: 4,
+						CreatedAt:    now,
+						UpdatedAt:    now,
+					},
+				})
+				if err != nil {
+					t.Fatalf("marshal oldPayload: %v", err)
+				}
+				store.handleLiveRoomEvent(context.Background(), connGen, api.RoomEventEnvelope{
+					RoomID:     "room_general",
+					EventType:  "agent_run.status_changed",
+					OccurredAt: now,
+					Payload:    oldPayload,
+				})
+				if !store.Snapshot().WorkingRoomIDs["room_general"] {
+					t.Fatalf("[%s] expected room_general working=true after SSE run_old/active", name)
+				}
+
+				// Release prerequisite request so /run-statuses executes and returns outcome.
+				release()
+				if err := <-done; err != nil {
+					t.Fatalf("[%s] %s failed: %v", name, mode, err)
+				}
+				if got := runStatusesCalls.Load(); got == 0 {
+					t.Fatalf("[%s] expected /run-statuses GET to execute", name)
+				}
+
+				runs := store.RoomRunStatuses("room_general")
+				var foundOldActive, foundOtherFailed bool
+				for _, r := range runs {
+					if r.RunID == "run_old" && r.Status == "active" {
+						foundOldActive = true
+					}
+					if r.RunID == "run_other" && r.Status == "failed" {
+						foundOtherFailed = true
+					}
+				}
+
+				switch outcome {
+				case outcomeOtherFailed:
+					if foundOldActive {
+						t.Fatalf("[%s] stale run_old written before /run-statuses must be cleared when /run-statuses returns [other/failed]; runs=%+v", name, runs)
+					}
+					if !foundOtherFailed {
+						t.Fatalf("[%s] expected run_other/failed in merged runs; runs=%+v", name, runs)
+					}
+					if store.Snapshot().WorkingRoomIDs["room_general"] {
+						t.Fatalf("[%s] expected working=false when /run-statuses returns only [other/failed]; runs=%+v", name, runs)
+					}
+				case outcomeEmptyList:
+					if foundOldActive || len(runs) != 0 {
+						t.Fatalf("[%s] stale run_old written before /run-statuses must be cleared on successful empty []; runs=%+v", name, runs)
+					}
+					if store.Snapshot().WorkingRoomIDs["room_general"] {
+						t.Fatalf("[%s] expected working=false on successful empty /run-statuses []; runs=%+v", name, runs)
+					}
+				case outcomeError503:
+					if !foundOldActive {
+						t.Fatalf("[%s] run_old/active must be preserved when /run-statuses fails with 503; runs=%+v", name, runs)
+					}
+					if !store.Snapshot().WorkingRoomIDs["room_general"] {
+						t.Fatalf("[%s] expected working=true preserved when /run-statuses fails with 503; runs=%+v", name, runs)
+					}
+				}
+			})
+		}
 	}
 }

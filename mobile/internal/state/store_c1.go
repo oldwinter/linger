@@ -189,7 +189,6 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 		// response from another room should move the live detail target.
 		s.roomBodies.current = roomID
 	}
-	preGetRunSeq := s.nextRunMutationSeq
 	s.mu.Unlock()
 
 	if !older && cs != nil {
@@ -227,8 +226,15 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 		return err
 	}
 
+	// Sample the local run mutation sequence immediately before issuing this
+	// room's run-statuses GET so SSE updates received while ListMessages was
+	// blocked are not misclassified as newer than this GET.
+	s.mu.RLock()
+	preGetRunSeq := s.nextRunMutationSeq
+	s.mu.RUnlock()
+
 	// Fetch active run statuses for this room too.
-	runs, _ := client.ListRoomRunStatuses(ctx, roomID)
+	runs, runsErr := client.ListRoomRunStatuses(ctx, roomID)
 
 	s.mu.Lock()
 	if !s.sameWorkspaceSessionLocked(session) || (!older && s.roomBodies.current != roomID) {
@@ -243,7 +249,7 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	} else if s.stream != nil {
 		s.stream.SetRoomCursor(roomID, page.SnapshotRoomSeq)
 	}
-	if len(runs) > 0 {
+	if runsErr == nil {
 		s.mergeRoomRunsSinceLocked(roomID, runs, preGetRunSeq)
 	}
 	s.rebuildPendingDecisionsLocked()
@@ -2074,12 +2080,14 @@ func (s *AppStore) mergeAlreadyTerminalRefreshLocked(roomID, canceledRunID strin
 // mergeHostRefreshRunsLocked merges a full-host RefreshActiveHost run snapshot
 // with live SSE rows and terminal watermarks under s.mu so stale full-host GETs
 // never regress terminal/higher-ordinal runs or erase active runs added via SSE
-// after preGetRunSeq.
+// after each room's own run-statuses GET (or the room-activity GET for rooms
+// that were not fetched individually).
 func (s *AppStore) mergeHostRefreshRunsLocked(
 	refreshedRuns []api.RoomRunStatus,
 	failedRunStatusRooms map[string]bool,
+	roomPreGetSeq map[string]uint64,
+	activityPreGetSeq uint64,
 	sameTenant bool,
-	preGetRunSeq uint64,
 ) {
 	existingByID := make(map[string]api.RoomRunStatus, len(s.activeRuns))
 	if sameTenant {
@@ -2116,7 +2124,11 @@ func (s *AppStore) mergeHostRefreshRunsLocked(
 				continue
 			}
 			preserveFailed := failedRunStatusRooms[prev.RoomID]
-			preserveNewerSSE := prev.Status == "active" && s.runMutationSeq[prev.RunID] > preGetRunSeq
+			cutoffSeq, hasRoomSeq := roomPreGetSeq[prev.RoomID]
+			if !hasRoomSeq {
+				cutoffSeq = activityPreGetSeq
+			}
+			preserveNewerSSE := prev.Status == "active" && s.runMutationSeq[prev.RunID] > cutoffSeq
 			if !preserveFailed && !preserveNewerSSE {
 				continue
 			}

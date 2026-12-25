@@ -230,13 +230,14 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	var backendHelpers []helpers.Helper
 	var backendHelpersLoaded bool
 	var roomActivityLoaded bool
+	var activityPreGetSeq uint64
 	fetchedRunStatusRooms := make(map[string]bool)
 	failedRunStatusRooms := make(map[string]bool)
+	roomPreGetSeq := make(map[string]uint64)
 	s.mu.RLock()
 	pinnedStartGen := s.pinnedWidgetsMutGen
 	helperBackend := s.helperBackend
 	currentRoomID := strings.TrimSpace(s.roomBodies.current)
-	preGetRunSeq := s.nextRunMutationSeq
 	s.mu.RUnlock()
 
 	var revokedMu sync.Mutex
@@ -293,6 +294,9 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			}
 		})
 		runBounded(func() {
+			s.mu.RLock()
+			activityPreGetSeq = s.nextRunMutationSeq
+			s.mu.RUnlock()
 			if act, aErr := client.GetRoomActivity(ctx, tenantID); aErr == nil {
 				roomActivityLoaded = true
 				runningTasks = NormalizeRunningTasks(act.RunningTasks)
@@ -322,6 +326,9 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 				}
 				runsByID := make(map[string]api.RoomRunStatus)
 				for _, rid := range roomsToFetch {
+					s.mu.RLock()
+					roomPreGetSeq[rid] = s.nextRunMutationSeq
+					s.mu.RUnlock()
 					if runs, rsErr := client.ListRoomRunStatuses(ctx, rid); rsErr == nil {
 						fetchedRunStatusRooms[rid] = true
 						for _, r := range runs {
@@ -515,7 +522,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	// Clone slices so post-unlock cache upserts cannot race with store mutations.
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
 	if roomActivityLoaded {
-		s.mergeHostRefreshRunsLocked(activeRuns, failedRunStatusRooms, sameTenant, preGetRunSeq)
+		s.mergeHostRefreshRunsLocked(activeRuns, failedRunStatusRooms, roomPreGetSeq, activityPreGetSeq, sameTenant)
 		s.runningTasks = runningTasks
 		s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
 	} else if !sameTenant {
