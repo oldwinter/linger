@@ -33,7 +33,11 @@ import {
   isLoopbackHost,
   type DiscoveredAddresses,
 } from "./network.js";
-import { extractSessionFromSetCookie, type PairingManager } from "./pairing.js";
+import {
+  extractSessionFromSetCookie,
+  type AuthenticateTokenOptions,
+  type PairingManager,
+} from "./pairing.js";
 import type { TlsMaterial } from "./tls.js";
 import {
   discoverWorkspaceRoots,
@@ -980,10 +984,11 @@ export class CompanionGateway {
   #authenticateCompanion(
     req: IncomingMessage,
     res: ServerResponse,
+    options?: AuthenticateTokenOptions,
   ): ReturnType<PairingManager["authenticateToken"]> {
     const token = parseBearerToken(req);
     const device = token
-      ? this.#options.pairing.authenticateToken(token)
+      ? this.#options.pairing.authenticateToken(token, options)
       : undefined;
     if (!device) {
       writeError(
@@ -1326,9 +1331,14 @@ export class CompanionGateway {
       pathname === "/companion/v1/token/rotate" ||
       pathname === "/companion/v1/unpair"
     ) {
+      // Token rotation and device unpair are lifecycle mutations that must
+      // present the current active token, never a previous rotation-grace
+      // token. Read-only status checks accept the bounded grace token so
+      // in-flight polls do not 401 during rotation.
+      const allowGrace = pathname === "/companion/v1/status";
       const token = parseBearerToken(req);
       const device = token
-        ? this.#options.pairing.authenticateToken(token)
+        ? this.#options.pairing.authenticateToken(token, { allowGrace })
         : undefined;
       if (!device) {
         writeError(
@@ -1474,7 +1484,9 @@ export class CompanionGateway {
       pathname,
     );
     if (revokeMatch) {
-      const device = this.#authenticateCompanion(req, res);
+      const device = this.#authenticateCompanion(req, res, {
+        allowGrace: false,
+      });
       if (!device) return;
       if (method !== "POST") {
         writeError(res, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");

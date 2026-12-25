@@ -24,7 +24,11 @@ import {
   resolveUpstreamHeaderTimeoutMs,
   type UpstreamHeaderTimeoutRule,
 } from "./gateway.js";
-import { PairingManager, ensureHostId } from "./pairing.js";
+import {
+  PairingManager,
+  TOKEN_ROTATION_GRACE_MS,
+  ensureHostId,
+} from "./pairing.js";
 import { computeSpkiFingerprint, ensureTlsMaterial } from "./tls.js";
 
 vi.mock("@linger/local-installation/home", async (importOriginal) => ({
@@ -165,10 +169,13 @@ describe("CompanionGateway end-to-end", () => {
         readonly path: string;
         readonly name?: string;
       }[];
+      readonly dir?: string;
+      readonly now?: () => number;
+      readonly rotationGraceMs?: number;
     } = {},
   ) {
     const useTls = options.tls ?? true;
-    const dir = path.join(tempDirectory(), "companion");
+    const dir = options.dir ?? path.join(tempDirectory(), "companion");
     const hostId = ensureHostId(dir);
     const tlsMaterial = useTls ? ensureTlsMaterial(dir) : undefined;
 
@@ -207,6 +214,10 @@ describe("CompanionGateway end-to-end", () => {
       }),
       onDeviceRevoked: (id) => gatewayRef.current?.revokeDeviceConnections(id),
       log: silentLog,
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.rotationGraceMs !== undefined
+        ? { rotationGraceMs: options.rotationGraceMs }
+        : {}),
     });
 
     const gateway = new CompanionGateway({
@@ -274,6 +285,7 @@ describe("CompanionGateway end-to-end", () => {
     cleanups.push(() => gateway.stop());
 
     return {
+      dir,
       gateway,
       pairing,
       port,
@@ -498,7 +510,8 @@ describe("CompanionGateway end-to-end", () => {
     });
 
     // Fresh harness for status, rotate, unpair.
-    const h2 = await createHarness({ tls: false });
+    let clock = 1_700_000_000_000;
+    const h2 = await createHarness({ tls: false, now: () => clock });
     const paired = await pairOne(h2);
 
     const status = await requestRaw({
@@ -535,14 +548,43 @@ describe("CompanionGateway end-to-end", () => {
     const { token: newToken } = JSON.parse(rotated.body) as { token: string };
     expect(newToken).not.toBe(paired.token);
 
-    // Old token no longer works.
-    const oldStatus = await requestRaw({
+    // During the bounded grace window, in-flight read requests with the old
+    // token succeed while lifecycle mutations require the new active token.
+    const oldStatusDuringGrace = await requestRaw({
       tls: false,
       port: h2.port,
       path: "/companion/v1/status",
       headers: { authorization: `Bearer ${paired.token}` },
     });
-    expect(oldStatus.status).toBe(401);
+    expect(oldStatusDuringGrace.status).toBe(200);
+
+    const oldRotateDuringGrace = await requestRaw({
+      tls: false,
+      port: h2.port,
+      method: "POST",
+      path: "/companion/v1/token/rotate",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(oldRotateDuringGrace.status).toBe(401);
+
+    const oldUnpairDuringGrace = await requestRaw({
+      tls: false,
+      port: h2.port,
+      method: "POST",
+      path: "/companion/v1/unpair",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(oldUnpairDuringGrace.status).toBe(401);
+
+    // After the grace TTL expires, the old token is rejected with 401.
+    clock += TOKEN_ROTATION_GRACE_MS;
+    const oldStatusAfterGrace = await requestRaw({
+      tls: false,
+      port: h2.port,
+      path: "/companion/v1/status",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(oldStatusAfterGrace.status).toBe(401);
 
     // Unpair revokes the device cleanly.
     const unpair = await requestRaw({
@@ -2513,5 +2555,365 @@ describe("CompanionGateway end-to-end", () => {
     } finally {
       for (const timer of timers) clearTimeout(timer);
     }
+  });
+
+  it("prevents spurious 401s on concurrent in-flight SSE and HTTP requests across 40 token rotations", async () => {
+    const sseResponses = new Set<ServerResponse>();
+    const openSse = (port: number, token: string) =>
+      new Promise<{
+        readonly status: number;
+        readonly firstChunk: string;
+        readonly close: () => void;
+      }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            method: "GET",
+            path: "/v0/events",
+            headers: {
+              accept: "text/event-stream",
+              authorization: `Bearer ${token}`,
+            },
+            agent: false,
+          },
+          (res) => {
+            const status = res.statusCode ?? 0;
+            if (status !== 200) {
+              const chunks: Buffer[] = [];
+              res.on("data", (c: Buffer) => chunks.push(c));
+              res.on("end", () =>
+                resolve({
+                  status,
+                  firstChunk: Buffer.concat(chunks).toString("utf8"),
+                  close: () => req.destroy(),
+                }),
+              );
+              return;
+            }
+            res.once("data", (chunk: Buffer) => {
+              resolve({
+                status,
+                firstChunk: chunk.toString("utf8"),
+                close: () => {
+                  res.destroy();
+                  req.destroy();
+                },
+              });
+            });
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        if (req.url === "/v0/events") {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+          });
+          res.write("event: ready\ndata: {}\n\n");
+          sseResponses.add(res);
+          res.on("close", () => sseResponses.delete(res));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, path: req.url }));
+      },
+    });
+    cleanups.push(async () => {
+      for (const r of sseResponses) r.end();
+      sseResponses.clear();
+    });
+
+    const paired = await pairOne(h);
+    let currentToken = paired.token;
+
+    // An already-open SSE stream must stay alive across token rotation.
+    const persistentSse = await openSse(h.port, currentToken);
+    expect(persistentSse.status).toBe(200);
+    expect(persistentSse.firstChunk).toContain("event: ready");
+
+    const iterations = 40;
+    let spurious401Count = 0;
+
+    try {
+      for (let i = 0; i < iterations; i += 1) {
+        const oldToken = currentToken;
+        const [rotRes, sseRes, meRes, statusRes] = await Promise.all([
+          requestRaw({
+            tls: false,
+            port: h.port,
+            method: "POST",
+            path: "/companion/v1/token/rotate",
+            headers: { authorization: `Bearer ${oldToken}` },
+          }),
+          openSse(h.port, oldToken),
+          requestRaw({
+            tls: false,
+            port: h.port,
+            path: "/v0/me",
+            headers: { authorization: `Bearer ${oldToken}` },
+          }),
+          requestRaw({
+            tls: false,
+            port: h.port,
+            path: "/companion/v1/status",
+            headers: { authorization: `Bearer ${oldToken}` },
+          }),
+        ]);
+        sseRes.close();
+
+        expect(rotRes.status).toBe(200);
+        const { token: nextToken } = JSON.parse(rotRes.body) as {
+          token: string;
+        };
+        currentToken = nextToken;
+
+        if (
+          sseRes.status === 401 ||
+          meRes.status === 401 ||
+          statusRes.status === 401
+        ) {
+          spurious401Count += 1;
+        }
+        expect(sseRes.status).toBe(200);
+        expect(meRes.status).toBe(200);
+        expect(statusRes.status).toBe(200);
+
+        // Smooth transition: new token works immediately, and an out-of-order
+        // racing old-token request arriving right after still succeeds inside grace.
+        const newTokenRes = await requestRaw({
+          tls: false,
+          port: h.port,
+          path: "/v0/me",
+          headers: { authorization: `Bearer ${nextToken}` },
+        });
+        expect(newTokenRes.status).toBe(200);
+
+        const lateOldTokenSse = await openSse(h.port, oldToken);
+        lateOldTokenSse.close();
+        expect(lateOldTokenSse.status).toBe(200);
+      }
+
+      expect(spurious401Count).toBe(0);
+      await vi.waitFor(() => {
+        expect(h.gateway.activeConnectionsForDevice(paired.device_id).sse).toBe(
+          1,
+        );
+      });
+    } finally {
+      persistentSse.close();
+    }
+  });
+
+  it("enforces fail-closed 401 security controls for rotation grace across HTTP, SSE, unpair, revoke, expiry, second rotate, and restart", async () => {
+    const sseResponses = new Set<ServerResponse>();
+    const teamhubHandler = (req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/v0/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        });
+        res.write("event: ready\ndata: {}\n\n");
+        sseResponses.add(res);
+        res.on("close", () => sseResponses.delete(res));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    };
+    const sseStatus = (port: number, token: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            method: "GET",
+            path: "/v0/events",
+            headers: {
+              accept: "text/event-stream",
+              authorization: `Bearer ${token}`,
+            },
+            agent: false,
+          },
+          (res) => {
+            const code = res.statusCode ?? 0;
+            res.destroy();
+            req.destroy();
+            resolve(code);
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    cleanups.push(async () => {
+      for (const r of sseResponses) r.end();
+      sseResponses.clear();
+    });
+
+    let clock = 1_700_000_000_000;
+    const h = await createHarness({
+      tls: false,
+      now: () => clock,
+      teamhubHandler,
+    });
+
+    const devA = await pairOne(h);
+    const devB = await pairOne(h);
+
+    // Rotate A: T1 -> T2.
+    const rot1 = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/token/rotate",
+      headers: { authorization: `Bearer ${devA.token}` },
+    });
+    expect(rot1.status).toBe(200);
+    const tokenA1 = devA.token;
+    const tokenA2 = (JSON.parse(rot1.body) as { token: string }).token;
+
+    // Negative control 1: grace token cannot perform lifecycle mutations (rotate, unpair, revoke).
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          method: "POST",
+          path: "/companion/v1/token/rotate",
+          headers: { authorization: `Bearer ${tokenA1}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          method: "POST",
+          path: "/companion/v1/unpair",
+          headers: { authorization: `Bearer ${tokenA1}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          method: "POST",
+          path: `/companion/v1/devices/${devB.device_id}/revoke`,
+          headers: { authorization: `Bearer ${tokenA1}` },
+        })
+      ).status,
+    ).toBe(401);
+
+    // Negative control 2: second rotation (T2 -> T3) immediately invalidates T-2 (tokenA1) on both HTTP and SSE.
+    const rot2 = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/token/rotate",
+      headers: { authorization: `Bearer ${tokenA2}` },
+    });
+    expect(rot2.status).toBe(200);
+    const tokenA3 = (JSON.parse(rot2.body) as { token: string }).token;
+
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          path: "/v0/me",
+          headers: { authorization: `Bearer ${tokenA1}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(await sseStatus(h.port, tokenA1)).toBe(401);
+    expect(await sseStatus(h.port, tokenA2)).toBe(200);
+    expect(await sseStatus(h.port, tokenA3)).toBe(200);
+
+    // Negative control 3: unknown token always returns 401 during active grace.
+    expect(
+      await sseStatus(h.port, "lmc_completely_unknown_token_1234567890"),
+    ).toBe(401);
+
+    // Negative control 4: expired grace window yields 401 for T2 while T3 stays valid.
+    clock += TOKEN_ROTATION_GRACE_MS;
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          path: "/v0/me",
+          headers: { authorization: `Bearer ${tokenA2}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(await sseStatus(h.port, tokenA2)).toBe(401);
+    expect(await sseStatus(h.port, tokenA3)).toBe(200);
+
+    // Negative control 5: unpair/revoke immediately yields 401 for BOTH current AND grace tokens.
+    const rot3 = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/token/rotate",
+      headers: { authorization: `Bearer ${tokenA3}` },
+    });
+    const tokenA4 = (JSON.parse(rot3.body) as { token: string }).token;
+    // Both T3 (grace) and T4 (active) work right before unpair.
+    expect(await sseStatus(h.port, tokenA3)).toBe(200);
+    expect(await sseStatus(h.port, tokenA4)).toBe(200);
+
+    const unpairRes = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/unpair",
+      headers: { authorization: `Bearer ${tokenA4}` },
+    });
+    expect(unpairRes.status).toBe(200);
+    expect(await sseStatus(h.port, tokenA4)).toBe(401);
+    expect(await sseStatus(h.port, tokenA3)).toBe(401);
+    expect(
+      (
+        await requestRaw({
+          tls: false,
+          port: h.port,
+          path: "/companion/v1/status",
+          headers: { authorization: `Bearer ${tokenA3}` },
+        })
+      ).status,
+    ).toBe(401);
+
+    // Device B remains isolated and unaffected by A's unpair; rotate B then restart gateway.
+    const rotB = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/token/rotate",
+      headers: { authorization: `Bearer ${devB.token}` },
+    });
+    expect(rotB.status).toBe(200);
+    const tokenB2 = (JSON.parse(rotB.body) as { token: string }).token;
+
+    // Negative control 6: restarting/reloading from the same companion directory
+    // never revives revoked device A tokens OR device B's previous grace token.
+    const restarted = await createHarness({
+      tls: false,
+      dir: h.dir,
+      now: () => clock,
+      teamhubHandler,
+    });
+    expect(await sseStatus(restarted.port, tokenA3)).toBe(401);
+    expect(await sseStatus(restarted.port, tokenA4)).toBe(401);
+    expect(await sseStatus(restarted.port, devB.token)).toBe(401);
+    expect(await sseStatus(restarted.port, tokenB2)).toBe(200);
   });
 });

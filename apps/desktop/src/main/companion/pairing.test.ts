@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { silentLog, tempDirectory } from "../test-support.js";
 import {
   PairingManager,
+  TOKEN_ROTATION_GRACE_MS,
   buildPairingUri,
   constantTimeEqual,
   ensureHostId,
@@ -18,6 +19,7 @@ function createManager(
   options: {
     dir?: string;
     now?: () => number;
+    rotationGraceMs?: number;
     sessionMode?: "dedicated" | "delegated";
     mintSession?: () => Promise<MintedDeviceSession | undefined>;
     logoutDedicatedSession?: (cookie: string) => Promise<void>;
@@ -43,6 +45,9 @@ function createManager(
     onDeviceRevoked: options.onDeviceRevoked,
     log: silentLog,
     now: options.now,
+    ...(options.rotationGraceMs !== undefined
+      ? { rotationGraceMs: options.rotationGraceMs }
+      : {}),
   });
   return { dir, hostId, manager };
 }
@@ -202,13 +207,15 @@ describe("PairingManager", () => {
     });
   });
 
-  it("rotates tokens, updates sessions, and revokes devices with dedicated logout cleanup", async () => {
+  it("rotates tokens with a bounded grace window, updates sessions, and revokes devices with dedicated logout cleanup", async () => {
+    let clock = 1_700_000_000_000;
     const logoutDedicatedSession = vi.fn(async () => {});
     const onDeviceRevoked = vi.fn();
     const { manager } = createManager({
       sessionMode: "dedicated",
       logoutDedicatedSession,
       onDeviceRevoked,
+      now: () => clock,
     });
 
     const w = manager.openPairingWindow();
@@ -219,9 +226,26 @@ describe("PairingManager", () => {
     });
     if (!paired.ok) throw new Error("expected pair success");
 
-    // Rotate invalidates old token and validates new token.
+    // Rotate activates the new token immediately while keeping the previous
+    // token valid only for normal in-flight requests within the bounded grace window.
     const rotated = manager.rotateToken(paired.payload.device_id);
     expect(rotated?.token.startsWith("lmc_")).toBe(true);
+    expect(manager.authenticateToken(rotated!.token)?.device_id).toBe(
+      paired.payload.device_id,
+    );
+    expect(
+      manager.authenticateToken(rotated!.token, { allowGrace: false })
+        ?.device_id,
+    ).toBe(paired.payload.device_id);
+    expect(manager.authenticateToken(paired.payload.token)?.device_id).toBe(
+      paired.payload.device_id,
+    );
+    expect(
+      manager.authenticateToken(paired.payload.token, { allowGrace: false }),
+    ).toBeUndefined();
+
+    // Advancing to the end of the grace TTL rejects the previous token.
+    clock += TOKEN_ROTATION_GRACE_MS;
     expect(manager.authenticateToken(paired.payload.token)).toBeUndefined();
     expect(manager.authenticateToken(rotated!.token)?.device_id).toBe(
       paired.payload.device_id,
@@ -241,6 +265,124 @@ describe("PairingManager", () => {
     expect(manager.authenticateToken(rotated!.token)).toBeUndefined();
     expect(onDeviceRevoked).toHaveBeenCalledWith(paired.payload.device_id);
     expect(logoutDedicatedSession).toHaveBeenCalledWith("refreshed_cookie_99");
+  });
+
+  it("enforces fail-closed rotation grace bounds on second rotate, revocation, cross-device isolation, and disk reload", async () => {
+    let clock = 1_700_000_000_000;
+    const { dir, manager } = createManager({ now: () => clock });
+
+    const w1 = manager.openPairingWindow();
+    const deviceA = await manager.pair({
+      pin: w1.pin,
+      device_name: "Phone A",
+      platform: "ios",
+    });
+    if (!deviceA.ok) throw new Error("expected pair A success");
+
+    const w2 = manager.openPairingWindow();
+    const deviceB = await manager.pair({
+      pin: w2.pin,
+      device_name: "Phone B",
+      platform: "android",
+    });
+    if (!deviceB.ok) throw new Error("expected pair B success");
+
+    const tokenA1 = deviceA.payload.token;
+    const tokenB1 = deviceB.payload.token;
+
+    // First rotation on A: T1 enters bounded grace; T2 is active.
+    const rotA2 = manager.rotateToken(deviceA.payload.device_id)!;
+    const tokenA2 = rotA2.token;
+
+    // Using T2 does not prematurely drop T1 before TTL, protecting out-of-order
+    // in-flight requests arriving behind a warm keep-alive request.
+    expect(manager.authenticateToken(tokenA2)?.device_id).toBe(
+      deviceA.payload.device_id,
+    );
+    expect(manager.authenticateToken(tokenA1)?.device_id).toBe(
+      deviceA.payload.device_id,
+    );
+    expect(
+      manager.authenticateToken(tokenA1, { allowGrace: false }),
+    ).toBeUndefined();
+
+    // Unknown tokens remain rejected during active grace.
+    expect(
+      manager.authenticateToken("lmc_unknown_token_value_1234567890"),
+    ).toBeUndefined();
+
+    // Touching the device and flushing during grace never writes the old hash back to disk.
+    manager.touchDevice(deviceA.payload.device_id);
+    manager.flush();
+
+    // Reloading from disk never resurrects the in-memory grace token.
+    const reloadedBeforeSecondRotate = createManager({
+      dir,
+      now: () => clock,
+    }).manager;
+    expect(
+      reloadedBeforeSecondRotate.authenticateToken(tokenA1),
+    ).toBeUndefined();
+    expect(
+      reloadedBeforeSecondRotate.authenticateToken(tokenA2)?.device_id,
+    ).toBe(deviceA.payload.device_id);
+
+    // Second rotation immediately invalidates T-2 (tokenA1) while granting grace only to T-1 (tokenA2).
+    clock += 1_000;
+    const rotA3 = manager.rotateToken(deviceA.payload.device_id)!;
+    const tokenA3 = rotA3.token;
+    expect(manager.authenticateToken(tokenA1)).toBeUndefined();
+    expect(manager.authenticateToken(tokenA2)?.device_id).toBe(
+      deviceA.payload.device_id,
+    );
+    expect(manager.authenticateToken(tokenA3)?.device_id).toBe(
+      deviceA.payload.device_id,
+    );
+
+    // Grace token is strictly scoped to device A and unaffected by revoking device B.
+    const rotB2 = manager.rotateToken(deviceB.payload.device_id)!;
+    expect(manager.revokeDevice(deviceB.payload.device_id)).toBe(true);
+    expect(manager.authenticateToken(tokenB1)).toBeUndefined();
+    expect(manager.authenticateToken(rotB2.token)).toBeUndefined();
+    expect(manager.authenticateToken(tokenA2)?.device_id).toBe(
+      deviceA.payload.device_id,
+    );
+    expect(manager.authenticateToken(tokenA3)?.device_id).toBe(
+      deviceA.payload.device_id,
+    );
+
+    // Revoking device A immediately invalidates BOTH active token (T3) and grace token (T2).
+    expect(manager.revokeDevice(deviceA.payload.device_id)).toBe(true);
+    expect(manager.authenticateToken(tokenA3)).toBeUndefined();
+    expect(manager.authenticateToken(tokenA2)).toBeUndefined();
+
+    // Restart/reload after revocation never resurrects any token.
+    const reloadedAfterRevoke = createManager({
+      dir,
+      now: () => clock,
+    }).manager;
+    expect(reloadedAfterRevoke.authenticateToken(tokenA1)).toBeUndefined();
+    expect(reloadedAfterRevoke.authenticateToken(tokenA2)).toBeUndefined();
+    expect(reloadedAfterRevoke.authenticateToken(tokenA3)).toBeUndefined();
+    expect(reloadedAfterRevoke.authenticateToken(tokenB1)).toBeUndefined();
+    expect(reloadedAfterRevoke.authenticateToken(rotB2.token)).toBeUndefined();
+  });
+
+  it("disables previous-token grace when rotationGraceMs is 0", async () => {
+    const { manager } = createManager({ rotationGraceMs: 0 });
+    const w = manager.openPairingWindow();
+    const paired = await manager.pair({
+      pin: w.pin,
+      device_name: "Zero Grace Phone",
+      platform: "ios",
+    });
+    if (!paired.ok) throw new Error("expected pair success");
+
+    const rotated = manager.rotateToken(paired.payload.device_id)!;
+    expect(manager.authenticateToken(paired.payload.token)).toBeUndefined();
+    expect(manager.authenticateToken(rotated.token)?.device_id).toBe(
+      paired.payload.device_id,
+    );
   });
 
   it("does not log out desktop session when revoking a delegated device", async () => {
