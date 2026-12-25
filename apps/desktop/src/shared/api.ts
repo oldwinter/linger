@@ -590,9 +590,14 @@ export interface PreviewBounds {
   readonly height: number;
 }
 
+export type LocalImagePreview =
+  | { readonly ok: true; readonly dataUrl: string }
+  | { readonly ok: false };
+
 // Reported after each navigation of a view. The page learns the address,
 // which may carry a site's tokens, but never the view's content.
 export interface PreviewViewState {
+  readonly zoomFactor?: number;
   readonly url: string;
   readonly canGoBack: boolean;
   readonly canGoForward: boolean;
@@ -914,6 +919,8 @@ export interface LingerDesktopApi {
     prepare(): Promise<string>;
     onReturn(callback: (connectedAccountId?: string) => void): () => void;
   };
+  previewLocalImage(rawPath: string): Promise<LocalImagePreview>;
+  previewSetZoom(id: string, factor: number): Promise<void>;
   readonly preview: {
     // The link preview panel's frame, named PREVIEW_FRAME_PREFIX + an id,
     // refused to be framed; url is the page that refused. Web builds without
@@ -1472,6 +1479,8 @@ export const IPC = {
   connectorOAuthPrepare: "connector-oauth.prepare",
   connectorOAuthReturn: "connector-oauth.return",
   previewFrameRefused: "preview.frame-refused",
+  previewLocalImage: "preview.local-image",
+  previewSetZoom: "preview.set-zoom",
   previewOpen: "preview.open",
   previewPlace: "preview.place",
   previewHide: "preview.hide",

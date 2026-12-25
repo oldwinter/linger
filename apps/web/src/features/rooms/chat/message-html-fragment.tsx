@@ -1,3 +1,4 @@
+import { PreviewZoom } from "../files/preview-zoom-lingerx";
 import {
   Copy01Icon,
   Download04Icon,
@@ -214,37 +215,35 @@ export function HtmlFragmentFrame({
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
+  // Keep a shrink-to-fit message column and the frame's sizing container
+  // in sync. A percentage alone would fall back to the iframe's default width.
+  const width = fullWidth
+    ? "100%"
+    : contentWidth
+      ? `min(${contentWidth + 2}px, var(--chat-card-width))`
+      : "var(--chat-card-width)";
   return (
     <div
-      // An explicit width for rich content: the
-      // Message column shrinks to fit, so a percentage alone would leave the
-      // frame at an iframe's default 300px. A fragment that caps its own
-      // width narrower gets a frame that hugs it (plus the 1px border on
-      // each side).
       className={cn("group relative my-2 max-w-full", className)}
       ref={hostRef}
-      style={{
-        width: fullWidth
-          ? "100%"
-          : contentWidth
-            ? `min(${contentWidth + 2}px, var(--chat-card-width))`
-            : "var(--chat-card-width)",
-      }}
+      style={{ width }}
     >
       {nearViewport ? (
-        <iframe
-          className="block card-surface card-wide"
-          data-html-fragment=""
-          name={outerFrameName}
-          onLoad={syncTheme}
-          ref={frameRef}
-          sandbox="allow-scripts"
-          srcDoc={cagedSource}
-          // The reported height is the content's; the 1px border on each side
-          // comes on top, so the fragment shows in full without a scrollbar.
-          style={{ height: height + 2 }}
-          title={title}
-        />
+        <PreviewZoom fragmentHeight={height + 2} fragmentWidth={width}>
+          <iframe
+            className="block w-full border-0"
+            data-html-fragment=""
+            name={outerFrameName}
+            onLoad={syncTheme}
+            ref={frameRef}
+            sandbox="allow-scripts"
+            srcDoc={cagedSource}
+            // The reported height is the content's; the 1px border on each side
+            // comes on top, so the fragment shows in full without a scrollbar.
+            style={{ height: height + 2 }}
+            title={title}
+          />
+        </PreviewZoom>
       ) : (
         <div
           aria-label={title}

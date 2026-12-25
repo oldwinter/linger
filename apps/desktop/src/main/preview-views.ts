@@ -1,6 +1,8 @@
 import {
   WebContentsView,
+  app,
   ipcMain,
+  nativeImage,
   session,
   type BaseWindow,
   type BrowserWindow,
@@ -14,6 +16,10 @@ import {
   type PreviewCommand,
   type PreviewViewState,
 } from "../shared/api.js";
+import {
+  LocalImageQueue,
+  previewLocalImage,
+} from "./local-image-preview-lingerx.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
 import { checkDesktopSessionUrl } from "./airgap-guard.js";
 
@@ -40,6 +46,7 @@ export interface PreviewViewsHost {
   // The view holding the Linger page.
   content(): WebContentsView | undefined;
   serverUrl(): string | undefined;
+  workspaceRoots?(): readonly string[];
   warn(event: string, fields: Record<string, unknown>): void;
 }
 
@@ -65,6 +72,107 @@ export function previewUrl(value: unknown): string | undefined {
     return url.href;
   } catch {
     return undefined;
+  }
+}
+
+let decoderSession: Session | undefined;
+let decoderBusy = false;
+
+function ensureDecoderSession(): Session {
+  if (decoderSession) return decoderSession;
+  const target = session.fromPartition("glance-decoder");
+  target.setPermissionRequestHandler((_contents, _permission, done) =>
+    done(false),
+  );
+  target.setPermissionCheckHandler(() => false);
+  target.setDevicePermissionHandler(() => false);
+  target.setDisplayMediaRequestHandler((_request, done) => done({}));
+  target.webRequest.onBeforeRequest(({ url }, done) => {
+    done({ cancel: !url.startsWith("data:") });
+  });
+  decoderSession = target;
+  return target;
+}
+
+// Page scripts are disabled. Only this fixed isolated-world operation receives
+// the verified GIF/WebP bytes. NativeImage handles PNG and JPEG directly.
+async function decodePreviewImage(
+  signal: AbortSignal,
+  data: Buffer,
+  type: "png" | "jpeg" | "webp" | "gif",
+  maxEdge: number,
+) {
+  signal.throwIfAborted();
+  if (type === "png" || type === "jpeg")
+    return nativeImage.createFromBuffer(data);
+  // Electron close() is asynchronous. Never overlap a previous view that's
+  // still tearing down, even if its owner was unregistered and replaced.
+  if (decoderBusy) throw new Error("Decoder closing");
+  const { webContents } = new WebContentsView({
+    webPreferences: {
+      session: ensureDecoderSession(),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      javascript: false,
+      webviewTag: false,
+    },
+  });
+  decoderBusy = true;
+  const closed = new Promise<void>((resolve) => {
+    webContents.once("destroyed", () => {
+      decoderBusy = false;
+      resolve();
+    });
+  });
+  const prevent = (event: Electron.Event) => event.preventDefault();
+  let cancel!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    cancel = () => reject(new Error("Decoder stopped"));
+  });
+  const deadline = setTimeout(cancel, 5000);
+  signal.addEventListener("abort", cancel, { once: true });
+  webContents.on("will-navigate", prevent);
+  webContents.once("destroyed", cancel);
+  webContents.once("render-process-gone", cancel);
+  try {
+    webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    const document =
+      "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; form-action 'none'\">";
+    await Promise.race([
+      webContents.loadURL("data:text/html," + encodeURIComponent(document)),
+      stopped,
+    ]);
+    signal.throwIfAborted();
+    const code = `(async () => {
+      const image = await createImageBitmap(new Blob([Uint8Array.fromBase64("${data.toString("base64")}")],{type:"image/${type}"}));
+      try {
+        const canvas = document.createElement("canvas");
+        const ratio = Math.min(1, ${maxEdge} / Math.max(image.width, image.height));
+        canvas.width = Math.max(1, Math.round(image.width * ratio));
+        canvas.height = Math.max(1, Math.round(image.height * ratio));
+        canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL();
+      } finally {
+        image.close();
+      }
+    })()`;
+    const png: string = await Promise.race([
+      webContents.executeJavaScriptInIsolatedWorld(1001, [{ code }]),
+      stopped,
+    ]);
+    return nativeImage.createFromDataURL(png);
+  } finally {
+    try {
+      webContents.removeListener("destroyed", cancel);
+      if (!webContents.isDestroyed()) webContents.close();
+      await Promise.race([closed, stopped]);
+    } finally {
+      clearTimeout(deadline);
+      signal.removeEventListener("abort", cancel);
+      webContents.removeListener("will-navigate", prevent);
+      webContents.removeListener("render-process-gone", cancel);
+    }
   }
 }
 
@@ -157,6 +265,7 @@ function ensurePreviewSession(): Session {
 function previewWebPreferences(): Electron.WebPreferences {
   return {
     session: ensurePreviewSession(),
+    zoomMode: "isolated",
     sandbox: true,
     contextIsolation: true,
     nodeIntegration: false,
@@ -241,6 +350,7 @@ export function getActivePreviewWebContents(
  */
 export class PreviewViews {
   readonly #host: PreviewViewsHost;
+  readonly #images = new LocalImageQueue();
   readonly #previews = new Map<string, Preview>();
   readonly #watchedWindows = new WeakSet<BaseWindow>();
 
@@ -261,6 +371,24 @@ export class PreviewViews {
         return run(valid, ...args);
       });
     };
+    ipcMain.handle(IPC.previewLocalImage, (event, rawPath: unknown) => {
+      if (!this.#fromPage(event)) return { ok: false };
+      if (typeof rawPath !== "string" || rawPath.length > 4096)
+        return { ok: false };
+      return this.#images.request(async (signal) => {
+        app.once("before-quit", this.#images.cancel);
+        try {
+          return await previewLocalImage(
+            rawPath,
+            this.#host.workspaceRoots?.() ?? [],
+            (data, type, edge) => decodePreviewImage(signal, data, type, edge),
+          );
+        } finally {
+          app.removeListener("before-quit", this.#images.cancel);
+        }
+      });
+    });
+    handle(IPC.previewSetZoom, (id, factor) => this.#setZoom(id, factor));
     handle(IPC.previewOpen, (id, url) => this.#open(id, url));
     handle(IPC.previewPlace, (id, bounds) => this.#place(id, bounds));
     handle(IPC.previewHide, (id) => this.#hide(id));
@@ -268,6 +396,8 @@ export class PreviewViews {
     handle(IPC.previewClose, (id) => this.#close(id));
     return () => {
       for (const channel of [
+        IPC.previewLocalImage,
+        IPC.previewSetZoom,
         IPC.previewOpen,
         IPC.previewPlace,
         IPC.previewHide,
@@ -282,6 +412,7 @@ export class PreviewViews {
 
   /** The page that owns the views navigated away or its window closed. */
   closeAll(): void {
+    this.#images.cancel();
     for (const id of [...this.#previews.keys()]) this.#close(id);
   }
 
@@ -382,6 +513,15 @@ export class PreviewViews {
     view.setVisible(false);
   }
 
+  #setZoom(id: string, factor: unknown): void {
+    if (typeof factor !== "number" || !Number.isFinite(factor))
+      throw new Error("Invalid zoom factor");
+    const contents = this.#previews.get(id)?.view.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    contents.setZoomFactor(Math.min(3, Math.max(0.5, factor)));
+    this.#report(id, contents);
+  }
+
   #command(id: string, value: unknown): void {
     const contents = this.#previews.get(id)?.view.webContents;
     if (
@@ -431,6 +571,29 @@ export class PreviewViews {
   #guard(id: string, preview: Preview): void {
     const contents = preview.view.webContents;
     preview.cleanup.push(keepToWeb(contents));
+    void contents.setVisualZoomLevelLimits?.(1, 3).catch(() => {
+      this.#host.warn("preview.visual_zoom_unavailable", {});
+    });
+    const onInput = (event: Electron.Event, input: Electron.Input) => {
+      if (
+        input.type !== "keyDown" ||
+        !(input.control || input.meta) ||
+        input.alt
+      )
+        return;
+      const delta =
+        input.key === "-" ? -1 : input.key === "+" || input.key === "=" ? 1 : 0;
+      if (!delta && input.key !== "0") return;
+      event.preventDefault();
+      this.#setZoom(
+        id,
+        delta ? Math.round(contents.getZoomFactor() * 10 + delta) / 10 : 1,
+      );
+    };
+    contents.on("before-input-event", onInput);
+    preview.cleanup.push(() =>
+      contents.removeListener("before-input-event", onInput),
+    );
     contents.setWindowOpenHandler((details) => {
       if (this.#previews.get(id) !== preview) return { action: "deny" };
       const url = previewUrl(details.url);
@@ -539,6 +702,7 @@ export class PreviewViews {
       return;
     const state: PreviewViewState = {
       url: contents.getURL(),
+      zoomFactor: contents.getZoomFactor(),
       canGoBack: contents.navigationHistory.canGoBack(),
       canGoForward: contents.navigationHistory.canGoForward(),
     };

@@ -1,3 +1,4 @@
+import { usePinnedGlance } from "./glance-preview-lingerx";
 import { useRoomRenderTiming } from "./room-render-timing";
 /* oxlint-disable react-doctor/no-giant-component -- Navigation owns Room grouping, activity state, and the create-Agent flow so these controls share one sidebar lifecycle. */
 import {
@@ -2251,6 +2252,9 @@ export function RoomSecondaryNavigation({
                       <div className="space-y-0.5" key={room.id}>
                         <NavRow
                           {...rowDragProps}
+                          pinnedTenantId={
+                            room.pinned_at ? tenant.id : undefined
+                          }
                           actions={
                             <>
                               {canCreateForGroup ? (
@@ -2596,6 +2600,7 @@ export function RoomSecondaryNavigation({
                     <div className="space-y-0.5" key={room.id}>
                       <NavRow
                         {...rowDragProps}
+                        pinnedTenantId={room.pinned_at ? tenant.id : undefined}
                         actions={
                           <>
                             {canCreateForAgent ? (
@@ -3342,6 +3347,7 @@ function NavRow({
   onDragStart,
   onDrop,
   parentActive = false,
+  pinnedTenantId,
   roomId,
   showGripAlways = false,
 }: {
@@ -3359,11 +3365,17 @@ function NavRow({
   onDragStart?: (event: DragEvent<HTMLDivElement>) => void;
   onDrop?: (event: DragEvent<HTMLDivElement>) => void;
   parentActive?: boolean;
+  pinnedTenantId?: string;
   roomId?: string;
   showGripAlways?: boolean;
 }) {
+  const glance = usePinnedGlance(
+    menuOpen || dragging ? undefined : pinnedTenantId,
+    roomId,
+  );
   return (
     <div
+      {...glance.events}
       className={cn(
         "room-nav-item @container/room-item group group/room relative flex flex-wrap items-center rounded-lg",
         active
@@ -3386,6 +3398,7 @@ function NavRow({
       onDragStart={onDragStart}
       onDrop={onDrop}
     >
+      {glance.card}
       <div
         className={cn(
           // Two touch targets plus a four-digit date, padding and a small gap.

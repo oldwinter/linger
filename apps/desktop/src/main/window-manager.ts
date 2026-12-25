@@ -522,6 +522,8 @@ export class WindowManagerModule implements Module {
   readonly #previews = new PreviewViews({
     window: () => this.#window,
     content: () => this.#content,
+    workspaceRoots: () =>
+      this.#ctx?.config.get().workspaceGrants.map((grant) => grant.path) ?? [],
     serverUrl: () => this.#serverUrl(),
     warn: (event, fields) => this.#ctx?.log.warn(event, fields),
   });

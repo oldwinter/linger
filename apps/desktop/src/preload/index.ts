@@ -218,6 +218,10 @@ const api: LingerDesktopApi = {
       return () => ipcRenderer.off(IPC.connectorOAuthReturn, listener);
     },
   },
+  previewLocalImage: (rawPath) =>
+    ipcRenderer.invoke(IPC.previewLocalImage, rawPath),
+  previewSetZoom: (id, factor) =>
+    ipcRenderer.invoke(IPC.previewSetZoom, id, factor),
   preview: {
     onFrameRefused: (callback) => {
       const listener = (_event: unknown, name: string, url: string): void =>
