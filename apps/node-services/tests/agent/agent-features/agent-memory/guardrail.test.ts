@@ -391,4 +391,75 @@ describe("Agent memory anti-silent-delete guardrail", () => {
     await composedContext.release();
     expect(guard.getBaseline(context.ref.agentId)).toBeUndefined();
   });
+
+  it("populates restoredHeadings for within-section silent deletions and avoids false-positive restores on bullet-marker normalization", () => {
+    const edited = applyMemoryEdits(baseline, [
+      {
+        op: "replace",
+        heading: "Preferences",
+        content: "- Prefer concise diffs.",
+      },
+      {
+        op: "replace",
+        heading: "Releases",
+        content: "- New release note.",
+      },
+    ]);
+    const guarded = reconcileSilentMemoryDeletions(baseline, edited);
+    expect(guarded.restored).toBe(true);
+    expect(guarded.restoredEntries).toEqual([
+      { section: "Preferences", line: "- Never push to origin." },
+      { section: "Releases", line: "- Orchard ships lantern-482." },
+    ]);
+    expect(guarded.restoredHeadings).toEqual(["Preferences", "Releases"]);
+
+    // Switching unordered list marker `* ` <-> `- ` without altering text is
+    // not a silent deletion and must not duplicate lines.
+    const asteriskBaseline = [
+      "# Agent memory",
+      "",
+      "## Preferences",
+      "",
+      "* Prefer concise diffs.",
+      "* Never push to origin.",
+      "",
+    ].join("\n");
+    const normalizedOnly = applyMemoryEdits(asteriskBaseline, [
+      {
+        op: "replace",
+        heading: "Preferences",
+        content: "- Prefer concise diffs.\n- Never push to origin.",
+      },
+    ]);
+    const noFalsePositive = reconcileSilentMemoryDeletions(
+      asteriskBaseline,
+      normalizedOnly,
+    );
+    expect(noFalsePositive.restored).toBe(false);
+    expect(noFalsePositive.restoredEntries).toEqual([]);
+    expect(noFalsePositive.restoredHeadings).toEqual([]);
+
+    // Real semantic drop/alteration on an asterisk bullet is STILL restored 100%.
+    const alteredRule = applyMemoryEdits(asteriskBaseline, [
+      {
+        op: "replace",
+        heading: "Preferences",
+        content: "- Prefer concise diffs.\n- Always push to origin.",
+      },
+    ]);
+    const restoredRealDelete = reconcileSilentMemoryDeletions(
+      asteriskBaseline,
+      alteredRule,
+    );
+    expect(restoredRealDelete.restored).toBe(true);
+    expect(restoredRealDelete.restoredEntries).toEqual([
+      { section: "Preferences", line: "* Never push to origin." },
+    ]);
+    expect(restoredRealDelete.restoredHeadings).toEqual(["Preferences"]);
+    expect(restoredRealDelete.markdown).toContain("* Never push to origin.");
+    // The untouched bullet normalized from `* ` to `- ` is not duplicated.
+    expect(
+      restoredRealDelete.markdown.match(/Prefer concise diffs\./gu),
+    ).toHaveLength(1);
+  });
 });

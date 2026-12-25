@@ -114,6 +114,33 @@ export interface AnnotatedMemoryLine {
   readonly section: string;
   readonly rawLine: string;
   readonly normalizedLine: string;
+  readonly protected: boolean;
+}
+
+/** Options controlling how `annotateMemoryLines` renders `annotatedMarkdown`. */
+export interface AnnotateMemoryLinesOptions {
+  /**
+   * When true, prefixes lines classified as protected permanent rules by
+   * `isProtectedPermanentMemoryLine` with `[PROTECTED]` in `annotatedMarkdown`
+   * without altering `ref`, `hash`, `rawLine`, `normalizedLine`, or `memorySha256`.
+   */
+  readonly markProtected?: boolean;
+}
+
+/** Category of protected-rule violation detected during Dream ops validation. */
+export type ProtectedMemoryOpViolationKind =
+  | "merge_rewrite"
+  | "merge_drop"
+  | "retire"
+  | "demote";
+
+/** Structured audit record for one op targeting a protected permanent rule. */
+export interface ProtectedMemoryOpViolation {
+  readonly opIndex: number;
+  readonly op: "merge" | "retire" | "demote";
+  readonly kind: ProtectedMemoryOpViolationKind;
+  readonly ref: string;
+  readonly message: string;
 }
 
 /** Result of tagging durable MEMORY.md lines for line-hash Ops-Diff mode. */
@@ -164,6 +191,7 @@ export interface ApplyMemoryLineOpsResult {
   }[];
   readonly mergeAndRetireCount: number;
   readonly demoteCount: number;
+  readonly skippedProtectedOps: readonly ProtectedMemoryOpViolation[];
 }
 
 function isDurableLine(line: string, inFence: boolean): boolean {
@@ -262,6 +290,49 @@ export function preservesProtectedRuleSemantics(
     extractProtectedStructuralTokenSet(sourceLine),
     extractProtectedStructuralTokenSet(targetLine),
   );
+}
+
+/**
+ * Verifies the post-condition that every distinct protected permanent rule
+ * (scoped by section, canonical full text, and structural pin token set) from
+ * `beforeMarkdown` remains present in the same section of `afterMarkdown`.
+ */
+export function verifyProtectedRulesPreserved(
+  beforeMarkdown: string,
+  afterMarkdown: string,
+): boolean {
+  const collectProtectedKeys = (markdown: string): Set<string> => {
+    const keys = new Set<string>();
+    let fence: string | undefined;
+    let section = "";
+    for (const line of markdown.split("\n")) {
+      const state = nextFenceState(line, fence);
+      fence = state.fence;
+      if (state.isFenceLine || fence !== undefined) continue;
+      const headingMatch = HEADING.exec(line);
+      if (headingMatch?.[1]) {
+        section = headingMatch[1].trim();
+        continue;
+      }
+      if (!isDurableLine(line, false)) continue;
+      const normalized = normalizeMemoryLine(line);
+      if (!isProtectedPermanentMemoryLine(normalized)) continue;
+      const canonical = canonicalProtectedPermanentLine(normalized);
+      const tokens = [...extractProtectedStructuralTokenSet(normalized)]
+        .sort()
+        .join("\u0001");
+      keys.add(`${section}\u0000${canonical}\u0000${tokens}`);
+    }
+    return keys;
+  };
+
+  const beforeKeys = collectProtectedKeys(beforeMarkdown);
+  if (beforeKeys.size === 0) return true;
+  const afterKeys = collectProtectedKeys(afterMarkdown);
+  for (const key of beforeKeys) {
+    if (!afterKeys.has(key)) return false;
+  }
+  return true;
 }
 
 /** Reports whether a line qualifies for zero-LLM Stage-0 status-line salvage. */
@@ -398,7 +469,10 @@ export function salvageEphemeralStatusLines(
  * Annotates every durable content line in MEMORY.md with a stable `L<n>#<hash>`
  * tag for compact zero-tool Ops-Diff consolidation.
  */
-export function annotateMemoryLines(markdown: string): AnnotatedMemoryDocument {
+export function annotateMemoryLines(
+  markdown: string,
+  options: AnnotateMemoryLinesOptions = {},
+): AnnotatedMemoryDocument {
   const memorySha256 = sha256Hex(markdown);
   if (!markdown) {
     return {
@@ -409,6 +483,7 @@ export function annotateMemoryLines(markdown: string): AnnotatedMemoryDocument {
       memorySha256,
     };
   }
+  const markProtected = options.markProtected === true;
   const rawLines = markdown.split("\n");
   const annotatedOutput: string[] = [];
   const annotatedLines: AnnotatedMemoryLine[] = [];
@@ -438,6 +513,7 @@ export function annotateMemoryLines(markdown: string): AnnotatedMemoryDocument {
     const normalizedLine = normalizeMemoryLine(line);
     const hash = memoryLineShortHash(normalizedLine);
     const ref = `L${lineNumber}#${hash}`;
+    const isProtected = isProtectedPermanentMemoryLine(normalizedLine);
     const entry: AnnotatedMemoryLine = {
       ref,
       lineNumber,
@@ -445,10 +521,15 @@ export function annotateMemoryLines(markdown: string): AnnotatedMemoryDocument {
       section,
       rawLine: line,
       normalizedLine,
+      protected: isProtected,
     };
     annotatedLines.push(entry);
     byRef.set(ref, entry);
-    annotatedOutput.push(`[${ref}] ${line}`);
+    annotatedOutput.push(
+      markProtected && isProtected
+        ? `[${ref}] [PROTECTED] ${line}`
+        : `[${ref}] ${line}`,
+    );
   }
 
   return {
@@ -470,12 +551,13 @@ export function annotateMemoryLines(markdown: string): AnnotatedMemoryDocument {
 export function buildBoundedAnnotatedMemory(
   markdown: string,
   maxJsonBytes: number,
+  options: AnnotateMemoryLinesOptions = {},
 ): {
   readonly text: string;
   readonly truncated: boolean;
   readonly annotated: AnnotatedMemoryDocument;
 } {
-  const annotated = annotateMemoryLines(markdown);
+  const annotated = annotateMemoryLines(markdown, options);
   if (
     !annotated.annotatedMarkdown ||
     maxJsonBytes <= 2 ||
@@ -645,12 +727,23 @@ export function applyMemoryLineOps(
     readonly nowMs?: number;
     readonly maxMergeRetireRatio?: number;
     readonly protectPermanentRules?: boolean;
+    /**
+     * Controls how protected-rule violations are handled when
+     * `protectPermanentRules` is enabled:
+     * - `"throw"` (default): aggregates and throws all protected-rule
+     *   violations in one `InvalidMemoryOutputError`.
+     * - `"skip"`: atomically skips each structurally valid op that violates
+     *   protected-rule preservation, records it in `skippedProtectedOps`, and
+     *   applies all remaining valid ops (structural errors still throw).
+     */
+    readonly onProtectedViolation?: "throw" | "skip";
     /** @deprecated alias for protectPermanentRules */
     readonly protectPermanentOnRetire?: boolean;
   } = {},
 ): ApplyMemoryLineOpsResult {
   const protectPermanent =
     options.protectPermanentRules ?? options.protectPermanentOnRetire ?? false;
+  const onProtectedViolation = options.onProtectedViolation ?? "throw";
   if (ops === undefined || ops === null) {
     return {
       markdown,
@@ -659,6 +752,7 @@ export function applyMemoryLineOps(
       authorizedRemovedSectionLines: [],
       mergeAndRetireCount: 0,
       demoteCount: 0,
+      skippedProtectedOps: [],
     };
   }
   if (!Array.isArray(ops)) {
@@ -672,6 +766,7 @@ export function applyMemoryLineOps(
       authorizedRemovedSectionLines: [],
       mergeAndRetireCount: 0,
       demoteCount: 0,
+      skippedProtectedOps: [],
     };
   }
   const annotated = annotateMemoryLines(markdown);
@@ -707,6 +802,8 @@ export function applyMemoryLineOps(
     readonly section: string;
     readonly line: string;
   }[] = [];
+  const skippedProtectedOps: ProtectedMemoryOpViolation[] = [];
+  const protectedViolationMessages: string[] = [];
 
   let mergeAndRetireCount = 0;
   let demoteCount = 0;
@@ -740,12 +837,12 @@ export function applyMemoryLineOps(
         );
       }
       const keepEntry = resolveLineRef(annotated, record.keep, "merge.keep");
-      claim(keepEntry, "merge.keep");
       if (!Array.isArray(record.drop) || record.drop.length === 0) {
         throw new InvalidMemoryOutputError(
           `ops[${opIndex}]: merge op requires at least one drop line ref distinct from keep: ${keepEntry.ref}`,
         );
       }
+      let cleanedMergedText: string | undefined;
       let resultingKeepLine = keepEntry.normalizedLine;
       if (record.merged_text !== undefined && record.merged_text !== null) {
         if (typeof record.merged_text !== "string") {
@@ -764,27 +861,11 @@ export function applyMemoryLineOps(
             `ops[${opIndex}]: merge.merged_text must be a single non-heading line: ${keepEntry.ref}`,
           );
         }
+        cleanedMergedText = cleaned;
         resultingKeepLine = normalizeMemoryLine(cleaned);
-        if (
-          protectPermanent &&
-          isProtectedPermanentMemoryLine(keepEntry.normalizedLine) &&
-          !preservesProtectedRuleSemantics(
-            keepEntry.normalizedLine,
-            resultingKeepLine,
-          )
-        ) {
-          throw new InvalidMemoryOutputError(
-            `ops[${opIndex}]: Dream cannot rewrite protected permanent rule (${keepEntry.ref}) in merge.merged_text without preserving its protection markers, version pins, and core rule semantics`,
-          );
-        }
-        if (resultingKeepLine !== keepEntry.normalizedLine) {
-          replacements.set(keepEntry.lineNumber, cleaned);
-          authorizedRemovedSectionLines.push({
-            section: keepEntry.section,
-            line: keepEntry.rawLine,
-          });
-        }
       }
+      const dropEntries: AnnotatedMemoryLine[] = [];
+      const seenDropInOp = new Set<number>();
       for (const dropRef of record.drop) {
         const dropEntry = resolveLineRef(annotated, dropRef, "merge.drop");
         if (dropEntry.lineNumber === keepEntry.lineNumber) {
@@ -792,19 +873,80 @@ export function applyMemoryLineOps(
             `ops[${opIndex}]: Invalid merge op: ref ${keepEntry.ref} appears in both keep and drop — remove ${keepEntry.ref} from drop so drop lists only redundant lines to remove`,
           );
         }
+        if (seenDropInOp.has(dropEntry.lineNumber)) {
+          throw new InvalidMemoryOutputError(
+            `Memory line targeted twice (merge.drop): ${dropEntry.ref} — reference each line ref at most once across all ops`,
+          );
+        }
+        seenDropInOp.add(dropEntry.lineNumber);
+        dropEntries.push(dropEntry);
+      }
+
+      const opProtectedViolations: ProtectedMemoryOpViolation[] = [];
+      if (
+        protectPermanent &&
+        cleanedMergedText !== undefined &&
+        keepEntry.protected &&
+        !preservesProtectedRuleSemantics(
+          keepEntry.normalizedLine,
+          resultingKeepLine,
+        )
+      ) {
+        opProtectedViolations.push({
+          opIndex,
+          op: "merge",
+          kind: "merge_rewrite",
+          ref: keepEntry.ref,
+          message: `ops[${opIndex}]: Dream cannot rewrite protected permanent rule (${keepEntry.ref}) in merge.merged_text without preserving its protection markers, version pins, and core rule semantics`,
+        });
+      }
+      for (const dropEntry of dropEntries) {
         if (
           protectPermanent &&
-          isProtectedPermanentMemoryLine(dropEntry.normalizedLine) &&
+          dropEntry.protected &&
           (dropEntry.section !== keepEntry.section ||
             !preservesProtectedRuleSemantics(
               dropEntry.normalizedLine,
               resultingKeepLine,
             ))
         ) {
-          throw new InvalidMemoryOutputError(
-            `ops[${opIndex}]: Dream cannot drop protected permanent rule (${dropEntry.ref}) via merge unless keep is in the same section with exact canonical full-text equality`,
-          );
+          opProtectedViolations.push({
+            opIndex,
+            op: "merge",
+            kind: "merge_drop",
+            ref: dropEntry.ref,
+            message: `ops[${opIndex}]: Dream cannot drop protected permanent rule (${dropEntry.ref}) via merge unless keep is in the same section with exact canonical full-text equality`,
+          });
         }
+      }
+
+      if (opProtectedViolations.length > 0) {
+        claim(keepEntry, "merge.keep");
+        for (const dropEntry of dropEntries) {
+          claim(dropEntry, "merge.drop");
+        }
+        if (onProtectedViolation === "skip") {
+          skippedProtectedOps.push(opProtectedViolations[0]!);
+          continue;
+        }
+        for (const violation of opProtectedViolations) {
+          protectedViolationMessages.push(violation.message);
+        }
+        continue;
+      }
+
+      claim(keepEntry, "merge.keep");
+      if (
+        cleanedMergedText !== undefined &&
+        resultingKeepLine !== keepEntry.normalizedLine
+      ) {
+        replacements.set(keepEntry.lineNumber, cleanedMergedText);
+        authorizedRemovedSectionLines.push({
+          section: keepEntry.section,
+          line: keepEntry.rawLine,
+        });
+      }
+      for (const dropEntry of dropEntries) {
         claim(dropEntry, "merge.drop");
         removals.add(dropEntry.lineNumber);
         mergeAndRetireCount += 1;
@@ -851,13 +993,21 @@ export function applyMemoryLineOps(
         record.target,
         "retire.target",
       );
-      if (
-        protectPermanent &&
-        isProtectedPermanentMemoryLine(targetEntry.normalizedLine)
-      ) {
-        throw new InvalidMemoryOutputError(
-          `ops[${opIndex}]: Dream cannot retire protected permanent rule/constraint (${targetEntry.ref}) — keep permanent toolchain, environment, security, and standing policy lines intact (use op="merge" only to deduplicate equivalent redundant rules, or omit this op)`,
-        );
+      if (protectPermanent && targetEntry.protected) {
+        const violation: ProtectedMemoryOpViolation = {
+          opIndex,
+          op: "retire",
+          kind: "retire",
+          ref: targetEntry.ref,
+          message: `ops[${opIndex}]: Dream cannot retire protected permanent rule/constraint (${targetEntry.ref}) — keep permanent toolchain, environment, security, and standing policy lines intact (use op="merge" only to deduplicate equivalent redundant rules, or omit this op)`,
+        };
+        claim(targetEntry, "retire.target");
+        if (onProtectedViolation === "skip") {
+          skippedProtectedOps.push(violation);
+          continue;
+        }
+        protectedViolationMessages.push(violation.message);
+        continue;
       }
       claim(targetEntry, "retire.target");
       removals.add(targetEntry.lineNumber);
@@ -895,15 +1045,6 @@ export function applyMemoryLineOps(
         record.target,
         "demote.target",
       );
-      if (
-        protectPermanent &&
-        isProtectedPermanentMemoryLine(targetEntry.normalizedLine)
-      ) {
-        throw new InvalidMemoryOutputError(
-          `ops[${opIndex}]: Dream cannot demote protected permanent rule/constraint (${targetEntry.ref}) to a monthly journal — keep permanent toolchain, environment, security, and standing policy lines in MEMORY.md`,
-        );
-      }
-      claim(targetEntry, "demote.target");
       let monthKey = extractMonthKey(targetEntry.normalizedLine, fallbackMonth);
       if (record.month_key !== undefined && record.month_key !== null) {
         if (
@@ -920,6 +1061,23 @@ export function applyMemoryLineOps(
         }
         monthKey = record.month_key.trim();
       }
+      if (protectPermanent && targetEntry.protected) {
+        const violation: ProtectedMemoryOpViolation = {
+          opIndex,
+          op: "demote",
+          kind: "demote",
+          ref: targetEntry.ref,
+          message: `ops[${opIndex}]: Dream cannot demote protected permanent rule/constraint (${targetEntry.ref}) to a monthly journal — keep permanent toolchain, environment, security, and standing policy lines in MEMORY.md`,
+        };
+        claim(targetEntry, "demote.target");
+        if (onProtectedViolation === "skip") {
+          skippedProtectedOps.push(violation);
+          continue;
+        }
+        protectedViolationMessages.push(violation.message);
+        continue;
+      }
+      claim(targetEntry, "demote.target");
       removals.add(targetEntry.lineNumber);
       demoteCount += 1;
       authorizedRemovedSectionLines.push({
@@ -944,6 +1102,12 @@ export function applyMemoryLineOps(
     }
     throw new InvalidMemoryOutputError(
       `ops[${opIndex}]: Unknown memory line op: ${String(op)}`,
+    );
+  }
+
+  if (protectedViolationMessages.length > 0) {
+    throw new InvalidMemoryOutputError(
+      protectedViolationMessages.slice(0, 8).join("; "),
     );
   }
 
@@ -976,6 +1140,7 @@ export function applyMemoryLineOps(
     authorizedRemovedSectionLines,
     mergeAndRetireCount,
     demoteCount,
+    skippedProtectedOps,
   };
 }
 

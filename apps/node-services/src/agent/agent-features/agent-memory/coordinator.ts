@@ -48,6 +48,7 @@ import {
   runStage0Salvage,
   runStage0SalvageWithStats,
   salvageConservativeConsolidate,
+  salvageDreamProtectedOps,
   verifyConsolidateCandidate,
   verifyDreamCandidate,
   withConsolidateMemoryLimit,
@@ -2517,6 +2518,10 @@ export class AgentMemoryCoordinator {
         });
       };
       let output: Record<string, unknown>;
+      let lastCandidate: Record<string, unknown> | undefined;
+      let salvagedDream:
+        | ReturnType<typeof salvageDreamProtectedOps>
+        | undefined;
       const dreamSanitizedCache = new WeakMap<
         object,
         Record<string, unknown>
@@ -2545,6 +2550,7 @@ export class AgentMemoryCoordinator {
           normalize: sanitizeDreamOnce,
           validate: (candidate) => {
             const sanitized = sanitizeDreamOnce(candidate);
+            lastCandidate = sanitized;
             try {
               checked(sanitized);
               return undefined;
@@ -2589,10 +2595,41 @@ export class AgentMemoryCoordinator {
             continue;
           }
         }
-        throw error;
+        if (
+          error instanceof InvalidMemoryOutputError ||
+          (error instanceof ModelCallError && error.kind === "invalid_output")
+        ) {
+          salvagedDream = salvageDreamProtectedOps({
+            previous: document.memory,
+            candidate: lastCandidate,
+            expectedMemorySha256: shell.base_memory_sha256,
+            nowMs: this.#now(),
+          });
+        }
+        if (!salvagedDream || !lastCandidate) {
+          throw error;
+        }
+        output = lastCandidate;
+        logger.log("info", "agent_memory.dream_protected_ops_skipped", {
+          agentId,
+          reason,
+          skippedCount: salvagedDream.ops.skippedProtectedOps.length,
+          skippedKinds: [
+            ...new Set(
+              salvagedDream.ops.skippedProtectedOps.map((item) => item.kind),
+            ),
+          ],
+          skippedRefs: salvagedDream.ops.skippedProtectedOps.map(
+            (item) => item.ref,
+          ),
+          survivingOpsCount:
+            salvagedDream.ops.mergeAndRetireCount +
+            salvagedDream.ops.demoteCount,
+        });
       }
 
-      const verified = checked(output);
+      const verified = salvagedDream ?? checked(output);
+      const skippedProtectedOpsCount = verified.ops.skippedProtectedOps.length;
       const nextSummary = outputText(output, "summary", 8_000);
       const opsChanged =
         verified.ops.mergeAndRetireCount > 0 || verified.ops.demoteCount > 0;
@@ -2643,6 +2680,7 @@ export class AgentMemoryCoordinator {
         salvagedCount: stage0.salvagedCount,
         mergedOrRetiredCount: verified.ops.mergeAndRetireCount,
         demotedCount: verified.ops.demoteCount,
+        ...(skippedProtectedOpsCount > 0 ? { skippedProtectedOpsCount } : {}),
       };
       this.#dream.recordSucceeded(
         agentId,
@@ -2664,6 +2702,7 @@ export class AgentMemoryCoordinator {
         salvagedCount: summary.salvagedCount,
         mergedOrRetiredCount: summary.mergedOrRetiredCount,
         demotedCount: summary.demotedCount,
+        skippedProtectedOpsCount,
       });
       return true;
     }

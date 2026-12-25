@@ -9,6 +9,7 @@ import {
   annotateMemoryLines,
   ANTI_RESURRECTION_WINDOW_MS,
   applyMemoryLineOps,
+  buildBoundedAnnotatedMemory,
   evidenceGroundingScore,
   filterResurrectedMemoryLines,
   isEphemeralStatusLine,
@@ -17,6 +18,7 @@ import {
   memoryLineSimilarity,
   purifyExtractedMemory,
   salvageEphemeralStatusLines,
+  verifyProtectedRulesPreserved,
 } from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
 import {
   applyExplicitForget,
@@ -1255,5 +1257,332 @@ describe("14-day retired-line anti-resurrection guard", () => {
     const nullOps = applyMemoryLineOps(sample, null, { nowMs: NOW });
     expect(nullOps.markdown).toBe(sample);
     expect(nullOps.mergeAndRetireCount).toBe(0);
+  });
+
+  it("annotates [PROTECTED] from the single classifier source of truth without mutating refs, hashes, or raw lines", () => {
+    const doc = [
+      "## Standing Rules",
+      "",
+      "- [permanent] Keep secrets in ignored root .env.",
+      "- Pin GOTOOLCHAIN=go1.26.5 for local Go builds.",
+      "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0.",
+      "- Always run pnpm typecheck before opening a PR.",
+      "",
+      "## Notes",
+      "",
+      "- 2026-12-10 Benchmark trial ran in 42ms.",
+      "- Team meets on Thursdays.",
+      "",
+    ].join("\n");
+
+    const plain = annotateMemoryLines(doc);
+    const marked = annotateMemoryLines(doc, { markProtected: true });
+
+    expect(marked.memorySha256).toBe(plain.memorySha256);
+    expect(marked.lines).toHaveLength(plain.lines.length);
+
+    for (let i = 0; i < plain.lines.length; i += 1) {
+      const a = plain.lines[i]!;
+      const b = marked.lines[i]!;
+      expect(b.ref).toBe(a.ref);
+      expect(b.hash).toBe(a.hash);
+      expect(b.rawLine).toBe(a.rawLine);
+      expect(b.normalizedLine).toBe(a.normalizedLine);
+      expect(b.protected).toBe(
+        isProtectedPermanentMemoryLine(b.normalizedLine),
+      );
+    }
+
+    const markedLines = marked.annotatedMarkdown.split("\n");
+    for (const entry of marked.lines) {
+      const rendered = markedLines[entry.lineNumber - 1]!;
+      expect(rendered.startsWith(`[${entry.ref}] `)).toBe(true);
+      if (entry.protected) {
+        expect(rendered).toBe(`[${entry.ref}] [PROTECTED] ${entry.rawLine}`);
+      } else {
+        expect(rendered).toBe(`[${entry.ref}] ${entry.rawLine}`);
+      }
+    }
+
+    const bounded = buildBoundedAnnotatedMemory(doc, 10_000, {
+      markProtected: true,
+    });
+    expect(bounded.text).toContain("[PROTECTED] - [permanent] Keep secrets");
+    expect(bounded.text).not.toContain("[PROTECTED] - Team meets on Thursdays");
+  });
+
+  it("reports all protected-rule violations together in strict mode and atomically skips only protected violations in skip mode while never weakening protection", () => {
+    const doc = [
+      "## Standing Rules",
+      "",
+      "- [permanent] Never publish private reports externally.",
+      "- Pin GOTOOLCHAIN=go1.26.5 in CI.",
+      "- Go 1.26.5",
+      "- Always run tests before commit.",
+      "",
+      "## Staging",
+      "",
+      "- [permanent] Require two approvals before deploy.",
+      "",
+      "## Production",
+      "",
+      "- [permanent] Require two approvals before deploy.",
+      "",
+      "## Work Notes",
+      "",
+      "- 2026-12-01 Checked staging logs for latency.",
+      "- 2026-12-02 Checked staging logs for latency again.",
+      "- 2026-12-03 Old scratch benchmark output.",
+      "- 2026-12-04 Untouched scratch note attached to bad merge.",
+      "- 2026-12-05 Another archived release note.",
+      "- 2026-12-06 Yet another archived release note.",
+      "- 2026-12-07 Yet another note for 25% ratio headroom.",
+      "- 2026-12-08 Final note for ratio headroom.",
+      "",
+    ].join("\n");
+
+    const ann = annotateMemoryLines(doc, { markProtected: true });
+    const refFor = (needle: string): string => {
+      const entry = ann.lines.find((line) => line.rawLine.includes(needle));
+      if (!entry) throw new Error(`Missing line for ${needle}`);
+      return entry.ref;
+    };
+    const stagingApproval = ann.lines.find(
+      (line) =>
+        line.section === "Staging" &&
+        line.rawLine.includes("Require two approvals"),
+    )!.ref;
+    const prodApproval = ann.lines.find(
+      (line) =>
+        line.section === "Production" &&
+        line.rawLine.includes("Require two approvals"),
+    )!.ref;
+
+    const neverRef = refFor("Never publish private reports");
+    const envRef = refFor("GOTOOLCHAIN=go1.26.5");
+    const goRef = refFor("- Go 1.26.5");
+    const alwaysRef = refFor("Always run tests before commit.");
+    const note1 = refFor("Checked staging logs for latency.");
+    const note2 = refFor("Checked staging logs for latency again.");
+    const note3 = refFor("Old scratch benchmark output.");
+    const note4 = refFor("Untouched scratch note attached to bad merge.");
+
+    const adversarialMixedOps = [
+      // Valid ordinary merge
+      {
+        op: "merge",
+        keep: note1,
+        drop: [note2],
+        merged_text: "- 2026-12-02 Checked staging logs for latency.",
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+      // Valid ordinary demote
+      {
+        op: "demote",
+        keep: null,
+        drop: null,
+        merged_text: null,
+        target: note3,
+        reason: null,
+        month_key: "2026-12",
+      },
+      // Adversarial 1: retire [permanent] rule
+      {
+        op: "retire",
+        keep: null,
+        drop: null,
+        merged_text: null,
+        target: neverRef,
+        reason: "stale",
+        month_key: null,
+      },
+      // Adversarial 2: demote ENV=value pin
+      {
+        op: "demote",
+        keep: null,
+        drop: null,
+        merged_text: null,
+        target: envRef,
+        reason: null,
+        month_key: "2026-12",
+      },
+      // Adversarial 3: rewrite Go version pin via merged_text while dropping an ordinary note
+      {
+        op: "merge",
+        keep: goRef,
+        drop: [note4],
+        merged_text: "- Go 1.26.50",
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+      // Adversarial 4: drop standing policy via merge into ordinary keep
+      {
+        op: "merge",
+        keep: refFor("Another archived release note."),
+        drop: [alwaysRef],
+        merged_text: null,
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+      // Adversarial 5: cross-section merge.drop of identical [permanent] rule
+      {
+        op: "merge",
+        keep: stagingApproval,
+        drop: [prodApproval],
+        merged_text: null,
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+    ];
+
+    // Strict mode (default) reports ALL 5 protected-rule refs in a single error.
+    let strictError: unknown;
+    try {
+      applyMemoryLineOps(doc, adversarialMixedOps, {
+        expectedMemorySha256: ann.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      });
+    } catch (error) {
+      strictError = error;
+    }
+    expect(strictError).toBeInstanceOf(InvalidMemoryOutputError);
+    const strictMessage = (strictError as Error).message;
+    for (const ref of [neverRef, envRef, goRef, alwaysRef, prodApproval]) {
+      expect(strictMessage).toContain(ref);
+    }
+
+    // Skip mode atomically drops ONLY the 5 adversarial ops and applies the 2 valid ops.
+    const salvaged = applyMemoryLineOps(doc, adversarialMixedOps, {
+      expectedMemorySha256: ann.memorySha256,
+      nowMs: NOW,
+      protectPermanentRules: true,
+      onProtectedViolation: "skip",
+    });
+
+    expect(salvaged.skippedProtectedOps).toHaveLength(5);
+    expect(salvaged.skippedProtectedOps.map((item) => item.kind)).toEqual([
+      "retire",
+      "demote",
+      "merge_rewrite",
+      "merge_drop",
+      "merge_drop",
+    ]);
+    expect(salvaged.mergeAndRetireCount).toBe(1);
+    expect(salvaged.demoteCount).toBe(1);
+
+    // Every single protected permanent rule survived 100% byte-for-byte intact.
+    expect(verifyProtectedRulesPreserved(doc, salvaged.markdown)).toBe(true);
+    expect(salvaged.markdown).toContain(
+      "- [permanent] Never publish private reports externally.",
+    );
+    expect(salvaged.markdown).toContain("- Pin GOTOOLCHAIN=go1.26.5 in CI.");
+    expect(salvaged.markdown).toContain("- Go 1.26.5");
+    expect(salvaged.markdown).not.toContain("- Go 1.26.50");
+    expect(salvaged.markdown).toContain("- Always run tests before commit.");
+    expect(
+      salvaged.markdown.match(
+        /- \[permanent\] Require two approvals before deploy\./gu,
+      ),
+    ).toHaveLength(2);
+
+    // Valid ops landed cleanly; ordinary line tied to skipped bad merge stayed untouched.
+    expect(salvaged.markdown).toContain(
+      "- 2026-12-02 Checked staging logs for latency.",
+    );
+    expect(salvaged.markdown).not.toContain(
+      "Checked staging logs for latency again.",
+    );
+    expect(salvaged.markdown).not.toContain("Old scratch benchmark output.");
+    expect(salvaged.markdown).toContain(
+      "Untouched scratch note attached to bad merge.",
+    );
+
+    // Structural corruption (e.g. unknown ref or duplicate target) STILL throws even in skip mode.
+    expect(() =>
+      applyMemoryLineOps(
+        doc,
+        [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: envRef,
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: "L9999#dead",
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+        {
+          expectedMemorySha256: ann.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+          onProtectedViolation: "skip",
+        },
+      ),
+    ).toThrow(/Unknown or stale memory line ref/iu);
+
+    expect(() =>
+      applyMemoryLineOps(
+        doc,
+        [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: note3,
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "merge",
+            keep: note3,
+            drop: [alwaysRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: ann.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+          onProtectedViolation: "skip",
+        },
+      ),
+    ).toThrow(/Memory line targeted twice/iu);
+
+    // verifyProtectedRulesPreserved detects any tampering or deletion.
+    expect(
+      verifyProtectedRulesPreserved(
+        doc,
+        doc.replace("- Go 1.26.5", "- Go 1.26.50"),
+      ),
+    ).toBe(false);
+    expect(
+      verifyProtectedRulesPreserved(
+        doc,
+        doc.replace(
+          "- [permanent] Never publish private reports externally.\n",
+          "",
+        ),
+      ),
+    ).toBe(false);
   });
 });

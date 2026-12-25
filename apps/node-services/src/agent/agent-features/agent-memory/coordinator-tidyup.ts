@@ -23,6 +23,7 @@ import {
   isEphemeralStatusLine,
   makeRetiredMemoryEntry,
   salvageEphemeralStatusLines,
+  verifyProtectedRulesPreserved,
   type ApplyMemoryLineOpsResult,
   type BlockedResurrection,
   type RetiredMemoryEntry,
@@ -1311,7 +1312,11 @@ export function buildDreamShell(options: {
   const currentSummary = clipJsonStringToBytes(document.summary, summaryBudget);
   const usedBySummary = utf8Bytes(JSON.stringify(currentSummary)) - 2;
   const annotatedBudget = Math.max(2, contentBudget - usedBySummary + 2);
-  const bounded = buildBoundedAnnotatedMemory(document.memory, annotatedBudget);
+  const bounded = buildBoundedAnnotatedMemory(
+    document.memory,
+    annotatedBudget,
+    { markProtected: true },
+  );
   if (!bounded.text) return undefined;
   return {
     ...emptyShell,
@@ -1349,6 +1354,11 @@ export function verifyDreamCandidate(options: {
     nowMs,
     protectPermanentRules: true,
   });
+  if (!verifyProtectedRulesPreserved(previous, appliedOps.markdown)) {
+    throw new InvalidMemoryOutputError(
+      "Dream pruning pass failed protected permanent rule preservation check",
+    );
+  }
   if (utf8Bytes(appliedOps.markdown) > utf8Bytes(previous)) {
     throw new InvalidMemoryOutputError(
       "Dream pruning pass must not increase MEMORY.md size",
@@ -1358,6 +1368,63 @@ export function verifyDreamCandidate(options: {
     markdown: appliedOps.markdown,
     ops: appliedOps,
   };
+}
+
+/**
+ * Deterministic protected-rule salvage for ops-only Dream passes when a model
+ * exhausts validation retries solely because one or more ops targeted locked
+ * permanent rules:
+ * - Rejects structural violations (non-empty `edits`, invalid `summary`,
+ *   unknown/stale line refs, malformed op fields, duplicate targets on
+ *   surviving ops, `> 25%` merge+retire cap, or concurrent SHA mismatch) by
+ *   returning `undefined` so genuine failures still trip backoff/circuit break.
+ * - Atomically skips ONLY ops that violate protected permanent rules, applies
+ *   all remaining valid non-protected ops, and asserts both protected-rule
+ *   preservation and monotonic non-growth (`afterBytes <= beforeBytes`).
+ */
+export function salvageDreamProtectedOps(options: {
+  readonly previous: string;
+  readonly candidate: Record<string, unknown> | undefined;
+  readonly expectedMemorySha256: string;
+  readonly nowMs: number;
+}): VerifiedDreamOutput | undefined {
+  const { previous, candidate, expectedMemorySha256, nowMs } = options;
+  if (!candidate) return undefined;
+  if (!Array.isArray(candidate.edits) || candidate.edits.length > 0) {
+    return undefined;
+  }
+  if (
+    typeof candidate.summary !== "string" ||
+    utf8Bytes(candidate.summary) > 8_000
+  ) {
+    return undefined;
+  }
+  if (!Array.isArray(candidate.ops) || candidate.ops.length === 0) {
+    return undefined;
+  }
+  try {
+    const appliedOps = applyMemoryLineOps(previous, candidate.ops, {
+      expectedMemorySha256,
+      nowMs,
+      protectPermanentRules: true,
+      onProtectedViolation: "skip",
+    });
+    if (appliedOps.skippedProtectedOps.length === 0) {
+      return undefined;
+    }
+    if (!verifyProtectedRulesPreserved(previous, appliedOps.markdown)) {
+      return undefined;
+    }
+    if (utf8Bytes(appliedOps.markdown) > utf8Bytes(previous)) {
+      return undefined;
+    }
+    return {
+      markdown: appliedOps.markdown,
+      ops: appliedOps,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export function buildConsolidateCommitExtras(options: {

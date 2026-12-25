@@ -686,4 +686,304 @@ describe("Orca-aligned daily Dream scheduling and pruning", () => {
       await f.coordinator.close();
     }
   });
+
+  it("marks protected permanent lines in Dream prompts, skips persistent protected-rule violations in mixed batches, and avoids false dream_circuit_broken", async () => {
+    const start = new Date(2026, 11, 20, 10, 0, 0).getTime();
+    const f = createDreamFixture({
+      startNow: start,
+      dream: {
+        maxConsecutiveFailures: 2,
+        bloatCooldownMs: 0,
+      },
+    });
+    const protectedRule1 =
+      "- [permanent] Keep secrets in ignored root .env and never print credentials.";
+    const protectedRule2 =
+      "- Pin GOTOOLCHAIN=go1.26.5 for local Go lint checks.";
+    const protectedRule3 =
+      "- Always run typecheck before opening a pull request.";
+    const memory = [
+      "## Standing Rules",
+      "",
+      protectedRule1,
+      protectedRule2,
+      protectedRule3,
+      "",
+      "## Release History",
+      "",
+      ...Array.from(
+        { length: 210 },
+        (_, i) =>
+          `- 2026-12-${String((i % 20) + 1).padStart(2, "0")} release note ${i}: ${"d".repeat(180)}`,
+      ),
+      "",
+    ].join("\n");
+    f.documents.set("A", {
+      revision: 5,
+      summary: "Rules and bloated release notes",
+      memory,
+      sessions: {},
+      cursors: {},
+    });
+
+    let sawProtectedPromptTag = false;
+    let sawUnprotectedWithoutTag = false;
+    let sawProtectedInstruction = false;
+    f.respond.mockImplementation(async (req) => {
+      if (req.instructions?.includes("[PROTECTED]")) {
+        sawProtectedInstruction = true;
+      }
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const lines = parsed.annotated_memory.split("\n");
+      const protectedAnnotated = lines.filter((line) =>
+        line.includes("GOTOOLCHAIN=go1.26.5"),
+      );
+      if (
+        protectedAnnotated.length > 0 &&
+        protectedAnnotated.every((line) => line.includes("[PROTECTED]"))
+      ) {
+        sawProtectedPromptTag = true;
+      }
+      const ordinaryAnnotated = lines.filter((line) =>
+        line.includes("release note 0:"),
+      );
+      if (
+        ordinaryAnnotated.length > 0 &&
+        ordinaryAnnotated.every((line) => !line.includes("[PROTECTED]"))
+      ) {
+        sawUnprotectedWithoutTag = true;
+      }
+
+      const refFor = (needle: string): string => {
+        const matched = lines.find((line) => line.includes(needle));
+        const ref = matched?.match(/\[(L\d+#[a-f0-9]{4})\]/u)?.[1];
+        if (!ref) throw new Error(`Missing ref for ${needle}`);
+        return ref;
+      };
+      const p1 = refFor("Keep secrets in ignored root .env");
+      const p2 = refFor("GOTOOLCHAIN=go1.26.5");
+      const p3 = refFor("Always run typecheck");
+      const ordinaryRefs = Array.from({ length: 10 }, (_, i) =>
+        refFor(`release note ${i}:`),
+      );
+
+      // Stubborn model repeatedly emits a mixed batch on every attempt:
+      // 10 valid demotes on ordinary release notes + 3 protected-rule violations
+      // (demote, merge.drop, and merge.merged_text rewrite).
+      return {
+        summary: "Compact rules and release index",
+        edits: [],
+        ops: [
+          ...ordinaryRefs.map((target) => ({
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target,
+            reason: null,
+            month_key: "2026-12",
+          })),
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: p2,
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "merge",
+            keep: refFor("release note 11:"),
+            drop: [p1],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+          {
+            op: "merge",
+            keep: p3,
+            drop: [refFor("release note 10:")],
+            merged_text: "- Run checks when convenient.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      };
+    });
+
+    try {
+      await f.coordinator.reconcile(); // observe bloated memory
+      await f.coordinator.reconcile(); // over_budget Dream runs and salvages mixed batch
+
+      expect(sawProtectedInstruction).toBe(true);
+      expect(sawProtectedPromptTag).toBe(true);
+      expect(sawUnprotectedWithoutTag).toBe(true);
+
+      const after = f.documents.get("A")!;
+      // Every protected permanent rule survived byte-for-byte intact.
+      expect(after.memory).toContain(protectedRule1);
+      expect(after.memory).toContain(protectedRule2);
+      expect(after.memory).toContain(protectedRule3);
+      // All 10 valid non-protected demotes landed cleanly.
+      for (let i = 0; i < 10; i += 1) {
+        expect(after.memory).not.toContain(`release note ${i}:`);
+      }
+      // The ordinary line attached to the skipped protected merge stayed untouched.
+      expect(after.memory).toContain("release note 10:");
+
+      // Completed cleanly without tripping dream_circuit_broken.
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.dream_completed",
+        expect.objectContaining({
+          agentId: "A",
+          demotedCount: 10,
+          mergedOrRetiredCount: 0,
+          skippedProtectedOpsCount: 3,
+        }),
+      );
+      expect(f.logger.log).not.toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.dream_circuit_broken",
+        expect.anything(),
+      );
+      const skippedEvent = f.logger.log.mock.calls.find(
+        ([, event]) => event === "agent_memory.dream_protected_ops_skipped",
+      )?.[2] as Record<string, unknown> | undefined;
+      expect(skippedEvent).toMatchObject({
+        agentId: "A",
+        skippedCount: 3,
+        survivingOpsCount: 10,
+      });
+      // Telemetry logs refs/kinds only, never raw memory text.
+      expect(JSON.stringify(skippedEvent)).not.toContain("Keep secrets");
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("settles cleanly without infinite loop or circuit break when Dream only emits protected-rule ops", async () => {
+    const before3am = new Date(2026, 11, 20, 2, 30, 0).getTime();
+    const after3am = new Date(2026, 11, 20, 3, 15, 0).getTime();
+    const f = createDreamFixture({
+      startNow: before3am,
+      dream: { maxConsecutiveFailures: 2 },
+    });
+    const memory = [
+      "## Standing Rules",
+      "",
+      ...Array.from(
+        { length: 14 },
+        (_, i) =>
+          `- [permanent] Standing policy ${i}: always keep invariant ${"p".repeat(160)}`,
+      ),
+      "",
+    ].join("\n");
+    f.documents.set("A", {
+      revision: 8,
+      summary: "All permanent rules",
+      memory,
+      sessions: {},
+      cursors: {},
+    });
+
+    f.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refs = [
+        ...parsed.annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
+      ].map((m) => m[1]!);
+      return {
+        summary: "All permanent rules",
+        edits: [],
+        ops: [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refs[0]!,
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+      };
+    });
+
+    try {
+      await f.coordinator.reconcile(); // seed slot
+      f.setNow(after3am);
+      await f.coordinator.reconcile(); // daily Dream runs once (2 attempts -> salvaged as 0-op pass)
+      expect(f.respond).toHaveBeenCalledTimes(ATTEMPTS);
+      expect(f.documents.get("A")!.memory).toBe(memory);
+      expect(f.logger.log).not.toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.dream_circuit_broken",
+        expect.anything(),
+      );
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.dream_completed",
+        expect.objectContaining({
+          agentId: "A",
+          mergedOrRetiredCount: 0,
+          demotedCount: 0,
+          skippedProtectedOpsCount: 1,
+        }),
+      );
+
+      // Reconciling again in the same daily slot does NOT re-invoke the LLM.
+      f.advance(5 * 60_000);
+      await f.coordinator.reconcile();
+      expect(f.respond).toHaveBeenCalledTimes(ATTEMPTS);
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("still trips dream_circuit_broken on genuine structural errors like unknown refs or non-empty edits", async () => {
+    const start = new Date(2026, 11, 20, 10, 0, 0).getTime();
+    const f = createDreamFixture({
+      startNow: start,
+      dream: { maxConsecutiveFailures: 2, bloatCooldownMs: 0 },
+    });
+    f.documents.set("A", {
+      revision: 1,
+      summary: "Bloated",
+      memory: makeBloatedMemory(220, 200),
+      sessions: {},
+      cursors: {},
+    });
+    f.respond.mockResolvedValue({
+      summary: "Broken",
+      edits: [],
+      ops: [
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: "L9999#dead",
+          reason: null,
+          month_key: "2026-12",
+        },
+      ],
+    });
+
+    try {
+      await f.coordinator.reconcile(); // observe bloated
+      await f.coordinator.reconcile(); // failure 1
+      f.advance(2 * 60_000);
+      await f.coordinator.reconcile(); // failure 2 -> trips circuit breaker
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.dream_circuit_broken",
+        expect.objectContaining({ agentId: "A", maxConsecutiveFailures: 2 }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
 });

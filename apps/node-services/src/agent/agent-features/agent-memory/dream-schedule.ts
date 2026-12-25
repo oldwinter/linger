@@ -81,6 +81,7 @@ export interface DreamRunSummary {
   readonly salvagedCount: number;
   readonly mergedOrRetiredCount: number;
   readonly demotedCount: number;
+  readonly skippedProtectedOpsCount?: number;
 }
 
 interface AgentDreamState {

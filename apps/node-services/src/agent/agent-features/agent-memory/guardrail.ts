@@ -117,13 +117,18 @@ function collectDurableLines(lines: readonly string[]): string[] {
   return durable;
 }
 
+function canonicalGuardrailLineKey(line: string): string {
+  return normalizeMemoryLine(line).replace(/^\* /u, "- ");
+}
+
 function toNormalizedSet(
   values: readonly string[] | ReadonlySet<string> | undefined,
+  keyFn: (line: string) => string = normalizeMemoryLine,
 ): Set<string> {
   const set = new Set<string>();
   if (!values) return set;
   for (const raw of values) {
-    const norm = normalizeMemoryLine(raw);
+    const norm = keyFn(raw);
     if (norm) set.add(norm);
   }
   return set;
@@ -146,12 +151,13 @@ function toScopedLineMap(
     | readonly ScopedForgottenLine[]
     | ReadonlyMap<string, ReadonlySet<string>>
     | undefined,
+  keyFn: (line: string) => string = normalizeMemoryLine,
 ): Map<string, Set<string>> {
   const scoped = new Map<string, Set<string>>();
   if (!values) return scoped;
   const add = (rawSection: string, rawLine: string): void => {
     const section = normalizeSectionHeading(rawSection);
-    const line = normalizeMemoryLine(rawLine);
+    const line = keyFn(rawLine);
     if (!line) return;
     let bucket = scoped.get(section);
     if (!bucket) {
@@ -200,8 +206,14 @@ export function reconcileSilentMemoryDeletions(
       restoredHeadings: [],
     };
   }
-  const forgottenLines = toNormalizedSet(options?.forgottenLines);
-  const forgottenSectionLines = toScopedLineMap(options?.forgottenSectionLines);
+  const forgottenLines = toNormalizedSet(
+    options?.forgottenLines,
+    canonicalGuardrailLineKey,
+  );
+  const forgottenSectionLines = toScopedLineMap(
+    options?.forgottenSectionLines,
+    canonicalGuardrailLineKey,
+  );
   const forgottenHeadings = toHeadingSet(options?.forgottenHeadings);
 
   const baseline = parseDocument(baselineMarkdown);
@@ -220,7 +232,7 @@ export function reconcileSilentMemoryDeletions(
       sectionRemainingCounts.set(sectionHeading, bucket);
     }
     for (const line of collectDurableLines(lines)) {
-      const key = normalizeMemoryLine(line);
+      const key = canonicalGuardrailLineKey(line);
       bucket.set(key, (bucket.get(key) ?? 0) + 1);
     }
   };
@@ -237,7 +249,7 @@ export function reconcileSilentMemoryDeletions(
     readonly key: string;
   }[] = [];
   const checkSameSection = (sectionHeading: string, rawLine: string): void => {
-    const key = normalizeMemoryLine(rawLine);
+    const key = canonicalGuardrailLineKey(rawLine);
     const bucket = sectionRemainingCounts.get(sectionHeading);
     const remaining = bucket?.get(key) ?? 0;
     if (remaining > 0) {
@@ -291,6 +303,7 @@ export function reconcileSilentMemoryDeletions(
       insertLineIntoLines(preamble, rawLine);
       continue;
     }
+    restoredHeadingSet.add(sectionHeading);
     const existing = sections.find(
       (section) => section.heading === sectionHeading,
     );
@@ -298,7 +311,6 @@ export function reconcileSilentMemoryDeletions(
       insertLineIntoLines(existing.lines, rawLine);
       continue;
     }
-    restoredHeadingSet.add(sectionHeading);
     const lastLine = (sections.at(-1)?.lines ?? preamble).at(-1);
     const createdLines = [`## ${sectionHeading}`, "", rawLine, ""];
     sections.push({
