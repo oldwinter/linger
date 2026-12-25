@@ -71,7 +71,7 @@ var (
 		regexp.MustCompile(`(?i)(?:id_rsa|id_ed25519|credentials\.json|service[-_]?account.*\.json)`),
 	}
 
-	executingShellRe = regexp.MustCompile(`(?i)(?:\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|worktree\s+remove|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b|\borca\b[^\n;|&]*\sworktree\b|\bgit(?:\s+--?[a-z0-9-]+(?:=[^\s;&|]+)?)*\s+(?:-[cC](?:\b|[^\s;&|])|push\b|worktree\s+(?:remove|prune|add|move|lock|unlock|repair)\b)|\bgit\b[^\n;|&]*\s(?:--(?:git-dir|work-tree|config-env|exec-path|namespace|super-prefix)(?:=|\b)|--bare\b|branch\b[^\n;|&]*\s(?:-[dDfFmMcC]\b|--(?:delete|force|move|copy)\b))|\bGIT_(?:CONFIG(?:_[A-Z0-9_]+)?|DIR|WORK_TREE|SSH(?:_COMMAND)?|EXEC_PATH|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|TEMPLATE_DIR|EXTERNAL_DIFF|ASKPASS|NAMESPACE|SUPER_PREFIX|UPLOAD_PACK|RECEIVE_PACK|PROXY_COMMAND|SEQUENCE_EDITOR|EDITOR)=)`)
+	executingShellRe = regexp.MustCompile(`(?i)(?:\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git(?:\.(?:exe|cmd|bat))?\s+(?:config|clean|reset|push|checkout|filter-branch|worktree\s+remove|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b|\borca(?:\.(?:exe|cmd|bat))?\b[^\n;|&]*\sworktree\b|\bgit(?:\.(?:exe|cmd|bat))?(?:\s+--?[a-z0-9-]+(?:=[^\s;&|]+)?)*\s+(?:-[cC](?:\b|[^\s;&|])|push\b|worktree\s+(?:remove|prune|add|move|lock|unlock|repair)\b)|\bgit(?:\.(?:exe|cmd|bat))?\b[^\n;|&]*\s(?:--(?:git-dir|work-tree|config-env|exec-path|namespace|super-prefix)(?:=|\b)|--bare\b|branch\b[^\n;|&]*\s(?:-[dDfFmMcC]\b|--(?:delete|force|move|copy)\b))|\bGIT_[A-Z0-9_]+=)`)
 	// Match command-specific execution and configuration options within a
 	// single shell step. These require review even without a known boundary.
 	dispatchShellRe = regexp.MustCompile(`(?i)\b(?:` +
@@ -85,7 +85,7 @@ var (
 	connectedCLIRe          = regexp.MustCompile(teamhubCLI + `(?:apps|mail|connected-apps?|connectors?)\b`)
 	connectedSlugRe         = regexp.MustCompile(`(?i)(?:^|\s)--(?:tool[-_]?slug|slug|action)(?:=|\s+)([a-z0-9][a-z0-9_.:/-]*)`)
 	connectedDeleteRe       = regexp.MustCompile(teamhubCLI + `(?:gdrive|gmail|outlook)\b[^\n;|&]*\s(?:delete|remove|purge)\b`)
-	destructiveShellRe      = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git\s+push\b[^\n;|&]*\s(?:--force(?:-(?:with-lease|if-includes))?(?:=|\b)|-f\b)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
+	destructiveShellRe      = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git(?:\.(?:exe|cmd|bat))?\s+push\b[^\n;|&]*\s(?:--force(?:-(?:with-lease|if-includes))?(?:=|\b)|-f\b)|git(?:\.(?:exe|cmd|bat))?\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
 	securityPolicyShellRe   = regexp.MustCompile(`(?i)\b(?:tccutil\b|osascript\b[^\n]*(?:system settings|system preferences|com\.apple\.(?:preference\.security|systempreferences))|chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|defaults\s+(?:write|delete)|launchctl\s+(?:load|unload|bootout|bootstrap)|spctl\b|csrutil\b|security\s+(?:find-(?:generic|internet)-password|add-trusted-cert|delete-certificate|unlock-keychain))`)
 	outboundSendShellRe     = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s)|teamhub\s+(?:[a-z0-9_-]+\s+){1,3}(?:send|post|reply|publish|broadcast|forward|dispatch|invite)\b)`)
 	paymentHintRe           = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|refund|transfer|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)(?:$|[^a-z0-9])`)
@@ -799,6 +799,17 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision: DecisionAsk,
 		}
 	}
+	if isDecoratedOrPrefixedGitOrOrcaShell(cmd) {
+		return ActionClassification{
+			Surface:         "shell",
+			ActionCategory:  "shell.code_execution",
+			RiskTier:        RiskHigh,
+			TargetDomain:    domain,
+			ReasonCode:      "shell_execution_review",
+			Rationale:       "Decorated, wrapped, env-prefixed, or flag-modified git or orca commands require explicit confirmation.",
+			DefaultDecision: DecisionAsk,
+		}
+	}
 	if matchesAny(paymentHintRe) {
 		return ActionClassification{
 			Surface:              "shell",
@@ -992,45 +1003,215 @@ func isGitGlobalFlagWithValue(tok string) bool {
 	}
 }
 
-func isGitExecutableToken(tok string) bool {
-	base := tok
-	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
-		base = base[idx+1:]
+// normalizeShellExecutable strips quotes, takes the basename across both '/'
+// and '\', lowercases, and strips Windows executable suffixes (.exe, .cmd, .bat).
+// It reports decorated=true whenever the token carried quotes, a path prefix,
+// or a Windows executable extension.
+func normalizeShellExecutable(raw string) (canonical string, decorated bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
 	}
-	return strings.EqualFold(base, "git") || strings.EqualFold(base, "git.exe")
+	unquoted := strings.NewReplacer(`'`, "", `"`, "").Replace(trimmed)
+	if unquoted != trimmed {
+		decorated = true
+	}
+	if strings.ContainsAny(unquoted, `/\`) {
+		decorated = true
+		if idx := strings.LastIndexAny(unquoted, `/\`); idx >= 0 {
+			unquoted = unquoted[idx+1:]
+		}
+	}
+	lower := strings.ToLower(unquoted)
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		if strings.HasSuffix(lower, ext) {
+			lower = strings.TrimSuffix(lower, ext)
+			decorated = true
+			break
+		}
+	}
+	return lower, decorated
 }
 
-func hasGitBranchDashD(command string) bool {
-	tokens := strings.Fields(command)
-	for i := 0; i < len(tokens); i++ {
-		if !isGitExecutableToken(tokens[i]) {
+func isGitExecutableToken(tok string) bool {
+	canonical, _ := normalizeShellExecutable(tok)
+	return canonical == "git"
+}
+
+func isShellEnvAssignmentToken(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	name := tok[:eq]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func isShellCommandWrapper(canonical string) bool {
+	switch canonical {
+	case "env", "command", "sudo", "nohup", "time", "nice", "exec", "builtin",
+		"timeout", "stdbuf", "setsid", "ionice", "taskset", "caffeinate", "strace", "ltrace":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitShellStepsPreserveQuotes splits a shell command into steps on unquoted
+// separators (;, &&, ||, |, newline) while preserving quoted spans and Windows
+// backslashes inside tokens.
+func splitShellStepsPreserveQuotes(command string) [][]string {
+	var steps [][]string
+	var current []string
+	var tok strings.Builder
+	var quote byte
+	flushTok := func() {
+		if tok.Len() > 0 {
+			current = append(current, tok.String())
+			tok.Reset()
+		}
+	}
+	flushStep := func() {
+		flushTok()
+		if len(current) > 0 {
+			steps = append(steps, current)
+			current = nil
+		}
+	}
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if quote != 0 {
+			tok.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
 			continue
 		}
-		branchIdx := -1
-		for j := i + 1; j < len(tokens); j++ {
-			tok := tokens[j]
-			if isGitGlobalFlagWithValue(tok) {
-				j++
+		switch c {
+		case '\'', '"':
+			quote = c
+			tok.WriteByte(c)
+		case ' ', '\t':
+			flushTok()
+		case ';', '\n', '\r', '|':
+			flushStep()
+			if c == '|' && i+1 < len(command) && command[i+1] == '|' {
+				i++
+			}
+		case '&':
+			if i+1 < len(command) && command[i+1] == '&' {
+				flushStep()
+				i++
+			} else {
+				flushStep()
+			}
+		default:
+			tok.WriteByte(c)
+		}
+	}
+	flushStep()
+	return steps
+}
+
+// isDecoratedOrPrefixedGitOrOrcaShell reports whether any shell step invokes
+// git or orca with any prefix or decoration (leading KEY=VAL env assignment,
+// command wrapper, path separator, Windows .exe/.cmd/.bat extension, quoted
+// binary name, or non-help/version global git flag before the subcommand).
+func isDecoratedOrPrefixedGitOrOrcaShell(cmd string) bool {
+	for _, tokens := range splitShellStepsPreserveQuotes(cmd) {
+		hasEnvPrefix := false
+		hasWrapper := false
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			if isShellEnvAssignmentToken(tok) {
+				hasEnvPrefix = true
 				continue
 			}
-			if strings.HasPrefix(tok, "-") {
-				continue
+			exe, decorated := normalizeShellExecutable(tok)
+			if isShellCommandWrapper(exe) {
+				hasWrapper = true
+				for j := i + 1; j < len(tokens); j++ {
+					if isShellEnvAssignmentToken(tokens[j]) {
+						continue
+					}
+					nextExe, _ := normalizeShellExecutable(tokens[j])
+					if nextExe == "git" || nextExe == "orca" {
+						return true
+					}
+				}
+				break
 			}
-			if strings.EqualFold(tok, "branch") {
-				branchIdx = j
+			if exe == "git" || exe == "orca" {
+				if hasEnvPrefix || hasWrapper || decorated {
+					return true
+				}
+				if exe == "git" && i+1 < len(tokens) && strings.HasPrefix(tokens[i+1], "-") {
+					isHarmlessMeta := len(tokens) == i+2 &&
+						(tokens[i+1] == "--version" || tokens[i+1] == "-v" || tokens[i+1] == "--help" || tokens[i+1] == "-h")
+					if !isHarmlessMeta {
+						return true
+					}
+				}
+				break
+			}
+			// Handle unquoted Windows paths containing spaces (e.g. C:\Program Files\Git\bin\git.exe ...).
+			if len(tok) >= 3 && ((tok[0] >= 'a' && tok[0] <= 'z') || (tok[0] >= 'A' && tok[0] <= 'Z')) && tok[1] == ':' && (tok[2] == '\\' || tok[2] == '/') {
+				for j := i + 1; j < len(tokens); j++ {
+					candExe, candDec := normalizeShellExecutable(tokens[j])
+					if (candExe == "git" || candExe == "orca") && candDec {
+						return true
+					}
+				}
 			}
 			break
 		}
-		if branchIdx < 0 {
-			continue
-		}
-		for j := branchIdx + 1; j < len(tokens); j++ {
-			tok := tokens[j]
-			if tok == "--" {
+	}
+	return false
+}
+
+func hasGitBranchDashD(command string) bool {
+	for _, tokens := range splitShellStepsPreserveQuotes(command) {
+		for i := 0; i < len(tokens); i++ {
+			if !isGitExecutableToken(tokens[i]) {
+				continue
+			}
+			branchIdx := -1
+			for j := i + 1; j < len(tokens); j++ {
+				tok := tokens[j]
+				if isGitGlobalFlagWithValue(tok) {
+					j++
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					continue
+				}
+				if strings.EqualFold(tok, "branch") {
+					branchIdx = j
+				}
 				break
 			}
-			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'D') {
-				return true
+			if branchIdx < 0 {
+				continue
+			}
+			for j := branchIdx + 1; j < len(tokens); j++ {
+				tok := tokens[j]
+				if tok == "--" {
+					break
+				}
+				if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'D') {
+					return true
+				}
 			}
 		}
 	}

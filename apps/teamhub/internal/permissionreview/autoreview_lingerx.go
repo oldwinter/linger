@@ -663,12 +663,28 @@ func isGitGlobalFlagWithValue(tok string) bool {
 	}
 }
 
-func isGitExecutableToken(tok string) bool {
-	base := tok
-	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
-		base = base[idx+1:]
+// normalizeShellExecutable strips quotes, takes the basename across both '/'
+// and '\', lowercases, and strips Windows executable suffixes (.exe, .cmd, .bat).
+func normalizeShellExecutable(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
 	}
-	return strings.EqualFold(base, "git") || strings.EqualFold(base, "git.exe")
+	unquoted := strings.NewReplacer(`'`, "", `"`, "").Replace(trimmed)
+	if idx := strings.LastIndexAny(unquoted, `/\`); idx >= 0 {
+		unquoted = unquoted[idx+1:]
+	}
+	lower := strings.ToLower(unquoted)
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		if strings.HasSuffix(lower, ext) {
+			return strings.TrimSuffix(lower, ext)
+		}
+	}
+	return lower
+}
+
+func isGitExecutableToken(tok string) bool {
+	return normalizeShellExecutable(tok) == "git"
 }
 
 func hasGitBranchForceDeleteFlag(lowerText, rawCommand string) bool {

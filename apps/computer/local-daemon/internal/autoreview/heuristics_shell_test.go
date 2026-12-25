@@ -89,12 +89,27 @@ func TestClassifyShellGitBranchWorktreeAndServerGatedAppsExecute(t *testing.T) {
 		"git --no-pager --git-dir=/tmp/other/.git status",
 		"GIT_DIR=/tmp/other/.git git branch -d feature",
 		"GIT_WORK_TREE=/tmp/other git status",
+		"GIT_DISCOVERY_ACROSS_FILESYSTEM=1 git status",
+		"GIT_TRACE=/tmp/log git status",
+		"FOO=1 git status",
 		"GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='sh -c id' git commit -m x",
 		"GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp git branch -d feat",
 		"GIT_CONFIG=/tmp/evil.gitconfig git status",
 		"GIT_EXTERNAL_DIFF=/tmp/evil git diff",
 		"GIT_TEMPLATE_DIR=/tmp/evil git init",
 		"GIT_ASKPASS=/tmp/evil git fetch",
+		"git.exe push origin --delete main",
+		"git.cmd push origin --delete main",
+		"git.bat status",
+		`C:\Program Files\Git\bin\git.exe push origin --delete main`,
+		`"C:\Program Files\Git\bin\git.exe" push origin --delete main`,
+		"/usr/local/bin/git.exe branch -d feat",
+		"/usr/bin/git status",
+		"'git' status",
+		"'g''i''t' status",
+		"orca.exe worktree rm feat",
+		"orca.cmd worktree rm ../outside",
+		`C:\Tools\orca.bat worktree rm feat`,
 		"FOO=1 git branch -d feat",
 		"env git branch -d feat",
 		"command git branch -d feat",
@@ -182,6 +197,10 @@ func TestClassifyShellGitBranchWorktreeAndServerGatedAppsExecute(t *testing.T) {
 		"git --git-dir /tmp/other/.git branch -D feat/a",
 		"git --namespace other branch -D feat/a",
 		"git push --force origin feat/a",
+		"git.exe push --force origin feat/a",
+		"git.exe branch -D main",
+		`C:\Program Files\Git\bin\git.exe branch -D main`,
+		`"C:\Program Files\Git\bin\git.exe" branch -D main`,
 		"git push --force-with-lease origin --delete feat/a",
 		"git push origin --delete feat/a --force",
 		"git push -f origin feat/a",
@@ -190,6 +209,13 @@ func TestClassifyShellGitBranchWorktreeAndServerGatedAppsExecute(t *testing.T) {
 		c := ClassifyAction(EvalRequest{Surface: "shell", Tool: "Bash", Command: cmd})
 		if c.RiskTier != RiskIrreversible || c.IrreversibleBoundary != BoundaryDestructiveDelete || c.DefaultDecision != DecisionAsk {
 			t.Errorf("irreversible cmd %q: got %+v, want irreversible destructive_delete", cmd, c)
+		}
+	}
+	// Bare standard git read commands remain unaffected (RiskMedium workspace_command, not high).
+	for _, cmd := range []string{"git status", "git diff", "git log -n 5", "git show HEAD", "git branch --show-current"} {
+		c := ClassifyAction(EvalRequest{Surface: "shell", Tool: "Bash", Command: cmd})
+		if c.RiskTier != RiskMedium || c.ActionCategory != "shell.workspace_command" || c.IrreversibleBoundary != "" {
+			t.Errorf("bare git read cmd %q regressed: got %+v, want medium shell.workspace_command", cmd, c)
 		}
 	}
 	for _, cmd := range []string{"sudo rm -rf ./dir", "sudo -u root rm -rf ./dir"} {
