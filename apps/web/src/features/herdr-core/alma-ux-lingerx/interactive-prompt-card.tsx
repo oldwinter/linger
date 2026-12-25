@@ -10,6 +10,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -125,6 +126,7 @@ export function InteractivePromptCard({
   const [notice, setNotice] = useState<CardNotice | null>(null);
   const [showRawPreview, setShowRawPreview] = useState(false);
   const [simplifiedDetailsOpen, setSimplifiedDetailsOpen] = useState(false);
+  const detailsPanelId = useId();
   const [customReplyOpen, setCustomReplyOpen] = useState(false);
   const [customReplyText, setCustomReplyText] = useState("");
   const abortRef = useRef<AbortController | null>(null);
@@ -196,6 +198,12 @@ export function InteractivePromptCard({
       activePrompt.context.command ||
       activePrompt.context.notes.length > 0 ||
       activePrompt.context.raw),
+  );
+  const trimmedScreenText = screenText?.trimEnd() ?? "";
+  const hasSimplifiedDetails = Boolean(
+    activePrompt.context?.command ||
+    activePrompt.context?.raw ||
+    trimmedScreenText,
   );
 
   async function verifyScreenUnchanged(
@@ -498,62 +506,7 @@ export function InteractivePromptCard({
                 ))}
               </div>
             ) : null}
-            {simplifyApprovalCards ? (
-              activePrompt.context.command ||
-              activePrompt.context.raw ||
-              screenText ? (
-                <div className="flex flex-col gap-1.5">
-                  <button
-                    aria-expanded={simplifiedDetailsOpen}
-                    className="inline-flex w-fit items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    data-testid="herdr-prompt-details-toggle"
-                    data-voice-close={simplifiedDetailsOpen ? "" : undefined}
-                    onClick={() => setSimplifiedDetailsOpen((v) => !v)}
-                    type="button"
-                  >
-                    <span>
-                      {t(
-                        simplifiedDetailsOpen
-                          ? lm.approvalHideDetails
-                          : lm.approvalViewDetails,
-                      )}
-                    </span>
-                    <Icon
-                      className={cn(
-                        "transition-transform duration-150 motion-reduce:transition-none",
-                        simplifiedDetailsOpen && "rotate-180",
-                      )}
-                      icon={ArrowDown01Icon}
-                      size={11}
-                    />
-                  </button>
-                  {simplifiedDetailsOpen ? (
-                    <div
-                      className="flex flex-col gap-1.5"
-                      data-testid="herdr-prompt-details-body"
-                    >
-                      {activePrompt.context.command ? (
-                        <div className="flex items-start gap-1.5 rounded-lg border border-border bg-muted/45 px-2.5 py-1.5 font-mono text-[11px] text-foreground">
-                          <Icon
-                            className="mt-0.5 shrink-0 text-muted-foreground"
-                            icon={CommandLineIcon}
-                            size={12}
-                          />
-                          <pre className="m-0 min-w-0 flex-1 whitespace-pre-wrap break-words">
-                            {activePrompt.context.command}
-                          </pre>
-                        </div>
-                      ) : null}
-                      {activePrompt.context.raw ? (
-                        <pre className="m-0 max-h-24 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/35 p-2 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-                          {activePrompt.context.raw}
-                        </pre>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null
-            ) : (
+            {!simplifyApprovalCards ? (
               <>
                 {activePrompt.context.command ? (
                   <div className="flex items-start gap-1.5 rounded-lg border border-border bg-muted/45 px-2.5 py-1.5 font-mono text-[11px] text-foreground">
@@ -573,7 +526,72 @@ export function InteractivePromptCard({
                   </pre>
                 ) : null}
               </>
-            )}
+            ) : null}
+          </div>
+        ) : null}
+
+        {simplifyApprovalCards && hasSimplifiedDetails ? (
+          <div className="flex flex-col gap-1.5">
+            <button
+              aria-controls={detailsPanelId}
+              aria-expanded={simplifiedDetailsOpen}
+              className="inline-flex w-fit items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="herdr-prompt-details-toggle"
+              data-voice-close={simplifiedDetailsOpen ? "" : undefined}
+              onClick={() => setSimplifiedDetailsOpen((v) => !v)}
+              type="button"
+            >
+              <span>
+                {t(
+                  simplifiedDetailsOpen
+                    ? lm.approvalHideDetails
+                    : lm.approvalViewDetails,
+                )}
+              </span>
+              <Icon
+                className={cn(
+                  "transition-transform duration-150 motion-reduce:transition-none",
+                  simplifiedDetailsOpen && "rotate-180",
+                )}
+                icon={ArrowDown01Icon}
+                size={11}
+              />
+            </button>
+            {simplifiedDetailsOpen ? (
+              <div
+                className="flex flex-col gap-1.5"
+                data-testid="herdr-prompt-details-body"
+                id={detailsPanelId}
+              >
+                {activePrompt.context?.command ? (
+                  <div className="flex items-start gap-1.5 rounded-lg border border-border bg-muted/45 px-2.5 py-1.5 font-mono text-[11px] text-foreground">
+                    <Icon
+                      className="mt-0.5 shrink-0 text-muted-foreground"
+                      icon={CommandLineIcon}
+                      size={12}
+                    />
+                    <pre className="m-0 min-w-0 flex-1 whitespace-pre-wrap break-words">
+                      {activePrompt.context.command}
+                    </pre>
+                  </div>
+                ) : null}
+                {activePrompt.context?.raw ? (
+                  <pre className="m-0 max-h-24 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/35 p-2 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                    {activePrompt.context.raw}
+                  </pre>
+                ) : null}
+                {!activePrompt.context?.command &&
+                !activePrompt.context?.raw &&
+                trimmedScreenText ? (
+                  <pre
+                    className="m-0 max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/40 p-2 font-mono text-[11px] leading-relaxed text-foreground [overflow-wrap:anywhere]"
+                    data-testid="herdr-prompt-raw-screen"
+                  >
+                    {trimmedScreenText}
+                  </pre>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         ) : null}
 

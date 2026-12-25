@@ -5,7 +5,7 @@ import {
   CommandLineIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { Fragment, useState } from "react";
+import { Fragment, useId, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
@@ -49,6 +49,7 @@ export function CliActionDecisionView({
     resolveLayoutPolicyFromContext(useInterfaceMode()).simplifyApprovalCards;
   const [commandOpen, setCommandOpen] = useState(false);
   const [rationaleOpen, setRationaleOpen] = useState(false);
+  const detailsPanelId = useId();
   const sanitizedRationale = view.agent_rationale
     ? sanitizeAgentRationaleText(view.agent_rationale)
     : "";
@@ -175,6 +176,7 @@ export function CliActionDecisionView({
         {view.command_preview || (simplifyApprovalCards && diffRows.length) ? (
           <div className="border-t border-app-border pt-2">
             <button
+              aria-controls={detailsPanelId}
               aria-expanded={commandOpen}
               className="flex w-full items-center justify-between gap-2 rounded-md py-0.5 text-left text-xs font-medium text-app-muted transition-colors hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none"
               data-testid="cli-action-command-toggle"
@@ -204,7 +206,7 @@ export function CliActionDecisionView({
               />
             </button>
             {commandOpen ? (
-              <div className="mt-1.5 space-y-2">
+              <div className="mt-1.5 space-y-2" id={detailsPanelId}>
                 {simplifyApprovalCards ? (
                   <p className="font-mono text-[11px] text-app-muted">
                     {t(m.actionCodeLabel, { code: view.action_code })}

@@ -14,12 +14,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { InteractivePromptCard } from "@/features/herdr-core/alma-ux-lingerx/interactive-prompt-card";
+import { parsePrompt } from "@/features/herdr-core/alma-ux-lingerx/prompt-parser";
 import { TerminalConversation } from "@/features/herdr-core/terminal-conversation";
 import type { HerdrCoreClient } from "@/features/herdr-core/api";
 import type {
   HerdrCoreConversation,
   HerdrCoreTerminal,
 } from "@/features/herdr-core/types";
+import {
+  type CliActionConfirmationView,
+  resolveCliActionPresentation,
+} from "@/features/rooms/cards/cli-action-confirmation";
+import { CliActionDecisionView } from "@/features/rooms/cards/decision-cli-action-view";
 import { DecisionCard } from "@/features/rooms/cards/decision-card";
 import type { DecisionMessageCard } from "@/features/rooms/cards/room-message-card-contract";
 import { AdaptiveMessageBody } from "@/features/rooms/chat/adaptive-message-body";
@@ -35,6 +41,11 @@ import { setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { ComposerTools } from "./mode-controls";
+import {
+  CHOOSE_WORKING_FOLDER_EVENT,
+  EverydayWorkingFolderHeaderPill,
+  EverydayWorkingFolderInfoCard,
+} from "./working-folder-entry";
 import { InterfaceContext, type useInterfaceMode } from "./workspace-context";
 
 type WorkspaceContextValue = NonNullable<ReturnType<typeof useInterfaceMode>>;
@@ -545,10 +556,235 @@ describe("Phase 1B: Everyday conversation & interaction geek noise zero-out", ()
     const toggle = screen.getByTestId("herdr-prompt-details-toggle");
     expect(toggle).toHaveTextContent("View details");
     expect(toggle).not.toHaveAttribute("data-voice-risk");
+    const controlsId = toggle.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
     fireEvent.click(toggle);
-    expect(screen.getByTestId("herdr-prompt-details-body")).toHaveTextContent(
-      "rm -rf ./build-cache",
-    );
+    const detailsBody = screen.getByTestId("herdr-prompt-details-body");
+    expect(detailsBody).toHaveAttribute("id", controlsId);
+    expect(detailsBody).toHaveTextContent("rm -rf ./build-cache");
     expect(toggle).toHaveAttribute("data-voice-close", "");
+  });
+
+  it("wires aria-controls on CliActionDecisionView View details toggle to its collapsible details container", () => {
+    const view: CliActionConfirmationView = {
+      action_code: "privacy.mode.downgrade",
+      action_digest: "sha256:demo",
+      can_remember: false,
+      command_preview: "linger privacy mode set balanced",
+      domain: "privacy",
+      risk_level: "high",
+      target_summary: "Privacy mode",
+    };
+    const presentation = resolveCliActionPresentation(view);
+
+    render(
+      <InterfaceContext value={makeModeValue({ simple: true })}>
+        <CliActionDecisionView
+          presentation={presentation}
+          requesterName="Another Me"
+          view={view}
+        />
+      </InterfaceContext>,
+    );
+
+    const toggle = screen.getByTestId("cli-action-command-toggle");
+    const controlsId = toggle.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).not.toHaveAttribute("data-voice-risk");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const panel = document.getElementById(controlsId!);
+    expect(panel).not.toBeNull();
+    expect(panel).toHaveTextContent("linger privacy mode set balanced");
+  });
+
+  it("reveals screenText in Everyday Mode InteractivePromptCard for screenText-only prompts with and without a context panel", () => {
+    const terminal: HerdrCoreTerminal = {
+      address: "term-screen-only",
+      cols: 80,
+      created_ms: 1000,
+      cwd: "/tmp/demo",
+      labels: {},
+      name: "demo",
+      rows: 24,
+      state: "live",
+      status: { kind: "blocked" },
+      status_ms: 1001,
+      turn: 1,
+    };
+    const mockClient = {
+      readTerminal: vi.fn(),
+      sendKeys: vi.fn(),
+      sendPrompt: vi.fn(),
+    } as unknown as HerdrCoreClient;
+
+    // 1. Without a structured context panel (!hasContextPanel && Boolean(screenText))
+    const noContextScreen = [
+      "Choose how to proceed?",
+      "❯ 1. Continue now",
+      "  2. Cancel",
+      "Esc to cancel",
+    ].join("\n");
+    const parsedNoContext = parsePrompt(noContextScreen);
+    expect(parsedNoContext).not.toBeNull();
+    expect(parsedNoContext?.context).toBeNull();
+
+    const first = render(
+      <InterfaceContext value={makeModeValue({ simple: true })}>
+        <InteractivePromptCard
+          canWrite
+          client={mockClient}
+          screenText={noContextScreen}
+          terminal={terminal}
+        />
+      </InterfaceContext>,
+    );
+
+    const noContextToggle = screen.getByTestId("herdr-prompt-details-toggle");
+    expect(noContextToggle).toHaveAttribute("aria-expanded", "false");
+    expect(noContextToggle).not.toHaveAttribute("data-voice-risk");
+    expect(screen.queryByTestId("herdr-prompt-details-body")).toBeNull();
+    const noContextPanelId = noContextToggle.getAttribute("aria-controls");
+    expect(noContextPanelId).toBeTruthy();
+
+    fireEvent.click(noContextToggle);
+    const noContextBody = screen.getByTestId("herdr-prompt-details-body");
+    expect(noContextBody).toHaveAttribute("id", noContextPanelId);
+    expect(noContextBody).toHaveTextContent("Choose how to proceed?");
+    expect(noContextBody).toHaveTextContent("1. Continue now");
+    first.unmount();
+
+    // 2. With a structured context panel (title + detail, no command/raw — e.g. agy_approval)
+    const contextOnlyScreen = [
+      "┃ Approve file update?",
+      "┃ Wants to edit local settings",
+      "┃ ctrl+k approve · alt+j manage",
+      "────────────────────────────",
+    ].join("\n");
+    const parsedContextOnly = parsePrompt(contextOnlyScreen);
+    expect(parsedContextOnly).not.toBeNull();
+    expect(parsedContextOnly?.context).not.toBeNull();
+    expect(parsedContextOnly?.context?.detail.length).toBeGreaterThan(0);
+    expect(parsedContextOnly?.context?.command).toBeNull();
+    expect(parsedContextOnly?.context?.raw).toBeUndefined();
+
+    render(
+      <InterfaceContext value={makeModeValue({ simple: true })}>
+        <InteractivePromptCard
+          canWrite
+          client={mockClient}
+          screenText={contextOnlyScreen}
+          terminal={terminal}
+        />
+      </InterfaceContext>,
+    );
+
+    const contextToggle = screen.getByTestId("herdr-prompt-details-toggle");
+    expect(contextToggle).toHaveAttribute("aria-expanded", "false");
+    expect(contextToggle).not.toHaveAttribute("data-voice-risk");
+    expect(screen.queryByTestId("herdr-prompt-details-body")).toBeNull();
+    const contextPanelId = contextToggle.getAttribute("aria-controls");
+    expect(contextPanelId).toBeTruthy();
+
+    fireEvent.click(contextToggle);
+    const contextBody = screen.getByTestId("herdr-prompt-details-body");
+    expect(contextBody).toHaveAttribute("id", contextPanelId);
+    expect(
+      within(contextBody).getByTestId("herdr-prompt-raw-screen"),
+    ).toHaveTextContent("ctrl+k approve · alt+j manage");
+  });
+
+  it("invokes pickAndSetAssistantOverride strictly once when both header pill and info card listen to CHOOSE_WORKING_FOLDER_EVENT", async () => {
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    let resolveFirstPick:
+      | ((value: { readonly ok: boolean; readonly canceled?: boolean }) => void)
+      | null = null;
+    const pickAndSetAssistantOverride = vi.fn(
+      () =>
+        new Promise<{ readonly ok: boolean; readonly canceled?: boolean }>(
+          (resolve) => {
+            if (!resolveFirstPick) {
+              resolveFirstPick = resolve;
+            } else {
+              resolve({ ok: true, canceled: true });
+            }
+          },
+        ),
+    );
+    const getSummary = vi.fn(async () => ({
+      effectiveDefaultRoot: "/Users/demo/LingerX/Assistants",
+      assistants: [
+        {
+          agentId: "agent-mgmt-1",
+          effectivePath: "/Users/demo/Documents/TripNotes",
+          isCustomOverride: true,
+        },
+      ],
+    }));
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      assistantWorkspaces: {
+        getSummary,
+        openFolder: vi.fn(async () => ({ ok: true })),
+        pickAndSetAssistantOverride,
+      },
+    };
+
+    try {
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <EverydayWorkingFolderHeaderPill
+            agentManagementId="agent-mgmt-1"
+            displayName="Another Me"
+            tenantId="tenant-northstar"
+          />
+          <EverydayWorkingFolderInfoCard
+            agentManagementId="agent-mgmt-1"
+            displayName="Another Me"
+            tenantId="tenant-northstar"
+          />
+        </QueryClientProvider>,
+      );
+
+      await screen.findByTestId("everyday-working-folder-pill");
+      await screen.findByTestId("everyday-working-folder-card");
+
+      // Dispatch cancelable event while both components are mounted: must invoke strictly once.
+      window.dispatchEvent(
+        new CustomEvent(CHOOSE_WORKING_FOLDER_EVENT, { cancelable: true }),
+      );
+      expect(pickAndSetAssistantOverride).toHaveBeenCalledTimes(1);
+
+      // A second dispatch while the first OS picker is still in-flight is also guarded.
+      window.dispatchEvent(
+        new CustomEvent(CHOOSE_WORKING_FOLDER_EVENT, { cancelable: true }),
+      );
+      expect(pickAndSetAssistantOverride).toHaveBeenCalledTimes(1);
+
+      // After the first picker resolves, a subsequent user click opens the picker cleanly again.
+      resolveFirstPick!({ ok: true, canceled: true });
+      await waitFor(() => {
+        expect(
+          screen.getByRole("button", { name: "Change folder…" }),
+        ).not.toBeDisabled();
+      });
+
+      window.dispatchEvent(
+        new CustomEvent(CHOOSE_WORKING_FOLDER_EVENT, { cancelable: true }),
+      );
+      await waitFor(() => {
+        expect(pickAndSetAssistantOverride).toHaveBeenCalledTimes(2);
+      });
+    } finally {
+      if (prevDesktop === undefined) {
+        delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+      } else {
+        (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+      }
+    }
   });
 });

@@ -114,7 +114,9 @@ export function ComposerTools({ attach }: { attach: () => void }) {
             label: t(lm.composerWorkingFolderAction),
             onSelect: () => {
               window.dispatchEvent(
-                new CustomEvent(CHOOSE_WORKING_FOLDER_EVENT),
+                new CustomEvent(CHOOSE_WORKING_FOLDER_EVENT, {
+                  cancelable: true,
+                }),
               );
             },
           },

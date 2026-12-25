@@ -57,6 +57,8 @@ interface AssistantWorkspacesBridgeLite {
 
 export const CHOOSE_WORKING_FOLDER_EVENT = "linger:choose-working-folder";
 
+let chooseWorkingFolderInFlight = false;
+
 export function hasDesktopWorkingFolderBridge(): boolean {
   return Boolean(getWorkspacesBridge());
 }
@@ -171,7 +173,8 @@ function useAssistantWorkingFolder({
   }
 
   async function changeFolder() {
-    if (!api || !trimmedAgentId || busy) return;
+    if (!api || !trimmedAgentId || busy || chooseWorkingFolderInFlight) return;
+    chooseWorkingFolderInFlight = true;
     setBusy(true);
     try {
       const res = await api.pickAndSetAssistantOverride({
@@ -198,6 +201,7 @@ function useAssistantWorkingFolder({
         tone: "danger",
       });
     } finally {
+      chooseWorkingFolderInFlight = false;
       setBusy(false);
     }
   }
@@ -271,7 +275,9 @@ export function EverydayWorkingFolderHeaderPill({
 
   useEffect(() => {
     if (!folder.available || typeof window === "undefined") return;
-    const onChoose = () => {
+    const onChoose = (event: Event) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
       void changeFolderRef.current();
     };
     window.addEventListener(CHOOSE_WORKING_FOLDER_EVENT, onChoose);
@@ -373,7 +379,9 @@ export function EverydayWorkingFolderInfoCard({
 
   useEffect(() => {
     if (!folder.available || typeof window === "undefined") return;
-    const onChoose = () => {
+    const onChoose = (event: Event) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
       void changeFolderRef.current();
     };
     window.addEventListener(CHOOSE_WORKING_FOLDER_EVENT, onChoose);
