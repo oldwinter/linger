@@ -141,7 +141,7 @@ func probeCommand(ctx context.Context, c command) (string, error) {
 		diagnosticWriter.flush()
 		return strings.TrimSpace(out.String() + "\n" + diagnostics.String()), err
 	}
-	return strings.TrimSpace(out.String()), nil
+	return strings.TrimSpace(out.String()), err
 }
 
 func blocked(kind, host string) bool {

@@ -213,17 +213,22 @@ func TestOnlineAuthFallback(t *testing.T) {
 
 func TestOnlineAuthFlagOnStderr(t *testing.T) {
 	dir := t.TempDir()
-	executable(t, dir, "railway", `if [ "$2" = "--json" ]; then
+	m := testManager(t, dir)
+	r, _ := lookup("railway")
+	for _, tc := range []struct{ fallback, state string }{
+		{"echo example", "logged_in"},
+		{"exit 1", "logged_out"},
+	} {
+		executable(t, dir, "railway", `if [ "$2" = "--json" ]; then
   echo "error: unexpected argument '--json' found" >&2
   exit 1
 fi
-echo example`)
-	m := testManager(t, dir)
-	r, _ := lookup("railway")
-	e := Entry{ID: r.id, BinaryPath: filepath.Join(dir, r.id)}
-	m.online(t.Context(), dir, r, &e)
-	if e.AuthState != "logged_in" {
-		t.Fatal(e.AuthState)
+`+tc.fallback)
+		e := Entry{ID: r.id, BinaryPath: filepath.Join(dir, r.id)}
+		m.online(t.Context(), dir, r, &e)
+		if e.AuthState != tc.state {
+			t.Errorf("fallback %q: got %s, want %s", tc.fallback, e.AuthState, tc.state)
+		}
 	}
 }
 
