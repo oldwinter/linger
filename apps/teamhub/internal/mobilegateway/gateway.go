@@ -135,6 +135,8 @@ type Gateway struct {
 	// sockets in tests.
 	spareIdleTimeout time.Duration
 	pendingTimeout   time.Duration
+	// relayDialOpts customizes relay dialer options in tests (nil in production).
+	relayDialOpts func(relayDialOptions) relayDialOptions
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}

@@ -1,0 +1,1041 @@
+package mobilegateway
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"errors"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+)
+
+func generateTestRelayCert(t *testing.T, dnsNames []string) (tls.Certificate, *x509.CertPool, string) {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Linger Test Relay CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsNames[0]},
+		DNSNames:     dnsNames,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafCert, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spkiSum := sha256.Sum256(leafCert.RawSubjectPublicKeyInfo)
+	spkiPin := base64.RawURLEncoding.EncodeToString(spkiSum[:])
+
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	return tls.Certificate{
+		Certificate: [][]byte{leafDER, caDER},
+		PrivateKey:  leafKey,
+		Leaf:        leafCert,
+	}, pool, spkiPin
+}
+
+type testConnectProxy struct {
+	addr          string
+	acceptHits    atomic.Int32
+	connectHits   atomic.Int32
+	mu            sync.Mutex
+	lastAuth      string
+	lastTarget    string
+	customStatus  string
+	customHeaders string
+}
+
+func startTestConnectProxy(t *testing.T, targetMap map[string]string) *testConnectProxy {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &testConnectProxy{addr: ln.Addr().String()}
+
+	go func() {
+		for {
+			clientConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			p.acceptHits.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if req.Method != http.MethodConnect {
+					_, _ = io.WriteString(c, "HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+					return
+				}
+				p.connectHits.Add(1)
+				p.mu.Lock()
+				p.lastAuth = req.Header.Get("Proxy-Authorization")
+				p.lastTarget = req.Host
+				customStatus := p.customStatus
+				customHeaders := p.customHeaders
+				p.mu.Unlock()
+
+				if customStatus != "" {
+					_, _ = io.WriteString(c, "HTTP/1.1 "+customStatus+"\r\n"+customHeaders+"\r\n")
+					return
+				}
+				backendAddr, ok := targetMap[req.Host]
+				if !ok {
+					_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				upConn, err := net.DialTimeout("tcp", backendAddr, 2*time.Second)
+				if err != nil {
+					_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer upConn.Close()
+				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(upConn, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(c, upConn); done <- struct{}{} }()
+				<-done
+			}(clientConn)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return p
+}
+
+func startTestTLSRelayServer(t *testing.T, cert tls.Certificate, handler http.Handler) string {
+	t.Helper()
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn := tls.NewListener(rawLn, &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	})
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(tlsLn) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return rawLn.Addr().String()
+}
+
+func emptyEnv(string) string { return "" }
+
+func envMap(values map[string]string) func(string) string {
+	return func(key string) string {
+		return values[key]
+	}
+}
+
+func emptySystemProxyResolver() *systemProxyResolver {
+	return newSystemProxyResolver(time.Minute, time.Second, time.Now, func(context.Context) (systemProxyConfig, error) {
+		return systemProxyConfig{}, nil
+	})
+}
+
+func fixedSystemProxyResolver(cfg systemProxyConfig) *systemProxyResolver {
+	return newSystemProxyResolver(time.Minute, time.Second, time.Now, func(context.Context) (systemProxyConfig, error) {
+		return cfg, nil
+	})
+}
+
+// Scenario A: Direct TUN Fake-IP (198.18.0.0/15) without a usable local proxy
+// stays fail-closed and returns an actionable diagnostic hint.
+func TestRelayDirectTUNFakeIPWithoutProxyFailsClosedWithHint(t *testing.T) {
+	t.Parallel()
+
+	for _, fakeIP := range []string{"198.18.0.53", "198.19.255.254", "::ffff:198.18.0.9"} {
+		t.Run("direct_dns_"+fakeIP, func(t *testing.T) {
+			t.Parallel()
+			dialer, err := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+				publicOnly: true,
+				endpoint:   "wss://relay.test.example/v1/host",
+				getenv:     emptyEnv,
+				sysProxy:   emptySystemProxyResolver(),
+				directLookup: func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr(fakeIP)}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("relayDialerForLinkWithOptions: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			conn, resp, err := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatal("expected direct TUN Fake-IP dial to fail closed")
+			}
+			if !errors.Is(err, errRelayAddress) {
+				t.Fatalf("err = %v, want errors.Is(_, errRelayAddress)", err)
+			}
+			if !errors.Is(err, errRelayTUNFakeIP) {
+				t.Fatalf("err = %v, want errors.Is(_, errRelayTUNFakeIP)", err)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "198.18.0.0/15") || !strings.Contains(msg, "proxy") {
+				t.Fatalf("expected actionable TUN Fake-IP diagnostic hint, got: %s", msg)
+			}
+		})
+	}
+
+	t.Run("no_proxy_bypasses_env_and_system_proxy_and_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		proxy := startTestConnectProxy(t, map[string]string{})
+		dialer, err := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+			publicOnly: true,
+			endpoint:   "wss://relay.test.example/v1/host",
+			getenv: envMap(map[string]string{
+				"HTTPS_PROXY": "http://" + proxy.addr,
+				"NO_PROXY":    "relay.test.example",
+			}),
+			sysProxy: fixedSystemProxyResolver(parseDarwinScutilProxy(
+				"HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890\n",
+			)),
+			directLookup: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("198.18.0.53")}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("relayDialerForLinkWithOptions: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, resp, err := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, errRelayAddress) || !errors.Is(err, errRelayTUNFakeIP) {
+			t.Fatalf("err = %v, want errRelayAddress + errRelayTUNFakeIP", err)
+		}
+		if proxy.connectHits.Load() != 0 {
+			t.Fatalf("NO_PROXY host contacted proxy %d times, want 0", proxy.connectHits.Load())
+		}
+	})
+}
+
+// Scenario B: Under TUN Fake-IP, a public wss:// relay connects through a local
+// loopback HTTP CONNECT proxy with full end-to-end TLS (CA + SNI and SPKI pin),
+// Ed25519 challenge verification, and WebSocket frame exchange.
+func TestRelayTUNFakeIPConnectsViaLoopbackConnectProxy(t *testing.T) {
+	t.Parallel()
+
+	idPub, idPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idPubB64 := base64.RawURLEncoding.EncodeToString(idPub)
+
+	cert, pool, spkiPin := generateTestRelayCert(t, []string{"relay.test.example"})
+	relaySrv := &testRelayServer{identityPub: idPub, identityPriv: idPriv, sign: true}
+	var observedSNI atomic.Value
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/host", func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			observedSNI.Store(r.TLS.ServerName)
+		}
+		relaySrv.handleHost(w, r)
+	})
+	mux.HandleFunc("/v1/host/data/conn-1", func(w http.ResponseWriter, r *http.Request) {
+		u := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		conn, upErr := u.Upgrade(w, r, nil)
+		if upErr != nil {
+			return
+		}
+		defer conn.Close()
+		kind, payload, readErr := conn.ReadMessage()
+		if readErr != nil {
+			return
+		}
+		_ = conn.WriteMessage(kind, append([]byte("echo:"), payload...))
+	})
+	backendAddr := startTestTLSRelayServer(t, cert, mux)
+
+	modes := []struct {
+		name       string
+		useEnv     bool
+		useSPKIPin bool
+	}{
+		{name: "explicit_https_proxy_ca_sni", useEnv: true, useSPKIPin: false},
+		{name: "system_loopback_proxy_ca_sni", useEnv: false, useSPKIPin: false},
+		{name: "explicit_https_proxy_spki_pin", useEnv: true, useSPKIPin: true},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := startTestConnectProxy(t, map[string]string{
+				"relay.test.example:443": backendAddr,
+			})
+			var dnsCalls atomic.Int32
+
+			key, keyErr := NewStaticKey(make([]byte, 32))
+			if keyErr != nil {
+				t.Fatal(keyErr)
+			}
+			gw := New(Config{
+				Key:          key,
+				ComputerName: "FakeIPHost",
+			}, http.NotFoundHandler(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+			_, proxyPort, splitErr := net.SplitHostPort(proxy.addr)
+			if splitErr != nil {
+				t.Fatal(splitErr)
+			}
+			gw.relayDialOpts = func(opts relayDialOptions) relayDialOptions {
+				opts.rootCAs = pool
+				opts.directLookup = func(context.Context, string, string) ([]netip.Addr, error) {
+					dnsCalls.Add(1)
+					return []netip.Addr{netip.MustParseAddr("198.18.0.53")}, nil
+				}
+				if tc.useEnv {
+					opts.getenv = envMap(map[string]string{"HTTPS_PROXY": "http://" + proxy.addr})
+					opts.sysProxy = emptySystemProxyResolver()
+				} else {
+					opts.getenv = emptyEnv
+					opts.sysProxy = fixedSystemProxyResolver(parseDarwinScutilProxy(
+						"HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : " + proxyPort + "\n",
+					))
+				}
+				return opts
+			}
+
+			link := &relayLink{
+				url:             "wss://relay.test.example",
+				publicOnly:      true,
+				staticPublicKey: idPubB64,
+			}
+			if tc.useSPKIPin {
+				link.spkiPins = []string{spkiPin}
+			}
+
+			// 1. Control link reaches ready over CONNECT tunnel + TLS + Ed25519 challenge.
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			errCh := make(chan error, 1)
+			go func() { errCh <- gw.relayControl(ctx, link) }()
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) && !link.ready.Load() {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !link.ready.Load() {
+				cancel()
+				t.Fatalf("relay control did not become ready via proxy; err=%v", <-errCh)
+			}
+
+			// 2. Data socket exchanges binary frames over CONNECT tunnel + TLS.
+			wire := gw.dialRelaySocket(ctx, link, "conn-1", "ticket-1")
+			if wire == nil {
+				cancel()
+				t.Fatal("dialRelaySocket returned nil over loopback proxy")
+			}
+			if err := wire.Write(ctx, []byte("ping-frame")); err != nil {
+				wire.Close(websocket.CloseNormalClosure, "")
+				cancel()
+				t.Fatalf("wire.Write: %v", err)
+			}
+			gotFrame, err := wire.Read(ctx)
+			wire.Close(websocket.CloseNormalClosure, "")
+			if err != nil {
+				cancel()
+				t.Fatalf("wire.Read: %v", err)
+			}
+			if string(gotFrame) != "echo:ping-frame" {
+				cancel()
+				t.Fatalf("data frame = %q, want %q", string(gotFrame), "echo:ping-frame")
+			}
+
+			cancel()
+			<-errCh
+
+			if dnsCalls.Load() != 0 {
+				t.Fatalf("expected 0 local DNS Fake-IP lookups when proxied, got %d", dnsCalls.Load())
+			}
+			if proxy.connectHits.Load() < 2 {
+				t.Fatalf("expected >= 2 CONNECT tunnels (control + data), got %d", proxy.connectHits.Load())
+			}
+			if gotSNI, _ := observedSNI.Load().(string); gotSNI != "relay.test.example" {
+				t.Fatalf("TLS SNI = %q, want %q", gotSNI, "relay.test.example")
+			}
+		})
+	}
+}
+
+// Scenario C: Even when an explicit or system loopback proxy is active,
+// IP literals, local/internal hostnames, non-wss schemes, invalid TLS certs,
+// wrong SNI, and HTTP 302 redirects to private targets are 100% blocked.
+func TestRelayProxyBlocksSSRFBadTLSWrongSNIAndRedirects(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ssrf_targets_and_non_wss_never_touch_proxy", func(t *testing.T) {
+		t.Parallel()
+		proxy := startTestConnectProxy(t, map[string]string{})
+		_, proxyPort, err := net.SplitHostPort(proxy.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		blockedTargets := []string{
+			"wss://127.0.0.1:443/v1/host",
+			"wss://169.254.169.254/v1/host",
+			"wss://198.18.0.53/v1/host",
+			"wss://localhost/v1/host",
+			"wss://[::1]/v1/host",
+			"wss://relay.local/v1/host",
+			"wss://10.0.0.1/v1/host",
+			"wss://relay.internal/v1/host",
+			"wss://metadata.google.internal/v1/host",
+			"wss://0x7f000001/v1/host",
+			"wss://singlelabel/v1/host",
+			"ws://relay.test.example/v1/host",
+			"http://relay.test.example/v1/host",
+			"https://relay.test.example/v1/host",
+		}
+
+		for _, target := range blockedTargets {
+			t.Run(target, func(t *testing.T) {
+				before := proxy.connectHits.Load()
+				dialer, dialerErr := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+					publicOnly: true,
+					endpoint:   target,
+					getenv:     envMap(map[string]string{"HTTPS_PROXY": "http://" + proxy.addr}),
+					sysProxy: fixedSystemProxyResolver(parseDarwinScutilProxy(
+						"HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : " + proxyPort + "\n",
+					)),
+					directLookup: func(context.Context, string, string) ([]netip.Addr, error) {
+						return []netip.Addr{netip.MustParseAddr("198.18.0.53")}, nil
+					},
+				})
+				if dialerErr != nil {
+					t.Fatalf("relayDialerForLinkWithOptions(%q): %v", target, dialerErr)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				conn, resp, err := dialer.DialContext(ctx, target, nil)
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				if conn != nil {
+					_ = conn.Close()
+					t.Fatalf("target %q unexpectedly connected", target)
+				}
+				if err == nil {
+					t.Fatalf("target %q succeeded, want rejection", target)
+				}
+				if proxy.connectHits.Load() != before {
+					t.Fatalf("target %q reached proxy (%d hits), want 0", target, proxy.connectHits.Load()-before)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid_tls_cert_and_wrong_sni_rejected_over_proxy", func(t *testing.T) {
+		t.Parallel()
+		wrongCert, wrongPool, _ := generateTestRelayCert(t, []string{"other.test.example"})
+		_, trustedOtherPool, _ := generateTestRelayCert(t, []string{"relay.test.example"})
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/host", func(w http.ResponseWriter, r *http.Request) {
+			u := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			if c, err := u.Upgrade(w, r, nil); err == nil {
+				_ = c.Close()
+			}
+		})
+		wrongBackend := startTestTLSRelayServer(t, wrongCert, mux)
+		proxy := startTestConnectProxy(t, map[string]string{
+			"relay.test.example:443": wrongBackend,
+		})
+
+		cases := []struct {
+			name    string
+			rootCAs *x509.CertPool
+		}{
+			{name: "wrong_sni_valid_ca", rootCAs: wrongPool},
+			{name: "untrusted_ca", rootCAs: trustedOtherPool},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dialer, err := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+					publicOnly: true,
+					endpoint:   "wss://relay.test.example/v1/host",
+					getenv:     envMap(map[string]string{"HTTPS_PROXY": "http://" + proxy.addr}),
+					sysProxy:   emptySystemProxyResolver(),
+					rootCAs:    tc.rootCAs,
+				})
+				if err != nil {
+					t.Fatalf("relayDialerForLinkWithOptions: %v", err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				conn, resp, err := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				if conn != nil {
+					_ = conn.Close()
+					t.Fatalf("%s: unexpectedly accepted invalid TLS certificate", tc.name)
+				}
+				if err == nil {
+					t.Fatalf("%s: expected TLS verification error", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("http_302_redirect_to_private_target_blocked_at_relay_and_proxy", func(t *testing.T) {
+		t.Parallel()
+		var victimHits atomic.Int32
+		victim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			victimHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer victim.Close()
+
+		// 1. Relay responds with HTTP 302 pointing at loopback victim.
+		cert, pool, _ := generateTestRelayCert(t, []string{"relay.test.example"})
+		redirectMux := http.NewServeMux()
+		redirectMux.HandleFunc("/v1/host", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, victim.URL+"/internal", http.StatusFound)
+		})
+		redirectBackend := startTestTLSRelayServer(t, cert, redirectMux)
+		proxy := startTestConnectProxy(t, map[string]string{
+			"relay.test.example:443": redirectBackend,
+		})
+
+		dialer, err := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+			publicOnly: true,
+			endpoint:   "wss://relay.test.example/v1/host",
+			getenv:     envMap(map[string]string{"HTTPS_PROXY": "http://" + proxy.addr}),
+			sysProxy:   emptySystemProxyResolver(),
+			rootCAs:    pool,
+		})
+		if err != nil {
+			t.Fatalf("relayDialerForLinkWithOptions: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, resp, err := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if !errors.Is(err, websocket.ErrBadHandshake) {
+			t.Fatalf("relay 302 err = %v, want websocket.ErrBadHandshake", err)
+		}
+
+		// 2. Proxy itself answers CONNECT with HTTP 302 pointing at loopback victim.
+		proxy.mu.Lock()
+		proxy.customStatus = "302 Found"
+		proxy.customHeaders = "Location: " + victim.URL + "/proxy-redirect\r\n"
+		proxy.mu.Unlock()
+
+		conn2, resp2, err2 := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+		if resp2 != nil && resp2.Body != nil {
+			_ = resp2.Body.Close()
+		}
+		if conn2 != nil {
+			_ = conn2.Close()
+		}
+		if err2 == nil {
+			t.Fatal("proxy 302 CONNECT unexpectedly succeeded")
+		}
+		if victimHits.Load() != 0 {
+			t.Fatalf("private redirect target received %d hits, want 0", victimHits.Load())
+		}
+	})
+
+	t.Run("disallowed_explicit_proxy_urls_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		for _, badProxy := range []string{
+			"http://169.254.169.254:80",
+			"http://198.18.0.1:7890",
+			"http://metadata.google.internal:80",
+			"ftp://127.0.0.1:7890",
+			"http://127.0.0.1:99999",
+		} {
+			dialer, err := relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+				publicOnly: true,
+				endpoint:   "wss://relay.test.example/v1/host",
+				getenv:     envMap(map[string]string{"HTTPS_PROXY": badProxy}),
+				sysProxy:   emptySystemProxyResolver(),
+			})
+			if err != nil {
+				t.Fatalf("relayDialerForLinkWithOptions(%q): %v", badProxy, err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_, resp, dialErr := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+			cancel()
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if !errors.Is(dialErr, errRelayProxyConfig) {
+				t.Fatalf("badProxy %q dialErr = %v, want errRelayProxyConfig", badProxy, dialErr)
+			}
+		}
+	})
+}
+
+// Scenario D: Air-Gapped mode blocks all outbound proxy connections (0 TCP
+// accepts, 0 CONNECT requests, 0 system proxy probes) even when HTTPS_PROXY or
+// a loopback system proxy is configured.
+func TestRelayAirGappedBlocksLoopbackProxyWithZeroConnections(t *testing.T) {
+	_, _ = airgap.SetEnabled(false, "test", false)
+	t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "test", false) })
+
+	proxy := startTestConnectProxy(t, map[string]string{})
+	_, proxyPort, err := net.SplitHostPort(proxy.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sysProbes atomic.Int32
+	sysResolver := newSystemProxyResolver(time.Minute, time.Second, time.Now, func(context.Context) (systemProxyConfig, error) {
+		sysProbes.Add(1)
+		return parseDarwinScutilProxy("HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : " + proxyPort + "\n"), nil
+	})
+
+	t.Setenv("HTTPS_PROXY", "http://"+proxy.addr)
+
+	// 1. Per-Gateway Air-Gapped mode.
+	ledger := &networkactivity.Ledger{}
+	key, err := NewStaticKey(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := New(Config{
+		Key:            key,
+		ComputerName:   "AirgapProxyHost",
+		ActivityLedger: ledger,
+	}, http.NotFoundHandler(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	gw.relayDialOpts = func(opts relayDialOptions) relayDialOptions {
+		opts.sysProxy = sysResolver
+		return opts
+	}
+	gw.SetAirGapped(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = gw.relayControl(ctx, &relayLink{url: "wss://relay.test.example", publicOnly: true})
+	if !errors.Is(err, networkactivity.ErrBlocked) {
+		t.Fatalf("gateway airgap relayControl err = %v, want networkactivity.ErrBlocked", err)
+	}
+
+	// 2. Global airgap.SetEnabled(true) with direct dialer construction.
+	if _, err := airgap.SetEnabled(true, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	dialer, err := relayDialerForLinkWithOptions(ctx, relayDialOptions{
+		publicOnly: true,
+		endpoint:   "wss://relay.test.example/v1/host",
+		ledger:     ledger,
+		sysProxy:   sysResolver,
+	})
+	if err != nil {
+		t.Fatalf("relayDialerForLinkWithOptions under airgap: %v", err)
+	}
+	_, resp, dialErr := dialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(dialErr, airgap.ErrBlocked) {
+		t.Fatalf("global airgap DialContext err = %v, want airgap.ErrBlocked", dialErr)
+	}
+
+	// 3. Mid-dial toggle: dialer built before airgap enabled, then airgap turns ON before DialContext.
+	if _, err := airgap.SetEnabled(false, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	preBuiltDialer, err := relayDialerForLinkWithOptions(ctx, relayDialOptions{
+		publicOnly: true,
+		endpoint:   "wss://relay.test.example/v1/host",
+		ledger:     ledger,
+		getenv:     envMap(map[string]string{"HTTPS_PROXY": "http://" + proxy.addr}),
+		sysProxy:   emptySystemProxyResolver(),
+	})
+	if err != nil {
+		t.Fatalf("preBuiltDialer: %v", err)
+	}
+	if _, err := airgap.SetEnabled(true, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	_, resp2, dialErr2 := preBuiltDialer.DialContext(ctx, "wss://relay.test.example/v1/host", nil)
+	if resp2 != nil && resp2.Body != nil {
+		_ = resp2.Body.Close()
+	}
+	if !errors.Is(dialErr2, airgap.ErrBlocked) {
+		t.Fatalf("mid-dial airgap err = %v, want airgap.ErrBlocked", dialErr2)
+	}
+
+	if proxy.acceptHits.Load() != 0 || proxy.connectHits.Load() != 0 {
+		t.Fatalf("loopback proxy received accept=%d connect=%d under Air-Gapped mode, want 0/0",
+			proxy.acceptHits.Load(), proxy.connectHits.Load())
+	}
+	if sysProbes.Load() != 0 {
+		t.Fatalf("system proxy probed %d times under Air-Gapped mode, want 0", sysProbes.Load())
+	}
+}
+
+// Scenario E: Credentialed HTTPS_PROXY=http://user:secret@127.0.0.1:<port>
+// never leaks username, password, or basic auth token in errors or slog logs.
+func TestRelayProxyErrorAndLogNeverLeakCredentials(t *testing.T) {
+	t.Parallel()
+
+	proxy := startTestConnectProxy(t, map[string]string{})
+	basicToken := base64.StdEncoding.EncodeToString([]byte("user:secret"))
+	proxy.mu.Lock()
+	// Hostile/verbose proxy echoing credentials in the HTTP status line.
+	proxy.customStatus = "407 Proxy Auth Failed for user:secret (" + basicToken + ")"
+	proxy.mu.Unlock()
+
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	cases := []struct {
+		name     string
+		proxyEnv string
+	}{
+		{name: "proxy_407_echoing_credentials", proxyEnv: "http://user:secret@" + proxy.addr},
+		{name: "proxy_connection_refused", proxyEnv: "http://user:secret@" + closedAddr},
+		{name: "disallowed_proxy_scheme", proxyEnv: "ftp://user:secret@127.0.0.1:7890"},
+		{name: "disallowed_proxy_imds", proxyEnv: "http://user:secret@169.254.169.254:80"},
+		{name: "malformed_proxy_port", proxyEnv: "http://user:secret@127.0.0.1:badport"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			key, keyErr := NewStaticKey(make([]byte, 32))
+			if keyErr != nil {
+				t.Fatal(keyErr)
+			}
+			gw := New(Config{
+				Key:          key,
+				ComputerName: "RedactHost",
+			}, http.NotFoundHandler(), nil, logger)
+			gw.relayDialOpts = func(opts relayDialOptions) relayDialOptions {
+				opts.getenv = envMap(map[string]string{"HTTPS_PROXY": tc.proxyEnv})
+				opts.sysProxy = emptySystemProxyResolver()
+				return opts
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			dialErr := gw.relayControl(ctx, &relayLink{
+				url:        "wss://relay.test.example",
+				publicOnly: true,
+			})
+			if dialErr == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+			logger.Warn("mobile.relay_disconnected", "relay", "wss://relay.test.example", "error", dialErr)
+
+			checkNoSecret := func(label, text string) {
+				t.Helper()
+				for _, forbidden := range []string{"user", "secret", basicToken} {
+					if strings.Contains(text, forbidden) {
+						t.Fatalf("%s leaked %q in %q", label, forbidden, text)
+					}
+				}
+			}
+			checkNoSecret("error", dialErr.Error())
+			if unwrapped := errors.Unwrap(dialErr); unwrapped != nil {
+				checkNoSecret("unwrapped error", unwrapped.Error())
+			}
+			checkNoSecret("slog JSON", logBuf.String())
+		})
+	}
+}
+
+// Scenario F: macOS `scutil --proxy` and Windows Internet Settings parsing,
+// loopback-only enforcement, ExceptionsList matching, safe malformed fallback,
+// TTL caching, concurrent coalescing, and bounded timeout.
+func TestDarwinScutilAndWindowsSystemProxyParsingCacheAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("scutil_https_enable_and_exceptions", func(t *testing.T) {
+		t.Parallel()
+		sample := `<dictionary> {
+  ExceptionsList : <array> {
+    0 : *zhihu.com
+    1 : localhost
+    2 : *.local
+    3 : bypass.example.com
+  }
+  HTTPEnable : 1
+  HTTPPort : 7891
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+}`
+		cfg := parseDarwinScutilProxy(sample)
+		if cfg.proxyURL == nil || cfg.proxyURL.String() != "http://127.0.0.1:7890" {
+			t.Fatalf("proxyURL = %v, want http://127.0.0.1:7890", cfg.proxyURL)
+		}
+		if !matchesProxyException("bypass.example.com", cfg.exceptionsList) {
+			t.Fatal("expected bypass.example.com to match ExceptionsList")
+		}
+		if !matchesProxyException("www.zhihu.com", cfg.exceptionsList) {
+			t.Fatal("expected www.zhihu.com to match *zhihu.com")
+		}
+		if matchesProxyException("relay.test.example", cfg.exceptionsList) {
+			t.Fatal("relay.test.example should not match ExceptionsList")
+		}
+	})
+
+	t.Run("scutil_http_fallback_when_https_disabled", func(t *testing.T) {
+		t.Parallel()
+		sample := `<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+}`
+		cfg := parseDarwinScutilProxy(sample)
+		if cfg.proxyURL == nil || cfg.proxyURL.String() != "http://127.0.0.1:7890" {
+			t.Fatalf("proxyURL = %v, want http://127.0.0.1:7890", cfg.proxyURL)
+		}
+	})
+
+	t.Run("scutil_ipv6_and_localhost_loopback_accepted", func(t *testing.T) {
+		t.Parallel()
+		cfg6 := parseDarwinScutilProxy("HTTPSEnable : 1\nHTTPSProxy : ::1\nHTTPSPort : 7890\n")
+		if cfg6.proxyURL == nil || cfg6.proxyURL.String() != "http://[::1]:7890" {
+			t.Fatalf("IPv6 loopback proxyURL = %v, want http://[::1]:7890", cfg6.proxyURL)
+		}
+		cfgLocal := parseDarwinScutilProxy("HTTPEnable : 1\nHTTPProxy : localhost\nHTTPPort : 8888\n")
+		if cfgLocal.proxyURL == nil || cfgLocal.proxyURL.String() != "http://localhost:8888" {
+			t.Fatalf("localhost proxyURL = %v, want http://localhost:8888", cfgLocal.proxyURL)
+		}
+	})
+
+	t.Run("scutil_non_loopback_proxies_ignored", func(t *testing.T) {
+		t.Parallel()
+		for _, host := range []string{
+			"192.168.1.5",
+			"10.0.0.2",
+			"198.18.0.1",
+			"169.254.169.254",
+			"proxy.corp.example",
+			"api.localhost",
+			"::ffff:127.0.0.1",
+			"0.0.0.0",
+		} {
+			raw := "HTTPSEnable : 1\nHTTPSProxy : " + host + "\nHTTPSPort : 7890\nHTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 7890\n"
+			cfg := parseDarwinScutilProxy(raw)
+			if cfg.proxyURL != nil {
+				t.Fatalf("non-loopback HTTPSProxy %q was not ignored: got %v", host, cfg.proxyURL)
+			}
+		}
+	})
+
+	t.Run("scutil_malformed_and_oversized_degrade_safely", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []string{
+			"",
+			"garbage without colons\n{{{",
+			"HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 0\n",
+			"HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 99999\n",
+			"HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : notaport\n",
+			"HTTPSEnable : 1\nHTTPSProxy : user:pass@127.0.0.1\nHTTPSPort : 7890\n",
+			strings.Repeat("x", maxSystemProxyOutputBytes+1024),
+		} {
+			cfg := parseDarwinScutilProxy(bad)
+			if cfg.proxyURL != nil {
+				t.Fatalf("malformed scutil input produced non-nil proxy %v", cfg.proxyURL)
+			}
+		}
+	})
+
+	t.Run("windows_internet_settings_parser", func(t *testing.T) {
+		t.Parallel()
+		cfg := parseWindowsInternetSettingsProxy(true, "http=127.0.0.1:7891;https=127.0.0.1:7890", "localhost;*.bypass.example;<local>")
+		if cfg.proxyURL == nil || cfg.proxyURL.String() != "http://127.0.0.1:7890" {
+			t.Fatalf("windows https proxy = %v, want http://127.0.0.1:7890", cfg.proxyURL)
+		}
+		if !matchesProxyException("a.bypass.example", cfg.exceptionsList) {
+			t.Fatal("expected ProxyOverride entry to match")
+		}
+		bare := parseWindowsInternetSettingsProxy(true, "127.0.0.1:7890", "")
+		if bare.proxyURL == nil || bare.proxyURL.String() != "http://127.0.0.1:7890" {
+			t.Fatalf("windows bare proxy = %v, want http://127.0.0.1:7890", bare.proxyURL)
+		}
+		nonLoopback := parseWindowsInternetSettingsProxy(true, "10.0.0.5:8080", "")
+		if nonLoopback.proxyURL != nil {
+			t.Fatalf("windows non-loopback proxy was not ignored: %v", nonLoopback.proxyURL)
+		}
+		disabled := parseWindowsInternetSettingsProxy(false, "127.0.0.1:7890", "")
+		if disabled.proxyURL != nil {
+			t.Fatalf("windows disabled proxy was not ignored: %v", disabled.proxyURL)
+		}
+	})
+
+	t.Run("cache_ttl_and_concurrent_coalescing", func(t *testing.T) {
+		t.Parallel()
+		var (
+			clockMu sync.Mutex
+			now     = time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+			calls   atomic.Int32
+			started = make(chan struct{}, 1)
+			release = make(chan struct{})
+		)
+		resolver := newSystemProxyResolver(
+			10*time.Second,
+			time.Second,
+			func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			},
+			func(context.Context) (systemProxyConfig, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+				return parseDarwinScutilProxy("HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890\n"), nil
+			},
+		)
+
+		var wg sync.WaitGroup
+		results := make([]systemProxyConfig, 4)
+		for i := range results {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx] = resolver.Resolve(context.Background())
+			}(i)
+		}
+		<-started
+		time.Sleep(15 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		if calls.Load() != 1 {
+			t.Fatalf("concurrent resolves invoked probe %d times, want 1", calls.Load())
+		}
+		for i, res := range results {
+			if res.proxyURL == nil || res.proxyURL.String() != "http://127.0.0.1:7890" {
+				t.Fatalf("results[%d] = %v, want http://127.0.0.1:7890", i, res.proxyURL)
+			}
+		}
+
+		// Within TTL -> cached hit.
+		_ = resolver.Resolve(context.Background())
+		if calls.Load() != 1 {
+			t.Fatalf("within-TTL resolve invoked probe %d times, want 1", calls.Load())
+		}
+
+		// Past TTL -> refreshes.
+		clockMu.Lock()
+		now = now.Add(11 * time.Second)
+		clockMu.Unlock()
+		_ = resolver.Resolve(context.Background())
+		if calls.Load() != 2 {
+			t.Fatalf("post-TTL resolve invoked probe %d times, want 2", calls.Load())
+		}
+	})
+
+	t.Run("bounded_timeout_degrades_without_blocking", func(t *testing.T) {
+		t.Parallel()
+		unblock := make(chan struct{})
+		defer close(unblock)
+
+		resolver := newSystemProxyResolver(
+			10*time.Second,
+			40*time.Millisecond,
+			time.Now,
+			func(ctx context.Context) (systemProxyConfig, error) {
+				select {
+				case <-ctx.Done():
+					return systemProxyConfig{}, ctx.Err()
+				case <-unblock:
+					return systemProxyConfig{}, nil
+				}
+			},
+		)
+		start := time.Now()
+		cfg := resolver.Resolve(context.Background())
+		elapsed := time.Since(start)
+		if cfg.proxyURL != nil {
+			t.Fatalf("timed-out probe returned non-nil proxy %v", cfg.proxyURL)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("timed-out probe took %v, expected bounded timeout near 40ms", elapsed)
+		}
+	})
+}
