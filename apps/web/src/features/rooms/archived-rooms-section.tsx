@@ -8,6 +8,7 @@ import { type MouseEvent, useState } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
+import { helperChatMsg } from "@/features/helpers/chat.messages";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
@@ -97,6 +98,10 @@ export function ArchivedRoomsSection({
               room.kind === "direct" && room.direct_peer
                 ? room.direct_peer.display_name
                 : room.name;
+            const restoreAction =
+              room.kind === "direct"
+                ? t(helperChatMsg.restoreHelperAction)
+                : t(roomListMessages.restoreRoomAction);
             const active = room.id === activeRoomId;
             return (
               <li
@@ -136,12 +141,12 @@ export function ArchivedRoomsSection({
                 </Link>
                 {canRestore(room) ? (
                   <button
-                    aria-label={`${t(roomListMessages.restoreRoomAction)} ${label}`}
+                    aria-label={`${restoreAction} ${label}`}
                     className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-foreground/5 hover:text-foreground group-hover/archived:opacity-100 group-focus-within/archived:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                     data-voice-risk="never"
                     disabled={restoring}
                     onClick={() => onRestore(room, label)}
-                    title={t(roomListMessages.restoreRoomAction)}
+                    title={restoreAction}
                     type="button"
                   >
                     <Icon icon={ArchiveRestoreIcon} size={14} />
