@@ -32,6 +32,7 @@ export type ColdStartRecoveryPhase =
 
 export type ColdStartFailureReason =
   | "timeout"
+  | "disk-full"
   | "service-error"
   | "interrupted"
   | "manual-recovery"
@@ -182,7 +183,7 @@ function isReplanRequiredFailure(
 export function isRecoverableColdStartTimeout(
   meta: ColdStartFailureMetadata | undefined,
 ): boolean {
-  if (!meta) return false;
+  if (!meta || isDiskFull(meta)) return false;
   if (isManualRecoveryFailure(meta) || isReplanRequiredFailure(meta)) {
     return false;
   }
@@ -193,12 +194,17 @@ export function isRecoverableColdStartTimeout(
   );
 }
 
+function isDiskFull(meta: ColdStartFailureMetadata): boolean {
+  return meta.errorCode === "LOCAL_DISK_FULL" || meta.causeCode === "ENOSPC";
+}
+
 export function classifyColdStartFailureReason(
   meta: ColdStartFailureMetadata | undefined,
 ): ColdStartFailureReason {
   if (meta?.reasonOverride) return meta.reasonOverride;
   if (isManualRecoveryFailure(meta)) return "manual-recovery";
   if (isReplanRequiredFailure(meta)) return "replan-required";
+  if (meta && isDiskFull(meta)) return "disk-full";
   return isRecoverableColdStartTimeout(meta) ? "timeout" : "service-error";
 }
 

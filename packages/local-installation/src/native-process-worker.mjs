@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import { open, rm } from "node:fs/promises";
 import path from "node:path";
+import { renameRetrying } from "./fs-retry.ts";
+import { POSTGRES_DISK_FULL } from "./postgres-space.ts";
 import {
   openRotatingNativeLog,
   validNativeLogRotation,
@@ -124,8 +126,15 @@ try {
     .filter((value) => typeof value === "string" && value.length)
     .sort((a, b) => b.length - a.length);
   const append = (line) => output.append(line);
-  const streams = [0, 1].map(() =>
+  let diskFullAt;
+  const streams = [0, 1].map((index) =>
     lineRedactor((line) => {
+      if (
+        job.name === "postgres" &&
+        index === 1 &&
+        line.startsWith("[linger-pg:53100] ")
+      )
+        diskFullAt = Date.now();
       for (const secret of secrets)
         line = line.replaceAll(secret, "[REDACTED]");
       append(line);
@@ -138,6 +147,23 @@ try {
   // (stopNativeProcess), so an exit it caused is never restarted.
   const stopRequest = file.replace(/\.job$/, ".stop");
   const jobDir = path.dirname(file);
+  // Reserve an empty directory entry while there is space. Publishing the
+  // cause must not depend on appending to postgres.log or allocating data.
+  const marker = path.join(jobDir, POSTGRES_DISK_FULL);
+  const reserve = path.join(jobDir, "postgres.space-ok");
+  const resetSpaceMarker = async () => {
+    diskFullAt = undefined;
+    try {
+      await renameRetrying(marker, reserve, { timeoutMs: 100 });
+    } catch {
+      try {
+        const handle = await open(reserve, "wx", 0o600);
+        await handle.close();
+      } catch {
+        // Already reserved or storage is unavailable. Never block a launch.
+      }
+    }
+  };
   const logDir = path.dirname(job.log);
   const stopRequested = () => existsSync(stopRequest);
   const shouldShutdownOnTerm = () =>
@@ -293,6 +319,7 @@ try {
     child.stderr.on("data", (chunk) => streams[1].write(chunk));
     return run;
   };
+  if (job.name === "postgres") await resetSpaceMarker();
   let run = launch();
   activeRun = run;
   await run.spawned;
@@ -398,7 +425,18 @@ try {
     if (stopDone) await stopDone;
     for (const stream of streams) stream.flush();
     const now = Date.now();
-    const exit = `exited code=${code} signal=${signal} uptime_ms=${now - run.startedAt}`;
+    // A disk-full query hours ago must not explain an unrelated exit.
+    const diskFull =
+      code !== 0 &&
+      !termRequested &&
+      !stopObserved &&
+      !stopRequested() &&
+      diskFullAt !== undefined &&
+      now - diskFullAt <= (policy?.windowMs ?? 60_000);
+    if (diskFull) {
+      await renameRetrying(reserve, marker, { timeoutMs: 100 }).catch(() => {});
+    }
+    const exit = `exited code=${code} signal=${signal} uptime_ms=${now - run.startedAt}${diskFull ? " cause=ENOSPC" : ""}`;
     // A service that never came up is a startup failure the installer
     // reports; restarts begin once it has run for a while.
     armed ||= !!policy && now - run.startedAt >= policy.armAfterMs;
@@ -452,6 +490,7 @@ try {
     }
     // What the exited service started would hold its port and files.
     await endLeftovers(lease);
+    if (job.name === "postgres") await resetSpaceMarker();
     if (termRequested || stopRequested()) {
       stopReason = "stop_requested";
       note("restart cancelled reason=stop_requested");

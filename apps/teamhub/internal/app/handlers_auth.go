@@ -267,6 +267,10 @@ func (a *App) internalError(c *gin.Context, action string, err error) {
 		c.Abort()
 		return
 	}
+	if code := databaseFailureCode(err); code != "" {
+		a.writeError(c, http.StatusServiceUnavailable, code, "database is temporarily unavailable")
+		return
+	}
 	a.logger.Error(action, "request_id", requestID, "error", err)
 	a.writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "an unexpected error occurred")
 }

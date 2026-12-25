@@ -1,5 +1,9 @@
 import path from "node:path";
 import { lingerHome } from "@linger/local-installation/home";
+import {
+  diskFullOutcome,
+  isDiskFullError,
+} from "@linger/local-installation/postgres-space";
 import { extractCommandTimeoutInfo } from "@linger/local-installation/process";
 import {
   windowsPrivateRefusal,
@@ -340,6 +344,7 @@ export function buildResumeFailureOutcome(error: unknown): {
   message: string;
   details?: Record<string, unknown>;
 } {
+  if (isDiskFullError(error)) return diskFullOutcome();
   const timeoutInfo = extractCommandTimeoutInfo(error);
   return {
     code: 1,

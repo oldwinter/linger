@@ -41,6 +41,7 @@ import { test as base, vi, type TestContext } from "vitest";
 import {
   NATIVE_PROCESS_IDENTITY_UNVERIFIED,
   NATIVE_PROCESS_REPLACED,
+  SERVICE_RESTART_POLICY,
   foldersInUse,
   nativeConfigurationChanged,
   nativeSupervisorsStale,
@@ -49,6 +50,7 @@ import {
   reclaimNativeOrphans,
   stopNativeProcess,
 } from "./native-process.js";
+import { postgresSpaceBlocked } from "./postgres-space.js";
 
 // Every test owns a separate process tree. Run Windows trees in sequence
 // because each inspection reads the same system-wide process inventory.
@@ -872,6 +874,70 @@ const fastRestart = {
   limit: 3,
   armAfterMs: 300,
 };
+test("preserves PostgreSQL disk exhaustion across the crash limit until one manual restart", async (context) => {
+  const { expect } = context;
+  const root = await fixture(context);
+  const options = {
+    root,
+    name: "postgres" as const,
+    cwd: root,
+    executable: process.execPath,
+    args: [
+      "-e",
+      `const fs = require("node:fs");
+       if (fs.existsSync("free")) {
+         setInterval(() => {}, 1000);
+       } else {
+         const first = !fs.existsSync("attempts");
+         fs.appendFileSync("attempts", "x");
+         console.error("[linger-pg:53100] " + (first ? "PANIC checkpoint" : "FATAL postmaster.pid"));
+         setTimeout(() => process.exit(1), 300);
+       }`,
+    ],
+    env: process.env,
+    restartOnExit: {
+      ...SERVICE_RESTART_POLICY,
+      delaysMs: [50, 100],
+      armAfterMs: 0,
+    },
+  };
+  await startNativeProcess(options);
+  const log = () =>
+    readFile(path.join(root, "native/logs/postgres.log"), "utf8");
+  await expect.poll(log).toContain("restart=no reason=crash_loop");
+  await expect
+    .poll(async () => (await inspectNativeProcess(root, "postgres")).running)
+    .toBe(false);
+  expect((await log()).match(/cause=ENOSPC/g)).toHaveLength(5);
+  expect(await readFile(path.join(root, "attempts"), "utf8")).toBe("xxxxx");
+  expect(await postgresSpaceBlocked(root)).toBe(true);
+  await writeFile(path.join(root, "free"), "");
+  const service = await startNativeProcess(options);
+  expect((await startNativeProcess(options)).pid).toBe(service.pid);
+  expect(await postgresSpaceBlocked(root)).toBe(false);
+});
+
+test("ignores PostgreSQL prose and stdout when attributing an unrelated exit", async (context) => {
+  const { expect } = context;
+  const root = await fixture(context);
+  await startNativeProcess({
+    root,
+    name: "postgres",
+    executable: process.execPath,
+    cwd: root,
+    env: process.env,
+    args: [
+      "-e",
+      `console.log("[linger-pg:53100]");console.error("[linger-pg:00000] No space left on device");setTimeout(()=>process.exit(1),400)`,
+    ],
+    restartOnExit: { ...fastRestart, armAfterMs: 10000 },
+  });
+  await expect
+    .poll(async () => (await inspectNativeProcess(root, "postgres")).running)
+    .toBe(false);
+  expect(await postgresSpaceBlocked(root)).toBe(false);
+});
+
 const webLog = (root: string) =>
   readFile(path.join(root, "native/logs/web.log"), "utf8").catch(() => "");
 const supervisorLines = async (root: string) =>

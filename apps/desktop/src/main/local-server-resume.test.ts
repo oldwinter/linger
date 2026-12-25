@@ -981,6 +981,47 @@ describe("LocalServerModule resume coordination", () => {
       await f.host.stop("quit");
     });
 
+    it("waits for manual retry after a disk-full watch failure and coalesces repeated retries", async () => {
+      const server = answering();
+      const f = setupResumeFixture(
+        `
+          const fs = require("node:fs");
+          const dir = require("node:path").join(__dirname, "runs");
+          if (process.argv.includes("--resume")) fs.appendFileSync(dir, "x");
+          const failed = fs.existsSync(dir) && fs.readFileSync(dir, "utf8").length === 2;
+          console.log(JSON.stringify(failed
+            ? { code: 1, details: { code: "LOCAL_DISK_FULL", causeCode: "ENOSPC", retryable: true } }
+            : { code: 0, details: { origin: "http://localhost:3000" } }));
+        `,
+        { fetch: server.fetch, watchMs: 30, unreachableGraceMs: 30 },
+      );
+      try {
+        await startReady(f);
+        server.state.up = false;
+        await waitForInstaller(() =>
+          expect(f.module.coldStartRecoveryState()).toMatchObject({
+            phase: "failed",
+            reason: "disk-full",
+            diagnostics: { attempt: 1, causeCode: "ENOSPC" },
+          }),
+        );
+        expect(recoveries(f)).toEqual([{ trigger: "watch" }]);
+        expect(runs(f)).toBe(2);
+        expect(f.logs.map((log) => log.event)).not.toContain(
+          "local_server.resume_auto_retry_scheduled",
+        );
+        for (let i = 0; i < 5; i++) f.bus.emit("local-server.retry");
+        await waitForInstaller(() =>
+          expect(f.module.status().phase).toBe("ready"),
+        );
+        server.state.up = true;
+        expect(runs(f)).toBe(3);
+        expect(f.module.coldStartRecoveryState()).toBeUndefined();
+      } finally {
+        await f.host.stop("quit");
+      }
+    });
+
     it("the watch resumes it while no window load fails, at most once a minute", async () => {
       const server = answering();
       const f = setupResumeFixture(counting, {

@@ -1372,6 +1372,7 @@
 
         const phase = state.phase ?? "failed";
         const reason = state.reason ?? "timeout";
+        const diskFull = reason === "disk-full";
         const busy = isBusyState(state);
 
         if (options.authoritative === true) {
@@ -1423,7 +1424,9 @@
                         : reason === "timeout"
                           ? "statusBadgeTimeout"
                           : "statusBadgeFailed";
-        $("status-badge").textContent = t(badgeKey);
+        $("status-badge").textContent = t(
+          diskFull && !busy ? "statusBadgeDiskFull" : badgeKey,
+        );
 
         const titleKey =
           phase === "starting"
@@ -1443,7 +1446,9 @@
                         : reason === "timeout"
                           ? "titleTimeout"
                           : "titleFailed";
-        $("title").textContent = t(titleKey);
+        $("title").textContent = t(
+          diskFull && !busy ? "titleDiskFull" : titleKey,
+        );
 
         const attempt = Number(state.attempt) || 1;
         const maxAuto = Number(state.maxAutoAttempts) || 3;
@@ -1469,12 +1474,14 @@
                         : reason === "timeout"
                           ? "descriptionTimeout"
                           : "descriptionFailed";
-          $("desc").textContent = t(descKey);
+          $("desc").textContent = t(
+            diskFull && !busy ? "descriptionDiskFull" : descKey,
+          );
         }
 
         const safeStrip = $("safe-strip");
         const stripKind =
-          reason === "manual-recovery"
+          reason === "manual-recovery" || diskFull
             ? "caution"
             : reason === "replan-required"
               ? "advisory"
@@ -1482,8 +1489,9 @@
         safeStrip.dataset.kind = stripKind;
         $("strip-icon-safe").toggleAttribute("hidden", stripKind !== "safe");
         $("strip-icon-caution").toggleAttribute("hidden", stripKind === "safe");
-        $("safe-strip-text").textContent =
-          reason === "manual-recovery"
+        $("safe-strip-text").textContent = diskFull
+          ? t("diskFullNoticeLabel")
+          : reason === "manual-recovery"
             ? t("manualRecoveryNoticeLabel")
             : reason === "replan-required"
               ? t("replanNoticeLabel")
@@ -1522,8 +1530,9 @@
           ? t("retryButtonBusy")
           : t("retryButton");
 
-        const resetDisabled = busy || retryLocked;
+        const resetDisabled = busy || retryLocked || diskFull;
         const resetBtn = $("reset-btn");
+        resetBtn.hidden = diskFull;
         resetBtn.disabled = resetDisabled;
         resetBtn.setAttribute("aria-disabled", String(resetDisabled));
         $("reset-confirm").disabled = resetDisabled;
