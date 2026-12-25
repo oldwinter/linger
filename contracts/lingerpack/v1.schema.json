@@ -1,0 +1,268 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://linger.dev/schemas/lingerpack/v1.schema.json",
+  "title": "LingerPack v1",
+  "description": "Pure declarative, zero-code-execution playbook blueprint format (.lingerpack.json) for sharing sanitized LingerX assistant personas, custom slash fill-in templates, skill references, Inbox rules templates, and synthetic rehearsal checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "pack_id",
+    "name",
+    "description",
+    "author_label",
+    "exported_at",
+    "verification_seal",
+    "persona",
+    "fill_in_templates",
+    "skill_refs",
+    "sample_checks"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lingerpack/v1",
+      "description": "Immutable schema version tag."
+    },
+    "pack_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,63}$",
+      "description": "Stable lowercase slug identifying the playbook pack."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "description": "Human-readable display title of the playbook pack."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1000,
+      "description": "Concise sanitized summary of what this playbook helps accomplish."
+    },
+    "author_label": {
+      "type": "string",
+      "maxLength": 80,
+      "description": "Sanitized author display handle (never an email address or host path)."
+    },
+    "exported_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp when the sanitized pack was sealed."
+    },
+    "verification_seal": {
+      "$ref": "#/$defs/verification_seal"
+    },
+    "persona": {
+      "$ref": "#/$defs/persona"
+    },
+    "fill_in_templates": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "$ref": "#/$defs/fill_in_template"
+      },
+      "description": "Custom slash fill-in templates inserted strictly into the composer draft (never auto-sent)."
+    },
+    "skill_refs": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "$ref": "#/$defs/skill_ref"
+      },
+      "description": "Declarative references to standalone skills requiring explicit user review on import."
+    },
+    "rules_template": {
+      "$ref": "#/$defs/rules_template"
+    },
+    "sample_checks": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "$ref": "#/$defs/sample_check"
+      },
+      "description": "Synthetic dry-run rehearsal fixtures used to verify the blueprint offline."
+    }
+  },
+  "$defs": {
+    "verification_seal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "passed",
+        "total",
+        "redacted_fields_count",
+        "zero_secrets_verified"
+      ],
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "redacted_fields_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "zero_secrets_verified": {
+          "type": "boolean"
+        }
+      }
+    },
+    "persona": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["display_name", "role_summary", "system_prompt"],
+      "properties": {
+        "display_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role_summary": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "system_prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "description": "Sanitized declarative assistant instructions bounded strictly at 64 KiB."
+        },
+        "avatar_key": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "model_hint": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional non-binding declarative model preference label (no URLs or keys)."
+        }
+      }
+    },
+    "fill_in_template": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "body"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "icon": {
+          "type": "string",
+          "enum": [
+            "mail",
+            "checklist",
+            "compare",
+            "spark",
+            "doc",
+            "code",
+            "folder"
+          ]
+        },
+        "body": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 4096,
+          "pattern": "\u3010[^\u3011]+\u3011",
+          "description": "Draft template text containing at least one bracketed slot placeholder; inserted into draft only."
+        }
+      }
+    },
+    "skill_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["skill_slug", "required"],
+      "properties": {
+        "skill_slug": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Safe skill identifier without path separators, traversal segments, or URLs."
+        },
+        "semver_range": {
+          "type": "string",
+          "pattern": "^[0-9A-Za-z.^~>=< -]{1,32}$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "required": {
+          "type": "boolean"
+        }
+      }
+    },
+    "rules_template": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "instructions"],
+      "properties": {
+        "enabled": {
+          "const": false,
+          "description": "Must always default to false on import; user opt-in is required to activate Inbox watching."
+        },
+        "debounce_sec": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "move_to_processed": {
+          "type": "boolean"
+        },
+        "airgap_only": {
+          "type": "boolean"
+        },
+        "instructions": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        }
+      }
+    },
+    "sample_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "input", "expected_contains"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "input": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "expected_contains": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "forbidden_contains": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      }
+    }
+  }
+}
