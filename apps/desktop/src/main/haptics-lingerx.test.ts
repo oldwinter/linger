@@ -412,6 +412,38 @@ describe("HapticsLingerxModule lifecycle", () => {
     await h.host.stop("quit");
   });
 
+  it("preserves crash backoff after unexpected stdin failures and exit events", async () => {
+    let now = 10_000;
+    const h = createHarness({
+      crashBackoffBaseMs: 1_000,
+      crashBackoffMaxMs: 4_000,
+      now: () => now,
+    });
+    await h.host.start();
+
+    expect(h.haptics.tick("alignment")).toBe(true);
+    h.spawned[0]!.stdin.failNextWrite = true;
+    expect(h.haptics.tick("alignment")).toBe(false);
+    h.spawned[0]!.emitExit(1);
+
+    now += 999;
+    expect(h.haptics.tick("alignment")).toBe(false);
+    now += 1;
+    expect(h.haptics.tick("alignment")).toBe(true);
+
+    h.spawned[1]!.stdin.failNextWrite = true;
+    expect(h.haptics.tick("alignment")).toBe(false);
+    h.spawned[1]!.emitExit(1);
+
+    now += 1_999;
+    expect(h.haptics.tick("alignment")).toBe(false);
+    now += 1;
+    expect(h.haptics.tick("alignment")).toBe(true);
+    expect(h.spawnSpy).toHaveBeenCalledTimes(3);
+
+    await h.host.stop("quit");
+  });
+
   it("registers origin-checked IPC handlers for getState, setMode, and tick", async () => {
     const h = createHarness();
     await h.host.start();

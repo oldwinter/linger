@@ -139,8 +139,8 @@ function dispatchSequence(
 
 function resolveEffectiveMode(modeOverride?: HapticsMode): HapticsMode | null {
   if (prefersReducedMotion()) return null;
-  if (cachedState && !cachedState.supported) return null;
-  const mode = modeOverride ?? cachedState?.mode ?? DEFAULT_HAPTICS_MODE;
+  if (!cachedState || !cachedState.supported) return null;
+  const mode = modeOverride ?? cachedState.mode;
   return mode === "off" ? null : mode;
 }
 

@@ -14,6 +14,7 @@ private enum HapticStep {
 }
 
 private let maxLineBytes = 48
+private let inputChunkBytes = 1024
 private let maxPulses = 3
 private let maxStepDelayMs = 500
 private let maxTotalDelayMs = 600
@@ -119,11 +120,42 @@ private func performSequence(_ steps: [HapticStep]) {
 
 @MainActor
 private func runLoop() {
-  while let line = readLine(strippingNewline: true) {
-    guard let steps = parseSequence(line) else {
-      continue
+  var lineBytes: [UInt8] = []
+  lineBytes.reserveCapacity(maxLineBytes)
+  var oversizedLine = false
+
+  func processCurrentLine() {
+    guard !oversizedLine, !lineBytes.isEmpty else {
+      return
+    }
+    guard let line = String(bytes: lineBytes, encoding: .utf8),
+      let steps = parseSequence(line)
+    else {
+      return
     }
     performSequence(steps)
+  }
+
+  while true {
+    let chunk = FileHandle.standardInput.readData(ofLength: inputChunkBytes)
+    if chunk.isEmpty {
+      processCurrentLine()
+      break
+    }
+
+    for byte in chunk {
+      if byte == 0x0A {
+        processCurrentLine()
+        lineBytes.removeAll(keepingCapacity: true)
+        oversizedLine = false
+      } else if !oversizedLine {
+        if lineBytes.count < maxLineBytes {
+          lineBytes.append(byte)
+        } else {
+          oversizedLine = true
+        }
+      }
+    }
   }
   exit(0)
 }

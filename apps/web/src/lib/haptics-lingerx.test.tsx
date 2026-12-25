@@ -188,6 +188,46 @@ describe("haptics runtime gating and cadence", () => {
     expect(macUnsupported.ticks).toEqual([]);
   });
 
+  it("fails closed until persisted mode resolves", async () => {
+    mockReducedMotion(false);
+    let resolveOff!: (state: DesktopHapticsStateSnapshot) => void;
+    const offState = new Promise<DesktopHapticsStateSnapshot>((resolve) => {
+      resolveOff = resolve;
+    });
+    const off = createHapticsBridge();
+    off.bridge.getState = vi.fn(() => offState);
+    setDesktopMock({ platform: "darwin", haptics: off.bridge });
+
+    primeHaptics();
+    expect(triggerHistoryTick(false, 1000)).toBeNull();
+    expect(off.bridge.tick).not.toHaveBeenCalled();
+
+    resolveOff({ supported: true, mode: "off" });
+    await waitFor(() => expect(off.bridge.getState).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(triggerHistoryTick(false, 1100)).toBeNull();
+    expect(off.bridge.tick).not.toHaveBeenCalled();
+
+    resetHapticsForTest();
+    let resolveEdc!: (state: DesktopHapticsStateSnapshot) => void;
+    const edcState = new Promise<DesktopHapticsStateSnapshot>((resolve) => {
+      resolveEdc = resolve;
+    });
+    const edc = createHapticsBridge();
+    edc.bridge.getState = vi.fn(() => edcState);
+    setDesktopMock({ platform: "darwin", haptics: edc.bridge });
+
+    primeHaptics();
+    expect(triggerHistoryTick(false, 2000)).toBeNull();
+    expect(edc.bridge.tick).not.toHaveBeenCalled();
+
+    resolveEdc({ supported: true, mode: "edc" });
+    await waitFor(() => expect(edc.bridge.getState).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(triggerHistoryTick(false, 2200)).toBe("alignment,28,level");
+    expect(edc.bridge.tick).toHaveBeenCalledWith("alignment,28,level");
+  });
+
   it("dispatches velocity-adaptive pulses and preserves cadence across saturation drops", () => {
     mockReducedMotion(false);
     const { bridge, ticks } = createHapticsBridge({

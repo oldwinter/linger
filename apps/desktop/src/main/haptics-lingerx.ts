@@ -128,6 +128,7 @@ interface ActiveHelperHandle {
   readonly child: HapticsChildProcessLike;
   readonly spawnedAtMs: number;
   expectedExit: boolean;
+  preserveBackoff: boolean;
   exited: boolean;
   killTimer: NodeJS.Timeout | undefined;
 }
@@ -350,6 +351,7 @@ export class HapticsLingerxModule implements Module {
       child,
       spawnedAtMs: now,
       expectedExit: false,
+      preserveBackoff: false,
       exited: false,
       killTimer: undefined,
     };
@@ -387,6 +389,9 @@ export class HapticsLingerxModule implements Module {
       this.#clearIdleTimer();
     }
 
+    if (handle.preserveBackoff) {
+      return;
+    }
     if (handle.expectedExit || this.#stopped || this.#quitting) {
       this.#consecutiveCrashes = 0;
       this.#nextSpawnAllowedAtMs = 0;
@@ -407,6 +412,7 @@ export class HapticsLingerxModule implements Module {
       this.#active = undefined;
       this.#clearIdleTimer();
     }
+    handle.preserveBackoff = true;
     handle.expectedExit = true;
     try {
       handle.child.stdin?.end();
