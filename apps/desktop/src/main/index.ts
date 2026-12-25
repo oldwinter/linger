@@ -449,7 +449,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const tray = new TrayModule({ quit: () => void requestQuit() });
   const mobileCompanionRef: { current?: MobileCompanionModule } = {};
   const dockVisibilityRef: { current?: DockVisibilityLingerxModule } = {};
-  const windows = new WindowManagerModule({
+  const windows: WindowManagerModule = new WindowManagerModule({
     preload: path.join(here, "../preload/index.cjs"),
     shellPreload: path.join(here, "../preload/shell.cjs"),
     gatewayPreload: path.join(here, "../preload/gateway.cjs"),
@@ -458,15 +458,25 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     localServerManaged: (url) => localServer.ownsWindow(url),
     localServerResumable: async (url) =>
       Boolean(config.get().computerId) && (await localServer.isStarting(url)),
-    hideOnClose: () =>
-      process.platform !== "linux" || setup.visible()
+    hideOnClose: () => {
+      if (process.platform === "darwin") {
+        return (
+          dockVisibilityRef.current?.resolveMainWindowCloseDecision(
+            windows.window(),
+          ) ?? true
+        );
+      }
+      return process.platform !== "linux" || setup.visible()
         ? true
-        : tray.checkAvailable(),
+        : tray.checkAvailable();
+    },
     onBeforeShow: () => {
       void dockVisibilityRef.current?.restoreDock("window_show");
     },
     onHiddenOnClose: () => {
-      void dockVisibilityRef.current?.handleMainWindowClosedToHide();
+      void dockVisibilityRef.current?.handleMainWindowClosedToHide(
+        windows.window(),
+      );
     },
     requestQuit: () => requestQuit(),
     openMobileCompanion: () => mobileCompanionRef.current?.show(),
@@ -1357,6 +1367,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     checkTrayAvailable: () => tray.checkAvailable(),
     isTrayAvailableSync: () => tray.isAvailableSync(),
     isMainWindowVisible: () => Boolean(windows.window()?.isVisible()),
+    isAppHidden: () =>
+      process.platform === "darwin" &&
+      typeof app.isHidden === "function" &&
+      app.isHidden(),
     getAllWindows: () => BaseWindow.getAllWindows(),
     observeBrowserWindowCreated: (listener) => {
       const onCreated = (_event: unknown, win: BrowserWindow): void => {
