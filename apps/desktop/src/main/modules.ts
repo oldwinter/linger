@@ -130,6 +130,7 @@ export interface BusEvents {
   "teach-task.changed": [snapshot: TeachTaskSessionSnapshot];
   "shortcuts.changed": [];
   "status.changed": [status: { tone: string; label: string }];
+  "tray.unavailable": [];
   "update.changed": [state: string];
   "update.channel_changed": [channel: ConfiguredUpdateChannel];
   "update.open_panel": [payload: DesktopUpdateOpenPanelPayload];

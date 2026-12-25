@@ -212,6 +212,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   #animation: NodeJS.Timeout | undefined;
   readonly #icons = new Map<string, NativeImage>();
   readonly #menuIcons = new Map<string, NativeImage | null>();
+  readonly #lostTrays = new WeakSet<Tray>();
   #computerUseBadge: NativeImage | undefined;
   #resourceManager: ResourceManagerBridge | undefined;
   #unifiedGateway: UnifiedGatewayBridge | undefined;
@@ -257,6 +258,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       // Windows and Linux open the window on click; macOS shows the menu.
       if (process.platform !== "darwin")
         createdTray.on("click", () => this.#openApp());
+      this.#watchTrayDestroy(createdTray);
       this.#tray = createdTray;
     } catch (error) {
       if (
@@ -273,6 +275,7 @@ export class TrayModule implements Module, DesktopTrayHost {
         }
       }
       ctx.log.warn("tray.unavailable", { error: String(error) });
+      ctx.bus.emit("tray.unavailable");
     }
     this.#started = true;
     const onThemeUpdated = (): void => {
@@ -344,7 +347,10 @@ export class TrayModule implements Module, DesktopTrayHost {
     this.#lastUpdateSignature = undefined;
     const tray = this.#activeTray();
     this.#tray = undefined;
-    tray?.destroy();
+    if (tray) {
+      tray.destroy();
+      this.#notifyTrayLost(tray);
+    }
     this.#icons.clear();
     this.#menuIcons.clear();
     this.#computerUseBadge = undefined;
@@ -360,6 +366,15 @@ export class TrayModule implements Module, DesktopTrayHost {
     this.#interfaceMode = mode;
     this.#ctx?.bus.emit("interface-mode.changed", mode);
     if (this.#started) this.#refresh();
+  }
+
+  // Synchronous liveness check used right before hiding the macOS Dock icon so
+  // a tray destroyed on the same call stack cannot strand the app without any
+  // visible entry point.
+  isAvailableSync(): boolean {
+    if (this.#started && !this.#activeTray()) return false;
+    if (process.platform === "darwin") return Boolean(this.#activeTray());
+    return true;
   }
 
   // Live check for whether a visible system tray can reopen a hidden window.
@@ -407,10 +422,39 @@ export class TrayModule implements Module, DesktopTrayHost {
     }
   }
 
+  #watchTrayDestroy(tray: Tray): void {
+    const originalDestroy = tray.destroy;
+    if (typeof originalDestroy !== "function") return;
+    try {
+      const boundDestroy = originalDestroy.bind(tray);
+      tray.destroy = () => {
+        try {
+          boundDestroy();
+        } finally {
+          this.#notifyTrayLost(tray);
+        }
+      };
+    } catch {
+      // Fall back to #activeTray() + DockVisibility liveness watch if native
+      // Tray instance refuses property wrapping.
+    }
+  }
+
+  #notifyTrayLost(tray: Tray): void {
+    if (this.#tray === tray) {
+      this.#tray = undefined;
+    }
+    if (this.#lostTrays.has(tray)) return;
+    this.#lostTrays.add(tray);
+    this.#stopAnimation();
+    this.#ctx?.bus.emit("tray.unavailable");
+  }
+
   #activeTray(): Tray | undefined {
     const tray = this.#tray;
     if (!tray) return undefined;
     if (typeof tray.isDestroyed === "function" && tray.isDestroyed()) {
+      this.#notifyTrayLost(tray);
       return undefined;
     }
     return tray;

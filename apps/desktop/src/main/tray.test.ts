@@ -526,13 +526,25 @@ describe("TrayModule availability", () => {
       const { host, tray } = createTrayHost(probe);
       if (platform === "darwin") {
         // Fail closed on macOS before Tray.start() creates the menu bar icon.
+        expect(tray.isAvailableSync()).toBe(false);
         expect(await tray.checkAvailable()).toBe(false);
       }
       await host.start();
+      expect(tray.isAvailableSync()).toBe(true);
       expect(await tray.checkAvailable()).toBe(true);
       expect(probe).not.toHaveBeenCalled();
+      if (platform === "darwin") {
+        const unavailableEvents = vi.fn();
+        host.ctx.bus.on("tray.unavailable", unavailableEvents);
+        const liveTray = state.trays.at(-1)!;
+        liveTray.destroy();
+        expect(tray.isAvailableSync()).toBe(false);
+        expect(await tray.checkAvailable()).toBe(false);
+        expect(unavailableEvents).toHaveBeenCalledTimes(1);
+      }
       await host.stop("quit");
       if (platform === "darwin") {
+        expect(tray.isAvailableSync()).toBe(false);
         expect(await tray.checkAvailable()).toBe(false);
       }
     }

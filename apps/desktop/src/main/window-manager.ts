@@ -69,6 +69,7 @@ import {
 } from "./cold-start-recovery-lingerx.js";
 import { attachContentContextMenu } from "./context-menu.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
+import { markTransientOverlayWindow } from "./dock-visibility-lingerx.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
 import type { LanguageModule } from "./language.js";
@@ -2476,6 +2477,7 @@ export class WindowManagerModule implements Module {
     contents.on("did-create-window", (child, details) => {
       const main = this.#window;
       const frameName = details?.frameName ?? "";
+      markTransientOverlayWindow(child);
       if (frameName === "linger-commute-card") {
         this.#closeBriefing = acceptVoiceWindow(
           child,

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  BaseWindow,
   BrowserWindow,
   Menu,
   Notification,
@@ -80,7 +81,10 @@ import { dialogMessages } from "./dialogs.messages.js";
 import { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
-import { DockVisibilityLingerxModule } from "./dock-visibility-lingerx.js";
+import {
+  DockVisibilityLingerxModule,
+  markTransientOverlayWindow,
+} from "./dock-visibility-lingerx.js";
 import { DriverUpdater } from "./driver-updater.js";
 import {
   detectWindowsNvidiaGpuName,
@@ -459,7 +463,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         ? true
         : tray.checkAvailable(),
     onBeforeShow: () => {
-      dockVisibilityRef.current?.restoreDock("window_show");
+      void dockVisibilityRef.current?.restoreDock("window_show");
     },
     onHiddenOnClose: () => {
       void dockVisibilityRef.current?.handleMainWindowClosedToHide();
@@ -1162,6 +1166,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     power,
     herdrCoreBridge,
     sessionCookie: webSessionCookie,
+    onBeforeShow: () => {
+      void dockVisibilityRef.current?.restoreDock("auxiliary_window_show");
+    },
   });
   mobileCompanionRef.current = mobileCompanion;
   const tailscaleMesh = new TailscaleMeshModule({
@@ -1348,7 +1355,18 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const dockVisibility = new DockVisibilityLingerxModule({
     ...(app.dock ? { dock: app.dock } : {}),
     checkTrayAvailable: () => tray.checkAvailable(),
+    isTrayAvailableSync: () => tray.isAvailableSync(),
     isMainWindowVisible: () => Boolean(windows.window()?.isVisible()),
+    getAllWindows: () => BaseWindow.getAllWindows(),
+    observeBrowserWindowCreated: (listener) => {
+      const onCreated = (_event: unknown, win: BrowserWindow): void => {
+        listener(win);
+      };
+      app.on("browser-window-created", onCreated);
+      return () => {
+        app.off("browser-window-created", onCreated);
+      };
+    },
   });
   dockVisibilityRef.current = dockVisibility;
   const powerAwake = new PowerAwakeLingerxModule({
@@ -1665,7 +1683,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       startedMs: Math.round(process.uptime() * 1000),
     });
     lifecycle.markStarted(() => {
-      dockVisibility.restoreDock("activate");
+      void dockVisibility.restoreDock("activate");
       setup.showApp();
     });
   } catch (error) {
@@ -1960,6 +1978,7 @@ async function renderHtmlToPdfExclusive(html: string): Promise<Uint8Array> {
         javascript: false,
       },
     });
+    markTransientOverlayWindow(win);
     const renderPromise = (async (): Promise<Uint8Array> => {
       await win.loadFile(htmlPath);
       const pdf = await win.webContents.printToPDF({

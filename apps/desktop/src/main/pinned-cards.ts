@@ -30,6 +30,7 @@ import type { LanguageModule } from "./language.js";
 import type { Module, ModuleContext } from "./modules.js";
 import { hasControlChars } from "./navigation.js";
 import { checkDesktopSessionUrl } from "./airgap-guard.js";
+import { markTransientOverlayWindow } from "./dock-visibility-lingerx.js";
 import { pinnedCardMessages } from "./pinned-cards.messages.js";
 import { currentShellColors, onShellThemeChange } from "./shell-theme.js";
 import type { WindowManagerModule } from "./window-manager.js";
@@ -588,6 +589,7 @@ export class PinnedCardWindowManager {
       },
     };
     const win = this.#createWindow(windowOptions);
+    markTransientOverlayWindow(win);
     win.setOpacity(opacity);
 
     const managed: ManagedPinnedCard = {
