@@ -153,7 +153,9 @@ export default function DropInboxRulesDialog({
       const msg =
         parsed.error === "too_large"
           ? t(m.dropInboxRulesTooLargeError)
-          : t(m.dropInboxFrontmatterError);
+          : parsed.error === "unknown_frontmatter_key"
+            ? t(m.dropInboxUnknownKeyError, { key: parsed.unknownKey ?? "" })
+            : t(m.dropInboxFrontmatterError);
       setErrorMessage(msg);
       throw new Error(msg);
     }
@@ -169,12 +171,22 @@ export default function DropInboxRulesDialog({
       rulesMarkdown: nextMarkdown,
     });
     setStatus(updated);
-    const syncedMd =
+    const returnedMarkdown =
       typeof updated.rules_markdown === "string" &&
       updated.rules_markdown.trim().length > 0
         ? updated.rules_markdown
-        : nextMarkdown;
+        : null;
+    const syncedMd =
+      returnedMarkdown ?? renderDropInboxRulesMarkdown(updated.rules);
     setMarkdown(syncedMd);
+    if (!returnedMarkdown) {
+      setEditorRevision((rev) => rev + 1);
+      const requestedCanonical = renderDropInboxRulesMarkdown(parsed.rules);
+      if (syncedMd !== requestedCanonical) {
+        setErrorMessage(t(m.dropInboxPartialSyncNotice));
+        return;
+      }
+    }
     showToast({
       message: t(m.dropInboxSavedToast),
       tone: "success",

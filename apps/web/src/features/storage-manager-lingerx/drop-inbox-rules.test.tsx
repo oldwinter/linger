@@ -145,6 +145,14 @@ describe("drop-inbox-rules-codec", () => {
       parseDropInboxRulesMarkdown("---\nenabled: true\nno closing fence").ok,
     ).toBe(false);
 
+    // Unknown frontmatter keys fail closed (matching Go KnownFields(true)).
+    const unknownKeyRes = parseDropInboxRulesMarkdown(
+      "---\nenabled: false\nairgap: true\n---\nInstructions.",
+    );
+    expect(unknownKeyRes.ok).toBe(false);
+    expect(unknownKeyRes.error).toBe("unknown_frontmatter_key");
+    expect(unknownKeyRes.unknownKey).toBe("airgap");
+
     // Out-of-range bounds clamp safely.
     const clamped = normalizeDropInboxRules({
       debounce_sec: 9999,
@@ -217,6 +225,8 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
     expect(screen.getByTestId("md-prop-row-debounce_sec")).toBeVisible();
 
     // Toggling airgap_only in the #2000 property table and saving calls configureDropInbox with updated _RULES.md.
+    // Because the mock daemon returns default rules without echoing rules_markdown, the dialog honestly recalibrates
+    // from updated.rules and surfaces a partial-sync notice instead of pretending body edits persisted.
     fireEvent.click(screen.getByTestId("md-prop-boolean-airgap_only"));
     fireEvent.click(screen.getByTestId("md-editor-save"));
     await waitFor(() =>
@@ -227,6 +237,9 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
           rulesMarkdown: expect.stringContaining("airgap_only: true"),
         }),
       ),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Only the enable switch was synced by the local service",
     );
 
     // Enabling calls PUT configureDropInbox with enabled: true and turns live.

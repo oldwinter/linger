@@ -314,6 +314,8 @@
     "dropInboxLoadError": "未能读取收件箱规则，请稍后重试。",
     "dropInboxSaveError": "未能保存收件箱规则，请稍后重试。",
     "dropInboxFrontmatterError": "_RULES.md 顶部的 YAML 属性块未闭合，请确认以 --- 开头并结束。",
+    "dropInboxUnknownKeyError": "_RULES.md 中包含未知属性键「{key}」，请修正或移除后再保存。",
+    "dropInboxPartialSyncNotice": "当前本地服务仅同步了开关状态，尚未写回完整 _RULES.md 正文，界面已按服务端实际规则校准。你可直接打开目录编辑 Inbox/_RULES.md。",
     "dropInboxRulesTooLargeError": "_RULES.md 超过 128 KiB 大小上限。",
     "dropInboxEnabledToast": "已为 {name} 开启活体收件箱。",
     "dropInboxPausedToast": "已暂停 {name} 的活体收件箱监听。",

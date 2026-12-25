@@ -416,6 +416,10 @@ export const storageManagerMessages = defineMessages("storageManager", {
   dropInboxSaveError: "Could not save Inbox rules. Try again.",
   dropInboxFrontmatterError:
     "YAML frontmatter in _RULES.md is incomplete. Ensure it starts and ends with ---.",
+  dropInboxUnknownKeyError:
+    'Unknown frontmatter key "{key}" in _RULES.md. Remove or fix the key before saving.',
+  dropInboxPartialSyncNotice:
+    "Only the enable switch was synced by the local service; full _RULES.md text write-back is not yet active on this daemon. Edit Inbox/_RULES.md directly or upgrade the daemon.",
   dropInboxRulesTooLargeError: "_RULES.md exceeds the 128 KiB limit.",
   dropInboxEnabledToast: "Living Inbox enabled for {name}.",
   dropInboxPausedToast: "Living Inbox paused for {name}.",

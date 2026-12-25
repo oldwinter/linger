@@ -144,7 +144,11 @@ function stripQuotes(value: string): string {
 export function parseDropInboxRulesMarkdown(markdown: string): {
   readonly ok: boolean;
   readonly rules: DropInboxRules;
-  readonly error?: "too_large" | "unterminated_frontmatter";
+  readonly error?:
+    | "too_large"
+    | "unterminated_frontmatter"
+    | "unknown_frontmatter_key";
+  readonly unknownKey?: string;
 } {
   if (
     new TextEncoder().encode(markdown).byteLength > MAX_DROP_INBOX_RULES_BYTES
@@ -245,7 +249,12 @@ export function parseDropInboxRulesMarkdown(markdown: string): {
         );
         break;
       default:
-        break;
+        return {
+          error: "unknown_frontmatter_key",
+          ok: false,
+          rules: DEFAULT_DROP_INBOX_RULES,
+          unknownKey: key,
+        };
     }
   }
 
