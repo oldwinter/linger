@@ -1,19 +1,26 @@
 import {
   type RefObject,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import type { SetURLSearchParams } from "react-router";
+import {
+  type SetURLSearchParams,
+  useLocation,
+  useNavigationType,
+} from "react-router";
 
 import type { OpenPanelTabInput } from "./room-connectivity";
+import { RoomPanelHistoryContext } from "./room-panel-history";
 import {
   consumePendingExternalPanelOpen,
   openPanelTab as persistOpenPanelTab,
   peekPendingExternalPanelOpen,
   type PendingExternalPanelOpen,
+  readPanelTabState,
   subscribeExternalPanelOpen,
 } from "./task-sidebar/panel-tab-store";
 import { panelTabTitle } from "./task-sidebar/panel-tab-title";
@@ -22,6 +29,12 @@ import {
   PANEL_COLLECTION_TAB_TITLES,
   type PanelTabScope,
 } from "./task-sidebar/panel-tab-types";
+
+function hasActiveDocument(scope: PanelTabScope) {
+  const { activeTabId, tabs } = readPanelTabState(scope);
+  const tab = activeTabId ? tabs[activeTabId] : undefined;
+  return tab?.kind === "file" && Boolean(tab.documentId);
+}
 
 export function useRoomPanelSidebar({
   profileOpen,
@@ -40,9 +53,45 @@ export function useRoomPanelSidebar({
   setSearchParams: SetURLSearchParams;
   sourceJumpNonce?: number | null;
 }) {
-  const [expertOpen, setExpertOpen] = useState(false);
-  const [temporaryOpen, setTemporaryOpen] = useState(false);
+  const history = useContext(RoomPanelHistoryContext);
+  const navigation = useNavigationType();
+  const { key } = useLocation();
+  const entry = JSON.stringify([
+    scope.accountId,
+    scope.tenantId,
+    scope.roomId,
+    key,
+  ]);
   const temporary = layout !== "expert";
+  function readDocumentReturn() {
+    if (temporary || navigation !== "POP" || profileOpen) return;
+    const open = history?.get(entry);
+    if (open === undefined || !hasActiveDocument(scope)) return;
+    // Match the inclusive overlay rule in globals.css, including font scaling.
+    return open && !window.matchMedia("(max-width: 70rem)").matches;
+  }
+  const [visit, setVisit] = useState(() => ({
+    entry,
+    restored: readDocumentReturn(),
+  }));
+  const [expertOpen, setExpertOpen] = useState(visit.restored ?? false);
+  const [temporaryOpen, setTemporaryOpen] = useState(false);
+  // A profile and its Room share a mounted surface across history entries.
+  if (entry !== visit.entry) {
+    const restored = readDocumentReturn();
+    setVisit({ entry, restored });
+    if (restored !== undefined) setExpertOpen(restored);
+  }
+  useLayoutEffect(() => {
+    if (!history || temporary || profileOpen) return;
+    return () => {
+      // Check the departing tab too. A later visit can change the shared store.
+      history.delete(entry);
+      if (!hasActiveDocument(scope)) return;
+      history.set(entry, expertOpen);
+      if (history.size > 100) history.delete(history.keys().next().value!);
+    };
+  }, [entry, expertOpen, history, profileOpen, scope, temporary]);
   const panelOpen = temporary ? temporaryOpen : expertOpen;
   const setPanelOpen = temporary ? setTemporaryOpen : setExpertOpen;
   const lastLayout = useRef(layout);
@@ -116,8 +165,9 @@ export function useRoomPanelSidebar({
       searchParamsRef.current.has("profile") ||
       searchParamsRef.current.has("thread") ||
       searchParamsRef.current.has("panel") ||
+      visit.restored !== undefined ||
       externalOpenScopeRef.current === targetScopeKey,
-    [],
+    [visit.restored],
   );
 
   useEffect(() => {
@@ -247,7 +297,8 @@ export function useDetailPanelFocusReturn({
   roomSurfaceRef: RefObject<HTMLElement | null>;
 }) {
   const detailTriggerRef = useRef<HTMLElement | null>(null);
-  const detailWasOpenRef = useRef(false);
+  // A panel already present at mount has no opener in this Room.
+  const detailWasOpenRef = useRef(detailOpen);
   const openPanelTabFromRoom = useCallback(
     (input: OpenPanelTabInput) => {
       const activeElement = document.activeElement;
@@ -269,7 +320,11 @@ export function useDetailPanelFocusReturn({
           : null;
     } else if (!detailOpen && detailWasOpenRef.current) {
       const trigger = detailTriggerRef.current;
-      if (trigger?.isConnected) {
+      if (
+        trigger?.isConnected &&
+        roomSurfaceRef.current?.contains(trigger) &&
+        !trigger.matches(":disabled")
+      ) {
         trigger.focus({ preventScroll });
       } else {
         roomSurfaceRef.current?.focus({ preventScroll });
