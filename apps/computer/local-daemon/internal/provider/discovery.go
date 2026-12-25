@@ -871,6 +871,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		skipAntigravityContextWindows: options.SkipModelCatalog,
 		antigravityCustomWrapper:      kind == "antigravity" && localworkspace.IsCustomAntigravityWrapperPath(candidate.canonical, observation.ExecutableOverride),
 		attempt:                       options.AuthProbeAttempts[kind],
+		defaultTimeout:                options.Timeout <= 0,
 	})
 	observation.Status = outcome.Status
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
