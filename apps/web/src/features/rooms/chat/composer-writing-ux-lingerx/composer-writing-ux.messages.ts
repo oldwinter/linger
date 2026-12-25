@@ -18,6 +18,7 @@ export const composerWritingUxMessages = defineMessages(
     sendShortcutToggleTitle:
       "Active key: {current} · click to switch to {next}",
     sendButtonTitle: "Send ({shortcut})",
+    deliveryModeSwitchToQueueNoShortcut: "Switch to Queue",
     newlineHint: "{newlineKey} for new line",
 
     // Focus Writing Sheet

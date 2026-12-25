@@ -584,8 +584,11 @@ function useMessageComposer(
     opener: HTMLElement | null;
     selection: FocusSheetSelection;
   } | null>(null);
-  const activeFocusSheetState =
-    focusSheetEnabled && !disabled ? focusSheetState : null;
+  const focusSheetAllowed = focusSheetEnabled && !disabled;
+  if (!focusSheetAllowed && focusSheetState !== null) {
+    setFocusSheetState(null);
+  }
+  const activeFocusSheetState = focusSheetAllowed ? focusSheetState : null;
   const pendingFocusSheetSelectionRef = useRef<FocusSheetSelection | null>(
     null,
   );

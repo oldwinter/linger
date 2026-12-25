@@ -53,6 +53,13 @@ export function ComposerDeliveryControls({
   const sendShortcutKey = formatSendShortcutKey(sendShortcutMode, isMac);
   const isFollowUp = deliveryMode !== undefined;
   const isQueue = deliveryMode === "queue";
+  const showDeliveryKeycap = sendShortcutMode === "enter";
+
+  const deliveryToggleLabel = isQueue
+    ? t(composerMessages.deliveryModeSwitchToSteer)
+    : showDeliveryKeycap
+      ? t(composerMessages.deliveryModeSwitchToQueue, { queueShortcut })
+      : t(composerWritingUxMessages.deliveryModeSwitchToQueueNoShortcut);
 
   const sendAriaLabel = !isFollowUp
     ? t(composerMessages.sendMessage)
@@ -78,11 +85,7 @@ export function ComposerDeliveryControls({
     <>
       {isFollowUp && onDeliveryModeChange ? (
         <button
-          aria-label={
-            isQueue
-              ? t(composerMessages.deliveryModeSwitchToSteer)
-              : t(composerMessages.deliveryModeSwitchToQueue, { queueShortcut })
-          }
+          aria-label={deliveryToggleLabel}
           aria-pressed={isQueue}
           className="composer-delivery-mode-toggle inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-transparent bg-transparent px-2.5 text-[11px] font-medium whitespace-nowrap text-app-muted transition-colors duration-150 motion-reduce:transition-none hover:border-border/70 hover:bg-app-surface-soft/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
           data-delivery-mode={deliveryMode}
@@ -92,16 +95,14 @@ export function ComposerDeliveryControls({
           disabled={disabled}
           onClick={() => onDeliveryModeChange(isQueue ? "steer" : "queue")}
           onMouseDown={(event) => event.preventDefault()}
-          title={
-            isQueue
-              ? t(composerMessages.deliveryModeSwitchToSteer)
-              : t(composerMessages.deliveryModeSwitchToQueue, { queueShortcut })
-          }
+          title={deliveryToggleLabel}
           type="button"
         >
-          <kbd className="inline-flex h-4 min-w-4 items-center justify-center rounded-[4px] border border-app-border-strong/70 bg-app-surface-soft/90 px-1 font-mono text-[10px] font-medium leading-none text-app-muted">
-            {isQueue ? "↵" : queueShortcut}
-          </kbd>
+          {showDeliveryKeycap ? (
+            <kbd className="inline-flex h-4 min-w-4 items-center justify-center rounded-[4px] border border-app-border-strong/70 bg-app-surface-soft/90 px-1 font-mono text-[10px] font-medium leading-none text-app-muted">
+              {isQueue ? "↵" : queueShortcut}
+            </kbd>
+          ) : null}
           <span>
             {t(
               isQueue

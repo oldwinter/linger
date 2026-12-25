@@ -589,4 +589,160 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     const lengthStatus = screen.getByRole("status");
     expect(lengthStatus).toHaveClass("tabular-nums");
   });
+
+  it("hides contradictory delivery keycaps in mod-enter mode while keeping default enter mode unchanged", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    renderWithQuery(<MessageComposer agentWorking onSend={onSend} />);
+
+    const deliveryToggle = screen.getByTestId("composer-delivery-mode-toggle");
+
+    // Default "enter" mode: keycap visible and shortcut-bearing label preserved.
+    expect(deliveryToggle.querySelector("kbd")).not.toBeNull();
+    expect(deliveryToggle.getAttribute("aria-label")).toMatch(
+      /^Switch to Queue \((⌘↵|Ctrl\+↵)\)$/u,
+    );
+    expect(deliveryToggle.getAttribute("title")).toMatch(
+      /^Switch to Queue \((⌘↵|Ctrl\+↵)\)$/u,
+    );
+
+    // Switch to "mod-enter" mode: keycap hidden and shortcut-free aria-label/title used.
+    fireEvent.click(screen.getByTestId("composer-send-shortcut-toggle"));
+    expect(deliveryToggle.querySelector("kbd")).toBeNull();
+    expect(deliveryToggle).toHaveAttribute("aria-label", "Switch to Queue");
+    expect(deliveryToggle).toHaveAttribute("title", "Switch to Queue");
+
+    // Switching delivery mode to Queue keeps keycap hidden in mod-enter mode.
+    fireEvent.click(deliveryToggle);
+    expect(deliveryToggle).toHaveAttribute("data-delivery-mode", "queue");
+    expect(deliveryToggle.querySelector("kbd")).toBeNull();
+    expect(deliveryToggle).toHaveAttribute(
+      "aria-label",
+      "Switch back to Steer",
+    );
+
+    // Switching back to "enter" mode restores the ↵ keycap in Queue state.
+    fireEvent.click(screen.getByTestId("composer-send-shortcut-toggle"));
+    expect(deliveryToggle.querySelector("kbd")).toHaveTextContent("↵");
+
+    // Localized zh-CN shortcut-free label in mod-enter mode.
+    await setLanguage("zh-CN");
+    fireEvent.click(deliveryToggle); // back to steer
+    fireEvent.click(screen.getByTestId("composer-send-shortcut-toggle")); // mod-enter
+    expect(deliveryToggle.querySelector("kbd")).toBeNull();
+    expect(deliveryToggle).toHaveAttribute(
+      "aria-label",
+      zhWritingShard.composerWritingUxLingerx
+        .deliveryModeSwitchToQueueNoShortcut,
+    );
+  });
+
+  it("clears focusSheetState when composer is disabled so re-enabling never resurrects a stale sheet", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={client}>
+        <MessageComposer disabled={false} onSend={onSend} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("composer-expand-writing-button"));
+    expect(await screen.findByTestId("composer-focus-sheet")).toBeVisible();
+
+    // Brief disconnect / read-only transition closes and resets focusSheetState.
+    rerender(
+      <QueryClientProvider client={client}>
+        <MessageComposer disabled onSend={onSend} />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();
+
+    // Re-enabling composer must NOT auto-resurrect the writing sheet.
+    rerender(
+      <QueryClientProvider client={client}>
+        <MessageComposer disabled={false} onSend={onSend} />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();
+
+    // Same guarantee across submitLabel / mode toggle transition.
+    fireEvent.click(screen.getByTestId("composer-expand-writing-button"));
+    expect(await screen.findByTestId("composer-focus-sheet")).toBeVisible();
+    rerender(
+      <QueryClientProvider client={client}>
+        <MessageComposer disabled={false} onSend={onSend} submitLabel="Save" />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();
+    rerender(
+      <QueryClientProvider client={client}>
+        <MessageComposer disabled={false} onSend={onSend} />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();
+  });
+
+  it("yields Tab focus and Escape to a higher stacked modal such as Command Palette", () => {
+    const onClose = vi.fn();
+    const { unmount } = renderWithQuery(
+      <ComposerFocusSheet
+        attachmentError={null}
+        body="Draft under stacked modal"
+        disabled={false}
+        documentContexts={[]}
+        initialOpener={null}
+        initialSelection={{ end: 0, start: 0 }}
+        maxLength={TEAMHUB_MESSAGE_MAX_LENGTH}
+        messageError={null}
+        onClose={onClose}
+        onDismissQuoteReply={vi.fn()}
+        onEditBody={vi.fn()}
+        onPaste={vi.fn()}
+        onRemoveAttachment={vi.fn()}
+        onRemoveDocumentContext={vi.fn()}
+        onRetryAttachment={vi.fn()}
+        onSend={vi.fn()}
+        placeholder="Message this Room"
+        selectedContextMessages={[]}
+        selectedFiles={[]}
+        sendDisabled={false}
+        stagedQuoteReply={null}
+        submitting={false}
+      />,
+    );
+
+    // Mount a foreground stacked modal (e.g. Cmd+K Command Palette) after FocusSheet.
+    const stackedModal = document.createElement("div");
+    stackedModal.setAttribute("role", "dialog");
+    stackedModal.setAttribute("aria-modal", "true");
+    const stackedButton = document.createElement("button");
+    stackedButton.textContent = "Command Palette Item";
+    stackedModal.appendChild(stackedButton);
+    document.body.appendChild(stackedModal);
+
+    try {
+      stackedButton.focus();
+      expect(document.activeElement).toBe(stackedButton);
+
+      // FocusSheet must NOT steal Tab focus from the top-most stacked modal.
+      fireEvent.keyDown(stackedButton, { bubbles: true, key: "Tab" });
+      expect(document.activeElement).toBe(stackedButton);
+
+      // FocusSheet must NOT close on Escape while a higher stacked modal is open.
+      fireEvent.keyDown(stackedButton, { bubbles: true, key: "Escape" });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Once the stacked modal closes, Escape closes FocusSheet normally.
+      stackedModal.remove();
+      fireEvent.keyDown(screen.getByTestId("composer-focus-sheet-textarea"), {
+        bubbles: true,
+        key: "Escape",
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      stackedModal.remove();
+      unmount();
+    }
+  });
 });

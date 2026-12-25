@@ -245,6 +245,15 @@ export function ComposerFocusSheet({
       const dialog = dialogRef.current;
       if (!dialog) return;
 
+      const modals = Array.from(
+        document.querySelectorAll(
+          '[aria-modal="true"]:not([hidden]), dialog[open]:not([hidden])',
+        ),
+      );
+      if (modals.length > 0 && modals[modals.length - 1] !== dialog) {
+        return;
+      }
+
       if (event.key === "Escape") {
         if (
           event.defaultPrevented ||
