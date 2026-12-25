@@ -1,6 +1,7 @@
 import {
   WebContentsView,
   ipcMain,
+  nativeImage,
   session,
   type BaseWindow,
   type BrowserWindow,
@@ -67,6 +68,47 @@ export function previewUrl(value: unknown): string | undefined {
     return url.href;
   } catch {
     return undefined;
+  }
+}
+
+// NativeImage's buffer decoder accepts PNG and JPEG only. Decode the first
+// GIF/WebP frame in an unprivileged, offscreen Chromium document. Only the
+// already checked bytes cross this boundary, never a local path or file URL.
+async function decodePreviewImage(
+  data: Buffer,
+  type: "png" | "jpeg" | "webp" | "gif",
+  maxEdge: number,
+) {
+  if (type === "png" || type === "jpeg")
+    return nativeImage.createFromBuffer(data);
+  const { webContents } = new WebContentsView({
+    webPreferences: {
+      backgroundThrottling: false,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      partition: "glance-decoder",
+    },
+  });
+  try {
+    await webContents.loadURL(
+      "data:text/html," +
+        encodeURIComponent(
+          '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:">',
+        ),
+    );
+    const png: string = await webContents.executeJavaScript(`(async () => {
+      const image = await createImageBitmap(new Blob([Uint8Array.fromBase64("${data.toString("base64")}")],{type:"image/${type}"}));
+      const canvas = document.createElement("canvas");
+      const ratio = Math.min(1, ${maxEdge} / Math.max(image.width, image.height));
+      canvas.width = Math.max(1, Math.round(image.width * ratio));
+      canvas.height = Math.max(1, Math.round(image.height * ratio));
+      canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL();
+    })()`);
+    return nativeImage.createFromDataURL(png);
+  } finally {
+    if (!webContents.isDestroyed()) webContents.close();
   }
 }
 
@@ -266,7 +308,11 @@ export class PreviewViews {
     };
     ipcMain.handle(IPC.previewLocalImage, (event, rawPath: unknown) => {
       if (!this.#fromPage(event)) return { ok: false };
-      return previewLocalImage(rawPath, this.#host.workspaceRoots?.() ?? []);
+      return previewLocalImage(
+        rawPath,
+        this.#host.workspaceRoots?.() ?? [],
+        decodePreviewImage,
+      );
     });
     handle(IPC.previewSetZoom, (id, factor) => this.#setZoom(id, factor));
     handle(IPC.previewOpen, (id, url) => this.#open(id, url));

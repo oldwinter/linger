@@ -12,8 +12,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { previewLocalImage } from "./local-image-preview-lingerx.js";
 
-const decode = vi.hoisted(() => vi.fn());
-vi.mock("electron", () => ({ nativeImage: { createFromBuffer: decode } }));
+const decode = vi.fn();
 let root: string;
 let grant: string;
 const png = Buffer.from("89504e470d0a1a0a", "hex");
@@ -50,11 +49,13 @@ describe("local image previews", () => {
       path.join(grant, "no.png"),
       grant + "/../allowed/sample.png",
     ]) {
-      expect(await previewLocalImage(name, [grant])).toEqual(unavailable);
+      expect(await previewLocalImage(name, [grant], decode)).toEqual(
+        unavailable,
+      );
     }
     await writeFile(file, png);
     await truncate(file, 10 * 1024 * 1024 + 1);
-    expect(await previewLocalImage(file, [grant])).toEqual(unavailable);
+    expect(await previewLocalImage(file, [grant], decode)).toEqual(unavailable);
     expect(decode).not.toHaveBeenCalled();
   });
 
@@ -71,7 +72,7 @@ describe("local image previews", () => {
       getSize: () => ({ width: 1600, height: 800 }),
       resize,
     });
-    expect(await previewLocalImage(file, [grant])).toEqual({
+    expect(await previewLocalImage(file, [grant], decode)).toEqual({
       ok: true,
       dataUrl,
     });
@@ -79,7 +80,7 @@ describe("local image previews", () => {
     decode.mockImplementation(() => {
       throw new Error(file);
     });
-    expect(await previewLocalImage(file, [grant])).toEqual(unavailable);
-    expect(await previewLocalImage(file, [])).toEqual(unavailable);
+    expect(await previewLocalImage(file, [grant], decode)).toEqual(unavailable);
+    expect(await previewLocalImage(file, [], decode)).toEqual(unavailable);
   });
 });

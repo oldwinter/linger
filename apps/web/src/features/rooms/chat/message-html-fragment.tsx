@@ -215,25 +215,21 @@ export function HtmlFragmentFrame({
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
+  // Keep a shrink-to-fit message column and the frame's sizing container
+  // in sync. A percentage alone would fall back to the iframe's default width.
+  const width = fullWidth
+    ? "100%"
+    : contentWidth
+      ? `min(${contentWidth + 2}px, var(--chat-card-width))`
+      : "var(--chat-card-width)";
   return (
     <div
-      // An explicit width for rich content: the
-      // Message column shrinks to fit, so a percentage alone would leave the
-      // frame at an iframe's default 300px. A fragment that caps its own
-      // width narrower gets a frame that hugs it (plus the 1px border on
-      // each side).
       className={cn("group relative my-2 max-w-full", className)}
       ref={hostRef}
-      style={{
-        width: fullWidth
-          ? "100%"
-          : contentWidth
-            ? `min(${contentWidth + 2}px, var(--chat-card-width))`
-            : "var(--chat-card-width)",
-      }}
+      style={{ width }}
     >
       {nearViewport ? (
-        <PreviewZoom fragmentHeight={height + 2}>
+        <PreviewZoom fragmentHeight={height + 2} fragmentWidth={width}>
           <iframe
             className="block card-surface card-wide"
             data-html-fragment=""

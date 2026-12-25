@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { nativeImage, WebContentsView } from "electron";
+import type { NativeImage } from "electron";
 import type { LocalImagePreview } from "../shared/api.js";
 
 const maxBytes = 10 * 1024 * 1024;
@@ -59,44 +59,14 @@ async function readImage(rawPath: string, roots: readonly string[]) {
   }
 }
 
-// NativeImage's buffer decoder accepts PNG and JPEG only. Decode the first
-// GIF/WebP frame in an unprivileged, offscreen Chromium document. Only the
-// already checked bytes cross this boundary, never a local path or file URL.
-async function decodeFrame(data: Buffer, type: "gif" | "webp") {
-  const { webContents } = new WebContentsView({
-    webPreferences: {
-      backgroundThrottling: false,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      partition: "glance-decoder",
-    },
-  });
-  try {
-    await webContents.loadURL(
-      "data:text/html," +
-        encodeURIComponent(
-          '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:">',
-        ),
-    );
-    const png: string = await webContents.executeJavaScript(`(async () => {
-      const image = await createImageBitmap(new Blob([Uint8Array.fromBase64("${data.toString("base64")}")],{type:"image/${type}"}));
-      const canvas = document.createElement("canvas");
-      const ratio = Math.min(1, ${maxEdge} / Math.max(image.width, image.height));
-      canvas.width = Math.max(1, Math.round(image.width * ratio));
-      canvas.height = Math.max(1, Math.round(image.height * ratio));
-      canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL();
-    })()`);
-    return nativeImage.createFromDataURL(png);
-  } finally {
-    if (!webContents.isDestroyed()) webContents.close();
-  }
-}
-
 export async function previewLocalImage(
   rawPath: unknown,
   roots: readonly string[],
+  decode: (
+    data: Buffer,
+    type: NonNullable<ReturnType<typeof imageType>>,
+    maxEdge: number,
+  ) => Promise<NativeImage>,
 ): Promise<LocalImagePreview> {
   if (
     typeof rawPath !== "string" ||
@@ -114,10 +84,7 @@ export async function previewLocalImage(
     if (!bytes) return unavailable;
     const type = imageType(bytes);
     if (!type) return unavailable;
-    const image =
-      type === "gif" || type === "webp"
-        ? await decodeFrame(bytes, type)
-        : nativeImage.createFromBuffer(bytes);
+    const image = await decode(bytes, type, maxEdge);
     if (image.isEmpty()) return unavailable;
     const { width, height } = image.getSize();
     const thumb =
