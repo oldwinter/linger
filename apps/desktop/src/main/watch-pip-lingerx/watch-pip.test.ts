@@ -83,6 +83,7 @@ import {
   WATCH_PIP_DISMISS_COOLDOWN_MS,
   WATCH_PIP_EXIT_ANIMATION_MS,
   WATCH_PIP_LOCK_HIDE_MS,
+  WATCH_PIP_STOP_RELEASE_TIMEOUT_MS,
   WATCH_PIP_URL,
   WatchPipModule,
   resolveWatchPipPrivacyState,
@@ -419,6 +420,12 @@ describe("WatchPipModule", () => {
   };
   let createdWindows: FakePipWindow[];
   let watchCalls: Array<{ sessionId: string; watching: boolean }>;
+  let setWatchingImpl:
+    | ((
+        sessionId: string,
+        watching: boolean,
+      ) => Promise<{ readonly ok: boolean }>)
+    | undefined;
   let takeoverCalls: string[];
   let stopCalls: string[];
   let snapshotListeners: Set<(snap: OpenKitchenSnapshot) => void>;
@@ -457,6 +464,7 @@ describe("WatchPipModule", () => {
     };
     createdWindows = [];
     watchCalls = [];
+    setWatchingImpl = undefined;
     takeoverCalls = [];
     stopCalls = [];
     snapshotListeners = new Set();
@@ -494,6 +502,9 @@ describe("WatchPipModule", () => {
       },
       setWatching: async (sessionId, watching) => {
         watchCalls.push({ sessionId, watching });
+        if (setWatchingImpl) {
+          return await setWatchingImpl(sessionId, watching);
+        }
         return { ok: true };
       },
       startTakeover: async (sessionId) => {
@@ -939,5 +950,139 @@ describe("WatchPipModule", () => {
       handlers.get(WATCH_PIP_IPC.watchPipOpen)!("../evil-traversal"),
     ).toThrow();
     dispose();
+  });
+
+  it("awaits setWatching(false) completion during stop() before resolving", async () => {
+    mainWin.focused = false;
+    pushSnapshot(makeSnapshot([makeSession({ sessionId: "ok-stop-wait" })]));
+    const win = createdWindows[0]!;
+    win.emit("ready-to-show");
+    expect(mod.watchedSessionId()).toBe("ok-stop-wait");
+
+    let resolveRelease: (() => void) | undefined;
+    setWatchingImpl = (_sessionId, watching) => {
+      if (watching) return Promise.resolve({ ok: true });
+      return new Promise((resolve) => {
+        resolveRelease = () => resolve({ ok: true });
+      });
+    };
+
+    let stopResolved = false;
+    const stopPromise = mod.stop().then(() => {
+      stopResolved = true;
+    });
+
+    // Flush microtasks — stop() must remain pending until daemon confirms release
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(stopResolved).toBe(false);
+    expect(watchCalls.at(-1)).toEqual({
+      sessionId: "ok-stop-wait",
+      watching: false,
+    });
+
+    resolveRelease!();
+    await stopPromise;
+    expect(stopResolved).toBe(true);
+    expect(win.destroyed).toBe(true);
+  });
+
+  it("bounds stop() lease release timeout on a hung daemon and swallows rejection errors gracefully", async () => {
+    mainWin.focused = false;
+    pushSnapshot(makeSnapshot([makeSession({ sessionId: "ok-stop-hung" })]));
+    const win = createdWindows[0]!;
+    win.emit("ready-to-show");
+
+    // Simulate a daemon that never responds to setWatching(false)
+    setWatchingImpl = (_sessionId, watching) =>
+      watching ? Promise.resolve({ ok: true }) : new Promise(() => {});
+
+    let stopResolved = false;
+    const stopPromise = mod.stop().then(() => {
+      stopResolved = true;
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(stopResolved).toBe(false);
+
+    vi.advanceTimersByTime(WATCH_PIP_STOP_RELEASE_TIMEOUT_MS - 1);
+    await Promise.resolve();
+    expect(stopResolved).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    await stopPromise;
+    expect(stopResolved).toBe(true);
+
+    // Also verify rejecting daemon never throws unhandled error during stop()
+    await host.stop("quit");
+    const rejectingMod = new WatchPipModule({
+      preload: "/fake/watch-pip-lingerx.cjs",
+      openKitchen: {
+        getState: async () => makeSnapshot([]),
+        addSnapshotListener: (listener) => {
+          snapshotListeners.add(listener);
+          return () => snapshotListeners.delete(listener);
+        },
+        setWatching: async (sessionId, watching) => {
+          watchCalls.push({ sessionId, watching });
+          if (!watching) {
+            throw new Error("daemon control socket closed");
+          }
+          return { ok: true };
+        },
+        startTakeover: async () => ({ ok: true }),
+        stopSession: async () => ({ ok: true }),
+      },
+      windows,
+      platform: "darwin",
+      headless: () => false,
+      now: () => nowMs,
+      isDarkTheme: () => true,
+      getWorkArea: () => workArea,
+      getSession: () => ({
+        protocol: {
+          handle: () => {},
+          unhandle: () => {},
+        },
+      }),
+      createWindow: (opts) => {
+        const w = new FakePipWindow({
+          x: opts.x ?? 0,
+          y: opts.y ?? 0,
+          width: opts.width ?? 380,
+          height: opts.height ?? 250,
+        });
+        createdWindows.push(w);
+        return w;
+      },
+      registerWindowIpc: false,
+    });
+    const rejectingHost = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        new LanguageModule({ systemLanguages: () => ["en"] }),
+        {
+          name: "PocketHandoff",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        rejectingMod,
+      ],
+      { config, log: silentLog, bus: new EventBus() },
+    );
+    await rejectingHost.start();
+    rejectingMod.handleOpenKitchenSnapshot(
+      makeSnapshot([makeSession({ sessionId: "ok-stop-reject" })]),
+    );
+    createdWindows.at(-1)!.emit("ready-to-show");
+    await expect(rejectingMod.stop()).resolves.toBeUndefined();
+    await rejectingHost.stop("quit");
   });
 });

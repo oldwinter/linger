@@ -255,4 +255,23 @@ describe("watch-pip-lingerx.html", () => {
       document.getElementById("pip-root")?.classList.contains("is-completing"),
     ).toBe(true);
   });
+
+  it("marks emergency Stop, Take Over, and Close controls with explicit Voice Mode safety markers", async () => {
+    mountWatchPipPage();
+    await Promise.resolve();
+
+    const hoverStop = document.getElementById("pip-btn-stop");
+    const veilStop = document.getElementById("pip-veil-stop");
+    const hoverTakeover = document.getElementById("pip-btn-takeover");
+    const veilTakeover = document.getElementById("pip-veil-takeover");
+    const hoverClose = document.getElementById("pip-btn-close");
+    const flightClose = document.getElementById("pip-flight-close");
+
+    expect(hoverStop?.getAttribute("data-voice-risk")).toBe("never");
+    expect(veilStop?.getAttribute("data-voice-risk")).toBe("never");
+    expect(hoverTakeover?.getAttribute("data-voice-risk")).toBe("never");
+    expect(veilTakeover?.getAttribute("data-voice-risk")).toBe("never");
+    expect(hoverClose?.hasAttribute("data-voice-close")).toBe(true);
+    expect(flightClose?.hasAttribute("data-voice-close")).toBe(true);
+  });
 });

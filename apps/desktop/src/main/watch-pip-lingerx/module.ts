@@ -75,6 +75,7 @@ export const WATCH_PIP_LOCK_HIDE_MS = 150;
 export const WATCH_PIP_AIRGAP_AUTO_CLOSE_MS = 3_000;
 export const WATCH_PIP_WATCH_KEEPALIVE_MS = 30_000;
 export const WATCH_PIP_BOUNDS_DEBOUNCE_MS = 250;
+export const WATCH_PIP_STOP_RELEASE_TIMEOUT_MS = 1_200;
 
 const ACTIVE_SESSION_STATES = new Set<OpenKitchenSessionState>([
   "browsing",
@@ -244,6 +245,7 @@ export interface WatchPipModuleOptions {
     window: WatchPipWindowHandle,
   ) => void;
   readonly registerWindowIpc?: boolean;
+  readonly stopReleaseTimeoutMs?: number;
 }
 
 interface StackEntry {
@@ -424,13 +426,17 @@ export class WatchPipModule implements Module {
     this.#detachMainWindow?.();
     this.#detachMainWindow = undefined;
     this.#observedMainWindow = undefined;
-    this.#releaseWatchingLease();
+    const releasePromise = this.#releaseWatchingLeaseAsync({
+      timeoutMs:
+        this.#options.stopReleaseTimeoutMs ?? WATCH_PIP_STOP_RELEASE_TIMEOUT_MS,
+    });
     this.#lastSafeFrames.clear();
     this.#stack.clear();
     this.#knownSessions.clear();
     this.#destroyWindow();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#ctx = undefined;
+    await releasePromise;
   }
 
   preferences(): WatchPipPreferences {
@@ -1410,14 +1416,45 @@ export class WatchPipModule implements Module {
   }
 
   #releaseWatchingLease(): void {
+    void this.#releaseWatchingLeaseAsync();
+  }
+
+  #releaseWatchingLeaseAsync(options?: {
+    readonly timeoutMs?: number;
+  }): Promise<void> {
     this.#clearWatchKeepaliveTimer();
     const previous = this.#watchedSessionId;
     this.#watchedSessionId = undefined;
-    if (previous) {
-      void this.#options.openKitchen
-        ?.setWatching(previous, false)
-        .catch(() => undefined);
+    if (!previous || !this.#options.openKitchen) {
+      return Promise.resolve();
     }
+    let release: Promise<void>;
+    try {
+      release = Promise.resolve(
+        this.#options.openKitchen.setWatching(previous, false),
+      ).then(
+        () => undefined,
+        () => undefined,
+      );
+    } catch {
+      release = Promise.resolve();
+    }
+    const timeoutMs = options?.timeoutMs;
+    if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) {
+      return release;
+    }
+    const boundedMs = Math.max(0, Math.floor(timeoutMs));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, boundedMs);
+      timer.unref?.();
+    });
+    return Promise.race([release, timeout]).finally(() => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    });
   }
 
   #pushWindowSnapshot(force = false): void {
