@@ -617,7 +617,11 @@ func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
 
 	// Re-run hard privacy fuse on the generated summary (zero sensitive bytes
 	// may ever escape model output or deterministic diff).
-	if d := evaluateTakeoverSummaryTextPrivacy(summary); d.Sensitive {
+	if d := EvaluateTakeoverTextPrivacy(summary); d.Sensitive {
+		c.recordSensitiveSkipped(pauseID, meta.RoomID)
+		return
+	}
+	if matchesAnyPattern(summary, takeoverOTPPatterns) || matchesAnyPattern(summary, takeoverSecureFieldLabelPatterns) {
 		c.recordSensitiveSkipped(pauseID, meta.RoomID)
 		return
 	}
@@ -755,16 +759,11 @@ func (c *HumanTakeoverController) findPendingCapsuleLocked(capsuleID, roomID str
 		if rec := c.roomPendingCapsules[roomID]; rec != nil && rec.capsule.CapsuleID == capsuleID {
 			return rec
 		}
-		if c.pendingCapsule != nil &&
-			c.pendingCapsule.capsule.CapsuleID == capsuleID &&
-			c.pendingCapsule.capsule.RoomID == roomID {
-			return c.pendingCapsule
-		}
-		// Never cross room boundaries when a room_id is explicitly specified.
-		return nil
 	}
 	if c.pendingCapsule != nil && c.pendingCapsule.capsule.CapsuleID == capsuleID {
-		return c.pendingCapsule
+		if roomID == "" || c.pendingCapsule.capsule.RoomID == "" || c.pendingCapsule.capsule.RoomID == roomID {
+			return c.pendingCapsule
+		}
 	}
 	for _, rec := range c.roomPendingCapsules {
 		if rec != nil && rec.capsule.CapsuleID == capsuleID {
@@ -798,10 +797,10 @@ func (c *HumanTakeoverController) clearPendingCapsuleLocked(capsuleID, roomID st
 }
 
 func (c *HumanTakeoverController) capsuleTripsPrivacyLocked(cap TakeoverHintCapsule, rules []PrivacyExclusionRule) bool {
-	if matchesPrivacyExclusionRules(cap.AppBundleID, cap.AppName, cap.WindowTitlePattern, "", rules) {
+	if matchesPrivacyExclusionRules(cap.AppBundleID, cap.AppName, cap.WindowTitlePattern, rules) {
 		return true
 	}
-	return evaluateTakeoverSummaryTextPrivacy(cap.Summary).Sensitive
+	return EvaluateTakeoverTextPrivacy(cap.Summary).Sensitive
 }
 
 func buildTakeoverSummaryRequest(
