@@ -39,6 +39,28 @@ type localModelPresetStoreProvider interface {
 	PresetStore() *localmodels.ModelPresetStore
 }
 
+type localModelPresetSessionController interface {
+	ClearLoadedPreset(modelID string)
+	FreezeLoadedPreset(modelID string, preset *localmodels.ModelPreset)
+	SnapshotLoadedPresets() map[string]*localmodels.ModelPreset
+	RestoreLoadedPresets(prev map[string]*localmodels.ModelPreset)
+	ClearAllLoadedPresets() (prev map[string]*localmodels.ModelPreset, hadNonNil bool)
+}
+
+func isManagedResetReloadRow(row wire.LocalModel, omlx *localmodels.OMLXBackend) bool {
+	if omlx != nil && omlx.HandlesModel(row) {
+		return omlx.IsManaged()
+	}
+	switch localmodels.NormalizePresetEngine(row.Engine) {
+	case "llama.cpp", "polystrata", "strata", localmodels.EngineMLX:
+		return true
+	case localmodels.EngineOMLX:
+		return omlx != nil && omlx.IsManaged()
+	default:
+		return false
+	}
+}
+
 // waitForReloadTerminalLoaded waits until target modelID genuinely reaches
 // terminal "loaded" state after Act(ActionLoad) accepts the request. When the
 // model was already "loaded" before Act, a stale pre-reload "loaded" snapshot
@@ -217,11 +239,16 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		cfg := omlx.Config()
 		adaptive := localmodels.AdaptiveOMLXMemoryGuard(cfg.TotalMemoryBytes)
 		current := omlx.CurrentRestartTuning()
+		baseline := omlx.DefaultMemoryGuard()
 		needsRestart := !omlx.Healthy(rctx) ||
 			current.MaxConcurrentRequests != adaptive.MaxConcurrentRequests ||
 			current.MemoryGuardGB != adaptive.LimitGB ||
 			current.HotCacheMaxSize != adaptive.HotCacheMaxSize ||
-			current.PagedSSDCacheMaxSize != adaptive.PagedSSDCacheMaxSize
+			current.PagedSSDCacheMaxSize != adaptive.PagedSSDCacheMaxSize ||
+			baseline.MaxConcurrentRequests != adaptive.MaxConcurrentRequests ||
+			baseline.LimitGB != adaptive.LimitGB ||
+			baseline.HotCacheMaxSize != adaptive.HotCacheMaxSize ||
+			baseline.PagedSSDCacheMaxSize != adaptive.PagedSSDCacheMaxSize
 		if !needsRestart {
 			return false, nil
 		}
@@ -244,82 +271,202 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		return true, nil
 	}
 
-	// Confirm target model reload reaches terminal "loaded" state strictly
-	// BEFORE deleting persisted overrides or cancelling collecting verifications
-	// so unanswered loads, immediate refusals, delayed loading->failed exits, or
-	// timeouts never drop override tracking or falsely mark snapshots rolled_back.
+	// Single transaction owner for preset reset:
+	// 1) Snapshot and clear persisted disk presets.
+	// 2) Snapshot and clear in-memory frozen active sessions and per-model oMLX
+	//    context ceilings.
+	// 3) Reload targeted or preset-affected loaded managed models.
+	// 4) Roll back disk presets, frozen sessions, and oMLX per-model context
+	//    ceilings on any downstream failure (fail-closed).
 	trimmedModel := strings.TrimSpace(modelID)
-	var confirmReload func(rctx context.Context) error
-	if trimmedModel != "" {
-		confirmReload = func(rctx context.Context) error {
-			if d.localModels == nil {
-				return fmt.Errorf("local model engine is unavailable to reload %s", trimmedModel)
-			}
-			// Prefer Library's native job-supervision + commit-generation waiter so
-			// a stale pre-reload "loaded" snapshot can never be mistaken for
-			// completion of the newly triggered reload job.
-			if rw, ok := d.localModels.(localModelReloadWaiter); ok {
-				if err := rw.ReloadAndWaitLoaded(rctx, trimmedModel, resetDefaultsReloadWaitTimeout); err != nil {
-					return err
-				}
-				resp.ReloadedModelID = trimmedModel
-				return nil
-			}
-			sp, hasSnap := d.localModels.(localModelSnapshotProvider)
-			if !hasSnap {
-				return fmt.Errorf("local model snapshot provider is unavailable to confirm reload of %s", trimmedModel)
-			}
-			preObservedAt := ""
-			preState := ""
-			if preSnap := sp.Snapshot(); preSnap != nil {
-				preObservedAt = preSnap.ObservedAt
-				if preRow, ok := findSnapshotModel(preSnap, trimmedModel); ok {
-					preState = preRow.State
-				}
-			}
-			refusal, answered := d.localModels.Act(rctx, localmodels.Action{
-				Name:  localmodels.ActionLoad,
-				Model: trimmedModel,
-			}, time.Now().Add(15*time.Second))
-			if !answered {
-				return fmt.Errorf("reload %s did not receive confirmation from local model engine", trimmedModel)
-			}
-			if refusal != nil {
-				return fmt.Errorf("reload %s refused (%s): %s", trimmedModel, refusal.Code, refusal.Detail)
-			}
-			if err := waitForReloadTerminalLoaded(
-				rctx,
-				sp,
-				trimmedModel,
-				preObservedAt,
-				preState,
-				resetDefaultsReloadWaitTimeout,
-				resetDefaultsReloadPollInterval,
-			); err != nil {
-				return err
-			}
-			resp.ReloadedModelID = trimmedModel
-			return nil
-		}
-	}
-
-	// Snapshot and clear persisted per-model presets before reload so the
-	// reset reload uses factory defaults; restore them on any downstream error
-	// to preserve fail-closed semantics.
 	var (
-		presetsCleared bool
-		restorePresets = func() error { return nil }
+		clearedDiskIDs   []string
+		presetsCleared   bool
+		restorePresets   = func() error { return nil }
+		hadFrozenPresets bool
+		prevFrozenAll    map[string]*localmodels.ModelPreset
+		prevOMLXCtxAll   map[string]uint64
+		hadOMLXModelCtx  bool
 	)
 	if psp, ok := d.localModels.(localModelPresetStoreProvider); ok {
 		if store := psp.PresetStore(); store != nil {
 			var clearErr error
-			presetsCleared, restorePresets, clearErr = store.SnapshotAndClear(trimmedModel)
+			clearedDiskIDs, restorePresets, clearErr = store.SnapshotAndClearWithIDs(trimmedModel)
 			if clearErr != nil {
 				return resp, fmt.Errorf("clear saved model presets: %w", clearErr)
 			}
+			presetsCleared = len(clearedDiskIDs) > 0
 		}
 	}
+	presetCtrl, hasPresetCtrl := d.localModels.(localModelPresetSessionController)
+	var omlxBackend *localmodels.OMLXBackend
+	if tunable != nil {
+		omlxBackend = tunable.OMLXBackend()
+	}
+	if hasPresetCtrl {
+		prevFrozenAll = presetCtrl.SnapshotLoadedPresets()
+		if trimmedModel == "" {
+			for _, p := range prevFrozenAll {
+				if p != nil && !p.IsEmpty() {
+					hadFrozenPresets = true
+					break
+				}
+			}
+		} else if p := prevFrozenAll[trimmedModel]; p != nil && !p.IsEmpty() {
+			hadFrozenPresets = true
+		}
+	}
+	if omlxBackend != nil {
+		prevOMLXCtxAll = omlxBackend.SnapshotModelContextPresets()
+		if trimmedModel == "" {
+			for _, v := range prevOMLXCtxAll {
+				if v > 0 {
+					hadOMLXModelCtx = true
+					break
+				}
+			}
+		} else if v, ok := omlxBackend.ModelContextPreset(trimmedModel); ok && v > 0 {
+			hadOMLXModelCtx = true
+		}
+	}
+
+	var globalReloadTargets []string
+	if trimmedModel == "" {
+		affected := make(map[string]struct{}, len(clearedDiskIDs)+len(prevFrozenAll)+len(prevOMLXCtxAll))
+		for _, id := range clearedDiskIDs {
+			affected[id] = struct{}{}
+		}
+		for id, p := range prevFrozenAll {
+			if p != nil && !p.IsEmpty() {
+				affected[id] = struct{}{}
+			}
+		}
+		for id, v := range prevOMLXCtxAll {
+			if v > 0 {
+				affected[id] = struct{}{}
+			}
+		}
+		if len(affected) > 0 {
+			if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
+				if snap := sp.Snapshot(); snap != nil {
+					for _, row := range snap.Models {
+						if row.State != "loaded" {
+							continue
+						}
+						if _, ok := affected[row.ID]; !ok {
+							continue
+						}
+						if !isManagedResetReloadRow(row, omlxBackend) {
+							continue
+						}
+						globalReloadTargets = append(globalReloadTargets, row.ID)
+					}
+				}
+			}
+			slices.Sort(globalReloadTargets)
+		}
+	}
+
+	// Clear in-memory frozen sessions and per-model oMLX context overrides
+	// before reload/refresh so reloaded models and subsequent inference
+	// immediately observe clean defaults.
+	if hasPresetCtrl {
+		if trimmedModel == "" {
+			presetCtrl.ClearAllLoadedPresets()
+		} else {
+			presetCtrl.ClearLoadedPreset(trimmedModel)
+		}
+	}
+	if omlxBackend != nil {
+		if trimmedModel == "" {
+			omlxBackend.ClearAllModelContextPresets()
+		} else {
+			omlxBackend.SetModelContextPreset(trimmedModel, 0)
+		}
+	}
+
+	reloadOneModel := func(rctx context.Context, targetID string) error {
+		if d.localModels == nil {
+			return fmt.Errorf("local model engine is unavailable to reload %s", targetID)
+		}
+		// Prefer Library's native job-supervision + commit-generation waiter so
+		// a stale pre-reload "loaded" snapshot can never be mistaken for
+		// completion of the newly triggered reload job.
+		if rw, ok := d.localModels.(localModelReloadWaiter); ok {
+			if err := rw.ReloadAndWaitLoaded(rctx, targetID, resetDefaultsReloadWaitTimeout); err != nil {
+				return err
+			}
+			if resp.ReloadedModelID == "" {
+				resp.ReloadedModelID = targetID
+			}
+			return nil
+		}
+		sp, hasSnap := d.localModels.(localModelSnapshotProvider)
+		if !hasSnap {
+			return fmt.Errorf("local model snapshot provider is unavailable to confirm reload of %s", targetID)
+		}
+		preObservedAt := ""
+		preState := ""
+		if preSnap := sp.Snapshot(); preSnap != nil {
+			preObservedAt = preSnap.ObservedAt
+			if preRow, ok := findSnapshotModel(preSnap, targetID); ok {
+				preState = preRow.State
+			}
+		}
+		refusal, answered := d.localModels.Act(rctx, localmodels.Action{
+			Name:  localmodels.ActionLoad,
+			Model: targetID,
+		}, time.Now().Add(15*time.Second))
+		if !answered {
+			return fmt.Errorf("reload %s did not receive confirmation from local model engine", targetID)
+		}
+		if refusal != nil {
+			return fmt.Errorf("reload %s refused (%s): %s", targetID, refusal.Code, refusal.Detail)
+		}
+		if err := waitForReloadTerminalLoaded(
+			rctx,
+			sp,
+			targetID,
+			preObservedAt,
+			preState,
+			resetDefaultsReloadWaitTimeout,
+			resetDefaultsReloadPollInterval,
+		); err != nil {
+			return err
+		}
+		if resp.ReloadedModelID == "" {
+			resp.ReloadedModelID = targetID
+		}
+		return nil
+	}
+
+	// Confirm target model reload reaches terminal "loaded" state strictly
+	// BEFORE deleting persisted overrides or cancelling collecting verifications
+	// so unanswered loads, immediate refusals, delayed loading->failed exits, or
+	// timeouts never drop override tracking or falsely mark snapshots rolled_back.
+	var confirmReload func(rctx context.Context) error
+	if trimmedModel != "" {
+		confirmReload = func(rctx context.Context) error {
+			return reloadOneModel(rctx, trimmedModel)
+		}
+	} else if len(globalReloadTargets) > 0 {
+		confirmReload = func(rctx context.Context) error {
+			for _, targetID := range globalReloadTargets {
+				if err := reloadOneModel(rctx, targetID); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+
 	rollbackPresetsOnErr := func(err error) (localmodels.ResetDefaultsResponse, error) {
+		if hasPresetCtrl {
+			presetCtrl.RestoreLoadedPresets(prevFrozenAll)
+		}
+		if omlxBackend != nil {
+			omlxBackend.RestoreModelContextPresets(prevOMLXCtxAll)
+		}
 		if presetsCleared {
 			if rbErr := restorePresets(); rbErr != nil {
 				slog.Warn("local_models.reset_defaults_preset_rollback_failed", "error", rbErr)
@@ -364,19 +511,13 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 			}
 		}
 	}
-	if presetsCleared {
-		if freezer, ok := d.localModels.(interface {
-			ClearLoadedPreset(modelID string)
-			FreezeLoadedPreset(modelID string, preset *localmodels.ModelPreset)
-		}); ok {
+	presetsAffected := presetsCleared || hadFrozenPresets || hadOMLXModelCtx
+	if presetsAffected {
+		if hasPresetCtrl {
 			if trimmedModel != "" {
-				freezer.FreezeLoadedPreset(trimmedModel, nil)
-			} else if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
-				if snap := sp.Snapshot(); snap != nil {
-					for _, m := range snap.Models {
-						freezer.ClearLoadedPreset(m.ID)
-					}
-				}
+				presetCtrl.FreezeLoadedPreset(trimmedModel, nil)
+			} else {
+				presetCtrl.ClearAllLoadedPresets()
 			}
 		}
 		addRestored("local_models.model_presets")

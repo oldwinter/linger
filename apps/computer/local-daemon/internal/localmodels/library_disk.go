@@ -956,6 +956,9 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 			spec.API = "openai-completions"
 		}
 		_, spec.APIKeyFile = rec.resolvePrimaryEndpointAuth()
+		if strings.TrimSpace(spec.ModelID) == "" && rec.ID != "" {
+			spec.ModelID = rec.ID
+		}
 		if strings.TrimSpace(spec.Engine) == "" && rec.Engine != "" {
 			spec.Engine = rec.Engine
 		}
@@ -1024,6 +1027,7 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 	return DirectPiModelSpec{
 		Provider:      providerID,
 		Model:         servedModel,
+		ModelID:       rec.ID,
 		PiModel:       normalized,
 		Name:          name,
 		API:           api,

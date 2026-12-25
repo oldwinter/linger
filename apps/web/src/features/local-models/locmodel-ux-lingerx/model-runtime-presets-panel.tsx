@@ -45,17 +45,17 @@ interface StatusFeedback {
   readonly text: string;
 }
 
-function draftFromPreset(preset: LocalModelRuntimePreset): PresetDraft {
+function draftFromOverrides(preset?: LocalModelRuntimePreset): PresetDraft {
   return {
     contextLength:
-      preset.contextLength !== undefined ? String(preset.contextLength) : "",
-    hotCacheMaxSize: preset.hotCacheMaxSize ?? "",
-    maxTokens: preset.maxTokens !== undefined ? String(preset.maxTokens) : "",
+      preset?.contextLength !== undefined ? String(preset.contextLength) : "",
+    hotCacheMaxSize: preset?.hotCacheMaxSize ?? "",
+    maxTokens: preset?.maxTokens !== undefined ? String(preset.maxTokens) : "",
     memoryGuardGb:
-      preset.memoryGuardGb !== undefined ? String(preset.memoryGuardGb) : "",
-    pagedSsdCacheMaxSize: preset.pagedSsdCacheMaxSize ?? "",
+      preset?.memoryGuardGb !== undefined ? String(preset.memoryGuardGb) : "",
+    pagedSsdCacheMaxSize: preset?.pagedSsdCacheMaxSize ?? "",
     temperature:
-      preset.temperature !== undefined ? String(preset.temperature) : "",
+      preset?.temperature !== undefined ? String(preset.temperature) : "",
   };
 }
 
@@ -179,18 +179,10 @@ export function ModelRuntimePresetsPanel({
     null,
   );
   const [draft, setDraft] = useState<PresetDraft>(() =>
-    draftFromPreset({
-      contextLength: model.context_tokens || 32768,
-      maxTokens: 4096,
-      temperature: 0.7,
-    }),
+    draftFromOverrides(undefined),
   );
   const [baselineDraft, setBaselineDraft] = useState<PresetDraft>(() =>
-    draftFromPreset({
-      contextLength: model.context_tokens || 32768,
-      maxTokens: 4096,
-      temperature: 0.7,
-    }),
+    draftFromOverrides(undefined),
   );
   const [feedback, setFeedback] = useState<StatusFeedback | null>(null);
   const [copyState, setCopyState] = useState<"copied" | "failed" | "idle">(
@@ -215,7 +207,7 @@ export function ModelRuntimePresetsPanel({
   useEffect(() => {
     // Always clear previous model state immediately so a read failure for a
     // newly selected model can never expose or submit an older model's draft.
-    const emptyDraft = draftFromPreset({});
+    const emptyDraft = draftFromOverrides(undefined);
     setPresetView(null);
     setDraft(emptyDraft);
     setBaselineDraft(emptyDraft);
@@ -237,7 +229,10 @@ export function ModelRuntimePresetsPanel({
         if (cancelled) return;
         if (res.ok) {
           setPresetView(res.data);
-          const nextDraft = draftFromPreset(res.data.effective);
+          // Only populate fields explicitly overridden by the user; untouched
+          // fields remain empty so they continue following real automatic safe
+          // defaults instead of submitting full forms on partial edits.
+          const nextDraft = draftFromOverrides(res.data.preset);
           setDraft(nextDraft);
           setBaselineDraft(nextDraft);
         } else {
@@ -315,7 +310,7 @@ export function ModelRuntimePresetsPanel({
         return;
       }
       setPresetView(res.data);
-      const syncedDraft = draftFromPreset(res.data.effective);
+      const syncedDraft = draftFromOverrides(res.data.preset);
       setDraft(syncedDraft);
       setBaselineDraft(syncedDraft);
       const clampedFields = res.data.clampedFields ?? [];
@@ -372,9 +367,9 @@ export function ModelRuntimePresetsPanel({
         });
         return;
       }
-      const nextDefaultsDraft = draftFromPreset(res.data.defaults);
-      setDraft(nextDefaultsDraft);
-      setBaselineDraft(nextDefaultsDraft);
+      const clearedDraft = draftFromOverrides(undefined);
+      setDraft(clearedDraft);
+      setBaselineDraft(clearedDraft);
       setPresetView((prev) => ({
         capabilities: res.data.capabilities,
         defaults: res.data.defaults,
@@ -424,6 +419,7 @@ export function ModelRuntimePresetsPanel({
       });
   }
 
+  const defaults = readyForCurrentModel ? presetView.defaults : undefined;
   const bounds = capabilities?.bounds;
   const ctxMin = bounds?.contextLengthMin ?? 512;
   const ctxMax = bounds?.contextLengthMax ?? 262_144;
@@ -444,6 +440,13 @@ export function ModelRuntimePresetsPanel({
   const availableMaxTokenPicks = MAX_TOKENS_QUICK_PICKS.filter(
     (tokens) => tokens >= maxTokMin && tokens <= maxTokMax,
   );
+
+  const isContextOverridden = draft.contextLength.trim() !== "";
+  const isTemperatureOverridden = draft.temperature.trim() !== "";
+  const isMaxTokensOverridden = draft.maxTokens.trim() !== "";
+  const isMemoryGuardOverridden = draft.memoryGuardGb.trim() !== "";
+  const isHotCacheOverridden = draft.hotCacheMaxSize.trim() !== "";
+  const isSsdCacheOverridden = draft.pagedSsdCacheMaxSize.trim() !== "";
 
   return (
     <section
@@ -581,15 +584,51 @@ export function ModelRuntimePresetsPanel({
               </p>
 
               <div className="grid gap-3 sm:grid-cols-3">
-                <div className="space-y-1.5">
-                  <label
-                    className="block text-[11px] font-medium text-foreground"
-                    htmlFor={`${contentId}-context`}
-                  >
-                    {t(isSimpleMode ? pm.simpleContextLabel : pm.contextLabel)}
-                  </label>
+                <div
+                  className="space-y-1.5"
+                  data-preset-field-state={
+                    isContextOverridden ? "override" : "auto"
+                  }
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <label
+                      className="block text-[11px] font-medium text-foreground"
+                      htmlFor={`${contentId}-context`}
+                    >
+                      {t(
+                        isSimpleMode ? pm.simpleContextLabel : pm.contextLabel,
+                      )}
+                    </label>
+                    {isContextOverridden ? (
+                      <button
+                        className="text-[10px] font-medium text-primary hover:underline disabled:opacity-50"
+                        data-preset-reset-field="context_length"
+                        disabled={controlsDisabled}
+                        onClick={() =>
+                          setDraft((prev) => ({ ...prev, contextLength: "" }))
+                        }
+                        type="button"
+                      >
+                        {t(pm.fieldUseAutoAction)}
+                      </button>
+                    ) : defaults?.contextLength !== undefined ? (
+                      <span
+                        className="text-[10px] tabular-nums text-muted-foreground"
+                        data-preset-auto-value="context_length"
+                      >
+                        {t(pm.fieldAutoValue, {
+                          value: defaults.contextLength.toLocaleString(),
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
                   <input
-                    className="w-full rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none focus:border-ring"
+                    className={cn(
+                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                      isContextOverridden
+                        ? "border-primary/50"
+                        : "border-border/80",
+                    )}
                     data-preset-input="context_length"
                     disabled={controlsDisabled}
                     id={`${contentId}-context`}
@@ -601,13 +640,39 @@ export function ModelRuntimePresetsPanel({
                         contextLength: event.target.value,
                       }))
                     }
+                    placeholder={
+                      defaults?.contextLength !== undefined
+                        ? String(defaults.contextLength)
+                        : undefined
+                    }
                     step={512}
                     type="number"
                     value={draft.contextLength}
                   />
                   <div className="flex flex-wrap gap-1">
+                    <button
+                      className={cn(
+                        "rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                        !isContextOverridden
+                          ? "border-foreground/40 bg-foreground/10 text-foreground"
+                          : "border-border/70 bg-background/70 text-muted-foreground hover:text-foreground",
+                      )}
+                      data-preset-auto-chip="context_length"
+                      disabled={controlsDisabled}
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          contextLength: "",
+                        }))
+                      }
+                      type="button"
+                    >
+                      {t(pm.fieldAutoOption)}
+                    </button>
                     {availableContextPicks.map((tokens) => {
-                      const active = Number(draft.contextLength) === tokens;
+                      const active =
+                        isContextOverridden &&
+                        Number(draft.contextLength) === tokens;
                       const simpleLabel =
                         tokens <= 8192
                           ? t(pm.simpleContextOptionShort)
@@ -643,27 +708,66 @@ export function ModelRuntimePresetsPanel({
                   </div>
                   {!isSimpleMode ? (
                     <span className="block text-[10px] tabular-nums text-muted-foreground">
-                      {t(pm.contextRangeHint, {
-                        max: ctxMax.toLocaleString(),
-                        min: ctxMin.toLocaleString(),
-                      })}
+                      {defaults?.contextLength !== undefined
+                        ? t(pm.contextDefaultAndRangeHint, {
+                            defaultVal: defaults.contextLength.toLocaleString(),
+                            max: ctxMax.toLocaleString(),
+                          })
+                        : t(pm.contextRangeHint, {
+                            max: ctxMax.toLocaleString(),
+                            min: ctxMin.toLocaleString(),
+                          })}
                     </span>
                   ) : null}
                 </div>
 
-                <div className="space-y-1.5">
-                  <label
-                    className="block text-[11px] font-medium text-foreground"
-                    htmlFor={`${contentId}-temperature`}
-                  >
-                    {t(
-                      isSimpleMode
-                        ? pm.simpleTemperatureLabel
-                        : pm.temperatureLabel,
-                    )}
-                  </label>
+                <div
+                  className="space-y-1.5"
+                  data-preset-field-state={
+                    isTemperatureOverridden ? "override" : "auto"
+                  }
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <label
+                      className="block text-[11px] font-medium text-foreground"
+                      htmlFor={`${contentId}-temperature`}
+                    >
+                      {t(
+                        isSimpleMode
+                          ? pm.simpleTemperatureLabel
+                          : pm.temperatureLabel,
+                      )}
+                    </label>
+                    {isTemperatureOverridden ? (
+                      <button
+                        className="text-[10px] font-medium text-primary hover:underline disabled:opacity-50"
+                        data-preset-reset-field="temperature"
+                        disabled={controlsDisabled}
+                        onClick={() =>
+                          setDraft((prev) => ({ ...prev, temperature: "" }))
+                        }
+                        type="button"
+                      >
+                        {t(pm.fieldUseAutoAction)}
+                      </button>
+                    ) : defaults?.temperature !== undefined ? (
+                      <span
+                        className="text-[10px] tabular-nums text-muted-foreground"
+                        data-preset-auto-value="temperature"
+                      >
+                        {t(pm.fieldAutoValue, {
+                          value: String(defaults.temperature),
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
                   <input
-                    className="w-full rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none focus:border-ring"
+                    className={cn(
+                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                      isTemperatureOverridden
+                        ? "border-primary/50"
+                        : "border-border/80",
+                    )}
                     data-preset-input="temperature"
                     disabled={controlsDisabled}
                     id={`${contentId}-temperature`}
@@ -675,13 +779,38 @@ export function ModelRuntimePresetsPanel({
                         temperature: event.target.value,
                       }))
                     }
+                    placeholder={
+                      defaults?.temperature !== undefined
+                        ? String(defaults.temperature)
+                        : undefined
+                    }
                     step={0.1}
                     type="number"
                     value={draft.temperature}
                   />
                   <div className="flex flex-wrap gap-1">
+                    <button
+                      className={cn(
+                        "rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                        !isTemperatureOverridden
+                          ? "border-foreground/40 bg-foreground/10 text-foreground"
+                          : "border-border/70 bg-background/70 text-muted-foreground hover:text-foreground",
+                      )}
+                      data-preset-auto-chip="temperature"
+                      disabled={controlsDisabled}
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          temperature: "",
+                        }))
+                      }
+                      type="button"
+                    >
+                      {t(pm.fieldAutoOption)}
+                    </button>
                     {TEMPERATURE_QUICK_PICKS.map((val) => {
                       const active =
+                        isTemperatureOverridden &&
                         Math.abs(Number(draft.temperature) - val) < 0.001;
                       const simpleLabel =
                         val <= 0.3
@@ -722,19 +851,53 @@ export function ModelRuntimePresetsPanel({
                   ) : null}
                 </div>
 
-                <div className="space-y-1.5">
-                  <label
-                    className="block text-[11px] font-medium text-foreground"
-                    htmlFor={`${contentId}-max-tokens`}
-                  >
-                    {t(
-                      isSimpleMode
-                        ? pm.simpleMaxTokensLabel
-                        : pm.maxTokensLabel,
-                    )}
-                  </label>
+                <div
+                  className="space-y-1.5"
+                  data-preset-field-state={
+                    isMaxTokensOverridden ? "override" : "auto"
+                  }
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <label
+                      className="block text-[11px] font-medium text-foreground"
+                      htmlFor={`${contentId}-max-tokens`}
+                    >
+                      {t(
+                        isSimpleMode
+                          ? pm.simpleMaxTokensLabel
+                          : pm.maxTokensLabel,
+                      )}
+                    </label>
+                    {isMaxTokensOverridden ? (
+                      <button
+                        className="text-[10px] font-medium text-primary hover:underline disabled:opacity-50"
+                        data-preset-reset-field="max_tokens"
+                        disabled={controlsDisabled}
+                        onClick={() =>
+                          setDraft((prev) => ({ ...prev, maxTokens: "" }))
+                        }
+                        type="button"
+                      >
+                        {t(pm.fieldUseAutoAction)}
+                      </button>
+                    ) : defaults?.maxTokens !== undefined ? (
+                      <span
+                        className="text-[10px] tabular-nums text-muted-foreground"
+                        data-preset-auto-value="max_tokens"
+                      >
+                        {t(pm.fieldAutoValue, {
+                          value: defaults.maxTokens.toLocaleString(),
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
                   <input
-                    className="w-full rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none focus:border-ring"
+                    className={cn(
+                      "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                      isMaxTokensOverridden
+                        ? "border-primary/50"
+                        : "border-border/80",
+                    )}
                     data-preset-input="max_tokens"
                     disabled={controlsDisabled}
                     id={`${contentId}-max-tokens`}
@@ -746,13 +909,39 @@ export function ModelRuntimePresetsPanel({
                         maxTokens: event.target.value,
                       }))
                     }
+                    placeholder={
+                      defaults?.maxTokens !== undefined
+                        ? String(defaults.maxTokens)
+                        : undefined
+                    }
                     step={256}
                     type="number"
                     value={draft.maxTokens}
                   />
                   <div className="flex flex-wrap gap-1">
+                    <button
+                      className={cn(
+                        "rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                        !isMaxTokensOverridden
+                          ? "border-foreground/40 bg-foreground/10 text-foreground"
+                          : "border-border/70 bg-background/70 text-muted-foreground hover:text-foreground",
+                      )}
+                      data-preset-auto-chip="max_tokens"
+                      disabled={controlsDisabled}
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          maxTokens: "",
+                        }))
+                      }
+                      type="button"
+                    >
+                      {t(pm.fieldAutoOption)}
+                    </button>
                     {availableMaxTokenPicks.map((tokens) => {
-                      const active = Number(draft.maxTokens) === tokens;
+                      const active =
+                        isMaxTokensOverridden &&
+                        Number(draft.maxTokens) === tokens;
                       return (
                         <button
                           className={cn(
@@ -801,19 +990,56 @@ export function ModelRuntimePresetsPanel({
                   </span>
                   <div className="grid gap-3 sm:grid-cols-3">
                     {capabilities?.supportsMemoryGuard ? (
-                      <div className="space-y-1.5">
-                        <label
-                          className="block text-[11px] font-medium text-foreground"
-                          htmlFor={`${contentId}-memory-guard`}
-                        >
-                          {t(
-                            isSimpleMode
-                              ? pm.simpleMemoryGuardLabel
-                              : pm.memoryGuardLabel,
-                          )}
-                        </label>
+                      <div
+                        className="space-y-1.5"
+                        data-preset-field-state={
+                          isMemoryGuardOverridden ? "override" : "auto"
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <label
+                            className="block text-[11px] font-medium text-foreground"
+                            htmlFor={`${contentId}-memory-guard`}
+                          >
+                            {t(
+                              isSimpleMode
+                                ? pm.simpleMemoryGuardLabel
+                                : pm.memoryGuardLabel,
+                            )}
+                          </label>
+                          {isMemoryGuardOverridden ? (
+                            <button
+                              className="text-[10px] font-medium text-primary hover:underline disabled:opacity-50"
+                              data-preset-reset-field="memory_guard_gb"
+                              disabled={controlsDisabled}
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  memoryGuardGb: "",
+                                }))
+                              }
+                              type="button"
+                            >
+                              {t(pm.fieldUseAutoAction)}
+                            </button>
+                          ) : defaults?.memoryGuardGb !== undefined ? (
+                            <span
+                              className="text-[10px] tabular-nums text-muted-foreground"
+                              data-preset-auto-value="memory_guard_gb"
+                            >
+                              {t(pm.fieldAutoValue, {
+                                value: `${defaults.memoryGuardGb} GB`,
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
                         <input
-                          className="w-full rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none focus:border-ring"
+                          className={cn(
+                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                            isMemoryGuardOverridden
+                              ? "border-primary/50"
+                              : "border-border/80",
+                          )}
                           data-preset-input="memory_guard_gb"
                           disabled={controlsDisabled}
                           id={`${contentId}-memory-guard`}
@@ -824,6 +1050,11 @@ export function ModelRuntimePresetsPanel({
                               ...prev,
                               memoryGuardGb: event.target.value,
                             }))
+                          }
+                          placeholder={
+                            defaults?.memoryGuardGb !== undefined
+                              ? String(defaults.memoryGuardGb)
+                              : undefined
                           }
                           step={1}
                           type="number"
@@ -839,19 +1070,56 @@ export function ModelRuntimePresetsPanel({
                     ) : null}
 
                     {capabilities?.supportsHotCache ? (
-                      <div className="space-y-1.5">
-                        <label
-                          className="block text-[11px] font-medium text-foreground"
-                          htmlFor={`${contentId}-hot-cache`}
-                        >
-                          {t(
-                            isSimpleMode
-                              ? pm.simpleHotCacheLabel
-                              : pm.hotCacheLabel,
-                          )}
-                        </label>
+                      <div
+                        className="space-y-1.5"
+                        data-preset-field-state={
+                          isHotCacheOverridden ? "override" : "auto"
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <label
+                            className="block text-[11px] font-medium text-foreground"
+                            htmlFor={`${contentId}-hot-cache`}
+                          >
+                            {t(
+                              isSimpleMode
+                                ? pm.simpleHotCacheLabel
+                                : pm.hotCacheLabel,
+                            )}
+                          </label>
+                          {isHotCacheOverridden ? (
+                            <button
+                              className="text-[10px] font-medium text-primary hover:underline disabled:opacity-50"
+                              data-preset-reset-field="hot_cache_max_size"
+                              disabled={controlsDisabled}
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  hotCacheMaxSize: "",
+                                }))
+                              }
+                              type="button"
+                            >
+                              {t(pm.fieldUseAutoAction)}
+                            </button>
+                          ) : defaults?.hotCacheMaxSize ? (
+                            <span
+                              className="text-[10px] tabular-nums text-muted-foreground"
+                              data-preset-auto-value="hot_cache_max_size"
+                            >
+                              {t(pm.fieldAutoValue, {
+                                value: defaults.hotCacheMaxSize,
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
                         <input
-                          className="w-full rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none focus:border-ring"
+                          className={cn(
+                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                            isHotCacheOverridden
+                              ? "border-primary/50"
+                              : "border-border/80",
+                          )}
                           data-preset-input="hot_cache_max_size"
                           disabled={controlsDisabled}
                           id={`${contentId}-hot-cache`}
@@ -861,15 +1129,35 @@ export function ModelRuntimePresetsPanel({
                               hotCacheMaxSize: event.target.value,
                             }))
                           }
-                          placeholder="1GB"
+                          placeholder={defaults?.hotCacheMaxSize ?? "1GB"}
                           type="text"
                           value={draft.hotCacheMaxSize}
                         />
                         <div className="flex flex-wrap gap-1">
+                          <button
+                            className={cn(
+                              "rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                              !isHotCacheOverridden
+                                ? "border-foreground/40 bg-foreground/10 text-foreground"
+                                : "border-border/70 bg-background/70 text-muted-foreground hover:text-foreground",
+                            )}
+                            data-preset-auto-chip="hot_cache_max_size"
+                            disabled={controlsDisabled}
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                hotCacheMaxSize: "",
+                              }))
+                            }
+                            type="button"
+                          >
+                            {t(pm.fieldAutoOption)}
+                          </button>
                           {HOT_CACHE_QUICK_PICKS.map((size) => {
                             const active =
+                              isHotCacheOverridden &&
                               draft.hotCacheMaxSize.trim().toUpperCase() ===
-                              size;
+                                size;
                             return (
                               <button
                                 className={cn(
@@ -905,19 +1193,56 @@ export function ModelRuntimePresetsPanel({
                     ) : null}
 
                     {capabilities?.supportsSsdCache ? (
-                      <div className="space-y-1.5">
-                        <label
-                          className="block text-[11px] font-medium text-foreground"
-                          htmlFor={`${contentId}-ssd-cache`}
-                        >
-                          {t(
-                            isSimpleMode
-                              ? pm.simpleSsdCacheLabel
-                              : pm.ssdCacheLabel,
-                          )}
-                        </label>
+                      <div
+                        className="space-y-1.5"
+                        data-preset-field-state={
+                          isSsdCacheOverridden ? "override" : "auto"
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <label
+                            className="block text-[11px] font-medium text-foreground"
+                            htmlFor={`${contentId}-ssd-cache`}
+                          >
+                            {t(
+                              isSimpleMode
+                                ? pm.simpleSsdCacheLabel
+                                : pm.ssdCacheLabel,
+                            )}
+                          </label>
+                          {isSsdCacheOverridden ? (
+                            <button
+                              className="text-[10px] font-medium text-primary hover:underline disabled:opacity-50"
+                              data-preset-reset-field="paged_ssd_cache_max_size"
+                              disabled={controlsDisabled}
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  pagedSsdCacheMaxSize: "",
+                                }))
+                              }
+                              type="button"
+                            >
+                              {t(pm.fieldUseAutoAction)}
+                            </button>
+                          ) : defaults?.pagedSsdCacheMaxSize ? (
+                            <span
+                              className="text-[10px] tabular-nums text-muted-foreground"
+                              data-preset-auto-value="paged_ssd_cache_max_size"
+                            >
+                              {t(pm.fieldAutoValue, {
+                                value: defaults.pagedSsdCacheMaxSize,
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
                         <input
-                          className="w-full rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none focus:border-ring"
+                          className={cn(
+                            "w-full rounded-lg border bg-background px-2.5 py-1.5 text-xs tabular-nums text-foreground outline-none placeholder:text-muted-foreground/75 focus:border-ring",
+                            isSsdCacheOverridden
+                              ? "border-primary/50"
+                              : "border-border/80",
+                          )}
                           data-preset-input="paged_ssd_cache_max_size"
                           disabled={controlsDisabled}
                           id={`${contentId}-ssd-cache`}
@@ -927,13 +1252,33 @@ export function ModelRuntimePresetsPanel({
                               pagedSsdCacheMaxSize: event.target.value,
                             }))
                           }
-                          placeholder="32GB"
+                          placeholder={defaults?.pagedSsdCacheMaxSize ?? "32GB"}
                           type="text"
                           value={draft.pagedSsdCacheMaxSize}
                         />
                         <div className="flex flex-wrap gap-1">
+                          <button
+                            className={cn(
+                              "rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                              !isSsdCacheOverridden
+                                ? "border-foreground/40 bg-foreground/10 text-foreground"
+                                : "border-border/70 bg-background/70 text-muted-foreground hover:text-foreground",
+                            )}
+                            data-preset-auto-chip="paged_ssd_cache_max_size"
+                            disabled={controlsDisabled}
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                pagedSsdCacheMaxSize: "",
+                              }))
+                            }
+                            type="button"
+                          >
+                            {t(pm.fieldAutoOption)}
+                          </button>
                           {SSD_CACHE_QUICK_PICKS.map((size) => {
                             const active =
+                              isSsdCacheOverridden &&
                               draft.pagedSsdCacheMaxSize
                                 .trim()
                                 .toUpperCase() === size;

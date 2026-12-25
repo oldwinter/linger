@@ -76,22 +76,24 @@ var (
 // emits so the Daemon can maintain pi-home/.pi/agent/models.json without
 // Bifrost or localmodels mutating Pi profiles.
 type DirectPiModelSpec struct {
-	Provider      string   `json:"provider"`
-	Model         string   `json:"model"`
-	ModelID       string   `json:"model_id,omitempty"`
-	PiModel       string   `json:"pi_model"`
-	Name          string   `json:"name"`
-	API           string   `json:"api"`
-	BaseURL       string   `json:"base_url"`
-	ContextTokens uint64   `json:"context_tokens"`
-	Vision        bool     `json:"vision"`
-	Efforts       []string `json:"efforts"`
-	DefaultEffort string   `json:"default_effort"`
-	APIKeyFile    string   `json:"api_key_file"`
+	Provider            string   `json:"provider"`
+	Model               string   `json:"model"`
+	ModelID             string   `json:"model_id,omitempty"`
+	PiModel             string   `json:"pi_model"`
+	Name                string   `json:"name"`
+	API                 string   `json:"api"`
+	BaseURL             string   `json:"base_url"`
+	ContextTokens       uint64   `json:"context_tokens"`
+	NativeContextTokens uint64   `json:"native_context_tokens,omitempty"`
+	Vision              bool     `json:"vision"`
+	Efforts             []string `json:"efforts"`
+	DefaultEffort       string   `json:"default_effort"`
+	APIKeyFile          string   `json:"api_key_file"`
 	// APIKey carries an optional in-memory bearer key (for example from an
 	// attached loopback oMLX server) and is never serialized to public JSON.
 	APIKey          string `json:"-"`
 	Engine          string `json:"engine,omitempty"`
+	Managed         *bool  `json:"managed,omitempty"`
 	Family          string `json:"family,omitempty"`
 	ThinkingControl string `json:"thinking_control,omitempty"`
 }
@@ -656,6 +658,17 @@ func resolveManagedPiMaxTokens(contextWindow uint64, existing *piModelEntry) uin
 		return clampManualPiMaxTokens(contextWindow, existing.MaxTokens)
 	}
 	return piMaxTokens(contextWindow)
+}
+
+func isManualPiMaxTokensForSpec(spec DirectPiModelSpec, existing *piModelEntry) bool {
+	if existing == nil || existing.MaxTokens == 0 {
+		return false
+	}
+	if isOMLXSpec(spec) {
+		defaultMax := maxTokensForSpec(spec, existing.ContextWindow)
+		return existing.MaxTokens != defaultMax && !isLegacyOrAutoLocalPiMaxTokens(existing.ContextWindow, existing.MaxTokens)
+	}
+	return !isLegacyOrAutoLocalPiMaxTokens(existing.ContextWindow, existing.MaxTokens)
 }
 
 func resolveManagedPiMaxTokensForSpec(spec DirectPiModelSpec, contextWindow uint64, existing *piModelEntry) uint64 {
@@ -1786,41 +1799,98 @@ func SyncLocalPiProfileWithUserHome(stateDir, userHomeDir string, specs []Direct
 	return syncLocalPiProfileWithOptions(stateDir, userHomeDir, specs, preferredPiModel, allowByokDefault)
 }
 
-func readPresetAppliedMaxTokens(piDir string) map[string]uint64 {
-	out := make(map[string]uint64)
-	if piDir == "" {
-		return out
-	}
-	raw, err := readStrictBounded(filepath.Join(piDir, presetAppliedMaxTokensFileName), maxLocalAPIKeyBytes)
-	if err != nil {
-		return out
-	}
-	var parsed map[string]uint64
-	if json.Unmarshal(raw, &parsed) != nil {
-		return out
-	}
-	for k, v := range parsed {
-		if k != "" && v > 0 {
-			out[k] = v
-		}
-	}
-	return out
+type presetAppliedMaxTokensEntry struct {
+	Applied        uint64 `json:"applied"`
+	PreviousManual uint64 `json:"previous_manual,omitempty"`
 }
 
-func writePresetAppliedMaxTokens(piDir string, applied map[string]uint64) {
+func isSpecManagedForPresets(spec DirectPiModelSpec) bool {
+	norm := NormalizePresetEngine(spec.Engine)
+	if spec.Managed != nil {
+		return *spec.Managed && !isExternalReadOnlyEngine(norm, *spec.Managed)
+	}
+	switch norm {
+	case "ollama", "lmstudio", "vllm", "omlx_attached", EngineOMLX:
+		// External engines are never managed, and oMLX specs must explicitly
+		// prove managed ownership (attached external oMLX sets Managed=false).
+		return false
+	case "llama.cpp", "polystrata", "strata", EngineMLX, "":
+		return true
+	default:
+		return false
+	}
+}
+
+func readPresetAppliedMaxTokens(piDir string) (map[string]presetAppliedMaxTokensEntry, []byte, bool, error) {
+	out := make(map[string]presetAppliedMaxTokensEntry)
 	if piDir == "" {
-		return
+		return out, nil, false, nil
+	}
+	path := filepath.Join(piDir, presetAppliedMaxTokensFileName)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil, false, nil
+		}
+		return nil, nil, false, fmt.Errorf("stat preset max_tokens tracker %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, false, fmt.Errorf("refusing symlink preset max_tokens tracker %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, false, fmt.Errorf("preset max_tokens tracker %s is not a regular file", path)
+	}
+	raw, err := readStrictBounded(path, maxLocalAPIKeyBytes)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("read preset max_tokens tracker %s: %w", path, err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, nil, false, fmt.Errorf("preset max_tokens tracker %s is empty or truncated", path)
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return nil, nil, false, fmt.Errorf("parse preset max_tokens tracker %s: %w", path, err)
+	}
+	for k, v := range rawMap {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		var legacy uint64
+		if json.Unmarshal(v, &legacy) == nil {
+			if legacy == 0 {
+				return nil, nil, false, fmt.Errorf("invalid zero max_tokens entry for %q in %s", k, path)
+			}
+			out[k] = presetAppliedMaxTokensEntry{Applied: legacy}
+			continue
+		}
+		var entry presetAppliedMaxTokensEntry
+		if err := json.Unmarshal(v, &entry); err != nil || entry.Applied == 0 {
+			return nil, nil, false, fmt.Errorf("invalid preset max_tokens tracker entry for %q in %s", k, path)
+		}
+		out[k] = entry
+	}
+	return out, raw, true, nil
+}
+
+func writePresetAppliedMaxTokens(piDir string, applied map[string]presetAppliedMaxTokensEntry) error {
+	if piDir == "" {
+		return nil
 	}
 	path := filepath.Join(piDir, presetAppliedMaxTokensFileName)
 	if len(applied) == 0 {
-		_ = os.Remove(path)
-		return
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove preset max_tokens tracker %s: %w", path, err)
+		}
+		return nil
 	}
 	encoded, err := json.MarshalIndent(applied, "", "  ")
 	if err != nil {
-		return
+		return fmt.Errorf("encode preset max_tokens tracker: %w", err)
 	}
-	_ = writePrivateRawBytes(path, append(encoded, '\n'))
+	if err := writePrivateRawBytes(path, append(encoded, '\n')); err != nil {
+		return fmt.Errorf("write preset max_tokens tracker %s: %w", path, err)
+	}
+	return nil
 }
 
 func syncLocalPiProfileWithActivePresets(stateDir, userHomeDir string, specs []DirectPiModelSpec, preferredPiModel string, activePresets map[string]*ModelPreset) (piDir, defaultPiModel string, err error) {
@@ -1837,10 +1907,10 @@ func syncLocalPiProfileWithOptions(stateDir, userHomeDir string, specs []DirectP
 	return syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir, specs, preferredPiModel, allowByokDefault, true, nil)
 }
 
-func upsertLocalPiModelSpecsWithUserHome(stateDir, userHomeDir string, specs []DirectPiModelSpec, preferredPiModel string) (piDir, defaultPiModel string, err error) {
+func upsertLocalPiModelSpecsWithActivePresets(stateDir, userHomeDir string, specs []DirectPiModelSpec, preferredPiModel string, activePresets map[string]*ModelPreset) (piDir, defaultPiModel string, err error) {
 	overlay := ReadOverlay(stateDir)
 	allowByokDefault := overlay != nil && overlay.Mode == "byok"
-	return syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir, specs, preferredPiModel, allowByokDefault, false, nil)
+	return syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir, specs, preferredPiModel, allowByokDefault, false, activePresets)
 }
 
 func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs []DirectPiModelSpec, preferredPiModel string, allowByokDefault bool, replaceAllLocalProviders bool, activePresets map[string]*ModelPreset) (piDir, defaultPiModel string, err error) {
@@ -1947,7 +2017,10 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 	if presetReadErr != nil {
 		return "", "", fmt.Errorf("read local model presets: %w", presetReadErr)
 	}
-	appliedMaxTokens := readPresetAppliedMaxTokens(piDir)
+	appliedMaxTokens, prevTrackerRaw, hadPrevTracker, trackerReadErr := readPresetAppliedMaxTokens(piDir)
+	if trackerReadErr != nil {
+		return "", "", trackerReadErr
+	}
 	appliedMaxTokensDirty := false
 	var selected *DirectPiModelSpec
 	for i := range sortedSpecs {
@@ -1956,26 +2029,32 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 		if api == "" {
 			api = "openai-completions"
 		}
-		nativeContext := spec.ContextTokens
-		contextWindow := nativeContext
+		nativeContext := spec.NativeContextTokens
+		if nativeContext == 0 {
+			nativeContext = spec.ContextTokens
+		}
+		contextWindow := spec.ContextTokens
 		if contextWindow == 0 {
 			contextWindow = defaultLocalContext
 		}
+		specManaged := isSpecManagedForPresets(spec)
+		specCaps := ResolveModelPresetCapabilities(spec.Engine, specManaged, 0, nativeContext, spec.ModelID)
 		var (
 			preset    ModelPreset
 			hasPreset bool
 		)
-		if frozen, tracked := lookupActivePresetForSpec(activePresets, spec); tracked {
-			if frozen != nil {
-				preset = *frozen
+		if !specCaps.ReadOnly {
+			if frozen, tracked := lookupActivePresetForSpec(activePresets, spec); tracked {
+				if frozen != nil {
+					preset = *frozen
+					hasPreset = true
+				}
+			} else if diskPreset, found := lookupPresetForSpec(savedPresets, spec); found {
+				preset = diskPreset
 				hasPreset = true
 			}
-		} else if diskPreset, found := lookupPresetForSpec(savedPresets, spec); found {
-			preset = diskPreset
-			hasPreset = true
 		}
 		if hasPreset {
-			specCaps := ResolveModelPresetCapabilities(spec.Engine, true, 0, nativeContext, spec.ModelID)
 			clampedPreset, _, clampErr := ClampAndValidateModelPreset(preset, specCaps)
 			if clampErr != nil {
 				return "", "", fmt.Errorf("validate local model preset for %s: %w", spec.Model, clampErr)
@@ -2013,21 +2092,48 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 				clampedMax = contextWindow
 			}
 			maxTokens = clampedMax
-			if appliedMaxTokens[appliedKey] != maxTokens {
-				appliedMaxTokens[appliedKey] = maxTokens
+			prevEntry, wasTracked := appliedMaxTokens[appliedKey]
+			var prevManual uint64
+			if wasTracked {
+				if existingModel != nil && existingModel.MaxTokens == prevEntry.Applied {
+					// Keep the original pre-preset manual maxTokens when updating
+					// or re-syncing an active preset.
+					prevManual = prevEntry.PreviousManual
+				} else if isManualPiMaxTokensForSpec(spec, existingModel) {
+					prevManual = existingModel.MaxTokens
+				}
+			} else if isManualPiMaxTokensForSpec(spec, existingModel) {
+				prevManual = existingModel.MaxTokens
+			}
+			nextEntry := presetAppliedMaxTokensEntry{
+				Applied:        maxTokens,
+				PreviousManual: prevManual,
+			}
+			if !wasTracked || prevEntry != nextEntry {
+				appliedMaxTokens[appliedKey] = nextEntry
 				appliedMaxTokensDirty = true
 			}
 		} else {
-			if prevApplied, tracked := appliedMaxTokens[appliedKey]; tracked {
-				// Existing maxTokens matched a previously applied LingerX preset,
-				// not a manual user override: recompute clean engine default.
-				if existingModel != nil && existingModel.MaxTokens == prevApplied {
-					existingModel = nil
+			if prevEntry, tracked := appliedMaxTokens[appliedKey]; tracked {
+				if existingModel != nil && existingModel.MaxTokens == prevEntry.Applied {
+					// Existing maxTokens still matches the preset we applied:
+					// restore any pre-preset manual override or recompute clean
+					// engine defaults.
+					if prevEntry.PreviousManual > 0 {
+						maxTokens = clampManualPiMaxTokens(contextWindow, prevEntry.PreviousManual)
+					} else {
+						maxTokens = resolveManagedPiMaxTokensForSpec(spec, contextWindow, nil)
+					}
+				} else {
+					// User edited models.json after the preset took effect:
+					// preserve their newer manual override.
+					maxTokens = resolveManagedPiMaxTokensForSpec(spec, contextWindow, existingModel)
 				}
 				delete(appliedMaxTokens, appliedKey)
 				appliedMaxTokensDirty = true
+			} else {
+				maxTokens = resolveManagedPiMaxTokensForSpec(spec, contextWindow, existingModel)
 			}
-			maxTokens = resolveManagedPiMaxTokensForSpec(spec, contextWindow, existingModel)
 		}
 		entry := piProviderEntry{
 			BaseURL: baseURL,
@@ -2062,11 +2168,21 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 		}
 	}
 
-	if err := writeStrictPiModelsDoc(modelsPath, doc); err != nil {
-		return "", "", err
-	}
 	if appliedMaxTokensDirty {
-		writePresetAppliedMaxTokens(piDir, appliedMaxTokens)
+		if err := writePresetAppliedMaxTokens(piDir, appliedMaxTokens); err != nil {
+			return "", "", err
+		}
+	}
+	if err := writeStrictPiModelsDoc(modelsPath, doc); err != nil {
+		if appliedMaxTokensDirty {
+			trackerPath := filepath.Join(piDir, presetAppliedMaxTokensFileName)
+			if hadPrevTracker {
+				_ = writePrivateRawBytes(trackerPath, prevTrackerRaw)
+			} else {
+				_ = os.Remove(trackerPath)
+			}
+		}
+		return "", "", err
 	}
 	logPiCatalogWritten("local", existingProviders, providers)
 

@@ -1269,11 +1269,18 @@ func (m *ModelSource) SupportsByokThinkingDisable(piModel string) bool {
 	}
 }
 
+func (m *ModelSource) activeLoadedPresetsSnapshot() map[string]*ModelPreset {
+	if m == nil || m.library == nil {
+		return nil
+	}
+	return m.library.activeLoadedPresetsSnapshot()
+}
+
 func (m *ModelSource) withSettingsSyncWriteLocked(fn func() (wire.ModelSourceStatus, error)) (wire.ModelSourceStatus, error) {
 	m.settingsSyncMu.Lock()
 	defer func() {
 		if m.settingsSyncMissed.Swap(false) && m.library != nil {
-			_, _, _ = SyncLocalPiProfileWithUserHome(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "")
+			_, _, _ = syncLocalPiProfileWithActivePresets(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "", m.activeLoadedPresetsSnapshot())
 		}
 		m.settingsSyncMu.Unlock()
 	}()
@@ -1545,7 +1552,7 @@ func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName s
 		if m.library != nil {
 			remainingSpecs = m.library.Specs()
 		}
-		_, _, _ = syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false)
+		_, _, _ = syncLocalPiProfileInternalWithPresets(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false, true, m.activeLoadedPresetsSnapshot())
 		creds, _ := LoadByokCredentials(m.stateDir)
 		return wire.ModelSourceStatus{
 			Mode:    "subscription",
@@ -1778,7 +1785,7 @@ func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string,
 			_, _, _ = SyncByokProviderOnly(m.stateDir, *creds, piBaseURL, piAPI)
 		}
 	}
-	piDir, activePiModel, err := syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), specs, preferredPiModel, false)
+	piDir, activePiModel, err := syncLocalPiProfileInternalWithPresets(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), specs, preferredPiModel, false, true, m.activeLoadedPresetsSnapshot())
 	if err != nil {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:      CodeToolFailed,

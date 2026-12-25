@@ -2,8 +2,14 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,5 +172,169 @@ func TestDaemonModelInvokeAppliesSavedLocalPresetDefaults(t *testing.T) {
 	}
 	if invoker.lastReq.MaxTokens != 512 {
 		t.Fatalf("expected explicit max_tokens 512, got %d", invoker.lastReq.MaxTokens)
+	}
+}
+
+func TestGlobalImmediateDeletePresetsClearsFrozenSessionAndRevertsInferenceToDefaults(t *testing.T) {
+	// Regression for P1-7: DELETE /v1/local-models/presets?apply_now=true
+	// (global immediate delete) must have a single transaction owner so frozen
+	// active presets (0.85 / 2000) are cleared, the loaded model reloads, and
+	// subsequent inference immediately returns to default temperature/max_tokens;
+	// on reload failure, both disk and frozen presets roll back atomically.
+	stateDir := t.TempDir()
+	var failLoad atomic.Bool
+	var loadCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-8b-4bit"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"id":             "qwen3-8b-4bit",
+					"loaded":         true,
+					"context_length": 32768,
+				}},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			loadCalls.Add(1)
+			if failLoad.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"simulated load failure"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	snap := lib.Snapshot()
+	if snap == nil || len(snap.Models) == 0 {
+		t.Fatal("expected discovered oMLX model in snapshot")
+	}
+	modelID := snap.Models[0].ID
+	piModel := snap.Models[0].PiModel
+
+	invoker := &captureModelInvoker{}
+	d := &Daemon{
+		localModels:          lib,
+		modelInvoker:         invoker,
+		defaultIdleUnloadTTL: 15 * time.Minute,
+	}
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        stateDir,
+		Library:         lib,
+		OnResetDefaults: d.ResetLocalModelDefaults,
+	})
+
+	// 1. Apply preset 0.85 / 2000 immediately so it is both on disk and frozen.
+	recPut := httptest.NewRecorder()
+	handler.ServeHTTP(recPut, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelID+`","engine":"omlx","apply_now":true,"preset":{"temperature":0.85,"max_tokens":2000}}`),
+	))
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT preset 0.85/2000 failed: %d %s", recPut.Code, recPut.Body.String())
+	}
+
+	// Confirm inference currently uses 0.85 / 2000.
+	_ = d.invokeModelWithLease(
+		context.Background(),
+		nil,
+		protocol.Command{RuntimeType: "pi"},
+		modelInvokeRequest{Mode: provider.ModelInvokeText, Input: "hello", TimeoutMS: 5000},
+		piModel,
+		&modelInvoke{id: "inv-before-global-del"},
+		func() {},
+	)
+	if invoker.lastReq.Temperature == nil || *invoker.lastReq.Temperature != 0.85 || invoker.lastReq.MaxTokens != 2000 {
+		t.Fatalf("expected active preset 0.85/2000 before global delete, got temp=%v max=%d", invoker.lastReq.Temperature, invoker.lastReq.MaxTokens)
+	}
+
+	// 2. Failing reload during global DELETE ?apply_now=true rolls back both disk and frozen session.
+	failLoad.Store(true)
+	recFail := httptest.NewRecorder()
+	handler.ServeHTTP(recFail, httptest.NewRequest(
+		http.MethodDelete,
+		"/v1/local-models/presets?apply_now=true",
+		nil,
+	))
+	if recFail.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when global DELETE reload fails, got %d %s", recFail.Code, recFail.Body.String())
+	}
+	if _, exists, err := lib.PresetStore().Get(modelID); err != nil || !exists {
+		t.Fatalf("expected disk preset preserved on failed global DELETE, exists=%v err=%v", exists, err)
+	}
+	if active, ok := lib.PresetForRuntimeModel(piModel); !ok || active.Temperature == nil || *active.Temperature != 0.85 || active.MaxTokens == nil || *active.MaxTokens != 2000 {
+		t.Fatalf("expected frozen preset preserved on failed global DELETE, got ok=%v active=%+v", ok, active)
+	}
+
+	// 3. Succeeding global DELETE ?apply_now=true clears disk + frozen session and reloads.
+	failLoad.Store(false)
+	loadsBefore := loadCalls.Load()
+	recDel := httptest.NewRecorder()
+	handler.ServeHTTP(recDel, httptest.NewRequest(
+		http.MethodDelete,
+		"/v1/local-models/presets?apply_now=true",
+		nil,
+	))
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("global DELETE ?apply_now=true failed: %d %s", recDel.Code, recDel.Body.String())
+	}
+	var delEnv struct {
+		OK   bool                                  `json:"ok"`
+		Data localmodels.ModelPresetDeleteResponse `json:"data"`
+	}
+	if err := json.Unmarshal(recDel.Body.Bytes(), &delEnv); err != nil || !delEnv.OK {
+		t.Fatalf("decode global DELETE response: %v", err)
+	}
+	if !delEnv.Data.Deleted || delEnv.Data.AppliedMode != "reloaded" || loadCalls.Load() <= loadsBefore {
+		t.Fatalf("expected global DELETE to report deleted=true applied_mode=reloaded and trigger reload, got %+v (loads %d->%d)", delEnv.Data, loadsBefore, loadCalls.Load())
+	}
+	if active, ok := lib.PresetForRuntimeModel(piModel); ok {
+		t.Fatalf("stale frozen preset survived global DELETE ?apply_now=true: %+v", active)
+	}
+
+	// Immediate inference must now use clean defaults (nil temperature, 0 max_tokens).
+	_ = d.invokeModelWithLease(
+		context.Background(),
+		nil,
+		protocol.Command{RuntimeType: "pi"},
+		modelInvokeRequest{Mode: provider.ModelInvokeText, Input: "hello again", TimeoutMS: 5000},
+		piModel,
+		&modelInvoke{id: "inv-after-global-del"},
+		func() {},
+	)
+	if invoker.lastReq.Temperature != nil || invoker.lastReq.MaxTokens != 0 {
+		t.Fatalf("inference still used stale preset after global DELETE ?apply_now=true: temp=%v max=%d", invoker.lastReq.Temperature, invoker.lastReq.MaxTokens)
 	}
 }

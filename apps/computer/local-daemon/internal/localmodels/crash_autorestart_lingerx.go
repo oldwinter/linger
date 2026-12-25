@@ -1714,6 +1714,11 @@ type backendLoadOptions struct {
 	// bindingSlot, when set, holds the immutable (gen, exited, done)
 	// captured at backend admission for corrective drain binding.
 	bindingSlot *asyncLoadBindingSlot
+	// presetGen fences activeLoadedPresets commits so a cancelled/rolled-back
+	// reload whose background POST finishes late can never overwrite the
+	// rolled-back frozen snapshot.
+	presetGen    uint64
+	usePresetGen bool
 }
 
 // crashAttemptOutcome carries a load attempt's structured terminal outcome

@@ -1425,7 +1425,11 @@ func (l *Library) resetStateAfterStop(stateDir string) {
 	l.mu.Lock()
 	l.specs = nil
 	l.specGen++
+	l.clearAllLoadedPresetsLocked()
 	l.mu.Unlock()
+	if omlx := l.OMLXBackend(); omlx != nil {
+		omlx.ClearAllModelContextPresets()
+	}
 	if stateDir != "" {
 		l.syncLocalPiProfile(stateDir, nil)
 	}
@@ -1435,6 +1439,7 @@ func (l *Library) resetStateAfterStop(stateDir string) {
 	l.publishMu.Lock()
 	l.mu.Lock()
 	l.specs = nil
+	l.clearAllLoadedPresetsLocked()
 	l.healthURLs = make(map[string]cachedHealthEndpoint)
 	clear(l.piInstances)
 	l.diskEngines = make(map[string]string)

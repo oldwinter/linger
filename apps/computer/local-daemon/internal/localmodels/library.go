@@ -310,6 +310,7 @@ type Library struct {
 	// cancelling pre-launch loads. Guarded by mu.
 	presetStore         *ModelPresetStore
 	activeLoadedPresets map[string]*ModelPreset
+	activePresetGen     map[string]uint64
 	restoreCancels      map[uint64]context.CancelFunc
 	nextRestoreID       uint64
 	// stopGen, stoppingCount, launchCtx/launchCancel, and activePreLaunch/preLaunchZero
@@ -785,8 +786,36 @@ func (l *Library) waitPreLaunch(ctx context.Context) {
 // Specs returns the last observed direct-mode Pi specs for loaded local models.
 func (l *Library) Specs() []DirectPiModelSpec {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return slices.Clone(l.specs)
+	cloned := slices.Clone(l.specs)
+	l.mu.Unlock()
+	return l.annotateSpecOwnership(cloned)
+}
+
+func (l *Library) annotateSpecOwnership(specs []DirectPiModelSpec) []DirectPiModelSpec {
+	if l == nil || len(specs) == 0 {
+		return specs
+	}
+	omlx := l.OMLXBackend()
+	out := make([]DirectPiModelSpec, len(specs))
+	copy(out, specs)
+	for i := range out {
+		norm := NormalizePresetEngine(out[i].Engine)
+		if norm == EngineOMLX {
+			managed := omlx != nil && omlx.IsManaged()
+			out[i].Managed = &managed
+			if omlx != nil && out[i].NativeContextTokens == 0 {
+				if nativeCtx := omlx.NativeContextTokens(out[i].ModelID); nativeCtx > 0 {
+					out[i].NativeContextTokens = nativeCtx
+				} else if nativeCtx := omlx.NativeContextTokens(out[i].Model); nativeCtx > 0 {
+					out[i].NativeContextTokens = nativeCtx
+				}
+			}
+		} else if isExternalReadOnlyEngine(norm, true) {
+			managed := false
+			out[i].Managed = &managed
+		}
+	}
+	return out
 }
 
 // PiSpecForModel returns the cached DirectPiModelSpec for a loaded local model
@@ -1390,7 +1419,7 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 		if !stillCurrent {
 			return
 		}
-		if _, _, err := upsertLocalPiModelSpecsWithUserHome(stateDir, resolveUserHomeFromEnv(l.environment), []DirectPiModelSpec{targetSpec}, ""); err != nil {
+		if _, _, err := upsertLocalPiModelSpecsWithActivePresets(stateDir, resolveUserHomeFromEnv(l.environment), []DirectPiModelSpec{targetSpec}, "", l.activeLoadedPresetsSnapshot()); err != nil {
 			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 		}
 	}
@@ -1425,7 +1454,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		return nil, "", false
 	}
 	if known && snapshotTrusted {
-		effectiveSpecs := specsFromSnapshot(l.effectiveStateDir(), cachedSnapshot, cachedSpecs)
+		effectiveSpecs := l.annotateSpecOwnership(specsFromSnapshot(l.effectiveStateDir(), cachedSnapshot, cachedSpecs))
 		if localModelID != "" {
 			index := slices.IndexFunc(cachedSnapshot.Models, func(model wire.LocalModel) bool { return model.ID == localModelID })
 			if index >= 0 {
@@ -1670,7 +1699,7 @@ func (l *Library) finishRefreshLocked(
 			return snapshot
 		}
 		toolStateDir = l.effectiveStateDir()
-		rawSpecs := specsFromSnapshot(toolStateDir, snapshot, parsedSpecs)
+		rawSpecs := l.annotateSpecOwnership(specsFromSnapshot(toolStateDir, snapshot, parsedSpecs))
 		l.mu.Lock()
 		if l.stoppingCount > 0 || l.stopGen != startStopGen {
 			current := l.currentSnapshotLocked()
@@ -2158,9 +2187,14 @@ func (l *Library) finalizeUnloadedModelsWithDisarm(unloadedIDs map[string]struct
 	}
 	l.mu.Lock()
 	for id := range unloadedIDs {
-		delete(l.activeLoadedPresets, id)
+		l.clearLoadedPresetLocked(id)
 	}
 	l.mu.Unlock()
+	if omlx := l.OMLXBackend(); omlx != nil {
+		for id := range unloadedIDs {
+			omlx.SetModelContextPreset(id, 0)
+		}
+	}
 	l.markModelsUnloaded(unloadedIDs)
 	if stateDir := l.effectiveStateDir(); stateDir != "" {
 		l.syncLocalPiProfile(stateDir, l.Specs())
@@ -2516,6 +2550,7 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 	}
 	l.downloadTracker.prune(activeDownloads)
 	l.current = &snapshot
+	var clearOMLXCtxIDs []string
 	if snapshot.Available {
 		l.lastRefreshAt = l.now()
 		if postSettle {
@@ -2523,7 +2558,18 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 		}
 		nextEngines := make(map[string]string, len(snapshot.Models))
 		for _, row := range snapshot.Models {
+			if row.State == "failed" {
+				l.clearLoadedPresetLocked(row.ID)
+				clearOMLXCtxIDs = append(clearOMLXCtxIDs, row.ID)
+				continue
+			}
 			if row.State != "loaded" {
+				if row.State != "loading" && l.jobs[row.ID] == nil && l.loadReservations[row.ID] == nil {
+					if _, tracked := l.activeLoadedPresets[row.ID]; tracked {
+						l.clearLoadedPresetLocked(row.ID)
+						clearOMLXCtxIDs = append(clearOMLXCtxIDs, row.ID)
+					}
+				}
 				continue
 			}
 			if engine := l.rowEngineLocked(row); engine != "" {
@@ -2541,6 +2587,13 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 	// cloned before mu is released.
 	published := cloneSnapshot(snapshot)
 	l.mu.Unlock()
+	if len(clearOMLXCtxIDs) > 0 {
+		if omlx := l.OMLXBackend(); omlx != nil {
+			for _, id := range clearOMLXCtxIDs {
+				omlx.SetModelContextPreset(id, 0)
+			}
+		}
+	}
 	l.publish(published)
 	return cloneSnapshot(published)
 }
@@ -2819,16 +2872,6 @@ func (l *Library) backendForModelLoad(modelID string) (LoadableBackend, string) 
 	return backend, engine
 }
 
-func (l *Library) runBackendLoadAction(
-	ctx context.Context,
-	modelID string,
-	backend LoadableBackend,
-	engine string,
-	deadline time.Time,
-) (*wire.LocalModelActionRefusal, bool) {
-	return l.runBackendLoadActionWithOptions(ctx, modelID, backend, engine, deadline, backendLoadOptions{})
-}
-
 // unloadBackendModelForGeneration POSTs an unload bound to the original
 // load's generation/exited when the backend supports it; otherwise it
 // falls back to the plain unload.
@@ -3093,16 +3136,26 @@ func (l *Library) runBackendLoadActionWithOptions(
 		if opts.attemptCtx != nil {
 			parentCtx = opts.attemptCtx
 		}
+		presetGen := opts.presetGen
+		if !opts.usePresetGen {
+			presetGen = l.BeginPresetReload(modelID)
+		}
 		runCtx, cancel := context.WithTimeout(parentCtx, l.actionTimeout)
 		var (
 			appliedPreset *ModelPreset
 			err           error
 		)
-		appliedPreset, err = l.applyModelPresetBeforeOMLXLoad(runCtx, modelID, backend, !opts.autoRestart)
-		if err != nil {
-			slog.Warn("local_models.preset_pre_load_apply_failed", "model", modelID, "engine", engine, "error", redact.Text(err.Error()))
+		if opts.usePresetGen && (runCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
+			err = context.Canceled
 		} else {
-			err = backend.LoadModel(runCtx, modelID)
+			appliedPreset, err = l.applyModelPresetBeforeOMLXLoad(runCtx, modelID, backend, !opts.autoRestart)
+			if err != nil {
+				slog.Warn("local_models.preset_pre_load_apply_failed", "model", modelID, "engine", engine, "error", redact.Text(err.Error()))
+			} else if opts.usePresetGen && (runCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
+				err = context.Canceled
+			} else {
+				err = backend.LoadModel(runCtx, modelID)
+			}
 		}
 		cancel()
 
@@ -3131,10 +3184,14 @@ func (l *Library) runBackendLoadActionWithOptions(
 			}
 		}
 
+		if err == nil && opts.usePresetGen && (parentCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
+			err = context.Canceled
+		}
+
 		var refusal *wire.LocalModelActionRefusal
 		if err != nil {
 			refusalCode := CodeLoadFailed
-			if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) || errors.Is(err, errOMLXProcessExited) {
+			if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) || errors.Is(err, errOMLXProcessExited) || (opts.usePresetGen && errors.Is(err, context.Canceled)) {
 				// Deliberate-stop / generation fencing is cancellation,
 				// never a retryable load failure.
 				refusalCode = "CANCELLED"
@@ -3147,7 +3204,14 @@ func (l *Library) runBackendLoadActionWithOptions(
 		slog.Info("local_models.action_finished", "action", ActionLoad, "model", modelID,
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
-			l.FreezeLoadedPreset(modelID, appliedPreset)
+			if !l.FreezeLoadedPresetIfGeneration(modelID, presetGen, appliedPreset) {
+				staleRefusal := &wire.LocalModelActionRefusal{
+					Code:   "CANCELLED",
+					Detail: "model preset reload superseded or rolled back before completion",
+				}
+				answer.give(staleRefusal)
+				return
+			}
 			l.Refresh(parentCtx)
 			// Reset the crash breaker only for an explicit manual load whose
 			// settled refresh confirms "loaded"; an ensure-origin success
@@ -3933,6 +3997,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	}()
 	answered := false
 	accepted := false
+	var presetGen uint64
 	reply := func(refusal *wire.LocalModelActionRefusal) {
 		if !answered {
 			answered, accepted = true, refusal == nil
@@ -3942,6 +4007,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 				var invalidated []string
 				l.mu.Lock()
 				if action.Name == ActionLoad {
+					presetGen = l.nextPresetGenerationLocked(action.Model)
 					l.cancelProbeLocked(action.Model)
 					invalidated = append(invalidated, l.cancelPrefixWarmupLocked(action.Model)...)
 					for _, unloadModel := range action.UnloadFirst {
@@ -4057,7 +4123,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	l.mu.Unlock()
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
 		if clamped, _, presetErr := l.ResolveClampedPresetForModel(action.Model); presetErr == nil {
-			l.FreezeLoadedPreset(action.Model, clamped)
+			l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, clamped)
 		} else {
 			slog.Warn("local_models.preset_freeze_on_load_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
 		}

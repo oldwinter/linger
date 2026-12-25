@@ -144,12 +144,23 @@ func (b *OMLXBackend) ModelA8PrefillEnabled(modelID string) (bool, bool) {
 
 // ApplyRuntimeRestartTuning drains in-flight oMLX requests, gracefully stops the
 // managed oMLX process, applies the patched CLI limits, restarts it, verifies
-// health, and automatically rolls back to the previous config on start failure.
+// health, updates the current global tuning baseline, and automatically rolls
+// back to the previous config on start failure.
 func (b *OMLXBackend) ApplyRuntimeRestartTuning(
 	ctx context.Context,
 	baseEnv map[string]string,
 	patch OMLXRestartTuningPatch,
 	opts OMLXRestartTuningOptions,
+) error {
+	return b.applyRuntimeRestartTuningInternal(ctx, baseEnv, patch, opts, true)
+}
+
+func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
+	ctx context.Context,
+	baseEnv map[string]string,
+	patch OMLXRestartTuningPatch,
+	opts OMLXRestartTuningOptions,
+	updateGlobalBaseline bool,
 ) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
@@ -251,29 +262,36 @@ func (b *OMLXBackend) ApplyRuntimeRestartTuning(
 		}
 		return fmt.Errorf("omlx restart tuning failed (restored previous config): %w", startErr)
 	}
+	if updateGlobalBaseline {
+		b.mu.Lock()
+		b.globalBaselineGuard = b.cfg.EffectiveMemoryGuard()
+		b.mu.Unlock()
+	}
 	return nil
 }
 
-// ApplyPresetBeforeLoad merges preset (or nil for clean defaults) onto this
-// managed oMLX backend's startup baseline before loading weights. When no
-// preset is supplied, any previous model's overrides are cleared back to the
-// clean baseline so settings never leak across models. Restart-bound memory/KV
-// changes fail closed when restart is disallowed or fails.
+// ApplyPresetBeforeLoad merges preset onto this managed oMLX backend's current
+// global tuning baseline before loading weights for modelID. Context length is
+// isolated per model while process-level memory/KV limits apply to the shared
+// backend process.
 func (b *OMLXBackend) ApplyPresetBeforeLoad(
 	ctx context.Context,
 	baseEnv map[string]string,
+	modelID string,
 	preset ModelPreset,
 	allowRestart bool,
 ) error {
-	return b.ApplyEffectivePresetBeforeLoad(ctx, baseEnv, &preset, allowRestart, OMLXRestartTuningOptions{})
+	return b.ApplyEffectivePresetBeforeLoad(ctx, baseEnv, modelID, &preset, allowRestart, OMLXRestartTuningOptions{})
 }
 
-// ApplyEffectivePresetBeforeLoad merges preset (nil resets to the backend's
-// clean default baseline) onto the backend's baseline guard and context limit,
-// applying restart-bound changes before mutating live context ceilings.
+// ApplyEffectivePresetBeforeLoad merges preset (nil restores the backend's
+// current global tuning baseline and clears only modelID's per-model context
+// override) without overwriting user-configured dynamic global tuning policies
+// or polluting co-loaded sibling models' context windows.
 func (b *OMLXBackend) ApplyEffectivePresetBeforeLoad(
 	ctx context.Context,
 	baseEnv map[string]string,
+	modelID string,
 	preset *ModelPreset,
 	allowRestart bool,
 	opts OMLXRestartTuningOptions,
@@ -282,14 +300,14 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoad(
 		return nil
 	}
 	baseGuard := b.DefaultMemoryGuard()
-	targetMaxCtx := b.DefaultMaxContextTokens()
+	var targetModelCtx uint64
 	targetMemGuardGB := baseGuard.LimitGB
 	targetHotCache := baseGuard.HotCacheMaxSize
 	targetSSDCache := baseGuard.PagedSSDCacheMaxSize
 
 	if preset != nil {
 		if preset.ContextLength != nil && *preset.ContextLength > 0 {
-			targetMaxCtx = *preset.ContextLength
+			targetModelCtx = *preset.ContextLength
 		}
 		if preset.MemoryGuardGB != nil && *preset.MemoryGuardGB > 0 {
 			targetMemGuardGB = *preset.MemoryGuardGB
@@ -324,7 +342,7 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoad(
 	}
 
 	if !needsRestart {
-		b.SetMaxContextTokens(targetMaxCtx)
+		b.SetModelContextPreset(modelID, targetModelCtx)
 		return nil
 	}
 
@@ -345,8 +363,8 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoad(
 			b.mu.Unlock()
 			return err
 		}
-		nextCfg.MaxContextTokens = targetMaxCtx
 		b.cfg = nextCfg
+		b.setModelContextPresetLocked(modelID, targetModelCtx)
 		b.mu.Unlock()
 		return nil
 	}
@@ -357,10 +375,10 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoad(
 	}
 	restartCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	if err := b.ApplyRuntimeRestartTuning(restartCtx, baseEnv, patch, opts); err != nil {
+	if err := b.applyRuntimeRestartTuningInternal(restartCtx, baseEnv, patch, opts, false); err != nil {
 		return err
 	}
-	b.SetMaxContextTokens(targetMaxCtx)
+	b.SetModelContextPreset(modelID, targetModelCtx)
 	return nil
 }
 

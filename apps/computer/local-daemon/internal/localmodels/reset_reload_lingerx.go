@@ -80,17 +80,40 @@ func (l *Library) reloadViaManagedBackend(
 	since uint64,
 	timeout time.Duration,
 ) error {
-	refusal, answered := l.runBackendLoadAction(budget, id, backend, engine, time.Now().Add(timeout))
+	reloadCtx, reloadCancel := context.WithCancel(budget)
+	defer reloadCancel()
+	presetGen := l.BeginPresetReload(id)
+	refusal, answered := l.runBackendLoadActionWithOptions(
+		budget,
+		id,
+		backend,
+		engine,
+		time.Now().Add(timeout),
+		backendLoadOptions{
+			attemptCtx:   reloadCtx,
+			presetGen:    presetGen,
+			usePresetGen: true,
+		},
+	)
 	if !answered {
+		reloadCancel()
+		l.AdvancePresetGeneration(id)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		return &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
 	}
 	if refusal != nil {
+		reloadCancel()
+		l.AdvancePresetGeneration(id)
 		return l.reloadRefusalError(id, refusal)
 	}
-	return l.waitLoaded(ctx, budget, id, since, true)
+	if err := l.waitLoaded(ctx, budget, id, since, true); err != nil {
+		reloadCancel()
+		l.AdvancePresetGeneration(id)
+		return err
+	}
+	return nil
 }
 
 func (l *Library) reloadRefusalError(id string, refusal *wire.LocalModelActionRefusal) error {
@@ -113,6 +136,7 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 	}
 
 	action := Action{Name: ActionLoad, Model: id}
+	presetGen := l.BeginPresetReload(id)
 	l.mu.Lock()
 	reservation, reservationOK := l.tryAcquireLoadReservationLocked(id, "manual")
 	l.mu.Unlock()
@@ -289,22 +313,29 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		reservationTransferred = true
 		go func() {
 			defer l.wg.Done()
-			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation)
+			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation, presetGen)
 		}()
 	}()
 
 	select {
 	case jobErr := <-outcomeCh:
 		if jobErr != nil {
+			l.AdvancePresetGeneration(id)
 			return jobErr
 		}
-		return l.waitLoaded(ctx, budget, id, since, true)
+		if err := l.waitLoaded(ctx, budget, id, since, true); err != nil {
+			l.AdvancePresetGeneration(id)
+			return err
+		}
+		return nil
 	case <-budget.Done():
+		l.AdvancePresetGeneration(id)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		return &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
 	case <-l.ctx.Done():
+		l.AdvancePresetGeneration(id)
 		return errLibraryClosed
 	}
 }
@@ -354,6 +385,7 @@ func (l *Library) superviseReloadJob(
 	refreshOnRefusal bool,
 	finish func(error),
 	reservation *loadReservation,
+	presetGen uint64,
 ) {
 	defer l.releaseLoadReservation(reservation)
 	answered := false
@@ -504,7 +536,7 @@ func (l *Library) superviseReloadJob(
 
 	if succeeded {
 		if clamped, _, presetErr := l.ResolveClampedPresetForModel(action.Model); presetErr == nil {
-			l.FreezeLoadedPreset(action.Model, clamped)
+			l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, clamped)
 		} else {
 			slog.Warn("local_models.preset_freeze_on_reload_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
 		}

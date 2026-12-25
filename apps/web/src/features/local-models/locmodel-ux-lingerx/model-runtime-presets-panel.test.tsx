@@ -219,10 +219,10 @@ describe("ModelRuntimePresetsPanel", () => {
         expect.objectContaining({
           applyNow: false,
           modelId: "qwen3-8b:4bit",
-          preset: expect.objectContaining({
+          preset: {
             contextLength: 16384,
             memoryGuardGb: 12,
-          }),
+          },
         }),
       );
     });
@@ -247,7 +247,8 @@ describe("ModelRuntimePresetsPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: /Restore defaults/i }));
     await waitFor(() => {
       expect(api.deleteModelPreset).toHaveBeenCalled();
-      expect(reloadedMem.value).toBe("15");
+      expect(reloadedMem.value).toBe("");
+      expect(reloadedMem.placeholder).toBe("15");
     });
   });
 
@@ -621,5 +622,97 @@ describe("ModelRuntimePresetsPanel", () => {
       /omlx serve|--memory-guard-gb/i,
     );
     expect(containsSimpleModeJargon(container.textContent ?? "")).toBe(false);
+  });
+
+  it("submits only explicitly overridden fields so changing temperature never submits native 131072 context (P1-9)", async () => {
+    const caps: LocalModelPresetCapabilities = {
+      ...makeOmlxCapabilities(),
+      bounds: {
+        ...makeOmlxCapabilities().bounds,
+        contextLengthMax: 131072,
+        maxTokensMax: 131072,
+      },
+    };
+    const defaults: LocalModelRuntimePreset = {
+      contextLength: 32768,
+      hotCacheMaxSize: "1GB",
+      maxTokens: 4096,
+      memoryGuardGb: 15,
+      pagedSsdCacheMaxSize: "32GB",
+      temperature: 0.7,
+    };
+    const saveModelPreset = vi.fn(async ({ applyNow, preset }) => ({
+      data: {
+        appliedMode: applyNow ? ("reloaded" as const) : ("next_load" as const),
+        capabilities: caps,
+        defaults,
+        effective: { ...defaults, ...preset },
+        hasCustomPreset: Object.keys(preset).length > 0,
+        modelId: "qwen3-8b:4bit",
+        modelState: "idle",
+        ...(Object.keys(preset).length > 0 ? { preset } : {}),
+        restartedOmlx: false,
+      },
+      ok: true as const,
+    }));
+    installDesktopPresetsBridge({
+      deleteModelPreset: vi.fn(),
+      getModelPreset: vi.fn(async () => ({
+        data: {
+          capabilities: caps,
+          defaults,
+          effective: defaults,
+          hasCustomPreset: false,
+          modelId: "qwen3-8b:4bit",
+          modelState: "idle",
+        },
+        ok: true as const,
+      })),
+      saveModelPreset,
+    });
+
+    render(
+      <ModelRuntimePresetsPanel
+        entry={makeEntry({ context_tokens: 32768 }, "idle")}
+        isLocalDesktop
+      />,
+    );
+
+    const ctxInput =
+      await screen.findByLabelText<HTMLInputElement>(/Context length/i);
+    // Unset field shows automatic safe default 32768 in placeholder/label, NOT 131072.
+    expect(ctxInput.value).toBe("");
+    expect(ctxInput.placeholder).toBe("32768");
+    expect(
+      screen.getByText(/Auto default 32,768 · Max 131,072/i),
+    ).toBeInTheDocument();
+
+    // User changes ONLY temperature and saves -> payload must contain ONLY temperature.
+    const tempInput = screen.getByLabelText<HTMLInputElement>(/Temperature/i);
+    fireEvent.change(tempInput, { target: { value: "0.4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save preset" }));
+
+    await waitFor(() => {
+      expect(saveModelPreset).toHaveBeenCalledTimes(1);
+    });
+    expect(saveModelPreset).toHaveBeenCalledWith({
+      applyNow: false,
+      engine: "omlx",
+      modelId: "qwen3-8b:4bit",
+      preset: { temperature: 0.4 },
+    });
+
+    // Clicking "Use auto" on temperature clears only temperature back to auto default.
+    fireEvent.click(screen.getByRole("button", { name: /Use auto/i }));
+    expect(tempInput.value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Save preset" }));
+    await waitFor(() => {
+      expect(saveModelPreset).toHaveBeenLastCalledWith({
+        applyNow: false,
+        engine: "omlx",
+        modelId: "qwen3-8b:4bit",
+        preset: {},
+      });
+    });
   });
 });
