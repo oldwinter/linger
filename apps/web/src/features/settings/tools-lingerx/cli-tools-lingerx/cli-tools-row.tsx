@@ -14,6 +14,7 @@ import { useRef, useState } from "react";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { CopyValueButton } from "@/features/local-computer/computer-setup-instructions";
 import {
   SettingRow,
@@ -421,27 +422,28 @@ export function CliToolsRow({
         ) : !tool.installed ? (
           <>
             {showInstallerPicker ? (
-              <select
-                aria-label={`${tool.display_name} ${t(m.installerLabel)}`}
-                className="h-8 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                data-testid={`cli-tool-installer-${tool.id}`}
-                disabled={mutationBlocked || startingAction !== null}
-                onChange={(event) =>
-                  onSelectInstaller(
-                    tool.id,
-                    event.target.value as CliToolInstallerPreference,
-                  )
-                }
-                value={selectedInstaller}
-              >
-                <option value="auto">{t(m.installerAuto)}</option>
-                {tool.supported_installers.includes("brew") ? (
-                  <option value="brew">{t(m.installerBrew)}</option>
-                ) : null}
-                {tool.supported_installers.includes("npm") ? (
-                  <option value="npm">{t(m.installerNpm)}</option>
-                ) : null}
-              </select>
+              <div data-testid={`cli-tool-installer-${tool.id}`}>
+                <Select
+                  aria-label={`${tool.display_name} ${t(m.installerLabel)}`}
+                  disabled={mutationBlocked || startingAction !== null}
+                  onValueChange={(value) =>
+                    onSelectInstaller(
+                      tool.id,
+                      value as CliToolInstallerPreference,
+                    )
+                  }
+                  value={selectedInstaller}
+                  variant="pill"
+                >
+                  <SelectItem value="auto">{t(m.installerAuto)}</SelectItem>
+                  {tool.supported_installers.includes("brew") ? (
+                    <SelectItem value="brew">{t(m.installerBrew)}</SelectItem>
+                  ) : null}
+                  {tool.supported_installers.includes("npm") ? (
+                    <SelectItem value="npm">{t(m.installerNpm)}</SelectItem>
+                  ) : null}
+                </Select>
+              </div>
             ) : null}
             <Button
               data-testid={`cli-tool-install-${tool.id}`}

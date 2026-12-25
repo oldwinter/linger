@@ -695,12 +695,15 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     renderCliToolsPanel({ runtime, simple: false });
     await screen.findByTestId("cli-tool-install-linear");
 
+    // Choose brew via Town Select before switching to fake timers
+    const installerTrigger = within(
+      screen.getByTestId("cli-tool-installer-linear"),
+    ).getByRole("combobox");
+    fireEvent.click(installerTrigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Homebrew" }));
+
     vi.useFakeTimers({ shouldAdvanceTime: false });
 
-    // Choose npm or keep brew
-    fireEvent.change(screen.getByTestId("cli-tool-installer-linear"), {
-      target: { value: "brew" },
-    });
     await act(async () => {
       fireEvent.click(screen.getByTestId("cli-tool-install-linear"));
       await Promise.resolve();

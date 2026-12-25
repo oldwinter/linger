@@ -186,7 +186,10 @@ export function ToolCliToolsPanel() {
   }
   const activeGenRef = useRef<number | null>(connectionGen);
 
-  const [manualFilter, setManualFilter] = useState<CliToolsFilter | null>(null);
+  const [manualFilterState, setManualFilterState] = useState<{
+    readonly everyday: boolean;
+    readonly filter: CliToolsFilter;
+  } | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [guideOpen, setGuideOpen] = useState(false);
   const [manualRefreshing, setManualRefreshing] = useState(false);
@@ -217,14 +220,15 @@ export function ToolCliToolsPanel() {
   const pollCursorRef = useRef<number>(0);
 
   const activeFilter: CliToolsFilter =
-    manualFilter ?? (isEverydayMode ? "featured" : "all");
+    manualFilterState && manualFilterState.everyday === isEverydayMode
+      ? manualFilterState.filter
+      : isEverydayMode
+        ? "featured"
+        : "all";
 
-  // Reset manual filter override when Everyday / Engineering mode changes.
-  const prevEverydayRef = useRef(isEverydayMode);
-  if (prevEverydayRef.current !== isEverydayMode) {
-    prevEverydayRef.current = isEverydayMode;
-    setManualFilter(null);
-  }
+  const setManualFilter = (filter: CliToolsFilter | null) => {
+    setManualFilterState(filter ? { everyday: isEverydayMode, filter } : null);
+  };
 
   const activeQueryKey = localCliToolsQueryKey(
     tenantId,
