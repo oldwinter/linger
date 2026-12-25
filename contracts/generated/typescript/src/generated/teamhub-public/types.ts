@@ -967,6 +967,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/background-card": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** Read just the shared background note as its Sponsor or a direct chat participant. */
+    get: operations["getAgentBackgroundCard"];
+    /** Replace the shared background note as the active Agent sponsor. */
+    put: operations["putAgentBackgroundCard"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources": {
     parameters: {
       query?: never;
@@ -2877,6 +2898,23 @@ export interface paths {
      * @description Withdraws an unclaimed queued Human Message from every queued Run waiting on it and records a Room Agent message cancellation so it is never re-queued. Other queued Messages and already-running Runs stay untouched.
      */
     post: operations["cancelRoomQueuedMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/context-compact": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Compact a sponsored Agent's idle Room context or configure its threshold */
+    post: operations["compactRoomContext"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4887,6 +4925,48 @@ export interface paths {
      * @description Soft-deletes active Agent bindings referencing this custom Skill and marks all of its immutable Manifest versions as revoked so it no longer appears in the Library, Agent bindings, or slash selectors. Built-in and platform Skills cannot be deleted.
      */
     delete: operations["deleteSkillManifest"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/file": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    /** Read one verified file from a visible sealed Skill version. */
+    get: operations["getSkillManifestFile"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Restore a personal Skill version by publishing a new immutable copy. */
+    post: operations["restoreSkillManifest"];
+    delete?: never;
     options?: never;
     head?: never;
     patch?: never;
@@ -13812,6 +13892,18 @@ export interface components {
       agent: components["schemas"]["TenantAgent"];
       suggested_handoff_targets: components["schemas"]["HelperReference"][];
     };
+    AgentBackgroundCard: {
+      /** @description Current card revision, empty when absent. */
+      source_id: string;
+      content: string;
+      can_edit: boolean;
+    };
+    AgentBackgroundCardUpdate: {
+      /** @description The last seen source ID, empty for creation. */
+      expected_source_id: string;
+      /** @description Empty text removes the card. */
+      content: string;
+    };
     HelperKnowledgeSourceListResponse: {
       items: components["schemas"]["HelperKnowledgeSource"][];
     };
@@ -19514,6 +19606,34 @@ export interface components {
       status: "canceled" | "already_claimed" | "not_queued";
       canceled_count: number;
     };
+    RoomContextCompactRequest: {
+      agent_actor_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      action: "compact" | "configure" | "inspect";
+      /**
+       * @description Required only for configure. Zero restores the runtime default.
+       * @enum {integer}
+       */
+      threshold_percent?: 0 | 60 | 75 | 85;
+      /** @description Expected model when configuring a threshold. */
+      model?: string;
+    };
+    RoomContextCompactResult: {
+      /** @enum {string} */
+      status:
+        | "compacted"
+        | "configured"
+        | "inspected"
+        | "busy"
+        | "unavailable"
+        | "suspended"
+        | "unsupported"
+        | "nothing_to_compact"
+        | "input_arrived";
+      threshold_percent?: number;
+      /** Format: int64 */
+      compaction_threshold_tokens?: number;
+    };
     /**
      * @description Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
      * @enum {string}
@@ -19621,6 +19741,11 @@ export interface components {
        * @description Resolved effective context window size in tokens; omitted when unknown.
        */
       context_window?: number;
+      /** @description The current caller sponsors this active Agent and may request context maintenance in this Room. Absent means read-only. */
+      can_manage_compaction?: boolean;
+      /** @description The model threshold may be inspected on the owning Computer. */
+      pi_threshold_control?: boolean;
+      threshold_percent?: number;
       /**
        * Format: int64
        * @description Soft or reserve auto-compaction trigger threshold in tokens when lower than context_window.
@@ -21929,6 +22054,20 @@ export interface components {
     SkillManifestPage: {
       items: components["schemas"]["SkillManifest"][];
       page: components["schemas"]["PageMeta"];
+    };
+    SkillManifestFileContent: {
+      /** @description Verified raw file bytes encoded as standard base64. */
+      content_base64: string;
+    };
+    /** @description Supply both fields to update an existing owned Agent binding atomically, or neither to restore in the library only. */
+    SkillRestoreRequest: {
+      agent_id?: components["schemas"]["Id"];
+      /** Format: int64 */
+      expected_binding_version?: number;
+    };
+    SkillRestoreResult: {
+      manifest: components["schemas"]["SkillManifest"];
+      binding?: components["schemas"]["AgentSkillBinding"];
     };
     SkillManifestFileEntry: {
       path: string;
@@ -31470,6 +31609,65 @@ export interface operations {
       409: components["responses"]["Conflict"];
     };
   };
+  getAgentBackgroundCard: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Read just the shared background note as its Sponsor or a direct chat participant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBackgroundCard"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putAgentBackgroundCard: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentBackgroundCardUpdate"];
+      };
+    };
+    responses: {
+      /** @description Replace the shared background note as the active Agent sponsor. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBackgroundCard"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
   listHelperKnowledgeSources: {
     parameters: {
       query?: never;
@@ -34888,6 +35086,38 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  compactRoomContext: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoomContextCompactRequest"];
+      };
+    };
+    responses: {
+      /** @description Only compacted indicates a completed native compaction. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomContextCompactResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getRoomContextTelemetry: {
     parameters: {
       query?: {
@@ -38190,6 +38420,72 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getSkillManifestFile: {
+    parameters: {
+      query: {
+        path: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Read one verified file from a visible sealed Skill version. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillManifestFileContent"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  restoreSkillManifest: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SkillRestoreRequest"];
+      };
+    };
+    responses: {
+      /** @description Restore a personal Skill version by publishing a new immutable copy. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillRestoreResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getSkillManifestContent: {

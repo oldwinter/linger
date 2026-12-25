@@ -35,6 +35,7 @@ export function CancelTaskButton({
           "h-7 px-1.5 text-[12px] font-medium hover:bg-transparent hover:text-app-danger",
         state === "error" ? "text-app-danger" : !prominent && "text-app-muted",
       )}
+      data-voice-risk="never"
       disabled={state === "pending"}
       onClick={() => {
         setState("pending");

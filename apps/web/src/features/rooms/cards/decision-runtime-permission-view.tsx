@@ -133,6 +133,7 @@ export function RuntimePermissionDecision(props: RoomMessageCardProps) {
           approve: app
             ? cardsMessages.allowForThisTask
             : cardsMessages.allowOnce,
+          approveRisk: "never",
           approved:
             scope === "always"
               ? cardsMessages.alwaysAllowed
@@ -140,6 +141,7 @@ export function RuntimePermissionDecision(props: RoomMessageCardProps) {
                 ? cardsMessages.allowedForThisTask
                 : cardsMessages.allowedOnce,
           deny: cardsMessages.dontAllow,
+          denyRisk: "never",
           denied: cardsMessages.notAllowed,
           running: cardsMessages.running,
         }}

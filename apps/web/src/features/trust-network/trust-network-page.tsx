@@ -557,17 +557,17 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
       ) : null}
 
       <section className="grid gap-3 rounded-2xl border border-border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="space-y-0.5">
+        <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.hostIdLabel)}</p>
-          <p className="font-mono text-xs text-foreground">
+          <p className="min-w-0 font-mono text-xs text-foreground [overflow-wrap:anywhere]">
             {status.identity?.host_id || "—"}
           </p>
-          <p className="text-[11px] text-muted-foreground">
+          <p className="min-w-0 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
             {t(m.fingerprintLabel)}:{" "}
             {status.identity?.safety_fingerprint || "—"}
           </p>
         </div>
-        <div className="space-y-0.5">
+        <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.relayLabel)}</p>
           <p className="truncate font-mono text-xs text-foreground">
             {status.relay_url || t(m.relayLocalOnly)}
@@ -679,11 +679,12 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                   value={latestInvite.qr_uri}
                 />
                 {latestInvite.invite_code ? (
-                  <div className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
-                    <code className="truncate text-xs text-foreground">
+                  <div className="flex w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
+                    <code className="min-w-0 flex-1 truncate text-xs text-foreground">
                       {latestInvite.invite_code}
                     </code>
                     <Button
+                      className="shrink-0"
                       onClick={() => {
                         if (
                           latestInvite.invite_code &&
@@ -820,7 +821,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                             {t(peerStatusMessage(peer.status))}
                           </StatusPill>
                         </div>
-                        <p className="font-mono text-[11px] text-muted-foreground">
+                        <p className="min-w-0 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
                           {peer.peer_host_id} · {peer.safety_fingerprint}
                         </p>
                       </div>
@@ -1432,16 +1433,17 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                   </ul>
                 )}
                 <form
-                  className="flex gap-2"
+                  className="flex min-w-0 gap-2"
                   onSubmit={(e) => void handleSendGroupMessage(e)}
                 >
                   <input
-                    className={fieldControlClassName}
+                    className={`${fieldControlClassName} min-w-0 flex-1`}
                     onChange={(e) => setGroupMsgBody(e.target.value)}
                     placeholder={t(m.groupMessagePlaceholder)}
                     value={groupMsgBody}
                   />
                   <Button
+                    className="shrink-0"
                     disabled={mutations.postGroupMessage.isPending}
                     size="compact"
                     tone="primary"

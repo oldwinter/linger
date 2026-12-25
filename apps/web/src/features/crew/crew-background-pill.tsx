@@ -6,6 +6,7 @@ import {
 import { useEffect, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -16,7 +17,6 @@ import {
 import type { CrewDiagnosisJobStage } from "./crew-model";
 import { crewProactiveMessages as em } from "./crew-proactive.messages";
 import {
-  CREW_JADE_DOT_STYLE,
   CREW_JADE_TEXT_STYLE,
   CREW_PILL_FAILED_STYLE,
   CREW_PILL_READY_STYLE,
@@ -135,13 +135,11 @@ export function CrewBackgroundPill({
             <>
               <span
                 aria-hidden="true"
-                className={cn(
-                  "size-2 shrink-0 rounded-full",
-                  !reducedMotion && "motion-safe:animate-pulse",
-                )}
-                data-crew-pill-pulse={reducedMotion ? "reduced" : "active"}
-                style={CREW_JADE_DOT_STYLE}
-              />
+                className="inline-flex shrink-0 items-center"
+                data-crew-pill-pulse={reducedMotion ? "reduced" : "calm"}
+              >
+                <CalmStatusDot size="sm" tone="running" />
+              </span>
               <span className="truncate">{t(em.backgroundPillRunning)}</span>
               <span
                 className="shrink-0 text-muted-foreground tabular-nums"

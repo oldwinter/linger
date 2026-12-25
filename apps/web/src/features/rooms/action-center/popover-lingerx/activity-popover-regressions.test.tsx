@@ -5044,7 +5044,7 @@ describe("Activity Popover regressions (Codex Round 4)", () => {
     );
 
     const trackingBtn = await screen.findByRole("button", {
-      name: /Verify quarterly invoice/i,
+      name: /^To-do\s*Overdue\s*Verify quarterly invoice/i,
     });
     fireEvent.click(trackingBtn);
     await screen.findByTestId("activity-popover-tracking-view");

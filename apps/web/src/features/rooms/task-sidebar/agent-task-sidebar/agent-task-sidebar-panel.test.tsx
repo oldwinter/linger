@@ -693,6 +693,46 @@ describe("AgentTaskSidebarPanel", () => {
     expect(screen.getByText("#68")).toBeVisible();
   });
 
+  it.each(["en", "zh-CN"] as const)(
+    "names same-title row actions by work item and guards resolution from voice commands (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const items = [
+        makeItem({ id: "wi-first", number: 71, title: "Review notes" }),
+        makeItem({ id: "wi-second", number: 72, title: "Review notes" }),
+      ];
+      const { runtime } = setupRuntime({ decisions: [], items });
+      renderPanel(runtime);
+      await screen.findByTestId("agent-task-group-in_progress");
+
+      const actions =
+        language === "en"
+          ? {
+              rowActionDone: "Mark completed",
+              rowActionSnooze: "Snooze",
+              rowActionClose: "Close as not planned",
+            }
+          : zhCN.agentTaskSidebar;
+      for (const item of items) {
+        const row = screen.getByTestId(`agent-task-row-${item.id}`);
+        const button = (action: string) =>
+          screen.getByRole("button", {
+            name: `${action} #${item.number} · ${item.title}`,
+          });
+        const done = button(actions.rowActionDone);
+        const close = button(actions.rowActionClose);
+        expect(row).toContainElement(done);
+        expect(row).toContainElement(button(actions.rowActionSnooze));
+        expect(row).toContainElement(close);
+        expect(done).toHaveAttribute("title", actions.rowActionDone);
+        expect(close).toHaveAttribute("title", actions.rowActionClose);
+        expect(done).toHaveAttribute("data-voice-risk", "never");
+        expect(close).toHaveAttribute("data-voice-risk", "never");
+        expect(close).not.toHaveAttribute("data-voice-close");
+      }
+    },
+  );
+
   it("hides groups that have no items", async () => {
     const { runtime } = setupRuntime({
       decisions: [],
@@ -746,7 +786,7 @@ describe("AgentTaskSidebarPanel", () => {
     renderPanel(runtime);
 
     const row = await screen.findByTestId("agent-task-row-wi-needs");
-    fireEvent.click(within(row).getByRole("button", { name: /#69/ }));
+    fireEvent.click(within(row).getByRole("button", { name: /^Open #69 / }));
 
     const detail = await screen.findByTestId("agent-task-item-detail");
     expect(
@@ -1017,7 +1057,9 @@ describe("AgentTaskSidebarPanel", () => {
     renderPanel(runtime);
 
     const parentRow = await screen.findByTestId("agent-task-row-wi-parent");
-    fireEvent.click(within(parentRow).getByRole("button", { name: /#77/ }));
+    fireEvent.click(
+      within(parentRow).getByRole("button", { name: /^Open #77 / }),
+    );
     const detail = await screen.findByTestId("agent-task-item-detail");
 
     // Hierarchy and deliverables render cleanly.
@@ -1140,7 +1182,9 @@ describe("AgentTaskSidebarPanel", () => {
     const waitingRow = await screen.findByTestId(
       "agent-task-row-wi-waiting-auto",
     );
-    fireEvent.click(within(waitingRow).getByRole("button", { name: /#91/ }));
+    fireEvent.click(
+      within(waitingRow).getByRole("button", { name: /^Open #91 / }),
+    );
     const detail = await screen.findByTestId("agent-task-item-detail");
     const wakeBox = within(detail).getByTestId("work-item-active-automations");
     expect(wakeBox).toHaveTextContent("Wake automations");

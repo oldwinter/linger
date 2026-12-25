@@ -158,3 +158,47 @@ func (a *App) writeSkillError(c *gin.Context, action string, err error) bool {
 	}
 	return true
 }
+
+func (a *App) getSkillManifestFile(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	caller, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	params := contractParams[httpapi.GetSkillManifestFileParams](c)
+	file, err := a.agents.GetSkillManifestFile(c.Request.Context(), tenantID, caller, c.Param("skillId"), c.Param("manifestVersion"), params.Path)
+	if !a.writeSkillError(c, "read Skill file", err) {
+		c.Header("Cache-Control", "private, no-store")
+		c.JSON(http.StatusOK, file)
+	}
+}
+
+func (a *App) restoreSkillManifest(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	caller, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	key, ok := a.requireIdempotencyKey(c)
+	if !ok {
+		return
+	}
+	var req httpapi.SkillRestoreRequest
+	if err := decodeJSON(c, &req); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid Skill restore request")
+		return
+	}
+	result, err := a.agents.RestoreSkillManifest(c.Request.Context(), currentPrincipal(c).Session.AccountID, tenantID, caller, c.Param("skillId"), c.Param("manifestVersion"), key, req)
+	switch {
+	case errors.Is(err, agentregistry.ErrSkillInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Check the Skill files and binding settings")
+	case errors.Is(err, agentregistry.ErrSkillManifestInactive):
+		a.writeError(c, http.StatusConflict, "SKILL_MANIFEST_INACTIVE", "The source Skill is not active")
+	case errors.Is(err, agentregistry.ErrAgentSkillBindingConflict), errors.Is(err, agentregistry.ErrAgentSkillEffectiveSetInvalid), errors.Is(err, agentregistry.ErrSkillPackageImmutable):
+		a.writeError(c, http.StatusConflict, "SKILL_BINDING_CONFLICT", "Skill configuration changed. Reload before saving.")
+	case a.writeSkillError(c, "restore Skill version", err):
+	default:
+		a.scheduleVaultMirrorSync(c)
+		writeResultResponse(c, result)
+	}
+}

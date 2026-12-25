@@ -734,6 +734,7 @@ func New(options Options) (*Daemon, error) {
 			Environment: options.AntigravityEnv,
 		})
 	}
+	executor.AntigravityQuotaInspector = antigravityInspector
 	var windowsGitBash *bool
 	if options.WindowsGitBash != nil {
 		enabled := *options.WindowsGitBash

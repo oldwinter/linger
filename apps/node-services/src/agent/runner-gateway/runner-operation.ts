@@ -1,3 +1,4 @@
+import type { CompactionTrigger } from "../../usage-totals.js";
 import { runPriorities, RunPriority, type RunKind } from "../../model-tasks.js";
 import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
@@ -163,6 +164,7 @@ export type RunnerSessionCompactTarget = Pick<
 };
 
 export interface RunnerSessionCompactOptions {
+  readonly trigger?: CompactionTrigger;
   readonly runtimeType: SessionCompact["runtime_type"];
   /** Primary session model fallback used when SessionCompacted omits model. */
   readonly fallbackModel?: string;

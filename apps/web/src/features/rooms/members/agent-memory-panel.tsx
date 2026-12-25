@@ -883,12 +883,12 @@ export function AgentMemoryPanel({
                   key={journal.month}
                 >
                   <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-foreground">
+                    <span className="font-mono text-xs font-semibold text-foreground tabular-nums">
                       {t(agentMemoryMessages.journalMonthLabel, {
                         month: journal.month,
                       })}
                     </span>
-                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground tabular-nums">
                       {t(agentMemoryMessages.journalEntryCount, {
                         count: journal.entry_count,
                       })}

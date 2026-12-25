@@ -171,7 +171,11 @@ describe("ActionCenterDrawer due_tracking_items (#924)", () => {
       `/t/${tenantId}/rooms/room-ops/chat?message=msg-contract`,
     );
 
-    fireEvent.click(within(activeRow).getByRole("button", { name: "Snooze" }));
+    fireEvent.click(
+      within(activeRow).getByRole("button", {
+        name: "Snooze Send signed contract to vendor",
+      }),
+    );
     fireEvent.click(
       within(activeRow).getByRole("button", { name: "Snooze until 1 hour" }),
     );
@@ -194,7 +198,9 @@ describe("ActionCenterDrawer due_tracking_items (#924)", () => {
     ).toHaveAttribute("href", `/t/${tenantId}/library?tab=meetings`);
 
     fireEvent.click(
-      within(snoozedRow).getByRole("button", { name: "Unsnooze" }),
+      within(snoozedRow).getByRole("button", {
+        name: "Unsnooze Confirm Q4 budget with finance",
+      }),
     );
     await waitFor(() =>
       expect(unsnoozeCalls).toEqual([

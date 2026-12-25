@@ -39,8 +39,8 @@ SONIOX_API_KEY=
 XAI_API_KEY=
 # GPT-Live-1.1 (OpenAI) with Responses tools.
 OPENAI_LIVE_API_KEY=
-# A Relay node you run yourself for paired phones away from your network,
-# added beside the official nodes, for example wss://relay.example.com.
+# Optional custom Relay for paired phones. There are no built-in nodes.
+# For Companion discovery, configure your service in Settings instead.
 # Set to off (TEAMHUB_MOBILE_RELAY_URL=off) to disable Relay links.
 TEAMHUB_MOBILE_RELAY_URL=
 # Time zone of the services, for example America/New_York.

@@ -263,6 +263,41 @@ cancelQueuedMessage:
         $ref: "../components/common.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+contextCompact:
+  post:
+    operationId: compactRoomContext
+    summary: Compact a sponsored Agent's idle Room context or configure its threshold
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/room-run-control.yaml#/components/schemas/RoomContextCompactRequest"
+    responses:
+      "200":
+        description: Only compacted indicates a completed native compaction.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-run-control.yaml#/components/schemas/RoomContextCompactResult"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
 contextTelemetry:
   get:
     operationId: getRoomContextTelemetry

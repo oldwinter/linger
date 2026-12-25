@@ -49,13 +49,7 @@ type PairingPayload struct {
 
 // RelayEndpoint describes one Relay node advertised in a Noise_XK pairing URI,
 // including optional leaf TLS SPKI pins and Ed25519 static identity public key.
-type RelayEndpoint struct {
-	ID              string   `json:"id"`
-	URL             string   `json:"url"`
-	Label           string   `json:"label"`
-	SPKIPins        []string `json:"spki_pins,omitempty"`
-	StaticPublicKey string   `json:"static_public_key,omitempty"`
-}
+type RelayEndpoint = relaytransport.RelayEndpoint
 
 // RelayPairingPayload represents TeamHub's Noise_XK pairing URI format
 // (`linger://pair?d=<base64url(JSON)>` or `lingerx://pair?d=<base64url(JSON)>`).
@@ -99,10 +93,9 @@ func (p RelayPairingPayload) RelayURLs() []string {
 		seen[trimmed] = struct{}{}
 		out = append(out, trimmed)
 	}
-	for _, r := range p.Relays {
+	for _, r := range relaytransport.AdvertisedRelays(p.Relays, p.Relay) {
 		add(r.URL)
 	}
-	add(p.Relay)
 	return out
 }
 
@@ -110,7 +103,7 @@ func (p RelayPairingPayload) RelayURLs() []string {
 // pairing URI's relay list, skipping endpoints with no pins.
 func (p RelayPairingPayload) RelaySPKIPins() map[string][]string {
 	var out map[string][]string
-	for _, r := range p.Relays {
+	for _, r := range relaytransport.AdvertisedRelays(p.Relays, p.Relay) {
 		if len(r.SPKIPins) == 0 {
 			continue
 		}
@@ -131,7 +124,7 @@ func (p RelayPairingPayload) RelaySPKIPins() map[string][]string {
 // URI's relay list, skipping endpoints with no pinned static key.
 func (p RelayPairingPayload) RelayStaticPublicKeys() map[string]string {
 	var out map[string]string
-	for _, r := range p.Relays {
+	for _, r := range relaytransport.AdvertisedRelays(p.Relays, p.Relay) {
 		staticKey := strings.TrimSpace(r.StaticPublicKey)
 		if staticKey == "" {
 			continue

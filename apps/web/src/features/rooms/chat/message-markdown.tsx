@@ -1,3 +1,4 @@
+import { GlanceLink } from "../glance-preview-lingerx";
 import {
   Alert02Icon,
   ArrowDown01Icon,
@@ -666,10 +667,18 @@ function MarkdownLink({
     }
   }
   if (authorKind === "agent" && isLocalFileReference(href)) {
-    return <span>{children}</span>;
+    return (
+      <GlanceLink local href={href}>
+        {children}
+      </GlanceLink>
+    );
   }
 
-  return <MarkdownExternalLink href={href}>{children}</MarkdownExternalLink>;
+  return (
+    <GlanceLink href={href} local={isLocalFileReference(href)}>
+      <MarkdownExternalLink href={href}>{children}</MarkdownExternalLink>
+    </GlanceLink>
+  );
 }
 
 interface ExternalLinkMenuState {

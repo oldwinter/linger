@@ -1,0 +1,23 @@
+{
+  "contextCompaction": {
+    "compact": "立即压缩上下文",
+    "saving": "保存中…",
+    "compacting": "正在压缩…",
+    "busy": "正在回复，请等本次回复结束后再压缩。",
+    "readOnly": "你只能查看上下文用量，无法压缩或调整阈值。",
+    "suspended": "会话已休眠。发消息唤醒后可调整阈值或压缩。",
+    "unsupported": "当前运行时不支持压缩上下文。",
+    "threshold": "自动压缩阈值",
+    "automatic": "自动",
+    "percent": "{value}%",
+    "model": "适用于这台电脑上的此模型。",
+    "session": "仅适用于本次对话，每次回复结束后检查。",
+    "compacted": "上下文已压缩。",
+    "configured": "已保存自动压缩阈值。",
+    "interrupted": "收到新消息，已停止压缩。",
+    "unavailable": "暂无可压缩的空闲会话，请在下次回复后重试。",
+    "noThreshold": "此模型暂时无法调整阈值。",
+    "nothing": "还没有需要压缩的上下文。",
+    "failed": "操作未完成，请检查电脑连接。"
+  }
+}

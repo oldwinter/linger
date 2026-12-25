@@ -82,6 +82,9 @@ type TaskWorktree struct {
 
 // CompactionState records durable periodic compaction cycle progress for an Execution Context.
 type CompactionState struct {
+	ThresholdPercent  *int    `json:"threshold_percent,omitempty"`
+	ThresholdWindow   *int    `json:"threshold_window,omitempty"`
+	PostTokens        *int    `json:"post_tokens,omitempty"`
 	SucceededRuns     int     `json:"succeeded_runs"`
 	PeriodStartedAtMs *int64  `json:"period_started_at_ms,omitempty"`
 	LastRunAtMs       *int64  `json:"last_run_at_ms,omitempty"`

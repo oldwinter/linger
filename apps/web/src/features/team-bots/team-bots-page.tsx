@@ -520,7 +520,7 @@ function TeamBotsPanelBody({
                   }
                   value={leakGuardMode}
                 >
-                  <SelectItem data-voice-risk="confirm" value="strict_block">
+                  <SelectItem value="strict_block">
                     {t(m.leakGuardStrictOption)}
                   </SelectItem>
                   <SelectItem value="redact_and_audit">
@@ -611,7 +611,6 @@ function TeamBotsPanelBody({
                       : "border-border bg-muted/15 hover:bg-accent/50"
                   }`}
                   data-team-bot-card={bot.slug}
-                  data-voice-risk="confirm"
                   key={bot.id}
                   onClick={() => {
                     if (bot.id !== effectiveBotId) {

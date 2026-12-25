@@ -1,5 +1,30 @@
 components:
   schemas:
+    AgentBackgroundCard:
+      type: object
+      additionalProperties: false
+      required: [source_id, content, can_edit]
+      properties:
+        source_id:
+          type: string
+          description: Current card revision, empty when absent.
+        content:
+          type: string
+          maxLength: 2400
+        can_edit:
+          type: boolean
+    AgentBackgroundCardUpdate:
+      type: object
+      additionalProperties: false
+      required: [expected_source_id, content]
+      properties:
+        expected_source_id:
+          type: string
+          description: The last seen source ID, empty for creation.
+        content:
+          type: string
+          maxLength: 2400
+          description: Empty text removes the card.
     HelperPurpose:
       type: string
       enum: [one_time_goal, ongoing_help, on_demand_qa]

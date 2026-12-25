@@ -7,7 +7,7 @@ import {
   ShuffleIcon,
 } from "@hugeicons/core-free-icons";
 import { lazy, Suspense, useEffect, useId, useState } from "react";
-import { Link, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { useTranslation } from "@/i18n/use-translation";
@@ -35,6 +35,7 @@ const LazyWorldRadioPopover = lazy(() =>
 
 export interface WorldRadioMiniBarEnhancementProps {
   readonly accountId?: string;
+  readonly hideStageLink?: boolean;
   readonly tenantId: string;
 }
 
@@ -44,9 +45,11 @@ export interface WorldRadioMiniBarEnhancementProps {
  */
 export function WorldRadioMiniBarEnhancement({
   accountId,
+  hideStageLink = false,
   tenantId,
 }: WorldRadioMiniBarEnhancementProps) {
   const { language, t } = useTranslation();
+  const location = useLocation();
   const navigate = useNavigate();
   const radio = useWorldRadioState();
   const [clockTick, setClockTick] = useState(() => new Date());
@@ -86,6 +89,10 @@ export function WorldRadioMiniBarEnhancement({
     ? stationClock(station, clockTick, language)
     : null;
   const encodedTenant = encodeURIComponent(tenantId);
+  const normalizedPathname = location.pathname.replace(/\/+$/u, "");
+  const isOnRadioStage =
+    normalizedPathname === `/t/${encodedTenant}/radio` ||
+    normalizedPathname === `/t/${tenantId}/radio`;
   const networkHref = `/t/${encodedTenant}/settings/system?tab=network`;
   const stageHref = `/t/${encodedTenant}/radio?break=5`;
 
@@ -178,14 +185,16 @@ export function WorldRadioMiniBarEnhancement({
         </button>
       ) : null}
 
-      <Link
-        aria-label={t(m.openBreakStage)}
-        className="wr-minibar-icon-btn"
-        title={t(m.openBreakStage)}
-        to={stageHref}
-      >
-        <Icon icon={Globe02Icon} size={14} />
-      </Link>
+      {!hideStageLink && !isOnRadioStage ? (
+        <Link
+          aria-label={t(m.openBreakStage)}
+          className="wr-minibar-icon-btn"
+          title={t(m.openBreakStage)}
+          to={stageHref}
+        >
+          <Icon icon={Globe02Icon} size={14} />
+        </Link>
+      ) : null}
 
       {radio.popoverOpen ? (
         <Suspense fallback={null}>

@@ -736,7 +736,7 @@ export function AgentLookAroundSection({
                     )}
                   </span>
                 </div>
-                <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
                   {config.last_run_at ? (
                     <span>
                       {t(m.lastRunAt, {

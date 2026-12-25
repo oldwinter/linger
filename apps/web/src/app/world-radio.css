@@ -200,8 +200,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   border: 0;
   border-radius: 999px;
   background: transparent;
@@ -211,6 +211,11 @@
   transition:
     background-color 140ms ease,
     color 140ms ease;
+}
+
+.wr-minibar-icon-btn:focus-visible {
+  outline: 2px solid var(--wr-accent, var(--app-ring));
+  outline-offset: 1px;
 }
 
 .wr-minibar-icon-btn:hover {
@@ -798,17 +803,39 @@
   color: var(--wr-ink);
 }
 
-/* Return Recall Banner (Break-until-Agent-Ready) */
-.wr-recall-banner {
+.wr-popover:focus-visible {
+  outline: 2px solid var(--wr-accent, var(--app-ring));
+  outline-offset: 2px;
+}
+
+.wr-popover button:focus-visible,
+.wr-popover a:focus-visible {
+  outline: 2px solid var(--wr-accent, var(--app-ring));
+  outline-offset: 1px;
+}
+
+/* Return Recall & Empty-Favorites Banner Stack */
+.wr-stage-banner-stack {
   position: absolute;
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 18;
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  pointer-events: none;
+}
+
+.wr-recall-banner {
+  position: relative;
+  display: flex;
   align-items: center;
   gap: 10px;
-  max-width: calc(100% - 32px);
+  max-width: 100%;
   padding: 8px 12px 8px 14px;
   border-radius: 11px;
   border: 1px solid color-mix(in srgb, var(--wr-accent) 62%, var(--wr-border));
@@ -817,6 +844,7 @@
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   box-shadow: 0 12px 32px -10px rgb(0 0 0 / 32%);
+  pointer-events: auto;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1285,9 +1313,9 @@
 
   .wr-dock-actions {
     width: 100%;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     justify-content: flex-start;
-    gap: 5px;
+    gap: 6px;
   }
 
   .wr-stage--embedded .wr-dock-actions {
@@ -1295,12 +1323,12 @@
   }
 
   .wr-translate-btn {
-    flex: 1 1 auto;
+    flex: 1 1 168px;
     min-width: 0;
-    height: 30px;
-    padding: 0 8px;
-    gap: 5px;
-    font-size: 11px;
+    height: 34px;
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 11.5px;
   }
 
   .wr-translate-btn > span {
@@ -1311,17 +1339,17 @@
   }
 
   .wr-dock-roam-btn {
-    flex-shrink: 0;
-    height: 30px;
-    padding: 0 7px;
+    flex: 0 1 auto;
+    height: 34px;
+    padding: 0 9px;
     gap: 4px;
     white-space: nowrap;
   }
 
   .wr-dock-icon-btn {
     flex-shrink: 0;
-    width: 30px;
-    height: 30px;
+    width: 34px;
+    height: 34px;
     padding: 0;
     justify-content: center;
   }
@@ -1331,7 +1359,13 @@
   }
 
   .wr-dock-source-switch .wr-segmented-btn {
-    padding: 0 7px;
+    height: 28px;
+    padding: 0 8px;
+  }
+
+  .wr-stage-banner-stack {
+    max-width: calc(100% - 24px);
+    gap: 6px;
   }
 
   .wr-recall-banner {

@@ -491,7 +491,7 @@ export function LocalVaultsPanel({
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs whitespace-nowrap text-muted-foreground">
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
                       <span>
                         {t(m.noteCountLabel, { count: vault.note_count })}
                       </span>

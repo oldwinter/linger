@@ -12257,6 +12257,90 @@ func (e RoomChannel) Valid() bool {
 	}
 }
 
+// Defines values for RoomContextCompactRequestAction.
+const (
+	RoomContextCompactRequestActionCompact   RoomContextCompactRequestAction = "compact"
+	RoomContextCompactRequestActionConfigure RoomContextCompactRequestAction = "configure"
+	RoomContextCompactRequestActionInspect   RoomContextCompactRequestAction = "inspect"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactRequestAction enum.
+func (e RoomContextCompactRequestAction) Valid() bool {
+	switch e {
+	case RoomContextCompactRequestActionCompact:
+		return true
+	case RoomContextCompactRequestActionConfigure:
+		return true
+	case RoomContextCompactRequestActionInspect:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomContextCompactRequestThresholdPercent.
+const (
+	N0  RoomContextCompactRequestThresholdPercent = 0
+	N60 RoomContextCompactRequestThresholdPercent = 60
+	N75 RoomContextCompactRequestThresholdPercent = 75
+	N85 RoomContextCompactRequestThresholdPercent = 85
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactRequestThresholdPercent enum.
+func (e RoomContextCompactRequestThresholdPercent) Valid() bool {
+	switch e {
+	case N0:
+		return true
+	case N60:
+		return true
+	case N75:
+		return true
+	case N85:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomContextCompactResultStatus.
+const (
+	RoomCompactBusy        RoomContextCompactResultStatus = "busy"
+	RoomCompactCompleted   RoomContextCompactResultStatus = "compacted"
+	RoomCompactConfigured  RoomContextCompactResultStatus = "configured"
+	RoomCompactEmpty       RoomContextCompactResultStatus = "nothing_to_compact"
+	RoomCompactInspected   RoomContextCompactResultStatus = "inspected"
+	RoomCompactInterrupted RoomContextCompactResultStatus = "input_arrived"
+	RoomCompactSuspended   RoomContextCompactResultStatus = "suspended"
+	RoomCompactUnavailable RoomContextCompactResultStatus = "unavailable"
+	RoomCompactUnsupported RoomContextCompactResultStatus = "unsupported"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactResultStatus enum.
+func (e RoomContextCompactResultStatus) Valid() bool {
+	switch e {
+	case RoomCompactBusy:
+		return true
+	case RoomCompactCompleted:
+		return true
+	case RoomCompactConfigured:
+		return true
+	case RoomCompactEmpty:
+		return true
+	case RoomCompactInspected:
+		return true
+	case RoomCompactInterrupted:
+		return true
+	case RoomCompactSuspended:
+		return true
+	case RoomCompactUnavailable:
+		return true
+	case RoomCompactUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomContextEstimatedBreakdownMethod.
 const (
 	RoomContextEstimatedBreakdownMethodCharEstimateV1 RoomContextEstimatedBreakdownMethod = "char_estimate_v1"
@@ -16816,22 +16900,22 @@ func (e WorkItemKind) Valid() bool {
 
 // Defines values for WorkItemPriority.
 const (
-	WorkItemPriorityHigh   WorkItemPriority = "high"
-	WorkItemPriorityLow    WorkItemPriority = "low"
-	WorkItemPriorityMedium WorkItemPriority = "medium"
-	WorkItemPriorityUrgent WorkItemPriority = "urgent"
+	High   WorkItemPriority = "high"
+	Low    WorkItemPriority = "low"
+	Medium WorkItemPriority = "medium"
+	Urgent WorkItemPriority = "urgent"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemPriority enum.
 func (e WorkItemPriority) Valid() bool {
 	switch e {
-	case WorkItemPriorityHigh:
+	case High:
 		return true
-	case WorkItemPriorityLow:
+	case Low:
 		return true
-	case WorkItemPriorityMedium:
+	case Medium:
 		return true
-	case WorkItemPriorityUrgent:
+	case Urgent:
 		return true
 	default:
 		return false
@@ -17788,6 +17872,24 @@ type AgentArchiveSharedRoomImpact struct {
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoomId   Id     `json:"room_id"`
 	RoomName string `json:"room_name"`
+}
+
+// AgentBackgroundCard defines model for AgentBackgroundCard.
+type AgentBackgroundCard struct {
+	CanEdit bool   `json:"can_edit"`
+	Content string `json:"content"`
+
+	// SourceId Current card revision, empty when absent.
+	SourceId string `json:"source_id"`
+}
+
+// AgentBackgroundCardUpdate defines model for AgentBackgroundCardUpdate.
+type AgentBackgroundCardUpdate struct {
+	// Content Empty text removes the card.
+	Content string `json:"content"`
+
+	// ExpectedSourceId The last seen source ID, empty for creation.
+	ExpectedSourceId string `json:"expected_source_id"`
 }
 
 // AgentChangeConfirmationChange defines model for AgentChangeConfirmationChange.
@@ -31981,9 +32083,12 @@ type RoomAgentContextTelemetry struct {
 	AgentDisplayName *string `json:"agent_display_name,omitempty"`
 
 	// Availability Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
-	Availability    RoomContextTelemetryAvailability `json:"availability"`
-	CompactionCount int64                            `json:"compaction_count"`
-	CompactionState *RoomContextCompactionState      `json:"compaction_state,omitempty"`
+	Availability RoomContextTelemetryAvailability `json:"availability"`
+
+	// CanManageCompaction The current caller sponsors this active Agent and may request context maintenance in this Room. Absent means read-only.
+	CanManageCompaction *bool                       `json:"can_manage_compaction,omitempty"`
+	CompactionCount     int64                       `json:"compaction_count"`
+	CompactionState     *RoomContextCompactionState `json:"compaction_state,omitempty"`
 
 	// CompactionThresholdTokens Soft or reserve auto-compaction trigger threshold in tokens when lower than context_window.
 	CompactionThresholdTokens *int64 `json:"compaction_threshold_tokens,omitempty"`
@@ -32000,8 +32105,12 @@ type RoomAgentContextTelemetry struct {
 	LastUsage       *RoomContextLastUsage      `json:"last_usage,omitempty"`
 	Link            *string                    `json:"link,omitempty"`
 	Model           *string                    `json:"model,omitempty"`
-	RuntimeType     *LocalRuntimeType          `json:"runtime_type,omitempty"`
-	SessionUsage    *RoomContextSessionUsage   `json:"session_usage,omitempty"`
+
+	// PiThresholdControl The model threshold may be inspected on the owning Computer.
+	PiThresholdControl *bool                    `json:"pi_threshold_control,omitempty"`
+	RuntimeType        *LocalRuntimeType        `json:"runtime_type,omitempty"`
+	SessionUsage       *RoomContextSessionUsage `json:"session_usage,omitempty"`
+	ThresholdPercent   *int                     `json:"threshold_percent,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
@@ -32064,6 +32173,36 @@ type RoomBackgroundTaskStatus string
 
 // RoomChannel External messaging channel bridged to this Room.
 type RoomChannel string
+
+// RoomContextCompactRequest defines model for RoomContextCompactRequest.
+type RoomContextCompactRequest struct {
+	Action RoomContextCompactRequestAction `json:"action"`
+
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// Model Expected model when configuring a threshold.
+	Model *string `json:"model,omitempty"`
+
+	// ThresholdPercent Required only for configure. Zero restores the runtime default.
+	ThresholdPercent *RoomContextCompactRequestThresholdPercent `json:"threshold_percent,omitempty"`
+}
+
+// RoomContextCompactRequestAction defines model for RoomContextCompactRequest.Action.
+type RoomContextCompactRequestAction string
+
+// RoomContextCompactRequestThresholdPercent Required only for configure. Zero restores the runtime default.
+type RoomContextCompactRequestThresholdPercent int
+
+// RoomContextCompactResult defines model for RoomContextCompactResult.
+type RoomContextCompactResult struct {
+	CompactionThresholdTokens *int64                         `json:"compaction_threshold_tokens,omitempty"`
+	Status                    RoomContextCompactResultStatus `json:"status"`
+	ThresholdPercent          *int                           `json:"threshold_percent,omitempty"`
+}
+
+// RoomContextCompactResultStatus defines model for RoomContextCompactResult.Status.
+type RoomContextCompactResultStatus string
 
 // RoomContextCompactionState defines model for RoomContextCompactionState.
 type RoomContextCompactionState struct {
@@ -33893,6 +34032,12 @@ type SkillManifestContent struct {
 // SkillManifestContentAccessScope defines model for SkillManifestContent.AccessScope.
 type SkillManifestContentAccessScope string
 
+// SkillManifestFileContent defines model for SkillManifestFileContent.
+type SkillManifestFileContent struct {
+	// ContentBase64 Verified raw file bytes encoded as standard base64.
+	ContentBase64 string `json:"content_base64"`
+}
+
 // SkillManifestFileEntry defines model for SkillManifestFileEntry.
 type SkillManifestFileEntry struct {
 	MediaType string `json:"media_type"`
@@ -33969,6 +34114,19 @@ type SkillRehearsalTrialActions string
 
 // SkillRehearsalTrialStatus defines model for SkillRehearsalTrial.Status.
 type SkillRehearsalTrialStatus string
+
+// SkillRestoreRequest Supply both fields to update an existing owned Agent binding atomically, or neither to restore in the library only.
+type SkillRestoreRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId                *Id    `json:"agent_id,omitempty"`
+	ExpectedBindingVersion *int64 `json:"expected_binding_version,omitempty"`
+}
+
+// SkillRestoreResult defines model for SkillRestoreResult.
+type SkillRestoreResult struct {
+	Binding  *AgentSkillBinding `json:"binding,omitempty"`
+	Manifest SkillManifest      `json:"manifest"`
+}
 
 // SkillSegment defines model for SkillSegment.
 type SkillSegment struct {
@@ -39173,6 +39331,17 @@ type PublishSkillManifestParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// GetSkillManifestFileParams defines parameters for GetSkillManifestFile.
+type GetSkillManifestFileParams struct {
+	Path string `form:"path" json:"path"`
+}
+
+// RestoreSkillManifestParams defines parameters for RestoreSkillManifest.
+type RestoreSkillManifestParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // GetLiveStudioTimelapseParams defines parameters for GetLiveStudioTimelapse.
 type GetLiveStudioTimelapseParams struct {
 	// From Inclusive RFC 3339 start timestamp for the timelapse window.
@@ -39624,6 +39793,9 @@ type UpdateRoomArchiveJSONRequestBody = RoomArchiveUpdateRequest
 // ControlBrowserTakeoverJSONRequestBody defines body for ControlBrowserTakeover for application/json ContentType.
 type ControlBrowserTakeoverJSONRequestBody = BrowserTakeoverCommand
 
+// CompactRoomContextJSONRequestBody defines body for CompactRoomContext for application/json ContentType.
+type CompactRoomContextJSONRequestBody = RoomContextCompactRequest
+
 // CreateRoomDocumentJSONRequestBody defines body for CreateRoomDocument for application/json ContentType.
 type CreateRoomDocumentJSONRequestBody = ContextDocumentCreateRequest
 
@@ -39746,6 +39918,9 @@ type ArchiveTenantAgentJSONRequestBody = AgentArchiveRequest
 
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
+
+// PutAgentBackgroundCardJSONRequestBody defines body for PutAgentBackgroundCard for application/json ContentType.
+type PutAgentBackgroundCardJSONRequestBody = AgentBackgroundCardUpdate
 
 // RunBatchRowJSONRequestBody defines body for RunBatchRow for application/json ContentType.
 type RunBatchRowJSONRequestBody RunBatchRowJSONBody
@@ -40238,6 +40413,9 @@ type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRe
 
 // PublishSkillManifestMultipartRequestBody defines body for PublishSkillManifest for multipart/form-data ContentType.
 type PublishSkillManifestMultipartRequestBody = AgentSkillPackageUploadRequest
+
+// RestoreSkillManifestJSONRequestBody defines body for RestoreSkillManifest for application/json ContentType.
+type RestoreSkillManifestJSONRequestBody = SkillRestoreRequest
 
 // PutPersonalStyleProfileJSONRequestBody defines body for PutPersonalStyleProfile for application/json ContentType.
 type PutPersonalStyleProfileJSONRequestBody = PersonalStyleProfilePutRequest

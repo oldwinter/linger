@@ -23,6 +23,12 @@ const state = vi.hoisted(() => {
     readonly loadURL = vi.fn(async (url: string) => {
       this.url = url;
     });
+    zoom = 1;
+    getZoomFactor = () => this.zoom;
+    setZoomFactor = (factor: number) => {
+      this.zoom = factor;
+    };
+    setVisualZoomLevelLimits = vi.fn(async () => undefined);
     readonly reload = vi.fn();
     readonly send = vi.fn();
     readonly close = vi.fn(() => {
@@ -322,6 +328,7 @@ describe("PreviewViews", () => {
     contents.emit("did-navigate");
     expect(page.send).toHaveBeenCalledWith(IPC.previewState, "a", {
       url: "https://github.com/",
+      zoomFactor: 1,
       canGoBack: true,
       canGoForward: false,
     });
@@ -329,6 +336,44 @@ describe("PreviewViews", () => {
     expect(contents.navigationHistory.goBack).toHaveBeenCalled();
     await call(IPC.previewCommand, "a", "reload");
     expect(contents.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates zoom, bounds IPC and shortcuts, and rejects subframes for both previews", () => {
+    const { call, page, remove } = setup();
+    call(IPC.previewOpen, "a", "https://github.com/");
+    const contents = state.views[0]!.webContents;
+    expect(contents.setVisualZoomLevelLimits).toHaveBeenCalledWith(1, 3);
+    for (const bad of [Infinity, NaN, "2", null])
+      expect(() => call(IPC.previewSetZoom, "a", bad)).toThrow();
+    call(IPC.previewSetZoom, "a", 20);
+    expect(contents.zoom).toBe(3);
+    const event = { preventDefault: vi.fn() };
+    const press = (key: string) =>
+      contents.emit("before-input-event", event, {
+        type: "keyDown",
+        key,
+        meta: true,
+      });
+    press("-");
+    expect(contents.zoom).toBe(2.9);
+    press("0");
+    press("+");
+    expect(contents.zoom).toBe(1.1);
+    call(IPC.previewSetZoom, "a", -1);
+    expect(contents.zoom).toBe(0.5);
+    const frame = { sender: page, senderFrame: { origin: server } };
+    expect(() =>
+      state.handlers.get(IPC.previewSetZoom)!(frame, "a", 2),
+    ).toThrow();
+    expect(
+      state.handlers.get(IPC.previewLocalImage)!(frame, "/private.png"),
+    ).toEqual({ ok: false });
+    page.url = "https://other.example";
+    expect(() => call(IPC.previewSetZoom, "a", 1)).toThrow();
+    expect(call(IPC.previewLocalImage, "/private.png")).toEqual({ ok: false });
+    remove();
+    expect(contents.listenerCount("before-input-event")).toBe(0);
+    expect(state.handlers.has(IPC.previewLocalImage)).toBe(false);
   });
 
   it("reloads a crashed view once, not in a loop", async () => {

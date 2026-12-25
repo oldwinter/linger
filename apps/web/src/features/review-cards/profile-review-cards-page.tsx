@@ -105,7 +105,7 @@ function ReviewCardEditor({
     >
       <div className="mb-5 flex items-start justify-between gap-3">
         <div>
-          <p className="text-xs font-medium uppercase tracking-[0.14em] text-primary">
+          <p className="text-xs font-medium text-muted-foreground">
             {initial ? t(m.editCard) : t(m.newCard)}
           </p>
           <h2 className="mt-1 text-lg font-semibold text-foreground">
@@ -283,7 +283,7 @@ function ReviewCardTile({
         </div>
       ) : null}
       <div>
-        <p className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+        <p className="text-xs font-medium text-muted-foreground">
           {t(m.prompt)}
         </p>
         <p className="mt-2 whitespace-pre-wrap text-base leading-7 text-foreground">
@@ -292,7 +292,7 @@ function ReviewCardTile({
       </div>
       {revealed ? (
         <div className="rounded-xl bg-muted/45 px-4 py-3">
-          <p className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+          <p className="text-xs font-medium text-muted-foreground">
             {t(m.answer)}
           </p>
           <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-foreground">
@@ -311,10 +311,10 @@ function ReviewCardTile({
       ) : null}
       {revealed && card.status === "active" ? (
         <div>
-          <p className="mb-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+          <p className="mb-2 text-xs font-medium text-muted-foreground">
             {t(m.ratingPrompt)}
           </p>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {RATING_ORDER.map((rating) => (
               <Button
                 key={rating}

@@ -66,6 +66,7 @@ export function ProviderKeyDecision(props: RoomMessageCardProps) {
                 <button
                   aria-label={t(cardsMessages.notNow)}
                   className="card-hero-close"
+                  data-voice-risk="never"
                   disabled={busy || saving}
                   onClick={() => void submit({ decision: "deny" })}
                   type="button"

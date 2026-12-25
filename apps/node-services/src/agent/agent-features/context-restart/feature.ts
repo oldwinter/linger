@@ -17,12 +17,16 @@ import {
 export const CONTEXT_RESTART_FEATURE_ID = "context-restart";
 
 const COMPACTION_PERIOD_MS = 12 * 60 * 60 * 1000;
+const THRESHOLD_TIMER = `${CONTEXT_RESTART_FEATURE_ID}.threshold`;
 const IDLE_TIMER = `${CONTEXT_RESTART_FEATURE_ID}.idle`;
 const COMPACTING_RUNTIMES = new Set(["codex", "claude", "pi", "antigravity"]);
 
 export interface ContextRestartFeatureDeps {
   readonly timers: FeatureTimers;
   readonly periodMs?: number;
+  readonly disablePeriodic?: boolean;
+  /** Resolve the current model from the live Computer catalog, without a network call. */
+  readonly readContextWindow?: (runtime: unknown) => number | undefined;
   readonly now?: () => number;
   readonly readSessionRevision?: (
     ref: Readonly<ExecutionContextRef>,
@@ -100,6 +104,7 @@ export const createContextRestartFeature = (
       ports: {
         onContextBound: {},
         onRunTerminal: {},
+        configureCompaction: {},
         decideMaintenance: {},
         onMaintenance: {},
         onSessionCleared: {},
@@ -113,6 +118,10 @@ export const createContextRestartFeature = (
         )?.placement?.runtimeType;
         const supported = COMPACTING_RUNTIMES.has(runtimeType ?? "");
         const persisted = context.compactionState;
+        let thresholdPercent = persisted?.thresholdPercent;
+        let thresholdWindow = persisted?.thresholdWindow;
+        let postTokens = persisted?.postTokens;
+        let thresholdDue = false;
         let succeededRuns = persisted?.succeededRuns ?? 0;
         let periodStartedAt: number | undefined = persisted?.periodStartedAtMs;
         let lastRunAt: number | undefined = persisted?.lastRunAtMs;
@@ -127,6 +136,8 @@ export const createContextRestartFeature = (
         let generation = 0;
         let inFlightWrites = 0;
         let latestQueuedSequence = 0;
+        let persistedSequence = 0;
+        let configuring = false;
         let dirtyPersist: PendingPersist | null = null;
         let persistChain: Promise<void> = Promise.resolve();
 
@@ -135,12 +146,18 @@ export const createContextRestartFeature = (
             succeededRuns === 0 &&
             periodStartedAt === undefined &&
             lastRunAt === undefined &&
+            !thresholdPercent &&
+            !postTokens &&
             notice === undefined
           ) {
             return undefined;
           }
           return {
             succeededRuns,
+            ...(thresholdPercent && thresholdWindow
+              ? { thresholdPercent, thresholdWindow }
+              : {}),
+            ...(postTokens ? { postTokens } : {}),
             ...(periodStartedAt !== undefined
               ? { periodStartedAtMs: periodStartedAt }
               : {}),
@@ -175,6 +192,7 @@ export const createContextRestartFeature = (
               }
               await persistState(context.ref, state, expectedSessionRevision);
               if (targetGeneration === generation) {
+                persistedSequence = sequence;
                 persistedNoticePending = Boolean(state?.noticePending);
                 if (dirtyPersist?.sequence === sequence) dirtyPersist = null;
               }
@@ -255,7 +273,12 @@ export const createContextRestartFeature = (
         return {
           onContextBound: (bound) => {
             boundContext = bound;
-            if (supported && succeededRuns > 0 && lastRunAt !== undefined) {
+            if (
+              !deps.disablePeriodic &&
+              supported &&
+              succeededRuns > 0 &&
+              lastRunAt !== undefined
+            ) {
               const fireAt = lastRunAt + periodMs;
               if (fireAt > now()) {
                 deps.timers.set(bound, IDLE_TIMER, fireAt, {
@@ -268,16 +291,75 @@ export const createContextRestartFeature = (
               flush,
             };
           },
+          configureCompaction: async (bound, percent, window) => {
+            if (
+              !supported ||
+              runtimeType === "pi" ||
+              !deps.persistState ||
+              configuring ||
+              ![0, 60, 75, 85].includes(percent) ||
+              !Number.isSafeInteger(window) ||
+              window < 1
+            )
+              return false;
+            configuring = true;
+            const previous = { thresholdPercent, thresholdWindow };
+            const target = generation;
+            thresholdPercent = percent || undefined;
+            thresholdWindow = percent ? window : undefined;
+            thresholdDue = false;
+            deps.timers.clear(bound, THRESHOLD_TIMER);
+            enqueuePersist(currentSnapshot());
+            const requestedSequence = latestQueuedSequence;
+            await flush();
+            configuring = false;
+            if (target !== generation || bound.signal.aborted) return false;
+            if (persistedSequence < requestedSequence) {
+              ({ thresholdPercent, thresholdWindow } = previous);
+              enqueuePersist(currentSnapshot());
+              return false;
+            }
+            return true;
+          },
           onRunTerminal: (bound, event) => {
             if (!supported) return;
+            thresholdDue = false;
             if (event.terminal.type === "succeeded") {
+              postTokens = undefined;
+              if (
+                deps.disablePeriodic &&
+                !thresholdPercent &&
+                notice === undefined
+              )
+                return;
+              if (thresholdPercent && runtimeType !== "pi") {
+                const window = deps.readContextWindow?.(context.runtime);
+                if (window && Number.isSafeInteger(window) && window > 0) {
+                  thresholdWindow = window;
+                }
+              }
+              const used = event.contextTokens;
+              if (
+                runtimeType !== "pi" &&
+                thresholdPercent &&
+                thresholdWindow &&
+                used &&
+                used <= thresholdWindow &&
+                used * 100 >= thresholdWindow * thresholdPercent
+              ) {
+                // Terminal observers run before the Run releases its slot.
+                // Defer to the normal idle admission check on the next turn.
+                thresholdDue = true;
+                deps.timers.set(bound, THRESHOLD_TIMER, now());
+              }
               succeededRuns += 1;
               lastRunAt = now();
               periodStartedAt ??= lastRunAt;
               if (notice !== null) notice = undefined;
-              deps.timers.set(bound, IDLE_TIMER, lastRunAt + periodMs, {
-                surviveIdleRelease: true,
-              });
+              if (!deps.disablePeriodic)
+                deps.timers.set(bound, IDLE_TIMER, lastRunAt + periodMs, {
+                  surviveIdleRelease: true,
+                });
               enqueuePersist(currentSnapshot());
               return;
             }
@@ -291,7 +373,15 @@ export const createContextRestartFeature = (
             }
           },
           decideMaintenance: (_view, trigger) => {
-            if (!supported || succeededRuns === 0) return null;
+            if (!supported) return null;
+            if (trigger.kind === "manual") return compact("manual");
+            if (succeededRuns === 0) return null;
+            if (trigger.kind === "timer" && trigger.name === THRESHOLD_TIMER) {
+              if (!thresholdDue) return null;
+              thresholdDue = false;
+              return { ...compact("threshold"), trigger: "auto" };
+            }
+            if (deps.disablePeriodic) return null;
             if (trigger.kind === "timer") {
               return trigger.name === IDLE_TIMER &&
                 lastRunAt !== undefined &&
@@ -311,6 +401,8 @@ export const createContextRestartFeature = (
             )
               return;
             succeededRuns = 0;
+            thresholdDue = false;
+            postTokens = event.outcome.postTokens;
             periodStartedAt = now();
             notice = null;
             deps.timers.clear(bound, IDLE_TIMER);
@@ -319,6 +411,10 @@ export const createContextRestartFeature = (
           onSessionCleared: () => {
             const wasInFlight = inFlightWrites > 0;
             generation += 1;
+            thresholdPercent = undefined;
+            thresholdWindow = undefined;
+            thresholdDue = false;
+            postTokens = undefined;
             succeededRuns = 0;
             periodStartedAt = undefined;
             lastRunAt = undefined;
@@ -327,6 +423,7 @@ export const createContextRestartFeature = (
             dirtyPersist = null;
             if (boundContext) {
               deps.timers.clear(boundContext, IDLE_TIMER);
+              deps.timers.clear(boundContext, THRESHOLD_TIMER);
             }
             if (wasInFlight) {
               enqueuePersist(undefined);

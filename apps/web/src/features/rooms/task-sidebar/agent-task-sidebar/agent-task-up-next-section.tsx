@@ -217,6 +217,7 @@ export function AgentTaskUpNextSection({
               <div className="flex items-center gap-1.5">
                 <button
                   className="inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+                  data-voice-risk="never"
                   disabled={isBusy}
                   onClick={() => promoteSuggestion.mutate(suggestion.id)}
                   type="button"
@@ -227,7 +228,7 @@ export function AgentTaskUpNextSection({
                 <button
                   aria-label={`${t(m.upNextDismiss)} ${suggestion.title}`}
                   className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground disabled:opacity-50"
-                  data-voice-close="true"
+                  data-voice-risk="never"
                   disabled={isBusy}
                   onClick={() => dismissSuggestion.mutate(suggestion.id)}
                   type="button"

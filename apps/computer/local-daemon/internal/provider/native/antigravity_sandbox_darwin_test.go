@@ -32,7 +32,7 @@ func TestAntigravityReadOnlySweepSeatbeltProfileOrdering(t *testing.T) {
 		}
 	}
 
-	env, err := prepareAntigravityLaunchEnv(Profile{
+	env, err := prepareAntigravityLaunchEnv(t.Context(), Profile{
 		SandboxPolicy: &sandbox.Policy{
 			ReadOnlySweep: true,
 			ReadOnlyPaths: []string{workDir, realRuntimeHome},
@@ -66,15 +66,11 @@ func TestAntigravityReadOnlySweepSeatbeltProfileOrdering(t *testing.T) {
 	}
 
 	sweepAppData := localworkspace.AntigravityAppDataDir(env.runtimeHome)
-	mustDenyAfterAllow := []string{
-		workDir,
-		hookDir,
-		realRuntimeHome,
-		filepath.Join(sweepAppData, "settings.json"),
-		filepath.Join(sweepAppData, "antigravity-oauth-token"),
-		filepath.Join(sweepAppData, ".linger-auth-source.sha256"),
-		filepath.Join(sweepAppData, "installation_id"),
+	mustDenyAfterAllow := []string{workDir, hookDir, realRuntimeHome}
+	for _, name := range antigravityBootstrapFiles {
+		mustDenyAfterAllow = append(mustDenyAfterAllow, filepath.Join(sweepAppData, name))
 	}
+	mustDenyAfterAllow = append(mustDenyAfterAllow, filepath.Join(sweepAppData, localworkspace.AntigravityCacheDir, localworkspace.AntigravityKeyringUnavailableFile))
 	for _, rawPath := range mustDenyAfterAllow {
 		resolved := canonicalAntigravityPath(rawPath)
 		denyClause := fmt.Sprintf("(deny file-write* (subpath %q) (literal %q))", resolved, resolved)

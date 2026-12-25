@@ -181,7 +181,9 @@ describe("VoiceCloneStudio", () => {
       />,
     );
 
-    const deleteTrigger = screen.getByRole("button", { name: "Delete" });
+    const deleteTrigger = screen.getByRole("button", {
+      name: "Delete Alex Studio",
+    });
     expect(deleteTrigger.getAttribute("data-voice-risk")).toBe("never");
     fireEvent.click(deleteTrigger);
 

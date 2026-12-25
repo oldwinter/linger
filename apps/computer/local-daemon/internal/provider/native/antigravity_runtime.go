@@ -248,7 +248,7 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 			return nil, fmt.Errorf("Antigravity process temp directory could not be retained: %w", err)
 		}
 	}
-	launchEnv, err := prepareAntigravityLaunchEnv(r.profile, spec, hookDir, hookArgs)
+	launchEnv, err := prepareAntigravityLaunchEnv(ctx, r.profile, spec, hookDir, hookArgs)
 	if err != nil {
 		front.Close()
 		if releaseTemp != nil {

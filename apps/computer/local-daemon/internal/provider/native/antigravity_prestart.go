@@ -63,7 +63,7 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 			return nil, fmt.Errorf("Antigravity process temp directory could not be retained: %w", err)
 		}
 	}
-	launchEnv, err := prepareAntigravityLaunchEnv(r.profile, spec, hookDir, hookArgs)
+	launchEnv, err := prepareAntigravityLaunchEnv(ctx, r.profile, spec, hookDir, hookArgs)
 	if err != nil {
 		if releaseTemp != nil {
 			_ = releaseTemp()

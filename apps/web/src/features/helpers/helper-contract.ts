@@ -40,6 +40,7 @@ import {
 } from "@/features/rooms/room-queries";
 import { agentMemoryQueryKey } from "@/features/rooms/members/agent-memory-panel";
 import { translate, type Translate } from "@/i18n/language";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import type { HelperPurpose, ReuseExperienceDraft } from "./helper-model";
 import { helperOverviewQueryKey } from "./helper-overview";
@@ -907,7 +908,7 @@ export async function createHelperFromConversation(
   const expectation = input.expectation.trim();
   const instructions = composeHelperInstructions({
     confirmedExperiences: confirmedSummary ? [confirmedSummary] : undefined,
-    description: topic || confirmedSummary.slice(0, 140),
+    description: topic || sliceUnicodeCodePoints(confirmedSummary, 140),
     expectation,
     purpose: input.purpose,
   });
@@ -916,7 +917,7 @@ export async function createHelperFromConversation(
     action: "create_helper",
     confirmed: true,
     confirmed_summary: confirmedSummary,
-    description: (topic || confirmedSummary).slice(0, 240),
+    description: sliceUnicodeCodePoints(topic || confirmedSummary, 240),
     helper_purpose: toWireHelperPurpose(input.purpose),
     ...(expectation ? { helper_rule: expectation } : {}),
     instructions,

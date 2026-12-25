@@ -39,6 +39,7 @@ func IsSubscriptionRuntime(runtime string) bool {
 // QuotaLimitEvent describes a classified subscription quota or rate-limit
 // failure, including its resolved reset timestamp and failover status.
 type QuotaLimitEvent struct {
+	antigravitySubject   string
 	Runtime              string    `json:"runtime"`
 	ProfileID            string    `json:"profile_id,omitempty"`
 	AccountEmail         string    `json:"account_email,omitempty"`

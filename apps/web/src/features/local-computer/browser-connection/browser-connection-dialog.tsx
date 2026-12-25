@@ -14,7 +14,6 @@ import type { TeamHubBrowserConnectionStatus } from "@/features/teamhub/teamhub-
 import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
-import { ChromeBrandIcon } from "../computer-app-brand-icon";
 import { StatusDot } from "../computer-row";
 import { computersMessages } from "../computers.messages";
 import { localComputersQueryOptions } from "../local-computer-queries";
@@ -30,10 +29,20 @@ import {
   browserConnectionStateCopy,
   LINGER_EXTENSION_URL,
 } from "./browser-connection-copy";
+import {
+  ExtensionGuide,
+  IsolatedBrowserReceipt,
+} from "./extension-onboarding-lingerx/extension-guide";
 
-type PendingAction = "disconnect" | "start_pairing" | "cancel_pairing" | null;
+type PendingAction =
+  | "isolate"
+  | "disconnect"
+  | "start_pairing"
+  | "cancel_pairing"
+  | null;
 
 interface DialogState {
+  isolatedComputerId?: string;
   confirmingDisconnect: boolean;
   awaitingExtensionInstall: boolean;
   editing: boolean;
@@ -50,7 +59,7 @@ type DialogAction =
   | { type: "cancel_disconnect" }
   | { type: "await_extension_install" }
   | { action: Exclude<PendingAction, null>; type: "start_request" }
-  | { type: "request_succeeded" }
+  | { type: "request_succeeded"; isolatedComputerId?: string }
   | { error: unknown; type: "request_failed" };
 
 function dialogReducer(state: DialogState, action: DialogAction): DialogState {
@@ -58,6 +67,7 @@ function dialogReducer(state: DialogState, action: DialogAction): DialogState {
     case "select_computer":
       return {
         ...state,
+        isolatedComputerId: undefined,
         confirmingDisconnect: false,
         awaitingExtensionInstall: false,
         editing: false,
@@ -94,6 +104,7 @@ function dialogReducer(state: DialogState, action: DialogAction): DialogState {
     case "request_succeeded":
       return {
         ...state,
+        isolatedComputerId: action.isolatedComputerId,
         confirmingDisconnect: false,
         editing: false,
         pending: null,
@@ -115,8 +126,11 @@ function dialogReducer(state: DialogState, action: DialogAction): DialogState {
 export function BrowserConnectionDialog({
   computerId: lockedComputerId,
   onClose,
+  onUseIsolated,
   tenantId,
 }: {
+  /** A decision card must also resolve the waiting browser task. */
+  onUseIsolated?: () => Promise<void>;
   /** Connects only this Computer, such as the one a chat card names. */
   computerId?: string;
   onClose: () => void;
@@ -181,7 +195,7 @@ export function BrowserConnectionDialog({
 
   async function run(
     action: Exclude<PendingAction, null>,
-    send: () => Promise<TeamHubBrowserConnectionStatus>,
+    send: () => Promise<TeamHubBrowserConnectionStatus | void>,
   ) {
     if (!computer) return;
     const computerId = computer.computer_id;
@@ -192,9 +206,22 @@ export function BrowserConnectionDialog({
       // cannot overwrite fresh pending pairing state and stop polling.
       await queryClient.cancelQueries({ queryKey });
       const next = await send();
-      queryClient.setQueryData(queryKey, next);
-      dispatch({ type: "request_succeeded" });
+      if (next) queryClient.setQueryData(queryKey, next);
+      else void queryClient.invalidateQueries({ queryKey });
+      dispatch({
+        type: "request_succeeded",
+        isolatedComputerId:
+          action === "isolate" &&
+          next &&
+          next.state === "isolated" &&
+          next.mode === "isolated"
+            ? computerId
+            : undefined,
+      });
     } catch (error) {
+      // Chrome may have disconnected before saving the preference failed.
+      if (action === "isolate")
+        void queryClient.invalidateQueries({ queryKey });
       dispatch({ error, type: "request_failed" });
     }
   }
@@ -205,6 +232,21 @@ export function BrowserConnectionDialog({
   }
 
   const current = status.data;
+  if (
+    online &&
+    status.isSuccess &&
+    computer &&
+    state.isolatedComputerId === computer.computer_id &&
+    current?.state === "isolated" &&
+    current.mode === "isolated"
+  ) {
+    return (
+      <IsolatedBrowserReceipt
+        computer={computer.display_name}
+        onClose={onClose}
+      />
+    );
+  }
   const unsupported = current?.state === "unsupported";
   // A damaged saved connection fails the status read; starting pairing replaces it.
   const savedConnectionInvalid =
@@ -283,7 +325,10 @@ export function BrowserConnectionDialog({
       />
     ) : undefined;
 
+  const showGuide =
+    online && status.isSuccess && !unsupported && !confirmingDisconnect;
   const hasBodyContent =
+    showGuide ||
     inventory.isPending ||
     inventory.isError ||
     !computer ||
@@ -409,6 +454,29 @@ export function BrowserConnectionDialog({
                 />
               ) : null}
 
+              {showGuide && current ? (
+                <ExtensionGuide
+                  status={current}
+                  setup={showPairing}
+                  card={Boolean(onUseIsolated)}
+                  disabled={pending !== null}
+                  switching={pending === "isolate"}
+                  onSwitch={() =>
+                    void run(
+                      "isolate",
+                      onUseIsolated ??
+                        (() =>
+                          disconnectBrowserConnection(
+                            client,
+                            tenantId,
+                            computer.computer_id,
+                            "isolated",
+                          )),
+                    )
+                  }
+                />
+              ) : null}
+
               {pairingUnavailable ? (
                 <FormFeedback tone="info">
                   {t(computersMessages.browserOutdated)}
@@ -418,7 +486,6 @@ export function BrowserConnectionDialog({
               {showPairing ? (
                 <BrowserPairingPanel
                   failureText={failureText}
-                  needsExtensionInstall={needsExtensionInstall}
                   pairingFailure={pairingFailure}
                   status={current}
                 />
@@ -551,12 +618,10 @@ function BrowserConnectionFooter({
 /** Asynchronous 4-digit pairing body through the Linger Chrome Extension. */
 function BrowserPairingPanel({
   failureText,
-  needsExtensionInstall,
   pairingFailure,
   status,
 }: {
   failureText: string | null;
-  needsExtensionInstall: boolean;
   pairingFailure: string | null;
   status: TeamHubBrowserConnectionStatus | undefined;
 }) {
@@ -589,24 +654,6 @@ function BrowserPairingPanel({
     );
   }
 
-  if (needsExtensionInstall) {
-    return (
-      <div className="space-y-3">
-        {failureText ? (
-          <FormFeedback tone="danger">{failureText}</FormFeedback>
-        ) : pairingFailure ? (
-          <FormFeedback tone="danger">{pairingFailure}</FormFeedback>
-        ) : null}
-        <div className="flex items-center gap-2.5 rounded-lg bg-muted px-3 py-2.5 text-sm text-foreground">
-          <ChromeBrandIcon size={16} />
-          <span className="min-w-0">
-            {t(computersMessages.installLingerExtensionFirst)}
-          </span>
-        </div>
-      </div>
-    );
-  }
-
   if (failureText) {
     return <FormFeedback tone="danger">{failureText}</FormFeedback>;
   }
@@ -617,8 +664,7 @@ function BrowserPairingPanel({
 }
 
 /**
- * What stands in the way of a connection. A Computer that can simply be
- * connected shows nothing: the button below is the whole message.
+ * Reports availability issues separately from the extension guide.
  */
 function BrowserConnectionNotice({
   current,

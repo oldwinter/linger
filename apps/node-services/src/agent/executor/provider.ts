@@ -576,6 +576,7 @@ export interface AgentProvider {
 }
 
 export interface ProviderCompactOptions {
+  readonly trigger?: "manual" | "auto" | "periodic";
   /** Extra keep-requirements; Runtimes without a custom prompt ignore them. */
   readonly instructions?: string;
   readonly signal: AbortSignal;
@@ -586,6 +587,7 @@ export type ProviderCompactResult =
       readonly status: "compacted";
       /** Context size before compaction, when the Runtime reports it. */
       readonly preTokens?: number;
+      readonly postTokens?: number;
     }
   | { readonly status: "nothing_to_compact" }
   /** The Runtime cannot compact this session right now, e.g. no parked process. */

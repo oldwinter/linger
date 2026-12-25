@@ -396,6 +396,7 @@ export function CardDockedInput({
   submitDisabled = false,
   submitLabel,
   submitLoading = false,
+  submitVoiceRisk = "never",
   type = "password",
   value,
 }: {
@@ -408,6 +409,7 @@ export function CardDockedInput({
   submitDisabled?: boolean;
   submitLabel: string;
   submitLoading?: boolean;
+  submitVoiceRisk?: VoiceRisk;
   type?: "password" | "text";
   value: string;
 }) {
@@ -433,6 +435,7 @@ export function CardDockedInput({
       />
       <Button
         className="card-docked-submit"
+        data-voice-risk={submitVoiceRisk}
         disabled={disabled || submitDisabled}
         loading={submitLoading}
         size="default"

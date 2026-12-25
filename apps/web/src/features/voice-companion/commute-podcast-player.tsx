@@ -46,6 +46,7 @@ import type {
   PlaybackCommandRequest,
 } from "./types";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
+import { voiceCompanionUxMessages as ux } from "./voice-companion-ux.messages";
 import {
   base64ToAudioUrl,
   bytesToBase64,
@@ -62,6 +63,7 @@ interface ActiveVoiceCapture {
   readonly audioContext: AudioContext;
   readonly source: MediaStreamAudioSourceNode;
   readonly processor: ScriptProcessorNode;
+  readonly zeroGain: GainNode | null;
   readonly chunks: Float32Array[];
   readonly sampleRate: number;
   readonly intervalId: number;
@@ -85,6 +87,13 @@ function teardownVoiceCapture(capture: ActiveVoiceCapture): void {
     capture.processor.disconnect();
   } catch {
     // Already disconnected.
+  }
+  if (capture.zeroGain) {
+    try {
+      capture.zeroGain.disconnect();
+    } catch {
+      // Already disconnected.
+    }
   }
   stopMediaTracks(capture.stream);
   void capture.audioContext.close().catch(() => {});
@@ -110,6 +119,12 @@ function isAutoplayBlockedError(error: unknown): boolean {
   return name === "NotAllowedError";
 }
 
+function isAbortError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const name = "name" in error ? String(error.name) : "";
+  return name === "AbortError";
+}
+
 function isPointerOutsideElement(
   clientX: number,
   clientY: number,
@@ -130,6 +145,7 @@ export interface CommutePodcastPlayerProps {
   readonly isHydratingContext?: boolean;
   readonly isGenerating?: boolean;
   readonly isControlling?: boolean;
+  readonly simpleMode?: boolean;
   readonly errorMessage?: string | null;
   readonly tenantId?: string;
   readonly contextCounts?: BriefingContextCounts;
@@ -176,12 +192,18 @@ export function CommutePodcastPlayer({
   onScheduleMorningRoutine,
   onTranscribeAudio,
   session,
+  simpleMode = false,
   tenantId,
 }: CommutePodcastPlayerProps) {
   const t = useT();
   const inRouter = useInRouterContext();
+  const manifest = session?.manifest ?? null;
+  const playback = session?.playback ?? null;
+  const playerScopeKey = `${tenantId ?? ""}:${manifest?.id ?? ""}`;
+
+  const [prevScopeKey, setPrevScopeKey] = useState(playerScopeKey);
   const [selectedStyle, setSelectedStyle] = useState<BriefingPodcastStyle>(
-    session?.manifest.style ?? "duo",
+    manifest?.style ?? "duo",
   );
   const [bargeInDraft, setBargeInDraft] = useState("");
   const [bargeInOpen, setBargeInOpen] = useState(false);
@@ -190,6 +212,7 @@ export function CommutePodcastPlayer({
   const [autoplayBlockedForKey, setAutoplayBlockedForKey] = useState<
     string | null
   >(null);
+  const [audioErrorForKey, setAudioErrorForKey] = useState<string | null>(null);
 
   const [fallbackChapterKey, setFallbackChapterKey] = useState<string | null>(
     null,
@@ -204,6 +227,20 @@ export function CommutePodcastPlayer({
   const [voiceCaptureError, setVoiceCaptureError] = useState<string | null>(
     null,
   );
+
+  if (prevScopeKey !== playerScopeKey) {
+    setPrevScopeKey(playerScopeKey);
+    setSelectedStyle(manifest?.style ?? "duo");
+    setBargeInDraft("");
+    setBargeInOpen(false);
+    setBargeInFailed(false);
+    setLocalReceipt(null);
+    setAutoplayBlockedForKey(null);
+    setAudioErrorForKey(null);
+    setFallbackChapterKey(null);
+    setLivePosition(null);
+    setVoiceCaptureError(null);
+  }
 
   const chapterAudioRef = useRef<HTMLAudioElement>(null);
   const ackAudioRef = useRef<HTMLAudioElement>(null);
@@ -234,8 +271,6 @@ export function CommutePodcastPlayer({
   });
   const stopVoiceCaptureRef = useRef<() => void>(() => {});
 
-  const manifest = session?.manifest ?? null;
-  const playback = session?.playback ?? null;
   const isPlaying = playback?.kind === "playing";
   const isHandedOff = playback?.kind === "handed_off";
   const chapters: readonly BriefingChapterManifest[] = Array.isArray(
@@ -288,11 +323,35 @@ export function CommutePodcastPlayer({
   const chapterAudioPlayKey = resolvedChapterAudioSrc
     ? `${chapterKey ?? "briefing"}:${resolvedChapterAudioSrc}`
     : null;
+  const hasAudioError = Boolean(
+    chapterAudioPlayKey && audioErrorForKey === chapterAudioPlayKey,
+  );
+  const effectiveIsPlaying = isPlaying && !hasAudioError;
   const showAutoplayBlocked = Boolean(
-    isPlaying &&
+    effectiveIsPlaying &&
     chapterAudioPlayKey &&
     autoplayBlockedForKey === chapterAudioPlayKey,
   );
+  const activeChapterIdx = activeChapter
+    ? chapters.findIndex((chapter) => chapter.index === activeChapter.index)
+    : -1;
+  const skipChapterTarget =
+    activeChapterIdx >= 0 && chapters.length > 1
+      ? (chapters[activeChapterIdx + 1] ?? chapters[0] ?? null)
+      : null;
+
+  // Tear down any active capture or pending seek when switching tenant or briefing.
+  useEffect(() => {
+    pendingChapterSeekRef.current = null;
+    startingCaptureRef.current = false;
+    chapterAudioRef.current?.pause();
+    ackAudioRef.current?.pause();
+    const active = voiceCaptureRef.current;
+    if (active) {
+      voiceCaptureRef.current = null;
+      teardownVoiceCapture(active);
+    }
+  }, [playerScopeKey]);
 
   // Sync latest playback state into refs for cross-source audio focus handoff.
   useEffect(() => {
@@ -306,11 +365,11 @@ export function CommutePodcastPlayer({
   // Pause Bot FM whenever Commute Briefing enters playing state.
   useEffect(() => {
     const wasPlaying = prevPlayingRef.current;
-    prevPlayingRef.current = isPlaying;
-    if (isPlaying && !wasPlaying) {
+    prevPlayingRef.current = effectiveIsPlaying;
+    if (effectiveIsPlaying && !wasPlaying) {
       pauseBotFmForExclusiveAudio();
     }
-  }, [isPlaying]);
+  }, [effectiveIsPlaying]);
 
   // Pause Commute Briefing whenever the user explicitly starts or resumes Bot FM.
   useEffect(() => {
@@ -329,22 +388,36 @@ export function CommutePodcastPlayer({
     const audio = chapterAudioRef.current;
     if (!audio || !resolvedChapterAudioSrc || !playback) return;
     audio.playbackRate = playback.playbackRate;
-    if (playback.kind === "playing") {
+    if (playback.kind === "playing" && !hasAudioError) {
       let cancelled = false;
       void Promise.resolve(audio.play())
         .then(() => {
           if (!cancelled && mountedRef.current) {
             setAutoplayBlockedForKey(null);
+            setAudioErrorForKey(null);
           }
         })
         .catch((error: unknown) => {
-          if (
-            !cancelled &&
-            mountedRef.current &&
-            isAutoplayBlockedError(error) &&
-            chapterAudioPlayKey
-          ) {
-            setAutoplayBlockedForKey(chapterAudioPlayKey);
+          if (cancelled || !mountedRef.current) return;
+          if (isAutoplayBlockedError(error)) {
+            if (chapterAudioPlayKey) {
+              setAutoplayBlockedForKey(chapterAudioPlayKey);
+            }
+            return;
+          }
+          if (isAbortError(error)) {
+            return;
+          }
+          audio.pause();
+          setAutoplayBlockedForKey(null);
+          if (chapterAudioPlayKey) {
+            setAudioErrorForKey(chapterAudioPlayKey);
+          }
+          const current = focusStateRef.current;
+          if (current.isPlaying && current.briefingId) {
+            void current.onControlPlayback(current.briefingId, {
+              action: "pause",
+            });
           }
         });
       return () => {
@@ -353,7 +426,7 @@ export function CommutePodcastPlayer({
     }
     audio.pause();
     return undefined;
-  }, [chapterAudioPlayKey, playback, resolvedChapterAudioSrc]);
+  }, [chapterAudioPlayKey, hasAudioError, playback, resolvedChapterAudioSrc]);
 
   // Play short verbal acknowledgement audio immediately when returned on barge-in.
   const decodedAckAudio = useMemo(() => {
@@ -560,6 +633,70 @@ export function CommutePodcastPlayer({
     pendingChapterSeekRef.current = null;
   }
 
+  function reportAudioPlaybackFailure() {
+    chapterAudioRef.current?.pause();
+    setAutoplayBlockedForKey(null);
+    if (chapterAudioPlayKey) {
+      setAudioErrorForKey(chapterAudioPlayKey);
+    }
+    const current = focusStateRef.current;
+    if (current.isPlaying && current.briefingId) {
+      void current.onControlPlayback(current.briefingId, { action: "pause" });
+    }
+  }
+
+  function handleRetryChapterAudio() {
+    pauseBotFmForExclusiveAudio();
+    setAudioErrorForKey(null);
+    setAutoplayBlockedForKey(null);
+    setFallbackChapterKey(null);
+    const audio = chapterAudioRef.current;
+    if (audio && typeof audio.load === "function") {
+      audio.load();
+    }
+    if (!isPlaying) {
+      void sendCommand({ action: "play" });
+      return;
+    }
+    if (!audio) return;
+    void Promise.resolve(audio.play())
+      .then(() => {
+        if (mountedRef.current) {
+          setAutoplayBlockedForKey(null);
+          setAudioErrorForKey(null);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!mountedRef.current) return;
+        if (isAutoplayBlockedError(error) && chapterAudioPlayKey) {
+          setAutoplayBlockedForKey(chapterAudioPlayKey);
+          return;
+        }
+        if (!isAbortError(error)) {
+          reportAudioPlaybackFailure();
+        }
+      });
+  }
+
+  function handleSkipErroredChapter() {
+    if (!skipChapterTarget) return;
+    pendingChapterSeekRef.current = null;
+    setAudioErrorForKey(null);
+    setAutoplayBlockedForKey(null);
+    setFallbackChapterKey(null);
+    if (
+      activeChapterIdx >= 0 &&
+      chapters[activeChapterIdx + 1]?.index === skipChapterTarget.index
+    ) {
+      void sendCommand({ action: "next_chapter" });
+    } else {
+      void sendCommand({
+        action: "chapter",
+        chapterIndex: skipChapterTarget.index,
+      });
+    }
+  }
+
   function handleEnableBlockedAudio() {
     pauseBotFmForExclusiveAudio();
     const audio = chapterAudioRef.current;
@@ -568,15 +705,17 @@ export function CommutePodcastPlayer({
       .then(() => {
         if (mountedRef.current) {
           setAutoplayBlockedForKey(null);
+          setAudioErrorForKey(null);
         }
       })
       .catch((error: unknown) => {
-        if (
-          mountedRef.current &&
-          isAutoplayBlockedError(error) &&
-          chapterAudioPlayKey
-        ) {
+        if (!mountedRef.current) return;
+        if (isAutoplayBlockedError(error) && chapterAudioPlayKey) {
           setAutoplayBlockedForKey(chapterAudioPlayKey);
+          return;
+        }
+        if (!isAbortError(error)) {
+          reportAudioPlaybackFailure();
         }
       });
   }
@@ -761,6 +900,7 @@ export function CommutePodcastPlayer({
     let audioContext: AudioContext | null = null;
     let source: MediaStreamAudioSourceNode | null = null;
     let processor: ScriptProcessorNode | null = null;
+    let zeroGain: GainNode | null = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -774,15 +914,33 @@ export function CommutePodcastPlayer({
         return;
       }
       audioContext = new AudioContext();
+      if (typeof audioContext.resume === "function") {
+        await audioContext.resume();
+      }
+      if (!mountedRef.current || !startingCaptureRef.current) {
+        stopMediaTracks(stream);
+        void audioContext.close().catch(() => {});
+        return;
+      }
       source = audioContext.createMediaStreamSource(stream);
       processor = audioContext.createScriptProcessor(4_096, 1, 1);
+      zeroGain =
+        typeof audioContext.createGain === "function"
+          ? audioContext.createGain()
+          : null;
       const chunks: Float32Array[] = [];
       processor.onaudioprocess = (event) => {
         const channel = event.inputBuffer.getChannelData(0);
         chunks.push(new Float32Array(channel));
       };
       source.connect(processor);
-      processor.connect(audioContext.destination);
+      if (zeroGain) {
+        zeroGain.gain.value = 0;
+        processor.connect(zeroGain);
+        zeroGain.connect(audioContext.destination);
+      } else {
+        processor.connect(audioContext.destination);
+      }
 
       const startedAt = Date.now();
       setRecordingSeconds(0);
@@ -793,6 +951,7 @@ export function CommutePodcastPlayer({
         audioContext,
         source,
         processor,
+        zeroGain,
         chunks,
         sampleRate: audioContext.sampleRate || 16_000,
         intervalId: window.setInterval(() => {
@@ -812,6 +971,13 @@ export function CommutePodcastPlayer({
         processor.onaudioprocess = null;
         try {
           processor.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      }
+      if (zeroGain) {
+        try {
+          zeroGain.disconnect();
         } catch {
           // Ignore disconnect errors.
         }
@@ -943,14 +1109,18 @@ export function CommutePodcastPlayer({
             fallbackChapterKey !== chapterKey &&
             activeChapter?.audioBase64
           ) {
+            setAudioErrorForKey(null);
             setFallbackChapterKey(chapterKey);
+            return;
           }
+          reportAudioPlaybackFailure();
         }}
         onLoadedMetadata={(event) => {
           applyPendingChapterSeek(event.currentTarget);
         }}
         onPlaying={() => {
           setAutoplayBlockedForKey(null);
+          setAudioErrorForKey(null);
         }}
         onTimeUpdate={(event) => {
           if (!manifest || !activeChapter || !isPlaying) return;
@@ -1134,7 +1304,9 @@ export function CommutePodcastPlayer({
                 </StatusPill>
                 <StatusPill tone="neutral">
                   {manifest.generatedBy === "local_llm"
-                    ? t(m.generatedByLocalLlm)
+                    ? simpleMode
+                      ? t(ux.generatedByLocalSimple)
+                      : t(m.generatedByLocalLlm)
                     : t(m.generatedByFallback)}
                 </StatusPill>
                 {morningRoutine?.supported && onScheduleMorningRoutine ? (
@@ -1215,7 +1387,11 @@ export function CommutePodcastPlayer({
                 <div className="mt-3" data-testid="briefing-script-only-notice">
                   <FormFeedback tone="info">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span>{t(m.briefingScriptOnlyNotice)}</span>
+                      <span>
+                        {simpleMode
+                          ? t(ux.briefingScriptOnlyNoticeSimple)
+                          : t(m.briefingScriptOnlyNotice)}
+                      </span>
                       {tenantId && inRouter ? (
                         <Link
                           className="inline-flex items-center gap-1 font-medium text-primary underline-offset-4 hover:underline"
@@ -1225,6 +1401,40 @@ export function CommutePodcastPlayer({
                           <Icon icon={ArrowRight01Icon} size={12} />
                         </Link>
                       ) : null}
+                    </div>
+                  </FormFeedback>
+                </div>
+              ) : null}
+
+              {hasAudioError ? (
+                <div className="mt-3" data-testid="briefing-audio-error-banner">
+                  <FormFeedback tone="danger">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>{t(ux.audioPlaybackFailed)}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          data-testid="briefing-audio-retry"
+                          data-voice-risk="confirm"
+                          disabled={isControlling}
+                          onClick={handleRetryChapterAudio}
+                          size="compact"
+                          tone="secondary"
+                        >
+                          {t(ux.retryAudioButton)}
+                        </Button>
+                        {skipChapterTarget ? (
+                          <Button
+                            data-testid="briefing-audio-skip-chapter"
+                            data-voice-risk="confirm"
+                            disabled={isControlling}
+                            onClick={handleSkipErroredChapter}
+                            size="compact"
+                            tone="ghost"
+                          >
+                            {t(ux.skipChapterButton)}
+                          </Button>
+                        ) : null}
+                      </div>
                     </div>
                   </FormFeedback>
                 </div>
@@ -1266,6 +1476,7 @@ export function CommutePodcastPlayer({
                       key={chapter.chapterId}
                       onClick={() => {
                         pendingChapterSeekRef.current = null;
+                        setAudioErrorForKey(null);
                         void sendCommand({
                           action: "chapter",
                           chapterIndex: chapter.index,
@@ -1292,6 +1503,7 @@ export function CommutePodcastPlayer({
                   disabled={isControlling}
                   onClick={() => {
                     pendingChapterSeekRef.current = null;
+                    setAudioErrorForKey(null);
                     void sendCommand({ action: "previous_chapter" });
                   }}
                   size="icon"
@@ -1301,21 +1513,30 @@ export function CommutePodcastPlayer({
                 </Button>
 
                 <Button
-                  aria-label={isPlaying ? t(m.pauseButton) : t(m.playButton)}
+                  aria-label={
+                    effectiveIsPlaying ? t(m.pauseButton) : t(m.playButton)
+                  }
                   data-voice-risk="confirm"
                   disabled={isControlling || isHandedOff}
                   onClick={() => {
-                    if (isPlaying) {
+                    if (hasAudioError) {
+                      handleRetryChapterAudio();
+                      return;
+                    }
+                    if (effectiveIsPlaying) {
                       pauseAudioImmediately();
                     }
                     void sendCommand({
-                      action: isPlaying ? "pause" : "play",
+                      action: effectiveIsPlaying ? "pause" : "play",
                     });
                   }}
                   tone="primary"
                 >
-                  <Icon icon={isPlaying ? PauseIcon : PlayIcon} size={16} />
-                  {isPlaying ? t(m.pauseButton) : t(m.playButton)}
+                  <Icon
+                    icon={effectiveIsPlaying ? PauseIcon : PlayIcon}
+                    size={16}
+                  />
+                  {effectiveIsPlaying ? t(m.pauseButton) : t(m.playButton)}
                 </Button>
 
                 <Button
@@ -1324,6 +1545,7 @@ export function CommutePodcastPlayer({
                   disabled={isControlling}
                   onClick={() => {
                     pendingChapterSeekRef.current = null;
+                    setAudioErrorForKey(null);
                     void sendCommand({ action: "next_chapter" });
                   }}
                   size="icon"
@@ -1660,6 +1882,7 @@ export function CommutePodcastPlayer({
                       data-voice-risk="confirm"
                       onClick={() => {
                         pendingChapterSeekRef.current = null;
+                        setAudioErrorForKey(null);
                         void sendCommand({
                           action: "chapter",
                           chapterIndex: chapter.index,

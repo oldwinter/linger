@@ -47,6 +47,7 @@ import {
   type AwayRecap,
 } from "../away-recap";
 import { beginCatchUp, readCatchUpWalk } from "../catch-up";
+import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { roomListMessages } from "../room-list.messages";
 import { navigationMessages as m } from "../room-navigation.messages";
 import { useRoomActivity } from "../use-room-activity";
@@ -655,10 +656,7 @@ export function AmbientStatusBar({
         >
           {activitySummary.runningCount > 0 ? (
             <>
-              <span
-                aria-hidden="true"
-                className="size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse"
-              />
+              <CalmStatusDot size="xs" tone="running" />
               <span className="font-medium text-app-ink">
                 {t(m.statusRunningCount, {
                   count: activitySummary.runningCount,

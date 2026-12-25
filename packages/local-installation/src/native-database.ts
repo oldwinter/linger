@@ -22,6 +22,7 @@ import {
   type WarmDatabaseProbeResult,
 } from "./legacy-database.js";
 import { runProcess } from "./process.js";
+import { POSTGRES_LOG_PREFIX } from "./postgres-space.js";
 import { excerptLine, redact } from "./redaction.js";
 import { parseEnv } from "node:util";
 
@@ -215,6 +216,11 @@ export async function prepareNativeDatabase(options: {
         "shared_buffers=128MB",
         "-c",
         "jit=off",
+        "-c",
+        `log_line_prefix=${POSTGRES_LOG_PREFIX}`,
+        // The supervisor bounds retries, including crash recovery after a PANIC.
+        "-c",
+        "restart_after_crash=off",
       ],
       cwd: instance.root,
       env,

@@ -59,7 +59,6 @@ export function RecapCardShell({
             aria-expanded={expanded}
             className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             data-testid={toggleTestId}
-            data-voice-risk="never"
             onClick={onToggleExpanded}
             type="button"
           >
@@ -74,7 +73,6 @@ export function RecapCardShell({
           <button
             aria-label={expanded ? collapseLabel : expandLabel}
             className="grid size-7 shrink-0 place-items-center rounded-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            data-voice-risk="never"
             onClick={onToggleExpanded}
             type="button"
           >
@@ -145,7 +143,6 @@ export function RecapActionRow({
         <button
           className="inline-flex shrink-0 items-center gap-1 rounded-full border border-app-border bg-app-surface px-2 py-0.5 text-[11px] font-medium text-app-ink transition-colors hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-testid={followUpTestId}
-          data-voice-risk="never"
           onClick={onFollowUp}
           type="button"
         >

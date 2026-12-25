@@ -600,6 +600,7 @@ export function BtwSideCabin({
                 aria-label={t(m.newSessionAction)}
                 className="min-h-11 min-w-11 !rounded-lg border-0 text-app-muted md:min-h-8 md:min-w-8"
                 data-testid="btw-side-cabin-fresh"
+                data-voice-risk="never"
                 onClick={handleStartFresh}
                 size="compactIcon"
                 title={t(m.newSessionAction)}
@@ -754,6 +755,7 @@ export function BtwSideCabin({
           <div className="flex items-center justify-end gap-1.5">
             <Button
               className="min-h-11 md:min-h-8"
+              data-voice-close=""
               disabled={recapMutation.isPending}
               onClick={() => setRecapReviewOpen(false)}
               size="compact"

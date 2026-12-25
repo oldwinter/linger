@@ -38,6 +38,7 @@ describe("AgentAvatarEditor", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Choose avatar" }));
     const gallery = await screen.findByRole("radiogroup", { name: "Avatars" });
+    expect(gallery).toHaveClass("grid-cols-5", "sm:grid-cols-9");
     expect(within(gallery).getAllByRole("radio")).toHaveLength(81);
     expect(
       within(gallery).getByRole("radio", { name: "Avatar 3" }),

@@ -37,16 +37,39 @@ const (
 	FailureCodeRuntimeHomeUnwritable = "runtime_home_unwritable"
 )
 
+// Shared Antigravity app-data names used by workspace projection and native
+// sandboxing. Keep these names in workspace so the two paths cannot drift.
+const (
+	AntigravitySettingsFile       = antigravitySettingsFile
+	AntigravityInstallationIDFile = antigravityInstallationIDFile
+	AntigravityCacheDir           = antigravityCacheDirName
+)
+
+// AntigravitySeedReadFlags returns the safe flags used when reading a seed
+// file. Unix callers include O_NONBLOCK to reject FIFOs without waiting.
+func AntigravitySeedReadFlags() int { return antigravitySeedReadFlags }
+
 // ErrRuntimeHomeUnwritable indicates that an isolated Runtime home could not
 // be prepared for launch because a required directory or file is unwritable or
 // unsafe (for example a symlink or EPERM under sandbox restrictions).
 var ErrRuntimeHomeUnwritable = errors.New(FailureCodeRuntimeHomeUnwritable)
 
-var antigravitySeedFiles = []string{
+var antigravityOAuthFiles = [...]string{
 	antigravityOAuthTokenFile,
 	antigravityUnifiedOAuthTokenFile,
 	antigravityUnifiedOAuthSessionFile,
-	antigravitySettingsFile,
+}
+
+var antigravitySeedFiles = append(antigravityOAuthFiles[:], antigravitySettingsFile)
+
+// AntigravityOAuthFilesAndMarkers returns the app data filenames for file
+// logins and their per-file source digests. Each caller gets a fresh slice.
+func AntigravityOAuthFilesAndMarkers() []string {
+	files := make([]string, 0, 2*len(antigravityOAuthFiles))
+	for _, name := range antigravityOAuthFiles {
+		files = append(files, name, antigravityLoginMarker("", name))
+	}
+	return files
 }
 
 // antigravitySettingsAllowedKeys defines the strict allowlist of non-security
@@ -268,7 +291,7 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
 	retain := options.IndependentWrapper
 	if options.PreserveLogin || retain {
-		for _, name := range []string{antigravityOAuthTokenFile, antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthSessionFile} {
+		for _, name := range antigravityOAuthFiles {
 			info, err := homeRoot.Lstat(filepath.Join(appDataRel, name))
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -570,9 +593,9 @@ func antigravityCredentialRevision(environment map[string]string, sourceDir stri
 	}
 
 	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
-	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityOAuthTokenFile, antigravityOAuthTokenFile)
-	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthTokenFile)
-	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityUnifiedOAuthSessionFile, antigravityUnifiedOAuthSessionFile)
+	for _, name := range antigravityOAuthFiles {
+		writeAntigravitySeedFileHash(sum, environment, sourceDir, name, name)
+	}
 	return hex.EncodeToString(sum.Sum(nil))
 }
 

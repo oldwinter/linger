@@ -1646,7 +1646,7 @@
 "ios_w9_settings_radio_public_dir_label" = "公共电台目录";
 "ios_w9_settings_relay_saved_toast" = "中继地址已更新";
 "ios_w9_settings_relay_url_label" = "中继服务器地址";
-"ios_w9_settings_relay_url_ph" = "https://relay.heylinger.com";
+"ios_w9_settings_relay_url_ph" = "wss://relay.example.invalid";
 "ios_w9_settings_search_empty_body" = "可尝试搜索外观、隐私、规则、通知、实时活动、操作按钮、小组件、端侧 AI 或缓存。";
 "ios_w9_settings_search_empty_title" = "没有匹配的设置项";
 "ios_w9_settings_system_section" = "系统";

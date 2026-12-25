@@ -230,6 +230,8 @@ type Executor struct {
 	// QuotaCooldown tracks account-level quota cooldowns for single-account
 	// subscription runtimes so burst dispatches fail fast during cooldown.
 	QuotaCooldown *QuotaCooldownTracker
+	// AntigravityQuotaInspector is shared with the read-only vault handler.
+	AntigravityQuotaInspector *AntigravityAccountInspector
 	// AntigravityCredentialFingerprint overrides zero-prompt Antigravity
 	// credential revision lookup for QuotaCooldown scoping in tests.
 	AntigravityCredentialFingerprint func(map[string]string) string
@@ -618,7 +620,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		spec.OnAntigravityCredentialPinned(pinned.credFingerprint)
 	}
 	if !pinned.checkProjectedLogin {
-		if blocked := e.checkQuotaCooldown(spec, pinned); blocked != nil {
+		if blocked := e.checkQuotaCooldown(ctx, spec, pinned); blocked != nil {
 			return blocked, nil
 		}
 	}
@@ -629,13 +631,13 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	return exec, err
 }
 
-func (e Executor) checkQuotaCooldown(spec OperationSpec, pinned pinnedOperationIdentity) *Execution {
+func (e Executor) checkQuotaCooldown(ctx context.Context, spec OperationSpec, pinned pinnedOperationIdentity) *Execution {
 	// With a fallback key, either login could be active. Only the session
 	// handshake can resolve that ambiguity without sending a model prompt.
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) &&
 		(spec.Provider != "antigravity" || native.AntigravityAPIKeyScope(spec.Environment) == "") {
 		login := pinned.connectionLogin(spec, false)
-		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, login, pinned.credFingerprint, pinned.accountKeyHash); cooling {
+		if scopeKey, active, cooling := e.checkLoginQuota(ctx, login, pinned); cooling {
 			return buildQuotaCooldownBlockedExecution(e, login, scopeKey, active)
 		}
 	}
@@ -1141,7 +1143,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if !pinned.acceptsProjectedLogin(spec) {
 			loginErr = localworkspace.ErrAntigravityLoginUnavailable
 		} else {
-			blocked = e.checkQuotaCooldown(spec, pinned)
+			blocked = e.checkQuotaCooldown(ctx, spec, pinned)
 		}
 		if loginErr != nil || blocked != nil {
 			_ = runtimeHome.Close()
@@ -1160,6 +1162,11 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		sandboxCleanupsMu.Lock()
 		sandboxCleanups = append(sandboxCleanups, fn)
 		sandboxCleanupsMu.Unlock()
+	}
+	var antigravityUseHostKeychain *bool
+	if spec.Provider == "antigravity" {
+		useHostKeychain := pinned.hostKeychainActive && !pinned.fileWrapper
+		antigravityUseHostKeychain = &useHostKeychain
 	}
 	runSandboxCleanups := func() {
 		sandboxCleanupsMu.Lock()
@@ -1208,34 +1215,35 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		dshProfileLeaseRelease = lease.Close
 	}
 	backend, err := newBackend(spec.Provider, native.Profile{
-		AntigravityCredential:  pinned.credFingerprint,
-		AntigravityFileWrapper: pinned.fileWrapper,
-		RuntimeVersion:         spec.CodexVersion,
-		Program:                spec.ExecutablePath,
-		ManagedMCPExtension:    e.PiMCPExtension,
-		TeamHubCLIBin:          spec.TeamHubCLIBin,
-		IsLocalPiProxy:         spec.IsLocalPiProxy,
-		WindowsGitBashPath:     e.activeWindowsGitBashPath(),
-		Env:                    environment,
-		RetainProcessTemp:      retainProcessTemp,
-		DSHProfileLeaseRelease: dshProfileLeaseRelease,
-		TempBase:               e.TempBase,
-		ContextKey:             spec.ScopeID,
-		ExecutionRunRef:        spec.ExecutionRunRef,
-		AgentID:                spec.AgentID,
-		Logger:                 logger,
-		TaskID:                 spec.TaskID,
-		RuntimeID:              spec.RegistrationID,
-		ComputerVersion:        spec.DaemonVersion,
-		CodexConfigArgs:        codexConfigArgs,
-		CodexConfigDigest:      codexConfigDigest,
-		CodexModelProvider:     codexModelProvider,
-		PiConfigDigest:         piConfigDigest,
-		ResidentSkillDigest:    residentSkillDigest,
-		LocalEngine:            spec.LocalEngine,
-		SandboxPolicy:          sandboxPolicy,
-		SandboxApplyOptions:    sandboxOpts,
-		OnSandboxCleanup:       registerSandboxCleanup,
+		AntigravityCredential:      pinned.credFingerprint,
+		AntigravityFileWrapper:     pinned.fileWrapper,
+		AntigravityUseHostKeychain: antigravityUseHostKeychain,
+		RuntimeVersion:             spec.CodexVersion,
+		Program:                    spec.ExecutablePath,
+		ManagedMCPExtension:        e.PiMCPExtension,
+		TeamHubCLIBin:              spec.TeamHubCLIBin,
+		IsLocalPiProxy:             spec.IsLocalPiProxy,
+		WindowsGitBashPath:         e.activeWindowsGitBashPath(),
+		Env:                        environment,
+		RetainProcessTemp:          retainProcessTemp,
+		DSHProfileLeaseRelease:     dshProfileLeaseRelease,
+		TempBase:                   e.TempBase,
+		ContextKey:                 spec.ScopeID,
+		ExecutionRunRef:            spec.ExecutionRunRef,
+		AgentID:                    spec.AgentID,
+		Logger:                     logger,
+		TaskID:                     spec.TaskID,
+		RuntimeID:                  spec.RegistrationID,
+		ComputerVersion:            spec.DaemonVersion,
+		CodexConfigArgs:            codexConfigArgs,
+		CodexConfigDigest:          codexConfigDigest,
+		CodexModelProvider:         codexModelProvider,
+		PiConfigDigest:             piConfigDigest,
+		ResidentSkillDigest:        residentSkillDigest,
+		LocalEngine:                spec.LocalEngine,
+		SandboxPolicy:              sandboxPolicy,
+		SandboxApplyOptions:        sandboxOpts,
+		OnSandboxCleanup:           registerSandboxCleanup,
 	})
 	if err != nil {
 		runSandboxCleanups()
@@ -1392,7 +1400,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			runSpec.AntigravityKeyExpected = spec.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey
 			runSpec.AntigravityQuotaBlocked = func(apiKey bool) bool {
 				login := pinned.connectionLogin(spec, apiKey)
-				if scope, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, login, pinned.credFingerprint, pinned.accountKeyHash); cooling {
+				if scope, active, cooling := e.checkLoginQuota(executionCtx, login, pinned); cooling {
 					blocked := quotaCooldownBlockedResult(e, login, scope, active)
 					blockedByLogin = &blocked
 				}

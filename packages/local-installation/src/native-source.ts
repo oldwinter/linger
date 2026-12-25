@@ -69,6 +69,7 @@ import {
   type RegionResolutionInfo,
 } from "./region.js";
 import { prepareNativeDatabase } from "./native-database.js";
+import { diskFullOutcome, isDiskFullError } from "./postgres-space.js";
 import {
   inspectNativeListeners,
   inspectNativeProcess,
@@ -3277,6 +3278,11 @@ async function runNativeSource(
   } catch (error) {
     const interrupted =
       options.signal.aborted || Boolean(options.runtimeSignal?.aborted);
+    if (!interrupted && isDiskFullError(error)) {
+      const outcome = diskFullOutcome();
+      emit({ kind: "stage", stage, state: "failed", message: outcome.message });
+      return outcome;
+    }
     const versionFailure = runtimeVersionFailure(error);
     const timeoutInfo = extractCommandTimeoutInfo(error);
     // An abort nobody asked for has no cause of its own to show; name the

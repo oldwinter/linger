@@ -227,7 +227,7 @@ func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, s
 	items := make([]httpapi.RoomAgentContextTelemetry, 0, len(baseRows))
 	for _, row := range baseRows {
 		latestUsageRunID := latestUsageRunIDByContext[row.ContextKey]
-		items = append(items, agentruntimestate.BuildRoomAgentContextTelemetry(agentruntimestate.RoomAgentContextTelemetryInput{
+		entry := agentruntimestate.BuildRoomAgentContextTelemetry(agentruntimestate.RoomAgentContextTelemetryInput{
 			AgentActorID:              row.AgentActorID,
 			AgentDisplayName:          row.AgentDisplayName,
 			RuntimeType:               row.RuntimeType,
@@ -242,7 +242,9 @@ func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, s
 			Runs:                      runsByContext[row.ContextKey],
 			LatestUsageUpdatedPayload: latestUsageUpdatedByRunID[latestUsageRunID],
 			UsageUpdatedByRunID:       latestUsageUpdatedByRunID,
-		}))
+		})
+		entry.CanManageCompaction = &row.CanManageCompaction
+		items = append(items, entry)
 	}
 
 	return httpapi.RoomContextTelemetryList{

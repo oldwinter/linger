@@ -116,6 +116,7 @@ describe("prepareNativeDatabase start", () => {
     await prepareNativeDatabase(options);
     expect(vi.mocked(startNativeProcess).mock.calls[0]![0]).toMatchObject({
       name: "postgres",
+      args: expect.arrayContaining(["restart_after_crash=off"]),
       restartOnExit: SERVICE_RESTART_POLICY,
       restartOnConfigurationChange: true,
     });

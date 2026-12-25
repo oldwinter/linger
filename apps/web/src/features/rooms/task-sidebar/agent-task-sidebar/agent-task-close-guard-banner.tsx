@@ -145,6 +145,7 @@ export function AgentTaskCloseGuardBanner({
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           <button
             className="inline-flex h-7 items-center rounded-md border border-(--app-status-warning-border) bg-app-surface px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            data-voice-risk="never"
             disabled={isSubmitting}
             onClick={() => setForceFormOpen(true)}
             ref={forceTriggerRef}
@@ -154,6 +155,7 @@ export function AgentTaskCloseGuardBanner({
           </button>
           <button
             className="inline-flex h-7 items-center rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            data-voice-close=""
             disabled={isSubmitting}
             onClick={onDismiss}
             type="button"
@@ -192,6 +194,7 @@ export function AgentTaskCloseGuardBanner({
             </button>
             <button
               className="inline-flex h-7 items-center rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              data-voice-close=""
               disabled={isSubmitting}
               onClick={collapseForceForm}
               onKeyDown={handleForceFormKeyDown}

@@ -28,6 +28,7 @@ import type {
   TeamHubTenantAgentUpdateInput,
 } from "@/features/teamhub/teamhub-types";
 
+import { reasoningEffortShortLabel } from "../members/use-agent-model-selection";
 import { DirectAgentModelSwitch } from "./direct-agent-model-switch";
 import {
   clearAllModelRecoveryTurnState,
@@ -54,9 +55,22 @@ describe("Direct Agent runtime settings", () => {
     clearAllModelRecoveryTurnState();
   });
 
-  it("hides the entry from another Agent sponsor", () => {
+  it("renders a read-only summary pill without interactive buttons for another Agent sponsor (S9)", async () => {
     renderSwitch({ currentActorId: "someone-else" });
     expect(screen.queryByRole("button")).toBeNull();
+    const readonlyPill = await screen.findByTestId("agent-model-readonly-pill");
+    expect(readonlyPill).toHaveAttribute("role", "group");
+    expect(readonlyPill).toHaveAttribute("data-readonly", "true");
+    expect(
+      readonlyPill.querySelector('svg[data-runtime-logo="codex"]'),
+    ).not.toBeNull();
+    await waitFor(() => expect(readonlyPill).toHaveTextContent("5.4 Sol"));
+    expect(
+      within(readonlyPill).getByTestId("model-switch-effort-text"),
+    ).toHaveTextContent("Medium");
+    expect(
+      readonlyPill.querySelector(".agent-model-switch-trigger-chevron"),
+    ).toBeNull();
   });
   it("keeps pinning and reselecting the current model local until another choice is confirmed", async () => {
     const updateTenantAgent = vi.fn(() => ({
@@ -140,19 +154,28 @@ describe("Direct Agent runtime settings", () => {
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
-  it("keeps the composer pill clean and moves thinking depth into the tooltip and aria-label", async () => {
+  it("renders the unified Orca compound pill with official runtime icon, model, and effort trigger (S1/S2)", async () => {
     renderSwitch({});
     const trigger = await screen.findByRole("button", {
       name: "5.4 Sol · Thinking: Medium",
     });
+    const capsule = await screen.findByTestId("agent-model-switch-capsule");
     const label = within(trigger).getByText("5.4 Sol");
     expect(label).toHaveClass("agent-model-switch-trigger-label");
+    expect(
+      trigger.querySelector('svg[data-runtime-logo="codex"]'),
+    ).not.toBeNull();
     expect(trigger).toHaveTextContent("5.4 Sol");
     expect(trigger).not.toHaveTextContent("Medium");
     expect(trigger).toHaveAttribute("title", "5.4 Sol · Thinking: Medium");
+    // Chevron moves onto the right effort segment inside the unified compound capsule.
     expect(
       trigger.querySelector(".agent-model-switch-trigger-chevron"),
-    ).not.toBeNull();
+    ).toBeNull();
+    const effortTrigger = within(capsule).getByTestId(
+      "thinking-effort-trigger",
+    );
+    expect(effortTrigger).toHaveTextContent("Medium");
     // Hovering and focusing silently preloads without rendering inline loading text.
     fireEvent.pointerEnter(trigger);
     fireEvent.focus(trigger);
@@ -592,7 +615,10 @@ describe("Direct Agent runtime settings", () => {
     expect(within(trigger).getByText("Inkling 2 Mini")).toHaveClass(
       "agent-model-switch-trigger-label",
     );
-    expect(trigger).not.toHaveTextContent("Medium");
+    expect(trigger.querySelector('svg[data-runtime-logo="pi"]')).not.toBeNull();
+    expect(
+      within(trigger).getByTestId("model-switch-effort-text"),
+    ).toHaveTextContent("Medium");
     expect(trigger).toHaveAttribute(
       "title",
       "Inkling 2 Mini · High-fidelity compact · GSQ-RCO-IQ3_S · PolyStrata · 128K · Thinking: Medium",
@@ -1043,7 +1069,9 @@ describe("Direct Agent runtime settings", () => {
       name: "Inkling 2 Mini · PolyStrata · Thinking: Medium",
     });
     expect(trigger).toHaveTextContent("Inkling 2 Mini · PolyStrata");
-    expect(trigger).not.toHaveTextContent("Medium");
+    expect(
+      within(trigger).getByTestId("model-switch-effort-text"),
+    ).toHaveTextContent("Medium");
     expect(trigger).toHaveAttribute(
       "title",
       "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Thinking: Medium",
@@ -1227,7 +1255,9 @@ describe("Direct Agent runtime settings", () => {
       name: "Qwen4 35B · Thinking: Medium",
     });
     expect(byokTrigger).toHaveTextContent("Qwen4 35B");
-    expect(byokTrigger).not.toHaveTextContent("Medium");
+    expect(
+      within(byokTrigger).getByTestId("model-switch-effort-text"),
+    ).toHaveTextContent("Medium");
     expect(byokTrigger).not.toHaveTextContent("Ornith 1.5 9B");
     expect(byokTrigger).toHaveAttribute(
       "title",
@@ -1398,6 +1428,134 @@ describe("Direct Agent runtime settings", () => {
       });
     });
     await waitFor(() => expect(isModelSwitchInFlight(scopeKey)).toBe(false));
+  });
+
+  it("retains saved effort visibly when the computer is offline (S3) and omits effort on non-reasoning models (S4)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "computer-1",
+          display_name: "Offline Mac",
+          status: "offline",
+          runtimes: [
+            {
+              type: "antigravity",
+              status: "unavailable",
+              models: [],
+            },
+          ],
+          workspace_grants: [
+            {
+              grant_id: "grant-1",
+              label: "Workspace",
+              mode: "workspace-write",
+            },
+          ],
+        },
+      ],
+    }));
+
+    const offlineAgent: TeamHubTenantAgent = {
+      ...localAgent(),
+      runtime: {
+        model: "gemini-neon",
+        placement: {
+          type: "local",
+          computer_id: "computer-1",
+          workspace_grant_id: "grant-1",
+          runtime_type: "antigravity",
+        },
+        reasoning_effort: "xhigh",
+      },
+    };
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false } },
+            })
+          }
+        >
+          <DirectAgentModelSwitch
+            client={runtime.client}
+            currentActorId="actor-jenny"
+            registration={offlineAgent}
+            tenantId="tenant-northstar"
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const offlineTrigger = await screen.findByRole("button", {
+      name: /Thinking: Extra/i,
+    });
+    expect(
+      offlineTrigger.querySelector('svg[data-runtime-logo="antigravity"]'),
+    ).not.toBeNull();
+    expect(
+      within(offlineTrigger).getByTestId("model-switch-effort-text"),
+    ).toHaveTextContent("XHigh");
+    expect(screen.queryByTestId("thinking-effort-trigger")).toBeNull();
+    expect(
+      offlineTrigger.querySelector(".agent-model-switch-trigger-chevron"),
+    ).not.toBeNull();
+
+    // S4: non-reasoning model without saved reasoning_effort never fabricates fake effort.
+    const nonReasoningAgent: TeamHubTenantAgent = {
+      ...offlineAgent,
+      runtime: {
+        ...offlineAgent.runtime,
+        model: "claude-haiku-4-5",
+        placement: {
+          type: "local",
+          computer_id: "computer-1",
+          workspace_grant_id: "grant-1",
+          runtime_type: "claude",
+        },
+        reasoning_effort: undefined,
+      },
+    };
+    rerender(
+      <MemoryRouter>
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false } },
+            })
+          }
+        >
+          <DirectAgentModelSwitch
+            client={runtime.client}
+            currentActorId="actor-jenny"
+            registration={nonReasoningAgent}
+            tenantId="tenant-northstar"
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const plainTrigger = await screen.findByRole("button");
+    expect(
+      plainTrigger.querySelector('svg[data-runtime-logo="claude"]'),
+    ).not.toBeNull();
+    expect(screen.queryByTestId("model-switch-effort-text")).toBeNull();
+    expect(screen.queryByTestId("thinking-effort-trigger")).toBeNull();
+  });
+
+  it("formats custom and non-BMP Emoji effort tokens safely without splitting UTF-16 surrogates", () => {
+    expect(reasoningEffortShortLabel("xhigh")).toBe("XHigh");
+    expect(reasoningEffortShortLabel("default")).toBe("Default");
+    expect(reasoningEffortShortLabel("deep_think-v2")).toBe("Deep Think V2");
+
+    const emojiToken = "🔥".repeat(25);
+    const truncated = reasoningEffortShortLabel(emojiToken);
+    expect(Array.from(truncated)).toHaveLength(21); // 20 code points + ellipsis
+    expect(truncated.endsWith("…")).toBe(true);
+    // Ensure zero unpaired UTF-16 surrogates.
+    expect(/[\uD800-\uDFFF]/u.test(truncated)).toBe(false);
   });
 });
 

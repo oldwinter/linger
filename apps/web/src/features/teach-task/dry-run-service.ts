@@ -4,6 +4,7 @@
 // verification before recording pass counts.
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { Translate } from "@/i18n/language";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import {
   containsSecretPattern,
@@ -128,8 +129,8 @@ export async function executeSafeSampleDryRun(input: {
         sampleInput: safeSample,
         mode: "assistant_live",
         status: "passed",
-        summary: safeReply.split("\n")[0]!.slice(0, 220),
-        assistantReply: safeReply.slice(0, 2_000),
+        summary: sliceUnicodeCodePoints(safeReply.split("\n")[0]!, 220),
+        assistantReply: sliceUnicodeCodePoints(safeReply, 2_000),
         checkedSteps: preflight.checkedSteps,
         maskedInputsProtected: preflight.maskedInputsProtected,
         guardedRedlines: preflight.guardedRedlines,

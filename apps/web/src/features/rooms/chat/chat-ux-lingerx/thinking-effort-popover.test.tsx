@@ -19,6 +19,7 @@ import type {
   TeamHubTenantAgentUpdateInput,
 } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import chatUxZh from "@/i18n/locales/lingerx/chat-ux-lingerx.zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TestRouteHandler } from "@/test/teamhub-test-server";
@@ -916,5 +917,73 @@ describe("ThinkingEffortPopover", () => {
 
     expect(layoutEscapeResults).toEqual([false]);
     expect(screen.queryByTestId("thinking-effort-popover")).toBeNull();
+  });
+
+  it("renders capsule-segment inside the unified Orca pill with exact data-voice-risk markers", async () => {
+    renderSwitcher({
+      allowedEfforts: ["default", "medium", "high", "xhigh"],
+      defaultEffort: "default",
+      registration: createAgent({ reasoning_effort: "xhigh" }),
+    });
+
+    const capsule = await screen.findByTestId("agent-model-switch-capsule");
+    const modelTrigger = within(capsule).getByRole("button", {
+      name: /Qwen3 14B/i,
+    });
+    const effortTrigger = within(capsule).getByTestId(
+      "thinking-effort-trigger",
+    );
+
+    // Capsule segment shows short "XHigh" label and omits data-voice-risk on triggers.
+    expect(effortTrigger).toHaveTextContent("XHigh");
+    expect(effortTrigger).not.toHaveAttribute("data-voice-risk");
+    expect(modelTrigger).not.toHaveAttribute("data-voice-risk");
+
+    fireEvent.click(effortTrigger);
+    const popover = await screen.findByTestId("thinking-effort-popover");
+    const items = within(popover).getAllByRole("menuitemradio");
+    expect(items).toHaveLength(4);
+    for (const item of items) {
+      expect(item).toHaveAttribute("data-voice-risk", "never");
+    }
+
+    const openSettings = within(popover).getByTestId(
+      "thinking-effort-open-settings",
+    );
+    expect(openSettings).not.toHaveAttribute("data-voice-risk");
+  });
+
+  it("localizes 'default' and 'xhigh' effort tokens cleanly in EN and zh-CN", async () => {
+    const enView = renderSwitcher({
+      allowedEfforts: ["default", "xhigh"],
+      defaultEffort: "default",
+      registration: createAgent({ reasoning_effort: "default" }),
+    });
+    const enTrigger = await screen.findByTestId("thinking-effort-trigger");
+    expect(enTrigger).toHaveTextContent("Default");
+    fireEvent.click(enTrigger);
+    const enPopover = await screen.findByTestId("thinking-effort-popover");
+    expect(
+      within(enPopover).getByRole("menuitemradio", { name: "XHigh" }),
+    ).toBeVisible();
+    enView.unmount();
+
+    await setLanguage("zh-CN");
+    renderSwitcher({
+      allowedEfforts: ["default", "xhigh"],
+      defaultEffort: "default",
+      registration: createAgent({ reasoning_effort: "default" }),
+    });
+    const zhTrigger = await screen.findByTestId("thinking-effort-trigger");
+    expect(zhTrigger).toHaveTextContent(
+      chatUxZh.chatUxLingerx.effortShortDefault,
+    );
+    fireEvent.click(zhTrigger);
+    const zhPopover = await screen.findByTestId("thinking-effort-popover");
+    expect(
+      within(zhPopover).getByRole("menuitemradio", {
+        name: chatUxZh.chatUxLingerx.effortShortExtraHigh,
+      }),
+    ).toBeVisible();
   });
 });

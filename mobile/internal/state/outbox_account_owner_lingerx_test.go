@@ -19,6 +19,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 type outboxOwnerRequest struct {
@@ -510,5 +511,114 @@ func TestRelayRefreshAccessDeniedExpiresWithoutDroppingError(t *testing.T) {
 				t.Fatal("transient error was cleared")
 			}
 		})
+	}
+}
+
+// A fresh pairing can reuse the same computer, tenant and room. Neither a
+// sparse native Relay edit nor a late welcome proves who owns the old queue.
+func TestRelayRePairPreservesOnlyOriginalOwnersMessages(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	t.Setenv("HOME", dir)
+	prefs, secrets := config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		host = "same-computer"
+		team = "same-team"
+		room = "same-room"
+	)
+	pair := func(incarnation int64) (*AppStore, func() []outboxOwnerRequest) {
+		t.Helper()
+		cfg := config.NewStore(prefs, secrets)
+		phone, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := config.HostProfile{
+			ID: host, Mode: config.HostModeRelay, HostPublicKey: relaytransport.EncodeKey(hostKey.Public),
+			RelayURL: "wss://relay.invalid", AddedAt: time.Unix(incarnation, 0).UTC(),
+		}
+		if err := cfg.SavePairing(h, func() error { return cfg.SaveNoisePrivateKey(host, phone.Private) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.SetActiveHost(host); err != nil {
+			t.Fatal(err)
+		}
+		s := NewAppStore(Options{ConfigStore: cfg, DataDir: dir})
+		t.Cleanup(s.Close)
+		client, calls := outboxOwnerClient(t, fmt.Sprintf("pair-%d", incarnation))
+		s.client, s.phase, s.identityHostID = client, PhaseConnected, host
+		s.profileAddedAt, s.workspaceKey = h.AddedAt, config.BindCredentials("", phone.Private)
+		return s, calls
+	}
+	verify := func(s *AppStore, account string) {
+		t.Helper()
+		me := &api.CurrentIdentity{Account: api.Account{ID: account}}
+		if err := s.bindWorkspace(ctx, s.client, s.connGen, 1, me, team); err != nil || s.Cache() == nil {
+			t.Fatalf("bind verified workspace: %v", err)
+		}
+	}
+	first, sent := pair(1)
+	verify(first, "alice")
+	history := api.Message{ID: "old", RoomID: room, TenantID: team, RawMessage: "original history"}
+	if err := first.Cache().UpsertMessages(ctx, []api.Message{history}); err != nil {
+		t.Fatal(err)
+	}
+	first.SetOnline(false)
+	if _, err := first.SendMessage(ctx, room, "queued offline", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	before, err := first.Cache().ListOutbox(ctx)
+	if err != nil || len(before) != 1 || before[0].IdempotencyKey == "" || len(sent()) != 0 {
+		t.Fatalf("expected one unsent message: %v", err)
+	}
+	first.Disconnect()
+
+	second, other := pair(2)
+	route := "wss://replacement.invalid"
+	if err := second.UpdateSavedHostRelay(host, config.HostRelayUpdate{RelayURL: &route}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.bindWorkspace(ctx, second.client, second.connGen, 0, nil, team); err == nil || second.Cache() != nil {
+		t.Fatal("unverified pairing reopened a workspace")
+	}
+	if n, err := second.DrainMessageOutbox(ctx); err != nil || n != 0 || len(other()) != 0 {
+		t.Fatalf("unverified replay: sent=%d err=%v", n, err)
+	}
+	verify(second, "bob")
+	second.mergeRelayWelcome(host, second.connGen, time.Unix(1, 0), relaytransport.WelcomePayload{PhoneID: "retired", Relay: "wss://old.invalid"})
+	current, ok := second.cfg.ActiveHost()
+	if !ok || current.AccountID != "bob" || current.PhoneID != "" || current.ManualRelayURL != route {
+		t.Fatal("late welcome changed the replacement pairing")
+	}
+	if messages, err := second.Cache().ListMessages(ctx, room, 10); err != nil || len(messages) != 0 {
+		t.Fatalf("other account saw history: count=%d err=%v", len(messages), err)
+	}
+	if rows, err := second.Cache().ListOutbox(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("other account saw queued messages: count=%d err=%v", len(rows), err)
+	}
+	if n, err := second.DrainMessageOutbox(ctx); err != nil || n != 0 || len(other()) != 0 {
+		t.Fatalf("other account replay: sent=%d err=%v", n, err)
+	}
+	second.Disconnect()
+
+	restored, owner := pair(3)
+	verify(restored, "alice")
+	if messages, err := restored.Cache().ListMessages(ctx, room, 10); err != nil || len(messages) != 1 || messages[0].RawMessage != history.RawMessage {
+		t.Fatalf("original history was not restored: %v", err)
+	}
+	if rows, err := restored.Cache().ListOutbox(ctx); err != nil || !slices.Equal(rows, before) {
+		t.Fatalf("original queue was changed: %v", err)
+	}
+	for _, want := range []int{1, 0} {
+		if n, err := restored.DrainMessageOutbox(ctx); err != nil || n != want {
+			t.Fatalf("owner replay: sent=%d want=%d err=%v", n, want, err)
+		}
+	}
+	want := outboxOwnerRequest{http.MethodPost, "/v0/rooms/" + room + "/messages", before[0].IdempotencyKey, "queued offline"}
+	if !slices.Equal(owner(), []outboxOwnerRequest{want}) {
+		t.Fatal("expected exactly one delivery with the original message and key")
 	}
 }

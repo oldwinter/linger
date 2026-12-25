@@ -121,6 +121,7 @@ type fakeLocalComputerManagement struct {
 	mu        sync.Mutex
 	responses []roomagent.LocalBrowserConnectionStatus
 	calls     []roomagent.LocalBrowserConnectionCommand
+	skipErr   error
 }
 
 func (f *fakeLocalComputerManagement) RemoveLocalComputer(context.Context, string, string, string) error {
@@ -139,6 +140,9 @@ func (f *fakeLocalComputerManagement) ConnectLocalBrowser(_ context.Context, com
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, command)
+	if command.Action == roomagent.LocalBrowserConnectionSkip && f.skipErr != nil {
+		return roomagent.LocalBrowserConnectionStatus{}, f.skipErr
+	}
 	if len(f.responses) == 0 {
 		return roomagent.LocalBrowserConnectionStatus{}, nil
 	}
@@ -366,4 +370,76 @@ func TestSkipLocalBrowserConnectionReconcilesConcurrentConnect(t *testing.T) {
 			t.Fatalf("expected 0 connected settle calls on isolated skip, got %d", settleCalls)
 		}
 	})
+}
+
+func TestDeleteLocalComputerBrowserConnectionMode(t *testing.T) {
+	disconnected := roomagent.LocalBrowserConnectionStatus{Mode: "isolated", State: "not_connected"}
+	isolated := roomagent.LocalBrowserConnectionStatus{Mode: "isolated", State: "isolated"}
+	connected := roomagent.LocalBrowserConnectionStatus{Mode: "user_chrome", State: "connected", Extension: "linger"}
+	for _, tc := range []struct {
+		name, query string
+		replies     []roomagent.LocalBrowserConnectionStatus
+		want        string
+	}{
+		{"ordinary disconnect", "", []roomagent.LocalBrowserConnectionStatus{disconnected}, "not_connected"},
+		{"empty mode", "?mode=", []roomagent.LocalBrowserConnectionStatus{disconnected}, "not_connected"},
+		{"disconnect then skip", "?mode=isolated", []roomagent.LocalBrowserConnectionStatus{disconnected, isolated}, "isolated"},
+		{"already isolated", "?mode=isolated", []roomagent.LocalBrowserConnectionStatus{isolated, isolated}, "isolated"},
+		{"concurrent reconnect wins", "?mode=isolated", []roomagent.LocalBrowserConnectionStatus{disconnected, connected}, "connected"},
+		{"older computer", "?mode=isolated", []roomagent.LocalBrowserConnectionStatus{disconnected, disconnected}, "not_connected"},
+		{"skip fails after disconnect", "?mode=isolated", []roomagent.LocalBrowserConnectionStatus{disconnected, {}}, "error"},
+		{"invalid mode", "?mode=other", nil, ""},
+		{"ambiguous mode", "?mode=isolated&mode=other", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			watchCtx, cancelWatch := context.WithCancel(t.Context())
+			defer cancelWatch()
+			fake := &fakeLocalComputerManagement{responses: tc.replies}
+			if tc.want == "error" {
+				fake.skipErr = roomagent.ErrLocalBrowserConnectionFailed
+			}
+			settled := 0
+			a := &App{logger: slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), localComputers: fake,
+				browserPairingWatchCancel: map[string]browserPairingWatchEntry{browserPairingWatchKey("tenant", "owner", "mac"): {id: 1, cancel: cancelWatch}},
+				settleBrowserConnections:  func(context.Context, string, string, string) error { settled++; return nil },
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodDelete, "/v0/tenants/tenant/local-computers/mac/browser-connection"+tc.query, nil)
+			c.Params = gin.Params{{Key: "tenantId", Value: "tenant"}, {Key: "computerId", Value: "mac"}}
+			c.Set("request_id", "test")
+			c.Set(principalKey, testPrincipal("account", "tenant", "owner", "session", time.Now().Add(time.Hour)))
+			a.deleteLocalComputerBrowserConnection(c)
+			if len(fake.calls) != len(tc.replies) {
+				t.Fatalf("unexpected calls: %+v", fake.calls)
+			}
+			if tc.want == "" {
+				if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"INVALID_REQUEST"`) || watchCtx.Err() != nil {
+					t.Fatalf("invalid mode: %d %s", rec.Code, rec.Body.String())
+				}
+				return
+			}
+			for i, call := range fake.calls {
+				want := roomagent.LocalBrowserConnectionDisconnect
+				if i == 1 {
+					want = roomagent.LocalBrowserConnectionSkip
+				}
+				if call.Action != want || call.ComputerID != "mac" || call.TenantID != "tenant" || call.OwnerActorID != "owner" {
+					t.Fatalf("unexpected call: %+v", call)
+				}
+			}
+			if tc.want == "error" {
+				if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"code":"BROWSER_CONNECTION_FAILED"`) || watchCtx.Err() == nil || settled != 0 {
+					t.Fatalf("failed switch: %d %s", rec.Code, rec.Body.String())
+				}
+				return
+			}
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"state":"`+tc.want+`"`) || rec.Header().Get("Cache-Control") != "no-store" || watchCtx.Err() == nil {
+				t.Fatalf("unexpected result: %d %s", rec.Code, rec.Body.String())
+			}
+			if (tc.want == "connected" && settled != 1) || (tc.want != "connected" && settled != 0) {
+				t.Fatalf("unexpected connected settlements: %d", settled)
+			}
+		})
+	}
 }

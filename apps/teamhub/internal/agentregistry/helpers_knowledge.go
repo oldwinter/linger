@@ -98,7 +98,7 @@ func (s *Service) CreateHelperKnowledgeSource(
 	}
 
 	provenance := strings.TrimSpace(optionalString(request.ProvenanceLabel))
-	if !utf8.ValidString(provenance) || utf8.RuneCountInString(provenance) > maxKnowledgeLabelRunes {
+	if strings.EqualFold(provenance, backgroundCardLabel) || !utf8.ValidString(provenance) || utf8.RuneCountInString(provenance) > maxKnowledgeLabelRunes {
 		return idempotency.Result{}, ErrHelperInvalidInput
 	}
 	title := strings.TrimSpace(optionalString(request.Title))

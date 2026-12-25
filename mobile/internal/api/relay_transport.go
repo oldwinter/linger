@@ -35,6 +35,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		LANEndpoints:          lanNoise,
 		TailscaleEndpoints:    tsNoise,
 		RelayEndpoints:        allRelays,
+		ManualRelayURL:        cfg.RelayURL,
 		RelaySPKIPins:         cfg.RelaySPKIPins,
 		RelayStaticPublicKeys: cfg.RelayStaticPublicKeys,
 		PreferredRoute:        cfg.PreferredRoute,
@@ -259,7 +260,7 @@ func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
 		if diag.RTTMs <= 0 && lastRTT > 0 {
 			diag.RTTMs = lastRTT.Milliseconds()
 		}
-		if diag.ActiveTier == "" {
+		if diag.ActiveTier == "" && ep != "" {
 			diag.ActiveTier = relaytransport.RouteRelay
 		}
 		if diag.ActiveEndpoint == "" && ep != "" {
@@ -395,6 +396,27 @@ func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteD
 		onRouteEvent(ev)
 	}
 	return true, c.RouteDiagnostics(), nil
+}
+
+// SetRelayRoutes updates the active transport after the user edits a Relay.
+func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
+	c.mu.Lock()
+	tr := c.relayTransport
+	c.relayURL = ""
+	if len(urls) > 0 {
+		c.relayURL = urls[0]
+	}
+	c.mu.Unlock()
+	if tr == nil || !tr.SetRelayRoutes(manual, urls) {
+		return false
+	}
+	c.mu.Lock()
+	if _, ep := tr.ActiveRoute(); ep == "" && c.useRelayTransportLocked() {
+		c.activeEndpoint = ""
+		c.lastRTT = 0
+	}
+	c.mu.Unlock()
+	return true
 }
 
 // SetPreferredRoute updates the 3-tier route preference ("auto", "lan",

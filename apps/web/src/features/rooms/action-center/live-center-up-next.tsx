@@ -599,6 +599,7 @@ function LiveCenterUpNextSectionConnected({
                   <div className="flex items-center gap-1.5">
                     <button
                       className={LIVE_CENTER_SUGGESTION_START_BTN}
+                      data-voice-risk="never"
                       disabled={isBusy}
                       onClick={() => handlePromote(entry)}
                       type="button"
@@ -609,7 +610,7 @@ function LiveCenterUpNextSectionConnected({
                     <button
                       aria-label={`${t(tm.upNextDismiss)} ${entry.title}`}
                       className={LIVE_CENTER_SUGGESTION_MUTED_BTN}
-                      data-voice-close="true"
+                      data-voice-risk="never"
                       disabled={isBusy}
                       onClick={() => handleDismiss(entry)}
                       type="button"

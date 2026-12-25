@@ -6823,6 +6823,7 @@ export class LocalServerModule implements Module {
    * opening setup.
    */
   async requestRecoveryReset(): Promise<boolean> {
+    if (this.#coldStartRecovery?.reason === "disk-full") return false;
     if (this.#resetTask) {
       return this.#resetTask;
     }

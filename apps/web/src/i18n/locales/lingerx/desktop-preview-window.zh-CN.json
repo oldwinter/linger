@@ -1,0 +1,14 @@
+{
+  "desktopPreviewWindow": {
+    "chatLink": "聊天中的链接",
+    "image": "本地图片",
+    "unavailable": "无法预览这张图片",
+    "loading": "正在加载预览…",
+    "pinned": "置顶 Room",
+    "empty": "暂无已缓存的消息",
+    "zoomIn": "放大",
+    "zoomOut": "缩小",
+    "reset": "将预览还原至 100%",
+    "zoom": "预览缩放"
+  }
+}

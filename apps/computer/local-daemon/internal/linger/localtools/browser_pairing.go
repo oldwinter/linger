@@ -1469,7 +1469,7 @@ func (m *Manager) registerLaunchTicket(chrome *browserConnection, clientName str
 		InstallationID: chrome.InstallationID,
 		ClientName:     clientName,
 		Background:     true,
-		TabGroupTitle:  "Linger",
+		TabGroupTitle:  "LingerX Assistant",
 		TabGroupColor:  "purple",
 		ExpiresAt:      time.Now().UTC().Add(browserTicketTTL),
 		Rejected:       make(chan string, 1),

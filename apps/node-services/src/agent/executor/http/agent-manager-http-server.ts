@@ -875,6 +875,58 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
       methodNotAllowed(context, allow),
   };
   AgentManagementRoutes.registerAgentManagementRoutes(app, handlers);
+  const compactPath = "/v1/agents/:agentId/context-compact";
+  app.post(compactPath, async (context: Context) => {
+    const agentId = pathId(context, "agentId");
+    const body = await readJsonBody(context);
+    if (
+      !isRecord(body) ||
+      !isNonEmptyString(body.room_id) ||
+      !isNonEmptyString(body.runtime_type) ||
+      Object.keys(body).some(
+        (k) =>
+          ![
+            "room_id",
+            "runtime_type",
+            "threshold_percent",
+            "context_window",
+          ].includes(k),
+      )
+    )
+      throw new RequestError(
+        400,
+        "invalid_compaction",
+        "A Room and Runtime are required",
+      );
+    const percent = body.threshold_percent;
+    const window = body.context_window;
+    let threshold;
+    if (percent !== undefined || window !== undefined) {
+      if (
+        typeof percent !== "number" ||
+        ![0, 60, 75, 85].includes(percent) ||
+        typeof window !== "number" ||
+        !Number.isSafeInteger(window) ||
+        window < 1 ||
+        body.runtime_type === "pi"
+      )
+        throw new RequestError(
+          400,
+          "invalid_compaction",
+          "Invalid compaction threshold",
+        );
+      threshold = { percent, window };
+    }
+    if (!["codex", "claude", "pi", "antigravity"].includes(body.runtime_type))
+      return writeJson(context, 200, { status: "unsupported" });
+    const status = await api.requestCompaction?.(
+      { kind: "meta", agentId, roomId: body.room_id },
+      body.runtime_type,
+      threshold,
+    );
+    return writeJson(context, 200, { status: status ?? "unavailable" });
+  });
+  app.all(compactPath, (context) => methodNotAllowed(context, "POST"));
   const memoryTidyPath = "/v1/agents/:agentId/memory:tidy";
   app.post(memoryTidyPath, async (context: Context) => {
     const agentId = pathId(context, "agentId");

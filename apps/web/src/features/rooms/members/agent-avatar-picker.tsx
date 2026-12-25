@@ -136,7 +136,7 @@ export function AgentAvatarEditor({
         >
           <div
             aria-label={t(agentInfoMessages.avatars)}
-            className="grid grid-cols-9 gap-2 px-5 py-4"
+            className="grid grid-cols-5 gap-2 px-5 py-4 sm:grid-cols-9"
             role="radiogroup"
           >
             {AGENT_FIGURE_NAMES.map((figure, index) => {

@@ -629,6 +629,7 @@ export function UnifiedGatewayPage() {
           {isRunning ? (
             <Button
               data-testid="unified-gateway-stop-btn"
+              data-voice-risk="never"
               disabled={!status.daemonReachable || isBusyToggle}
               loading={stopMutation.isPending}
               onClick={() => stopMutation.mutate()}
@@ -703,7 +704,7 @@ export function UnifiedGatewayPage() {
             >
               <Button
                 data-testid="unified-gateway-enter-mode-btn"
-                data-voice-risk="confirm"
+                data-voice-risk="never"
                 disabled={!status.daemonReachable || enteringGatewayMode}
                 loading={enteringGatewayMode}
                 onClick={() => void handleEnterGatewayMode(false)}
@@ -914,6 +915,7 @@ export function UnifiedGatewayPage() {
                 checked={status.lanEnabled}
                 className="agent-connector-switch"
                 data-testid="unified-gateway-lan-toggle"
+                data-voice-risk="never"
                 disabled={!status.daemonReachable || configMutation.isPending}
                 onChange={(event) => {
                   const nextLan = event.target.checked;
@@ -1115,7 +1117,7 @@ export function UnifiedGatewayPage() {
                           revealedSecret ? m.apiKeyHideAria : m.apiKeyShowAria,
                         )}
                         data-testid="unified-gateway-api-key-reveal"
-                        data-voice-close=""
+                        data-voice-risk="never"
                         disabled={
                           !status.hasApiKey ||
                           (revealedSecret === null && loadingSecret)
@@ -1132,6 +1134,7 @@ export function UnifiedGatewayPage() {
                       <Button
                         aria-label={t(m.apiKeyCopyAria)}
                         data-testid="unified-gateway-api-key-copy"
+                        data-voice-risk="never"
                         disabled={!status.hasApiKey || loadingSecret}
                         onClick={() => void handleCopyApiKey()}
                         size="compactIcon"
@@ -1151,7 +1154,7 @@ export function UnifiedGatewayPage() {
                       </Button>
                       <Button
                         data-testid="unified-gateway-api-key-reset"
-                        data-voice-risk="confirm"
+                        data-voice-risk="never"
                         disabled={
                           !status.daemonReachable || rotateKeyMutation.isPending
                         }
@@ -1205,6 +1208,7 @@ export function UnifiedGatewayPage() {
                     }
                     className="agent-connector-switch"
                     data-testid="unified-gateway-allow-unauth-toggle"
+                    data-voice-risk="never"
                     disabled={
                       status.lanEnabled ||
                       !status.daemonReachable ||

@@ -19,6 +19,7 @@ import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages as common } from "@/i18n/common.messages";
 import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import { needsYouInboxQueryKey } from "../rooms/action-center/needs-you-query-key";
 import { documentDetailPath } from "../rooms/files/document-detail-routes";
@@ -237,7 +238,7 @@ function Checklist({
       <div className={actions}>
         {rows.length > 0 ? (
           <>
-            <span className="mr-auto font-medium" role="status">
+            <span className="mr-auto font-medium tabular-nums" role="status">
               {t(m.progress, { passed, total: rows.length })}
             </span>
             <Button
@@ -411,7 +412,7 @@ function sourceLabel(source: Evidence, t: Translate, preview = true) {
     kind: t(m[source.kind]),
     label:
       preview && source.kind === "comment"
-        ? `${source.label} · ${source.detail?.slice(0, 60)}`
+        ? `${source.label} · ${sliceUnicodeCodePoints(source.detail ?? "", 60)}`
         : source.label,
   });
 }

@@ -726,7 +726,7 @@ export function EnterprisePolicyTab({
               </div>
               {canWrite ? (
                 <div className="flex flex-wrap items-end gap-2">
-                  <div className="min-w-0 flex-1">
+                  <div className="w-full min-w-[12rem] flex-1 sm:w-auto">
                     <Field
                       label={t(m.policyOrgGlossaryTermLabel)}
                       onChange={(event) =>
@@ -736,7 +736,7 @@ export function EnterprisePolicyTab({
                       value={newGlossaryTerm}
                     />
                   </div>
-                  <div className="w-40">
+                  <div className="w-full sm:w-40">
                     <Select
                       aria-label={t(m.policyOrgGlossaryCategoryLabel)}
                       onValueChange={setNewGlossaryCategory}

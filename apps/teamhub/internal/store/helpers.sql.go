@@ -668,7 +668,8 @@ SELECT id,
 FROM agent_knowledge_sources
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
-ORDER BY created_at DESC, id DESC
+ORDER BY (source_kind = 'note' AND provenance_label = 'background-context-card.md') DESC,
+         created_at DESC, id DESC
 LIMIT $3::int
 `
 

@@ -25,6 +25,10 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  isLocalRuntimeType,
+  RuntimeLogo,
+} from "@/features/local-computer/runtime-logo";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { type TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -788,7 +792,13 @@ function PanelAgentRuntimeDetails({
           onClick={canEdit ? () => onEdit("computer") : undefined}
         />
         <InfoRow
-          icon={<Icon icon={CpuIcon} size={16} />}
+          icon={
+            isLocalRuntimeType(type) ? (
+              <RuntimeLogo size={16} type={type} />
+            ) : (
+              <Icon icon={CpuIcon} size={16} />
+            )
+          }
           label={t(agentRuntimeMessages.runtime)}
           value={name}
           chevron={canEdit}

@@ -386,7 +386,7 @@ describe("ConnectionBroker", () => {
     expect(fake.tabs.get(betaTabId)?.active).toBe(false);
 
     // Concurrent Agent sessions in the same window share one clean purple
-    // `Linger` tab group while keeping strict per-session tab ownership
+    // `LingerX Assistant` tab group while keeping strict per-session tab ownership
     // isolation.
     let sharedGroupId: number | undefined;
     await vi.waitFor(() => {
@@ -397,7 +397,7 @@ describe("ConnectionBroker", () => {
       sharedGroupId = alphaGroupId;
       expect(fake.groups.get(sharedGroupId!)).toEqual({
         color: "purple",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
 
@@ -843,7 +843,7 @@ describe("ConnectionBroker", () => {
     await vi.waitFor(() => {
       expect(fake.groups.get(sharedGroupId!)).toEqual({
         color: "purple",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
 
@@ -854,7 +854,7 @@ describe("ConnectionBroker", () => {
     await vi.waitFor(() => {
       expect(fake.groups.get(sharedGroupId!)).toEqual({
         color: "grey",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
     expect(fake.attachedTabs.size).toBe(0);
@@ -899,7 +899,7 @@ describe("ConnectionBroker", () => {
       expect(groupId).toBeDefined();
       expect(fake.groups.get(groupId!)).toEqual({
         color: "purple",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
       sharedGroupId = groupId!;
     });
@@ -2407,6 +2407,81 @@ describe("ConnectionBroker", () => {
     await registry.releaseAll(sessionB);
   });
 
+  it("retries a failed group lookup before choosing a window", async () => {
+    const fake = createFakeChrome();
+    const listeners = new ChromeListeners();
+    const registry = new TabRegistry(fake.api, listeners);
+    const groups = new TabGroupManager(fake.api, registry, listeners);
+    await groups.ready;
+    fake.tabs.set(601, { id: 601, windowId: 1, groupId: 72 });
+    fake.groups.set(72, { title: "Linger", color: "grey" });
+    const query = vi
+      .spyOn(fake.api.tabGroups, "query")
+      .mockRejectedValueOnce(new Error("busy"));
+    expect(await groups.findPreferredGroup()).toEqual({
+      windowId: 1,
+      groupId: 72,
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["en-US", "Linger", "grey", "LingerX Assistant"],
+    ["zh-CN", "Linger", "purple", "LingerX \u52a9\u624b"],
+    ["zh-CN", "LingerX Assistant", "grey", "LingerX \u52a9\u624b"],
+    ["en-US", "LingerX \u52a9\u624b", "purple", "LingerX Assistant"],
+  ] as const)(
+    "reuses restored %s / %s groups without claiming personal tabs",
+    async (language, title, color, expected) => {
+      vi.stubGlobal("navigator", { language });
+      const fake = createFakeChrome();
+      const personal = {
+        id: 601,
+        windowId: 1,
+        url: "https://example.org",
+        groupId: -1,
+        active: true,
+      };
+      const restored = { ...personal, id: 602, groupId: 72, active: false };
+      fake.tabs.set(601, personal);
+      fake.tabs.set(602, restored);
+      fake.groups.set(72, { title, color });
+      const listeners = new ChromeListeners();
+      const registry = new TabRegistry(fake.api, listeners);
+      const groups = new TabGroupManager(fake.api, registry, listeners);
+      const channel = new FakeChannel();
+      const broker = new ConnectionBroker(
+        fake.api,
+        registry,
+        groups,
+        listeners,
+        async () => channel,
+      );
+      try {
+        await broker.connectDirect("ws://127.0.0.1:41051/extension/1", {
+          grantId: "grant-reuse",
+          clientName: "Agent",
+          background: true,
+          tabGroup: { title: "Linger" },
+        });
+        const tabId = broker.status()[0]!.tabIds[0]!;
+        await vi.waitFor(() => expect(fake.tabs.get(tabId)?.groupId).toBe(72));
+        expect(fake.groups.size).toBe(1);
+        expect(fake.groups.get(72)).toEqual({
+          color: "purple",
+          title: expected,
+        });
+        expect(fake.tabs.get(601)).toEqual(personal);
+        expect(fake.tabs.get(602)).toEqual(restored);
+        expect(registry.ownerOf(601)).toBeUndefined();
+        expect(registry.ownerOf(602)).toBeUndefined();
+      } finally {
+        channel.close();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("reuses the same Linger tab and tab group across idle disconnects, SW restarts, multi-window focus shifts, and concurrent sessions without hijacking user tabs", async () => {
     const fake = createFakeChrome();
     let focusedWindowId = 1;
@@ -2471,7 +2546,7 @@ describe("ConnectionBroker", () => {
       expect(gid).toBeDefined();
       expect(fake.groups.get(gid!)).toEqual({
         color: "purple",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
       group1Id = gid!;
     });
@@ -2487,7 +2562,7 @@ describe("ConnectionBroker", () => {
     await vi.waitFor(() => {
       expect(fake.groups.get(group1Id)).toEqual({
         color: "grey",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
     expect(fake.tabs.has(tab1Id)).toBe(true);
@@ -2508,7 +2583,7 @@ describe("ConnectionBroker", () => {
     await vi.waitFor(() => {
       expect(fake.groups.get(group1Id)).toEqual({
         color: "purple",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
     expect(fake.groups.size).toBe(1);
@@ -2519,7 +2594,7 @@ describe("ConnectionBroker", () => {
     await vi.waitFor(() => {
       expect(fake.groups.get(group1Id)).toEqual({
         color: "grey",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
 
@@ -2565,7 +2640,7 @@ describe("ConnectionBroker", () => {
       expect(fake.tabs.get(secondTabId)?.groupId).toBe(group1Id);
       expect(fake.groups.get(group1Id)).toEqual({
         color: "purple",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
     expect(fake.groups.size).toBe(1);
@@ -2589,7 +2664,7 @@ describe("ConnectionBroker", () => {
       expect(fake.tabs.get(secondTabId)?.groupId).toBe(group1Id);
       expect(fake.groups.get(group1Id)).toEqual({
         color: "purple",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
     await broker2.connectDirect("ws://127.0.0.1:41054/extension/3c", {
@@ -2632,7 +2707,7 @@ describe("ConnectionBroker", () => {
       expect(fake.tabs.get(agent4TabId)?.groupId).toBe(group1Id);
       expect(fake.groups.get(group1Id)).toEqual({
         color: "purple",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
     expect(fake.groups.size).toBe(1);
@@ -2709,7 +2784,7 @@ describe("ConnectionBroker", () => {
       expect(broker.status()).toHaveLength(0);
       expect(fake.groups.get(groupId)).toEqual({
         color: "grey",
-        title: "Linger",
+        title: "LingerX Assistant",
       });
     });
 

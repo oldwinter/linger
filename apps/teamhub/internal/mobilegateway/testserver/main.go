@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -374,6 +375,7 @@ func startControlServer(ctx context.Context, hostID string, pushStore *memPushSt
 }
 
 func main() {
+	pinnedRelay := flag.Bool("pinned-relay", false, "read loopback WSS Relay credentials from stdin before starting")
 	enablePushTrigger := flag.Bool("push-trigger", false, "enable loopback push trigger control endpoint")
 	pushCAPEM := flag.String("push-ca-pem", "", "PEM-encoded CA certificate for local TLS Push Service")
 	flag.Parse()
@@ -388,7 +390,17 @@ func main() {
 	// A Relay URL as the first argument also links the gateway to that Relay,
 	// so a test can reach it through a real Relay.
 	var relays []mobilegateway.Relay
-	if flag.NArg() > 0 && strings.TrimSpace(flag.Arg(0)) != "" {
+	if *pinnedRelay {
+		var input struct{ URL, Pin, Identity, Token string }
+		if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil {
+			panic("expected test Relay credentials")
+		}
+		origin, err := url.Parse(input.URL)
+		if err != nil || origin.Scheme != "wss" || !net.ParseIP(origin.Hostname()).IsLoopback() || input.Pin == "" || input.Identity == "" || input.Token == "" {
+			panic("expected a pinned loopback WSS Relay")
+		}
+		relays = []mobilegateway.Relay{{ID: "relay_companion", URL: input.URL, Label: "Companion", SPKIPins: []string{input.Pin}, StaticPublicKey: input.Identity, AuthToken: input.Token}}
+	} else if flag.NArg() > 0 && strings.TrimSpace(flag.Arg(0)) != "" {
 		relays = []mobilegateway.Relay{{ID: "relay_test", URL: flag.Arg(0), Label: "Test Relay"}}
 	}
 	gateway := mobilegateway.New(mobilegateway.Config{Key: key, ComputerName: "Test Computer", Relays: relays}, handler(pushStore, relays),
