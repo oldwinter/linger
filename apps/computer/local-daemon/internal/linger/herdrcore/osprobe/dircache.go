@@ -12,6 +12,7 @@ import (
 
 const (
 	defaultDirCacheMaxEntries = 512
+	defaultDirCacheIdleTTL    = 5 * time.Minute
 	quietDirAgeThreshold      = 48 * time.Hour
 	quietDirRecheckMin        = 30 * time.Second
 	quietDirRecheckSpan       = 15 * time.Second
@@ -170,6 +171,28 @@ func (c *DirCache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.entries)
+}
+
+// SweepIdle evicts cached directory snapshots that have been idle for at least
+// maxIdle (defaulting to 5 minutes) and returns the count removed.
+func (c *DirCache) SweepIdle(maxIdle time.Duration) int {
+	if c == nil {
+		return 0
+	}
+	if maxIdle <= 0 {
+		maxIdle = defaultDirCacheIdleTTL
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	evicted := 0
+	for dir, entry := range c.entries {
+		if entry == nil || now.Sub(entry.lastAccess) >= maxIdle {
+			delete(c.entries, dir)
+			evicted++
+		}
+	}
+	return evicted
 }
 
 func (c *DirCache) evictOneLRULocked() {

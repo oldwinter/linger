@@ -33,10 +33,12 @@ const (
 )
 
 const (
-	paneHealthTranscriptTailBytes = 64 << 10 // Channel A: bounded 64 KiB tail.
-	paneHealthScreenInterval      = 4 * time.Second
-	paneHealthDefaultMaxCache     = 512
-	paneHealthScreenReadLines     = 60
+	paneHealthTranscriptTailBytes  = 64 << 10 // Channel A: bounded 64 KiB tail.
+	paneHealthScreenInterval       = 4 * time.Second
+	paneHealthDefaultMaxCache      = 512
+	paneHealthScreenReadLines      = 60
+	paneHealthDefaultScreenIdleTTL = 2 * time.Minute
+	paneHealthDefaultEntryIdleTTL  = 10 * time.Minute
 )
 
 // PaneHealth summarizes the dual-channel health evaluation for one terminal.
@@ -194,6 +196,43 @@ func (e *PaneHealthEvaluator) CacheLen() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return len(e.cache)
+}
+
+// SweepIdle releases retained terminal screenText for entries idle for at least
+// maxIdle (defaulting to 2 minutes) while preserving the lightweight computed
+// PaneHealth summary, and removes completely orphaned entries idle for at least
+// max(5*maxIdle, 10 minutes).
+func (e *PaneHealthEvaluator) SweepIdle(maxIdle time.Duration) (screenCleared int, entriesRemoved int) {
+	if e == nil {
+		return 0, 0
+	}
+	if maxIdle <= 0 {
+		maxIdle = paneHealthDefaultScreenIdleTTL
+	}
+	orphanTTL := max(5*maxIdle, paneHealthDefaultEntryIdleTTL)
+	now := e.now()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for addr, entry := range e.cache {
+		if entry == nil {
+			delete(e.cache, addr)
+			entriesRemoved++
+			continue
+		}
+		idle := now.Sub(entry.lastAccess)
+		if idle >= orphanTTL {
+			delete(e.cache, addr)
+			entriesRemoved++
+			continue
+		}
+		if idle >= maxIdle && (entry.screenText != "" || entry.hasScreen) {
+			entry.screenText = ""
+			entry.hasScreen = false
+			screenCleared++
+		}
+	}
+	return screenCleared, entriesRemoved
 }
 
 // ApplyCached applies an already-evaluated cached health result (including any
@@ -540,7 +579,7 @@ func classifyHealthText(raw, defaultResumeCmd string) PaneHealth {
 				ResetAt:    extractResetAt(tail),
 				WindowKind: extractWindowKind(tail),
 				ResumeCmd:  resumeCmd,
-				Message:    clip(strings.TrimSpace(RedactSecrets(line)), 500),
+				Message:    strings.Clone(clip(strings.TrimSpace(RedactSecrets(line)), 500)),
 			}
 		}
 	}
@@ -551,7 +590,7 @@ func classifyHealthText(raw, defaultResumeCmd string) PaneHealth {
 			return PaneHealth{
 				Kind:      PaneHealthDisconnected,
 				ResumeCmd: resumeCmd,
-				Message:   clip(strings.TrimSpace(RedactSecrets(line)), 500),
+				Message:   strings.Clone(clip(strings.TrimSpace(RedactSecrets(line)), 500)),
 			}
 		}
 	}
@@ -564,13 +603,13 @@ func classifyHealthText(raw, defaultResumeCmd string) PaneHealth {
 // phrases) so outer JSONL log timestamps are never mistaken for quota resets.
 func extractResetAt(text string) string {
 	if match := resetJSONFieldPattern.FindStringSubmatch(text); len(match) >= 2 {
-		return strings.TrimSpace(match[1])
+		return strings.Clone(strings.TrimSpace(match[1]))
 	}
 	if match := resetPhraseISOPattern.FindStringSubmatch(text); len(match) >= 2 {
-		return strings.TrimSpace(match[1])
+		return strings.Clone(strings.TrimSpace(match[1]))
 	}
 	if match := resetTimePattern.FindStringSubmatch(text); len(match) >= 2 {
-		return strings.TrimRight(strings.TrimSpace(match[1]), ".)];,")
+		return strings.Clone(strings.TrimRight(strings.TrimSpace(match[1]), ".)];,"))
 	}
 	return ""
 }
@@ -595,9 +634,9 @@ func extractWindowKind(text string) string {
 
 func extractResumeCommand(text, fallback string) string {
 	if match := resumeCmdPattern.FindStringSubmatch(text); len(match) >= 2 {
-		return strings.TrimSpace(match[1])
+		return strings.Clone(strings.TrimSpace(match[1]))
 	}
-	return fallback
+	return strings.Clone(fallback)
 }
 
 func buildResumeCommand(agent, sessionID string) string {
@@ -694,5 +733,5 @@ func extractLineContaining(text string, offset int) string {
 	} else {
 		end += offset
 	}
-	return text[start:end]
+	return strings.Clone(text[start:end])
 }

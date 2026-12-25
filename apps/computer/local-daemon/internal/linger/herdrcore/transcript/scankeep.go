@@ -14,6 +14,7 @@ const (
 	checkpointHashWindowBytes = 4096 // 4 KiB head + 4 KiB tail SHA-256 verification
 	defaultScanKeepMaxEntries = 512
 	defaultPersistMinInterval = 2 * time.Second
+	defaultScanKeepIdleTTL    = 5 * time.Minute
 )
 
 // FileCheckpoint stores durable SHA-256 incremental scan progress for one
@@ -28,6 +29,7 @@ type FileCheckpoint struct {
 	HeadSHA256    string            `json:"head_sha256"`
 	TailSHA256    string            `json:"tail_sha256"`
 	ParsedOffset  int64             `json:"parsed_offset"`
+	LineNum       int               `json:"line_num,omitempty"`
 	LastAccessNS  int64             `json:"last_access_ns"`
 	Todos         []TodoItem        `json:"todos,omitempty"`
 	Queued        []QueuedMessage   `json:"queued,omitempty"`
@@ -37,8 +39,10 @@ type FileCheckpoint struct {
 	AskUserPrompt string            `json:"ask_user_prompt,omitempty"`
 	HasActiveGoal bool              `json:"has_active_goal,omitempty"`
 
-	// In-memory cached parsed items for fast incremental steady-state reads.
-	items []Item
+	// In-memory last access timestamp and cached parsed items for fast
+	// incremental steady-state reads.
+	lastAccess time.Time
+	items      []Item
 }
 
 // ScanPlan describes the minimal byte range to read for a file after
@@ -118,12 +122,14 @@ func (sk *ScanKeep) Plan(path string, f *os.File, info os.FileInfo) (ScanPlan, e
 	size := info.Size()
 	mtimeNS := info.ModTime().UnixNano()
 	inode := fileInode(info)
-	nowNS := sk.now().UnixNano()
+	now := sk.now()
+	nowNS := now.UnixNano()
 
 	sk.mu.Lock()
 	existing := sk.entries[cleanPath]
 	if existing != nil {
 		existing.LastAccessNS = nowNS
+		existing.lastAccess = now
 		if existing.Size == size && existing.ModTimeNS == mtimeNS &&
 			(existing.Inode == 0 || inode == 0 || existing.Inode == inode) &&
 			existing.ParsedOffset == size && existing.items != nil {
@@ -160,6 +166,7 @@ func (sk *ScanKeep) Plan(path string, f *os.File, info os.FileInfo) (ScanPlan, e
 			if cur := sk.entries[cleanPath]; cur != nil {
 				cur.ModTimeNS = mtimeNS
 				cur.LastAccessNS = nowNS
+				cur.lastAccess = now
 			}
 			sk.mu.Unlock()
 			return ScanPlan{
@@ -242,6 +249,7 @@ func (sk *ScanKeep) Save(cp *FileCheckpoint, forcePersist bool) {
 	now := sk.now()
 	cp.Path = cleanPath
 	cp.LastAccessNS = now.UnixNano()
+	cp.lastAccess = now
 
 	var snapshot []byte
 	shouldWrite := false
@@ -314,6 +322,80 @@ func (sk *ScanKeep) Len() int {
 	return len(sk.entries)
 }
 
+// SweepIdle releases in-memory parsed items for checkpoints idle for at least
+// maxIdle (defaulting to 5 minutes) while preserving durable offset, size, and
+// hash metadata (Invariant I4).
+func (sk *ScanKeep) SweepIdle(maxIdle time.Duration) int {
+	if sk == nil {
+		return 0
+	}
+	return sk.sweepIdleAt(sk.now(), maxIdle)
+}
+
+func (sk *ScanKeep) sweepIdleAt(now time.Time, maxIdle time.Duration) int {
+	if sk == nil {
+		return 0
+	}
+	if maxIdle <= 0 {
+		maxIdle = defaultScanKeepIdleTTL
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	evicted := 0
+	for _, entry := range sk.entries {
+		if entry == nil || entry.items == nil {
+			continue
+		}
+		last := entry.lastAccess
+		if last.IsZero() && entry.LastAccessNS > 0 {
+			last = time.Unix(0, entry.LastAccessNS)
+		}
+		if last.IsZero() || now.Sub(last) >= maxIdle {
+			entry.items = nil
+			evicted++
+		}
+	}
+	return evicted
+}
+
+// CachedItemsCount returns the total number of parsed items currently retained
+// in memory across all checkpoints.
+func (sk *ScanKeep) CachedItemsCount() int {
+	if sk == nil {
+		return 0
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	total := 0
+	for _, entry := range sk.entries {
+		if entry != nil {
+			total += len(entry.items)
+		}
+	}
+	return total
+}
+
+func (sk *ScanKeep) liveSubagentPaths(parentPaths map[string]struct{}) []string {
+	if sk == nil || len(parentPaths) == 0 {
+		return nil
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	var extra []string
+	for p := range parentPaths {
+		entry := sk.entries[filepath.Clean(p)]
+		if entry == nil {
+			continue
+		}
+		for _, sa := range entry.Subagents {
+			if sa.TranscriptPath != "" {
+				extra = append(extra, filepath.Clean(sa.TranscriptPath))
+			}
+		}
+	}
+	return extra
+}
+
 // evictOneLRULocked removes ONLY the single least-recently-used entry.
 // Strict Invariant I4: NEVER cliff-clear the checkpoint cache.
 func (sk *ScanKeep) evictOneLRULocked() {
@@ -366,6 +448,9 @@ func (sk *ScanKeep) loadFromDisk() {
 		}
 		if len(sk.entries) >= sk.maxEntries {
 			break
+		}
+		if v.LastAccessNS > 0 {
+			v.lastAccess = time.Unix(0, v.LastAccessNS)
 		}
 		sk.entries[filepath.Clean(k)] = v
 	}
