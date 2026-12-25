@@ -24,6 +24,7 @@ import {
   roomContextTelemetryQueryKey,
   roomContextTelemetryQueryOptions,
 } from "../room-queries";
+import { ContextCompactionFooter } from "./context-compaction-lingerx/context-compaction-footer";
 import { composerMessages as m } from "./composer.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { modeMessages } from "../interface-mode/mode.messages";
@@ -106,6 +107,7 @@ export function ComposerContextGauge({
   const query = useQuery({
     ...roomContextTelemetryQueryOptions(client, tenantId, roomId, sideChatId),
     enabled: Boolean(enabled && tenantId && roomId),
+    networkMode: "always",
   });
 
   // Refresh telemetry smoothly right after an active run finishes.
@@ -319,6 +321,24 @@ export function ComposerContextGauge({
 
       {open ? (
         <ComposerContextPopover
+          footer={
+            <ContextCompactionFooter
+              key={JSON.stringify([
+                tenantId,
+                roomId,
+                sideChatId,
+                entry.agent_actor_id,
+                entry.runtime_type,
+                entry.model,
+              ])}
+              client={client}
+              tenantId={tenantId}
+              roomId={roomId}
+              sideChatId={sideChatId}
+              entry={entry}
+              working={agentWorking}
+            />
+          }
           warning={
             simple && tone !== "normal" ? t(modeMessages.context) : undefined
           }
@@ -682,6 +702,7 @@ function selectAgentTelemetry(
 }
 
 function ComposerContextPopover({
+  footer,
   warning,
   computerId,
   entry,
@@ -691,6 +712,7 @@ function ComposerContextPopover({
   tenantId,
 }: {
   readonly computerId?: string;
+  readonly footer: React.ReactNode;
   readonly warning?: string;
   readonly entry: TeamHubRoomAgentContextTelemetry;
   readonly id: string;
@@ -818,7 +840,7 @@ function ComposerContextPopover({
   return (
     <div
       aria-label={headline}
-      className="absolute bottom-full left-0 z-40 mb-2 w-[332px] max-w-[min(332px,calc(100vw-24px))] rounded-xl border border-border bg-popover p-3.5 text-xs text-foreground shadow-[var(--town-shadow-lg)]"
+      className="absolute bottom-full left-0 z-40 mb-2 max-h-[min(65dvh,560px)] w-[332px] overflow-y-auto max-w-[min(332px,calc(100vw-24px))] rounded-xl border border-border bg-popover p-3.5 text-xs text-foreground shadow-[var(--town-shadow-lg)]"
       data-testid="composer-context-popover"
       id={id}
       role="dialog"
@@ -975,6 +997,7 @@ function ComposerContextPopover({
           <div className="mt-0.5 font-medium text-foreground">{tierLabel}</div>
         </div>
       </div>
+      {footer}
     </div>
   );
 }
