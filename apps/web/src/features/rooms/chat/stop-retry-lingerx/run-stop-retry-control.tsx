@@ -74,7 +74,7 @@ export function RunStopRetryControl({
         {stopping ? (
           <span
             aria-hidden="true"
-            className="mr-1 inline-block size-2.5 animate-spin rounded-full border-[1.5px] border-current border-t-transparent"
+            className="mr-1 inline-block size-2.5 motion-safe:animate-spin rounded-full border-[1.5px] border-current border-t-transparent"
           />
         ) : null}
         {buttonLabel}

@@ -177,11 +177,12 @@ class RunStopRetryStateTest {
     @Test
     fun canStopRunAllowsStoppingTargetDuringMultiRunCompactionTransition() {
         val host = HostProfileDto(id = "host_1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val owner = ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")
         val core = CoreScopeDto(
             phase = "connected",
             online = true,
             activeHost = host,
-            identity = CurrentIdentityDto(accountId = "acc_1", actorId = "act_1", tenantId = "ten_1"),
+            identity = CurrentIdentityDto(listOf(owner), AccountRefDto("acc_1")),
             tenantId = "ten_1",
         )
         val room = RoomListItemDto(id = "room_1", tenantId = "ten_1", name = "General")
