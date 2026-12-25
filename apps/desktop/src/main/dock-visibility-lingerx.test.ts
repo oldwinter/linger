@@ -66,6 +66,23 @@ class MockWindow extends EventEmitter implements TrackableWindowLike {
     this.emit("show");
   }
 
+  minimize(): void {
+    if (this.destroyed) return;
+    this.minimized = true;
+    this.visible = false;
+    this.emit("minimize");
+    // macOS emits `hide` alongside `minimize` on BrowserWindow.
+    this.emit("hide");
+  }
+
+  restore(): void {
+    if (this.destroyed) return;
+    this.minimized = false;
+    this.visible = true;
+    this.emit("restore");
+    this.emit("show");
+  }
+
   hide(): void {
     if (this.destroyed) return;
     this.visible = false;
@@ -90,12 +107,16 @@ function createTestHost(options: {
   readonly observeBrowserWindowCreated?: (
     listener: (window: TrackableWindowLike) => void,
   ) => () => void;
+  readonly observeAppActivated?: (listener: () => void) => () => void;
+  readonly onEmergencyRecoverWindow?: () => void;
   readonly platform?: NodeJS.Platform;
   readonly isNoFocus?: () => boolean;
   readonly hideCooldownMs?: number;
   readonly hideRetryDelayMs?: number;
   readonly maxHideRetries?: number;
   readonly trayHealthIntervalMs?: number;
+  readonly trayLossRestoreRetryDelayMs?: number;
+  readonly maxTrayLossRestoreRetries?: number;
   readonly now?: () => number;
   readonly extraModules?: readonly Module[];
 }) {
@@ -132,6 +153,12 @@ function createTestHost(options: {
     ...(options.observeBrowserWindowCreated
       ? { observeBrowserWindowCreated: options.observeBrowserWindowCreated }
       : {}),
+    ...(options.observeAppActivated
+      ? { observeAppActivated: options.observeAppActivated }
+      : {}),
+    ...(options.onEmergencyRecoverWindow
+      ? { onEmergencyRecoverWindow: options.onEmergencyRecoverWindow }
+      : {}),
     ...(options.platform ? { platform: options.platform } : {}),
     ...(options.isNoFocus ? { isNoFocus: options.isNoFocus } : {}),
     ...(options.hideCooldownMs !== undefined
@@ -145,6 +172,12 @@ function createTestHost(options: {
       : {}),
     ...(options.trayHealthIntervalMs !== undefined
       ? { trayHealthIntervalMs: options.trayHealthIntervalMs }
+      : {}),
+    ...(options.trayLossRestoreRetryDelayMs !== undefined
+      ? { trayLossRestoreRetryDelayMs: options.trayLossRestoreRetryDelayMs }
+      : {}),
+    ...(options.maxTrayLossRestoreRetries !== undefined
+      ? { maxTrayLossRestoreRetries: options.maxTrayLossRestoreRetries }
       : {}),
     ...(options.now ? { now: options.now } : {}),
   });
@@ -871,5 +904,284 @@ describe("DockVisibilityLingerxModule", () => {
 
     dispose();
     await host.stop("quit");
+  });
+
+  it("[Round 2 P1] retries Dock recovery automatically when tray is lost and initial dock.show() rejects (delayed or immediate), with emergency window fallback", async () => {
+    vi.useFakeTimers();
+
+    // Case 1: Proxy fires tray.unavailable -> first dock.show() stays pending
+    // past the 250 ms health-watch tick and rejects at 380 ms -> automatic
+    // backoff retry succeeds instead of leaving zero active recovery timers.
+    let trayAlive = true;
+    let dockVisible = true;
+    let showAttempts = 0;
+    const dock: DockHostApi = {
+      hide: vi.fn(() => {
+        dockVisible = false;
+      }),
+      show: vi.fn(() => {
+        showAttempts += 1;
+        if (showAttempts === 1) {
+          return new Promise<void>((_resolve, reject) => {
+            setTimeout(() => reject(new Error("delayed show failure")), 380);
+          });
+        }
+        dockVisible = true;
+        return Promise.resolve();
+      }),
+      isVisible: () => dockVisible,
+    };
+
+    const h1 = createTestHost({
+      platform: "darwin",
+      dock,
+      configPatch: { hideDockOnClose: true },
+      checkTrayAvailable: async () => trayAlive,
+      isTrayAvailableSync: () => trayAlive,
+      isMainWindowVisible: () => false,
+      isNoFocus: () => false,
+      trayHealthIntervalMs: 250,
+      trayLossRestoreRetryDelayMs: 200,
+    });
+    await h1.host.start();
+
+    expect(await h1.dockVisibility.handleMainWindowClosedToHide()).toBe(true);
+    expect(dockVisible).toBe(false);
+
+    // Tray destroyed -> Proxy emits tray.unavailable -> first show() pending.
+    trayAlive = false;
+    h1.bus.emit("tray.unavailable");
+    expect(dock.show).toHaveBeenCalledTimes(1);
+
+    // 250 ms health watch ticks while show() is still pending (must NOT kill recovery).
+    await vi.advanceTimersByTimeAsync(250);
+    expect(dock.show).toHaveBeenCalledTimes(1);
+
+    // 380 ms: first show() rejects -> backoff retry scheduled for +200 ms.
+    await vi.advanceTimersByTimeAsync(150);
+    expect(dockVisible).toBe(false);
+    expect(h1.dockVisibility.snapshot().dockHidden).toBe(true);
+
+    // Retry fires and restores the Dock!
+    await vi.advanceTimersByTimeAsync(250);
+    expect(dock.show).toHaveBeenCalledTimes(2);
+    expect(dockVisible).toBe(true);
+    expect(h1.dockVisibility.snapshot().dockHidden).toBe(false);
+    await h1.host.stop("quit");
+
+    // Case 2: Pure health-watch detection (no bus event) + immediate rejection -> auto-retries.
+    let trayAlive2 = true;
+    let dockVisible2 = true;
+    let showAttempts2 = 0;
+    const dock2: DockHostApi = {
+      hide: vi.fn(() => {
+        dockVisible2 = false;
+      }),
+      show: vi.fn(() => {
+        showAttempts2 += 1;
+        if (showAttempts2 === 1) {
+          return Promise.reject(new Error("immediate show failure"));
+        }
+        dockVisible2 = true;
+        return Promise.resolve();
+      }),
+      isVisible: () => dockVisible2,
+    };
+    const h2 = createTestHost({
+      platform: "darwin",
+      dock: dock2,
+      configPatch: { hideDockOnClose: true },
+      checkTrayAvailable: async () => trayAlive2,
+      isTrayAvailableSync: () => trayAlive2,
+      isMainWindowVisible: () => false,
+      isNoFocus: () => false,
+      trayHealthIntervalMs: 250,
+      trayLossRestoreRetryDelayMs: 150,
+    });
+    await h2.host.start();
+    expect(await h2.dockVisibility.handleMainWindowClosedToHide()).toBe(true);
+
+    trayAlive2 = false;
+    await vi.advanceTimersByTimeAsync(260);
+    expect(dock2.show).toHaveBeenCalledTimes(1);
+    expect(dockVisible2).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(dock2.show).toHaveBeenCalledTimes(2);
+    expect(dockVisible2).toBe(true);
+    expect(h2.dockVisibility.snapshot().dockHidden).toBe(false);
+    await h2.host.stop("quit");
+
+    // Case 3: Persistent dock.show() failures exhaust retries and invoke emergency window recovery once.
+    let trayAlive3 = true;
+    let dockVisible3 = true;
+    const emergencyRecover = vi.fn();
+    const dock3: DockHostApi = {
+      hide: vi.fn(() => {
+        dockVisible3 = false;
+      }),
+      show: vi.fn(() => Promise.reject(new Error("permanent failure"))),
+      isVisible: () => dockVisible3,
+    };
+    const h3 = createTestHost({
+      platform: "darwin",
+      dock: dock3,
+      configPatch: { hideDockOnClose: true },
+      checkTrayAvailable: async () => trayAlive3,
+      isTrayAvailableSync: () => trayAlive3,
+      isMainWindowVisible: () => false,
+      isNoFocus: () => false,
+      trayHealthIntervalMs: 250,
+      trayLossRestoreRetryDelayMs: 100,
+      maxTrayLossRestoreRetries: 2,
+      onEmergencyRecoverWindow: emergencyRecover,
+    });
+    await h3.host.start();
+    expect(await h3.dockVisibility.handleMainWindowClosedToHide()).toBe(true);
+    trayAlive3 = false;
+    h3.bus.emit("tray.unavailable");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(dock3.show).toHaveBeenCalledTimes(3); // 1 initial + 2 retries
+    expect(emergencyRecover).toHaveBeenCalledTimes(1);
+    await h3.host.stop("quit");
+  });
+
+  it("[Round 2 P2] does not hide Dock when minimizing the last regular window or on app.hide() -> app.show()", async () => {
+    let dockVisible = true;
+    const dock: DockHostApi = {
+      hide: vi.fn(() => {
+        dockVisible = false;
+      }),
+      show: vi.fn(async () => {
+        dockVisible = true;
+      }),
+      isVisible: () => dockVisible,
+    };
+
+    const allWindows: MockWindow[] = [];
+    const createdListeners = new Set<(win: TrackableWindowLike) => void>();
+    const appActiveListeners = new Set<() => void>();
+    const mainWindow = new MockWindow({ visible: true });
+    allWindows.push(mainWindow);
+
+    const { host, dockVisibility } = createTestHost({
+      platform: "darwin",
+      dock,
+      configPatch: { hideDockOnClose: true },
+      checkTrayAvailable: async () => true,
+      isTrayAvailableSync: () => true,
+      getAllWindows: () => allWindows,
+      observeBrowserWindowCreated: (listener) => {
+        createdListeners.add(listener);
+        return () => createdListeners.delete(listener);
+      },
+      observeAppActivated: (listener) => {
+        appActiveListeners.add(listener);
+        return () => appActiveListeners.delete(listener);
+      },
+      isNoFocus: () => false,
+    });
+    await host.start();
+
+    // Case A: Close main window while Mobile Companion is open, then minimize Mobile Companion.
+    const companionWin = new MockWindow({ visible: false });
+    allWindows.push(companionWin);
+    for (const l of createdListeners) l(companionWin);
+    companionWin.show();
+
+    mainWindow.hide();
+    expect(await dockVisibility.handleMainWindowClosedToHide(mainWindow)).toBe(
+      false,
+    );
+    expect(dockVisible).toBe(true);
+
+    // Minimizing emits `minimize` + `hide` on macOS: must NOT hide the Dock!
+    companionWin.minimize();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(dock.hide).not.toHaveBeenCalled();
+    expect(dockVisible).toBe(true);
+    expect(dockVisibility.snapshot().dockHidden).toBe(false);
+
+    // Restoring then genuinely closing Mobile Companion hides the Dock.
+    companionWin.restore();
+    companionWin.close();
+    await vi.waitFor(() => expect(dock.hide).toHaveBeenCalledTimes(1));
+    expect(dockVisible).toBe(false);
+
+    // Case B: Main window open, user triggers app.hide() (Cmd+H -> window emits `hide` without close),
+    // then app.show() / did-become-active: Dock must NEVER hide and stays visible throughout.
+    mainWindow.show();
+    await vi.waitFor(() => expect(dockVisible).toBe(true));
+    vi.mocked(dock.hide).mockClear();
+
+    mainWindow.hide(); // simulates macOS app.hide() hiding open windows without closing
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(dock.hide).not.toHaveBeenCalled();
+    expect(dockVisible).toBe(true);
+
+    // Simulate app.show() making the window visible + did-become-active.
+    mainWindow.visible = true;
+    for (const l of appActiveListeners) l();
+    await Promise.resolve();
+    expect(dockVisible).toBe(true);
+    expect(dockVisibility.snapshot().dockHidden).toBe(false);
+
+    await host.stop("quit");
+  });
+
+  it("[Round 2 P3] refuses to restore Dock on late SetupWindow show, setup.open, or activate during quit", async () => {
+    let dockVisible = true;
+    const dock: DockHostApi = {
+      hide: vi.fn(() => {
+        dockVisible = false;
+      }),
+      show: vi.fn(async () => {
+        dockVisible = true;
+      }),
+      isVisible: () => dockVisible,
+    };
+    const allWindows: MockWindow[] = [];
+    const createdListeners = new Set<(win: TrackableWindowLike) => void>();
+
+    const { host, bus, dockVisibility } = createTestHost({
+      platform: "darwin",
+      dock,
+      configPatch: { hideDockOnClose: true },
+      checkTrayAvailable: async () => true,
+      isTrayAvailableSync: () => true,
+      getAllWindows: () => allWindows,
+      observeBrowserWindowCreated: (listener) => {
+        createdListeners.add(listener);
+        return () => createdListeners.delete(listener);
+      },
+      isNoFocus: () => false,
+    });
+
+    // Before start(), restoreDock is a strict no-op.
+    expect(await dockVisibility.restoreDock("activate")).toBe(false);
+    expect(dock.show).not.toHaveBeenCalled();
+
+    await host.start();
+    const setupWin = new MockWindow({ visible: false });
+    allWindows.push(setupWin);
+    for (const l of createdListeners) l(setupWin);
+
+    expect(await dockVisibility.handleMainWindowClosedToHide()).toBe(true);
+    expect(dockVisible).toBe(false);
+
+    // Enter quit phase -> late setup window show, setup.open, and activate MUST NOT call dock.show().
+    dockVisibility.prepareQuit();
+    setupWin.show();
+    bus.emit("setup.open");
+    expect(await dockVisibility.restoreDock("activate")).toBe(false);
+    expect(await dockVisibility.restoreDock("window_show")).toBe(false);
+    await Promise.resolve();
+    expect(dock.show).not.toHaveBeenCalled();
+
+    await host.stop("quit");
+    expect(await dockVisibility.restoreDock("activate")).toBe(false);
+    expect(dock.show).not.toHaveBeenCalled();
   });
 });

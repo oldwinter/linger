@@ -1367,6 +1367,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         app.off("browser-window-created", onCreated);
       };
     },
+    observeAppActivated: (listener) => {
+      app.on("did-become-active", listener);
+      app.on("browser-window-focus", listener);
+      return () => {
+        app.off("did-become-active", listener);
+        app.off("browser-window-focus", listener);
+      };
+    },
+    onEmergencyRecoverWindow: () => {
+      windows.show();
+    },
   });
   dockVisibilityRef.current = dockVisibility;
   const powerAwake = new PowerAwakeLingerxModule({

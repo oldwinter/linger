@@ -22,6 +22,9 @@ export const DEFAULT_DOCK_HIDE_COOLDOWN_MS = 1_100;
 export const DEFAULT_DOCK_HIDE_RETRY_DELAY_MS = 200;
 export const DEFAULT_MAX_HIDE_RETRIES = 6;
 export const DEFAULT_TRAY_HEALTH_INTERVAL_MS = 250;
+export const DEFAULT_TRAY_LOSS_RESTORE_RETRY_DELAY_MS = 250;
+export const DEFAULT_TRAY_LOSS_RESTORE_MAX_DELAY_MS = 2_000;
+export const DEFAULT_MAX_TRAY_LOSS_RESTORE_RETRIES = 8;
 
 export interface DockHostApi {
   hide(): void;
@@ -52,12 +55,21 @@ export interface DockVisibilityLingerxOptions {
   readonly observeBrowserWindowCreated?: (
     listener: (window: TrackableWindowLike) => void,
   ) => () => void;
+  readonly observeAppActivated?: (listener: () => void) => () => void;
+  /**
+   * Last-resort recovery callback invoked only if the tray is lost while the
+   * Dock is hidden and bounded `app.dock.show()` retries all fail, ensuring
+   * the user is never left without a visible entry point.
+   */
+  readonly onEmergencyRecoverWindow?: () => void;
   readonly platform?: NodeJS.Platform;
   readonly isNoFocus?: () => boolean;
   readonly hideCooldownMs?: number;
   readonly hideRetryDelayMs?: number;
   readonly maxHideRetries?: number;
   readonly trayHealthIntervalMs?: number;
+  readonly trayLossRestoreRetryDelayMs?: number;
+  readonly maxTrayLossRestoreRetries?: number;
   readonly now?: () => number;
 }
 
@@ -113,20 +125,24 @@ function sameSnapshot(
  * - Never hides the Dock unless `tray.checkAvailable()` resolves `true` AND a
  *   synchronous pre-hide liveness check confirms the tray is still alive right
  *   before calling `app.dock.hide()`.
- * - Monitors tray loss (`tray.unavailable` bus event plus a lightweight
- *   liveness watch while Dock is hidden) and immediately restores the Dock on
- *   any unexpected tray destruction while not quitting.
+ * - Monitors tray loss (`tray.unavailable` bus event plus an active-only
+ *   liveness watch while Dock is hidden) and immediately restores the Dock
+ *   with bounded backoff retries (and optional window recovery fallback) if
+ *   `app.dock.show()` fails, never stopping the guard until Dock is restored,
+ *   quit begins, or `LINGER_NO_FOCUS=1` is set.
  * - Verifies `app.dock.isVisible()` after `app.dock.hide()` and retries once
  *   past macOS/Electron's 1 s native `DockHide` cooldown instead of reporting
  *   a false `dockHidden: true`.
+ * - Only genuine window close events trigger Dock hiding; minimizing a regular
+ *   window or app-level `app.hide()` (`Cmd+H`) never hides the Dock.
  * - Keeps the Dock visible while any regular auxiliary window (such as Mobile
- *   Companion or preview-view login popups) remains open, and hides the Dock
- *   only when the last regular window closes/hides.
+ *   Companion or preview-view login popups) remains open or minimized, and
+ *   hides the Dock only when the last regular window closes.
  * - Awaits `app.dock.show()` completion before reporting `dockHidden: false`
  *   or logging `dock_visibility.restored`, keeping `dockHidden: true` on
  *   failure so subsequent restore attempts can retry cleanly.
- * - Respects `LINGER_NO_FOCUS=1` automated test mode by never calling
- *   `app.dock.show()` or mutating the Dock when no-focus mode is active.
+ * - Refuses to restore the Dock once quit/stop begins (`!started || quitting
+ *   || stopped`) and respects `LINGER_NO_FOCUS=1` automated test mode.
  */
 export class DockVisibilityLingerxModule implements Module {
   readonly name = "DockVisibility";
@@ -142,12 +158,18 @@ export class DockVisibilityLingerxModule implements Module {
   readonly #observeBrowserWindowCreated:
     | ((listener: (window: TrackableWindowLike) => void) => () => void)
     | undefined;
+  readonly #observeAppActivated:
+    | ((listener: () => void) => () => void)
+    | undefined;
+  readonly #onEmergencyRecoverWindow: (() => void) | undefined;
   readonly #platform: NodeJS.Platform;
   readonly #isNoFocus: () => boolean;
   readonly #hideCooldownMs: number;
   readonly #hideRetryDelayMs: number;
   readonly #maxHideRetries: number;
   readonly #trayHealthIntervalMs: number;
+  readonly #trayLossRestoreRetryDelayMs: number;
+  readonly #maxTrayLossRestoreRetries: number;
   readonly #now: () => number;
 
   #ctx: ModuleContext | undefined;
@@ -159,6 +181,10 @@ export class DockVisibilityLingerxModule implements Module {
   #lastDockShowCompletedAtMs: number | undefined;
   #hideRetryTimer: NodeJS.Timeout | undefined;
   #trayHealthTimer: NodeJS.Timeout | undefined;
+  #trayLossRestoreTimer: NodeJS.Timeout | undefined;
+  #trayUnavailableRestorePending = false;
+  #trayLossRestoreAttempts = 0;
+  #emergencyWindowRecovered = false;
   #restoreInFlight: Promise<boolean> | undefined;
   #lastEmitted: DockVisibilityStateSnapshot | undefined;
   readonly #trackedWindows = new Map<TrackableWindowLike, () => void>();
@@ -171,6 +197,8 @@ export class DockVisibilityLingerxModule implements Module {
     this.#isMainWindowVisible = options.isMainWindowVisible;
     this.#getAllWindows = options.getAllWindows;
     this.#observeBrowserWindowCreated = options.observeBrowserWindowCreated;
+    this.#observeAppActivated = options.observeAppActivated;
+    this.#onEmergencyRecoverWindow = options.onEmergencyRecoverWindow;
     this.#platform = options.platform ?? process.platform;
     this.#isNoFocus =
       options.isNoFocus ?? (() => process.env.LINGER_NO_FOCUS === "1");
@@ -190,6 +218,16 @@ export class DockVisibilityLingerxModule implements Module {
       0,
       options.trayHealthIntervalMs ?? DEFAULT_TRAY_HEALTH_INTERVAL_MS,
     );
+    this.#trayLossRestoreRetryDelayMs = Math.max(
+      1,
+      options.trayLossRestoreRetryDelayMs ??
+        DEFAULT_TRAY_LOSS_RESTORE_RETRY_DELAY_MS,
+    );
+    this.#maxTrayLossRestoreRetries = Math.max(
+      0,
+      options.maxTrayLossRestoreRetries ??
+        DEFAULT_MAX_TRAY_LOSS_RESTORE_RETRIES,
+    );
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -200,10 +238,14 @@ export class DockVisibilityLingerxModule implements Module {
     this.#quitting = false;
     this.#dockHidden = false;
     this.#lastDockShowCompletedAtMs = undefined;
+    this.#trayUnavailableRestorePending = false;
+    this.#trayLossRestoreAttempts = 0;
+    this.#emergencyWindowRecovered = false;
     this.#restoreInFlight = undefined;
     this.#lastEmitted = undefined;
     this.#clearHideRetryTimer();
     this.#clearTrayHealthTimer();
+    this.#clearTrayLossRestoreTimer();
 
     this.#unsubscribe.push(
       ctx.bus.on("setup.open", () => {
@@ -227,6 +269,13 @@ export class DockVisibilityLingerxModule implements Module {
           }),
         );
       }
+      if (this.#observeAppActivated) {
+        this.#unsubscribe.push(
+          this.#observeAppActivated(() => {
+            this.reconcileVisibleWindows("app_active");
+          }),
+        );
+      }
     }
   }
 
@@ -235,8 +284,11 @@ export class DockVisibilityLingerxModule implements Module {
     this.#started = false;
     this.#quitting = true;
     this.#transitionSeq += 1;
+    this.#trayUnavailableRestorePending = false;
+    this.#trayLossRestoreAttempts = 0;
     this.#clearHideRetryTimer();
     this.#clearTrayHealthTimer();
+    this.#clearTrayLossRestoreTimer();
     for (const detach of [...this.#trackedWindows.values()]) detach();
     this.#trackedWindows.clear();
     for (const off of this.#unsubscribe.splice(0)) off();
@@ -246,8 +298,11 @@ export class DockVisibilityLingerxModule implements Module {
   prepareQuit(): void {
     this.#quitting = true;
     this.#transitionSeq += 1;
+    this.#trayUnavailableRestorePending = false;
+    this.#trayLossRestoreAttempts = 0;
     this.#clearHideRetryTimer();
     this.#clearTrayHealthTimer();
+    this.#clearTrayLossRestoreTimer();
   }
 
   snapshot(): DockVisibilityStateSnapshot {
@@ -282,10 +337,29 @@ export class DockVisibilityLingerxModule implements Module {
   }
 
   /**
-   * Attaches show/hide/closed lifecycle listeners to a window so regular
+   * Re-synchronizes Dock visibility when the application becomes active or
+   * unhides (`app.show()` / `did-become-active` / window focus). Restores the
+   * Dock whenever any regular window is visible while the Dock is hidden.
+   */
+  reconcileVisibleWindows(reason = "app_active"): void {
+    if (this.#platform !== "darwin") return;
+    if (!this.#started || this.#stopped || this.#quitting) return;
+    if (this.#isNoFocus()) return;
+
+    this.#syncExternalDockVisible();
+    if (
+      this.#hasVisibleRegularWindow() &&
+      (this.#dockHidden || this.#readDockVisible() === false)
+    ) {
+      void this.restoreDock(reason);
+    }
+  }
+
+  /**
+   * Attaches show/restore/closed lifecycle listeners to a window so regular
    * auxiliary windows (Mobile Companion, preview-view login popups, Setup)
-   * restore the Dock when opened and re-evaluate hiding when the last regular
-   * window closes.
+   * restore the Dock when shown/restored and re-evaluate hiding only when the
+   * last regular window actually closes (never on minimize or app-level hide).
    */
   trackWindow(window: TrackableWindowLike): void {
     if (this.#platform !== "darwin") return;
@@ -304,7 +378,7 @@ export class DockVisibilityLingerxModule implements Module {
             ? window.removeListener.bind(window)
             : undefined;
       remove?.("show", onShow);
-      remove?.("hide", onHide);
+      remove?.("restore", onRestore);
       remove?.("closed", onClosed);
     };
 
@@ -314,12 +388,10 @@ export class DockVisibilityLingerxModule implements Module {
       void this.restoreDock("window_show");
     };
 
-    const onHide = (): void => {
-      if (!wasEverShown || !isRegularInteractiveWindow(window)) return;
-      if (this.#stopped || this.#quitting || !this.#isEnabled()) return;
-      if (!this.#hasVisibleRegularWindow(window)) {
-        void this.handleMainWindowClosedToHide(window);
-      }
+    const onRestore = (): void => {
+      wasEverShown = true;
+      if (!isRegularInteractiveWindow(window)) return;
+      void this.restoreDock("window_restore");
     };
 
     const onClosed = (): void => {
@@ -333,16 +405,16 @@ export class DockVisibilityLingerxModule implements Module {
     };
 
     window.on("show", onShow);
-    window.on("hide", onHide);
+    window.on("restore", onRestore);
     window.on("closed", onClosed);
     this.#trackedWindows.set(window, cleanup);
   }
 
   /**
    * Called after the main window (or the last regular auxiliary window) is
-   * closed/hidden. Hides the macOS Dock icon only when enabled, no regular
-   * window remains visible, and the menu bar tray is confirmed live both
-   * asynchronously and synchronously right before `app.dock.hide()`.
+   * genuinely closed. Hides the macOS Dock icon only when enabled, no regular
+   * window remains visible or minimized, and the menu bar tray is confirmed
+   * live both asynchronously and synchronously right before `app.dock.hide()`.
    */
   async handleMainWindowClosedToHide(
     closingWindow?: TrackableWindowLike,
@@ -367,12 +439,13 @@ export class DockVisibilityLingerxModule implements Module {
   /**
    * Restores the macOS Dock icon before bringing a regular window back (menu
    * bar Open, Mobile Companion, preview popup, deep link, `activate`, setup
-   * open, tray loss, or disabling the setting), while preserving
-   * `LINGER_NO_FOCUS=1` automated test mode.
+   * open, tray loss, or disabling the setting), while refusing to restore once
+   * shutdown/quit begins and preserving `LINGER_NO_FOCUS=1` test mode.
    *
    * Awaits `app.dock.show()` completion before updating `dockHidden` to
    * `false` and logging `dock_visibility.restored`; on failure keeps
-   * `dockHidden: true` so subsequent calls can retry.
+   * `dockHidden: true` so subsequent calls (and tray-loss backoff retries) can
+   * retry cleanly.
    */
   restoreDock(reason: string): Promise<boolean> {
     this.#clearHideRetryTimer();
@@ -380,6 +453,9 @@ export class DockVisibilityLingerxModule implements Module {
 
     if (this.#platform !== "darwin") return Promise.resolve(false);
     if (this.#isNoFocus()) return Promise.resolve(false);
+    if (!this.#started || this.#quitting || this.#stopped) {
+      return Promise.resolve(false);
+    }
 
     if (this.#restoreInFlight) {
       return this.#restoreInFlight;
@@ -388,6 +464,7 @@ export class DockVisibilityLingerxModule implements Module {
     const visibleNow = this.#readDockVisible();
     const needsShow = this.#dockHidden || visibleNow === false;
     if (!needsShow) {
+      this.#clearTrayRecoveryState();
       return Promise.resolve(false);
     }
 
@@ -500,11 +577,14 @@ export class DockVisibilityLingerxModule implements Module {
     // vanished on the same call stack.
     if (!this.#isTrayAvailableSync()) {
       this.#dockHidden = true;
-      void this.restoreDock("tray_unavailable");
+      this.#handleTrayLost();
       return false;
     }
 
     this.#dockHidden = true;
+    this.#trayUnavailableRestorePending = false;
+    this.#trayLossRestoreAttempts = 0;
+    this.#emergencyWindowRecovered = false;
     this.#ensureTrayHealthWatch();
     this.#ctx?.log.info("dock_visibility.hidden", {});
     this.#emitIfChanged();
@@ -543,9 +623,11 @@ export class DockVisibilityLingerxModule implements Module {
     this.#lastDockShowCompletedAtMs = this.#now();
     if (this.#readDockVisible() === false) {
       this.#ctx?.log.warn("dock_visibility.show_not_applied", { reason });
+      this.#maybeScheduleTrayLossRecovery(reason);
       return false;
     }
     this.#dockHidden = false;
+    this.#clearTrayRecoveryState();
     this.#clearTrayHealthTimer();
     this.#ctx?.log.info("dock_visibility.restored", { reason });
     this.#emitIfChanged();
@@ -560,40 +642,163 @@ export class DockVisibilityLingerxModule implements Module {
     const visibleNow = this.#readDockVisible();
     if (visibleNow === true) {
       this.#dockHidden = false;
+      this.#clearTrayRecoveryState();
       this.#clearTrayHealthTimer();
       this.#emitIfChanged();
-    } else if (visibleNow === false) {
+      return;
+    }
+    if (visibleNow === false) {
       this.#dockHidden = true;
       this.#emitIfChanged();
     }
+    this.#maybeScheduleTrayLossRecovery(reason);
+  }
+
+  #maybeScheduleTrayLossRecovery(reason: string): void {
+    if (
+      !this.#started ||
+      this.#stopped ||
+      this.#quitting ||
+      this.#isNoFocus()
+    ) {
+      this.#clearTrayRecoveryState();
+      this.#clearTrayHealthTimer();
+      return;
+    }
+    const stillHidden = this.#dockHidden || this.#readDockVisible() === false;
+    if (!stillHidden) {
+      this.#clearTrayRecoveryState();
+      this.#clearTrayHealthTimer();
+      return;
+    }
+    this.#ensureTrayHealthWatch();
+    const trayLost =
+      reason === "tray_unavailable" ||
+      this.#trayUnavailableRestorePending ||
+      !this.#isTrayAvailableSync();
+    if (!trayLost) return;
+
+    this.#trayUnavailableRestorePending = true;
+    if (this.#trayLossRestoreAttempts < this.#maxTrayLossRestoreRetries) {
+      const attemptIndex = this.#trayLossRestoreAttempts;
+      this.#trayLossRestoreAttempts += 1;
+      const delayMs = Math.min(
+        DEFAULT_TRAY_LOSS_RESTORE_MAX_DELAY_MS,
+        this.#trayLossRestoreRetryDelayMs * 2 ** Math.min(attemptIndex, 4),
+      );
+      this.#scheduleTrayLossRestoreRetry(delayMs);
+      return;
+    }
+
+    if (!this.#emergencyWindowRecovered && this.#onEmergencyRecoverWindow) {
+      this.#emergencyWindowRecovered = true;
+      this.#ctx?.log.warn("dock_visibility.emergency_window_recovery", {
+        attempts: this.#trayLossRestoreAttempts,
+      });
+      try {
+        this.#onEmergencyRecoverWindow();
+      } catch {
+        // Best-effort last-resort window recovery.
+      }
+    }
+  }
+
+  #scheduleTrayLossRestoreRetry(delayMs: number): void {
+    this.#clearTrayLossRestoreTimer();
+    this.#trayLossRestoreTimer = setTimeout(() => {
+      this.#trayLossRestoreTimer = undefined;
+      if (
+        !this.#started ||
+        this.#stopped ||
+        this.#quitting ||
+        this.#isNoFocus()
+      ) {
+        return;
+      }
+      if (!this.#dockHidden && this.#readDockVisible() !== false) {
+        this.#clearTrayRecoveryState();
+        this.#clearTrayHealthTimer();
+        return;
+      }
+      if (this.#isTrayAvailableSync()) {
+        this.#clearTrayRecoveryState();
+        return;
+      }
+      void this.restoreDock("tray_unavailable");
+    }, delayMs);
+    this.#trayLossRestoreTimer.unref?.();
   }
 
   #handleTrayLost(): void {
     this.#clearHideRetryTimer();
     this.#transitionSeq += 1;
-    if (this.#stopped || this.#quitting) {
+    if (
+      !this.#started ||
+      this.#stopped ||
+      this.#quitting ||
+      this.#isNoFocus()
+    ) {
+      this.#clearTrayRecoveryState();
       this.#clearTrayHealthTimer();
       return;
     }
     if (this.#dockHidden || this.#readDockVisible() === false) {
+      this.#trayUnavailableRestorePending = true;
+      this.#ensureTrayHealthWatch();
       this.#ctx?.log.warn("dock_visibility.tray_lost_restoring_dock", {});
       void this.restoreDock("tray_unavailable");
+    }
+  }
+
+  #syncExternalDockVisible(): void {
+    if (this.#dockHidden && this.#readDockVisible() === true) {
+      this.#dockHidden = false;
+      this.#clearTrayRecoveryState();
+      this.#clearTrayHealthTimer();
+      this.#emitIfChanged();
     }
   }
 
   #ensureTrayHealthWatch(): void {
     if (this.#trayHealthTimer || this.#trayHealthIntervalMs <= 0) return;
     this.#trayHealthTimer = setInterval(() => {
-      if (this.#stopped || this.#quitting || !this.#dockHidden) {
+      if (
+        !this.#started ||
+        this.#stopped ||
+        this.#quitting ||
+        this.#isNoFocus()
+      ) {
+        this.#clearTrayRecoveryState();
+        this.#clearTrayHealthTimer();
+        return;
+      }
+      this.#syncExternalDockVisible();
+      if (!this.#dockHidden && this.#readDockVisible() !== false) {
+        this.#clearTrayRecoveryState();
         this.#clearTrayHealthTimer();
         return;
       }
       if (!this.#isTrayAvailableSync()) {
-        this.#clearTrayHealthTimer();
-        this.#handleTrayLost();
+        // Keep the health watch running until Dock is actually confirmed
+        // visible so a delayed rejection of `dock.show()` never orphans recovery.
+        if (this.#restoreInFlight || this.#trayLossRestoreTimer) {
+          return;
+        }
+        if (this.#trayLossRestoreAttempts < this.#maxTrayLossRestoreRetries) {
+          this.#handleTrayLost();
+        } else {
+          this.#clearTrayHealthTimer();
+        }
       }
     }, this.#trayHealthIntervalMs);
     this.#trayHealthTimer.unref?.();
+  }
+
+  #clearTrayRecoveryState(): void {
+    this.#trayUnavailableRestorePending = false;
+    this.#trayLossRestoreAttempts = 0;
+    this.#emergencyWindowRecovered = false;
+    this.#clearTrayLossRestoreTimer();
   }
 
   #clearHideRetryTimer(): void {
@@ -606,6 +811,12 @@ export class DockVisibilityLingerxModule implements Module {
     if (!this.#trayHealthTimer) return;
     clearInterval(this.#trayHealthTimer);
     this.#trayHealthTimer = undefined;
+  }
+
+  #clearTrayLossRestoreTimer(): void {
+    if (!this.#trayLossRestoreTimer) return;
+    clearTimeout(this.#trayLossRestoreTimer);
+    this.#trayLossRestoreTimer = undefined;
   }
 
   #readDockVisible(): boolean | undefined {

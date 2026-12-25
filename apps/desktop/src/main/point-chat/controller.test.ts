@@ -1243,4 +1243,26 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
 
     await h.host.stop("quit");
   });
+
+  it("passes skipTransformProcessType: true when disabling alwaysOnTop on macOS so Point & Chat unpinning does not pop the hidden Dock back", async () => {
+    const { applyPointChatAlwaysOnTop } = await import("./panel-helpers.js");
+    const win = {
+      setAlwaysOnTop: vi.fn(),
+      setVisibleOnAllWorkspaces: vi.fn(),
+      setMenuBarVisibility: vi.fn(),
+    } as unknown as import("electron").BrowserWindow;
+
+    applyPointChatAlwaysOnTop(win, "darwin", true);
+    expect(win.setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, {
+      visibleOnFullScreen: true,
+      skipTransformProcessType: true,
+    });
+    expect(win.setAlwaysOnTop).toHaveBeenCalledWith(true, "floating");
+
+    applyPointChatAlwaysOnTop(win, "darwin", false);
+    expect(win.setAlwaysOnTop).toHaveBeenCalledWith(false);
+    expect(win.setVisibleOnAllWorkspaces).toHaveBeenCalledWith(false, {
+      skipTransformProcessType: true,
+    });
+  });
 });
