@@ -7,7 +7,7 @@ import {
   Note01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type {
@@ -37,6 +37,12 @@ import {
   readHandoffBriefState,
   writeHandoffBriefState,
 } from "./handoff-brief-storage";
+
+const LazyHandoffVerificationRollup = lazy(async () => ({
+  default: (
+    await import("../verification-rollup-lingerx/verification-rollup-mounts")
+  ).HandoffVerificationRollup,
+}));
 
 function statusMessage(status: HandoffAttemptStatus, t: Translate) {
   switch (status) {
@@ -303,6 +309,22 @@ function HandoffBriefPanelBody({
     [brief, snoozedUntil],
   );
 
+  const pendingDecisionWorkItemIds = useMemo(
+    () =>
+      new Set(
+        (Array.isArray(inbox.decisions) ? inbox.decisions : [])
+          .filter(
+            (decision) =>
+              decision?.card?.status === "pending" &&
+              Boolean(decision.alter_ego_task_id),
+          )
+          .map((decision) => decision.alter_ego_task_id!),
+      ),
+    [inbox.decisions],
+  );
+  const hasVerificationRollupCandidates =
+    workItems.length + runningTasks.length >= 2;
+
   const generate = () => {
     const parsed = new Date(startValue);
     const sinceMs = Number.isFinite(parsed.getTime())
@@ -412,6 +434,21 @@ function HandoffBriefPanelBody({
             </button>
           </div>
         </div>
+
+        {hasVerificationRollupCandidates ? (
+          <div className="mt-3">
+            <Suspense fallback={null}>
+              <LazyHandoffVerificationRollup
+                failedRooms={failedRooms}
+                onOpenConversation={onOpenConversation}
+                pendingDecisionWorkItemIds={pendingDecisionWorkItemIds}
+                runningTasks={runningTasks}
+                tenantId={tenantId}
+                workItems={workItems}
+              />
+            </Suspense>
+          </div>
+        ) : null}
 
         {brief ? (
           <div className="mt-3 flex flex-col gap-3">

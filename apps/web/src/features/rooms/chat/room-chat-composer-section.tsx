@@ -89,6 +89,11 @@ import {
   setRecoveredEditDraftStatus,
   subscribeRecoveredEditDraft,
 } from "./edit-recovery-lingerx/edit-target-recovery-store";
+import {
+  consumePendingVerificationFollowUp,
+  getPendingVerificationFollowUp,
+  subscribePendingVerificationFollowUp,
+} from "../verification-rollup-lingerx/verification-rollup-followup-store";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
 import { MessageComposer, type MessageComposition } from "./message-composer";
 import {
@@ -634,6 +639,51 @@ export function RoomChatComposerSection({
     getEditRecoverySnapshot,
     getEditRecoverySnapshot,
   );
+
+  const verificationFollowUpScope = useMemo(
+    () => ({
+      accountId: draftScope.accountId,
+      roomId: draftScope.roomId,
+      tenantId,
+    }),
+    [draftScope.accountId, draftScope.roomId, tenantId],
+  );
+  const subscribeVerificationFollowUp = useCallback(
+    (listener: () => void) =>
+      subscribePendingVerificationFollowUp(verificationFollowUpScope, listener),
+    [verificationFollowUpScope],
+  );
+  const getVerificationFollowUpSnapshot = useCallback(
+    () => getPendingVerificationFollowUp(verificationFollowUpScope),
+    [verificationFollowUpScope],
+  );
+  const pendingVerificationFollowUp = useSyncExternalStore(
+    subscribeVerificationFollowUp,
+    getVerificationFollowUpSnapshot,
+    getVerificationFollowUpSnapshot,
+  );
+
+  useEffect(() => {
+    if (!pendingVerificationFollowUp || !canComposeInRoom) return;
+    const consumed = consumePendingVerificationFollowUp(
+      verificationFollowUpScope,
+      pendingVerificationFollowUp.id,
+    );
+    if (!consumed) return;
+    if (
+      !interactions.selectedContextMessages.some(
+        (item) => item.id === consumed.message.id,
+      )
+    ) {
+      interactions.holdReply(consumed.message);
+    }
+    interactions.composerRef.current?.focus();
+  }, [
+    canComposeInRoom,
+    interactions,
+    pendingVerificationFollowUp,
+    verificationFollowUpScope,
+  ]);
 
   useEffect(() => {
     if (!recoveredEditEntry || recoveredEditEntry.status !== "pending") return;
