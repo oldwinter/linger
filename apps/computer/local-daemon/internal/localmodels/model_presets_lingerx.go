@@ -34,9 +34,11 @@ const (
 	maxModelPresetBodyBytes     = 8 * 1024
 	modelPresetRenameRetries    = 10
 	modelPresetRenameRetryDelay = 25 * time.Millisecond
+)
 
-	// Hard server-side bounds preventing malformed presets from exhausting host
-	// memory or passing invalid runtime values.
+// Server-side clamping bounds preventing malformed presets from exhausting host
+// memory or passing invalid runtime values.
+const (
 	ModelPresetMinContextTokens uint64  = 512
 	ModelPresetMaxContextTokens uint64  = 262144
 	ModelPresetMinTemperature   float64 = 0.0
