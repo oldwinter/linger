@@ -1,0 +1,356 @@
+package agentruntimestate
+
+import (
+	"encoding/json"
+	"errors"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+const (
+	// MaxRuntimeCommands bounds the number of slash commands persisted or
+	// projected per Runtime diagnostic entry.
+	MaxRuntimeCommands = 200
+	// MaxRuntimeDirectiveCommands bounds the number of slash commands attached
+	// to a single Human Message.
+	MaxRuntimeDirectiveCommands = 8
+	// MaxRuntimeCommandNameRunes bounds a normalized slash command slug.
+	MaxRuntimeCommandNameRunes = 64
+	// MaxRuntimeCommandDescriptionRunes bounds a Runtime command description.
+	MaxRuntimeCommandDescriptionRunes = 500
+	// MaxRuntimeCommandHintRunes bounds a Runtime command input hint.
+	MaxRuntimeCommandHintRunes = 240
+	// MaxRuntimeDirectivePromptBodyRunes bounds a RuntimeDirectives prompt body.
+	MaxRuntimeDirectivePromptBodyRunes = 50000
+	// MaxGoalObjectiveRunes bounds the public objective summary carried in GoalState.
+	MaxGoalObjectiveRunes = 2000
+)
+
+var (
+	runtimeCommandNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+	// ErrInvalidRuntimeDirectives reports malformed or disallowed runtime_directives.
+	ErrInvalidRuntimeDirectives = errors.New("runtime_directives is invalid")
+)
+
+// RuntimeCommandInput describes optional argument hints for an ACP slash command.
+type RuntimeCommandInput struct {
+	Hint string `json:"hint,omitempty"`
+}
+
+// RuntimeCommand describes one slash command advertised by an ACP Runtime.
+type RuntimeCommand struct {
+	Name        string               `json:"name"`
+	Description string               `json:"description,omitempty"`
+	Input       *RuntimeCommandInput `json:"input,omitempty"`
+}
+
+// RuntimeDirectives carries structured, explicit slash-command directives for
+// an Agent Run so runtimes such as Antigravity can hoist native commands
+// without parsing natural-language prose.
+type RuntimeDirectives struct {
+	Runtime    string   `json:"runtime,omitempty"`
+	Commands   []string `json:"commands"`
+	PromptBody string   `json:"prompt_body,omitempty"`
+}
+
+// GoalState describes the structured lifecycle state of a Goal Run.
+type GoalState struct {
+	Status    string `json:"status"`
+	Objective string `json:"objective,omitempty"`
+	StartedAt string `json:"started_at,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// NormalizeRuntimeCommandName trims whitespace, strips at most one leading '/',
+// lowercases the result, and checks ^[a-z0-9][a-z0-9_-]*$ within the length cap.
+func NormalizeRuntimeCommandName(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	normalized := strings.ToLower(trimmed)
+	if len(normalized) == 0 || len(normalized) > MaxRuntimeCommandNameRunes {
+		return "", false
+	}
+	if !runtimeCommandNamePattern.MatchString(normalized) {
+		return "", false
+	}
+	return normalized, true
+}
+
+func trimAndCapRunes(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(trimmed) <= maxRunes {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	return strings.TrimSpace(string(runes[:maxRunes]))
+}
+
+// NormalizeRuntimeCommands validates, deduplicates (preserving first-seen order),
+// trims descriptions and input hints, and caps raw commands at MaxRuntimeCommands.
+// Invalid entries are dropped; nil is returned when no valid commands remain.
+func NormalizeRuntimeCommands(raw []RuntimeCommand) []RuntimeCommand {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, min(len(raw), MaxRuntimeCommands))
+	commands := make([]RuntimeCommand, 0, min(len(raw), MaxRuntimeCommands))
+	for _, entry := range raw {
+		if len(commands) >= MaxRuntimeCommands {
+			break
+		}
+		name, ok := NormalizeRuntimeCommandName(entry.Name)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		cmd := RuntimeCommand{
+			Name:        name,
+			Description: trimAndCapRunes(entry.Description, MaxRuntimeCommandDescriptionRunes),
+		}
+		if entry.Input != nil {
+			if hint := trimAndCapRunes(entry.Input.Hint, MaxRuntimeCommandHintRunes); hint != "" {
+				cmd.Input = &RuntimeCommandInput{Hint: hint}
+			}
+		}
+		commands = append(commands, cmd)
+	}
+	if len(commands) == 0 {
+		return nil
+	}
+	return commands
+}
+
+// NormalizeRuntimeDiagnosticsCommands validates that raw is a JSON array and
+// normalizes any available_commands field present on each diagnostic entry.
+// Malformed or empty available_commands fields are omitted rather than failing
+// unrelated runtime diagnostics ingestion.
+func NormalizeRuntimeDiagnosticsCommands(raw json.RawMessage) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, ErrInvalid
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, ErrInvalid
+	}
+	normalized := make([]any, 0, len(entries))
+	for _, entry := range entries {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(entry, &obj); err != nil || obj == nil {
+			var fallback any
+			if err := json.Unmarshal(entry, &fallback); err != nil {
+				return nil, ErrInvalid
+			}
+			normalized = append(normalized, fallback)
+			continue
+		}
+		if rawCommands, exists := obj["available_commands"]; exists {
+			var parsed []RuntimeCommand
+			if err := json.Unmarshal(rawCommands, &parsed); err != nil {
+				delete(obj, "available_commands")
+			} else if clean := NormalizeRuntimeCommands(parsed); len(clean) == 0 {
+				delete(obj, "available_commands")
+			} else {
+				encoded, err := json.Marshal(clean)
+				if err != nil {
+					return nil, ErrInvalid
+				}
+				obj["available_commands"] = encoded
+			}
+		}
+		out := make(map[string]any, len(obj))
+		for key, value := range obj {
+			var decoded any
+			if err := json.Unmarshal(value, &decoded); err != nil {
+				return nil, ErrInvalid
+			}
+			out[key] = decoded
+		}
+		normalized = append(normalized, out)
+	}
+	canonical, err := canonicalJSON(normalized)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	return canonical, nil
+}
+
+// NormalizeRuntimeDirectives validates and normalizes user-submitted
+// RuntimeDirectives. It requires 1..MaxRuntimeDirectiveCommands valid command
+// slugs (stripping at most one leading '/' and lowercasing), defensively
+// blocks "usage" (which hangs agy ACP session/prompt), deduplicates while
+// preserving order, and trims prompt_body (preserving internal newlines).
+func NormalizeRuntimeDirectives(raw *httpapi.RuntimeDirectives) (*RuntimeDirectives, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if len(raw.Commands) == 0 || len(raw.Commands) > MaxRuntimeDirectiveCommands {
+		return nil, ErrInvalidRuntimeDirectives
+	}
+	seen := make(map[string]struct{}, len(raw.Commands))
+	commands := make([]string, 0, len(raw.Commands))
+	for _, candidate := range raw.Commands {
+		name, ok := NormalizeRuntimeCommandName(candidate)
+		if !ok || name == "usage" {
+			return nil, ErrInvalidRuntimeDirectives
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		commands = append(commands, name)
+	}
+	if len(commands) == 0 {
+		return nil, ErrInvalidRuntimeDirectives
+	}
+	result := &RuntimeDirectives{
+		Commands: commands,
+	}
+	if raw.Runtime != nil {
+		runtimeName := strings.ToLower(strings.TrimSpace(*raw.Runtime))
+		if runtimeName != "" {
+			if len(runtimeName) > MaxRuntimeCommandNameRunes || !runtimeCommandNamePattern.MatchString(runtimeName) {
+				return nil, ErrInvalidRuntimeDirectives
+			}
+			result.Runtime = runtimeName
+		}
+	}
+	if raw.PromptBody != nil {
+		body := *raw.PromptBody
+		if !utf8.ValidString(body) || strings.ContainsRune(body, 0) {
+			return nil, ErrInvalidRuntimeDirectives
+		}
+		trimmed := strings.TrimSpace(body)
+		if utf8.RuneCountInString(trimmed) > MaxRuntimeDirectivePromptBodyRunes {
+			return nil, ErrInvalidRuntimeDirectives
+		}
+		result.PromptBody = trimmed
+	}
+	return result, nil
+}
+
+// NormalizeGoalState validates and normalizes a GoalState payload offered on a
+// status.changed presentation event.
+func NormalizeGoalState(raw *GoalState) (*GoalState, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if !httpapi.GoalStateStatus(raw.Status).Valid() {
+		return nil, ErrInvalid
+	}
+	if !utf8.ValidString(raw.Objective) || strings.ContainsRune(raw.Objective, 0) {
+		return nil, ErrInvalid
+	}
+	objective := trimAndCapRunes(raw.Objective, MaxGoalObjectiveRunes)
+	startedAt, err := normalizeOptionalRFC3339(raw.StartedAt)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	updatedAt, err := normalizeOptionalRFC3339(raw.UpdatedAt)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	return &GoalState{
+		Status:    raw.Status,
+		Objective: objective,
+		StartedAt: startedAt,
+		UpdatedAt: updatedAt,
+	}, nil
+}
+
+func normalizeOptionalRFC3339(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		return "", err
+	}
+	return parsed.UTC().Format(time.RFC3339Nano), nil
+}
+
+// ResolveTerminalGoalState converts a persisted GoalState into its terminal
+// state when a Run stops, preserving already-terminal states (such as a soft-
+// cancelled Goal Run) and transitioning an active goal to completed or cancelled.
+func ResolveTerminalGoalState(prior *GoalState, intent string, now time.Time) *GoalState {
+	if prior == nil {
+		return nil
+	}
+	resolved := *prior
+	if resolved.Status == string(httpapi.GoalStateStatusActive) {
+		if intent == "complete" {
+			resolved.Status = string(httpapi.GoalStateStatusCompleted)
+		} else {
+			resolved.Status = string(httpapi.GoalStateStatusCancelled)
+		}
+		if !now.IsZero() {
+			resolved.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	return &resolved
+}
+
+// ExtractGoalStateFromEventPayload decodes goal_state from a persisted
+// status.changed event payload and projects it into the public GoalState model,
+// reconciling active states against terminal Run status when needed.
+func ExtractGoalStateFromEventPayload(raw json.RawMessage, runStatus string, finishedAt pgtype.Timestamptz) *httpapi.GoalState {
+	if len(raw) == 0 {
+		return nil
+	}
+	var envelope struct {
+		GoalState *GoalState `json:"goal_state"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope.GoalState == nil {
+		return nil
+	}
+	normalized, err := NormalizeGoalState(envelope.GoalState)
+	if err != nil || normalized == nil {
+		return nil
+	}
+	if normalized.Status == string(httpapi.GoalStateStatusActive) {
+		switch runStatus {
+		case "succeeded":
+			normalized.Status = string(httpapi.GoalStateStatusCompleted)
+			if finishedAt.Valid {
+				normalized.UpdatedAt = finishedAt.Time.UTC().Format(time.RFC3339Nano)
+			}
+		case "failed", "canceled":
+			normalized.Status = string(httpapi.GoalStateStatusCancelled)
+			if finishedAt.Valid {
+				normalized.UpdatedAt = finishedAt.Time.UTC().Format(time.RFC3339Nano)
+			}
+		}
+	}
+	model := &httpapi.GoalState{
+		Status: httpapi.GoalStateStatus(normalized.Status),
+	}
+	if normalized.Objective != "" {
+		objective := normalized.Objective
+		model.Objective = &objective
+	}
+	if normalized.StartedAt != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, normalized.StartedAt); err == nil {
+			utc := ts.UTC()
+			model.StartedAt = &utc
+		}
+	}
+	if normalized.UpdatedAt != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, normalized.UpdatedAt); err == nil {
+			utc := ts.UTC()
+			model.UpdatedAt = &utc
+		}
+	}
+	return model
+}

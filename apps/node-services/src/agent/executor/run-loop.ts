@@ -38,9 +38,11 @@ import {
   type AgentInput,
   type AgentProvider,
   type AgentRun,
+  type GoalState,
   type ProviderCompactOptions,
   type ProviderRunContext,
   type RunResult,
+  type RuntimeDirectives,
   type RuntimeExecutionFailure,
   type RuntimeSession,
   ProviderRunAdmissionUnavailableError,
@@ -109,9 +111,15 @@ import { allowsSteerDelivery, runKind } from "./run-kind.js";
 import { TeamHubRuntimeStateError } from "./teamhub-runtime-state-client.js";
 import {
   DEFAULT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS,
+  resolveWaitingBackgroundIdleTimeoutMs,
   WaitingBackgroundWatchdog,
   type WaitingBackgroundTimeoutSnapshot,
 } from "./waiting-background-watchdog.js";
+import {
+  batchHasCancelGoal,
+  isGoalModeDirectives,
+  selectBatchRuntimeDirectives,
+} from "../prompt/accepted-notification.js";
 
 export const formatMessagesForRuntime = (
   messages: NonEmptyReadonlyArray<Message>,
@@ -227,6 +235,7 @@ interface ActiveExecution {
   readonly replyDelivery: ReplyDelivery;
   readonly observedMessages: Message[];
   readonly stopHook: { replyConfirmed: boolean; blocked: boolean };
+  readonly onSoftCancelGoal: () => Promise<void>;
   acceptingSteers: boolean;
 }
 
@@ -311,6 +320,9 @@ interface LocalRunExecution {
   readonly observedMessages: Message[];
   readonly stopHook: { replyConfirmed: boolean; blocked: boolean };
   readonly emptyTurn: EmptyTurnState;
+  runtimeDirectives?: RuntimeDirectives;
+  goalState?: GoalState;
+  goalStateActivePublished?: boolean;
   worktreeSummary?: RunWorktreeSummary;
 }
 
@@ -1515,9 +1527,20 @@ export class RunLoop {
             runId,
             execution.statusProvenance,
             execution.runContext.executionEpoch,
-            { initialStatus: { type: "status.changed", status: "queued" } },
+            {
+              initialStatus: {
+                type: "status.changed",
+                status: "queued",
+                ...(execution.goalState
+                  ? { goalState: execution.goalState }
+                  : {}),
+              },
+            },
           ).then((session) => {
             execution.runtimeStatus = session;
+            if (session && execution.goalState) {
+              execution.goalStateActivePublished = true;
+            }
             return session;
           }));
 
@@ -1600,7 +1623,10 @@ export class RunLoop {
         }
       },
       {
-        idleTimeoutMs: this.#waitingBackgroundIdleTimeoutMs,
+        idleTimeoutMs: resolveWaitingBackgroundIdleTimeoutMs(
+          this.#waitingBackgroundIdleTimeoutMs,
+          execution.runtimeDirectives,
+        ),
         signal: AbortSignal.any([controller.signal, watchdogStop.signal]),
         onTimeout: (snapshot) => {
           if (controller.signal.aborted) return;
@@ -1761,7 +1787,19 @@ export class RunLoop {
         runId,
         execution.statusProvenance,
         execution.runContext.executionEpoch,
+        execution.goalState
+          ? {
+              initialStatus: {
+                type: "status.changed",
+                status: "working",
+                goalState: execution.goalState,
+              },
+            }
+          : undefined,
       );
+      if (execution.runtimeStatus && execution.goalState) {
+        execution.goalStateActivePublished = true;
+      }
     } else if (execution.runtimeStatus?.markReady) {
       try {
         await execution.runtimeStatus.markReady();
@@ -1787,6 +1825,28 @@ export class RunLoop {
         });
       }
     }
+    if (
+      execution.runtimeStatus &&
+      execution.goalState?.status === "active" &&
+      !execution.goalStateActivePublished
+    ) {
+      try {
+        await execution.runtimeStatus.publish([
+          {
+            type: "status.changed",
+            status: "working",
+            goalState: execution.goalState,
+          },
+        ]);
+        execution.goalStateActivePublished = true;
+      } catch (error) {
+        this.#logger.log("warn", "runtime_status.goal_state_publish_failed", {
+          runId,
+          goalStatus: execution.goalState.status,
+          error,
+        });
+      }
+    }
     return execution.runtimeStatus;
   }
 
@@ -1802,6 +1862,22 @@ export class RunLoop {
     const prepareMessagesMs = Math.round(
       performance.now() - prepareMessagesStartedAt,
     );
+    const runtimeDirectives = selectBatchRuntimeDirectives(messages);
+    execution.runtimeDirectives = runtimeDirectives;
+    if (isGoalModeDirectives(runtimeDirectives) && !execution.goalState) {
+      const startedAt = new Date().toISOString();
+      const trimmedObjective = runtimeDirectives?.prompt_body?.trim();
+      const objective =
+        trimmedObjective && trimmedObjective.length > 0
+          ? [...trimmedObjective].slice(0, 2000).join("")
+          : undefined;
+      execution.goalState = {
+        status: "active",
+        ...(objective !== undefined ? { objective } : {}),
+        started_at: startedAt,
+        updated_at: startedAt,
+      };
+    }
     const input: AgentInput = {
       type: "text",
       text: withProfileUpdate(
@@ -1814,6 +1890,7 @@ export class RunLoop {
           .join("\n\n"),
         execution.profileUpdate,
       ),
+      ...(runtimeDirectives ? { runtimeDirectives } : {}),
     };
     const preparationActivationFinishedAtMs = this.#activationFinishedAtMs?.();
     this.#logger.log("info", "local_run.preparation_timing", {
@@ -2123,6 +2200,7 @@ export class RunLoop {
       replyDelivery,
       observedMessages: execution.observedMessages,
       stopHook: execution.stopHook,
+      onSoftCancelGoal: () => this.#transitionGoalState(execution, "cancelled"),
     };
     this.#activeExecution = active;
     this.#clearRecoveredSteerMessages?.(runId);
@@ -2166,6 +2244,7 @@ export class RunLoop {
     const statusDrainStartedAt = performance.now();
     await this.#settleRuntimeStatusEvents(execution);
     await this.#publishFinalUsageUpdate(execution);
+    await this.#transitionGoalState(execution, "completed");
     const runtimeStatusDrainMs = performance.now() - statusDrainStartedAt;
     const terminal = await this.#completedTerminal(
       execution,
@@ -2484,6 +2563,7 @@ export class RunLoop {
     try {
       await this.#settleRuntimeStatusEvents(execution);
       await this.#publishFinalUsageUpdate(execution);
+      await this.#transitionGoalState(execution, "cancelled");
       terminal = failedRunTerminal(
         error,
         controller.signal,
@@ -3007,6 +3087,51 @@ export class RunLoop {
     }
   }
 
+  async #transitionGoalState(
+    execution: LocalRunExecution,
+    nextStatus: "completed" | "cancelled",
+  ): Promise<void> {
+    const current = execution.goalState;
+    if (!current || current.status !== "active") return;
+    const next: GoalState = {
+      ...current,
+      status: nextStatus,
+      updated_at: new Date().toISOString(),
+    };
+    execution.goalState = next;
+    if (execution.runtimeStatusOpening) {
+      try {
+        execution.runtimeStatus ??= await execution.runtimeStatusOpening;
+      } catch {
+        // Opening errors are logged by the status lifecycle; do not block finish.
+      }
+      execution.runtimeStatusOpening = null;
+    }
+    const status = execution.runtimeStatus;
+    if (!status) return;
+    const reconcileRevocation = (error: unknown) =>
+      this.#reconcileRevocation(execution, error);
+    try {
+      await status.publish(
+        [{ type: "status.changed", status: "working", goalState: next }],
+        this.#state.reconcileRevokedLocalRun ? reconcileRevocation : undefined,
+      );
+    } catch (error) {
+      try {
+        if (await reconcileRevocation(error)) {
+          return;
+        }
+      } catch {
+        // Best effort.
+      }
+      this.#logger.log("warn", "runtime_status.goal_state_publish_failed", {
+        runId: execution.runId,
+        goalStatus: nextStatus,
+        error,
+      });
+    }
+  }
+
   /** Merges confirmed applied steers preserved from an interrupted session recovery onto a claim without gating on #firstSessionRun (so an intervening chat running first in the replacement session cannot drop them) and without duplicating inputs already returned by TeamHub. */
   #mergeRecoveredSteerMessages(
     runId: string,
@@ -3283,6 +3408,9 @@ export class RunLoop {
       target.replyDelivery.observeInputs(messages);
       if (messages.some(awaitsReply)) {
         target.stopHook.replyConfirmed = false;
+      }
+      if (batchHasCancelGoal(messages)) {
+        await target.onSoftCancelGoal();
       }
       this.#preparation.report({
         runId: target.runId,

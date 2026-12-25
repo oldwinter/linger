@@ -5225,6 +5225,27 @@ func (e GenerationLanguageRequestLanguage) Valid() bool {
 	}
 }
 
+// Defines values for GoalStateStatus.
+const (
+	GoalStateStatusActive    GoalStateStatus = "active"
+	GoalStateStatusCancelled GoalStateStatus = "cancelled"
+	GoalStateStatusCompleted GoalStateStatus = "completed"
+)
+
+// Valid indicates whether the value is a known member of the GoalStateStatus enum.
+func (e GoalStateStatus) Valid() bool {
+	switch e {
+	case GoalStateStatusActive:
+		return true
+	case GoalStateStatusCancelled:
+		return true
+	case GoalStateStatusCompleted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GoogleAuthMode.
 const (
 	GoogleAuthModeComposio    GoogleAuthMode = "composio"
@@ -19379,10 +19400,13 @@ type AgentRuntimePresentationOutputCreatedEventSurface string
 // AgentRuntimeStoppedStatusChangedEvent defines model for AgentRuntimeStoppedStatusChangedEvent.
 type AgentRuntimeStoppedStatusChangedEvent struct {
 	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. waiting_background_timeout means the Run remained in waiting_background with no substantive progress beyond its configured idle timeout and was terminated to unblock subsequent queued work. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
-	Failure *AgentRuntimeExecutionFailure                `json:"failure,omitempty"`
-	Outcome AgentRuntimeStoppedStatusChangedEventOutcome `json:"outcome"`
-	Status  string                                       `json:"status"`
-	Type    string                                       `json:"type"`
+	Failure *AgentRuntimeExecutionFailure `json:"failure,omitempty"`
+
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState                                   `json:"goal_state,omitempty"`
+	Outcome   AgentRuntimeStoppedStatusChangedEventOutcome `json:"outcome"`
+	Status    string                                       `json:"status"`
+	Type      string                                       `json:"type"`
 
 	// UnconfirmedInputIds Follow-up inputs whose application to this Run could not be confirmed. Does not change the Run outcome.
 	UnconfirmedInputIds *[]string `json:"unconfirmed_input_ids,omitempty"`
@@ -19468,6 +19492,9 @@ type AgentRuntimeUsageUpdatedEvent struct {
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
 type AgentRuntimeWorkingStatusChangedEvent struct {
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState `json:"goal_state,omitempty"`
+
 	// QueueAhead Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
@@ -24566,6 +24593,21 @@ type GitHubRepositoryPage struct {
 	Repositories []GitHubRepository `json:"repositories"`
 }
 
+// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+type GoalState struct {
+	Objective *string `json:"objective,omitempty"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt *Timestamp      `json:"started_at,omitempty"`
+	Status    GoalStateStatus `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// GoalStateStatus defines model for GoalStateStatus.
+type GoalStateStatus string
+
 // GoogleAuthMode Connector authentication mode distinguishing local BYO Google Cloud OAuth from Composio-managed accounts.
 type GoogleAuthMode string
 
@@ -27139,6 +27181,9 @@ type LocalComputerPage struct {
 type LocalComputerRuntime struct {
 	// AccountEmail Optional non-secret active login email observed for this Runtime on the Computer.
 	AccountEmail *string `json:"account_email,omitempty"`
+
+	// AvailableCommands Optional slash commands advertised by an ACP Runtime (such as Antigravity) via available_commands_update. Omitted when none were reported.
+	AvailableCommands *[]RuntimeCommand `json:"available_commands,omitempty"`
 
 	// AvailableVersion Newer pinned version available for one-click update on this Computer when strictly higher than the active version.
 	AvailableVersion *string                          `json:"available_version,omitempty"`
@@ -30066,6 +30111,9 @@ type Message struct {
 	Attachments []MessageAttachment `json:"attachments"`
 	Author      ActorRef            `json:"author"`
 
+	// CancelGoal Present and true when a Human steer Message explicitly requests soft-cancelling an active Goal Run so the Agent wraps up gracefully and transitions goal_state to cancelled.
+	CancelGoal *bool `json:"cancel_goal,omitempty"`
+
 	// Card A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; all AnotherMe setup kinds use profile_setup.
 	Card *DecisionRequestedMessageCard `json:"card,omitempty"`
 
@@ -30119,8 +30167,11 @@ type Message struct {
 	RoomSeq *int64 `json:"room_seq,omitempty"`
 
 	// RoutineName Human-only display label for an Agent Message produced by a fired Room Routine. Omitted when provenance or the name is unavailable.
-	RoutineName *string          `json:"routine_name,omitempty"`
-	Segments    []MessageSegment `json:"segments"`
+	RoutineName *string `json:"routine_name,omitempty"`
+
+	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
+	Segments          []MessageSegment   `json:"segments"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id                    `json:"tenant_id"`
@@ -30306,6 +30357,9 @@ type MessageCreateRequest struct {
 	// AttachmentUploadIds Unexpired upload credentials issued to the same Human in this Room. Each upload attaches to one Message only; TeamHub appends exact ordinary Document Version file segments in array order.
 	AttachmentUploadIds *[]AttachmentUploadToken `json:"attachment_upload_ids,omitempty"`
 
+	// CancelGoal Optional soft-cancel flag for steer Messages targeting an active Goal Run. Requires delivery_mode='steer'.
+	CancelGoal *bool `json:"cancel_goal,omitempty"`
+
 	// ContextDocumentVersionIds Ordered exact Document Versions selected as immutable Agent context. TeamHub derives provenance from each Version, requires the current Human to remain authorized for both the source Room and this target Room, and persists the Versions as Message attachments without downloading or re-uploading their bytes. A later Version of the same Document never changes this selection.
 	ContextDocumentVersionIds *[]Id `json:"context_document_version_ids,omitempty"`
 
@@ -30325,9 +30379,12 @@ type MessageCreateRequest struct {
 	} `json:"expected_membership,omitempty"`
 
 	// MessageKind Human Message creation only accepts conversation. TeamHub uses conversation when omitted.
-	MessageKind *MessageKind     `json:"message_kind,omitempty"`
-	RawMessage  string           `json:"raw_message"`
-	Segments    []MessageSegment `json:"segments"`
+	MessageKind *MessageKind `json:"message_kind,omitempty"`
+	RawMessage  string       `json:"raw_message"`
+
+	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
+	Segments          []MessageSegment   `json:"segments"`
 
 	// VoiceLiveTurn Marks a Human Message as a turn the caller's own active chat_live VoiceSession answers. TeamHub records it once for that turn. A turn the live model handed to a live task (start_task or reply_to_task) is routed to Room Agents as usual; any other turn does not wake them. The marker never grants authority.
 	VoiceLiveTurn *VoiceLiveTurnMarker `json:"voice_live_turn,omitempty"`
@@ -33508,6 +33565,9 @@ type RoomRunStatus struct {
 	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	FinishedAt *Timestamp `json:"finished_at,omitempty"`
 
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState `json:"goal_state,omitempty"`
+
 	// QueueAhead Optional count of active or queued runs ahead of a starting Run waiting to run.
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
@@ -34179,6 +34239,25 @@ type RunLocalHealthCheckupResponse struct {
 
 	// Report Complete locally computed diagnostic checkup report with ranked findings and frozen metrics.
 	Report LocalHealthReport `json:"report"`
+}
+
+// RuntimeCommand defines model for RuntimeCommand.
+type RuntimeCommand struct {
+	Description *string              `json:"description,omitempty"`
+	Input       *RuntimeCommandInput `json:"input,omitempty"`
+	Name        string               `json:"name"`
+}
+
+// RuntimeCommandInput defines model for RuntimeCommandInput.
+type RuntimeCommandInput struct {
+	Hint *string `json:"hint,omitempty"`
+}
+
+// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
+type RuntimeDirectives struct {
+	Commands   []string `json:"commands"`
+	PromptBody *string  `json:"prompt_body,omitempty"`
+	Runtime    *string  `json:"runtime,omitempty"`
 }
 
 // RuntimePermissionComputerApp Per-app desktop control approval metadata when a runtime_permission card grants window-scoped control of one macOS application.

@@ -302,6 +302,9 @@ func (s *Service) ListMessages(ctx context.Context, accountID, roomID string, pa
 		if err == nil {
 			err = ApplyMessageNotice(&model, item.Notice)
 		}
+		if err == nil {
+			err = ApplyMessageRuntimeDirectives(&model, item.RuntimeDirectives, item.CancelGoal)
+		}
 		if err != nil {
 			return httpapi.MessagePage{}, internal("decode message content", err)
 		}
@@ -356,6 +359,9 @@ func (s *Service) GetMessage(ctx context.Context, accountID, roomID, messageID s
 	model, err := messageModel(message.ID, message.TenantID, message.RoomID, message.RoomSeq, message.Body, message.Segments, message.MessageKind, message.DeliveryMode, message.CardContextMessageID, message.ReplyToMessageID, message.CardTitle, message.CardKind, message.MentionEveryone, message.CreatedAt, author)
 	if err == nil {
 		err = ApplyMessageNotice(&model, message.Notice)
+	}
+	if err == nil {
+		err = ApplyMessageRuntimeDirectives(&model, message.RuntimeDirectives, message.CancelGoal)
 	}
 	if err != nil {
 		return httpapi.Message{}, internal("decode message content", err)

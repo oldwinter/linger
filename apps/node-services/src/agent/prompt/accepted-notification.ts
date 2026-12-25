@@ -1,4 +1,5 @@
 import type { Message } from "../executor/types.js";
+import type { RuntimeDirectives } from "../executor/provider.js";
 import type { NotificationContextContributor } from "../agent-features/inbox-source/types.js";
 import {
   COMPACT_INBOX_PROMPT_TEMPLATE,
@@ -24,15 +25,196 @@ interface AcceptedNotification {
     id: string;
     body: string;
     author: string;
+    authorType?: "user" | "agent";
     mentioned: boolean;
     deliveryMode?: "queue" | "steer";
     externalTrigger?: boolean;
     externalNonOwner?: boolean;
+    runtimeDirectives?: unknown;
+    runtime_directives?: unknown;
+    cancelGoal?: boolean;
+    cancel_goal?: boolean;
     contextMessageIds?: readonly string[];
     resourceReferences?: readonly InboxResourceReference[];
     teamProtocol?: string;
     teamProtocolSnapshot?: TeamProtocolSnapshot;
   }[];
+}
+
+const RUNTIME_COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const MAX_RUNTIME_DIRECTIVE_COMMANDS = 8;
+const MAX_RUNTIME_DIRECTIVE_PROMPT_BODY_CHARS = 50_000;
+
+/**
+ * Validates and normalizes structured runtime directives carried on a Message
+ * or `acceptedNotification`. Strips at most one leading `/`, lowercases,
+ * deduplicates preserving order, defensively excludes `"usage"`, and returns
+ * exact wire keys `{ runtime?, commands, prompt_body? }`.
+ */
+export function normalizeRuntimeDirectives(
+  raw: unknown,
+): RuntimeDirectives | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (!Array.isArray(record.commands) || record.commands.length === 0) {
+    return undefined;
+  }
+  if (record.commands.length > MAX_RUNTIME_DIRECTIVE_COMMANDS) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const commands: string[] = [];
+  for (const item of record.commands) {
+    if (typeof item !== "string") continue;
+    let candidate = item.trim();
+    if (candidate.startsWith("/")) {
+      candidate = candidate.slice(1);
+    }
+    const normalized = candidate.toLowerCase();
+    if (
+      !RUNTIME_COMMAND_NAME_PATTERN.test(normalized) ||
+      normalized === "usage"
+    ) {
+      continue;
+    }
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    commands.push(normalized);
+  }
+  if (commands.length === 0) return undefined;
+
+  let runtime: string | undefined;
+  if (typeof record.runtime === "string") {
+    const normalizedRuntime = record.runtime.trim().toLowerCase();
+    if (
+      normalizedRuntime.length > 0 &&
+      RUNTIME_COMMAND_NAME_PATTERN.test(normalizedRuntime)
+    ) {
+      runtime = normalizedRuntime;
+    }
+  }
+
+  let promptBody: string | undefined;
+  const rawBody =
+    typeof record.prompt_body === "string"
+      ? record.prompt_body
+      : typeof record.promptBody === "string"
+        ? record.promptBody
+        : undefined;
+  if (rawBody !== undefined && !rawBody.includes("\0")) {
+    const trimmed = rawBody.trim();
+    if (
+      trimmed.length > 0 &&
+      [...trimmed].length <= MAX_RUNTIME_DIRECTIVE_PROMPT_BODY_CHARS
+    ) {
+      promptBody = trimmed;
+    }
+  }
+
+  return {
+    ...(runtime !== undefined ? { runtime } : {}),
+    commands,
+    ...(promptBody !== undefined ? { prompt_body: promptBody } : {}),
+  };
+}
+
+/**
+ * Extracts structured `runtime_directives` from an `acceptedNotification`,
+ * preferring the newest user message carrying valid directives when multiple
+ * messages arrive in one batch.
+ */
+export function extractAcceptedNotificationRuntimeDirectives(
+  payload: Record<string, unknown>,
+): RuntimeDirectives | undefined {
+  const accepted = acceptedNotificationOf(payload);
+  if (!accepted) {
+    return normalizeRuntimeDirectives(
+      payload.runtimeDirectives ?? payload.runtime_directives,
+    );
+  }
+  for (let index = accepted.messages.length - 1; index >= 0; index -= 1) {
+    const item = accepted.messages[index];
+    if (!item || item.authorType === "agent") continue;
+    const directives = normalizeRuntimeDirectives(
+      item.runtimeDirectives ?? item.runtime_directives,
+    );
+    if (directives) return directives;
+  }
+  return undefined;
+}
+
+/**
+ * Reports whether an `acceptedNotification` or Message payload carries an
+ * explicit soft-cancel Goal flag (`cancelGoal` / `cancel_goal`).
+ */
+export function extractAcceptedNotificationCancelGoal(
+  payload: Record<string, unknown>,
+): true | undefined {
+  if (payload.cancelGoal === true || payload.cancel_goal === true) {
+    return true;
+  }
+  const accepted = acceptedNotificationOf(payload);
+  if (!accepted) return undefined;
+  for (const item of accepted.messages) {
+    if (
+      item.authorType !== "agent" &&
+      (item.cancelGoal === true || item.cancel_goal === true)
+    ) {
+      return true;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Selects structured `runtime_directives` for a claimed batch of Messages,
+ * preferring the newest Message in the batch that carries valid directives.
+ */
+export function selectBatchRuntimeDirectives(
+  messages: readonly Message[],
+): RuntimeDirectives | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message) continue;
+    const direct = normalizeRuntimeDirectives(message.runtimeDirectives);
+    if (direct) return direct;
+    const extracted = extractAcceptedNotificationRuntimeDirectives(
+      message as unknown as Record<string, unknown>,
+    );
+    if (extracted) return extracted;
+  }
+  return undefined;
+}
+
+/** Reports whether any Message in a steered batch requests soft-cancelling a Goal Run. */
+export function batchHasCancelGoal(messages: readonly Message[]): boolean {
+  for (const message of messages) {
+    if (message.cancelGoal === true) return true;
+    if (
+      extractAcceptedNotificationCancelGoal(
+        message as unknown as Record<string, unknown>,
+      ) === true
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Reports whether structured `runtime_directives` activate Antigravity Goal
+ * Mode (commands include `"goal"` and runtime is empty or `"antigravity"`).
+ */
+export function isGoalModeDirectives(
+  directives: RuntimeDirectives | undefined,
+): boolean {
+  if (!directives || directives.commands.length === 0) return false;
+  const runtime = directives.runtime?.trim().toLowerCase() ?? "";
+  if (runtime !== "" && runtime !== "antigravity") return false;
+  return directives.commands.some((command) => {
+    const cleaned = command.trim().replace(/^\//u, "").toLowerCase();
+    return cleaned === "goal";
+  });
 }
 
 const acceptedNotificationOf = (
@@ -68,9 +250,21 @@ export const acceptedNotificationInput = (
 ): Message => {
   const message = payload as unknown as Message;
   const accepted = acceptedNotificationOf(payload);
+  const runtimeDirectives =
+    extractAcceptedNotificationRuntimeDirectives(payload);
+  const cancelGoal = extractAcceptedNotificationCancelGoal(payload);
   return accepted
-    ? { ...message, documentReferences: documentReferencesOf(accepted) }
-    : message;
+    ? {
+        ...message,
+        documentReferences: documentReferencesOf(accepted),
+        ...(runtimeDirectives ? { runtimeDirectives } : {}),
+        ...(cancelGoal ? { cancelGoal } : {}),
+      }
+    : {
+        ...message,
+        ...(runtimeDirectives ? { runtimeDirectives } : {}),
+        ...(cancelGoal ? { cancelGoal } : {}),
+      };
 };
 
 // TeamHub queued this durable input with its Message. Rendering never admits
@@ -134,9 +328,14 @@ export const renderAcceptedNotification = (
     sections.length > 0
       ? `${baseMessage}\n\n${sections.join("\n\n")}`
       : baseMessage;
+  const runtimeDirectives =
+    extractAcceptedNotificationRuntimeDirectives(payload);
+  const cancelGoal = extractAcceptedNotificationCancelGoal(payload);
   return {
     ...message,
     documentReferences: documentReferencesOf(accepted),
+    ...(runtimeDirectives ? { runtimeDirectives } : {}),
+    ...(cancelGoal ? { cancelGoal } : {}),
     rawMessage,
     segments: [{ type: "text", content: rawMessage }],
   };
