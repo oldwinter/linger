@@ -1,5 +1,13 @@
 import { defineMessages } from "@/i18n/messages";
 
+export const aboutActionMessages = defineMessages("aboutActions", {
+  open: "Open {target}",
+  openAttribution: "Open the {target}",
+  openProjectRepo: "Open LingerX {target}",
+  copyPath: "Copy {folder} path",
+  copiedPath: "Copied {folder} path",
+});
+
 export const aboutSettingsMessages = defineMessages("aboutSettings", {
   title: "About",
   description:

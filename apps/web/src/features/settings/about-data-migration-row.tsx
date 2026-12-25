@@ -11,7 +11,10 @@ import { Icon } from "@/components/ui/icon";
 import type { DesktopAboutPathTarget } from "@/features/auth/desktop-update";
 import { useT } from "@/i18n/use-translation";
 
-import { aboutSettingsMessages as m } from "./about-settings.messages";
+import {
+  aboutActionMessages,
+  aboutSettingsMessages as m,
+} from "./about-settings.messages";
 
 export interface AboutDirectoryPathRow {
   readonly hint: string;
@@ -71,6 +74,12 @@ export function AboutDirectoriesSection({
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <Button
+                aria-label={t(
+                  copiedKey === `path:${row.key}`
+                    ? aboutActionMessages.copiedPath
+                    : aboutActionMessages.copyPath,
+                  { folder: row.label },
+                )}
                 onClick={() => onCopyPath(row.key, row.value)}
                 size="compact"
                 tone="ghost"
@@ -88,6 +97,7 @@ export function AboutDirectoriesSection({
                 </span>
               </Button>
               <Button
+                aria-label={t(aboutActionMessages.open, { target: row.label })}
                 onClick={() => onRevealPath(row.key)}
                 size="compact"
                 tone="secondary"
