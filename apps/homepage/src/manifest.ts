@@ -21,6 +21,9 @@ export const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 export const MAX_SIGNATURE_BYTES = 64 * 1024;
 export const MAX_CHECKSUMS_BYTES = 256 * 1024;
 
+export const DEFAULT_UPSTREAM_MAX_RETRIES = 1;
+export const DEFAULT_UPSTREAM_RETRY_DELAY_MS = 250;
+
 // Strict release tag pattern preventing path traversal or query injection.
 export const RELEASE_TAG_RE = /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
@@ -97,6 +100,71 @@ export class ManifestVerificationError extends Error {
     this.name = "ManifestVerificationError";
     this.code = code;
   }
+}
+
+export interface UpstreamRetryOptions {
+  maxRetries?: number;
+  retryDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export function isRetryableUpstreamStatus(status: number): boolean {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+// Retry transient upstream transport failures and HTTP 429/5xx responses at
+// most once; non-retryable 4xx responses and downstream Ed25519 signature
+// failures are never retried or bypassed.
+export async function fetchUpstreamWithRetry(
+  fetchImpl: typeof fetch,
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  options: UpstreamRetryOptions = {},
+): Promise<Response> {
+  const maxRetries = Math.max(
+    0,
+    options.maxRetries ?? DEFAULT_UPSTREAM_MAX_RETRIES,
+  );
+  const retryDelayMs = Math.max(
+    0,
+    options.retryDelayMs ?? DEFAULT_UPSTREAM_RETRY_DELAY_MS,
+  );
+  const sleep = options.sleep ?? defaultSleep;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const response = await fetchImpl(input, init);
+      if (
+        !isRetryableUpstreamStatus(response.status) ||
+        attempt === maxRetries
+      ) {
+        return response;
+      }
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Ignore body cancel errors on synthetic test responses.
+      }
+    } catch (error) {
+      if (attempt === maxRetries) {
+        throw error;
+      }
+    }
+    if (retryDelayMs > 0) {
+      await sleep(retryDelayMs);
+    }
+  }
+
+  throw new ManifestVerificationError(
+    "upstream_http_error",
+    "Upstream request failed without a response",
+  );
 }
 
 export function isValidReleaseTag(tag: string): boolean {

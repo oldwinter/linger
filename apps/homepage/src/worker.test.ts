@@ -5,8 +5,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_PUBLIC_KEY_SPKI_BASE64,
+  DEFAULT_UPSTREAM_RETRY_DELAY_MS,
   computePublicKeyFingerprint,
   encodeBase64,
+  fetchUpstreamWithRetry,
   formatFlatLatestJson,
   isValidReleaseTag,
   parseReleaseTagFromLocation,
@@ -810,5 +812,319 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     for (const line of psLinesOutsideCmd) {
       expect(line).not.toMatch(/^\s*exit(\s|$)/i);
     }
+
+    // Enforce zero-disk dry-run ordering: metadata must be read into memory
+    // without `curl.exe -o`, every directory creation must occur strictly after
+    // the dry-run `return`, and `finally` must guard `$workDir`.
+    const psLines = ps1.split("\n");
+    const dryRunStart = psLines.findIndex((line) =>
+      line.includes("if ($isDryRun)"),
+    );
+    expect(dryRunStart).toBeGreaterThan(-1);
+    const dryRunReturn = psLines.findIndex(
+      (line, idx) => idx > dryRunStart && /^\s*return\s*$/.test(line),
+    );
+    expect(dryRunReturn).toBeGreaterThan(dryRunStart);
+
+    const linesBeforeDryRunReturn = psLines.slice(0, dryRunReturn);
+    for (const line of linesBeforeDryRunReturn) {
+      expect(line).not.toContain("New-Item -ItemType Directory");
+      expect(line).not.toMatch(/\b-o\b/);
+    }
+    expect(ps1).not.toMatch(/-o\s+\$metadataFile|-o\s+.*latest\.json/i);
+    expect(
+      psLines.some(
+        (line, idx) =>
+          idx > dryRunReturn && line.includes("New-Item -ItemType Directory"),
+      ),
+    ).toBe(true);
+    expect(ps1).toContain(
+      "if ($workDir -and (Test-Path -LiteralPath $workDir))",
+    );
+  });
+
+  it("retries transient upstream 502/503/429 and network errors once to return verified 200 and 302 responses", async () => {
+    const fixture = await createSignedFixture("0.14.6");
+    const urlCounts = new Map<string, number>();
+    const bump = (url: string): number => {
+      const next = (urlCounts.get(url) ?? 0) + 1;
+      urlCounts.set(url, next);
+      return next;
+    };
+
+    const flakyDownloadFetch: typeof fetch = async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const attempt = bump(url);
+      if (url === "https://github.com/oldwinter/linger/releases/latest") {
+        if (attempt === 1) {
+          return new Response("upstream temporarily unavailable", {
+            status: 503,
+          });
+        }
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: `https://github.com/oldwinter/linger/releases/tag/${fixture.tag}`,
+          },
+        });
+      }
+      const base = `https://github.com/oldwinter/linger/releases/download/${fixture.tag}/`;
+      if (url === `${base}manifest.json`) {
+        if (attempt === 1) {
+          return new Response("bad gateway", { status: 502 });
+        }
+        return new Response(fixture.manifestText, { status: 200 });
+      }
+      if (url === `${base}manifest.json.sig`) {
+        return new Response(fixture.signatureText, { status: 200 });
+      }
+      if (url === `${base}SHA256SUMS.txt`) {
+        return new Response(fixture.sha256SumsText, { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const downloadWorker = createHomepageWorker({
+      publicKeyInput: fixture.publicKeySpkiBase64,
+      fetchImpl: flakyDownloadFetch,
+      edgeCache: null,
+      upstreamRetryDelayMs: 1,
+    });
+
+    const downloadRes = await downloadWorker.fetch(
+      new Request(
+        "https://lingerx.oldwinter.top/download/windows-x64-portable.zip",
+      ),
+    );
+    expect(downloadRes.status).toBe(302);
+    expect(downloadRes.headers.get("Location")).toBe(
+      `https://github.com/oldwinter/linger/releases/download/${fixture.tag}/LingerX-${fixture.version}-windows-x64-portable.zip`,
+    );
+    expect(downloadRes.headers.get("X-LingerX-Verified")).toBe("ed25519");
+    expect(
+      urlCounts.get("https://github.com/oldwinter/linger/releases/latest"),
+    ).toBe(2);
+    expect(
+      urlCounts.get(
+        `https://github.com/oldwinter/linger/releases/download/${fixture.tag}/manifest.json`,
+      ),
+    ).toBe(2);
+    expect(
+      urlCounts.get(
+        `https://github.com/oldwinter/linger/releases/download/${fixture.tag}/manifest.json.sig`,
+      ),
+    ).toBe(1);
+
+    // Also verify transient network exception + HTTP 429 recovery on /latest.json.
+    const latestCounts = new Map<string, number>();
+    const bumpLatest = (url: string): number => {
+      const next = (latestCounts.get(url) ?? 0) + 1;
+      latestCounts.set(url, next);
+      return next;
+    };
+
+    const flakyLatestFetch: typeof fetch = async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const attempt = bumpLatest(url);
+      if (url === "https://github.com/oldwinter/linger/releases/latest") {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: `https://github.com/oldwinter/linger/releases/tag/${fixture.tag}`,
+          },
+        });
+      }
+      const base = `https://github.com/oldwinter/linger/releases/download/${fixture.tag}/`;
+      if (url === `${base}manifest.json`) {
+        return new Response(fixture.manifestText, { status: 200 });
+      }
+      if (url === `${base}manifest.json.sig`) {
+        if (attempt === 1) {
+          throw new TypeError("transient connection reset");
+        }
+        return new Response(fixture.signatureText, { status: 200 });
+      }
+      if (url === `${base}SHA256SUMS.txt`) {
+        if (attempt === 1) {
+          return new Response("rate limited", { status: 429 });
+        }
+        return new Response(fixture.sha256SumsText, { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const latestWorker = createHomepageWorker({
+      publicKeyInput: fixture.publicKeySpkiBase64,
+      fetchImpl: flakyLatestFetch,
+      edgeCache: null,
+      upstreamRetryDelayMs: 1,
+    });
+
+    const latestRes = await latestWorker.fetch(
+      new Request("https://lingerx.oldwinter.top/latest.json"),
+    );
+    expect(latestRes.status).toBe(200);
+    expect(latestRes.headers.get("X-LingerX-Verified")).toBe("ed25519");
+    const latestPayload = (await latestRes.json()) as { version: string };
+    expect(latestPayload.version).toBe("0.14.6");
+    expect(
+      latestCounts.get(
+        `https://github.com/oldwinter/linger/releases/download/${fixture.tag}/manifest.json.sig`,
+      ),
+    ).toBe(2);
+    expect(
+      latestCounts.get(
+        `https://github.com/oldwinter/linger/releases/download/${fixture.tag}/SHA256SUMS.txt`,
+      ),
+    ).toBe(2);
+
+    // Confirm default retry helper waits DEFAULT_UPSTREAM_RETRY_DELAY_MS (250ms) once.
+    const sleepDurations: number[] = [];
+    let helperCalls = 0;
+    const helperRes = await fetchUpstreamWithRetry(
+      async () => {
+        helperCalls += 1;
+        return helperCalls === 1
+          ? new Response("unavailable", { status: 503 })
+          : new Response("ok", { status: 200 });
+      },
+      "https://github.com/oldwinter/linger/releases/latest",
+      undefined,
+      {
+        sleep: async (ms) => {
+          sleepDurations.push(ms);
+        },
+      },
+    );
+    expect(helperRes.status).toBe(200);
+    expect(helperCalls).toBe(2);
+    expect(sleepDurations).toEqual([DEFAULT_UPSTREAM_RETRY_DELAY_MS]);
+  });
+
+  it("caps upstream retries at 1, never retries 4xx, and keeps tampered Ed25519 signatures strictly fail-closed (503)", async () => {
+    // 1. Persistent 503 stops after 1 retry (2 total attempts).
+    let persistentCalls = 0;
+    const persistentWorker = createHomepageWorker({
+      fetchImpl: async () => {
+        persistentCalls += 1;
+        return new Response("upstream down", { status: 503 });
+      },
+      edgeCache: null,
+      upstreamRetryDelayMs: 1,
+    });
+    const persistentRes = await persistentWorker.fetch(
+      new Request("https://lingerx.oldwinter.top/latest.json"),
+    );
+    expect(persistentRes.status).toBe(503);
+    expect(persistentCalls).toBe(2);
+
+    // 2. Non-retryable 404 on manifest.json is never retried.
+    let manifest404Calls = 0;
+    const notFoundWorker = createHomepageWorker({
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/releases/latest")) {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location:
+                "https://github.com/oldwinter/linger/releases/tag/v0.14.7",
+            },
+          });
+        }
+        if (url.endsWith("/manifest.json")) {
+          manifest404Calls += 1;
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+      edgeCache: null,
+      upstreamRetryDelayMs: 1,
+    });
+    const notFoundRes = await notFoundWorker.fetch(
+      new Request("https://lingerx.oldwinter.top/latest.json"),
+    );
+    expect(notFoundRes.status).toBe(503);
+    expect(manifest404Calls).toBe(1);
+
+    // 3. Even when manifest.json recovers from a transient 502 on retry, a
+    // tampered Ed25519 signature MUST fail closed (503 invalid_signature) with
+    // zero signature bypass and zero retry on the 200 signature response.
+    const tampered = await createSignedFixture("0.14.8", {
+      tamperSignature: true,
+    });
+    let manifestCalls = 0;
+    let sigCalls = 0;
+    const tamperedWorker = createHomepageWorker({
+      publicKeyInput: tampered.publicKeySpkiBase64,
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/releases/latest")) {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: `https://github.com/oldwinter/linger/releases/tag/${tampered.tag}`,
+            },
+          });
+        }
+        if (url.endsWith("/manifest.json")) {
+          manifestCalls += 1;
+          if (manifestCalls === 1) {
+            return new Response("bad gateway", { status: 502 });
+          }
+          return new Response(tampered.manifestText, { status: 200 });
+        }
+        if (url.endsWith("/manifest.json.sig")) {
+          sigCalls += 1;
+          return new Response(tampered.signatureText, { status: 200 });
+        }
+        if (url.endsWith("/SHA256SUMS.txt")) {
+          return new Response(tampered.sha256SumsText, { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+      edgeCache: null,
+      upstreamRetryDelayMs: 1,
+    });
+
+    const badLatestRes = await tamperedWorker.fetch(
+      new Request("https://lingerx.oldwinter.top/latest.json"),
+    );
+    expect(badLatestRes.status).toBe(503);
+    expect(badLatestRes.headers.get("Cache-Control")).toBe("no-store");
+    const badLatestErr = (await badLatestRes.json()) as { error: string };
+    expect(badLatestErr.error).toBe("invalid_signature");
+    expect(manifestCalls).toBe(2);
+    expect(sigCalls).toBe(1);
+
+    const badDownloadRes = await tamperedWorker.fetch(
+      new Request(
+        "https://lingerx.oldwinter.top/download/windows-x64-portable.zip",
+      ),
+    );
+    expect(badDownloadRes.status).toBe(503);
+    expect(badDownloadRes.headers.get("Location")).toBeNull();
+    const badDownloadErr = (await badDownloadRes.json()) as { error: string };
+    expect(badDownloadErr.error).toBe("invalid_signature");
   });
 });

@@ -8,6 +8,8 @@ import {
   MAX_SIGNATURE_BYTES,
   ManifestVerificationError,
   buildGitHubAssetUrl,
+  fetchUpstreamWithRetry,
+  isRetryableUpstreamStatus,
   isValidReleaseTag,
   parseReleaseTagFromLocation,
   verifyAndBuildReleaseSnapshot,
@@ -41,6 +43,7 @@ export interface HomepageWorkerOptions {
   fetchImpl?: typeof fetch;
   now?: () => number;
   edgeCache?: Cache | null;
+  upstreamRetryDelayMs?: number;
 }
 
 const DEFAULT_CACHE_TTL_SECONDS = 300;
@@ -230,6 +233,10 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
   const cacheTtlSeconds = options.cacheTtlSeconds ?? DEFAULT_CACHE_TTL_SECONDS;
   const fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
   const now = options.now ?? (() => Date.now());
+  const upstreamRetryOptions =
+    options.upstreamRetryDelayMs !== undefined
+      ? { retryDelayMs: options.upstreamRetryDelayMs }
+      : undefined;
 
   // Isolate-level verified cache mirrors the Cloudflare Edge Cache and retains
   // the last cryptographically verified snapshot for fail-closed fallback.
@@ -238,27 +245,48 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
 
   async function resolveLatestTag(): Promise<string> {
     const latestUrl = `https://github.com/${githubRepo}/releases/latest`;
-    const response = await fetchImpl(latestUrl, {
-      method: "HEAD",
-      redirect: "manual",
-      headers: {
-        "User-Agent": "LingerX-Homepage-Worker/1.0",
-        Accept: "text/html,application/xhtml+xml",
+    const response = await fetchUpstreamWithRetry(
+      fetchImpl,
+      latestUrl,
+      {
+        method: "HEAD",
+        redirect: "manual",
+        headers: {
+          "User-Agent": "LingerX-Homepage-Worker/1.0",
+          Accept: "text/html,application/xhtml+xml",
+        },
       },
-    });
+      upstreamRetryOptions,
+    );
     const location = response.headers.get("Location");
     if (response.status >= 300 && response.status < 400 && location !== null) {
       return parseReleaseTagFromLocation(location, githubRepo);
     }
+    try {
+      await response.body?.cancel();
+    } catch {
+      // Ignore body cancel errors on synthetic test responses.
+    }
+    if (isRetryableUpstreamStatus(response.status)) {
+      throw new ManifestVerificationError(
+        "latest_redirect_failed",
+        `Expected 302 redirect from releases/latest, got HTTP ${response.status}`,
+      );
+    }
     // Fallback to GET with redirect: "manual" in case a proxy rejects HEAD.
-    const getResponse = await fetchImpl(latestUrl, {
-      method: "GET",
-      redirect: "manual",
-      headers: {
-        "User-Agent": "LingerX-Homepage-Worker/1.0",
-        Accept: "text/html,application/xhtml+xml",
+    const getResponse = await fetchUpstreamWithRetry(
+      fetchImpl,
+      latestUrl,
+      {
+        method: "GET",
+        redirect: "manual",
+        headers: {
+          "User-Agent": "LingerX-Homepage-Worker/1.0",
+          Accept: "text/html,application/xhtml+xml",
+        },
       },
-    });
+      upstreamRetryOptions,
+    );
     const getLocation = getResponse.headers.get("Location");
     if (
       getResponse.status >= 300 &&
@@ -289,9 +317,24 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
     };
 
     const [manifestRes, sigRes, sumsRes] = await Promise.all([
-      fetchImpl(manifestUrl, requestInit),
-      fetchImpl(sigUrl, requestInit),
-      fetchImpl(sumsUrl, requestInit),
+      fetchUpstreamWithRetry(
+        fetchImpl,
+        manifestUrl,
+        requestInit,
+        upstreamRetryOptions,
+      ),
+      fetchUpstreamWithRetry(
+        fetchImpl,
+        sigUrl,
+        requestInit,
+        upstreamRetryOptions,
+      ),
+      fetchUpstreamWithRetry(
+        fetchImpl,
+        sumsUrl,
+        requestInit,
+        upstreamRetryOptions,
+      ),
     ]);
 
     const [manifestBytes, sigBytes, sumsBytes] = await Promise.all([

@@ -233,9 +233,19 @@ case "$OS_NAME" in
 esac
 
 # 4. Determine target installation directory.
+DRY_RUN_LOWER="$(printf '%s' "$DRY_RUN" | tr '[:upper:]' '[:lower:]')"
+IS_DRY_RUN=0
+if [ "$DRY_RUN_LOWER" = "1" ] || [ "$DRY_RUN_LOWER" = "true" ] || [ "$DRY_RUN_LOWER" = "yes" ]; then
+  IS_DRY_RUN=1
+fi
+
 is_dir_writable() {
   probe_dir="$1"
   [ -d "$probe_dir" ] || return 1
+  if [ "$IS_DRY_RUN" -eq 1 ]; then
+    [ -w "$probe_dir" ]
+    return $?
+  fi
   probe_file="$(mktemp "${probe_dir}/.lingerx-write-probe.XXXXXX" 2>/dev/null)" || return 1
   rm -f "$probe_file"
   return 0
@@ -267,8 +277,17 @@ else
   INSTALL_DIR="${HOME}/.local/share/lingerx"
 fi
 
-# 5. Fetch verified flat metadata from /latest.json and parse without jq.
-curl_fetch() {
+# 5. Fetch verified flat metadata from /latest.json into memory and parse without jq.
+curl_fetch_stdout() {
+  src_url="$1"
+  if [ "$ALLOW_LOOPBACK_HTTP" -eq 1 ] && is_loopback_http "$src_url"; then
+    curl -fsSL --retry 3 --retry-delay 1 "$src_url"
+  else
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 "$src_url"
+  fi
+}
+
+curl_fetch_file() {
   src_url="$1"
   dst_file="$2"
   if [ "$ALLOW_LOOPBACK_HTTP" -eq 1 ] && is_loopback_http "$src_url"; then
@@ -278,11 +297,8 @@ curl_fetch() {
   fi
 }
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lingerx-install.XXXXXX")"
-METADATA_FILE="${WORK_DIR}/latest.json"
-
 log_info "Fetching release metadata from $(extract_url_host "$METADATA_URL") ..."
-curl_fetch "$METADATA_URL" "$METADATA_FILE" || die "Failed to fetch release metadata from $METADATA_URL"
+METADATA_JSON="$(curl_fetch_stdout "$METADATA_URL")" || die "Failed to fetch release metadata from $METADATA_URL"
 
 json_get_string() {
   printf '%s\n' "$1" | sed -n 's/.*[{,][[:space:]]*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
@@ -292,7 +308,7 @@ json_get_number() {
   printf '%s\n' "$1" | sed -n 's/.*[{,][[:space:]]*"'"$2"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*[,}].*/\1/p'
 }
 
-FLAT_JSON="$(tr -d '\r\n' <"$METADATA_FILE")"
+FLAT_JSON="$(printf '%s' "$METADATA_JSON" | tr -d '\r\n')"
 TARGET_KEY="$(printf '%s' "$TARGET" | tr '-' '_')"
 VERSION="$(json_get_string "$FLAT_JSON" "version")"
 
@@ -342,9 +358,8 @@ if [ -n "$MIRROR_URL" ]; then
   log_info "Mirror active; download host: $DOWNLOAD_HOST"
 fi
 
-# 6. Support transparent dry-run without writing to disk.
-DRY_RUN_LOWER="$(printf '%s' "$DRY_RUN" | tr '[:upper:]' '[:lower:]')"
-if [ "$DRY_RUN_LOWER" = "1" ] || [ "$DRY_RUN_LOWER" = "true" ] || [ "$DRY_RUN_LOWER" = "yes" ]; then
+# 6. Support transparent dry-run with zero disk writes.
+if [ "$IS_DRY_RUN" -eq 1 ]; then
   printf '%s\n' \
     "LingerX install plan (dry run - no files will be modified):" \
     "  Version:      v${VERSION}" \
@@ -358,10 +373,11 @@ if [ "$DRY_RUN_LOWER" = "1" ] || [ "$DRY_RUN_LOWER" = "true" ] || [ "$DRY_RUN_LO
   exit 0
 fi
 
-# 7. Download archive into isolated mktemp dir and fail-closed on SHA-256 mismatch.
+# 7. Create isolated mktemp dir only after dry-run check, download archive, and fail-closed on SHA-256 mismatch.
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lingerx-install.XXXXXX")"
 ARCHIVE_FILE="${WORK_DIR}/lingerx-package.tar.gz"
 log_info "Downloading LingerX v${VERSION} (${TARGET}) from ${DOWNLOAD_HOST} ..."
-curl_fetch "$DOWNLOAD_URL" "$ARCHIVE_FILE" || die "Failed to download archive from $DOWNLOAD_URL"
+curl_fetch_file "$DOWNLOAD_URL" "$ARCHIVE_FILE" || die "Failed to download archive from $DOWNLOAD_URL"
 
 if [ "$SHA256_TOOL" = "shasum" ]; then
   ACTUAL_SHA256="$(shasum -a 256 "$ARCHIVE_FILE" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
