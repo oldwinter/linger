@@ -1398,7 +1398,7 @@ func resolveModelPresetContext(
 ) (row *wire.LocalModel, totalMemBytes uint64, caps ModelPresetCapabilities, defaults ModelPreset) {
 	var (
 		resolvedEngine  = NormalizePresetEngine(engineHint)
-		resolvedManaged = false
+		resolvedManaged bool
 		modelContext    uint64
 		omlx            *OMLXBackend
 	)
