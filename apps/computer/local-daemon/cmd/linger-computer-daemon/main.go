@@ -1250,6 +1250,11 @@ func run(args []string) (resultErr error) {
 		fullSubsystemsWG.Add(1)
 		go func() {
 			defer fullSubsystemsWG.Done()
+			localDaemon.StartHerdrCoreUXLoops(subCtx)
+		}()
+		fullSubsystemsWG.Add(1)
+		go func() {
+			defer fullSubsystemsWG.Done()
 			err := provider.MonitorRuntimeDiagnostics(subCtx, provider.RuntimeMonitorOptions{
 				Initial:               rawDiscovered,
 				InitialPublished:      &discovered,

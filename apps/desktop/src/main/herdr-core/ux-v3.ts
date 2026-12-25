@@ -1,5 +1,10 @@
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import {
   chmod,
@@ -17,7 +22,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import type { HerdrCoreTerminal } from "./types.js";
+import type { HerdrCorePtyUsage, HerdrCoreTerminal } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -27,14 +32,27 @@ export const FEATURE_HERDR_CORE_REWIND_V1 = "herdr_core_rewind_v1";
 export const FEATURE_HERDR_CORE_SEARCH_V1 = "herdr_core_search_v1";
 
 export const VALID_ARCHIVE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
+export const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:@/-]{1,128}$/u;
 
 const MAX_ARCHIVE_ENTRIES = 512;
+const MAX_PAST_SESSIONS_CACHE = 256;
+const MAX_PAST_SESSIONS_PER_ENGINE = 80;
+const MAX_PAST_SESSION_PROBE_BYTES = 32 * 1024;
 const MAX_INDEXED_SESSIONS = 256;
 const SNIPPET_MAX_RUNES = 90;
 const MAX_CHECKPOINT_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_CHECKPOINT_UNTRACKED_FILES = 20_000;
+const MAX_CHECKPOINTS_PER_REPO = 256;
 const MAX_LANDED_CACHE_ENTRIES = 256;
+const MAX_PARKED_HOLDS = 32;
+const MOBILE_DISCONNECT_GRACE_MS = 15_000;
+const DESKTOP_PARK_TTL_MS = 10 * 60_000;
 const RECAP_MIN_AWAY_SECONDS = 300;
+const SCHEDULED_SEND_RECHECK_MS = 3_000;
 const RESUME_RESET_BUFFER_MS = 30_000;
+const RESUME_ANTI_BOUNCE_MS = 60_000;
+const USER_TYPED_GRACE_MS = 60_000;
+const WAKE_CARRY_MS = 60_000;
 const MODEL_FRESH_TTL_MS = 120_000;
 
 export interface HerdrCoreSleepSettings {
@@ -81,6 +99,7 @@ export interface HerdrCoreScheduledSendItem {
   readonly status: "pending" | "deferred_busy" | "deferred_blocked" | "sent";
   readonly attempts: number;
   readonly created_at: string;
+  readonly last_checked_at?: string;
 }
 
 export interface HerdrCoreScheduledResumeItem {
@@ -90,6 +109,7 @@ export interface HerdrCoreScheduledResumeItem {
   readonly reset_at?: string;
   readonly resume_at: string;
   readonly snoozed_until?: string;
+  readonly last_fired_at?: string;
   readonly status: "scheduled" | "snoozed" | "resumed";
   readonly created_at: string;
 }
@@ -107,6 +127,15 @@ export interface HerdrCoreCheckpointPoint {
   readonly skipped_untracked?: boolean;
   readonly captured_file_count: number;
   readonly is_undo_before_rewind?: boolean;
+}
+
+export interface HerdrCoreRewindPreview {
+  readonly checkpoint_id: string;
+  readonly message_id: string;
+  readonly affected_files: number;
+  readonly lines_added: number;
+  readonly lines_removed: number;
+  readonly files: readonly string[];
 }
 
 export interface HerdrCoreSearchHit {
@@ -140,10 +169,32 @@ export interface HerdrCoreLandedResult {
   readonly checked_at: string;
 }
 
+export interface HerdrCoreParkedHold {
+  readonly address: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly mobile: boolean;
+  readonly parked_at: number;
+  readonly expires_at: number;
+}
+
+export interface HerdrCoreSleepCandidate {
+  readonly address: string;
+  readonly workspace: string;
+  readonly cwd: string;
+  readonly agent: string;
+  readonly lastActivityMs: number;
+  readonly isWorking: boolean;
+  readonly isViewed: boolean;
+  readonly hasChildProcess: boolean;
+}
+
 export interface HerdrCoreUxV3Options {
   readonly stateDir?: string;
   readonly homeDir?: string;
+  readonly agyHomeDir?: string;
   readonly now?: () => number;
+  readonly hmacKey?: Buffer;
 }
 
 const SECRET_PATTERNS: readonly RegExp[] = [
@@ -171,6 +222,117 @@ export function foldAccentNfd(raw: string): string {
     .normalize("NFD")
     .replace(/\p{Mn}/gu, "")
     .toLowerCase();
+}
+
+export function isValidSafeSessionId(sid: string): boolean {
+  if (
+    !sid ||
+    sid.includes("..") ||
+    sid.includes("\0") ||
+    sid.includes("\r") ||
+    sid.includes("\n")
+  ) {
+    return false;
+  }
+  return SAFE_SESSION_ID_RE.test(sid);
+}
+
+export function posixSingleQuote(raw: string): string | null {
+  if (!raw || raw.includes("\0") || raw.includes("\r") || raw.includes("\n")) {
+    return null;
+  }
+  return `'${raw.replace(/'/gu, `'\\''`)}'`;
+}
+
+export function buildResumeArgv(
+  agent: string | undefined,
+  sessionId: string | undefined,
+): readonly string[] | null {
+  const sid = sessionId?.trim() ?? "";
+  if (!isValidSafeSessionId(sid)) return null;
+  switch (agent?.trim().toLowerCase()) {
+    case "claude":
+      return ["claude", "--resume", sid];
+    case "codex":
+      return ["codex", "resume", sid];
+    case "pi":
+      return ["pi", "--resume", sid];
+    default:
+      return null;
+  }
+}
+
+export function formatSafeResumeCommand(argv: readonly string[]): string {
+  if (argv.length === 0) return "";
+  const parts: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (i === 0 || (i === 1 && (arg === "--resume" || arg === "resume"))) {
+      parts.push(arg);
+      continue;
+    }
+    const quoted = posixSingleQuote(arg);
+    if (!quoted) return "";
+    parts.push(quoted);
+  }
+  return parts.join(" ");
+}
+
+export function resolveReopenArgv(entry: {
+  readonly agent?: string;
+  readonly session_id?: string;
+  readonly resume_cmd?: string;
+}):
+  | { readonly ok: true; readonly argv: readonly string[] | null }
+  | { readonly ok: false; readonly message: string } {
+  const sid = entry.session_id?.trim() ?? "";
+  if (sid) {
+    if (!isValidSafeSessionId(sid)) {
+      return {
+        ok: false,
+        message: "Archive entry contains an unsafe session_id.",
+      };
+    }
+    return { ok: true, argv: buildResumeArgv(entry.agent, sid) };
+  }
+  const rawCmd = entry.resume_cmd?.trim() ?? "";
+  if (!rawCmd) {
+    return { ok: true, argv: null };
+  }
+  if (/[\0\r\n;|&$`<>\\]/u.test(rawCmd)) {
+    return {
+      ok: false,
+      message: "Archive entry contains an unsafe resume command.",
+    };
+  }
+  const fields = rawCmd.split(/\s+/u);
+  if (fields.length !== 3) {
+    return {
+      ok: false,
+      message:
+        "Archive entry resume command is not an allowlisted resume invocation.",
+    };
+  }
+  const unquotedSid = fields[2]!.replace(/^'+|'+$/gu, "");
+  if (!isValidSafeSessionId(unquotedSid)) {
+    return {
+      ok: false,
+      message: "Archive entry resume command contains an unsafe session_id.",
+    };
+  }
+  if (fields[0] === "claude" && fields[1] === "--resume") {
+    return { ok: true, argv: ["claude", "--resume", unquotedSid] };
+  }
+  if (fields[0] === "codex" && fields[1] === "resume") {
+    return { ok: true, argv: ["codex", "resume", unquotedSid] };
+  }
+  if (fields[0] === "pi" && fields[1] === "--resume") {
+    return { ok: true, argv: ["pi", "--resume", unquotedSid] };
+  }
+  return {
+    ok: false,
+    message: "Archive entry resume command is not allowlisted.",
+  };
 }
 
 export function resolveHerdrCoreStateDir(
@@ -281,15 +443,35 @@ interface IndexedSearchSession {
   }[];
 }
 
+interface PastSessionMetaCacheEntry {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly record: InternalArchiveRecord;
+}
+
+interface SleepPaneRuntime {
+  sleeping: boolean;
+  restingShell: boolean;
+  sleptAtMs: number;
+  wakeCarryEndsMs: number;
+}
+
 export class HerdrCoreUxV3Service {
   readonly #stateDir: string;
   readonly #homeDir: string;
+  readonly #agyHomeDir: string;
   readonly #now: () => number;
+  readonly #hmacKey: Buffer;
   #loaded = false;
   #disposed = false;
 
   #sleepSettings: HerdrCoreSleepSettings = defaultSleepSettings();
-  readonly #sleepingPanes = new Set<string>();
+  readonly #sleepPanes = new Map<string, SleepPaneRuntime>();
+  readonly #lastTypedAt = new Map<string, number>();
+  readonly #seenRestNonces = new Map<string, Map<string, number>>();
+  readonly #viewedPanes = new Map<string, number>();
+  readonly #parkedHolds = new Map<string, HerdrCoreParkedHold>();
+
   readonly #mutedPanes = new Set<string>();
   readonly #mutedWorkspaces = new Set<string>();
   readonly #pinnedPanes = new Map<string, number>();
@@ -297,8 +479,10 @@ export class HerdrCoreUxV3Service {
   readonly #permissionModes = new Map<string, "ask" | "auto" | "bypass">();
   readonly #archives = new Map<string, InternalArchiveRecord>();
   readonly #pastSessions = new Map<string, InternalArchiveRecord>();
+  readonly #pastSessionMetaCache = new Map<string, PastSessionMetaCacheEntry>();
   readonly #scheduledSends = new Map<string, HerdrCoreScheduledSendItem>();
   readonly #scheduledResumes = new Map<string, HerdrCoreScheduledResumeItem>();
+  readonly #lastResumeFiredAt = new Map<string, number>();
   readonly #searchLru = new Map<string, IndexedSearchSession>();
   readonly #modelCache = new Map<
     string,
@@ -316,12 +500,302 @@ export class HerdrCoreUxV3Service {
   constructor(options: HerdrCoreUxV3Options = {}) {
     this.#stateDir = resolveHerdrCoreStateDir(options.stateDir);
     this.#homeDir = options.homeDir?.trim() || homedir();
+    this.#agyHomeDir =
+      options.agyHomeDir?.trim() ||
+      path.join(this.#homeDir, ".gemini", "antigravity");
     this.#now = options.now ?? Date.now;
+    this.#hmacKey =
+      options.hmacKey && options.hmacKey.byteLength >= 32
+        ? Buffer.from(options.hmacKey)
+        : randomBytes(32);
   }
 
   dispose(): void {
     this.#disposed = true;
     this.#inFlightReplies.clear();
+  }
+
+  pastSessionCacheSize(): number {
+    return this.#pastSessions.size;
+  }
+
+  parkedHoldCount(): number {
+    return this.#parkedHolds.size;
+  }
+
+  setViewed(address: string, viewed: boolean): void {
+    const addr = address.trim();
+    if (!addr) return;
+    const prev = this.#viewedPanes.get(addr) ?? 0;
+    if (viewed) {
+      this.#viewedPanes.set(addr, prev + 1);
+    } else if (prev <= 1) {
+      this.#viewedPanes.delete(addr);
+    } else {
+      this.#viewedPanes.set(addr, prev - 1);
+    }
+  }
+
+  isViewed(address: string): boolean {
+    return (this.#viewedPanes.get(address.trim()) ?? 0) > 0;
+  }
+
+  parkHold(
+    address: string,
+    cols: number,
+    rows: number,
+    mobile: boolean,
+  ): HerdrCoreParkedHold | null {
+    const addr = address.trim();
+    if (!addr || cols <= 0 || rows <= 0) return null;
+    const nowMs = this.#now();
+    const hold: HerdrCoreParkedHold = {
+      address: addr,
+      cols: Math.trunc(cols),
+      rows: Math.trunc(rows),
+      mobile,
+      parked_at: nowMs,
+      expires_at:
+        nowMs + (mobile ? MOBILE_DISCONNECT_GRACE_MS : DESKTOP_PARK_TTL_MS),
+    };
+    if (this.#parkedHolds.has(addr)) {
+      this.#parkedHolds.delete(addr);
+    }
+    this.#parkedHolds.set(addr, hold);
+    while (this.#parkedHolds.size > MAX_PARKED_HOLDS) {
+      const oldest = this.#parkedHolds.keys().next().value;
+      if (!oldest) break;
+      this.#parkedHolds.delete(oldest);
+    }
+    return hold;
+  }
+
+  activeHold(address: string): HerdrCoreParkedHold | null {
+    const addr = address.trim();
+    if (!addr) return null;
+    const hold = this.#parkedHolds.get(addr);
+    if (!hold) return null;
+    if (this.#now() >= hold.expires_at) {
+      this.#parkedHolds.delete(addr);
+      return null;
+    }
+    this.#parkedHolds.delete(addr);
+    this.#parkedHolds.set(addr, hold);
+    return hold;
+  }
+
+  releaseHold(address: string): boolean {
+    return this.#parkedHolds.delete(address.trim());
+  }
+
+  recordTypedInto(address: string): void {
+    const addr = address.trim();
+    if (!addr) return;
+    this.#lastTypedAt.set(addr, this.#now());
+  }
+
+  isSleeping(address: string): boolean {
+    const st = this.#sleepPanes.get(address.trim());
+    return Boolean(st && (st.sleeping || st.restingShell));
+  }
+
+  signRestBeacon(
+    paneAddr: string,
+    state: "resting" | "waking",
+    nonce = randomBytes(12).toString("hex"),
+  ): string {
+    const mac = this.#computeRestMac(paneAddr, state, nonce);
+    return `\x1b]7577;state=${state};pane=${paneAddr};nonce=${nonce};mac=${mac}\x07`;
+  }
+
+  verifyRestBeacon(
+    expectedPane: string,
+    rawOsc: string,
+  ): "resting" | "waking" | null {
+    const pane = expectedPane.trim();
+    if (!pane) return null;
+    const prefix = "\x1b]7577;";
+    const start = rawOsc.indexOf(prefix);
+    if (start < 0) return null;
+    const rest = rawOsc.slice(start + prefix.length);
+    let body: string | null = null;
+    for (let i = 0; i < rest.length; i += 1) {
+      const ch = rest[i];
+      if (ch === "\x07") {
+        body = rest.slice(0, i);
+        break;
+      }
+      if (ch === "\x1b" && rest[i + 1] === "\\") {
+        body = rest.slice(0, i);
+        break;
+      }
+      if (ch === "\n" || ch === "\r") return null;
+    }
+    if (!body) return null;
+    const fields = new Map<string, string>();
+    for (const part of body.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) continue;
+      fields.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+    }
+    const state = fields.get("state");
+    const beaconPane = fields.get("pane");
+    const nonce = fields.get("nonce") ?? "";
+    const macHex = (fields.get("mac") ?? "").toLowerCase();
+    if (
+      (state !== "resting" && state !== "waking") ||
+      beaconPane !== pane ||
+      nonce.length < 8 ||
+      nonce.length > 128 ||
+      !/^[0-9a-f]{64}$/u.test(macHex)
+    ) {
+      return null;
+    }
+    const expectedHex = this.#computeRestMac(beaconPane, state, nonce);
+    if (
+      !timingSafeEqual(
+        Buffer.from(macHex, "hex"),
+        Buffer.from(expectedHex, "hex"),
+      )
+    ) {
+      return null;
+    }
+    let nonces = this.#seenRestNonces.get(beaconPane);
+    if (!nonces) {
+      nonces = new Map<string, number>();
+      this.#seenRestNonces.set(beaconPane, nonces);
+    }
+    if (nonces.has(nonce)) return null;
+    const nowMs = this.#now();
+    if (nonces.size >= 256) {
+      const oldest = nonces.keys().next().value;
+      if (oldest) nonces.delete(oldest);
+    }
+    nonces.set(nonce, nowMs);
+
+    const existing = this.#sleepPanes.get(beaconPane) ?? {
+      sleeping: false,
+      restingShell: false,
+      sleptAtMs: 0,
+      wakeCarryEndsMs: 0,
+    };
+    if (state === "resting") {
+      existing.sleeping = true;
+      existing.restingShell = true;
+      if (existing.sleptAtMs === 0) existing.sleptAtMs = nowMs;
+    } else {
+      existing.sleeping = false;
+      existing.restingShell = false;
+      existing.wakeCarryEndsMs = nowMs + WAKE_CARRY_MS;
+    }
+    this.#sleepPanes.set(beaconPane, existing);
+    return state;
+  }
+
+  #computeRestMac(
+    paneAddr: string,
+    state: "resting" | "waking",
+    nonce: string,
+  ): string {
+    return createHmac("sha256", this.#hmacKey)
+      .update(`osc7577\x00${paneAddr}\x00${state}\x00${nonce}`)
+      .digest("hex");
+  }
+
+  async evaluateIdleSleepTick(
+    candidates: readonly HerdrCoreSleepCandidate[],
+    ops: {
+      readonly sendGracefulExit?: (
+        address: string,
+        agent: string,
+      ) => Promise<void>;
+    } = {},
+  ): Promise<{
+    readonly slept: readonly string[];
+    readonly closedTabs: 0;
+  }> {
+    await this.#ensureLoaded();
+    if (!this.#sleepSettings.auto_sleep_enabled) {
+      return { slept: [], closedTabs: 0 };
+    }
+    const nowMs = this.#now();
+    const idleMs = this.#sleepSettings.idle_timeout_seconds * 1000;
+    const slept: string[] = [];
+
+    for (const c of candidates) {
+      if (
+        c.isWorking ||
+        c.isViewed ||
+        c.hasChildProcess ||
+        c.lastActivityMs <= 0
+      ) {
+        continue;
+      }
+      if (nowMs - c.lastActivityMs < idleMs) continue;
+      const typedAt = this.#lastTypedAt.get(c.address) ?? 0;
+      if (typedAt > 0 && nowMs - typedAt <= USER_TYPED_GRACE_MS) continue;
+      const existing = this.#sleepPanes.get(c.address);
+      if (existing?.sleeping) continue;
+      if (existing && existing.wakeCarryEndsMs > nowMs) continue;
+
+      if (ops.sendGracefulExit) {
+        await ops.sendGracefulExit(c.address, c.agent).catch(() => undefined);
+      }
+      this.#sleepPanes.set(c.address, {
+        sleeping: true,
+        restingShell: false,
+        sleptAtMs: nowMs,
+        wakeCarryEndsMs: 0,
+      });
+      slept.push(c.address);
+    }
+    return { slept, closedTabs: 0 };
+  }
+
+  async selectPtyEmergencyArchiveCandidate(
+    usage: HerdrCorePtyUsage | null,
+    terminals: readonly HerdrCoreTerminal[],
+  ): Promise<HerdrCoreTerminal | null> {
+    await this.#ensureLoaded();
+    if (!this.#sleepSettings.pty_emergency_archive_enabled) return null;
+    if (!usage || usage.max <= 0) return null;
+    const reserve =
+      usage.reserve > 0
+        ? usage.reserve
+        : Math.min(usage.max, Math.max(96, Math.floor(usage.max / 5)));
+    const freePtys = Math.max(0, usage.max - usage.used);
+    if (freePtys >= reserve) return null;
+
+    const liveTerminals = terminals.filter((t) => t.state === "live");
+    const wsCounts = new Map<string, number>();
+    for (const t of liveTerminals) {
+      const ws =
+        t.labels?.["herdr.space"] ||
+        t.labels?.["linger.room"] ||
+        t.cwd ||
+        "_default";
+      wsCounts.set(ws, (wsCounts.get(ws) ?? 0) + 1);
+    }
+
+    let oldest: HerdrCoreTerminal | null = null;
+    let oldestSleptMs = Number.POSITIVE_INFINITY;
+    for (const t of liveTerminals) {
+      const st = this.#sleepPanes.get(t.address);
+      if (!st || !st.sleeping) continue;
+      if (this.isViewed(t.address)) continue;
+      const ws =
+        t.labels?.["herdr.space"] ||
+        t.labels?.["linger.room"] ||
+        t.cwd ||
+        "_default";
+      if ((wsCounts.get(ws) ?? 0) <= 1) continue;
+      const sleptAt = st.sleptAtMs || t.created_ms;
+      if (sleptAt < oldestSleptMs) {
+        oldestSleptMs = sleptAt;
+        oldest = t;
+      }
+    }
+    return oldest;
   }
 
   async #ensureLoaded(): Promise<void> {
@@ -426,7 +900,7 @@ export class HerdrCoreUxV3Service {
       this.#mutedPanes.has(terminal.address) ||
       (workspace !== "" && this.#mutedWorkspaces.has(workspace));
     const pinned = this.#pinnedPanes.has(terminal.address);
-    const sleeping = this.#sleepingPanes.has(terminal.address);
+    const sleeping = this.isSleeping(terminal.address);
     const permissionMode = this.#permissionModes.get(terminal.address);
     if (!muted && !pinned && !sleeping && !permissionMode) {
       return terminal;
@@ -527,11 +1001,36 @@ export class HerdrCoreUxV3Service {
     readonly cwd?: string;
     readonly resume_cmd?: string;
     readonly labels?: Readonly<Record<string, string>>;
-  }): Promise<{ readonly entry: HerdrCoreArchiveEntry }> {
+  }): Promise<
+    | { readonly ok: true; readonly entry: HerdrCoreArchiveEntry }
+    | { readonly ok: false; readonly message: string }
+  > {
     await this.#ensureLoaded();
+    const sid = input.session_id?.trim() ?? "";
+    if (sid && !isValidSafeSessionId(sid)) {
+      return { ok: false, message: "session_id contains unsafe characters." };
+    }
+    let normalizedResumeCmd: string | undefined;
+    if (input.resume_cmd?.trim()) {
+      const checked = resolveReopenArgv({
+        ...(input.agent ? { agent: input.agent } : {}),
+        ...(sid ? { session_id: sid } : {}),
+        resume_cmd: input.resume_cmd.trim(),
+      });
+      if (!checked.ok) {
+        return { ok: false, message: checked.message };
+      }
+      if (checked.argv) {
+        normalizedResumeCmd = formatSafeResumeCommand(checked.argv);
+      }
+    } else if (sid) {
+      const argv = buildResumeArgv(input.agent, sid);
+      if (argv) normalizedResumeCmd = formatSafeResumeCommand(argv);
+    }
+
     const nowIso = new Date(this.#now()).toISOString();
     const id = `arc-${createHash("sha256")
-      .update(`${input.address}|${input.session_id ?? ""}|${this.#now()}`)
+      .update(`${input.address}|${sid}|${this.#now()}`)
       .digest("hex")
       .slice(0, 16)}`;
     const record: InternalArchiveRecord = {
@@ -544,9 +1043,9 @@ export class HerdrCoreUxV3Service {
         ? { preview: clipText(redactSensitiveText(input.preview), 280) }
         : {}),
       ...(input.agent ? { agent: input.agent.trim() } : {}),
-      ...(input.session_id ? { session_id: input.session_id.trim() } : {}),
+      ...(sid ? { session_id: sid } : {}),
       ...(input.cwd ? { cwd: input.cwd.trim() } : {}),
-      ...(input.resume_cmd ? { resume_cmd: input.resume_cmd.trim() } : {}),
+      ...(normalizedResumeCmd ? { resume_cmd: normalizedResumeCmd } : {}),
       archived_at: nowIso,
       updated_at: nowIso,
       read_only: false,
@@ -561,7 +1060,7 @@ export class HerdrCoreUxV3Service {
       path.join(this.#stateDir, "archive.json"),
       `${JSON.stringify([...this.#archives.values()], null, 2)}\n`,
     );
-    return { entry: stripInternalArchive(record) };
+    return { ok: true, entry: stripInternalArchive(record) };
   }
 
   async getArchiveEntry(id: string): Promise<InternalArchiveRecord | null> {
@@ -570,7 +1069,11 @@ export class HerdrCoreUxV3Service {
     const internal = this.#archives.get(id);
     if (internal) return internal;
     const cachedPast = this.#pastSessions.get(id);
-    if (cachedPast) return cachedPast;
+    if (cachedPast) {
+      this.#pastSessions.delete(id);
+      this.#pastSessions.set(id, cachedPast);
+      return cachedPast;
+    }
     await this.#scanReadOnlyPastSessions();
     return this.#pastSessions.get(id) ?? null;
   }
@@ -584,52 +1087,32 @@ export class HerdrCoreUxV3Service {
     const safeLimit = Math.min(200, Math.max(1, limit || 60));
     const items: Record<string, unknown>[] = [];
     if (entry.source_path) {
-      try {
-        const linfo = await lstat(entry.source_path);
-        if (linfo.isFile() && !linfo.isSymbolicLink()) {
-          const flags =
-            fsConstants.O_RDONLY |
-            (typeof fsConstants.O_NOFOLLOW === "number"
-              ? fsConstants.O_NOFOLLOW
-              : 0);
-          const fh = await open(entry.source_path, flags);
+      const rawBuf = await readRegularNoFollowBounded(
+        entry.source_path,
+        64 * 1024,
+      );
+      if (rawBuf) {
+        const lines = rawBuf.toString("utf8").split("\n");
+        for (let i = 0; i < lines.length && items.length < safeLimit; i += 1) {
+          const line = lines[i]?.trim();
+          if (!line || !line.startsWith("{")) continue;
           try {
-            const buf = Buffer.alloc(64 * 1024);
-            const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-            const lines = buf
-              .subarray(0, bytesRead)
-              .toString("utf8")
-              .split("\n");
-            for (
-              let i = 0;
-              i < lines.length && items.length < safeLimit;
-              i += 1
-            ) {
-              const line = lines[i]?.trim();
-              if (!line || !line.startsWith("{")) continue;
-              try {
-                const parsed = JSON.parse(line) as Record<string, unknown>;
-                const rawText = extractPastLineText(parsed);
-                if (!rawText) continue;
-                items.push({
-                  id: `arc.${i}`,
-                  kind: parsed.type === "user" ? "user" : "assistant",
-                  time:
-                    typeof parsed.timestamp === "string"
-                      ? parsed.timestamp
-                      : entry.archived_at,
-                  text: redactSensitiveText(rawText),
-                });
-              } catch {
-                // Skip malformed JSONL line.
-              }
-            }
-          } finally {
-            await fh.close();
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            const rawText = extractPastLineText(parsed);
+            if (!rawText) continue;
+            items.push({
+              id: `arc.${i}`,
+              kind: parsed.type === "user" ? "user" : "assistant",
+              time:
+                typeof parsed.timestamp === "string"
+                  ? parsed.timestamp
+                  : entry.archived_at,
+              text: redactSensitiveText(rawText),
+            });
+          } catch {
+            // Skip malformed JSONL line.
           }
         }
-      } catch {
-        // Ignore read error and fall back to captured preview.
       }
     }
     if (items.length === 0 && entry.preview) {
@@ -704,50 +1187,266 @@ export class HerdrCoreUxV3Service {
     }
   }
 
-  async #scanReadOnlyPastSessions(): Promise<InternalArchiveRecord[]> {
-    const claudeRoot = path.join(this.#homeDir, ".claude", "projects");
-    const discovered: InternalArchiveRecord[] = [];
-    try {
-      const projects = await readdir(claudeRoot, { withFileTypes: true });
-      for (const proj of projects.slice(0, 40)) {
-        if (!proj.isDirectory() || proj.isSymbolicLink()) continue;
-        const subDir = path.join(claudeRoot, proj.name);
-        const files = await readdir(subDir, { withFileTypes: true }).catch(
-          () => [],
-        );
-        for (const f of files.slice(0, 20)) {
-          if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".jsonl")) {
-            continue;
-          }
-          const fullPath = path.join(subDir, f.name);
-          const linfo = await lstat(fullPath).catch(() => null);
-          if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
-          const id = `ps-${createHash("sha256")
-            .update(`claude|${fullPath}`)
-            .digest("hex")
-            .slice(0, 16)}`;
-          const sessionId = f.name.replace(/\.jsonl$/u, "");
-          const rec: InternalArchiveRecord = {
-            id,
-            source: "past_session",
-            name: sessionId,
-            title: sessionId,
-            agent: "claude",
-            session_id: sessionId,
-            resume_cmd: `claude --resume ${sessionId}`,
-            archived_at: linfo.mtime.toISOString(),
-            updated_at: linfo.mtime.toISOString(),
-            read_only: true,
-            source_path: fullPath,
-          };
-          this.#pastSessions.set(id, rec);
-          discovered.push(rec);
-        }
-      }
-    } catch {
-      // External dir absent is normal.
+  #putPastSessionLru(rec: InternalArchiveRecord): void {
+    if (this.#pastSessions.has(rec.id)) {
+      this.#pastSessions.delete(rec.id);
     }
-    return discovered;
+    this.#pastSessions.set(rec.id, rec);
+    while (this.#pastSessions.size > MAX_PAST_SESSIONS_CACHE) {
+      const oldest = this.#pastSessions.keys().next().value;
+      if (!oldest) break;
+      this.#pastSessions.delete(oldest);
+    }
+  }
+
+  #putPastMetaLru(fullPath: string, entry: PastSessionMetaCacheEntry): void {
+    if (this.#pastSessionMetaCache.has(fullPath)) {
+      this.#pastSessionMetaCache.delete(fullPath);
+    }
+    this.#pastSessionMetaCache.set(fullPath, entry);
+    while (this.#pastSessionMetaCache.size > MAX_PAST_SESSIONS_CACHE) {
+      const oldest = this.#pastSessionMetaCache.keys().next().value;
+      if (!oldest) break;
+      this.#pastSessionMetaCache.delete(oldest);
+    }
+  }
+
+  async #scanReadOnlyPastSessions(): Promise<InternalArchiveRecord[]> {
+    const [claude, codex, pi, agy] = await Promise.all([
+      this.#scanTwoLevelJsonl(
+        path.join(this.#homeDir, ".claude", "projects"),
+        "claude",
+      ),
+      this.#scanCodexSessions(),
+      this.#scanTwoLevelJsonl(
+        path.join(this.#homeDir, ".pi", "agent", "sessions"),
+        "pi",
+      ),
+      this.#scanAgySessions(),
+    ]);
+    const all = [...claude, ...codex, ...pi, ...agy];
+    for (const rec of all) {
+      this.#putPastSessionLru(rec);
+    }
+    return all;
+  }
+
+  async #scanTwoLevelJsonl(
+    rootDir: string,
+    agent: "claude" | "pi",
+  ): Promise<InternalArchiveRecord[]> {
+    const projects = await readdir(rootDir, { withFileTypes: true }).catch(
+      () => [],
+    );
+    const candidates: {
+      readonly fullPath: string;
+      readonly relPath: string;
+      readonly mtimeMs: number;
+      readonly size: number;
+    }[] = [];
+    for (const proj of projects) {
+      if (!proj.isDirectory() || proj.isSymbolicLink()) continue;
+      const subDir = path.join(rootDir, proj.name);
+      const files = await readdir(subDir, { withFileTypes: true }).catch(
+        () => [],
+      );
+      for (const f of files) {
+        if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".jsonl")) {
+          continue;
+        }
+        const fullPath = path.join(subDir, f.name);
+        const linfo = await lstat(fullPath).catch(() => null);
+        if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
+        candidates.push({
+          fullPath,
+          relPath: path.join(proj.name, f.name),
+          mtimeMs: linfo.mtimeMs,
+          size: linfo.size,
+        });
+        if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
+      }
+      if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const results: InternalArchiveRecord[] = [];
+    for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
+      const rec = await this.#inspectPastCandidate(
+        c.fullPath,
+        c.relPath,
+        agent,
+        c.mtimeMs,
+        c.size,
+      );
+      if (rec) results.push(rec);
+    }
+    return results;
+  }
+
+  async #scanCodexSessions(): Promise<InternalArchiveRecord[]> {
+    const rootDir = path.join(this.#homeDir, ".codex", "sessions");
+    const years = await readdir(rootDir, { withFileTypes: true }).catch(
+      () => [],
+    );
+    const candidates: {
+      readonly fullPath: string;
+      readonly relPath: string;
+      readonly mtimeMs: number;
+      readonly size: number;
+    }[] = [];
+    for (const y of years) {
+      if (!y.isDirectory() || y.isSymbolicLink()) continue;
+      const months = await readdir(path.join(rootDir, y.name), {
+        withFileTypes: true,
+      }).catch(() => []);
+      for (const m of months) {
+        if (!m.isDirectory() || m.isSymbolicLink()) continue;
+        const days = await readdir(path.join(rootDir, y.name, m.name), {
+          withFileTypes: true,
+        }).catch(() => []);
+        for (const d of days) {
+          if (!d.isDirectory() || d.isSymbolicLink()) continue;
+          const dayDir = path.join(rootDir, y.name, m.name, d.name);
+          const files = await readdir(dayDir, { withFileTypes: true }).catch(
+            () => [],
+          );
+          for (const f of files) {
+            if (
+              !f.isFile() ||
+              f.isSymbolicLink() ||
+              !f.name.endsWith(".jsonl")
+            ) {
+              continue;
+            }
+            const fullPath = path.join(dayDir, f.name);
+            const linfo = await lstat(fullPath).catch(() => null);
+            if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
+            candidates.push({
+              fullPath,
+              relPath: path.join(y.name, m.name, d.name, f.name),
+              mtimeMs: linfo.mtimeMs,
+              size: linfo.size,
+            });
+            if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
+          }
+          if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
+        }
+        if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
+      }
+      if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const results: InternalArchiveRecord[] = [];
+    for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
+      const rec = await this.#inspectPastCandidate(
+        c.fullPath,
+        c.relPath,
+        "codex",
+        c.mtimeMs,
+        c.size,
+      );
+      if (rec) results.push(rec);
+    }
+    return results;
+  }
+
+  async #scanAgySessions(): Promise<InternalArchiveRecord[]> {
+    if (!this.#agyHomeDir) return [];
+    const rootDir = path.join(this.#agyHomeDir, "brain");
+    const convDirs = await readdir(rootDir, { withFileTypes: true }).catch(
+      () => [],
+    );
+    const candidates: {
+      readonly fullPath: string;
+      readonly relPath: string;
+      readonly mtimeMs: number;
+      readonly size: number;
+    }[] = [];
+    for (const d of convDirs) {
+      if (!d.isDirectory() || d.isSymbolicLink()) continue;
+      const relPath = path.join(
+        d.name,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl",
+      );
+      const fullPath = path.join(rootDir, relPath);
+      const linfo = await lstat(fullPath).catch(() => null);
+      if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
+      candidates.push({
+        fullPath,
+        relPath,
+        mtimeMs: linfo.mtimeMs,
+        size: linfo.size,
+      });
+      if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const results: InternalArchiveRecord[] = [];
+    for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
+      const rec = await this.#inspectPastCandidate(
+        c.fullPath,
+        c.relPath,
+        "agy",
+        c.mtimeMs,
+        c.size,
+      );
+      if (rec) results.push(rec);
+    }
+    return results;
+  }
+
+  async #inspectPastCandidate(
+    fullPath: string,
+    relPath: string,
+    agent: "claude" | "codex" | "pi" | "agy",
+    mtimeMs: number,
+    size: number,
+  ): Promise<InternalArchiveRecord | null> {
+    const cached = this.#pastSessionMetaCache.get(fullPath);
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+      this.#putPastMetaLru(fullPath, cached);
+      return cached.record;
+    }
+    const headBuf = await readRegularNoFollowBounded(
+      fullPath,
+      MAX_PAST_SESSION_PROBE_BYTES,
+    );
+    if (!headBuf) return null;
+
+    const meta = extractPastSessionMetadata(agent, relPath, headBuf);
+    const id = `ps-${createHash("sha256")
+      .update(`${agent}|${fullPath}`)
+      .digest("hex")
+      .slice(0, 16)}`;
+    const argv = buildResumeArgv(agent, meta.sessionId);
+    const resumeCmd = argv ? formatSafeResumeCommand(argv) : "";
+    const title = redactSensitiveText(
+      meta.preview
+        ? clipText(meta.preview.split("\n")[0]!.trim(), 80)
+        : meta.cwd
+          ? path.basename(meta.cwd)
+          : meta.sessionId || id,
+    );
+    const mtimeIso = new Date(mtimeMs).toISOString();
+    const record: InternalArchiveRecord = {
+      id,
+      source: "past_session",
+      name: title,
+      title,
+      ...(meta.preview
+        ? { preview: clipText(redactSensitiveText(meta.preview), 240) }
+        : {}),
+      agent,
+      ...(meta.sessionId ? { session_id: meta.sessionId } : {}),
+      ...(meta.cwd ? { cwd: meta.cwd } : {}),
+      ...(resumeCmd ? { resume_cmd: resumeCmd } : {}),
+      archived_at: mtimeIso,
+      updated_at: mtimeIso,
+      read_only: true,
+      source_path: fullPath,
+    };
+    this.#putPastMetaLru(fullPath, { mtimeMs, size, record });
+    return record;
   }
 
   #upsertSearchSession(session: IndexedSearchSession): void {
@@ -880,9 +1579,9 @@ export class HerdrCoreUxV3Service {
     return snap;
   }
 
-  async listScheduledSends(
-    address?: string,
-  ): Promise<{ readonly items: readonly HerdrCoreScheduledSendItem[] }> {
+  async listScheduledSends(address?: string): Promise<{
+    readonly items: readonly HerdrCoreScheduledSendItem[];
+  }> {
     await this.#ensureLoaded();
     const filter = address?.trim() ?? "";
     const items = [...this.#scheduledSends.values()].filter(
@@ -951,6 +1650,73 @@ export class HerdrCoreUxV3Service {
     return { deleted: removed > 0, removed_count: removed };
   }
 
+  async tickScheduledSends(
+    getStatus: (address: string) => Promise<string | null>,
+    dispatch: (address: string, text: string) => Promise<boolean>,
+    recheckIntervalMs = SCHEDULED_SEND_RECHECK_MS,
+  ): Promise<readonly HerdrCoreScheduledSendItem[]> {
+    await this.#ensureLoaded();
+    if (this.#disposed || this.#scheduledSends.size === 0) return [];
+    const nowMs = this.#now();
+    const nowIso = new Date(nowMs).toISOString();
+    const dispatched: HerdrCoreScheduledSendItem[] = [];
+    let dirty = false;
+
+    for (const item of [...this.#scheduledSends.values()]) {
+      if (this.#disposed) break;
+      if (item.status === "sent") continue;
+      const nextMs = Date.parse(item.next_check_at);
+      if (Number.isFinite(nextMs) && nowMs < nextMs) continue;
+
+      const state = await getStatus(item.address).catch(() => null);
+      if (state === null) continue;
+      const norm = state.trim().toLowerCase();
+      if (norm === "blocked" || norm === "working") {
+        const nextStatus =
+          norm === "blocked" ? "deferred_blocked" : "deferred_busy";
+        this.#scheduledSends.set(item.id, {
+          ...item,
+          status: nextStatus,
+          attempts: item.attempts + 1,
+          last_checked_at: nowIso,
+          next_check_at: new Date(nowMs + recheckIntervalMs).toISOString(),
+        });
+        dirty = true;
+        continue;
+      }
+      if (norm === "idle" || norm === "done" || norm === "") {
+        const ok = await dispatch(item.address, item.text).catch(() => false);
+        if (!ok) {
+          this.#scheduledSends.set(item.id, {
+            ...item,
+            status: "deferred_busy",
+            attempts: item.attempts + 1,
+            last_checked_at: nowIso,
+            next_check_at: new Date(nowMs + recheckIntervalMs).toISOString(),
+          });
+          dirty = true;
+          continue;
+        }
+        const sentItem: HerdrCoreScheduledSendItem = {
+          ...item,
+          status: "sent",
+          attempts: item.attempts + 1,
+          last_checked_at: nowIso,
+        };
+        this.#scheduledSends.set(item.id, sentItem);
+        dispatched.push(sentItem);
+        dirty = true;
+      }
+    }
+    if (dirty && !this.#disposed) {
+      await writeFileAtomic0600(
+        path.join(this.#stateDir, "scheduled-sends.json"),
+        `${JSON.stringify([...this.#scheduledSends.values()], null, 2)}\n`,
+      ).catch(() => undefined);
+    }
+    return dispatched;
+  }
+
   async scheduleResume(input: {
     readonly address: string;
     readonly resume_cmd?: string;
@@ -1005,6 +1771,47 @@ export class HerdrCoreUxV3Service {
       );
     }
     return { deleted };
+  }
+
+  async tickScheduledResumes(
+    dispatch: (address: string, resumeCmd: string) => Promise<boolean>,
+  ): Promise<readonly HerdrCoreScheduledResumeItem[]> {
+    await this.#ensureLoaded();
+    if (this.#disposed || this.#scheduledResumes.size === 0) return [];
+    const nowMs = this.#now();
+    const nowIso = new Date(nowMs).toISOString();
+    const fired: HerdrCoreScheduledResumeItem[] = [];
+    let dirty = false;
+
+    for (const item of [...this.#scheduledResumes.values()]) {
+      if (this.#disposed) break;
+      if (item.status === "resumed") continue;
+      const targetMs = Date.parse(item.resume_at);
+      if (!Number.isFinite(targetMs) || nowMs < targetMs) continue;
+      const lastFired = this.#lastResumeFiredAt.get(item.address) ?? 0;
+      if (lastFired > 0 && nowMs - lastFired < RESUME_ANTI_BOUNCE_MS) continue;
+
+      const ok = await dispatch(item.address, item.resume_cmd).catch(
+        () => false,
+      );
+      if (!ok) continue;
+      this.#lastResumeFiredAt.set(item.address, nowMs);
+      const updated: HerdrCoreScheduledResumeItem = {
+        ...item,
+        status: "resumed",
+        last_fired_at: nowIso,
+      };
+      this.#scheduledResumes.set(item.address, updated);
+      fired.push(updated);
+      dirty = true;
+    }
+    if (dirty && !this.#disposed) {
+      await writeFileAtomic0600(
+        path.join(this.#stateDir, "scheduled-resumes.json"),
+        `${JSON.stringify([...this.#scheduledResumes.values()], null, 2)}\n`,
+      ).catch(() => undefined);
+    }
+    return fired;
   }
 
   listModels(agent = "", cwd = "", fast = false): Record<string, unknown> {
@@ -1193,6 +2000,60 @@ export class HerdrCoreUxV3Service {
     }
   }
 
+  async createCheckpoint(
+    repoRoot: string,
+    address: string,
+    messageId: string,
+    label = "",
+    isUndoBefore = false,
+  ): Promise<HerdrCoreCheckpointPoint> {
+    const absRepo = path.resolve(repoRoot);
+    const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+    const { treeOid, capturedCount, skippedLarge, skippedUntracked } =
+      await this.#snapshotTreeIntoShadow(shadowDir, absRepo);
+    const msg = label.trim() || `checkpoint ${messageId}`;
+    const commitOid = (
+      await runShadowGitAsync(shadowDir, absRepo, [
+        "commit-tree",
+        treeOid,
+        "-m",
+        msg,
+      ])
+    ).trim();
+
+    const nowMs = this.#now();
+    const id = `cp-${createHash("sha256")
+      .update(`${address}|${messageId}|${commitOid}|${nowMs}`)
+      .digest("hex")
+      .slice(0, 16)}`;
+
+    const point: HerdrCoreCheckpointPoint = {
+      id,
+      address: address.trim(),
+      message_id: messageId.trim(),
+      label: msg,
+      commit_oid: commitOid,
+      tree_oid: treeOid,
+      repo_root: absRepo,
+      created_at: new Date(nowMs).toISOString(),
+      ...(skippedLarge > 0 ? { skipped_large_files: skippedLarge } : {}),
+      ...(skippedUntracked ? { skipped_untracked: true } : {}),
+      captured_file_count: capturedCount,
+      ...(isUndoBefore ? { is_undo_before_rewind: true } : {}),
+    };
+
+    const existing =
+      (await readJsonFile<HerdrCoreCheckpointPoint[]>(
+        path.join(shadowDir, "points.json"),
+      )) ?? [];
+    const next = [...existing, point].slice(-MAX_CHECKPOINTS_PER_REPO);
+    await writeFileAtomic0600(
+      path.join(shadowDir, "points.json"),
+      `${JSON.stringify(next, null, 2)}\n`,
+    );
+    return point;
+  }
+
   async listRewindPoints(
     repoRoot: string,
     address: string,
@@ -1215,20 +2076,26 @@ export class HerdrCoreUxV3Service {
     repoRoot: string,
     address: string,
     messageId: string,
-  ): Promise<Record<string, unknown> | null> {
-    const { points } = await this.listRewindPoints(repoRoot, address);
+  ): Promise<HerdrCoreRewindPreview | null> {
+    const absRepo = path.resolve(repoRoot);
+    const { points } = await this.listRewindPoints(absRepo, address);
     const target = [...points]
       .reverse()
       .find((p) => p.message_id === messageId || p.id === messageId);
     if (!target) return null;
-    return {
-      checkpoint_id: target.id,
-      message_id: target.message_id,
-      affected_files: 0,
-      lines_added: 0,
-      lines_removed: 0,
-      files: [],
-    };
+    const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+    const { treeOid: currentTree } = await this.#snapshotTreeIntoShadow(
+      shadowDir,
+      absRepo,
+    );
+    const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
+      "diff-tree",
+      "-r",
+      "--numstat",
+      currentTree,
+      target.tree_oid,
+    ]);
+    return parseNumstatDiff(diffOut, target.id, target.message_id);
   }
 
   async executeRewind(input: {
@@ -1251,31 +2118,195 @@ export class HerdrCoreUxV3Service {
         rewound_at: nowIso,
       };
     }
-    const { points } = await this.listRewindPoints(
-      input.repo_root,
-      input.address,
-    );
+
+    const absRepo = path.resolve(input.repo_root);
+    const { points } = await this.listRewindPoints(absRepo, input.address);
     const target = [...points]
       .reverse()
       .find(
         (p) => p.message_id === input.message_id || p.id === input.message_id,
       );
     if (!target) return null;
-    const undoId = `cp-before-${createHash("sha256")
-      .update(`${input.address}|${input.message_id}|${this.#now()}`)
-      .digest("hex")
-      .slice(0, 12)}`;
+
+    // Mandatory undo safety: create a REAL "before" checkpoint prior to ANY working tree edit.
+    // If this fails, throw immediately so the working tree stays 100% untouched.
+    const undoPoint = await this.createCheckpoint(
+      absRepo,
+      input.address,
+      `before-${input.message_id}`,
+      "before-rewind",
+      true,
+    );
+
+    const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+    const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
+      "diff-tree",
+      "-r",
+      "--numstat",
+      undoPoint.tree_oid,
+      target.tree_oid,
+    ]);
+    const diff = parseNumstatDiff(diffOut, target.id, target.message_id);
+
+    // Safely remove files present in undoPoint that did not exist in target.tree_oid,
+    // strictly validating containment inside absRepo (no .., no .git, no symlink escape).
+    const delOut = await runShadowGitAsync(shadowDir, absRepo, [
+      "diff-tree",
+      "-r",
+      "--name-only",
+      "--diff-filter=D",
+      undoPoint.tree_oid,
+      target.tree_oid,
+    ]);
+    for (const rawRel of delOut.split("\n")) {
+      const rel = rawRel.trim();
+      if (!rel) continue;
+      const safeFull = await resolveContainedRepoPath(absRepo, rel);
+      if (safeFull) {
+        await rm(safeFull, { force: true });
+      }
+    }
+
+    // Validate all target tree paths before restoring via shadow index ONLY (zero writes to main .git/index!).
+    const targetList = await runShadowGitAsync(shadowDir, absRepo, [
+      "ls-tree",
+      "-r",
+      "--name-only",
+      target.tree_oid,
+    ]);
+    for (const rawRel of targetList.split("\n")) {
+      const rel = rawRel.trim();
+      if (!rel) continue;
+      const okPath = await resolveContainedRepoPath(absRepo, rel);
+      if (!okPath) {
+        throw new Error(
+          `Refusing to restore path outside repository root: ${rel}`,
+        );
+      }
+    }
+
+    await runShadowGitAsync(shadowDir, absRepo, ["read-tree", target.tree_oid]);
+    await runShadowGitAsync(shadowDir, absRepo, ["checkout-index", "-a", "-f"]);
+
     return {
       address: input.address,
       message_id: input.message_id,
       mode: input.mode,
-      undo_checkpoint_id: undoId,
-      affected_files: 0,
-      lines_added: 0,
-      lines_removed: 0,
+      undo_checkpoint_id: undoPoint.id,
+      affected_files: diff.affected_files,
+      lines_added: diff.lines_added,
+      lines_removed: diff.lines_removed,
       conversation_cut: input.mode === "both",
       code_restored: true,
       rewound_at: nowIso,
+    };
+  }
+
+  async #ensureShadowRepo(
+    absRepo: string,
+  ): Promise<{ readonly shadowDir: string; readonly mainObjectsDir: string }> {
+    const { commonDir } = await resolveGitDirsAsync(absRepo);
+    const mainObjectsDir = path.join(commonDir, "objects");
+    const objStat = await stat(mainObjectsDir);
+    if (!objStat.isDirectory()) {
+      throw new Error("Directory is not a git repository");
+    }
+    const shadowDir = this.#shadowDirForRepo(absRepo);
+    const headPath = path.join(shadowDir, "HEAD");
+    const hasHead = await stat(headPath)
+      .then(() => true)
+      .catch(() => false);
+    if (!hasHead) {
+      await mkdir(shadowDir, { recursive: true, mode: 0o700 });
+      await execFileAsync("git", ["init", "--bare", shadowDir], {
+        windowsHide: true,
+      });
+    }
+    const altPath = path.join(shadowDir, "objects", "info", "alternates");
+    const wantAlt = `${mainObjectsDir}\n`;
+    const curAlt = await readFile(altPath, "utf8").catch(() => "");
+    if (curAlt !== wantAlt) {
+      await writeFileAtomic0600(altPath, wantAlt);
+    }
+    return { shadowDir, mainObjectsDir };
+  }
+
+  async #snapshotTreeIntoShadow(
+    shadowDir: string,
+    absRepo: string,
+  ): Promise<{
+    readonly treeOid: string;
+    readonly capturedCount: number;
+    readonly skippedLarge: number;
+    readonly skippedUntracked: boolean;
+  }> {
+    const shadowIndex = path.join(shadowDir, "shadow.index");
+    await rm(shadowIndex, { force: true }).catch(() => undefined);
+
+    const trackedSet = await readTrackedFilesAsync(absRepo);
+    const collected: {
+      readonly relSlash: string;
+      readonly tracked: boolean;
+    }[] = [];
+    let untrackedCount = 0;
+    let skippedLarge = 0;
+    let skippedUntracked = false;
+
+    const walk = async (dirPath: string, relPrefix: string): Promise<void> => {
+      const entries = await readdir(dirPath, { withFileTypes: true }).catch(
+        () => [],
+      );
+      for (const entry of entries) {
+        if (entry.name === ".git") continue;
+        if (entry.isSymbolicLink()) continue;
+        const relSlash = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        const full = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full, relSlash);
+          continue;
+        }
+        const tracked = trackedSet.has(relSlash);
+        if (!tracked) {
+          untrackedCount += 1;
+          if (untrackedCount > MAX_CHECKPOINT_UNTRACKED_FILES) {
+            skippedUntracked = true;
+            continue;
+          }
+        }
+        const linfo = await lstat(full).catch(() => null);
+        if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
+        if (linfo.size > MAX_CHECKPOINT_FILE_BYTES) {
+          skippedLarge += 1;
+          continue;
+        }
+        collected.push({ relSlash, tracked });
+      }
+    };
+    await walk(absRepo, "");
+
+    const paths = collected
+      .filter((c) => !skippedUntracked || c.tracked)
+      .map((c) => c.relSlash)
+      .sort();
+
+    const batchSize = 200;
+    for (let i = 0; i < paths.length; i += batchSize) {
+      const batch = paths.slice(i, i + batchSize);
+      await runShadowGitAsync(shadowDir, absRepo, [
+        "add",
+        "-f",
+        "--",
+        ...batch,
+      ]);
+    }
+    const treeOid = (
+      await runShadowGitAsync(shadowDir, absRepo, ["write-tree"])
+    ).trim();
+    return {
+      treeOid,
+      capturedCount: paths.length,
+      skippedLarge,
+      skippedUntracked,
     };
   }
 
@@ -1376,6 +2407,96 @@ function stripInternalArchive(
   return publicFields;
 }
 
+async function readRegularNoFollowBounded(
+  fullPath: string,
+  maxBytes: number,
+): Promise<Buffer | null> {
+  try {
+    const linfo = await lstat(fullPath);
+    if (!linfo.isFile() || linfo.isSymbolicLink()) return null;
+    const flags =
+      fsConstants.O_RDONLY |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    const fh = await open(fullPath, flags);
+    try {
+      const finfo = await fh.stat();
+      if (
+        !finfo.isFile() ||
+        finfo.ino !== linfo.ino ||
+        finfo.dev !== linfo.dev
+      ) {
+        return null;
+      }
+      const cap = Math.min(maxBytes, finfo.size);
+      if (cap <= 0) return Buffer.alloc(0);
+      const buf = Buffer.alloc(cap);
+      const { bytesRead } = await fh.read(buf, 0, cap, 0);
+      return buf.subarray(0, bytesRead);
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function extractPastSessionMetadata(
+  agent: "claude" | "codex" | "pi" | "agy",
+  relPath: string,
+  headBuf: Buffer,
+): {
+  readonly cwd: string;
+  readonly sessionId: string;
+  readonly preview: string;
+} {
+  const base = path.basename(relPath).replace(/\.jsonl$/u, "");
+  let sessionId = "";
+  if (agent === "agy") {
+    const first = relPath.split(/[\\/]/u)[0] ?? "";
+    if (isValidSafeSessionId(first)) sessionId = first;
+  } else if (isValidSafeSessionId(base)) {
+    sessionId = base;
+  }
+
+  let cwd = "";
+  let preview = "";
+  const lines = headBuf.toString("utf8").split("\n").slice(0, 30);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    try {
+      const obj = JSON.parse(line) as Record<string, unknown>;
+      if (!cwd) {
+        if (typeof obj.cwd === "string" && obj.cwd.trim()) {
+          cwd = obj.cwd.trim();
+        } else if (
+          obj.payload &&
+          typeof obj.payload === "object" &&
+          typeof (obj.payload as Record<string, unknown>).cwd === "string"
+        ) {
+          cwd = ((obj.payload as Record<string, unknown>).cwd as string).trim();
+        }
+      }
+      const rawSid =
+        typeof obj.sessionId === "string"
+          ? obj.sessionId.trim()
+          : typeof obj.session_id === "string"
+            ? obj.session_id.trim()
+            : "";
+      if (rawSid) {
+        sessionId = isValidSafeSessionId(rawSid) ? rawSid : "";
+      }
+      if (!preview) {
+        preview = extractPastLineText(obj);
+      }
+      if (cwd && preview) break;
+    } catch {
+      // Ignore malformed line.
+    }
+  }
+  return { cwd, sessionId, preview };
+}
+
 function extractPastLineText(obj: Record<string, unknown>): string {
   for (const key of ["text", "prompt", "content"]) {
     if (typeof obj[key] === "string" && obj[key].trim()) return obj[key].trim();
@@ -1398,7 +2519,126 @@ function extractPastLineText(obj: Record<string, unknown>): string {
       }
     }
   }
+  if (
+    obj.payload &&
+    typeof obj.payload === "object" &&
+    typeof (obj.payload as Record<string, unknown>).message === "string"
+  ) {
+    return ((obj.payload as Record<string, unknown>).message as string).trim();
+  }
   return "";
+}
+
+async function resolveContainedRepoPath(
+  absRepo: string,
+  relSlash: string,
+): Promise<string | null> {
+  const normalized = path.posix.normalize(relSlash);
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    normalized.startsWith("/") ||
+    normalized === ".git" ||
+    normalized.startsWith(".git/")
+  ) {
+    return null;
+  }
+  const parts = normalized.split("/");
+  let acc = absRepo;
+  for (const part of parts) {
+    if (!part || part === "." || part === ".." || part === ".git") return null;
+    acc = path.join(acc, part);
+    const info = await lstat(acc).catch(() => null);
+    if (info?.isSymbolicLink()) return null;
+  }
+  const finalRel = path.relative(absRepo, acc);
+  if (!finalRel || finalRel.startsWith("..") || path.isAbsolute(finalRel)) {
+    return null;
+  }
+  return acc;
+}
+
+function parseNumstatDiff(
+  raw: string,
+  checkpointId: string,
+  messageId: string,
+): HerdrCoreRewindPreview {
+  const files: string[] = [];
+  let linesAdded = 0;
+  let linesRemoved = 0;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split("\t");
+    if (parts.length < 3) continue;
+    const add = Number.parseInt(parts[0]!, 10);
+    const del = Number.parseInt(parts[1]!, 10);
+    if (Number.isFinite(add)) linesAdded += add;
+    if (Number.isFinite(del)) linesRemoved += del;
+    files.push(parts[2]!);
+  }
+  return {
+    checkpoint_id: checkpointId,
+    message_id: messageId,
+    affected_files: files.length,
+    lines_added: linesAdded,
+    lines_removed: linesRemoved,
+    files,
+  };
+}
+
+function buildShadowGitEnv(
+  shadowDir: string,
+  absRepo: string,
+): NodeJS.ProcessEnv {
+  const childEnv: Record<string, string | undefined> = { ...process.env };
+  for (const key of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  ]) {
+    delete childEnv[key];
+  }
+  return {
+    ...childEnv,
+    GIT_DIR: shadowDir,
+    GIT_WORK_TREE: absRepo,
+    GIT_INDEX_FILE: path.join(shadowDir, "shadow.index"),
+    GIT_AUTHOR_NAME: "Linger Shadow Checkpoint",
+    GIT_AUTHOR_EMAIL: "shadow@linger.local",
+    GIT_COMMITTER_NAME: "Linger Shadow Checkpoint",
+    GIT_COMMITTER_EMAIL: "shadow@linger.local",
+  };
+}
+
+async function runShadowGitAsync(
+  shadowDir: string,
+  absRepo: string,
+  args: readonly string[],
+): Promise<string> {
+  const { stdout } = await execFileAsync("git", [...args], {
+    cwd: absRepo,
+    env: buildShadowGitEnv(shadowDir, absRepo),
+    maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+    windowsHide: true,
+  });
+  return stdout;
+}
+
+async function readTrackedFilesAsync(absRepo: string): Promise<Set<string>> {
+  try {
+    const { stdout } = await execFileAsync("git", ["ls-files", "-z"], {
+      cwd: absRepo,
+      maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+      windowsHide: true,
+    });
+    return new Set(stdout.split("\0").filter(Boolean));
+  } catch {
+    return new Set();
+  }
 }
 
 async function resolveGitDirsAsync(
@@ -1527,10 +2767,7 @@ async function isGitAncestorAsync(
     await execFileAsync(
       "git",
       ["merge-base", "--is-ancestor", ancestor, descendant],
-      {
-        cwd,
-        windowsHide: true,
-      },
+      { cwd, windowsHide: true },
     );
     return true;
   } catch {
@@ -1627,7 +2864,8 @@ async function evaluateSquashZeroWriteAsync(
       conflicts.push(filePath);
     }
   }
-  if (conflicts.length > 0)
+  if (conflicts.length > 0) {
     return { status: "diverged", conflictFiles: conflicts.sort() };
+  }
   return { status: allLanded ? "squashed" : "not_landed" };
 }

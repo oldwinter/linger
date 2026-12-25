@@ -81,11 +81,20 @@ func parseOSC7577Fields(body string) map[string]string {
 	return out
 }
 
+// POSIXShellQuote wraps raw in POSIX single quotes, escaping embedded single
+// quotes as '\”. Returns ("", false) if raw contains NUL or CR/LF characters.
+func POSIXShellQuote(raw string) (string, bool) {
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
+		return "", false
+	}
+	return "'" + strings.ReplaceAll(raw, "'", `'\''`) + "'", true
+}
+
 // EnsureRestScript writes the lightweight POSIX /bin/sh linger-rest.sh helper
 // atomically under stateDir with mode 0700.
 func EnsureRestScript(stateDir string) (string, error) {
-	if strings.TrimSpace(stateDir) == "" {
-		return "", errors.New("stateDir is required")
+	if strings.TrimSpace(stateDir) == "" || strings.ContainsAny(stateDir, "\x00\r\n") {
+		return "", errors.New("stateDir is required and must not contain control characters")
 	}
 	scriptPath := filepath.Join(stateDir, RestScriptName)
 	content := `#!/bin/sh
@@ -167,8 +176,12 @@ func (m *SleepManager) PrepareRestShellCommand(paneAddr string) (RestShellComman
 	}, nil
 }
 
-// RestShellExecLine returns a safe shell command line replacing an idle shell
-// with linger-rest.sh via exec.
+// RestShellExecLine returns a POSIX-single-quoted shell command line replacing
+// an idle shell with linger-rest.sh via exec, immune to $() and backtick expansion.
 func RestShellExecLine(cmd RestShellCommand) string {
-	return fmt.Sprintf("exec /bin/sh %q", cmd.ScriptPath)
+	quoted, ok := POSIXShellQuote(cmd.ScriptPath)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("exec /bin/sh %s", quoted)
 }

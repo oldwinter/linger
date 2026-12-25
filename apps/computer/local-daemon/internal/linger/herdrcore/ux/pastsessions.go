@@ -409,11 +409,13 @@ func extractSessionMetadata(agent, relPath string, head []byte) (cwd, sessionID,
 	switch agent {
 	case "agy":
 		parts := strings.Split(filepath.ToSlash(relPath), "/")
-		if len(parts) > 0 {
+		if len(parts) > 0 && IsValidSafeSessionID(parts[0]) {
 			sessionID = parts[0]
 		}
 	default:
-		sessionID = base
+		if IsValidSafeSessionID(base) {
+			sessionID = base
+		}
 	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(head))
@@ -438,10 +440,19 @@ func extractSessionMetadata(agent, relPath string, head []byte) (cwd, sessionID,
 				}
 			}
 		}
-		if sid, ok := obj["sessionId"].(string); ok && strings.TrimSpace(sid) != "" {
-			sessionID = strings.TrimSpace(sid)
-		} else if sid, ok := obj["session_id"].(string); ok && strings.TrimSpace(sid) != "" {
-			sessionID = strings.TrimSpace(sid)
+		if sid, ok := obj["sessionId"].(string); ok {
+			if trimmed := strings.TrimSpace(sid); IsValidSafeSessionID(trimmed) {
+				sessionID = trimmed
+			} else if trimmed != "" {
+				// Untrusted JSONL carried a non-allowlisted sessionId; clear so reopen cannot run it.
+				sessionID = ""
+			}
+		} else if sid, ok := obj["session_id"].(string); ok {
+			if trimmed := strings.TrimSpace(sid); IsValidSafeSessionID(trimmed) {
+				sessionID = trimmed
+			} else if trimmed != "" {
+				sessionID = ""
+			}
 		}
 		if preview == "" {
 			preview = extractLinePreview(obj)
@@ -493,18 +504,9 @@ func deriveSessionTitle(preview, cwd, sessionID string) string {
 }
 
 func buildResumeCommand(agent, sessionID string) string {
-	sid := strings.TrimSpace(sessionID)
-	if sid == "" {
+	argv, ok := BuildResumeArgv(agent, sessionID)
+	if !ok {
 		return ""
 	}
-	switch agent {
-	case "claude":
-		return "claude --resume " + sid
-	case "codex":
-		return "codex resume " + sid
-	case "pi":
-		return "pi --resume " + sid
-	default:
-		return ""
-	}
+	return FormatSafeResumeCommand(argv)
 }

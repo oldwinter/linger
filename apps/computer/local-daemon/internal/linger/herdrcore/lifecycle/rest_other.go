@@ -77,6 +77,14 @@ func parseOSC7577Fields(body string) map[string]string {
 	return out
 }
 
+// POSIXShellQuote wraps raw in POSIX single quotes, rejecting NUL and CR/LF.
+func POSIXShellQuote(raw string) (string, bool) {
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
+		return "", false
+	}
+	return "'" + strings.ReplaceAll(raw, "'", `'\''`) + "'", true
+}
+
 // EnsureRestScript returns an unsupported error on Windows where POSIX /bin/sh
 // rest-shell replacement is not used.
 func EnsureRestScript(_ string) (string, error) {

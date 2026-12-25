@@ -622,6 +622,94 @@ func TestInvariantI5LandedZeroGitObjectWrites(t *testing.T) {
 	}
 }
 
+func TestArchiveReopenCommandInjectionAdversarial(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	workDir := t.TempDir()
+	store := NewArchiveStore(ArchiveStoreOptions{
+		StateDir: stateDir,
+		HomeDir:  home,
+	})
+
+	payloads := []string{
+		"x;touch /tmp/pwn",
+		"$(id)",
+		"`id`",
+		"sess-1\nwhoami",
+		"sess-1\rwhoami",
+		"../escape",
+		"a'b;id",
+		"with space",
+	}
+	for _, payload := range payloads {
+		if IsValidSafeSessionID(payload) {
+			t.Fatalf("IsValidSafeSessionID accepted malicious payload %q", payload)
+		}
+		if argv, ok := BuildResumeArgv("claude", payload); ok || len(argv) != 0 {
+			t.Fatalf("BuildResumeArgv accepted malicious payload %q: %v", payload, argv)
+		}
+		if _, err := store.Archive(ArchiveCreateInput{
+			Address:   "t1",
+			Agent:     "claude",
+			SessionID: payload,
+			Cwd:       workDir,
+		}); !errors.Is(err, ErrUnsafeResumeSpec) {
+			t.Fatalf("Archive expected ErrUnsafeResumeSpec for session_id %q, got %v", payload, err)
+		}
+		if _, err := store.Archive(ArchiveCreateInput{
+			Address:   "t1",
+			Agent:     "claude",
+			ResumeCmd: "claude --resume " + payload,
+			Cwd:       workDir,
+		}); !errors.Is(err, ErrUnsafeResumeSpec) {
+			t.Fatalf("Archive expected ErrUnsafeResumeSpec for resume_cmd %q, got %v", payload, err)
+		}
+		if _, err := ResolveReopenArgv(ArchiveEntry{
+			Agent:     "claude",
+			SessionID: payload,
+		}); !errors.Is(err, ErrUnsafeResumeSpec) {
+			t.Fatalf("ResolveReopenArgv expected ErrUnsafeResumeSpec for %q, got %v", payload, err)
+		}
+	}
+
+	// Valid session ID produces exact argv and POSIX single-quoted command string.
+	validID := "sess_2026-01:abc/def@host"
+	if !IsValidSafeSessionID(validID) {
+		t.Fatalf("expected %q to be accepted as safe session ID", validID)
+	}
+	argv, err := ResolveReopenArgv(ArchiveEntry{Agent: "claude", SessionID: validID})
+	if err != nil || len(argv) != 3 || argv[0] != "claude" || argv[1] != "--resume" || argv[2] != validID {
+		t.Fatalf("unexpected ResolveReopenArgv result: argv=%v err=%v", argv, err)
+	}
+	formatted := FormatSafeResumeCommand(argv)
+	if formatted != "claude --resume 'sess_2026-01:abc/def@host'" {
+		t.Fatalf("unexpected FormatSafeResumeCommand: %q", formatted)
+	}
+
+	// Discovered past session with injected sessionId MUST strip unsafe sessionId & resumeCmd.
+	claudeDir := filepath.Join(home, ".claude", "projects", "-tmp-inject")
+	if err := os.MkdirAll(claudeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	badJSONL := fmt.Sprintf(`{"type":"user","cwd":%q,"sessionId":"x;touch /tmp/pwn","timestamp":"2026-12-25T10:00:00Z","message":{"role":"user","content":"hello"}}`, workDir) + "\n"
+	if err := os.WriteFile(filepath.Join(claudeDir, "evil.jsonl"), []byte(badJSONL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entries := store.List(context.Background())
+	found := false
+	for _, entry := range entries {
+		if entry.Source == "past_session" {
+			found = true
+			if entry.SessionID != "" || entry.ResumeCmd != "" {
+				t.Fatalf("expected unsafe discovered sessionId/resumeCmd to be cleared, got %+v", entry)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected discovered past session entry")
+	}
+}
+
 func initTestGitRepo(t *testing.T) string {
 	t.Helper()
 	repo := t.TempDir()

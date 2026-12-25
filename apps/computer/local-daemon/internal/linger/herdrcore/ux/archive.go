@@ -40,9 +40,111 @@ var (
 	ErrExternalSessionReadOnly = errors.New("external past sessions are read-only and cannot be deleted")
 	// ErrInvalidReopenCwd indicates the reopen directory is invalid or missing.
 	ErrInvalidReopenCwd = errors.New("invalid reopen working directory")
+	// ErrUnsafeResumeSpec indicates a session_id or resume command failed strict
+	// shell-injection and allowlist validation.
+	ErrUnsafeResumeSpec = errors.New("unsafe session_id or resume command")
 
-	validArchiveIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	validArchiveIDRe     = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	validSafeSessionIDRe = regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,128}$`)
 )
+
+// IsValidSafeSessionID enforces a strict character allowlist for session IDs
+// so untrusted session files can never inject shell metacharacters or traversal.
+func IsValidSafeSessionID(sid string) bool {
+	if sid == "" || strings.Contains(sid, "..") || strings.ContainsAny(sid, "\x00\r\n") {
+		return false
+	}
+	return validSafeSessionIDRe.MatchString(sid)
+}
+
+// POSIXSingleQuote escapes s for POSIX /bin/sh single-quoted transport.
+func POSIXSingleQuote(s string) (string, bool) {
+	if s == "" || strings.ContainsAny(s, "\x00\r\n") {
+		return "", false
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'", true
+}
+
+// BuildResumeArgv returns a safe direct-exec argv slice for resuming a known
+// agent session, returning (nil, false) when agent or sessionID fails validation.
+func BuildResumeArgv(agent, sessionID string) ([]string, bool) {
+	sid := strings.TrimSpace(sessionID)
+	if !IsValidSafeSessionID(sid) {
+		return nil, false
+	}
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case "claude":
+		return []string{"claude", "--resume", sid}, true
+	case "codex":
+		return []string{"codex", "resume", sid}, true
+	case "pi":
+		return []string{"pi", "--resume", sid}, true
+	default:
+		return nil, false
+	}
+}
+
+// FormatSafeResumeCommand renders an allowlisted argv as a POSIX-single-quoted
+// display string (reopen paths execute argv directly rather than via a shell).
+func FormatSafeResumeCommand(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(argv))
+	for i, arg := range argv {
+		if i == 0 || (i == 1 && (arg == "--resume" || arg == "resume")) {
+			parts = append(parts, arg)
+			continue
+		}
+		quoted, ok := POSIXSingleQuote(arg)
+		if !ok {
+			return ""
+		}
+		parts = append(parts, quoted)
+	}
+	return strings.Join(parts, " ")
+}
+
+// ResolveReopenArgv validates entry's session_id / resume_cmd and returns a
+// direct-exec argv slice for terminal.run (or nil, nil for a plain shell reopen).
+// Any unsafe session_id or arbitrary shell resume_cmd returns ErrUnsafeResumeSpec.
+func ResolveReopenArgv(entry ArchiveEntry) ([]string, error) {
+	sid := strings.TrimSpace(entry.SessionID)
+	if sid != "" {
+		if !IsValidSafeSessionID(sid) {
+			return nil, ErrUnsafeResumeSpec
+		}
+		if argv, ok := BuildResumeArgv(entry.Agent, sid); ok {
+			return argv, nil
+		}
+		return nil, nil
+	}
+	rawCmd := strings.TrimSpace(entry.ResumeCmd)
+	if rawCmd == "" {
+		return nil, nil
+	}
+	if strings.ContainsAny(rawCmd, "\x00\r\n;|&$`<>\\") {
+		return nil, ErrUnsafeResumeSpec
+	}
+	fields := strings.Fields(rawCmd)
+	if len(fields) != 3 {
+		return nil, ErrUnsafeResumeSpec
+	}
+	unquotedSID := strings.Trim(fields[2], "'")
+	if !IsValidSafeSessionID(unquotedSID) {
+		return nil, ErrUnsafeResumeSpec
+	}
+	switch {
+	case fields[0] == "claude" && fields[1] == "--resume":
+		return []string{"claude", "--resume", unquotedSID}, nil
+	case fields[0] == "codex" && fields[1] == "resume":
+		return []string{"codex", "resume", unquotedSID}, nil
+	case fields[0] == "pi" && fields[1] == "--resume":
+		return []string{"pi", "--resume", unquotedSID}, nil
+	default:
+		return nil, ErrUnsafeResumeSpec
+	}
+}
 
 // ArchiveEntry represents either an internal archived terminal record or a
 // read-only discovered external past session.
@@ -192,6 +294,22 @@ func (s *ArchiveStore) Archive(input ArchiveCreateInput) (ArchiveEntry, error) {
 		}
 	}
 
+	sid := strings.TrimSpace(input.SessionID)
+	if sid != "" && !IsValidSafeSessionID(sid) {
+		return ArchiveEntry{}, ErrUnsafeResumeSpec
+	}
+	resumeCmd := strings.TrimSpace(input.ResumeCmd)
+	if resumeCmd != "" {
+		probe := ArchiveEntry{Agent: strings.TrimSpace(input.Agent), SessionID: sid, ResumeCmd: resumeCmd}
+		argv, err := ResolveReopenArgv(probe)
+		if err != nil {
+			return ArchiveEntry{}, err
+		}
+		resumeCmd = FormatSafeResumeCommand(argv)
+	} else if argv, ok := BuildResumeArgv(input.Agent, sid); ok {
+		resumeCmd = FormatSafeResumeCommand(argv)
+	}
+
 	entry := ArchiveEntry{
 		ID:         id,
 		Source:     "archive",
@@ -200,9 +318,9 @@ func (s *ArchiveStore) Archive(input ArchiveCreateInput) (ArchiveEntry, error) {
 		Title:      redact.Text(strings.TrimSpace(input.Title)),
 		Preview:    clipRunes(redact.Text(strings.TrimSpace(input.Preview)), 280),
 		Agent:      strings.TrimSpace(input.Agent),
-		SessionID:  strings.TrimSpace(input.SessionID),
+		SessionID:  sid,
 		Cwd:        strings.TrimSpace(input.Cwd),
-		ResumeCmd:  strings.TrimSpace(input.ResumeCmd),
+		ResumeCmd:  resumeCmd,
 		ArchivedAt: now.Format(time.RFC3339),
 		UpdatedAt:  now.Format(time.RFC3339),
 		ReadOnly:   false,

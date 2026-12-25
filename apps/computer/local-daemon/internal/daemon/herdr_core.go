@@ -140,6 +140,9 @@ func (d *Daemon) PublishHerdrCoreEvent(ctx context.Context, event herdrcore.Even
 	if !enabled {
 		return nil
 	}
+	if event.Address != "" && strings.Contains(event.Tail, "\x1b]7577;") {
+		d.ObserveHerdrCoreOutput(event.Address, event.Tail)
+	}
 	wireEvent, ok := toWireHerdrCoreEvent(event, includeStatusKind, includePhoneAlertGate)
 	if !ok {
 		return errors.New("invalid herdr-core event")
@@ -908,6 +911,9 @@ func (d *Daemon) herdrCoreRead(ctx context.Context, agentID string, arguments js
 	})
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
+	}
+	if res.Text != "" && strings.Contains(res.Text, "\x1b]7577;") {
+		d.ObserveHerdrCoreOutput(address, res.Text)
 	}
 	out := map[string]any{
 		"text":     res.Text,

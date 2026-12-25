@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -308,5 +309,66 @@ func TestParkedHoldsLRU32AndMobile15sGrace(t *testing.T) {
 	}
 	if _, ok := holds.Active("d39"); !ok {
 		t.Fatal("expected newest entry d39 to remain in LRU 32")
+	}
+}
+
+func TestRestShellExecLineRejectsCommandSubstitutionAndControlChars(t *testing.T) {
+	if _, ok := POSIXShellQuote("/tmp/ok\nwhoami"); ok {
+		t.Fatal("expected newline in path to be rejected by POSIXShellQuote")
+	}
+	if _, ok := POSIXShellQuote("/tmp/ok\rwhoami"); ok {
+		t.Fatal("expected CR in path to be rejected by POSIXShellQuote")
+	}
+	if _, ok := POSIXShellQuote("/tmp/ok\x00whoami"); ok {
+		t.Fatal("expected NUL in path to be rejected by POSIXShellQuote")
+	}
+	quoted, ok := POSIXShellQuote("/tmp/a'b/$(touch pwn)")
+	if !ok || quoted != `'/tmp/a'\''b/$(touch pwn)'` {
+		t.Fatalf("unexpected POSIXShellQuote output: %q (ok=%v)", quoted, ok)
+	}
+	if line := RestShellExecLine(RestShellCommand{ScriptPath: "/tmp/bad\nline"}); line != "" {
+		t.Fatalf("expected control-char script path to return empty exec line, got %q", line)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	workDir := t.TempDir()
+	evilStateDir := filepath.Join(workDir, "dir-$(touch pwn1)-`touch pwn2`-o'ne")
+	if err := os.MkdirAll(evilStateDir, 0700); err != nil {
+		t.Fatalf("mkdir evil state dir: %v", err)
+	}
+	mgr := NewSleepManager(SleepManagerOptions{StateDir: evilStateDir})
+	restCmd, err := mgr.PrepareRestShellCommand("t1")
+	if err != nil {
+		t.Fatalf("PrepareRestShellCommand: %v", err)
+	}
+	line := RestShellExecLine(restCmd)
+	if !strings.HasPrefix(line, "exec /bin/sh '") {
+		t.Fatalf("expected POSIX single-quoted exec line, got %q", line)
+	}
+
+	// Execute the generated /bin/sh line verbatim with empty stdin so linger-rest.sh
+	// emits its beacon and exits cleanly on EOF without executing substitutions.
+	cmd := exec.Command("/bin/sh", "-c", line)
+	cmd.Dir = workDir
+	cmd.Stdin = strings.NewReader("")
+	env := append([]string(nil), os.Environ()...)
+	for k, v := range restCmd.Env {
+		env = append(env, k+"="+v)
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("executing RestShellExecLine failed: %v (out=%q)", err, string(out))
+	}
+	for _, marker := range []string{"pwn1", "pwn2"} {
+		if _, err := os.Stat(filepath.Join(workDir, marker)); !os.IsNotExist(err) {
+			t.Fatalf("command substitution executed! marker %s exists", marker)
+		}
+	}
+	if !strings.Contains(string(out), "\x1b]7577;state=resting;") {
+		t.Fatalf("expected linger-rest.sh OSC 7577 beacon output, got %q", string(out))
 	}
 }

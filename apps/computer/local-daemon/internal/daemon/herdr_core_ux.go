@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore"
@@ -15,19 +16,23 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/ux"
 )
 
+const defaultHerdrCoreUXTickInterval = ux.ScheduledSendRecheckInterval
+
 type herdrCoreUXState struct {
-	stateDir    string
-	sleep       *lifecycle.SleepManager
-	holds       *lifecycle.ParkedHolds
-	archive     *ux.ArchiveStore
-	rewind      *ux.RewindCoordinator
-	search      *ux.ChatTextIndex
-	mutesPins   *ux.MutesPinsStore
-	scheduler   *ux.SchedulerStore
-	models      *ux.ModelCatalog
-	permissions *ux.PermissionModeStore
-	recap       *ux.RecapRepliesService
-	landed      *ux.LandedDetector
+	stateDir     string
+	sleep        *lifecycle.SleepManager
+	holds        *lifecycle.ParkedHolds
+	archive      *ux.ArchiveStore
+	rewind       *ux.RewindCoordinator
+	search       *ux.ChatTextIndex
+	mutesPins    *ux.MutesPinsStore
+	scheduler    *ux.SchedulerStore
+	models       *ux.ModelCatalog
+	permissions  *ux.PermissionModeStore
+	recap        *ux.RecapRepliesService
+	landed       *ux.LandedDetector
+	viewedMu     sync.Mutex
+	viewedCounts map[string]int
 }
 
 func (d *Daemon) resolveHerdrCoreStateDir() string {
@@ -56,6 +61,26 @@ func (d *Daemon) getHerdrCoreUX() *herdrCoreUXState {
 			sleep: lifecycle.NewSleepManager(lifecycle.SleepManagerOptions{
 				StateDir: stateDir,
 				Now:      nowFn,
+				Ops: lifecycle.SleepOps{
+					SendGracefulExit: func(opCtx context.Context, address, agent string) error {
+						client := d.resolveHerdrCoreClient(false)
+						if client == nil {
+							return nil
+						}
+						if strings.EqualFold(agent, "claude") || strings.EqualFold(agent, "codex") || strings.EqualFold(agent, "pi") {
+							_, err := client.TerminalSend(opCtx, herdrcore.TerminalSendParams{
+								Terminal: address,
+								Text:     "/exit",
+							})
+							return err
+						}
+						_, err := client.TerminalKeys(opCtx, herdrcore.TerminalKeysParams{
+							Terminal: address,
+							Keys:     []string{"ctrl+d"},
+						})
+						return err
+					},
+				},
 			}),
 			holds: lifecycle.NewParkedHolds(lifecycle.MaxParkedHolds, nowFn),
 			archive: ux.NewArchiveStore(ux.ArchiveStoreOptions{
@@ -65,17 +90,240 @@ func (d *Daemon) getHerdrCoreUX() *herdrCoreUXState {
 				Transcript: eng,
 				Now:        nowFn,
 			}),
-			rewind:      ux.NewRewindCoordinator(stateDir, nil, nowFn),
-			search:      ux.NewChatTextIndex(ux.MaxIndexedSessions, nowFn),
-			mutesPins:   ux.NewMutesPinsStore(stateDir, nowFn),
-			scheduler:   ux.NewSchedulerStore(stateDir, nowFn),
-			models:      ux.NewModelCatalog(nowFn, nil),
-			permissions: ux.NewPermissionModeStore(stateDir, nowFn),
-			recap:       ux.NewRecapRepliesService(nowFn, nil),
-			landed:      ux.NewLandedDetector(stateDir, nowFn),
+			rewind:       ux.NewRewindCoordinator(stateDir, nil, nowFn),
+			search:       ux.NewChatTextIndex(ux.MaxIndexedSessions, nowFn),
+			mutesPins:    ux.NewMutesPinsStore(stateDir, nowFn),
+			scheduler:    ux.NewSchedulerStore(stateDir, nowFn),
+			models:       ux.NewModelCatalog(nowFn, nil),
+			permissions:  ux.NewPermissionModeStore(stateDir, nowFn),
+			recap:        ux.NewRecapRepliesService(nowFn, nil),
+			landed:       ux.NewLandedDetector(stateDir, nowFn),
+			viewedCounts: make(map[string]int),
 		}
 	}
 	return d.herdrCoreUX
+}
+
+// StartHerdrCoreUXLoops drives the background Wave B3 schedulers (3s busy/blocked
+// guarded scheduled sends and quota auto-resumes), opt-in tiered idle sleep and
+// PTY emergency archive sweeps (strictly no-op while default flags are false),
+// and ParkedHolds expiration sweeps until ctx is cancelled.
+func (d *Daemon) StartHerdrCoreUXLoops(ctx context.Context) {
+	interval := d.herdrCoreUXTickInterval
+	if interval <= 0 {
+		interval = defaultHerdrCoreUXTickInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.runHerdrCoreUXTick(ctx)
+		}
+	}
+}
+
+func (d *Daemon) runHerdrCoreUXTick(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	st := d.getHerdrCoreUX()
+	st.holds.SweepExpired()
+
+	client := d.resolveHerdrCoreClient(false)
+	if client == nil {
+		return
+	}
+
+	// 1. Drive scheduled sends (never dispatches while working or blocked).
+	st.scheduler.TickScheduledSends(
+		ctx,
+		func(gCtx context.Context, address string) (string, bool) {
+			term, err := client.TerminalGet(gCtx, herdrcore.TerminalGetParams{Terminal: address})
+			if err != nil || term.State != herdrcore.TerminalStateLive {
+				return "", false
+			}
+			if term.Status == nil {
+				return herdrcore.StatusIdle, true
+			}
+			return term.Status.State, true
+		},
+		func(dCtx context.Context, address, text string) error {
+			_, err := client.TerminalSend(dCtx, herdrcore.TerminalSendParams{
+				Terminal: address,
+				Text:     text,
+			})
+			return err
+		},
+	)
+
+	// 2. Drive quota auto-resumes (reset_at + 30s, snooze, 60s anti-bounce).
+	st.scheduler.TickScheduledResumes(ctx, func(dCtx context.Context, address, resumeCmd string) error {
+		_, err := client.TerminalSend(dCtx, herdrcore.TerminalSendParams{
+			Terminal: address,
+			Text:     resumeCmd,
+		})
+		return err
+	})
+
+	// 3. Opt-in tiered idle sleep and PTY emergency archive (strictly OFF by default).
+	settings := st.sleep.Settings()
+	if !settings.AutoSleepEnabled && !settings.PTYEmergencyArchiveEnabled {
+		return
+	}
+	listed, err := client.TerminalList(ctx, herdrcore.TerminalListParams{All: false})
+	if err != nil {
+		return
+	}
+	liveSet := make(map[string]struct{}, len(listed.Terminals))
+	sleepCandidates := make([]lifecycle.SleepCandidate, 0, len(listed.Terminals))
+	emergencyCandidates := make([]lifecycle.EmergencyArchiveCandidate, 0, len(listed.Terminals))
+
+	for _, term := range listed.Terminals {
+		if term.State != herdrcore.TerminalStateLive {
+			continue
+		}
+		liveSet[term.Address] = struct{}{}
+		workspace := herdrCoreTerminalWorkspace(term)
+		isWorking := term.Status != nil && term.Status.State == herdrcore.StatusWorking
+		isViewed := st.isViewed(term.Address)
+		hasChild := hasActiveChildProcess(term)
+		lastAct := time.UnixMilli(int64(term.CreatedMS))
+		if term.StatusMS != nil && *term.StatusMS > 0 {
+			lastAct = time.UnixMilli(int64(*term.StatusMS))
+		}
+		agent := ""
+		if term.Status != nil && term.Status.App != "" {
+			agent = term.Status.App
+		}
+		sleepCandidates = append(sleepCandidates, lifecycle.SleepCandidate{
+			Address:         term.Address,
+			Workspace:       workspace,
+			Cwd:             term.Cwd,
+			Agent:           agent,
+			LastActivityAt:  lastAct,
+			IsWorking:       isWorking,
+			IsViewed:        isViewed,
+			HasChildProcess: hasChild,
+		})
+		paneState, _ := st.sleep.PaneState(term.Address)
+		emergencyCandidates = append(emergencyCandidates, lifecycle.EmergencyArchiveCandidate{
+			Address:   term.Address,
+			Workspace: workspace,
+			Sleeping:  paneState.Sleeping || paneState.RestingShell,
+			Viewed:    isViewed,
+			SleptAt:   paneState.SleptAt,
+			CreatedAt: time.UnixMilli(int64(term.CreatedMS)),
+		})
+	}
+	st.sleep.Prune(liveSet)
+
+	if settings.AutoSleepEnabled {
+		summary := st.sleep.EvaluateIdleTick(ctx, sleepCandidates)
+		for _, restAddr := range summary.RestAddresses {
+			if restCmd, prepErr := st.sleep.PrepareRestShellCommand(restAddr); prepErr == nil {
+				if line := lifecycle.RestShellExecLine(restCmd); line != "" {
+					_, _ = client.TerminalSend(ctx, herdrcore.TerminalSendParams{
+						Terminal: restAddr,
+						Text:     line,
+					})
+				}
+			}
+		}
+	}
+
+	if settings.PTYEmergencyArchiveEnabled {
+		usage := d.readHerdrCorePTYUsage()
+		decision := lifecycle.EvaluatePTYEmergencyArchive(settings, usage, emergencyCandidates)
+		if decision.ShouldArchive && decision.Candidate.Address != "" {
+			addr := decision.Candidate.Address
+			if term, getErr := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: addr}); getErr == nil {
+				_, _ = st.archive.Archive(ux.ArchiveCreateInput{
+					Address: term.Address,
+					Name:    derefString(term.Name),
+					Title:   term.Title,
+					Cwd:     term.Cwd,
+					Labels:  term.Labels,
+				})
+			}
+			_, _ = client.TerminalKill(ctx, herdrcore.TerminalKillParams{Terminal: addr})
+			_, _ = client.TerminalRemove(ctx, herdrcore.TerminalRemoveParams{Terminal: addr})
+		}
+	}
+}
+
+func herdrCoreTerminalWorkspace(term herdrcore.Terminal) string {
+	if term.Labels != nil {
+		if ws := strings.TrimSpace(term.Labels["herdr.space"]); ws != "" {
+			return ws
+		}
+		if room := strings.TrimSpace(term.Labels["linger.room"]); room != "" {
+			return room
+		}
+	}
+	return strings.TrimSpace(term.Cwd)
+}
+
+func hasActiveChildProcess(term herdrcore.Terminal) bool {
+	if term.Foreground == nil || term.Foreground.PID <= 0 {
+		return false
+	}
+	if term.PID != nil && int32(*term.PID) == term.Foreground.PID {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(term.Foreground.Name))
+	switch name {
+	case "", "sh", "zsh", "bash", "fish", "claude", "codex", "pi", "omp":
+		return false
+	default:
+		return true
+	}
+}
+
+// ObserveHerdrCoreOutput verifies any HMAC-SHA256-signed OSC 7577 rest/wake
+// beacon present in terminal output and updates sleeping state accordingly.
+// Forged, cross-pane, or replayed beacons are rejected cleanly.
+func (d *Daemon) ObserveHerdrCoreOutput(address, output string) (string, bool) {
+	if strings.TrimSpace(address) == "" || !strings.Contains(output, "\x1b]7577;") {
+		return "", false
+	}
+	return d.getHerdrCoreUX().sleep.VerifyRestBeacon(address, output)
+}
+
+func (s *herdrCoreUXState) isViewed(address string) bool {
+	s.viewedMu.Lock()
+	defer s.viewedMu.Unlock()
+	return s.viewedCounts[strings.TrimSpace(address)] > 0
+}
+
+func (d *Daemon) onHerdrCoreViewerAttach(address string) {
+	addr := strings.TrimSpace(address)
+	if addr == "" {
+		return
+	}
+	st := d.getHerdrCoreUX()
+	st.viewedMu.Lock()
+	st.viewedCounts[addr]++
+	st.viewedMu.Unlock()
+	st.holds.Release(addr)
+}
+
+func (d *Daemon) onHerdrCoreViewerDetach(address string, cols, rows uint16, mobile bool) {
+	addr := strings.TrimSpace(address)
+	if addr == "" {
+		return
+	}
+	st := d.getHerdrCoreUX()
+	st.viewedMu.Lock()
+	if cur := st.viewedCounts[addr]; cur <= 1 {
+		delete(st.viewedCounts, addr)
+	} else {
+		st.viewedCounts[addr] = cur - 1
+	}
+	st.viewedMu.Unlock()
+	st.holds.Park(addr, cols, rows, mobile)
 }
 
 // IsHerdrCoreMuted reports whether address or workspace is muted so B1's
@@ -281,6 +529,9 @@ func (d *Daemon) herdrCoreArchiveCreate(ctx context.Context, arguments json.RawM
 	}
 	entry, err := d.getHerdrCoreUX().archive.Archive(input)
 	if err != nil {
+		if errors.Is(err, ux.ErrUnsafeResumeSpec) {
+			return map[string]any{"status": "invalid_arguments", "detail": err.Error()}
+		}
 		return map[string]any{"status": "error", "detail": err.Error()}
 	}
 	return uxStructToMap(map[string]any{"entry": entry})
@@ -343,15 +594,16 @@ func (d *Daemon) herdrCoreArchiveReopen(ctx context.Context, arguments json.RawM
 	if client == nil {
 		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
 	}
+	resumeArgv, err := ux.ResolveReopenArgv(entry)
+	if err != nil {
+		return map[string]any{"status": "invalid_arguments", "detail": "Archive entry contains an unsafe session_id or resume command"}
+	}
 	params := herdrcore.TerminalRunParams{
-		Cwd: &validCwd,
+		Cwd:  &validCwd,
+		Argv: resumeArgv,
 		Labels: map[string]string{
 			"linger.reopened_from": entry.ID,
 		},
-	}
-	if entry.ResumeCmd != "" {
-		line := entry.ResumeCmd
-		params.Line = &line
 	}
 	if entry.Name != "" {
 		name := entry.Name

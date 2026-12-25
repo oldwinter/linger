@@ -43,6 +43,7 @@ import {
   FEATURE_HERDR_CORE_SEARCH_V1,
   FEATURE_HERDR_CORE_SLEEP_V1,
   HerdrCoreUxV3Service,
+  resolveReopenArgv,
   VALID_ARCHIVE_ID_RE,
 } from "./ux-v3.js";
 import {
@@ -147,6 +148,9 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly imageStoreDir?: string;
   readonly uxStateDir?: string;
   readonly uxHomeDir?: string;
+  readonly uxAgyHomeDir?: string;
+  readonly uxTickIntervalMs?: number;
+  readonly uxNow?: () => number;
   readonly conversationStreamIntervalMs?: number;
   readonly log?: Logger;
 }
@@ -772,6 +776,8 @@ export class HerdrCoreLocalBridge {
   #lastDetection: HerdrCoreDetection | undefined;
   #resolvedLoginShellEnv: Readonly<Record<string, string>> | undefined;
   #resumeListener: (() => void) | undefined;
+  #uxTickTimer: ReturnType<typeof setInterval> | undefined;
+  #uxTickRunning = false;
 
   constructor(options: HerdrCoreLocalBridgeOptions = {}) {
     this.#options = options;
@@ -793,6 +799,10 @@ export class HerdrCoreLocalBridge {
       ...(options.uxHomeDir !== undefined
         ? { homeDir: options.uxHomeDir }
         : {}),
+      ...(options.uxAgyHomeDir !== undefined
+        ? { agyHomeDir: options.uxAgyHomeDir }
+        : {}),
+      ...(options.uxNow !== undefined ? { now: options.uxNow } : {}),
     });
     this.#resolvedLoginShellEnv = options.detectorDeps?.resolvedLoginShellEnv;
     if (options.detectorDeps?.loginShellEnv) {
@@ -815,6 +825,10 @@ export class HerdrCoreLocalBridge {
 
   token(): string {
     return this.#token;
+  }
+
+  uxV3(): HerdrCoreUxV3Service {
+    return this.#uxV3;
   }
 
   #effectiveDetectorDeps(): HerdrCoreDetectorDeps | undefined {
@@ -968,6 +982,13 @@ export class HerdrCoreLocalBridge {
 
     this.#server = server;
     this.#listenPort = boundPort;
+    const uxTickMs = Math.max(25, this.#options.uxTickIntervalMs ?? 3_000);
+    if (!this.#uxTickTimer) {
+      this.#uxTickTimer = setInterval(() => {
+        void this.#runUxV3Tick(uxTickMs);
+      }, uxTickMs);
+      this.#uxTickTimer.unref?.();
+    }
     if (this.#options.powerMonitor && !this.#resumeListener) {
       const onResume = (): void => {
         this.#handleOsResume();
@@ -1008,6 +1029,10 @@ export class HerdrCoreLocalBridge {
       ) {
         this.#options.powerMonitor.removeListener("resume", listener);
       }
+    }
+    if (this.#uxTickTimer) {
+      clearInterval(this.#uxTickTimer);
+      this.#uxTickTimer = undefined;
     }
     this.#uxV3.dispose();
     this.#activeSseStreams.clear();
@@ -1874,6 +1899,17 @@ export class HerdrCoreLocalBridge {
           Number(query.get("conversation_for")),
           this.#options.requestDaemon,
         );
+        if (
+          readResult &&
+          typeof readResult === "object" &&
+          typeof (readResult as { text?: unknown }).text === "string" &&
+          (readResult as { text: string }).text.includes("\u001b]7577;")
+        ) {
+          this.#uxV3.verifyRestBeacon(
+            address,
+            (readResult as { text: string }).text,
+          );
+        }
         writeJson(res, 200, readResult, extraHeaders);
         return;
       }
@@ -1973,6 +2009,7 @@ export class HerdrCoreLocalBridge {
           params.timeout = body.data.timeout;
 
         const result = await callHerdrCoreRpc(target, "terminal.send", params);
+        this.#uxV3.recordTypedInto(address);
         writeJson(res, 200, result, extraHeaders);
         return;
       }
@@ -2018,6 +2055,7 @@ export class HerdrCoreLocalBridge {
           terminal: address,
           keys,
         });
+        this.#uxV3.recordTypedInto(address);
         writeJson(res, 200, result, extraHeaders);
         return;
       }
@@ -2919,7 +2957,11 @@ export class HerdrCoreLocalBridge {
           ? { resume_cmd: body.data.resume_cmd }
           : {}),
       });
-      writeJson(res, 201, created, extraHeaders);
+      if (!created.ok) {
+        writeError(res, 400, "INVALID_REQUEST", created.message, extraHeaders);
+        return true;
+      }
+      writeJson(res, 201, { entry: created.entry }, extraHeaders);
       return true;
     }
     if (subPath === "/archive/conversation" && method === "GET") {
@@ -2992,13 +3034,24 @@ export class HerdrCoreLocalBridge {
         );
         return true;
       }
+      const reopenArgv = resolveReopenArgv(entry);
+      if (!reopenArgv.ok) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          reopenArgv.message,
+          extraHeaders,
+        );
+        return true;
+      }
       const { target } = await this.#resolveDialTarget();
       const created = await callHerdrCoreRpc<HerdrCoreTerminal>(
         target,
         "terminal.run",
         {
           cwd: validCwd,
-          ...(entry.resume_cmd ? { line: entry.resume_cmd } : {}),
+          ...(reopenArgv.argv ? { argv: reopenArgv.argv } : {}),
           ...(entry.name ? { name: entry.name } : {}),
           labels: { "linger.reopened_from": entry.id },
         },
@@ -3069,18 +3122,28 @@ export class HerdrCoreLocalBridge {
         return true;
       }
       const cwd = query.get("cwd")?.trim() || process.cwd();
-      const preview = await this.#uxV3.previewRewind(cwd, address, messageId);
-      if (!preview) {
+      try {
+        const preview = await this.#uxV3.previewRewind(cwd, address, messageId);
+        if (!preview) {
+          writeError(
+            res,
+            404,
+            "NOT_FOUND",
+            "Checkpoint not found.",
+            extraHeaders,
+          );
+          return true;
+        }
+        writeJson(res, 200, preview, extraHeaders);
+      } catch (error) {
         writeError(
           res,
-          404,
-          "NOT_FOUND",
-          "Checkpoint not found.",
+          400,
+          "INVALID_REQUEST",
+          error instanceof Error ? error.message : "Failed to preview rewind.",
           extraHeaders,
         );
-        return true;
       }
-      writeJson(res, 200, preview, extraHeaders);
       return true;
     }
     if (subPath === "/rewind" && method === "POST") {
@@ -3113,23 +3176,33 @@ export class HerdrCoreLocalBridge {
         typeof body.data.cwd === "string" && body.data.cwd.trim()
           ? body.data.cwd.trim()
           : process.cwd();
-      const result = await this.#uxV3.executeRewind({
-        repo_root: cwd,
-        address,
-        message_id: messageId,
-        mode,
-      });
-      if (!result) {
+      try {
+        const result = await this.#uxV3.executeRewind({
+          repo_root: cwd,
+          address,
+          message_id: messageId,
+          mode,
+        });
+        if (!result) {
+          writeError(
+            res,
+            404,
+            "NOT_FOUND",
+            "Checkpoint not found.",
+            extraHeaders,
+          );
+          return true;
+        }
+        writeJson(res, 200, result, extraHeaders);
+      } catch (error) {
         writeError(
           res,
-          404,
-          "NOT_FOUND",
-          "Checkpoint not found.",
+          400,
+          "INVALID_REQUEST",
+          error instanceof Error ? error.message : "Failed to execute rewind.",
           extraHeaders,
         );
-        return true;
       }
-      writeJson(res, 200, result, extraHeaders);
       return true;
     }
     if (subPath === "/branch" && method === "POST") {
@@ -3505,6 +3578,146 @@ export class HerdrCoreLocalBridge {
     return false;
   }
 
+  async #runUxV3Tick(recheckIntervalMs: number): Promise<void> {
+    if (this.#uxTickRunning || !this.#server) return;
+    this.#uxTickRunning = true;
+    try {
+      const { target, detection } = await this.#resolveFastDialTarget();
+      if (!this.#options.dialTargetOverride && !detection.running) {
+        return;
+      }
+      await this.#uxV3.tickScheduledSends(
+        async (address) => {
+          const term = await callHerdrCoreRpc<HerdrCoreTerminal>(
+            target,
+            "terminal.get",
+            { terminal: address },
+            2_000,
+          ).catch(() => null);
+          if (!term || term.state !== "live") return null;
+          return terminalStatusWord(term) ?? "idle";
+        },
+        async (address, text) => {
+          await callHerdrCoreRpc(
+            target,
+            "terminal.send",
+            { terminal: address, text },
+            3_000,
+          );
+          return true;
+        },
+        recheckIntervalMs,
+      );
+      await this.#uxV3.tickScheduledResumes(async (address, resumeCmd) => {
+        await callHerdrCoreRpc(
+          target,
+          "terminal.send",
+          { terminal: address, text: resumeCmd },
+          3_000,
+        );
+        return true;
+      });
+
+      const sleepSettings = await this.#uxV3.getSleepSettings();
+      if (
+        !sleepSettings.auto_sleep_enabled &&
+        !sleepSettings.pty_emergency_archive_enabled
+      ) {
+        return;
+      }
+      const list = await callHerdrCoreRpc<TerminalListRpcResult>(
+        target,
+        "terminal.list",
+        { all: false },
+        3_000,
+      ).catch(() => null);
+      const terminals = list?.terminals ?? [];
+      if (sleepSettings.auto_sleep_enabled) {
+        const candidates = terminals
+          .filter((t) => t.state === "live")
+          .map((t) => ({
+            address: t.address,
+            workspace:
+              t.labels?.["herdr.space"] || t.labels?.["linger.room"] || t.cwd,
+            cwd: t.cwd,
+            agent: t.status?.app ?? "",
+            lastActivityMs: t.status_ms ?? t.created_ms ?? 0,
+            isWorking: terminalStatusWord(t) === "working",
+            isViewed: this.#uxV3.isViewed(t.address),
+            hasChildProcess: Boolean(
+              t.foreground?.pid &&
+              t.pid &&
+              t.foreground.pid !== t.pid &&
+              t.foreground.name &&
+              ![
+                "sh",
+                "zsh",
+                "bash",
+                "fish",
+                "claude",
+                "codex",
+                "pi",
+                "omp",
+              ].includes(t.foreground.name.toLowerCase()),
+            ),
+          }));
+        await this.#uxV3.evaluateIdleSleepTick(candidates, {
+          sendGracefulExit: async (address, agent) => {
+            if (["claude", "codex", "pi"].includes(agent.toLowerCase())) {
+              await callHerdrCoreRpc(
+                target,
+                "terminal.send",
+                { terminal: address, text: "/exit" },
+                2_000,
+              );
+            } else {
+              await callHerdrCoreRpc(
+                target,
+                "terminal.keys",
+                { terminal: address, keys: ["ctrl+d"] },
+                2_000,
+              );
+            }
+          },
+        });
+      }
+      if (sleepSettings.pty_emergency_archive_enabled) {
+        const usage = await readHostPtyUsage(this.#options.ptyUsageDeps).catch(
+          () => null,
+        );
+        const victim = await this.#uxV3.selectPtyEmergencyArchiveCandidate(
+          usage,
+          terminals,
+        );
+        if (victim) {
+          await this.#uxV3.createArchive({
+            address: victim.address,
+            ...(victim.name ? { name: victim.name } : {}),
+            ...(victim.title ? { title: victim.title } : {}),
+            cwd: victim.cwd,
+            labels: victim.labels,
+          });
+          await callHerdrCoreRpc(
+            target,
+            "terminal.kill",
+            { terminal: victim.address },
+            2_000,
+          ).catch(() => undefined);
+          await callHerdrCoreRpc(
+            target,
+            "terminal.rm",
+            { terminal: victim.address },
+            2_000,
+          ).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Never crash the Electron main process on a background UX tick error.
+    } finally {
+      this.#uxTickRunning = false;
+    }
+  }
+
   async #handleStatus(
     res: ServerResponse,
     extraHeaders: OutgoingHttpHeaders,
@@ -3678,9 +3891,14 @@ export class HerdrCoreLocalBridge {
       close: () => teardown(),
     };
 
+    this.#uxV3.setViewed(address, true);
+    this.#uxV3.releaseHold(address);
+
     const teardown = (): void => {
       if (tornDown) return;
       tornDown = true;
+      this.#uxV3.setViewed(address, false);
+      this.#uxV3.parkHold(address, cols, rows, cols > 0 && cols <= 90);
       pendingFrames.length = 0;
       pendingFrameBytes = 0;
       unsubscribeDrain?.();
@@ -3709,6 +3927,12 @@ export class HerdrCoreLocalBridge {
       if (tornDown || frame.channel !== activeChannel) return;
       if (frame.kind === FrameKind.DATA) {
         if (frame.payload.length > 0 && ws) {
+          if (frame.payload.includes("\x1b]7577;")) {
+            this.#uxV3.verifyRestBeacon(
+              address,
+              frame.payload.toString("utf8"),
+            );
+          }
           if (ws.bufferedAmount + frame.payload.length > WS_HARD_LIMIT_BYTES) {
             sendWsJson({ type: "closed", reason: "slow_consumer" });
             teardown();
