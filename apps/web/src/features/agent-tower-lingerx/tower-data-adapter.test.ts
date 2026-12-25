@@ -124,13 +124,20 @@ describe("agent-tower data adapter (tower-data-adapter.ts)", () => {
     }
   });
 
-  it("filters developer jargon out of Everyday Mode activity summaries", () => {
+  it("filters developer jargon (including underscore compounds and Chinese terms) out of Everyday Mode", () => {
     const jargonSamples = [
       "Rebasing git worktree for repo sync",
+      "Checking git_worktree status",
+      "Resolving work_item_42 queue",
       "Local daemon PID 4812 restarted",
       "oMLX KV Cache at 82% over SSE stream",
       "Compacting harness work_item context",
       "Cloning project repository",
+      "Running at 58.4 tok/s on GPU",
+      "WebGL2 60 fps telemetry API CLI",
+      "\u5b88\u62a4\u8fdb\u7a0b\u5df2\u91cd\u542f",
+      "\u6b63\u5728\u68c0\u67e5\u5de5\u4f5c\u6811\u4e0e\u4ee3\u7801\u4ed3\u5e93",
+      "\u4e0a\u4e0b\u6587\u538b\u7f29\u4e0e\u663e\u5361\u9065\u6d4b\u7b97\u529b\u69fd\u4f4d",
     ];
     for (const sample of jargonSamples) {
       expect(containsDeveloperJargon(sample)).toBe(true);
@@ -140,6 +147,11 @@ describe("agent-tower data adapter (tower-data-adapter.ts)", () => {
     const friendly = "Drafting your morning priorities and travel checklist";
     expect(containsDeveloperJargon(friendly)).toBe(false);
     expect(sanitizeEverydayActivity(friendly)).toBe(friendly);
+
+    // Ensure letter-bounded pattern avoids false positives on everyday words
+    expect(
+      containsDeveloperJargon("Rapidly organizing your capital trip"),
+    ).toBe(false);
   });
 
   it("builds separate B1 Everyday and Engineering summaries and handles empty state", () => {

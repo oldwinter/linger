@@ -7,8 +7,22 @@ import {
   mergeBakedGeometries,
   type WarmLightPool,
 } from "./geometry";
-import { ELEVATOR_X, ELEVATOR_Z, STAIRS_X, STAIRS_Z } from "./plan";
-import { mapPlaneGeometryToChannel, type ScreenChannel } from "./screens";
+import {
+  ELEVATOR_X,
+  ELEVATOR_Z,
+  STAIRS_FOOT_Z,
+  STAIRS_TOP_Z,
+  STAIRS_X,
+  STAIRWELL_MAX_X,
+  STAIRWELL_MAX_Z,
+  STAIRWELL_MIN_X,
+  STAIRWELL_MIN_Z,
+} from "./plan";
+import {
+  getScreenChannelUvRect,
+  mapPlaneGeometryToChannel,
+  type ScreenChannel,
+} from "./screens";
 import type {
   ResolvedTowerTheme,
   TowerAgentRecord,
@@ -55,8 +69,8 @@ export function getTowerThemePalette(
       wallKind: "brick",
       floorPrimaryHex: "#825F44",
       floorSecondaryHex: "#705038",
-      lobbyFloorHex: "#4B5569",
-      basementFloorHex: "#2F3B4F",
+      lobbyFloorHex: "#738096",
+      basementFloorHex: "#5D708C",
       slabEdgeHex: "#283142",
       deskTopHex: "#A67C56",
       deskLegHex: "#363E4F",
@@ -84,7 +98,7 @@ export function getTowerThemePalette(
       floorPrimaryHex: "#DFC49E",
       floorSecondaryHex: "#D3B68D",
       lobbyFloorHex: "#E8E1D5",
-      basementFloorHex: "#47505E",
+      basementFloorHex: "#626E80",
       slabEdgeHex: "#CFC5B6",
       deskTopHex: "#F4EDE2",
       deskLegHex: "#9E8D78",
@@ -112,7 +126,7 @@ export function getTowerThemePalette(
     floorPrimaryHex: "#C98F54",
     floorSecondaryHex: "#B87E45",
     lobbyFloorHex: "#CFC3B2",
-    basementFloorHex: "#3C4452",
+    basementFloorHex: "#576375",
     slabEdgeHex: "#7D6B5D",
     deskTopHex: "#D9A874",
     deskLegHex: "#3A3735",
@@ -155,15 +169,29 @@ export interface BeaconInstanceSlot {
   readonly z: number;
 }
 
+export interface DeskScreenBinding {
+  readonly deskId: string;
+  readonly slotIndex: number;
+  readonly geometry: THREE.BufferGeometry;
+  readonly vertexOffset: number;
+  readonly vertexCount: number;
+  readonly baseUvs: Float32Array;
+}
+
 export interface BuiltTowerScene {
   readonly root: THREE.Group;
   readonly floorGroups: readonly BuiltFloorGroup[];
   readonly floorGroupById: ReadonlyMap<string, BuiltFloorGroup>;
   readonly interactiveHitMeshes: readonly THREE.Object3D[];
+  readonly instancedMeshes: readonly THREE.InstancedMesh[];
   readonly elevatorRig: ElevatorRig | null;
   readonly beaconInstancedMesh: THREE.InstancedMesh | null;
   readonly beaconSlotByDeskId: ReadonlyMap<string, BeaconInstanceSlot>;
   readonly handoffArcsGroup: THREE.Group;
+  readonly updateScreenStates: (
+    agents: readonly TowerAgentRecord[],
+    plan: TowerSpatialPlan,
+  ) => void;
   readonly dispose: () => void;
 }
 
@@ -189,15 +217,16 @@ export function buildTowerScene(input: {
   const root = new THREE.Group();
   root.name = "agent-tower-root";
 
-  const disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[] =
-    [];
-  const track = <
-    T extends THREE.BufferGeometry | THREE.Material | THREE.Texture,
-  >(
-    item: T,
-  ): T => {
+  const disposables: { dispose(): void }[] = [];
+  const track = <T extends { dispose(): void }>(item: T): T => {
     disposables.push(item);
     return item;
+  };
+  const instancedMeshes: THREE.InstancedMesh[] = [];
+  const trackInstanced = (mesh: THREE.InstancedMesh): THREE.InstancedMesh => {
+    track(mesh);
+    instancedMeshes.push(mesh);
+    return mesh;
   };
 
   // Offline procedural surface textures (0 network requests)
@@ -236,6 +265,7 @@ export function buildTowerScene(input: {
   const floorGroupById = new Map<string, BuiltFloorGroup>();
   const interactiveHitMeshes: THREE.Object3D[] = [];
   const beaconSlots: BeaconInstanceSlot[] = [];
+  const deskScreenBindings: DeskScreenBinding[] = [];
 
   const chairGeo = track(buildSwivelChairGeometry());
   const laptopGeo = track(buildLaptopGeometry());
@@ -243,13 +273,6 @@ export function buildTowerScene(input: {
   trunkGeo.translate(0, 0.36, 0);
   const crownGeo = track(new THREE.DodecahedronGeometry(0.56, 1));
   crownGeo.translate(0, 1.02, 0);
-
-  const screenMat = track(
-    new THREE.MeshBasicMaterial({
-      map: screenTexture,
-      toneMapped: false,
-    }),
-  );
 
   // Build each floor inside its own liftable group
   for (const floor of plan.floors) {
@@ -260,8 +283,9 @@ export function buildTowerScene(input: {
       const mat = track(
         new THREE.MeshStandardMaterial({
           ...params,
-          transparent: true,
+          transparent: false,
           opacity: 1,
+          depthWrite: true,
         }),
       );
       fadeMaterials.push(mat);
@@ -275,6 +299,10 @@ export function buildTowerScene(input: {
 
     const pools = buildWarmLightPoolsForFloor(floor, palette);
     const localY = 0;
+    const floorAmbient =
+      floor.kind === "basement"
+        ? Math.max(palette.vertexAmbientFloor, 0.96)
+        : palette.vertexAmbientFloor;
 
     // Static geometry buckets merged per material for minimal DrawCalls
     const floorParts: THREE.BufferGeometry[] = [];
@@ -282,6 +310,13 @@ export function buildTowerScene(input: {
     const propParts: THREE.BufferGeometry[] = [];
     const emissiveParts: THREE.BufferGeometry[] = [];
     const screenParts: THREE.BufferGeometry[] = [];
+    const floorDeskScreenMetas: {
+      deskId: string;
+      slotIndex: number;
+      vertexOffset: number;
+      vertexCount: number;
+      baseUvs: Float32Array;
+    }[] = [];
     const floorChairMatrices: THREE.Matrix4[] = [];
     const floorLaptopMatrices: THREE.Matrix4[] = [];
     const floorTreePositions: {
@@ -296,99 +331,222 @@ export function buildTowerScene(input: {
     const h = floor.height;
     const halfW = w / 2;
     const halfD = d / 2;
+    // Butt walls cleanly against the underside of the upper slab (y = h - 0.22)
+    // whenever another floor sits above, eliminating top-of-wall Z-fighting.
+    const hasFloorAbove = floor.levelIndex < plan.floors.length - 1;
+    const wallH = hasFloorAbove ? h - 0.22 : h;
 
-    // 1. Floor slab + cutaway architectural rim
+    // 1. Floor slab + non-overlapping cutaway architectural rim
+    // Note: woodTex / terrazzoTex already carry the palette base color, so use
+    // "#FFFFFF" vertex base whenever a surface texture is applied (avoiding color squaring).
     const slabColor =
       floor.kind === "basement"
         ? palette.basementFloorHex
-        : floor.kind === "lobby"
-          ? palette.lobbyFloorHex
-          : floor.kind === "rooftop"
-            ? "#84A472"
-            : "#FFFFFF";
-    floorParts.push(
-      makeBakedBox(w, 0.22, d, 0, -0.11, 0, slabColor, pools, {
-        floorY: localY,
-        ambientFloor: palette.vertexAmbientFloor,
-      }),
-    );
-    // Cutaway slab trim edge along front (+Z) and right (+X)
+        : floor.kind === "rooftop"
+          ? "#84A472"
+          : "#FFFFFF";
+    if (plan.scale === "loft" && floor.id === "2F") {
+      // Compose 2F slab from 4 non-overlapping panels leaving a clean stairwell
+      // opening for the mezzanine staircase!
+      const westW = STAIRWELL_MIN_X - -halfW;
+      const eastW = halfW - STAIRWELL_MAX_X;
+      const holeW = STAIRWELL_MAX_X - STAIRWELL_MIN_X;
+      const holeCenterX = (STAIRWELL_MIN_X + STAIRWELL_MAX_X) / 2;
+      const northD = STAIRWELL_MIN_Z - -halfD;
+      const southD = halfD - STAIRWELL_MAX_Z;
+      floorParts.push(
+        makeBakedBox(
+          westW,
+          0.22,
+          d,
+          -halfW + westW / 2,
+          -0.11,
+          0,
+          slabColor,
+          pools,
+          { floorY: localY, ambientFloor: floorAmbient },
+        ),
+        makeBakedBox(
+          eastW,
+          0.22,
+          d,
+          STAIRWELL_MAX_X + eastW / 2,
+          -0.11,
+          0,
+          slabColor,
+          pools,
+          { floorY: localY, ambientFloor: floorAmbient },
+        ),
+        makeBakedBox(
+          holeW,
+          0.22,
+          northD,
+          holeCenterX,
+          -0.11,
+          -halfD + northD / 2,
+          slabColor,
+          pools,
+          { floorY: localY, ambientFloor: floorAmbient },
+        ),
+        makeBakedBox(
+          holeW,
+          0.22,
+          southD,
+          holeCenterX,
+          -0.11,
+          STAIRWELL_MAX_Z + southD / 2,
+          slabColor,
+          pools,
+          { floorY: localY, ambientFloor: floorAmbient },
+        ),
+      );
+      // Slim brass safety guardrail along west edge of 2F stairwell opening
+      const railLen = STAIRWELL_MAX_Z - STAIRWELL_MIN_Z;
+      const railCenterZ = (STAIRWELL_MIN_Z + STAIRWELL_MAX_Z) / 2;
+      propParts.push(
+        makeBakedBox(
+          0.06,
+          0.06,
+          railLen,
+          STAIRWELL_MIN_X - 0.04,
+          0.86,
+          railCenterZ,
+          palette.brassHex,
+          pools,
+          { floorY: localY, ambientFloor: floorAmbient },
+        ),
+        makeBakedBox(
+          0.06,
+          0.86,
+          0.06,
+          STAIRWELL_MIN_X - 0.04,
+          0.43,
+          STAIRWELL_MIN_Z + 0.04,
+          palette.brassHex,
+          pools,
+          { floorY: localY, ambientFloor: floorAmbient },
+        ),
+        makeBakedBox(
+          0.06,
+          0.86,
+          0.06,
+          STAIRWELL_MIN_X - 0.04,
+          0.43,
+          STAIRWELL_MAX_Z - 0.04,
+          palette.brassHex,
+          pools,
+          { floorY: localY, ambientFloor: floorAmbient },
+        ),
+      );
+    } else {
+      floorParts.push(
+        makeBakedBox(w, 0.22, d, 0, -0.11, 0, slabColor, pools, {
+          floorY: localY,
+          ambientFloor: floorAmbient,
+        }),
+      );
+    }
+    // Cutaway slab trim edge strictly outside slab along front (+Z) and right (+X)
+    // with zero corner overlap.
     propParts.push(
       makeBakedBox(
-        w + 0.12,
-        0.26,
+        w + 0.14,
+        0.24,
         0.14,
-        0,
+        0.07,
         -0.11,
-        halfD + 0.04,
+        halfD + 0.07,
         palette.slabEdgeHex,
         pools,
         {
           floorY: localY,
-          ambientFloor: palette.vertexAmbientFloor,
+          ambientFloor: floorAmbient,
         },
       ),
       makeBakedBox(
         0.14,
-        0.26,
-        d + 0.12,
-        halfW + 0.04,
+        0.24,
+        d,
+        halfW + 0.07,
         -0.11,
         0,
         palette.slabEdgeHex,
         pools,
         {
           floorY: localY,
-          ambientFloor: palette.vertexAmbientFloor,
+          ambientFloor: floorAmbient,
         },
       ),
     );
 
     // 2. Cutaway Back (-Z) and Left (-X) architectural walls (open front & right!)
+    // Non-overlapping corner joints & pillar seam to prevent Z-fighting.
     if (floor.kind !== "rooftop") {
-      const wallTint = floor.kind === "basement" ? "#3B4252" : "#FFFFFF";
-      // Back wall (-Z)
+      const wallTint = floor.kind === "basement" ? "#64748E" : "#FFFFFF";
+      // Back wall (-Z), spans full width w
       wallParts.push(
-        makeBakedBox(w, h, 0.28, 0, h / 2, -halfD + 0.14, wallTint, pools, {
-          floorY: localY,
-          ambientFloor: palette.vertexAmbientFloor,
-        }),
+        makeBakedBox(
+          w,
+          wallH,
+          0.28,
+          0,
+          wallH / 2,
+          -halfD + 0.14,
+          wallTint,
+          pools,
+          {
+            floorY: localY,
+            ambientFloor: floorAmbient,
+          },
+        ),
       );
-      // Left wall (-X)
+      // Left wall (-X), starts cleanly after back wall (z = -halfD + 0.28)
+      // and stops cleanly before the front-left corner pillar (z = halfD - 0.32).
+      const leftWallDepth = d - 0.28 - 0.32;
       wallParts.push(
-        makeBakedBox(0.28, h, d, -halfW + 0.14, h / 2, 0, wallTint, pools, {
-          floorY: localY,
-          ambientFloor: palette.vertexAmbientFloor,
-        }),
+        makeBakedBox(
+          0.28,
+          wallH,
+          leftWallDepth,
+          -halfW + 0.14,
+          wallH / 2,
+          -0.02,
+          wallTint,
+          pools,
+          {
+            floorY: localY,
+            ambientFloor: floorAmbient,
+          },
+        ),
       );
-      // Baseboard & crown architectural trim
+      // Baseboard architectural trim (non-overlapping corner butt joint)
       propParts.push(
         makeBakedBox(
-          w - 0.1,
+          w - 0.28,
           0.14,
           0.08,
-          0,
+          0.14,
           0.07,
-          -halfD + 0.3,
+          -halfD + 0.32,
           palette.wallTrimHex,
           pools,
           {
             floorY: localY,
-            ambientFloor: palette.vertexAmbientFloor,
+            ambientFloor: floorAmbient,
           },
         ),
         makeBakedBox(
           0.08,
           0.14,
-          d - 0.1,
-          -halfW + 0.3,
+          d - 0.68,
+          -halfW + 0.32,
           0.07,
-          0,
+          0.02,
           palette.wallTrimHex,
           pools,
           {
             floorY: localY,
-            ambientFloor: palette.vertexAmbientFloor,
+            ambientFloor: floorAmbient,
           },
         ),
       );
@@ -397,26 +555,26 @@ export function buildTowerScene(input: {
         for (const wz of [-2.0, 1.4]) {
           propParts.push(
             makeBakedBox(
-              0.1,
+              0.08,
               1.55,
               1.85,
-              -halfW + 0.28,
+              -halfW + 0.32,
               1.75,
               wz,
               palette.wallTrimHex,
               pools,
               {
                 floorY: localY,
-                ambientFloor: palette.vertexAmbientFloor,
+                ambientFloor: floorAmbient,
               },
             ),
           );
           emissiveParts.push(
             makeBakedBox(
-              0.06,
+              0.04,
               1.35,
               1.65,
-              -halfW + 0.31,
+              -halfW + 0.36,
               1.75,
               wz,
               theme === "midnight" ? "#4F6B9E" : "#FFF4DF",
@@ -427,20 +585,38 @@ export function buildTowerScene(input: {
         }
       }
       // Subtle floor number architectural plaque on front-left corner pillar
+      // (strictly disjoint from left wall and upper slab)
       propParts.push(
         makeBakedBox(
           0.32,
-          h,
+          wallH,
           0.32,
           -halfW + 0.16,
-          h / 2,
+          wallH / 2,
           halfD - 0.16,
           palette.wallTrimHex,
           pools,
           {
             floorY: localY,
-            ambientFloor: palette.vertexAmbientFloor,
+            ambientFloor: floorAmbient,
           },
+        ),
+      );
+    }
+
+    // Brass landing threshold connecting floor right edge to exterior glass elevator
+    if (plan.scale === "tower") {
+      propParts.push(
+        makeBakedBox(
+          0.14,
+          0.08,
+          1.34,
+          halfW + 0.14,
+          -0.02,
+          ELEVATOR_Z,
+          palette.brassHex,
+          pools,
+          { floorY: localY, ambientFloor: floorAmbient },
         ),
       );
     }
@@ -455,6 +631,7 @@ export function buildTowerScene(input: {
         propParts,
         emissiveParts,
         screenParts,
+        deskScreenMetas: floorDeskScreenMetas,
         chairMatrices: floorChairMatrices,
         beaconSlots,
       });
@@ -479,6 +656,7 @@ export function buildTowerScene(input: {
         floor,
         palette,
         pools,
+        floorAmbient,
         basementOnline,
         propParts,
         emissiveParts,
@@ -508,12 +686,18 @@ export function buildTowerScene(input: {
     if (floorMerged) {
       track(floorMerged);
       const useWood = floor.kind === "office";
-      const useTerrazzo = floor.kind === "lobby" || floor.kind === "basement";
+      const useTerrazzo = floor.kind === "lobby";
       const mat = makeFloorMat({
         vertexColors: true,
         map: useWood ? woodTex : useTerrazzo ? terrazzoTex : undefined,
         roughness: floor.kind === "rooftop" ? 0.9 : 0.72,
         metalness: 0.04,
+        ...(floor.kind === "basement"
+          ? {
+              emissive: new THREE.Color("#2A3952"),
+              emissiveIntensity: 0.68,
+            }
+          : {}),
       });
       floorGroup.add(new THREE.Mesh(floorMerged, mat));
     }
@@ -526,6 +710,12 @@ export function buildTowerScene(input: {
         map: floor.kind === "basement" ? undefined : wallTex,
         roughness: 0.85,
         metalness: 0.03,
+        ...(floor.kind === "basement"
+          ? {
+              emissive: new THREE.Color("#2D3B54"),
+              emissiveIntensity: 0.62,
+            }
+          : {}),
       });
       floorGroup.add(new THREE.Mesh(wallMerged, mat));
     }
@@ -537,6 +727,12 @@ export function buildTowerScene(input: {
         vertexColors: true,
         roughness: 0.58,
         metalness: 0.14,
+        ...(floor.kind === "basement"
+          ? {
+              emissive: new THREE.Color("#243248"),
+              emissiveIntensity: 0.55,
+            }
+          : {}),
       });
       floorGroup.add(new THREE.Mesh(propMerged, mat));
     }
@@ -547,8 +743,9 @@ export function buildTowerScene(input: {
       const mat = track(
         new THREE.MeshBasicMaterial({
           vertexColors: true,
-          transparent: true,
-          opacity: 0.96,
+          transparent: false,
+          opacity: 1,
+          depthWrite: true,
         }),
       );
       fadeMaterials.push(mat);
@@ -558,12 +755,19 @@ export function buildTowerScene(input: {
     const screenMerged = mergeBakedGeometries(screenParts);
     if (screenMerged) {
       track(screenMerged);
-      // Clone basic screen material per floor so single-floor lift fades upper screens smoothly
+      for (const meta of floorDeskScreenMetas) {
+        deskScreenBindings.push({
+          ...meta,
+          geometry: screenMerged,
+        });
+      }
+      // Per-floor screen material so single-floor lift fades upper screens smoothly
       const floorScreenMat = track(
         new THREE.MeshBasicMaterial({
           map: screenTexture,
-          transparent: true,
+          transparent: false,
           opacity: 1,
+          depthWrite: true,
           toneMapped: false,
         }),
       );
@@ -572,17 +776,15 @@ export function buildTowerScene(input: {
     }
 
     // Per-floor InstancedMeshes so chairs, laptops, and rooftop/courtyard trees
-    // lift and fade seamlessly with their owning floor group!
+    // lift and fade seamlessly with their owning floor group — all tracked for disposal!
     if (floorChairMatrices.length > 0) {
       const chairMat = makeFloorMat({
         color: theme === "midnight" ? "#4B5568" : "#565B63",
         roughness: 0.62,
         metalness: 0.18,
       });
-      const chairMesh = new THREE.InstancedMesh(
-        chairGeo,
-        chairMat,
-        floorChairMatrices.length,
+      const chairMesh = trackInstanced(
+        new THREE.InstancedMesh(chairGeo, chairMat, floorChairMatrices.length),
       );
       floorChairMatrices.forEach((m, i) => chairMesh.setMatrixAt(i, m));
       chairMesh.instanceMatrix.needsUpdate = true;
@@ -595,10 +797,12 @@ export function buildTowerScene(input: {
         roughness: 0.35,
         metalness: 0.55,
       });
-      const laptopMesh = new THREE.InstancedMesh(
-        laptopGeo,
-        laptopMat,
-        floorLaptopMatrices.length,
+      const laptopMesh = trackInstanced(
+        new THREE.InstancedMesh(
+          laptopGeo,
+          laptopMat,
+          floorLaptopMatrices.length,
+        ),
       );
       floorLaptopMatrices.forEach((m, i) => laptopMesh.setMatrixAt(i, m));
       laptopMesh.instanceMatrix.needsUpdate = true;
@@ -611,15 +815,11 @@ export function buildTowerScene(input: {
         color: theme === "midnight" ? "#45755B" : "#5D8B58",
         roughness: 0.75,
       });
-      const trunks = new THREE.InstancedMesh(
-        trunkGeo,
-        trunkMat,
-        floorTreePositions.length,
+      const trunks = trackInstanced(
+        new THREE.InstancedMesh(trunkGeo, trunkMat, floorTreePositions.length),
       );
-      const crowns = new THREE.InstancedMesh(
-        crownGeo,
-        crownMat,
-        floorTreePositions.length,
+      const crowns = trackInstanced(
+        new THREE.InstancedMesh(crownGeo, crownMat, floorTreePositions.length),
       );
       const dummy = new THREE.Object3D();
       floorTreePositions.forEach((tp, idx) => {
@@ -655,10 +855,8 @@ export function buildTowerScene(input: {
         color: "#FBBF24",
       }),
     );
-    beaconInstancedMesh = new THREE.InstancedMesh(
-      beaconGeo,
-      beaconMat,
-      beaconSlots.length,
+    beaconInstancedMesh = trackInstanced(
+      new THREE.InstancedMesh(beaconGeo, beaconMat, beaconSlots.length),
     );
     const dummy = new THREE.Object3D();
     beaconSlots.forEach((slot, idx) => {
@@ -689,18 +887,53 @@ export function buildTowerScene(input: {
   handoffArcsGroup.name = "handoff-arcs";
   root.add(handoffArcsGroup);
 
-  // Keep reference to screenMat used via per-floor clones
-  void screenMat;
+  const updateScreenStates = (
+    nextAgents: readonly TowerAgentRecord[],
+    nextPlan: TowerSpatialPlan,
+  ) => {
+    if (deskScreenBindings.length === 0) return;
+    const nextAgentByDeskId = new Map<string, TowerAgentRecord>();
+    for (const agent of nextAgents) {
+      const placement = nextPlan.placements.get(agent.actorId);
+      if (placement) {
+        nextAgentByDeskId.set(placement.homeDeskId, agent);
+      }
+    }
+    const dirtyGeos = new Set<THREE.BufferGeometry>();
+    for (const binding of deskScreenBindings) {
+      const assigned = nextAgentByDeskId.get(binding.deskId);
+      const channel = screenChannelForAgent(assigned, binding.slotIndex);
+      const rect = getScreenChannelUvRect(channel);
+      const uv = binding.geometry.getAttribute("uv");
+      if (!uv) continue;
+      for (let i = 0; i < binding.vertexCount; i += 1) {
+        const u = binding.baseUvs[i * 2] ?? 0;
+        const v = binding.baseUvs[i * 2 + 1] ?? 0;
+        uv.setXY(
+          binding.vertexOffset + i,
+          rect.u0 + u * (rect.u1 - rect.u0),
+          rect.v0 + v * (rect.v1 - rect.v0),
+        );
+      }
+      dirtyGeos.add(binding.geometry);
+    }
+    for (const geo of dirtyGeos) {
+      const uv = geo.getAttribute("uv");
+      if (uv) uv.needsUpdate = true;
+    }
+  };
 
   return {
     root,
     floorGroups,
     floorGroupById,
     interactiveHitMeshes,
+    instancedMeshes,
     elevatorRig,
     beaconInstancedMesh,
     beaconSlotByDeskId,
     handoffArcsGroup,
+    updateScreenStates,
     dispose() {
       for (const item of disposables) {
         item.dispose();
@@ -756,31 +989,40 @@ function buildWarmLightPoolsForFloor(
       },
     );
   } else if (floor.kind === "basement") {
-    // Server rack emerald & warm telemetry light pools
+    // Bright overhead studio light pools + console & rack accent glow so B1
+    // stays crisp and clearly legible in both Midnight dark and light themes.
     pools.push(
       {
         x: -3.2,
-        y: 1.6,
-        z: -2.2,
-        radius: 4.5,
-        intensity: 0.65,
-        color: new THREE.Color("#4ADE80"),
+        y: 2.5,
+        z: -1.8,
+        radius: 5.8,
+        intensity: 1.08,
+        color: new THREE.Color("#FFE9C2"),
       },
       {
-        x: 0.2,
-        y: 1.6,
+        x: 0.0,
+        y: 2.5,
+        z: 0.4,
+        radius: 6.2,
+        intensity: 1.15,
+        color: new THREE.Color("#E2EEFF"),
+      },
+      {
+        x: 3.0,
+        y: 2.5,
         z: -1.6,
-        radius: 4.5,
-        intensity: 0.72,
-        color: new THREE.Color("#60A5FA"),
+        radius: 5.6,
+        intensity: 1.05,
+        color: new THREE.Color("#FFE6B3"),
       },
       {
-        x: 2.8,
-        y: 1.6,
+        x: -1.0,
+        y: 1.4,
         z: -2.2,
-        radius: 4.0,
-        intensity: 0.6,
-        color: new THREE.Color("#FBBF24"),
+        radius: 4.8,
+        intensity: 0.78,
+        color: new THREE.Color("#6EE7B7"),
       },
     );
   } else if (floor.kind === "rooftop") {
@@ -830,6 +1072,13 @@ function populateOfficeFloor(args: {
   readonly propParts: THREE.BufferGeometry[];
   readonly emissiveParts: THREE.BufferGeometry[];
   readonly screenParts: THREE.BufferGeometry[];
+  readonly deskScreenMetas: {
+    deskId: string;
+    slotIndex: number;
+    vertexOffset: number;
+    vertexCount: number;
+    baseUvs: Float32Array;
+  }[];
   readonly chairMatrices: THREE.Matrix4[];
   readonly beaconSlots: BeaconInstanceSlot[];
 }) {
@@ -841,11 +1090,16 @@ function populateOfficeFloor(args: {
     propParts,
     emissiveParts,
     screenParts,
+    deskScreenMetas,
     chairMatrices,
     beaconSlots,
   } = args;
 
   const dummy = new THREE.Object3D();
+  let screenVertexCursor = 0;
+  for (const part of screenParts) {
+    screenVertexCursor += part.getAttribute("position").count;
+  }
 
   for (const slot of floor.deskSlots) {
     const dx = slot.deskPosition.x;
@@ -913,17 +1167,37 @@ function populateOfficeFloor(args: {
       ),
     );
 
-    // Hero desk L-return & potted mini plant for Another Me
+    // Hero desk L-return (flush butt-joint left of main desktop, zero overlap)
+    // + supporting legs & potted mini plant for Another Me
     if (slot.isHero) {
+      const wingW = 0.62;
+      const wingD = 0.85;
+      const wingX = dx - deskW / 2 - wingW / 2;
+      const wingZ = dz + 0.22;
       propParts.push(
+        makeBakedBox(wingW, 0.08, wingD, wingX, topY, wingZ, "#DDA96B", pools, {
+          floorY: 0,
+          ambientFloor: palette.vertexAmbientFloor,
+        }),
         makeBakedBox(
-          0.62,
           0.08,
-          0.85,
-          dx - deskW / 2 - 0.25,
           topY,
-          dz + 0.22,
-          "#DDA96B",
+          0.08,
+          wingX - wingW / 2 + 0.1,
+          topY / 2,
+          wingZ - wingD / 2 + 0.1,
+          palette.deskLegHex,
+          pools,
+          { floorY: 0, ambientFloor: palette.vertexAmbientFloor },
+        ),
+        makeBakedBox(
+          0.08,
+          topY,
+          0.08,
+          wingX - wingW / 2 + 0.1,
+          topY / 2,
+          wingZ + wingD / 2 - 0.1,
+          palette.deskLegHex,
           pools,
           { floorY: 0, ambientFloor: palette.vertexAmbientFloor },
         ),
@@ -932,7 +1206,7 @@ function populateOfficeFloor(args: {
           0.1,
           0.18,
           8,
-          dx - deskW / 2 - 0.25,
+          wingX,
           topY + 0.13,
           dz + 0.42,
           "#C46D4E",
@@ -943,7 +1217,7 @@ function populateOfficeFloor(args: {
           0.24,
           0.24,
           0.24,
-          dx - deskW / 2 - 0.25,
+          wingX,
           topY + 0.3,
           dz + 0.42,
           "#5D8B58",
@@ -999,8 +1273,23 @@ function populateOfficeFloor(args: {
 
     // Screen plane facing +Z (toward seated agent and cutaway viewer)
     const screenPlane = new THREE.PlaneGeometry(monitorW, monitorH);
+    const uvAttr = screenPlane.getAttribute("uv");
+    const vertexCount = screenPlane.getAttribute("position").count;
+    const baseUvs = new Float32Array(vertexCount * 2);
+    for (let i = 0; i < vertexCount; i += 1) {
+      baseUvs[i * 2] = uvAttr.getX(i);
+      baseUvs[i * 2 + 1] = uvAttr.getY(i);
+    }
     mapPlaneGeometryToChannel(screenPlane, channel);
     screenPlane.translate(dx, topY + 0.44, monitorZ + 0.032);
+    deskScreenMetas.push({
+      deskId: slot.id,
+      slotIndex: slot.slotIndex,
+      vertexOffset: screenVertexCursor,
+      vertexCount,
+      baseUvs,
+    });
+    screenVertexCursor += vertexCount;
     screenParts.push(screenPlane);
 
     // Warm brass desk lamp
@@ -1127,11 +1416,7 @@ function populateLobbyFloor(args: {
   readonly treePositions: { x: number; y: number; z: number; scale: number }[];
   readonly floorGroup: THREE.Group;
   readonly interactiveHitMeshes: THREE.Object3D[];
-  readonly track: <
-    T extends THREE.BufferGeometry | THREE.Material | THREE.Texture,
-  >(
-    item: T,
-  ) => T;
+  readonly track: <T extends { dispose(): void }>(item: T) => T;
 }) {
   const {
     floor,
@@ -1261,9 +1546,10 @@ function populateLobbyFloor(args: {
   screenParts.push(arcadeScreen);
 
   // D. Cozy Lounge Sofa + Low Coffee Table + Warm Rug (front-left)
+  // Rug bottom lifted +0.01 above floor slab (y = 0.02, h = 0.02) for zero Z-fighting.
   propParts.push(
     // Woven warm rug
-    makeBakedBox(2.9, 0.03, 2.2, -3.4, 0.02, 1.9, "#D8B998", pools, {
+    makeBakedBox(2.9, 0.02, 2.2, -3.4, 0.02, 1.9, "#D8B998", pools, {
       floorY: 0,
       ambientFloor: palette.vertexAmbientFloor,
     }),
@@ -1385,21 +1671,19 @@ function populateBasementFloor(args: {
   readonly floor: TowerFloorPlan;
   readonly palette: TowerThemePalette;
   readonly pools: readonly WarmLightPool[];
+  readonly floorAmbient: number;
   readonly basementOnline: boolean;
   readonly propParts: THREE.BufferGeometry[];
   readonly emissiveParts: THREE.BufferGeometry[];
   readonly screenParts: THREE.BufferGeometry[];
   readonly floorGroup: THREE.Group;
   readonly interactiveHitMeshes: THREE.Object3D[];
-  readonly track: <
-    T extends THREE.BufferGeometry | THREE.Material | THREE.Texture,
-  >(
-    item: T,
-  ) => T;
+  readonly track: <T extends { dispose(): void }>(item: T) => T;
 }) {
   const {
-    palette,
+    floor,
     pools,
+    floorAmbient,
     basementOnline,
     propParts,
     emissiveParts,
@@ -1409,28 +1693,53 @@ function populateBasementFloor(args: {
     track,
   } = args;
 
-  // 5 Server / Local Compute Racks along back wall with glowing LED strips
+  // Overhead warm-white architectural ceiling light strips so B1 is bright & legible
+  for (const lx of [-3.6, 0, 3.6]) {
+    emissiveParts.push(
+      makeBakedBox(
+        2.4,
+        0.07,
+        0.24,
+        lx,
+        floor.height - 0.3,
+        -0.4,
+        "#FFF5DF",
+        pools,
+        {
+          floorY: 0,
+          ambientFloor: 1,
+        },
+      ),
+    );
+  }
+
+  // 5 Server / Local Compute Racks along back wall with bright front bevels & glowing LEDs
   const rackXs = [-4.6, -2.7, -0.8, 1.1, 3.0];
   const ledColors = basementOnline
     ? ["#34D399", "#60A5FA", "#FBBF24", "#34D399", "#60A5FA"]
-    : ["#64748B", "#64748B", "#64748B", "#64748B", "#64748B"];
+    : ["#94A3B8", "#94A3B8", "#94A3B8", "#94A3B8", "#94A3B8"];
 
   rackXs.forEach((rx, idx) => {
     propParts.push(
-      makeBakedBox(1.35, 2.35, 1.0, rx, 1.18, -3.1, "#202736", pools, {
+      makeBakedBox(1.35, 2.35, 1.0, rx, 1.18, -3.1, "#3A475E", pools, {
         floorY: 0,
-        ambientFloor: palette.vertexAmbientFloor,
+        ambientFloor: floorAmbient,
+      }),
+      // Lighter architectural front bezel frame for crisp silhouette contrast
+      makeBakedBox(1.22, 2.18, 0.05, rx, 1.18, -2.59, "#4C5C77", pools, {
+        floorY: 0,
+        ambientFloor: floorAmbient,
       }),
     );
     for (let row = 0; row < 4; row += 1) {
       emissiveParts.push(
         makeBakedBox(
-          0.95,
-          0.07,
+          1.0,
+          0.09,
           0.06,
           rx,
           0.55 + row * 0.48,
-          -2.58,
+          -2.55,
           ledColors[(idx + row) % ledColors.length]!,
           pools,
           { floorY: 0, ambientFloor: 1 },
@@ -1439,34 +1748,81 @@ function populateBasementFloor(args: {
     }
   });
 
-  // Overhead warm copper cooling pipes
-  propParts.push(
-    makeBakedCylinder(0.09, 0.09, 9.6, 8, -0.8, 2.68, -2.5, "#C87F4B", pools, {
-      rz: Math.PI / 2,
+  // Warm illuminated floor trim strips (under racks + forward energy conduits
+  // clearly visible even in full-building cutaway panorama)
+  emissiveParts.push(
+    makeBakedBox(9.2, 0.03, 0.12, -0.8, 0.025, -2.3, "#93C5FD", pools, {
       floorY: 0,
-      ambientFloor: palette.vertexAmbientFloor,
+      ambientFloor: 1,
     }),
-    makeBakedCylinder(0.07, 0.07, 9.6, 8, -0.8, 2.42, -2.2, "#B37444", pools, {
-      rz: Math.PI / 2,
+    makeBakedBox(8.4, 0.03, 0.1, 0.2, 0.025, 2.85, "#6EE7B7", pools, {
       floorY: 0,
-      ambientFloor: palette.vertexAmbientFloor,
+      ambientFloor: 1,
     }),
   );
 
-  // Central Energy / Compute Telemetry Console with live `chart` screen
+  // Two forward left-wall compute/energy cabinets facing +X so B1 racks and
+  // glowing telemetry indicators are clearly visible in panoramic view too
+  for (const [idx, rz] of [0.1, 2.0].entries()) {
+    propParts.push(
+      makeBakedBox(1.0, 2.15, 1.35, -5.75, 1.08, rz, "#3E4E68", pools, {
+        floorY: 0,
+        ambientFloor: floorAmbient,
+      }),
+      makeBakedBox(0.06, 1.98, 1.2, -5.23, 1.08, rz, "#536584", pools, {
+        floorY: 0,
+        ambientFloor: floorAmbient,
+      }),
+    );
+    for (let row = 0; row < 4; row += 1) {
+      emissiveParts.push(
+        makeBakedBox(
+          0.06,
+          0.09,
+          0.95,
+          -5.19,
+          0.5 + row * 0.44,
+          rz,
+          ledColors[(idx + row) % ledColors.length]!,
+          pools,
+          { floorY: 0, ambientFloor: 1 },
+        ),
+      );
+    }
+  }
+
+  // Overhead warm copper cooling pipes
   propParts.push(
-    makeBakedBox(2.2, 0.96, 1.0, 0, 0.48, 0.25, "#283142", pools, {
+    makeBakedCylinder(0.09, 0.09, 9.6, 8, -0.8, 2.68, -2.5, "#D68E56", pools, {
+      rz: Math.PI / 2,
       floorY: 0,
-      ambientFloor: palette.vertexAmbientFloor,
+      ambientFloor: floorAmbient,
     }),
-    makeBakedBox(1.45, 0.82, 0.08, 0, 1.42, -0.05, "#1B2230", pools, {
+    makeBakedCylinder(0.07, 0.07, 9.6, 8, -0.8, 2.42, -2.2, "#C4834E", pools, {
+      rz: Math.PI / 2,
       floorY: 0,
-      ambientFloor: palette.vertexAmbientFloor,
+      ambientFloor: floorAmbient,
     }),
   );
-  const consoleScreen = new THREE.PlaneGeometry(1.32, 0.68);
+
+  // Central Energy / Compute Telemetry Console shifted slightly forward for clear cutaway view
+  propParts.push(
+    makeBakedBox(2.3, 0.96, 1.05, 0.4, 0.48, 1.25, "#42526B", pools, {
+      floorY: 0,
+      ambientFloor: floorAmbient,
+    }),
+    makeBakedBox(2.38, 0.08, 1.12, 0.4, 0.98, 1.25, "#6C7F9C", pools, {
+      floorY: 0,
+      ambientFloor: floorAmbient,
+    }),
+    makeBakedBox(1.56, 0.86, 0.08, 0.4, 1.46, 0.95, "#2C384D", pools, {
+      floorY: 0,
+      ambientFloor: floorAmbient,
+    }),
+  );
+  const consoleScreen = new THREE.PlaneGeometry(1.42, 0.72);
   mapPlaneGeometryToChannel(consoleScreen, "chart");
-  consoleScreen.translate(0, 1.42, 0.01);
+  consoleScreen.translate(0.4, 1.46, 1.01);
   screenParts.push(consoleScreen);
 
   // Clickable hit-box for B1 Energy / Compute Room
@@ -1516,8 +1872,8 @@ function populateRooftopFloor(args: {
       pools,
       { floorY: 0, ambientFloor: palette.vertexAmbientFloor },
     ),
-    // Wooden deck patio
-    makeBakedBox(7.2, 0.08, 5.2, 0.2, 0.04, 0.4, "#B58456", pools, {
+    // Wooden deck patio (lifted +0.01 above rooftop slab to eliminate Z-fighting)
+    makeBakedBox(7.2, 0.08, 5.2, 0.2, 0.05, 0.4, "#B58456", pools, {
       floorY: 0,
       ambientFloor: palette.vertexAmbientFloor,
     }),
@@ -1593,15 +1949,16 @@ function buildMezzanineStaircase(
   propParts: THREE.BufferGeometry[],
 ) {
   const steps = 10;
+  const runZ = STAIRS_FOOT_Z - STAIRS_TOP_Z;
   for (let i = 0; i < steps; i += 1) {
     const frac = (i + 0.5) / steps;
-    const sy = frac * floor.height;
-    const sz = STAIRS_Z + 2.2 - frac * 2.8;
+    const sy = frac * (floor.height - 0.14);
+    const sz = STAIRS_FOOT_Z - frac * runZ;
     propParts.push(
       makeBakedBox(
-        1.15,
-        0.12,
-        0.32,
+        1.1,
+        0.11,
+        0.3,
         STAIRS_X,
         sy,
         sz,
@@ -1614,15 +1971,29 @@ function buildMezzanineStaircase(
       ),
     );
   }
-  // Staircase handrail post
+  // Staircase handrail posts (strictly clear of 2F slab opening)
   propParts.push(
     makeBakedBox(
-      0.08,
-      floor.height,
-      0.08,
+      0.07,
+      floor.height - 0.22,
+      0.07,
       STAIRS_X - 0.56,
-      floor.height / 2,
-      STAIRS_Z + 0.8,
+      (floor.height - 0.22) / 2,
+      STAIRS_FOOT_Z - 0.15,
+      palette.brassHex,
+      pools,
+      {
+        floorY: 0,
+        ambientFloor: palette.vertexAmbientFloor,
+      },
+    ),
+    makeBakedBox(
+      0.07,
+      floor.height - 0.22,
+      0.07,
+      STAIRS_X - 0.56,
+      (floor.height - 0.22) / 2,
+      STAIRS_TOP_Z + 0.3,
       palette.brassHex,
       pools,
       {
@@ -1637,9 +2008,7 @@ function buildGlassElevatorShaft(
   plan: TowerSpatialPlan,
   palette: TowerThemePalette,
   root: THREE.Group,
-  track: <T extends THREE.BufferGeometry | THREE.Material | THREE.Texture>(
-    item: T,
-  ) => T,
+  track: <T extends { dispose(): void }>(item: T) => T,
 ): ElevatorRig {
   const shaftGroup = new THREE.Group();
   shaftGroup.name = "scenic-elevator-shaft";
@@ -1745,9 +2114,7 @@ function buildGlassElevatorShaft(
 function buildMidnightSkylineBackdrop(
   plan: TowerSpatialPlan,
   root: THREE.Group,
-  track: <T extends THREE.BufferGeometry | THREE.Material | THREE.Texture>(
-    item: T,
-  ) => T,
+  track: <T extends { dispose(): void }>(item: T) => T,
 ) {
   const skylineGroup = new THREE.Group();
   skylineGroup.name = "midnight-skyline";

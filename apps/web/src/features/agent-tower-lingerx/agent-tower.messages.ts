@@ -18,6 +18,7 @@ export const agentTowerMessages = defineMessages("agentTower", {
   scaleLoft: "Loft",
   scaleTower: "Tower",
   themeGroupAria: "Architectural theme",
+  themeCycleMobileAria: "Switch architectural theme ({theme})",
   themeLoft: "Warm Brick",
   themeOak: "Sunlit Oak",
   themeMidnight: "Midnight",
@@ -37,12 +38,7 @@ export const agentTowerMessages = defineMessages("agentTower", {
   floorAll: "ALL",
   floorAllAria: "Show entire building panorama",
   floorRooftop: "RT",
-  floorRooftopName: "Rooftop Garden",
-  floorLobbyName: "Lobby & Meeting Table",
   floorBasement: "B1",
-  floorBasementEverydayName: "Energy Room",
-  floorBasementEngineeringName: "Compute Basement",
-  floorOfficeName: "Work Floor {floor}",
   floorButtonAria: "Focus floor {label}",
   floorNeedsYouDotAria: "Attention needed on {label}",
   floorWorkingDotAria: "Active work on {label}",
@@ -78,10 +74,12 @@ export const agentTowerMessages = defineMessages("agentTower", {
   cardContextUsage: "Context {percent}%",
   cardContextUsageWithWindow: "Context {percent}% · {window}",
   cardEngineLabel: "Engine: {engine}",
+  engineDefaultLabel: "Studio",
   cardInMeetingBadge: "In 1F meeting",
 
   // 1F Conference room card
   conferenceCardTitle: "1F Meeting Table",
+  conferenceCardDefaultRoom: "Group Chat",
   conferenceCardActiveSubtitle: "Active group discussion · {room}",
   conferenceCardQuietSubtitle: "Open table ready for group chats",
   conferenceCardParticipants: "{count} at the table",
@@ -115,10 +113,9 @@ export const agentTowerMessages = defineMessages("agentTower", {
     "Add your first helper in Messages to watch them take a desk, walk the floors, and join meetings here.",
   emptyGuidanceCta: "Open Messages",
 
-  // WebGL2 unavailable fallback
-  webglFallbackTitle: "3D view needs WebGL2 graphics",
-  webglFallbackBody:
-    "Your browser graphics context is currently unavailable for the 3D cutaway tower. Switch back to 2D Cards for the full Live Studio experience.",
+  // 3D office unavailable fallback (warm everyday copy, zero technical jargon)
+  webglFallbackTitle: "3D office view isn't available on this device right now",
+  webglFallbackBody: "Switch to 2D Cards to keep viewing your team live.",
   webglFallbackSwitch2d: "Switch to 2D Cards",
 
   // Quick zone shortcuts on mobile / compact HUD

@@ -9,12 +9,16 @@ import {
 import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
+import { useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { agentTowerMessages as towerMessages } from "@/features/agent-tower-lingerx/agent-tower.messages";
 import {
+  getTowerCanvasBgHex,
+  readAgentTowerThemePreference,
   readAgentTowerViewMode,
+  resolveAgentTowerTheme,
   writeAgentTowerViewMode,
 } from "@/features/agent-tower-lingerx/preferences";
 import type { TowerViewMode } from "@/features/agent-tower-lingerx/types";
@@ -48,6 +52,7 @@ const LazyAgentTowerView = lazy(
  */
 export function LiveStudioPage() {
   const t = useT();
+  const { resolved: appTheme } = useTheme();
   const { tenantId = "" } = useParams();
   const visible = useDocumentVisibility();
   const reducedMotion = usePrefersReducedMotion();
@@ -55,6 +60,13 @@ export function LiveStudioPage() {
   const [viewMode, setViewMode] = useState<TowerViewMode>(() =>
     readAgentTowerViewMode("2d"),
   );
+  const initialTowerBgHex = useMemo(() => {
+    const resolvedTheme = resolveAgentTowerTheme(
+      readAgentTowerThemePreference(),
+      appTheme,
+    );
+    return getTowerCanvasBgHex(resolvedTheme, false);
+  }, [appTheme]);
   const [redactTimelapse, setRedactTimelapse] = useState(true);
   const [selectedActorId, setSelectedActorId] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
@@ -337,12 +349,16 @@ export function LiveStudioPage() {
                 fallback={
                   <section
                     aria-busy="true"
-                    className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-border bg-app-surface p-6"
+                    className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-border p-6"
                     data-testid="agent-tower-loading"
-                    style={{ height: "min(70vh, 640px)", minHeight: "460px" }}
+                    style={{
+                      backgroundColor: initialTowerBgHex,
+                      height: "min(70vh, 640px)",
+                      minHeight: "460px",
+                    }}
                   >
-                    <Skeleton className="h-8 w-48 rounded-full" />
-                    <p className="text-xs text-app-muted">
+                    <Skeleton className="h-8 w-48 rounded-full opacity-40" />
+                    <p className="rounded-full border border-border bg-app-surface px-3 py-1 text-xs text-app-muted shadow-sm">
                       {t(towerMessages.loading3dScene)}
                     </p>
                   </section>

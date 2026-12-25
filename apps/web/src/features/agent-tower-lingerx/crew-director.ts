@@ -20,7 +20,7 @@ import type {
 
 interface ActiveAgentActor {
   agent: TowerAgentRecord;
-  readonly rig: CastFigureRig;
+  rig: CastFigureRig;
   readonly phaseOffset: number;
   floorId: string;
   position: THREE.Vector3;
@@ -33,6 +33,12 @@ interface ActiveAgentActor {
   holdingCoffee: boolean;
   isSeated: boolean;
   doneUntilSec: number;
+}
+
+interface HandoffArcEntry {
+  readonly mesh: THREE.Mesh;
+  readonly fromFloorLevel: number;
+  readonly toFloorLevel: number;
 }
 
 const WALK_SPEED_UNITS_PER_SEC = 2.6;
@@ -48,9 +54,13 @@ const DONE_CELEBRATION_SEC = 15;
 export class CrewDirector {
   readonly #actors = new Map<string, ActiveAgentActor>();
   readonly #crewGroup = new THREE.Group();
+  readonly #beaconDummy = new THREE.Object3D();
+  readonly #projectionPos = new THREE.Vector3();
+  readonly #needsYouDeskIds = new Set<string>();
   #plan: TowerSpatialPlan | null = null;
   #builtScene: BuiltTowerScene | null = null;
   #handoffEdges: readonly LiveStudioHandoffEdge[] = [];
+  #handoffArcEntries: HandoffArcEntry[] = [];
   #handoffDisposables: (THREE.BufferGeometry | THREE.Material)[] = [];
   #elapsedSec = 0;
 
@@ -63,12 +73,13 @@ export class CrewDirector {
     plan: TowerSpatialPlan,
     agents: readonly TowerAgentRecord[],
     handoffEdges: readonly LiveStudioHandoffEdge[],
+    snapImmediate = true,
   ): void {
     this.#builtScene = builtScene;
     this.#plan = plan;
     this.#handoffEdges = handoffEdges;
     builtScene.root.add(this.#crewGroup);
-    this.syncAgents(agents, handoffEdges, true);
+    this.syncAgents(agents, handoffEdges, snapImmediate);
   }
 
   getHitMeshes(): THREE.Object3D[] {
@@ -140,7 +151,20 @@ export class CrewDirector {
       }
 
       const prevState = existing.agent.state;
+      const appearanceChanged =
+        existing.agent.runtimeType !== agent.runtimeType ||
+        existing.agent.species !== agent.species ||
+        existing.agent.isAnotherMe !== agent.isAnotherMe;
       existing.agent = agent;
+      if (appearanceChanged) {
+        this.#crewGroup.remove(existing.rig.root);
+        disposeDesignerToyFigure(existing.rig);
+        const nextRig = createDesignerToyFigure(agent);
+        nextRig.root.position.copy(existing.position);
+        nextRig.root.rotation.y = existing.yaw;
+        this.#crewGroup.add(nextRig.root);
+        existing.rig = nextRig;
+      }
       if (agent.state === "done" && prevState !== "done") {
         existing.doneUntilSec = this.#elapsedSec + DONE_CELEBRATION_SEC;
       }
@@ -319,29 +343,38 @@ export class CrewDirector {
       cab.rightDoor.position.z = 0.32 + doorShift;
     }
 
+    // Hide any handoff arc with an endpoint above the focused floor so arcs
+    // never float in midair during single-floor lift.
+    for (const entry of this.#handoffArcEntries) {
+      const hiddenByFocus =
+        options.focusFloorLevel !== null &&
+        (entry.fromFloorLevel > options.focusFloorLevel ||
+          entry.toFloorLevel > options.focusFloorLevel);
+      entry.mesh.visible = !hiddenByFocus;
+    }
+
     // Animate warm-amber `needs_you` desk beacons via InstancedMesh
+    // (zero per-frame Object3D allocation, O(actors + slots)).
     if (built.beaconInstancedMesh) {
-      const dummy = new THREE.Object3D();
+      const dummy = this.#beaconDummy;
       const pulse = options.reducedMotion
         ? 1.0
         : 0.88 + 0.24 * Math.sin(this.#elapsedSec * 4.4);
+      this.#needsYouDeskIds.clear();
+      for (const actor of this.#actors.values()) {
+        if (actor.agent.state !== "needs_you") continue;
+        const placement = plan.placements.get(actor.agent.actorId);
+        if (placement) {
+          this.#needsYouDeskIds.add(placement.homeDeskId);
+        }
+      }
       for (const slot of built.beaconSlotByDeskId.values()) {
         const floorGroup = built.floorGroupById.get(slot.floorId);
         const hiddenByFocus =
           options.focusFloorLevel !== null &&
           floorGroup !== undefined &&
           floorGroup.floor.levelIndex > options.focusFloorLevel;
-        let isNeedsYou = false;
-        for (const actor of this.#actors.values()) {
-          const placement = plan.placements.get(actor.agent.actorId);
-          if (
-            placement?.homeDeskId === slot.deskId &&
-            actor.agent.state === "needs_you"
-          ) {
-            isNeedsYou = true;
-            break;
-          }
-        }
+        const isNeedsYou = this.#needsYouDeskIds.has(slot.deskId);
         dummy.position.set(slot.x, slot.y, slot.z);
         if (isNeedsYou && !hiddenByFocus) {
           dummy.scale.setScalar(pulse);
@@ -357,8 +390,9 @@ export class CrewDirector {
 
   /**
    * Projects 3D head/anchor points of visible agents into viewport pixel
-   * coordinates with lightweight vertical anti-overlap relaxation so floating
-   * HTML name badges stay crisp and legible at every zoom level.
+   * coordinates with single-floor filtering, anti-overlap relaxation, and
+   * strict viewport clamping so floating HTML name badges never clip or bury
+   * the 3D figurines.
    */
   projectAgentBadges(
     camera: THREE.Camera,
@@ -378,18 +412,32 @@ export class CrewDirector {
       dimmed: boolean;
     }[] = [];
 
-    const worldPos = new THREE.Vector3();
+    const padX = Math.min(64, Math.max(24, viewportWidth * 0.14));
+    const rightPad = Math.min(92, Math.max(24, viewportWidth * 0.18));
+    const topPad = 64;
+    const bottomPad = 56;
+    const minX = padX;
+    const maxX = Math.max(minX, viewportWidth - rightPad);
+    const minY = topPad;
+    const maxY = Math.max(minY, viewportHeight - bottomPad);
+
+    const worldPos = this.#projectionPos;
     for (const actor of this.#actors.values()) {
       const floorGroup = this.#builtScene.floorGroupById.get(actor.floorId);
-      const hiddenByFocus =
+      // During single-floor focus, completely hide non-focused floor badges
+      // so lower-floor ghosts never bleed through the focused floor.
+      if (
         focusFloorLevel !== null &&
         floorGroup !== undefined &&
-        floorGroup.floor.levelIndex > focusFloorLevel;
-      if (hiddenByFocus || !actor.rig.root.visible) continue;
+        floorGroup.floor.levelIndex !== focusFloorLevel
+      ) {
+        continue;
+      }
+      if (!actor.rig.root.visible) continue;
 
       worldPos.set(
         actor.rig.root.position.x,
-        actor.rig.root.position.y + 1.88,
+        actor.rig.root.position.y + 2.02,
         actor.rig.root.position.z,
       );
       worldPos.project(camera);
@@ -398,30 +446,25 @@ export class CrewDirector {
       const inBounds =
         worldPos.z >= -1 &&
         worldPos.z <= 1 &&
-        sx >= 24 &&
-        sx <= viewportWidth - 24 &&
-        sy >= 24 &&
-        sy <= viewportHeight - 24;
-
-      const dimmed =
-        focusFloorLevel !== null &&
-        floorGroup !== undefined &&
-        floorGroup.floor.levelIndex < focusFloorLevel;
+        sx >= 16 &&
+        sx <= viewportWidth - 16 &&
+        sy >= 16 &&
+        sy <= viewportHeight - 16;
 
       raw.push({
         actorId: actor.agent.actorId,
         floorId: actor.floorId,
-        x: sx,
-        y: sy,
+        x: THREE.MathUtils.clamp(sx, minX, maxX),
+        y: THREE.MathUtils.clamp(sy, minY, maxY),
         visible: inBounds,
-        dimmed,
+        dimmed: false,
       });
     }
 
-    // Gentle greedy anti-overlap nudging for adjacent badges
+    // Greedy anti-overlap relaxation with realistic pill footprint + strict bounds clamp
     raw.sort((a, b) => a.y - b.y || a.x - b.x);
-    const minDx = 96;
-    const minDy = 26;
+    const minDx = focusFloorLevel === null ? 136 : 152;
+    const minDy = 28;
     for (let i = 0; i < raw.length; i += 1) {
       const curr = raw[i]!;
       if (!curr.visible) continue;
@@ -432,9 +475,17 @@ export class CrewDirector {
           Math.abs(curr.x - prev.x) < minDx &&
           Math.abs(curr.y - prev.y) < minDy
         ) {
-          curr.y = prev.y + minDy;
+          const nextDown = prev.y + minDy;
+          if (nextDown <= maxY) {
+            curr.y = nextDown;
+          } else {
+            const nextUp = prev.y - minDy;
+            curr.y = nextUp >= minY ? nextUp : maxY;
+          }
         }
       }
+      curr.x = THREE.MathUtils.clamp(curr.x, minX, maxX);
+      curr.y = THREE.MathUtils.clamp(curr.y, minY, maxY);
     }
 
     return raw;
@@ -450,6 +501,7 @@ export class CrewDirector {
       item.dispose();
     }
     this.#handoffDisposables = [];
+    this.#handoffArcEntries = [];
 
     for (const edge of this.#handoffEdges) {
       const from = this.#actors.get(edge.from_actor_id);
@@ -477,7 +529,18 @@ export class CrewDirector {
         opacity: 0.72,
       });
       this.#handoffDisposables.push(tubeGeo, tubeMat);
-      built.handoffArcsGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+      const mesh = new THREE.Mesh(tubeGeo, tubeMat);
+      built.handoffArcsGroup.add(mesh);
+
+      const fromLevel =
+        built.floorGroupById.get(from.floorId)?.floor.levelIndex ?? 0;
+      const toLevel =
+        built.floorGroupById.get(to.floorId)?.floor.levelIndex ?? 0;
+      this.#handoffArcEntries.push({
+        mesh,
+        fromFloorLevel: fromLevel,
+        toFloorLevel: toLevel,
+      });
     }
   }
 
@@ -491,6 +554,7 @@ export class CrewDirector {
       item.dispose();
     }
     this.#handoffDisposables = [];
+    this.#handoffArcEntries = [];
     this.#builtScene = null;
     this.#plan = null;
   }

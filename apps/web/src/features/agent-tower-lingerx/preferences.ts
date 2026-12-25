@@ -79,6 +79,20 @@ export function resolveAgentTowerTheme(
   return appResolvedTheme === "dark" ? "midnight" : "loft";
 }
 
+/**
+ * Pure canvas background color matching the active architectural theme so the
+ * React.Suspense fallback and stage mount never flash bright white before the
+ * first 3D frame paints (zero Three.js import).
+ */
+export function getTowerCanvasBgHex(
+  theme: ResolvedTowerTheme,
+  nightQuotaWait = false,
+): string {
+  if (theme === "midnight") return "#111726";
+  if (theme === "oak") return nightQuotaWait ? "#2A2724" : "#F3EFE8";
+  return nightQuotaWait ? "#25201E" : "#EFE8DC";
+}
+
 export function readAgentTowerScalePreference(): TowerScalePreference {
   const stored = safeGet(AGENT_TOWER_SCALE_KEY);
   if (stored === "auto" || stored === "loft" || stored === "tower") {

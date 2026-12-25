@@ -24,10 +24,16 @@ export const BASEMENT_HEIGHT = 3.2;
 export const ROOFTOP_HEIGHT = 2.6;
 export const FOOTPRINT_WIDTH = 13.6;
 export const FOOTPRINT_DEPTH = 9.4;
-export const ELEVATOR_X = 6.2;
-export const ELEVATOR_Z = -3.3;
-export const STAIRS_X = 5.1;
-export const STAIRS_Z = -3.1;
+export const ELEVATOR_X = 7.68;
+export const ELEVATOR_Z = -2.4;
+export const STAIRS_X = 5.55;
+export const STAIRS_Z = -1.0;
+export const STAIRS_FOOT_Z = 0.55;
+export const STAIRS_TOP_Z = -2.55;
+export const STAIRWELL_MIN_X = 4.9;
+export const STAIRWELL_MAX_X = 6.2;
+export const STAIRWELL_MIN_Z = -2.55;
+export const STAIRWELL_MAX_Z = 0.75;
 
 const HALF_W = FOOTPRINT_WIDTH / 2;
 const HALF_D = FOOTPRINT_DEPTH / 2;
@@ -78,13 +84,13 @@ function buildOfficeDeskSlots(
     // Back row (near -Z wall): Slot 0 is the prime 2F Hero Desk for Another Me
     { x: -4.4, z: -2.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
     { x: -1.6, z: -2.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
-    { x: 1.2, z: -2.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
-    { x: 3.6, z: -2.2, seatOffsetZ: 0.92, facingYaw: Math.PI },
+    { x: 1.0, z: -2.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
+    { x: 3.3, z: -2.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
     // Front row (closer to cutaway edge): crisp diorama visibility
     { x: -4.4, z: 1.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
     { x: -1.6, z: 1.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
-    { x: 1.2, z: 1.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
-    { x: 3.6, z: 1.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
+    { x: 1.0, z: 1.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
+    { x: 3.3, z: 1.4, seatOffsetZ: 0.92, facingYaw: Math.PI },
   ];
 
   const deskSlots: TowerDeskSlot[] = [];
@@ -110,6 +116,15 @@ function buildOfficeDeskSlots(
       minZ: spec.z - halfDeskD,
       maxZ: spec.z + halfDeskD,
     });
+    if (isHero) {
+      // Hero desk L-return wing sits strictly to the left of main desktop
+      colliders.push({
+        minX: spec.x - 1.65,
+        maxX: spec.x - 0.98,
+        minZ: spec.z - 0.24,
+        maxZ: spec.z + 0.68,
+      });
+    }
   }
 
   return { deskSlots, colliders };
@@ -177,8 +192,8 @@ function buildLobbyFloor(
     {
       kind: "lounge",
       floorId: "1F",
-      position: { x: -3.4, z: 2.4 },
-      facingYaw: 0,
+      position: { x: -3.3, z: 3.15 },
+      facingYaw: Math.PI,
     },
     {
       kind: "coffee",
@@ -198,16 +213,14 @@ function buildLobbyFloor(
     },
     // Coffee bar counter
     { minX: -5.9, maxX: -3.1, minZ: -3.7, maxZ: -2.1 },
-    // Lounge sofa & coffee table
-    { minX: -4.4, maxX: -2.2, minZ: 1.2, maxZ: 2.1 },
+    // Lounge sofa & low coffee table
+    { minX: -4.4, maxX: -2.2, minZ: 1.0, maxZ: 2.8 },
     // Arcade cabinet
     { minX: -6.1, maxX: -5.45, minZ: 1.4, maxZ: 2.6 },
   ];
 
   const transitAnchor: TowerPoint2D =
-    scale === "tower"
-      ? { x: ELEVATOR_X - 1.15, z: ELEVATOR_Z }
-      : { x: STAIRS_X - 0.7, z: STAIRS_Z + 1.2 };
+    scale === "tower" ? { x: 6.15, z: ELEVATOR_Z } : { x: STAIRS_X, z: 1.35 };
 
   return {
     id: "1F",
@@ -259,7 +272,7 @@ function buildBasementFloor(yBase: number): TowerFloorPlan {
     deskSlots: [],
     conferenceSeats: [],
     breakSpots,
-    transitAnchor: { x: ELEVATOR_X - 1.15, z: ELEVATOR_Z },
+    transitAnchor: { x: 6.15, z: ELEVATOR_Z },
     colliders,
   };
 }
@@ -302,7 +315,7 @@ function buildRooftopFloor(yBase: number, levelIndex: number): TowerFloorPlan {
     deskSlots: [],
     conferenceSeats: [],
     breakSpots,
-    transitAnchor: { x: ELEVATOR_X - 1.15, z: ELEVATOR_Z },
+    transitAnchor: { x: 6.15, z: ELEVATOR_Z },
     colliders,
   };
 }
@@ -322,7 +335,7 @@ export function detectActiveMeetingGroup(
 
   const participantsByRoom = new Map<
     string,
-    { roomName: string; ids: Set<string> }
+    { roomName: string | null; ids: Set<string> }
   >();
 
   // 1. Agents actively sharing the same unarchived group chat room_id.
@@ -330,7 +343,7 @@ export function detectActiveMeetingGroup(
     if (!agent.roomId || !agent.isGroupRoom) continue;
     if (!ACTIVE_MEETING_STATES.has(agent.state)) continue;
     const entry = participantsByRoom.get(agent.roomId) ?? {
-      roomName: agent.roomName || "Group Chat",
+      roomName: agent.roomName?.trim() || null,
       ids: new Set<string>(),
     };
     entry.ids.add(agent.actorId);
@@ -346,9 +359,9 @@ export function detectActiveMeetingGroup(
     const isGroup = from.isGroupRoom || to.isGroupRoom;
     if (!isGroup) continue;
     const roomName =
-      (from.roomId === edge.room_id ? from.roomName : null) ??
-      (to.roomId === edge.room_id ? to.roomName : null) ??
-      "Group Chat";
+      (from.roomId === edge.room_id ? from.roomName?.trim() || null : null) ??
+      (to.roomId === edge.room_id ? to.roomName?.trim() || null : null) ??
+      null;
     const entry = participantsByRoom.get(edge.room_id) ?? {
       roomName,
       ids: new Set<string>(),
@@ -359,7 +372,8 @@ export function detectActiveMeetingGroup(
   }
 
   // Pick the group room with the most active participants (stable tie-break by roomId).
-  let best: { roomId: string; roomName: string; ids: string[] } | null = null;
+  let best: { roomId: string; roomName: string | null; ids: string[] } | null =
+    null;
   for (const [roomId, bucket] of participantsByRoom) {
     if (bucket.ids.size < 2) continue;
     const ids = [...bucket.ids].sort();
@@ -422,11 +436,27 @@ export function buildTowerSpatialPlan(
   for (let i = 0; i < officeFloorCount; i += 1) {
     const floorNumber = i + 2;
     const floorId = `${floorNumber}F`;
-    const { deskSlots, colliders } = buildOfficeDeskSlots(floorId, i === 0);
+    const { deskSlots, colliders: baseColliders } = buildOfficeDeskSlots(
+      floorId,
+      i === 0,
+    );
+    const colliders: TowerColliderRect[] =
+      scale === "loft" && floorId === "2F"
+        ? [
+            ...baseColliders,
+            // Open mezzanine stairwell cutout on 2F so 2D A* routes around it cleanly
+            {
+              minX: STAIRWELL_MIN_X,
+              maxX: STAIRWELL_MAX_X,
+              minZ: STAIRWELL_MIN_Z,
+              maxZ: STAIRWELL_MAX_Z,
+            },
+          ]
+        : [...baseColliders];
     const transitAnchor: TowerPoint2D =
       scale === "tower"
-        ? { x: ELEVATOR_X - 1.15, z: ELEVATOR_Z }
-        : { x: STAIRS_X - 0.7, z: STAIRS_Z + 1.2 };
+        ? { x: 6.15, z: ELEVATOR_Z }
+        : { x: STAIRS_X, z: -3.25 };
     floors.push({
       id: floorId,
       label: floorId,
@@ -860,20 +890,37 @@ export function buildCrossFloorRoute(
       },
     });
   } else {
-    steps.push({
-      floorId: toFloor.id,
-      kind: "stairs",
-      from: {
-        x: fromFloor.transitAnchor.x,
-        y: fromFloor.yBase,
-        z: fromFloor.transitAnchor.z,
+    const ascending = toFloor.yBase > fromFloor.yBase;
+    const stairStartZ = ascending ? STAIRS_FOOT_Z : STAIRS_TOP_Z;
+    const stairEndZ = ascending ? STAIRS_TOP_Z : STAIRS_FOOT_Z;
+    steps.push(
+      {
+        floorId: fromFloor.id,
+        kind: "walk",
+        from: {
+          x: fromFloor.transitAnchor.x,
+          y: fromFloor.yBase,
+          z: fromFloor.transitAnchor.z,
+        },
+        to: { x: STAIRS_X, y: fromFloor.yBase, z: stairStartZ },
       },
-      to: {
-        x: toFloor.transitAnchor.x,
-        y: toFloor.yBase,
-        z: toFloor.transitAnchor.z,
+      {
+        floorId: toFloor.id,
+        kind: "stairs",
+        from: { x: STAIRS_X, y: fromFloor.yBase, z: stairStartZ },
+        to: { x: STAIRS_X, y: toFloor.yBase, z: stairEndZ },
       },
-    });
+      {
+        floorId: toFloor.id,
+        kind: "walk",
+        from: { x: STAIRS_X, y: toFloor.yBase, z: stairEndZ },
+        to: {
+          x: toFloor.transitAnchor.x,
+          y: toFloor.yBase,
+          z: toFloor.transitAnchor.z,
+        },
+      },
+    );
   }
 
   // 3. Walk from destination landing to goal

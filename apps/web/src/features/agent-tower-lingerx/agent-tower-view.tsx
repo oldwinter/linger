@@ -7,6 +7,7 @@ import {
   Home01Icon,
   Layers01Icon,
   Message01Icon,
+  PaintBoardIcon,
   RefreshIcon,
   SparklesIcon,
   UserGroupIcon,
@@ -35,7 +36,6 @@ import {
 } from "@/features/rooms/bootstrap-queries";
 import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
-import { tenantAgentAvailabilityQueryOptions } from "@/features/rooms/room-queries";
 import { tenantRoutinesQueryOptions } from "@/features/routines/routines-queries";
 import { useSystemTelemetryStream } from "@/features/system-monitor/system-monitor-queries";
 import {
@@ -48,6 +48,7 @@ import { cn } from "@/lib/cn";
 import { agentTowerMessages as m } from "./agent-tower.messages";
 import { buildTowerSpatialPlan } from "./plan";
 import {
+  getTowerCanvasBgHex,
   readAgentTowerScalePreference,
   readAgentTowerThemePreference,
   resolveAgentTowerTheme,
@@ -60,6 +61,7 @@ import {
 } from "./stage-controller";
 import {
   buildTowerViewModel,
+  sanitizeEverydayActivity,
   type BuildTowerViewModelInput,
 } from "./tower-data-adapter";
 import type {
@@ -67,6 +69,7 @@ import type {
   ResolvedTowerTheme,
   TowerAgentRecord,
   TowerInteractiveSelection,
+  TowerMeetingGroup,
   TowerScalePreference,
   TowerThemePreference,
 } from "./types";
@@ -127,9 +130,6 @@ function AgentTowerRuntimeConnected(
   const anotherMeQuery = useQuery(
     anotherMeQueryOptions(runtime.client, tenantId),
   );
-  const availabilityQuery = useQuery(
-    tenantAgentAvailabilityQueryOptions(runtime.client, tenantId),
-  );
   const roomsQuery = useQuery(
     tenantRoomsQueryOptions(runtime.client, tenantId),
   );
@@ -167,7 +167,6 @@ function AgentTowerRuntimeConnected(
     () => ({
       tenantAgents: agentsQuery.data?.items,
       anotherMe: anotherMeQuery.data,
-      availability: availabilityQuery.data?.items,
       rooms: roomsQuery.data?.items,
       localComputers: computersQuery.data?.items,
       localModels: localModelsQuery.data,
@@ -177,7 +176,6 @@ function AgentTowerRuntimeConnected(
     [
       agentsQuery.data?.items,
       anotherMeQuery.data,
-      availabilityQuery.data?.items,
       roomsQuery.data?.items,
       computersQuery.data?.items,
       localModelsQuery.data,
@@ -271,6 +269,7 @@ function AgentTowerViewContent({
   const containerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<AgentTowerStageController | null>(null);
   const archSignatureRef = useRef<string>("");
+  const structureSignatureRef = useRef<string>("");
 
   const handleSceneSelect = useCallback(
     (next: TowerInteractiveSelection | null) => {
@@ -279,56 +278,93 @@ function AgentTowerViewContent({
     [],
   );
 
+  const handleStageResetView = useCallback(() => {
+    setFocusFloorId(null);
+  }, []);
+
   useEffect(() => {
     if (!webglAvailable || contextLost) return undefined;
     const container = containerRef.current;
     if (!container) return undefined;
 
-    const controller = new AgentTowerStageController(container, {
-      onSelect: handleSceneSelect,
-      onBadgesChange: (nextBadges) => setBadges(nextBadges),
-      onContextLost: () => setContextLost(true),
-    });
+    let controller: AgentTowerStageController;
+    try {
+      controller = new AgentTowerStageController(container, {
+        onSelect: handleSceneSelect,
+        onBadgesChange: (nextBadges) => setBadges(nextBadges),
+        onResetView: handleStageResetView,
+        onContextLost: () => setContextLost(true),
+      });
+    } catch {
+      setContextLost(true);
+      return undefined;
+    }
     stageRef.current = controller;
     archSignatureRef.current = "";
+    structureSignatureRef.current = "";
 
     return () => {
       controller.dispose();
       stageRef.current = null;
       archSignatureRef.current = "";
+      structureSignatureRef.current = "";
     };
-  }, [webglAvailable, contextLost, handleSceneSelect]);
+  }, [webglAvailable, contextLost, handleSceneSelect, handleStageResetView]);
 
-  // Architecture signature triggers full static geometry rebuild only when layout/theme/lighting changes
-  const archSignature = useMemo(() => {
+  // Structure signature drives camera re-framing; archSignature triggers full
+  // static geometry rebuild ONLY when architectural layout, theme, or B1/night
+  // lighting changes — NEVER on live agent status or monitor screen updates.
+  const structureSignature = useMemo(() => {
     const floorIds = plan.floors.map((f) => f.id).join(",");
-    const screenStates = viewModel.agents
-      .map((a) => `${a.actorId}:${a.state}`)
-      .sort()
-      .join("|");
-    return `${plan.scale}|${floorIds}|${resolvedTheme}|${viewModel.isNightQuotaWait}|${viewModel.basementEveryday.online}|${screenStates}`;
-  }, [
-    plan.scale,
-    plan.floors,
-    resolvedTheme,
-    viewModel.isNightQuotaWait,
-    viewModel.basementEveryday.online,
-    viewModel.agents,
-  ]);
+    return `${plan.scale}|${floorIds}`;
+  }, [plan.scale, plan.floors]);
+
+  const archSignature = useMemo(
+    () =>
+      `${structureSignature}|${resolvedTheme}|${viewModel.isNightQuotaWait}|${viewModel.basementEveryday.online}`,
+    [
+      structureSignature,
+      resolvedTheme,
+      viewModel.isNightQuotaWait,
+      viewModel.basementEveryday.online,
+    ],
+  );
 
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
     const rebuildArchitecture = archSignatureRef.current !== archSignature;
+    const resetCamera = structureSignatureRef.current !== structureSignature;
     archSignatureRef.current = archSignature;
+    structureSignatureRef.current = structureSignature;
     stage.updateScene({
       plan,
       viewModel,
       theme: resolvedTheme,
       reducedMotion,
       rebuildArchitecture,
+      resetCamera,
     });
-  }, [plan, viewModel, resolvedTheme, reducedMotion, archSignature]);
+  }, [
+    plan,
+    viewModel,
+    resolvedTheme,
+    reducedMotion,
+    archSignature,
+    structureSignature,
+  ]);
+
+  // Close active floating card on Escape when the approval drawer is not open
+  useEffect(() => {
+    if (!selection || selectedActorId) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSelection(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selection, selectedActorId]);
 
   useEffect(() => {
     const effectiveActorId =
@@ -438,6 +474,24 @@ function AgentTowerViewContent({
     writeAgentTowerThemePreference(next);
   };
 
+  const handleMobileThemeCycle = () => {
+    const order: readonly ResolvedTowerTheme[] = ["loft", "oak", "midnight"];
+    const next = order[(order.indexOf(resolvedTheme) + 1) % order.length]!;
+    handleThemeChange(next);
+  };
+
+  const activeThemeLabel =
+    resolvedTheme === "midnight"
+      ? t(m.themeMidnight)
+      : resolvedTheme === "oak"
+        ? t(m.themeOak)
+        : t(m.themeLoft);
+
+  const canvasBgHex = getTowerCanvasBgHex(
+    resolvedTheme,
+    viewModel.isNightQuotaWait,
+  );
+
   const handleResetView = () => {
     setFocusFloorId(null);
     stageRef.current?.resetCamera(false);
@@ -481,14 +535,26 @@ function AgentTowerViewContent({
   // Order elevator strip top-to-bottom: RT -> NF..2F -> 1F -> B1
   const elevatorFloorsDesc = [...plan.floors].reverse();
 
+  const hasFloatingOverlay = Boolean(
+    activeAgentCard ||
+    selection?.kind === "conference" ||
+    selection?.kind === "basement" ||
+    selectedActorId ||
+    viewModel.isEmpty,
+  );
+
   return (
     <section
       aria-label={t(m.towerRegionAria)}
-      className="relative w-full overflow-hidden rounded-2xl border border-border bg-app-surface shadow-sm"
+      className="relative w-full overflow-hidden rounded-2xl border border-border shadow-sm"
       data-scale={plan.scale}
       data-testid="agent-tower-stage"
       data-theme-arch={resolvedTheme}
-      style={{ height: "min(70vh, 640px)", minHeight: "460px" }}
+      style={{
+        backgroundColor: canvasBgHex,
+        height: "min(70vh, 640px)",
+        minHeight: "460px",
+      }}
     >
       {/* WebGL2 Canvas Mount */}
       <div className="absolute inset-0" ref={containerRef} />
@@ -503,6 +569,7 @@ function AgentTowerViewContent({
           if (!badge.visible) return null;
           const agent = agentById.get(badge.actorId);
           if (!agent) return null;
+          const agentLabel = agent.displayName || t(m.cardDefaultRole);
           const isNeedsYou = agent.state === "needs_you";
           const isWorking = agent.state === "working";
           const isError = agent.state === "error";
@@ -510,23 +577,21 @@ function AgentTowerViewContent({
             (selection?.kind === "agent" &&
               selection.actorId === agent.actorId) ||
             selectedActorId === agent.actorId;
-          const compactTowerBadge =
-            plan.scale === "tower" &&
-            focusFloorId === null &&
-            !isNeedsYou &&
-            !isError &&
-            !isSelected;
+          const compactPanoramaBadge =
+            focusFloorId === null && !isNeedsYou && !isError && !isSelected;
           return (
             <button
-              aria-label={`${agent.displayName}, ${shortStateLabel(agent.state)}`}
+              aria-label={`${agentLabel}, ${shortStateLabel(agent.state)}`}
               className={cn(
-                "pointer-events-auto absolute -translate-x-1/2 -translate-y-full inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "group pointer-events-auto absolute -translate-x-1/2 -translate-y-full inline-flex items-center gap-1.5 rounded-full border font-medium shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                compactPanoramaBadge
+                  ? "px-2 py-0.5 text-[11px]"
+                  : "px-2.5 py-0.5 text-xs",
                 isNeedsYou
                   ? "border-(--app-status-warning-border) bg-app-surface text-(--app-status-warning-text) shadow-md"
                   : isSelected
                     ? "border-ring bg-app-surface text-app-ink shadow-md"
                     : "border-border bg-app-surface text-app-ink hover:bg-app-hover",
-                badge.dimmed && "opacity-50",
               )}
               data-actor-id={agent.actorId}
               data-state={agent.state}
@@ -551,12 +616,17 @@ function AgentTowerViewContent({
                         : "bg-app-muted",
                 )}
               />
-              <span className="max-w-32 truncate">{agent.displayName}</span>
-              {!compactTowerBadge ? (
-                <span className="hidden text-app-muted sm:inline">
-                  · {shortStateLabel(agent.state)}
-                </span>
-              ) : null}
+              <span className="max-w-28 truncate">{agentLabel}</span>
+              <span
+                className={cn(
+                  "text-app-muted",
+                  compactPanoramaBadge
+                    ? "hidden group-hover:inline group-focus-visible:inline"
+                    : "hidden sm:inline",
+                )}
+              >
+                · {shortStateLabel(agent.state)}
+              </span>
             </button>
           );
         })}
@@ -636,7 +706,19 @@ function AgentTowerViewContent({
             })}
           </div>
 
-          {/* Architectural Theme Selector: Loft / Oak / Midnight */}
+          {/* Compact Mobile Architectural Theme Cycle Button (< sm) */}
+          <button
+            aria-label={t(m.themeCycleMobileAria, { theme: activeThemeLabel })}
+            className="inline-flex h-8 items-center gap-1 rounded-full border border-border bg-app-surface px-2.5 text-xs font-medium text-app-ink shadow-sm transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:hidden"
+            data-testid="agent-tower-theme-mobile-cycle"
+            onClick={handleMobileThemeCycle}
+            type="button"
+          >
+            <Icon className="text-app-muted" icon={PaintBoardIcon} size={13} />
+            <span className="max-w-20 truncate">{activeThemeLabel}</span>
+          </button>
+
+          {/* Architectural Theme Selector: Loft / Oak / Midnight (>= sm) */}
           <div
             aria-label={t(m.themeGroupAria)}
             className="hidden items-center rounded-full border border-border bg-app-surface p-0.5 shadow-sm sm:inline-flex"
@@ -686,10 +768,10 @@ function AgentTowerViewContent({
         </div>
       </div>
 
-      {/* Right-Side Vintage Elevator Floor Strip */}
+      {/* Right-Side Vintage Elevator Floor Strip (scrollable for >= 9-floor tall towers) */}
       <nav
         aria-label={t(m.elevatorNavAria)}
-        className="absolute right-3 top-1/2 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-2xl border border-border bg-app-surface p-1.5 shadow-sm"
+        className="absolute right-3 top-1/2 z-20 flex max-h-[calc(100%-6rem)] -translate-y-1/2 flex-col items-center gap-1 overflow-y-auto rounded-2xl border border-border bg-app-surface p-1.5 shadow-sm"
         data-testid="agent-tower-elevator-strip"
       >
         <button
@@ -768,7 +850,7 @@ function AgentTowerViewContent({
             className={cn(
               "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-sm backdrop-blur-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               selection?.kind === "conference"
-                ? "border-ring bg-app-ink text-app-canvas"
+                ? "border-transparent bg-app-ink text-app-canvas"
                 : "border-border bg-app-surface text-app-ink hover:bg-app-hover",
             )}
             data-testid="agent-tower-zone-conference"
@@ -792,7 +874,7 @@ function AgentTowerViewContent({
               className={cn(
                 "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-sm backdrop-blur-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 selection?.kind === "basement"
-                  ? "border-ring bg-app-ink text-app-canvas"
+                  ? "border-transparent bg-app-ink text-app-canvas"
                   : "border-border bg-app-surface text-app-ink hover:bg-app-hover",
               )}
               data-testid="agent-tower-zone-basement"
@@ -813,15 +895,20 @@ function AgentTowerViewContent({
           ) : null}
         </div>
 
-        <span className="hidden rounded-full border border-border bg-app-surface px-2.5 py-1 text-xs text-app-muted lg:inline-block">
-          {t(m.cameraHint)}
-        </span>
+        {!hasFloatingOverlay ? (
+          <span
+            className="hidden rounded-full border border-border bg-app-surface px-2.5 py-1 text-xs text-app-muted lg:inline-block"
+            data-testid="agent-tower-camera-hint"
+          >
+            {t(m.cameraHint)}
+          </span>
+        ) : null}
       </div>
 
       {/* Empty State Gentle Guidance Strip (Sample Loft Diorama remains visible) */}
       {viewModel.isEmpty && !selection ? (
         <div
-          className="absolute bottom-3 right-3 z-20 flex max-w-sm flex-col gap-2 rounded-2xl border border-border bg-app-surface p-4 shadow-md"
+          className="absolute bottom-12 left-3 right-3 z-20 flex max-w-sm flex-col gap-2 rounded-2xl border border-border bg-app-surface p-4 shadow-md sm:bottom-3 sm:left-auto sm:right-20"
           data-testid="agent-tower-empty-guidance"
         >
           <div className="flex items-center gap-2 text-app-ink">
@@ -848,11 +935,10 @@ function AgentTowerViewContent({
         <AgentQuickCommandCard
           agent={activeAgentCard}
           everydayActivity={everydayActivityCopy(activeAgentCard)}
-          inMeeting={Boolean(
-            viewModel.activeMeeting?.participantIds.includes(
-              activeAgentCard.actorId,
-            ),
-          )}
+          inMeeting={
+            plan.placements.get(activeAgentCard.actorId)?.activeZone ===
+            "conference"
+          }
           isEverydayMode={isEverydayMode}
           onClose={() => setSelection(null)}
           onOpenApprovalDrawer={() => {
@@ -910,14 +996,22 @@ function AgentQuickCommandCard({
   const chatHref = chatRoomId
     ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(chatRoomId)}/chat`
     : null;
+  const agentName = agent.displayName || t(m.cardDefaultRole);
+  const safeRole = isEverydayMode
+    ? sanitizeEverydayActivity(agent.role)
+    : agent.role;
   const roleLabel = agent.isAnotherMe
     ? t(m.cardAnotherMeRole)
-    : agent.role || t(m.cardDefaultRole);
+    : safeRole || t(m.cardDefaultRole);
+  const engineLabel =
+    agent.engineVisual.id === "default"
+      ? t(m.engineDefaultLabel)
+      : agent.engineVisual.label;
 
   return (
     <aside
-      aria-label={agent.displayName}
-      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-14 sm:w-80"
+      aria-label={agentName}
+      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
       data-testid="agent-tower-quick-card"
       data-voice-closable="true"
     >
@@ -925,7 +1019,7 @@ function AgentQuickCommandCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="truncate text-sm font-semibold text-app-ink">
-              {agent.displayName}
+              {agentName}
             </h3>
             <StatusPill tone={stateBadgeTone(agent.state)}>
               {shortState}
@@ -969,9 +1063,7 @@ function AgentQuickCommandCard({
             ) : (
               <Icon icon={Layers01Icon} size={13} />
             )}
-            <span>
-              {t(m.cardEngineLabel, { engine: agent.engineVisual.label })}
-            </span>
+            <span>{t(m.cardEngineLabel, { engine: engineLabel })}</span>
           </span>
           {agent.contextOccupancyPct !== null ? (
             <span className="tabular-nums">
@@ -1030,19 +1122,16 @@ function ConferenceRoomCard({
   onClose,
   tenantId,
 }: {
-  readonly meeting: {
-    readonly roomId: string;
-    readonly roomName: string;
-    readonly participantNames: readonly string[];
-  } | null;
+  readonly meeting: TowerMeetingGroup | null;
   readonly onClose: () => void;
   readonly tenantId: string;
 }) {
   const t = useT();
+  const roomDisplayName = meeting?.roomName || t(m.conferenceCardDefaultRoom);
   return (
     <aside
       aria-label={t(m.conferenceCardTitle)}
-      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-14 sm:w-80"
+      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
       data-testid="agent-tower-conference-card"
       data-voice-closable="true"
     >
@@ -1053,7 +1142,7 @@ function ConferenceRoomCard({
           </h3>
           <p className="mt-0.5 truncate text-xs text-app-muted">
             {meeting
-              ? t(m.conferenceCardActiveSubtitle, { room: meeting.roomName })
+              ? t(m.conferenceCardActiveSubtitle, { room: roomDisplayName })
               : t(m.conferenceCardQuietSubtitle)}
           </p>
         </div>
@@ -1076,12 +1165,12 @@ function ConferenceRoomCard({
             })}
           </p>
           <div className="flex flex-wrap gap-1.5">
-            {meeting.participantNames.map((name) => (
+            {meeting.participantNames.map((name, idx) => (
               <span
                 className="rounded-full border border-border bg-app-surface-soft px-2.5 py-0.5 text-xs font-medium text-app-ink"
-                key={name}
+                key={meeting.participantIds[idx] ?? `${name}-${idx}`}
               >
-                {name}
+                {name || t(m.cardDefaultRole)}
               </span>
             ))}
           </div>
@@ -1146,7 +1235,7 @@ function BasementRoomCard({
           ? t(m.basementEverydayTitle)
           : t(m.basementEngineeringTitle)
       }
-      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-14 sm:w-80"
+      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
       data-mode={isEverydayMode ? "everyday" : "engineering"}
       data-testid="agent-tower-basement-card"
       data-voice-closable="true"

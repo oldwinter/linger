@@ -16,7 +16,6 @@ import type {
   TeamHubRoomListItem,
   TeamHubRoutine,
   TeamHubTenantAgent,
-  TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 
 import { detectActiveMeetingGroup, fnv1a32 } from "./plan";
@@ -123,7 +122,7 @@ export const TOWER_ENGINE_VISUALS: Readonly<
   },
   default: {
     id: "default",
-    label: "Studio",
+    label: "",
     accentHex: "#6B7C6E",
     trimHex: "#CAD8CC",
     badgeGlyph: "ST",
@@ -131,10 +130,12 @@ export const TOWER_ENGINE_VISUALS: Readonly<
 };
 
 /**
- * Detects developer jargon that must never leak into Everyday Mode labels.
+ * Detects developer jargon (including underscore/compound identifiers and
+ * Chinese engineering terms encoded via Unicode escapes to satisfy the
+ * English-only source rule) that must never leak into Everyday Mode labels.
  */
 const DEV_JARGON_PATTERN =
-  /\b(?:git|worktree|daemon|project|repo|repository|omlx|kv[\s_-]?cache|pid|sse|harness|work_item|compacting)\b/iu;
+  /(?<![a-z])(?:git|worktree|daemon|project|repo|repository|omlx|kv[\s_-]?cache|pid|sse|harness|work[\s_-]?item|compacting|tok\/s|gpu|webgl2?|fps|telemetry|api|cli)(?![a-z])|(?:\u5b88\u62a4\u8fdb\u7a0b|\u5de5\u4f5c\u6811|\u4ee3\u7801\u4ed3\u5e93|\u4ed3\u5e93|\u9065\u6d4b|\u4e0a\u4e0b\u6587\u538b\u7f29|\u663e\u5361|\u7b97\u529b\u69fd\u4f4d)/iu;
 
 export function containsDeveloperJargon(
   text: string | null | undefined,
@@ -217,9 +218,6 @@ export interface BuildTowerViewModelInput {
   readonly snapshot?: LiveStudioSnapshotResponse | null;
   readonly tenantAgents?: readonly TeamHubTenantAgent[] | null;
   readonly anotherMe?: TeamHubAnotherMe | null;
-  readonly availability?:
-    | readonly TeamHubTenantAgentAvailabilitySnapshot[]
-    | null;
   readonly rooms?: readonly TeamHubRoomListItem[] | null;
   readonly localComputers?: TeamHubLocalComputerPage["items"] | null;
   readonly localModels?: LocalModelsView | null;
@@ -247,16 +245,6 @@ export function buildTowerViewModel(
   for (const agent of input.tenantAgents ?? []) {
     if (agent?.actor?.id) {
       tenantAgentByActor.set(agent.actor.id, agent);
-    }
-  }
-
-  const availabilityByActor = new Map<
-    string,
-    TeamHubTenantAgentAvailabilitySnapshot
-  >();
-  for (const entry of input.availability ?? []) {
-    if (entry?.actor_id) {
-      availabilityByActor.set(entry.actor_id, entry);
     }
   }
 
@@ -293,16 +281,11 @@ export function buildTowerViewModel(
       entry.room_id ??
       null;
 
-    // If snapshot has an availability hint showing active tasks while snapshot says idle,
-    // keep backend snapshot state authoritative (real backend state always takes precedence).
-    const _avail = availabilityByActor.get(entry.actor_id);
-    void _avail;
-
     const activityLabel = entry.activity_label?.trim() || null;
 
     return {
       actorId: entry.actor_id,
-      displayName: entry.display_name || reg?.actor?.display_name || "Helper",
+      displayName: entry.display_name || reg?.actor?.display_name || "",
       role: entry.role || reg?.description || "",
       isAnotherMe,
       state,

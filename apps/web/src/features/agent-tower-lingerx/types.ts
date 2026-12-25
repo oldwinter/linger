@@ -138,7 +138,7 @@ export interface TowerAgentRecord {
 
 export interface TowerMeetingGroup {
   readonly roomId: string;
-  readonly roomName: string;
+  readonly roomName: string | null;
   readonly participantIds: readonly string[];
   readonly participantNames: readonly string[];
 }

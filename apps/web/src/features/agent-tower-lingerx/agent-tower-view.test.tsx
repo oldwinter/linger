@@ -36,6 +36,8 @@ const mockStageCallbacks: {
   onSelect?: (sel: unknown) => void;
 } = {};
 
+let throwOnStageConstruct = false;
+
 vi.mock("./stage-controller", () => {
   return {
     isWebGL2Available: vi.fn(() => true),
@@ -47,6 +49,9 @@ vi.mock("./stage-controller", () => {
           onSelect: typeof mockStageCallbacks.onSelect;
         },
       ) {
+        if (throwOnStageConstruct) {
+          throw new Error("Simulated WebGLRenderer context error");
+        }
         mockStageCallbacks.onBadgesChange = callbacks.onBadgesChange;
         mockStageCallbacks.onSelect = callbacks.onSelect;
       }
@@ -134,11 +139,13 @@ function makeInterfaceContextValue(simple: boolean) {
 
 describe("AgentTowerView and LiveStudioPage integration", () => {
   beforeEach(() => {
+    throwOnStageConstruct = false;
     clearAgentTowerPreferences();
     localStorage.clear();
   });
 
   afterEach(() => {
+    throwOnStageConstruct = false;
     clearAgentTowerPreferences();
   });
 
@@ -167,8 +174,100 @@ describe("AgentTowerView and LiveStudioPage integration", () => {
     expect(
       screen.getByTestId("agent-tower-webgl-fallback"),
     ).toBeInTheDocument();
+    expect(
+      containsDeveloperJargon(
+        screen.getByTestId("agent-tower-webgl-fallback").textContent,
+      ),
+    ).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Switch to 2D Cards" }));
     expect(onSwitchTo2d).toHaveBeenCalledTimes(1);
+  });
+
+  it("catches WebGLRenderer runtime constructor errors cleanly and renders the fallback", async () => {
+    throwOnStageConstruct = true;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <AgentTowerView
+            onOpenApprovalDrawer={vi.fn()}
+            onSwitchTo2d={vi.fn()}
+            reducedMotion={false}
+            selectedActorId={null}
+            snapshot={makeSnapshot(true)}
+            tenantId="tenant-1"
+            visible={true}
+            webglSupportedOverride={true}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByTestId("agent-tower-webgl-fallback"),
+    ).toBeInTheDocument();
+  });
+
+  it("closes active floating cards with Escape, hides cameraHint while open, and cycles themes on mobile", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <AgentTowerView
+            onOpenApprovalDrawer={vi.fn()}
+            onSwitchTo2d={vi.fn()}
+            reducedMotion={false}
+            selectedActorId={null}
+            snapshot={makeSnapshot(true)}
+            tenantId="tenant-1"
+            visible={true}
+            webglSupportedOverride={true}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId("agent-tower-camera-hint")).toBeInTheDocument();
+
+    // Mobile theme cycle button rotates Warm Brick -> Sunlit Oak -> Midnight
+    const mobileThemeBtn = screen.getByTestId("agent-tower-theme-mobile-cycle");
+    expect(screen.getByTestId("agent-tower-stage")).toHaveAttribute(
+      "data-theme-arch",
+      "loft",
+    );
+    fireEvent.click(mobileThemeBtn);
+    expect(screen.getByTestId("agent-tower-stage")).toHaveAttribute(
+      "data-theme-arch",
+      "oak",
+    );
+    fireEvent.click(mobileThemeBtn);
+    expect(screen.getByTestId("agent-tower-stage")).toHaveAttribute(
+      "data-theme-arch",
+      "midnight",
+    );
+
+    // Opening a floating card hides cameraHint and Escape dismisses the card
+    fireEvent.click(screen.getByTestId("agent-tower-zone-conference"));
+    expect(
+      await screen.findByTestId("agent-tower-conference-card"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("agent-tower-camera-hint"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("agent-tower-conference-card"),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("agent-tower-camera-hint")).toBeInTheDocument();
   });
 
   it("persists 3D/2D view mode across LiveStudioPage switches and opens StudioApprovalDrawer in place", async () => {

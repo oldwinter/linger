@@ -28,7 +28,24 @@ const DEFAULT_PITCH = 0.43;
 export interface StageControllerCallbacks {
   readonly onSelect: (selection: TowerInteractiveSelection | null) => void;
   readonly onBadgesChange: (badges: readonly ProjectedAgentBadge[]) => void;
+  readonly onResetView?: () => void;
   readonly onContextLost?: () => void;
+}
+
+export interface StageRendererLike {
+  readonly domElement: HTMLCanvasElement;
+  outputColorSpace: string;
+  toneMapping: THREE.ToneMapping;
+  toneMappingExposure: number;
+  setPixelRatio(value: number): void;
+  setSize(width: number, height: number, updateStyle?: boolean): void;
+  render(scene: THREE.Scene, camera: THREE.Camera): void;
+  dispose(): void;
+  forceContextLoss(): void;
+}
+
+export interface StageControllerOptions {
+  readonly rendererFactory?: () => StageRendererLike;
 }
 
 /**
@@ -55,7 +72,7 @@ export function isWebGL2Available(): boolean {
 export class AgentTowerStageController {
   readonly #container: HTMLElement;
   readonly #callbacks: StageControllerCallbacks;
-  readonly #renderer: THREE.WebGLRenderer;
+  readonly #renderer: StageRendererLike;
   readonly #scene: THREE.Scene;
   readonly #camera: THREE.OrthographicCamera;
   readonly #hemiLight: THREE.HemisphereLight;
@@ -90,7 +107,6 @@ export class AgentTowerStageController {
 
   // 60 / 30 / 0 fps smart power-saving scheduler state
   #disposed = false;
-  #windowFocused = typeof document === "undefined" ? true : document.hasFocus();
   #documentVisible =
     typeof document === "undefined"
       ? true
@@ -99,6 +115,7 @@ export class AgentTowerStageController {
   #lastInteractionMs = Date.now();
   #rafId: number | null = null;
   #ambientTimerId: number | null = null;
+  #needsRenderOnResume = false;
   #lastFrameMs = 0;
   #lastBadgeEmitMs = 0;
   #viewportWidth = 0;
@@ -107,24 +124,47 @@ export class AgentTowerStageController {
   #resizeObserver: ResizeObserver | null = null;
   #intersectionObserver: IntersectionObserver | null = null;
 
-  constructor(container: HTMLElement, callbacks: StageControllerCallbacks) {
+  constructor(
+    container: HTMLElement,
+    callbacks: StageControllerCallbacks,
+    options?: StageControllerOptions,
+  ) {
     this.#container = container;
     this.#callbacks = callbacks;
 
-    this.#renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: false,
-      powerPreference: "high-performance",
-    });
-    this.#renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.#renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.#renderer.toneMappingExposure = 1.04;
-    this.#renderer.domElement.style.display = "block";
-    this.#renderer.domElement.style.width = "100%";
-    this.#renderer.domElement.style.height = "100%";
-    this.#renderer.domElement.style.touchAction = "none";
-    this.#renderer.domElement.setAttribute("data-testid", "agent-tower-canvas");
-    container.appendChild(this.#renderer.domElement);
+    let createdRenderer: StageRendererLike | null = null;
+    try {
+      const nextRenderer: StageRendererLike = options?.rendererFactory
+        ? options.rendererFactory()
+        : new THREE.WebGLRenderer({
+            antialias: true,
+            alpha: false,
+            powerPreference: "high-performance",
+          });
+      createdRenderer = nextRenderer;
+      nextRenderer.outputColorSpace = THREE.SRGBColorSpace;
+      nextRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+      nextRenderer.toneMappingExposure = 1.04;
+      nextRenderer.domElement.style.display = "block";
+      nextRenderer.domElement.style.width = "100%";
+      nextRenderer.domElement.style.height = "100%";
+      nextRenderer.domElement.style.touchAction = "none";
+      nextRenderer.domElement.setAttribute("data-testid", "agent-tower-canvas");
+      container.appendChild(nextRenderer.domElement);
+      this.#renderer = nextRenderer;
+    } catch (error) {
+      if (createdRenderer) {
+        try {
+          if (createdRenderer.domElement?.parentElement === container) {
+            container.removeChild(createdRenderer.domElement);
+          }
+          createdRenderer.dispose();
+        } catch {
+          // Ignore partial teardown errors
+        }
+      }
+      throw error;
+    }
 
     this.#scene = new THREE.Scene();
     this.#camera = new THREE.OrthographicCamera(-9, 9, 6, -6, 0.1, 140);
@@ -143,12 +183,25 @@ export class AgentTowerStageController {
     this.#scheduleNextTick();
   }
 
+  get powerMode(): "live" | "ambient" | "hidden" {
+    return this.#resolvePowerMode();
+  }
+
+  get builtScene(): BuiltTowerScene | null {
+    return this.#builtScene;
+  }
+
+  get camera(): THREE.OrthographicCamera {
+    return this.#camera;
+  }
+
   updateScene(input: {
     readonly plan: TowerSpatialPlan;
     readonly viewModel: TowerViewModel;
     readonly theme: ResolvedTowerTheme;
     readonly reducedMotion: boolean;
     readonly rebuildArchitecture: boolean;
+    readonly resetCamera?: boolean;
   }): void {
     this.#plan = input.plan;
     this.#reducedMotion = input.reducedMotion;
@@ -164,7 +217,8 @@ export class AgentTowerStageController {
     this.#dirLight.color.set(palette.dirLightHex);
     this.#dirLight.intensity = palette.dirLightIntensity;
 
-    if (input.rebuildArchitecture || !this.#builtScene) {
+    const isFirstBuild = !this.#builtScene;
+    if (input.rebuildArchitecture || isFirstBuild) {
       if (this.#builtScene) {
         this.#scene.remove(this.#builtScene.root);
         this.#builtScene.dispose();
@@ -180,14 +234,23 @@ export class AgentTowerStageController {
         basementOnline: input.viewModel.basementEveryday.online,
       });
       this.#scene.add(this.#builtScene.root);
+      const shouldReset = input.resetCamera ?? isFirstBuild;
       this.#crewDirector.attachToScene(
         this.#builtScene,
         input.plan,
         input.viewModel.agents,
         input.viewModel.handoffEdges,
+        shouldReset,
       );
-      this.resetCamera(true);
+      if (shouldReset) {
+        this.resetCamera(true);
+      } else {
+        this.#updateCameraProjection();
+      }
     } else {
+      // Incremental live status update: mutate monitor UVs in-place & animate
+      // actors smoothly with zero geometry rebuild and zero camera reset.
+      this.#builtScene?.updateScreenStates(input.viewModel.agents, input.plan);
       this.#crewDirector.syncAgents(
         input.viewModel.agents,
         input.viewModel.handoffEdges,
@@ -195,37 +258,55 @@ export class AgentTowerStageController {
       );
     }
 
+    if (this.#resolvePowerMode() === "hidden") {
+      this.#needsRenderOnResume = true;
+      return;
+    }
+
     this.#markInteraction();
-    this.#renderOnce(0.016, true);
+    this.#renderOnce(
+      0.016,
+      true,
+      this.#resolvePowerMode() === "ambient" ? "ambient" : "live",
+    );
   }
 
   setSelection(actorId: string | null): void {
     this.#selectedActorId = actorId;
-    this.#markInteraction();
+    if (this.#resolvePowerMode() !== "hidden") {
+      this.#markInteraction();
+    }
   }
 
   setFocusFloor(floorId: string | null): void {
+    const changed = this.#focusFloorId !== floorId;
     this.#focusFloorId = floorId;
-    if (!this.#plan) return;
+    if (!this.#plan || !changed) return;
     if (!floorId) {
       this.resetCamera(false);
       return;
     }
     const floor = this.#plan.floorById.get(floorId);
     if (!floor) return;
-    this.#targetCenter.set(0, floor.yBase + floor.height * 0.48, 0);
+    const centerX = this.#plan.scale === "loft" ? 0.5 : 0.35;
+    this.#targetCenter.set(centerX, floor.yBase + floor.height * 0.48, 0);
     this.#targetZoom = this.#plan.scale === "tower" ? 1.48 : 1.24;
-    this.#markInteraction();
+    if (this.#resolvePowerMode() !== "hidden") {
+      this.#markInteraction();
+    } else {
+      this.#needsRenderOnResume = true;
+    }
   }
 
   resetCamera(immediate = false): void {
     if (!this.#plan) return;
     const totalH = this.#plan.totalHeight;
+    const centerX = this.#plan.scale === "loft" ? 0.9 : 0.55;
     this.#frustumSize = Math.max(13.8, totalH * 1.12 + 5.0);
     this.#targetYaw = DEFAULT_YAW;
     this.#targetPitch = DEFAULT_PITCH;
     this.#targetZoom = 1.0;
-    this.#targetCenter.set(0, totalH * 0.47, 0);
+    this.#targetCenter.set(centerX, totalH * 0.47, 0);
     if (immediate) {
       this.#yaw = this.#targetYaw;
       this.#pitch = this.#targetPitch;
@@ -233,7 +314,11 @@ export class AgentTowerStageController {
       this.#currentCenter.copy(this.#targetCenter);
     }
     this.#updateCameraProjection();
-    this.#markInteraction();
+    if (this.#resolvePowerMode() !== "hidden") {
+      this.#markInteraction();
+    } else {
+      this.#needsRenderOnResume = true;
+    }
   }
 
   /** Programmatic orbit/zoom helper useful for keyboard controls and smooth demos. */
@@ -256,6 +341,31 @@ export class AgentTowerStageController {
     this.#markInteraction();
   }
 
+  #isTransitionActive(): boolean {
+    if (
+      Math.abs(this.#yaw - this.#targetYaw) > 0.001 ||
+      Math.abs(this.#pitch - this.#targetPitch) > 0.001 ||
+      Math.abs(this.#zoom - this.#targetZoom) > 0.001 ||
+      this.#currentCenter.distanceToSquared(this.#targetCenter) > 0.0004
+    ) {
+      return true;
+    }
+    if (this.#builtScene && this.#plan) {
+      const focusFloor = this.#focusFloorId
+        ? (this.#plan.floorById.get(this.#focusFloorId) ?? null)
+        : null;
+      const focusLevel = focusFloor ? focusFloor.levelIndex : null;
+      for (const fg of this.#builtScene.floorGroups) {
+        const lifted = focusLevel !== null && fg.floor.levelIndex > focusLevel;
+        const targetY = lifted ? fg.baseY + 8.5 : fg.baseY;
+        if (Math.abs(fg.group.position.y - targetY) > 0.02) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   #resolvePowerMode(): "live" | "ambient" | "hidden" {
     if (
       this.#disposed ||
@@ -268,14 +378,29 @@ export class AgentTowerStageController {
     }
     const recentlyActive =
       Date.now() - this.#lastInteractionMs < LIVE_INTERACTION_HOLD_MS;
-    if (this.#windowFocused || recentlyActive) {
+    if (recentlyActive || this.#isTransitionActive()) {
       return "live";
     }
     return "ambient";
   }
 
+  #cancelPendingTicks(): void {
+    if (this.#rafId !== null) {
+      window.cancelAnimationFrame(this.#rafId);
+      this.#rafId = null;
+    }
+    if (this.#ambientTimerId !== null) {
+      window.clearTimeout(this.#ambientTimerId);
+      this.#ambientTimerId = null;
+    }
+  }
+
   #markInteraction(): void {
     this.#lastInteractionMs = Date.now();
+    if (this.#resolvePowerMode() === "hidden") {
+      this.#cancelPendingTicks();
+      return;
+    }
     if (this.#ambientTimerId !== null) {
       window.clearTimeout(this.#ambientTimerId);
       this.#ambientTimerId = null;
@@ -289,17 +414,26 @@ export class AgentTowerStageController {
     if (this.#disposed) return;
     const mode = this.#resolvePowerMode();
     if (mode === "hidden") {
+      this.#cancelPendingTicks();
       return;
     }
     if (mode === "live") {
+      if (this.#ambientTimerId !== null) {
+        window.clearTimeout(this.#ambientTimerId);
+        this.#ambientTimerId = null;
+      }
       if (this.#rafId !== null) return;
       this.#rafId = window.requestAnimationFrame((nowMs) => {
         this.#rafId = null;
         this.#tick(nowMs, "live");
       });
     } else {
+      if (this.#rafId !== null) {
+        window.cancelAnimationFrame(this.#rafId);
+        this.#rafId = null;
+      }
       if (this.#ambientTimerId !== null) return;
-      // True sleep via setTimeout (zero idle rAF spin when unfocused)
+      // True sleep via setTimeout (zero idle rAF spin after 4s idle)
       this.#ambientTimerId = window.setTimeout(() => {
         this.#ambientTimerId = null;
         this.#tick(performance.now(), "ambient");
@@ -309,6 +443,11 @@ export class AgentTowerStageController {
 
   #tick(nowMs: number, mode: "live" | "ambient"): void {
     if (this.#disposed) return;
+    if (this.#resolvePowerMode() === "hidden") {
+      this.#cancelPendingTicks();
+      this.#needsRenderOnResume = true;
+      return;
+    }
     const dt =
       this.#lastFrameMs > 0
         ? Math.min(0.08, Math.max(0.008, (nowMs - this.#lastFrameMs) / 1000))
@@ -324,6 +463,11 @@ export class AgentTowerStageController {
     mode: "live" | "ambient" = "live",
   ): void {
     if (this.#disposed || !this.#builtScene || !this.#plan) return;
+    if (this.#resolvePowerMode() === "hidden") {
+      this.#needsRenderOnResume = true;
+      return;
+    }
+    this.#needsRenderOnResume = false;
 
     // 1. Damped orthographic camera interpolation
     const damp = this.#reducedMotion ? 1 : 1 - Math.exp(-8.5 * dt);
@@ -343,7 +487,7 @@ export class AgentTowerStageController {
     this.#camera.zoom = this.#zoom;
     this.#camera.updateProjectionMatrix();
 
-    // 2. Single-floor lift & upper-floor fade animation
+    // 2. Single-floor lift & upper-floor fade animation (keep Early-Z opaque when opacity >= 0.99)
     const focusFloor = this.#focusFloorId
       ? (this.#plan.floorById.get(this.#focusFloorId) ?? null)
       : null;
@@ -358,11 +502,28 @@ export class AgentTowerStageController {
         targetY,
         damp,
       );
+      if (Math.abs(fg.group.position.y - targetY) < 0.005) {
+        fg.group.position.y = targetY;
+      }
       let maxOpacity = 0;
       for (const mat of fg.fadeMaterials) {
         if ("opacity" in mat && typeof mat.opacity === "number") {
-          mat.opacity = THREE.MathUtils.lerp(mat.opacity, targetOpacity, damp);
-          if (mat.opacity > maxOpacity) maxOpacity = mat.opacity;
+          let nextOpacity = THREE.MathUtils.lerp(
+            mat.opacity,
+            targetOpacity,
+            damp,
+          );
+          if (Math.abs(nextOpacity - targetOpacity) < 0.005) {
+            nextOpacity = targetOpacity;
+          }
+          mat.opacity = nextOpacity;
+          const shouldBeTransparent = nextOpacity < 0.99;
+          if (mat.transparent !== shouldBeTransparent) {
+            mat.transparent = shouldBeTransparent;
+            mat.depthWrite = !shouldBeTransparent;
+            mat.needsUpdate = true;
+          }
+          if (nextOpacity > maxOpacity) maxOpacity = nextOpacity;
         }
       }
       fg.group.visible = maxOpacity > 0.03;
@@ -404,7 +565,21 @@ export class AgentTowerStageController {
       this.#viewportHeight > 0
         ? this.#viewportWidth / this.#viewportHeight
         : 16 / 9;
-    const halfH = this.#frustumSize / 2;
+    const baseHalfH = this.#frustumSize / 2;
+    // Dual-axis orthographic fit: widen frustum on narrow/portrait viewports
+    // (e.g., 390x844 mobile) so the entire building + courtyard/elevator fits
+    // horizontally with balanced left/right breathing room.
+    const halfX = this.#plan
+      ? this.#plan.scale === "loft"
+        ? this.#plan.footprintWidth / 2 + 2.4
+        : this.#plan.footprintWidth / 2 + 1.85
+      : 8.6;
+    const halfZ = this.#plan ? this.#plan.footprintDepth / 2 : 4.7;
+    const requiredHalfW =
+      halfX * Math.abs(Math.cos(DEFAULT_YAW)) +
+      halfZ * Math.abs(Math.sin(DEFAULT_YAW)) +
+      1.15;
+    const halfH = Math.max(baseHalfH, requiredHalfW / Math.max(aspect, 0.35));
     const halfW = halfH * aspect;
     this.#camera.left = -halfW;
     this.#camera.right = halfW;
@@ -419,7 +594,11 @@ export class AgentTowerStageController {
     const height = Math.max(0, Math.floor(rect.height));
     this.#viewportWidth = width;
     this.#viewportHeight = height;
-    if (width === 0 || height === 0) return;
+    if (width === 0 || height === 0) {
+      this.#cancelPendingTicks();
+      this.#needsRenderOnResume = true;
+      return;
+    }
 
     // Pixel budget guard: cap effective DPR so GPU memory & SwiftShader time stay bounded
     const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -429,7 +608,17 @@ export class AgentTowerStageController {
     this.#renderer.setPixelRatio(effectiveDpr);
     this.#renderer.setSize(width, height, false);
     this.#updateCameraProjection();
-    this.#renderOnce(0.016, true);
+
+    if (this.#resolvePowerMode() === "hidden") {
+      this.#needsRenderOnResume = true;
+      return;
+    }
+    this.#renderOnce(
+      0.016,
+      true,
+      this.#resolvePowerMode() === "ambient" ? "ambient" : "live",
+    );
+    this.#scheduleNextTick();
   };
 
   #onPointerDown = (event: PointerEvent): void => {
@@ -516,6 +705,7 @@ export class AgentTowerStageController {
     if (!hit) {
       this.#focusFloorId = null;
       this.resetCamera(false);
+      this.#callbacks.onResetView?.();
     }
   };
 
@@ -535,33 +725,54 @@ export class AgentTowerStageController {
   };
 
   #onKeyDown = (event: KeyboardEvent): void => {
+    if (event.metaKey || event.ctrlKey || event.altKey) {
+      return;
+    }
+    const target = event.target;
     if (
-      event.target instanceof HTMLInputElement ||
-      event.target instanceof HTMLTextAreaElement
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLElement && target.isContentEditable)
     ) {
       return;
     }
     if (event.key === "0") {
       this.#focusFloorId = null;
       this.resetCamera(false);
+      this.#callbacks.onResetView?.();
     }
   };
 
   #onVisibilityChange = (): void => {
     this.#documentVisible = document.visibilityState !== "hidden";
-    if (this.#documentVisible) {
-      this.#lastFrameMs = 0;
-      this.#scheduleNextTick();
+    if (!this.#documentVisible) {
+      this.#cancelPendingTicks();
+      return;
     }
+    this.#lastFrameMs = 0;
+    if (this.#needsRenderOnResume) {
+      this.#renderOnce(
+        0.016,
+        true,
+        this.#resolvePowerMode() === "ambient" ? "ambient" : "live",
+      );
+    }
+    this.#scheduleNextTick();
   };
 
   #onWindowFocus = (): void => {
-    this.#windowFocused = true;
-    this.#markInteraction();
+    if (this.#resolvePowerMode() !== "hidden") {
+      this.#markInteraction();
+    }
   };
 
   #onWindowBlur = (): void => {
-    this.#windowFocused = false;
+    // Allow immediate ambient power-saving drop when window loses focus
+    this.#lastInteractionMs = 0;
+    if (this.#resolvePowerMode() === "ambient") {
+      this.#scheduleNextTick();
+    }
   };
 
   #onWebGlContextLost = (event: Event): void => {
@@ -636,10 +847,19 @@ export class AgentTowerStageController {
         (entries) => {
           const entry = entries[0];
           this.#inViewport = Boolean(entry?.isIntersecting);
-          if (this.#inViewport) {
-            this.#lastFrameMs = 0;
-            this.#scheduleNextTick();
+          if (!this.#inViewport) {
+            this.#cancelPendingTicks();
+            return;
           }
+          this.#lastFrameMs = 0;
+          if (this.#needsRenderOnResume) {
+            this.#renderOnce(
+              0.016,
+              true,
+              this.#resolvePowerMode() === "ambient" ? "ambient" : "live",
+            );
+          }
+          this.#scheduleNextTick();
         },
         { threshold: 0.01 },
       );
@@ -649,14 +869,7 @@ export class AgentTowerStageController {
 
   dispose(): void {
     this.#disposed = true;
-    if (this.#rafId !== null) {
-      window.cancelAnimationFrame(this.#rafId);
-      this.#rafId = null;
-    }
-    if (this.#ambientTimerId !== null) {
-      window.clearTimeout(this.#ambientTimerId);
-      this.#ambientTimerId = null;
-    }
+    this.#cancelPendingTicks();
 
     const el = this.#renderer.domElement;
     el.removeEventListener("pointerdown", this.#onPointerDown);
