@@ -265,7 +265,9 @@ export function EverydayWorkingFolderHeaderPill({
     tenantId,
   });
   const changeFolderRef = useRef(folder.changeFolder);
-  changeFolderRef.current = folder.changeFolder;
+  useEffect(() => {
+    changeFolderRef.current = folder.changeFolder;
+  }, [folder.changeFolder]);
 
   useEffect(() => {
     if (!folder.available || typeof window === "undefined") return;
@@ -365,7 +367,9 @@ export function EverydayWorkingFolderInfoCard({
     tenantId,
   });
   const changeFolderRef = useRef(folder.changeFolder);
-  changeFolderRef.current = folder.changeFolder;
+  useEffect(() => {
+    changeFolderRef.current = folder.changeFolder;
+  }, [folder.changeFolder]);
 
   useEffect(() => {
     if (!folder.available || typeof window === "undefined") return;
