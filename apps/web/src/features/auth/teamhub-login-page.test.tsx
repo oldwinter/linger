@@ -9,6 +9,7 @@ import {
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   teamHubErrorResponse,
@@ -32,6 +33,29 @@ afterEach(() => {
 });
 
 describe("TeamHubLoginPage", () => {
+  it("offers a manual retry when the browser blocks site data and allows login once restored", async () => {
+    const access = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const reload = vi.fn();
+    const login = vi.fn();
+    defineGlobalProperty(document, "hasStorageAccess", { value: access });
+    vi.stubGlobal("location", { ...window.location, reload });
+    const blocked = renderAuthenticationPage({ login });
+    expect(
+      await screen.findByRole("heading", { name: "Site data is blocked" }),
+    ).toBeVisible();
+    expect(screen.queryByLabelText("Password")).not.toBeInTheDocument();
+    expect(reload).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(reload).toHaveBeenCalledOnce();
+    expect(login).not.toHaveBeenCalled();
+
+    blocked.unmount();
+    renderAuthenticationPage({ login });
+    await waitFor(() => expect(access).toHaveBeenCalledTimes(2));
+    expect(screen.getByLabelText("Password")).toBeVisible();
+    expect(login).not.toHaveBeenCalled();
+  });
+
   it.each(["login", "getSession"] as const)(
     "recovers a pending %s after ten seconds and ignores its late result",
     async (stage) => {

@@ -24,6 +24,7 @@ import {
   type PublicEnterpriseSSOProvider,
 } from "@/features/enterprise/enterprise-discovery";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { authMessages as m } from "./auth.messages";
@@ -33,6 +34,7 @@ import {
   clearDesktopLocalAccountSignedOut,
   desktopLocalAccount,
 } from "./desktop-local-account";
+import { siteDataMessages } from "./site-data.messages";
 import {
   type AuthenticationResult,
   formatAuthenticationError,
@@ -58,6 +60,17 @@ export function TeamHubLoginPage({
   const [ssoError, setSsoError] = useState<string | null>(null);
   const [startingSsoSlug, setStartingSsoSlug] = useState<string | null>(null);
   const startingSsoRef = useRef(false);
+  // Chromium can report cookieEnabled even when it rejects the session cookie.
+  // Only an explicit denial on the top-level login page rules out signing in.
+  const storageAccess = useQuery({
+    queryKey: ["auth", "storage-access"],
+    queryFn: () => document.hasStorageAccess(),
+    enabled:
+      workspaceState === "remote" &&
+      window.top === window &&
+      typeof document.hasStorageAccess === "function",
+    retry: false,
+  });
   const ssoProvidersQuery = useQuery({
     ...publicEnterpriseSSOProvidersQueryOptions(client),
     enabled: workspaceState === "remote",
@@ -131,6 +144,24 @@ export function TeamHubLoginPage({
         authentication={authentication}
         ready={workspaceState === "local"}
       />
+    );
+  }
+
+  if (storageAccess.data === false) {
+    return (
+      <AuthShell
+        subtitle={t(siteDataMessages.help)}
+        title={t(siteDataMessages.blocked)}
+      >
+        <Button
+          className="w-full"
+          onClick={() => window.location.reload()}
+          size="large"
+          tone="primary"
+        >
+          {t(commonMessages.tryAgain)}
+        </Button>
+      </AuthShell>
     );
   }
 
