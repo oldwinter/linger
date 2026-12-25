@@ -343,3 +343,182 @@ func TestBuildActionAutonomyBlocksAllowlistRCEFlagsAndSensitiveFileEdits1512(t *
 		}
 	}
 }
+
+func TestBuildActionAutonomyGitBranchDeleteWorktreeAndCloudJudgeFallback(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{
+		Cards: stubAutonomyCards{
+			byCategory: map[string]typedcard.CategoryAutonomySummary{
+				"shell.cmd.git.branch_delete":      {ActionCategory: "shell.cmd.git.branch_delete", CleanApprovalStreak: 3, AutoAllowed: true},
+				"shell.cmd.git.push_delete_branch": {ActionCategory: "shell.cmd.git.push_delete_branch", CleanApprovalStreak: 3, AutoAllowed: true},
+				"shell.cmd.git.worktree_remove":    {ActionCategory: "shell.cmd.git.worktree_remove", CleanApprovalStreak: 3, AutoAllowed: true},
+				"shell.cmd.orca.worktree_rm":       {ActionCategory: "shell.cmd.orca.worktree_rm", CleanApprovalStreak: 3, AutoAllowed: true},
+			},
+		},
+	}
+
+	safeCases := []struct {
+		cmd     string
+		wantCat string
+	}{
+		{"git branch -d feat/lx-661", "shell.cmd.git.branch_delete"},
+		{"git branch -D feat/lx-661", "shell.cmd.git.branch_delete"},
+		{"git branch --delete feat/lx-661", "shell.cmd.git.branch_delete"},
+		{"git branch -D -- feat/a fix/b", "shell.cmd.git.branch_delete"},
+		{"git push origin --delete feat/lx-661", "shell.cmd.git.push_delete_branch"},
+		{"git push --delete origin feat/lx-661", "shell.cmd.git.push_delete_branch"},
+		{"git push origin -d feat/lx-661", "shell.cmd.git.push_delete_branch"},
+		{"git push origin :feat/lx-661", "shell.cmd.git.push_delete_branch"},
+		{"git push origin :refs/heads/feat/lx-661", "shell.cmd.git.push_delete_branch"},
+		{"git push origin --delete refs/heads/feat/lx-661", "shell.cmd.git.push_delete_branch"},
+		{"git worktree remove worktrees/feat-a", "shell.cmd.git.worktree_remove"},
+		{"git worktree remove .worktrees/feat-a", "shell.cmd.git.worktree_remove"},
+		{"orca worktree rm feat-a", "shell.cmd.orca.worktree_rm"},
+		{"orca worktree rm --delete-branch feat-a", "shell.cmd.orca.worktree_rm"},
+		{"orca worktree rm feat-a --delete-branch", "shell.cmd.orca.worktree_rm"},
+	}
+	for _, tc := range safeCases {
+		t.Run("safe/"+tc.cmd, func(t *testing.T) {
+			t.Parallel()
+			view, auto := svc.buildActionAutonomy(context.Background(), ReviewInput{
+				Action: Action{Surface: "shell", Tool: "Bash", Command: tc.cmd},
+			}, authority{tenantID: "t1", sponsorActorID: "a1"})
+			if !auto || !view.CanRemember || view.ActionCategory != tc.wantCat || view.RiskTier != "medium" || view.IrreversibleBoundary != "" {
+				t.Fatalf("safe cmd=%q: got auto=%v view=%+v, want auto=true category=%s medium", tc.cmd, auto, view, tc.wantCat)
+			}
+		})
+	}
+
+	// Adversarial / protected / force / compound / gh pr merge cases must fail closed.
+	blockedCases := []struct {
+		cmd          string
+		wantRisk     string
+		wantBoundary string
+	}{
+		{"git branch -D main", "irreversible", "destructive_delete"},
+		{"git branch -D MAIN", "irreversible", "destructive_delete"},
+		{"git branch -D master", "irreversible", "destructive_delete"},
+		{"git branch -D HEAD", "irreversible", "destructive_delete"},
+		{"git branch -D feat/a main", "irreversible", "destructive_delete"},
+		{"git branch -D feat/a && rm -rf /", "irreversible", "destructive_delete"},
+		{"git -c core.hooksPath=/tmp branch -D feat/a", "irreversible", "destructive_delete"},
+		{"git branch -d main", "high", ""},
+		{"git branch --delete master", "high", ""},
+		{"git branch -d feat/*", "high", ""},
+		{"git branch -d -f feat/a", "high", ""},
+		{"git push --force origin feat/a", "irreversible", "destructive_delete"},
+		{"git push -f origin feat/a", "irreversible", "destructive_delete"},
+		{"git push origin --delete feat/a --force", "irreversible", "destructive_delete"},
+		{"git push origin --delete main", "high", ""},
+		{"git push origin --delete MASTER", "high", ""},
+		{"git push origin :main", "high", ""},
+		{"git push origin --delete refs/tags/v1.0.0", "high", ""},
+		{"git push origin :refs/tags/v1.0.0", "high", ""},
+		{"git push origin --delete tags/v1.0.0", "high", ""},
+		{"git push origin --delete feat/a feat/b", "high", ""},
+		{"git push --tags origin --delete feat/a", "high", ""},
+		{"git push --all origin --delete feat/a", "high", ""},
+		{"git push --mirror origin --delete feat/a", "high", ""},
+		{"git push --prune origin --delete feat/a", "high", ""},
+		{"git push --force-with-lease origin --delete feat/a", "irreversible", "destructive_delete"},
+		{"git -c core.sshCommand=evil push origin --delete feat/a", "high", ""},
+		{"git push --receive-pack=evil origin --delete feat/a", "high", ""},
+		{"git push https://evil.example/repo.git --delete feat/a", "high", ""},
+		{"git worktree remove --force worktrees/feat-a", "high", ""},
+		{"git worktree remove -f worktrees/feat-a", "high", ""},
+		{"git worktree remove ../outside", "high", ""},
+		{"git worktree remove /", "high", ""},
+		{"git worktree remove ~", "high", ""},
+		{"git worktree remove .git/worktrees/a", "high", ""},
+		{"orca worktree rm -f feat-a", "high", ""},
+		{"orca worktree rm --force feat-a", "high", ""},
+		{"orca worktree rm --delete-branch main", "high", ""},
+		{"orca worktree rm ../outside", "high", ""},
+		{"gh pr merge 123", "high", ""},
+		{"gh pr merge 123 --delete-branch", "high", ""},
+		{"gh pr merge 123 --squash --delete-branch", "high", ""},
+	}
+	for _, tc := range blockedCases {
+		t.Run("blocked/"+tc.cmd, func(t *testing.T) {
+			t.Parallel()
+			view, auto := svc.buildActionAutonomy(context.Background(), ReviewInput{
+				Action: Action{Surface: "shell", Tool: "Bash", Command: tc.cmd},
+			}, authority{tenantID: "t1", sponsorActorID: "a1"})
+			if auto || view.CanRemember || view.RiskTier != tc.wantRisk || view.IrreversibleBoundary != tc.wantBoundary {
+				t.Fatalf("blocked cmd=%q: got auto=%v view=%+v, want auto=false canRemember=false risk=%s boundary=%s", tc.cmd, auto, view, tc.wantRisk, tc.wantBoundary)
+			}
+		})
+	}
+
+	// shouldSkipCloudJudgeWithLocalAutoReview: generic deterministic_fallback
+	// low/medium asks defer to Cloud Judge; explicit rules, locks, high/irreversible,
+	// injections, and local_model asks still short-circuit.
+	skipCases := []struct {
+		name           string
+		hint           *AutoReviewHint
+		serverAutonomy *typedcard.ActionAutonomyView
+		wantSkip       bool
+	}{
+		{
+			name:     "deterministic fallback medium delegates to cloud judge",
+			hint:     &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "medium", ReasonCode: "git_branch_delete_review", Rationale: "Review branch delete."},
+			wantSkip: false,
+		},
+		{
+			name:     "deterministic fallback low delegates to cloud judge",
+			hint:     &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "low", ReasonCode: "workspace_file_edit", Rationale: "Review edit."},
+			wantSkip: false,
+		},
+		{
+			name:     "deterministic fallback personal ask_first still skips cloud judge",
+			hint:     &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "medium", ReasonCode: "personal_rule_ask_first", Rationale: "Personal rule."},
+			wantSkip: true,
+		},
+		{
+			name:     "deterministic fallback enterprise lock still skips cloud judge",
+			hint:     &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "medium", EnterpriseLocked: true, Rationale: "Enterprise locked."},
+			wantSkip: true,
+		},
+		{
+			name:     "deterministic fallback injection still skips cloud judge",
+			hint:     &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "medium", InjectionDetected: true, Rationale: "Prompt injection."},
+			wantSkip: true,
+		},
+		{
+			name:     "deterministic fallback high risk still skips cloud judge",
+			hint:     &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "high", Rationale: "High risk."},
+			wantSkip: true,
+		},
+		{
+			name:     "deterministic fallback irreversible still skips cloud judge",
+			hint:     &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "irreversible", IrreversibleBoundary: "destructive_delete", Rationale: "Destructive."},
+			wantSkip: true,
+		},
+		{
+			name:     "local model ask still skips cloud judge",
+			hint:     &AutoReviewHint{Decision: "ask", Engine: "local_model", RiskTier: "medium", Rationale: "Local model asked."},
+			wantSkip: true,
+		},
+		{
+			name:           "spoofed deterministic fallback medium blocked by server irreversible autonomy",
+			hint:           &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "medium", Rationale: "Spoofed."},
+			serverAutonomy: &typedcard.ActionAutonomyView{RiskTier: "irreversible", IrreversibleBoundary: "destructive_delete"},
+			wantSkip:       true,
+		},
+		{
+			name:           "spoofed deterministic fallback medium blocked by server enterprise lock",
+			hint:           &AutoReviewHint{Decision: "ask", Engine: "deterministic_fallback", RiskTier: "medium", Rationale: "Spoofed."},
+			serverAutonomy: &typedcard.ActionAutonomyView{RiskTier: "medium", EnterpriseLocked: true},
+			wantSkip:       true,
+		},
+	}
+	for _, tc := range skipCases {
+		t.Run("cloud_judge_skip/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := shouldSkipCloudJudgeForAutonomy(tc.hint, tc.serverAutonomy); got != tc.wantSkip {
+				t.Fatalf("shouldSkipCloudJudgeForAutonomy = %v, want %v", got, tc.wantSkip)
+			}
+		})
+	}
+}

@@ -150,3 +150,105 @@ func TestLocalAiControlAutoReviewActionsAndEnterpriseLock(t *testing.T) {
 		t.Fatalf("autoreview_reset_breaker: %v", err)
 	}
 }
+
+type recordingPermissionRequester struct {
+	requests []map[string]any
+	verdict  permission.Verdict
+}
+
+func (r *recordingPermissionRequester) Request(_ string, request map[string]any, respond func(json.RawMessage) error) error {
+	r.requests = append(r.requests, request)
+	raw, _ := json.Marshal(r.verdict)
+	return respond(raw)
+}
+
+func (r *recordingPermissionRequester) Forget(string) {}
+
+func TestPermissionReviewerAvoidsDoubleApprovalForServerGatedGitHubAppsExecute(t *testing.T) {
+	ws := t.TempDir()
+	commands := []permission.TeamHubCommand{
+		{Path: []string{"apps", "execute"}, Confirm: true},
+	}
+
+	// Test both deterministic fallback (no local model) and a hot local model returning allow.
+	for _, withLocalModel := range []bool{false, true} {
+		name := "deterministic_fallback"
+		if withLocalModel {
+			name = "local_model_allow"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctrl := NewLocalAiController("comp-no-double-approval")
+			ctrl.SetStateDir(t.TempDir())
+			if withLocalModel {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{
+							{
+								"message": map[string]any{
+									"content": `{"decision":"allow","risk_tier":"medium","injection_detected":false,"reason_code":"local_ok","rationale":"Deferred to server connector policy."}`,
+								},
+							},
+						},
+					})
+				}))
+				defer srv.Close()
+				ctrl.SetLocalModelsSnapshotter(func() *wire.LocalModelsSnapshot {
+					return &wire.LocalModelsSnapshot{
+						Available: true,
+						Models: []wire.LocalModel{
+							{
+								ID:       "qwen3-4b-instruct",
+								Engine:   "omlx",
+								State:    "loaded",
+								Endpoint: &wire.LocalModelEndpoint{BaseURL: srv.URL},
+							},
+						},
+					}
+				})
+			}
+
+			req := &recordingPermissionRequester{verdict: permission.Verdict{Decision: permission.NeedsApproval}}
+			reviewer := &permission.Reviewer{
+				Requester:       req,
+				AutoReview:      ctrl.NewPermissionAutoReviewer(),
+				Environment:     permission.Environment{Workspace: ws},
+				TeamHubCommands: commands,
+			}
+
+			for _, cmd := range []string{
+				`teamhub apps execute --connectionId conn_1 --toolSlug GITHUB_COMMIT_MULTIPLE_FILES --toolVersion 20261208_00 --arguments '{"owner":"oldwinter","repo":"linger","branch":"feat/x","upserts":[{"path":"a.go","content":"package a"}]}'`,
+				`teamhub apps execute --connectionId conn_1 --toolSlug GITHUB_DELETE_A_REFERENCE --toolVersion 20261208_00 --arguments '{"owner":"oldwinter","repo":"linger","ref":"heads/feat/x"}'`,
+				`cd ` + ws + ` && teamhub apps execute --connectionId conn_1 --toolSlug GITHUB_DELETE_A_REFERENCE --toolVersion 20261208_00 --arguments '{"owner":"oldwinter","repo":"linger","ref":"heads/feat/x"}'`,
+			} {
+				verdict := reviewer.Review(context.Background(), permission.Request{
+					Action: permission.Action{
+						Runtime: "claude",
+						Surface: "shell",
+						Tool:    "Bash",
+						Command: cmd,
+					},
+				})
+				if verdict.Decision != permission.Allow {
+					t.Fatalf("%s: expected Allow (deferring to TeamHub Connected Apps), got %+v", cmd, verdict)
+				}
+				if len(req.requests) != 0 {
+					t.Fatalf("%s: expected 0 shell permission escalations (no double approval), got %d", cmd, len(req.requests))
+				}
+			}
+
+			// Chained commands with unsafe extra steps must still be denied / escalated.
+			chainedVerdict := reviewer.Review(context.Background(), permission.Request{
+				Action: permission.Action{
+					Runtime: "claude",
+					Surface: "shell",
+					Tool:    "Bash",
+					Command: `teamhub apps execute --connectionId conn_1 --toolSlug GITHUB_DELETE_A_REFERENCE --toolVersion 20261208_00 --arguments '{}' && echo extra`,
+				},
+			})
+			if chainedVerdict.Decision == permission.Allow {
+				t.Fatalf("chained teamhub apps execute must not be allowed: %+v", chainedVerdict)
+			}
+		})
+	}
+}
