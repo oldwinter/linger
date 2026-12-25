@@ -49,19 +49,21 @@ func (s *AppStore) ProbeSavedHost(ctx context.Context, hostID string) HostProbeR
 		mode = api.AuthModeRelay
 	}
 	client, err := api.NewClient(api.ClientConfig{
-		BaseURL:         prof.PrimaryURL,
-		FallbackURL:     prof.TailscaleURL,
-		RelayURL:        prof.RelayURL,
-		RelayURLs:       prof.RelayURLs,
-		LANNoiseURLs:    prof.LANNoiseURLs,
-		HostPublicKey:   prof.HostPublicKey,
-		PhonePrivateKey: noisePriv,
-		PreferredRoute:  prof.EffectivePreferredRoute(),
-		Mode:            mode,
-		Token:           token,
-		TLSFingerprint:  prof.TLSFingerprint,
-		AllowPlainHTTP:  prof.AllowPlainHTTP,
-		Timeout:         3 * time.Second,
+		BaseURL:               prof.PrimaryURL,
+		FallbackURL:           prof.TailscaleURL,
+		RelayURL:              prof.ManualRelayURL,
+		RelayURLs:             prof.EffectiveRelayURLs(),
+		RelaySPKIPins:         prof.RelaySPKIPins,
+		RelayStaticPublicKeys: prof.RelayStaticPublicKeys,
+		LANNoiseURLs:          prof.LANNoiseURLs,
+		HostPublicKey:         prof.HostPublicKey,
+		PhonePrivateKey:       noisePriv,
+		PreferredRoute:        prof.EffectivePreferredRoute(),
+		Mode:                  mode,
+		Token:                 token,
+		TLSFingerprint:        prof.TLSFingerprint,
+		AllowPlainHTTP:        prof.AllowPlainHTTP,
+		Timeout:               3 * time.Second,
 	})
 	if err != nil {
 		res.Error = api.PresentError(err)

@@ -324,7 +324,18 @@ func TestMobilePhonePairsActsAndIsRemoved(t *testing.T) {
 	if status, body, _ := phone.do(http.MethodPost, "/v0/mobile/relays", map[string]any{"url": "ws://198.51.100.99:7787"}); status != http.StatusConflict || !strings.Contains(string(body), "TOO_MANY_RELAYS") {
 		t.Fatalf("9th custom relay from phone = %d %s, want 409 TOO_MANY_RELAYS", status, body)
 	}
+	// New databases are empty of built-ins. Model an upgraded installation
+	// explicitly so the legacy row still exercises deletion protection.
 	var officialRelayID, phoneRelayID string
+	if _, err := env.pool.Exec(context.Background(), `insert into mobile_relay_nodes (id,url,label,kind,enabled,position) values ('relay_official_mainland','ws://120.26.232.218:7787','Legacy','official',true,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := env.request(alice, http.MethodGet, "/v0/mobile/relays", nil, ""); status != http.StatusOK || strings.Contains(string(body), "relay_official_mainland") {
+		t.Fatalf("retired relay listed: %d %s", status, body)
+	}
+	if status, _, body := env.request(alice, http.MethodPatch, "/v0/mobile/relays/relay_official_mainland", map[string]any{"enabled": true}, ""); status != http.StatusNotFound {
+		t.Fatalf("stale relay toggle: %d %s", status, body)
+	}
 	if err := env.pool.QueryRow(context.Background(), `select id from mobile_relay_nodes where kind = 'official' limit 1`).Scan(&officialRelayID); err != nil {
 		t.Fatal(err)
 	}

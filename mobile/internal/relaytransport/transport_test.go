@@ -1091,3 +1091,35 @@ func TestSessionKeepaliveTimeoutClosesHalfOpenPendingSocket(t *testing.T) {
 		t.Fatalf("WaitApproved err = %v, want context.DeadlineExceeded", err)
 	}
 }
+
+func TestRelayRouteEditClosesRemovedSession(t *testing.T) {
+	host, _ := GenerateKeyPair()
+	phone, _ := GenerateKeyPair()
+	first := (&mockGatewayServer{key: host, handler: http.NotFoundHandler()}).start(t)
+	second := (&mockGatewayServer{key: host, handler: http.NotFoundHandler()}).start(t)
+	tr, err := NewTransport(TransportConfig{HostPublicKey: host.Public, PhoneKey: phone, RelayEndpoints: []string{first.URL}, KeepaliveInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	one, err := tr.EnsureConnected(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.SetRelayRoutes(first.URL, []string{first.URL, second.URL})
+	if tr.Session() != one {
+		t.Fatal("unchanged route was disconnected")
+	}
+	tr.SetRelayRoutes("", []string{second.URL})
+	if one.Err() == nil || tr.Session() != nil {
+		t.Fatal("removed relay still connected")
+	}
+	two, err := tr.EnsureConnected(t.Context())
+	if err != nil || two.Endpoint() != second.URL {
+		t.Fatalf("replacement route: %v", err)
+	}
+	tr.SetRelayRoutes("", nil)
+	if two.Err() == nil || len(tr.Candidates()) != 0 {
+		t.Fatal("last removed route stayed connected")
+	}
+}

@@ -295,7 +295,11 @@ func (h *fakeHerdrHarness) serveWSAttach(w http.ResponseWriter, r *http.Request)
 		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
 	_ = rw.Flush()
 
-	writeTestWSFrame(rw, 0x1, []byte(`{"type":"attached","cols":80,"rows":28,"observe":false}`))
+	attached, _ := json.Marshal(map[string]any{
+		"type": "attached", "cols": 80, "rows": 28,
+		"observe": r.URL.Query().Get("observe") == "true",
+	})
+	writeTestWSFrame(rw, 0x1, attached)
 	writeTestWSFrame(rw, 0x1, []byte(`{"type":"screen","text":"\u001b[36mlive screen\u001b[0m\n","complete":true}`))
 	writeTestWSFrame(rw, 0x2, []byte("\x1b[32mstreamed chunk\x1b[0m\n"))
 	_ = rw.Flush()

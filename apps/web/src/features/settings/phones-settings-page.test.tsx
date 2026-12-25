@@ -55,31 +55,24 @@ function pairingCode(overrides: Partial<PhonePairingCode> = {}) {
   } satisfies PhonePairingCode;
 }
 
-const officialNodes: RelayNode[] = [
+const customNodes: RelayNode[] = [
   {
-    id: "relay_official_global",
-    url: "wss://relay.heylinger.com",
-    label: "Linger Global",
-    kind: "official",
+    id: "relay_custom",
+    url: "wss://custom.example.test",
+    label: "Custom Relay",
+    kind: "custom",
     enabled: true,
     connected: true,
-  },
-  {
-    id: "relay_official_mainland",
-    url: "ws://120.26.232.218:7787",
-    label: "Linger Mainland China",
-    kind: "official",
-    enabled: true,
-    connected: false,
   },
 ];
 
 function renderPage(
   phones: () => PairedPhone[],
-  relays: () => RelayNode[] = () => officialNodes,
+  relays: () => RelayNode[] = () => customNodes,
   direct: { lan?: string[]; tailscale?: string[] } = {},
+  initiallyEnabled = true,
 ) {
-  let masterEnabled = true;
+  let masterEnabled = initiallyEnabled;
   const runtime = createTestTeamHubRuntime();
   runtime.server.on("GET", "/v0/me/phones", () => ({ items: phones() }));
   runtime.server.on("GET", "/v0/mobile/relays", () => ({
@@ -404,7 +397,7 @@ describe("Settings › Phones", () => {
       enabled: false,
       connected: false,
     };
-    const nodes = [...officialNodes, activeCustom, disabledCustom];
+    const nodes = [...customNodes, activeCustom, disabledCustom];
     let masterEnabled = true;
     let shouldFail = false;
     const runtime = createTestTeamHubRuntime();
@@ -462,7 +455,7 @@ describe("Settings › Phones", () => {
     expect(toggle).toHaveAttribute("aria-checked", "true");
     expect(section).toHaveTextContent("Relay");
     expect(section).toHaveTextContent("Connected");
-    expect(section).not.toHaveTextContent("Linger Global");
+    expect(section).not.toHaveTextContent("Custom Relay");
     expect(screen.queryByText("Add a node")).toBeNull();
 
     // Pause Relay, then unmount completely (simulating tab switch / reload).
@@ -505,6 +498,56 @@ describe("Settings › Phones", () => {
       nodes.find((node) => node.id === "relay_custom_disabled")?.enabled,
     ).toBe(false);
   });
+
+  it("enables and rolls back a fresh deployment with no custom nodes", async () => {
+    renderPage(
+      () => [],
+      () => [],
+      {},
+      false,
+    );
+    const toggle = await screen.findByRole("switch", { name: "Use Relay" });
+    expect(toggle).toBeEnabled();
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(toggle).toBeChecked();
+      expect(toggle).toBeEnabled();
+    });
+    expect(screen.queryByText("Connected")).toBeNull();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
+  });
+
+  it.each([true, false])(
+    "keeps the deployment switch independent of custom nodes (empty=%s)",
+    async (empty) => {
+      const nodes = empty
+        ? []
+        : customNodes.map((node) => ({
+            ...node,
+            enabled: false,
+            connected: false,
+          }));
+      renderPage(
+        () => [],
+        () => nodes,
+      );
+      const toggle = await screen.findByRole("switch", { name: "Use Relay" });
+      expect(toggle).toBeEnabled();
+      expect(toggle).toBeChecked();
+      expect(screen.queryByText("Connected")).toBeNull();
+      fireEvent.click(toggle);
+      await waitFor(() => {
+        expect(toggle).not.toBeChecked();
+        expect(toggle).toBeEnabled();
+      });
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle).toBeChecked());
+      expect(screen.queryByText("Connected")).toBeNull();
+      expect(nodes.some((node) => node.enabled)).toBe(false);
+    },
+  );
 
   it("shows Unavailable with a disabled switch when Relay links are off", async () => {
     const runtime = createTestTeamHubRuntime();
@@ -554,7 +597,7 @@ describe("Settings › Phones", () => {
       return { items: [pixel] };
     });
     runtime.server.on("GET", "/v0/mobile/relays", () => ({
-      items: officialNodes,
+      items: customNodes,
       links_off: false,
     }));
 
@@ -583,7 +626,7 @@ describe("Settings › Phones", () => {
   it("groups Same Wi-Fi and Away from Wi-Fi (Relay + Tailscale) without exposing raw IPs or nodes", async () => {
     renderPage(
       () => [iphone],
-      () => officialNodes,
+      () => customNodes,
       { lan: ["192.168.1.20"], tailscale: ["100.88.12.34"] },
     );
     const sameWifi = await screen.findByRole("list", { name: "Same Wi-Fi" });
@@ -594,7 +637,7 @@ describe("Settings › Phones", () => {
     const away = await screen.findByRole("list", { name: "Away from Wi-Fi" });
     expect(away).toHaveTextContent("Relay");
     expect(away).toHaveTextContent("Connected");
-    expect(away).not.toHaveTextContent("Linger Global");
+    expect(away).not.toHaveTextContent("Custom Relay");
     expect(away).toHaveTextContent("Tailscale");
     expect(away).toHaveTextContent("Detected");
     expect(away).not.toHaveTextContent("100.88.12.34");
@@ -606,7 +649,7 @@ describe("Settings › Phones", () => {
   it("offers a collapsible Tailscale setup guide under Away from Wi-Fi when no 100.x address is detected", async () => {
     renderPage(
       () => [iphone],
-      () => officialNodes,
+      () => customNodes,
       { lan: ["192.168.1.20"], tailscale: [] },
     );
     const away = await screen.findByRole("list", { name: "Away from Wi-Fi" });
@@ -623,7 +666,7 @@ describe("Settings › Phones", () => {
   it("hides Same Wi-Fi and Tailscale rows when older TeamHub omits direct address fields", async () => {
     renderPage(
       () => [iphone],
-      () => officialNodes,
+      () => customNodes,
     );
     const away = await screen.findByRole("list", { name: "Away from Wi-Fi" });
     expect(
@@ -742,7 +785,7 @@ describe("Settings › Phones", () => {
       // manage Relay nodes and pair via Noise_XK without leaving Desktop Settings.
       runtime.server.on("GET", "/v0/mobile/relays", () => ({
         enabled: true,
-        items: officialNodes,
+        items: customNodes,
         links_off: false,
       }));
       fireEvent.click(

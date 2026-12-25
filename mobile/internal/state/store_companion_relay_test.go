@@ -336,7 +336,7 @@ func TestConfigureHostPushRejectsInvalidServiceURLWithoutSideEffects(t *testing.
 		ID:             "host_push_guard",
 		Name:           "Studio Mac",
 		Mode:           config.HostModeRelay,
-		RelayURL:       "wss://relay.heylinger.com",
+		RelayURL:       "wss://custom.example",
 		HostPublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		RelayHostID:    "0123456789abcdef0123456789abcdef",
 		PushServiceURL: "https://relay.heylinger.com",

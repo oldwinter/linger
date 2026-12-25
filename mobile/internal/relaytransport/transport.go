@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +82,7 @@ type TransportConfig struct {
 	LANEndpoints       []string
 	TailscaleEndpoints []string
 	RelayEndpoints     []string
+	ManualRelayURL     string
 	// RelaySPKIPins maps Relay endpoint URLs to accepted leaf certificate DER
 	// SubjectPublicKeyInfo SHA-256 digests (primary + backup for rotation).
 	RelaySPKIPins map[string][]string
@@ -125,6 +127,7 @@ type Transport struct {
 	lanEndpoints          []string
 	tailscaleEndpoints    []string
 	relayEndpoints        []string
+	manualRelayURL        string
 	relaySPKIPins         map[string][]string
 	relayStaticPublicKeys map[string]string
 	preferredRoute        string
@@ -195,6 +198,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		lanEndpoints:          dedupeStrings(cfg.LANEndpoints),
 		tailscaleEndpoints:    dedupeStrings(cfg.TailscaleEndpoints),
 		relayEndpoints:        dedupeStrings(cfg.RelayEndpoints),
+		manualRelayURL:        cfg.ManualRelayURL,
 		relaySPKIPins:         relayPins,
 		relayStaticPublicKeys: relayStaticKeys,
 		preferredRoute:        NormalizePreferredRoute(cfg.PreferredRoute),
@@ -420,6 +424,27 @@ func (t *Transport) StaticPublicKeyFor(endpointURL string) string {
 	val := t.relayStaticPublicKeys[key]
 	t.mu.RUnlock()
 	return val
+}
+
+// SetRelayRoutes refreshes retries after an explicit edit, including removal.
+// It reports whether a live route was withdrawn. Direct sessions stay up.
+func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
+	t.mu.Lock()
+	t.manualRelayURL = manual
+	t.relayEndpoints = dedupeStrings(urls)
+	if t.activeTier != RouteRelay || slices.Contains(t.relayEndpoints, t.activeEndpoint) {
+		t.mu.Unlock()
+		return false
+	}
+	removed := t.session
+	t.session = nil
+	t.activeTier, t.activeEndpoint = "", ""
+	t.lastRTT = 0
+	t.mu.Unlock()
+	if removed != nil {
+		_ = removed.Close()
+	}
+	return removed != nil
 }
 
 // UpdateEndpoints replaces the configured LAN, Tailscale, and Relay candidate
@@ -715,6 +740,14 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
+		if cand.Tier == RouteRelay {
+			t.mu.RLock()
+			eligible := slices.Contains(t.relayEndpoints, cand.URL)
+			t.mu.RUnlock()
+			if !eligible {
+				continue
+			}
+		}
 		timeout := t.dialTimeout
 		if cand.Tier == RouteLAN && timeout > 2500*time.Millisecond {
 			// Keep LAN failover snappy when away from home, unless user explicitly
@@ -790,7 +823,8 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 	welcome := sess.Welcome()
 	now := time.Now().UTC()
 	t.mu.Lock()
-	if t.closed {
+	// Reject a dial that completed after the user withdrew its route.
+	if t.closed || (tier == RouteRelay && !slices.Contains(t.relayEndpoints, endpoint)) {
 		t.mu.Unlock()
 		_ = sess.Close()
 		return false
@@ -816,10 +850,12 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 			t.tailscaleEndpoints = dedupeStrings(append(ts, t.tailscaleEndpoints...))
 		}
 	}
-	var advertisedRelays []string
-	for _, r := range welcome.Relays {
+	nodes := AdvertisedRelays(welcome.Relays, welcome.Relay)
+	if nodes != nil {
+		t.relayEndpoints = dedupeStrings(append([]string{t.manualRelayURL}, welcome.RelayURLs()...))
+	}
+	for _, r := range nodes {
 		if strings.TrimSpace(r.URL) != "" {
-			advertisedRelays = append(advertisedRelays, r.URL)
 			key := NormalizeRelayEndpointKey(r.URL)
 			if len(r.SPKIPins) > 0 {
 				if _, err := parseSPKIPins(r.SPKIPins); err == nil && key != "" {
@@ -831,13 +867,7 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 			}
 		}
 	}
-	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, welcome.Relays)
-	if strings.TrimSpace(welcome.Relay) != "" {
-		advertisedRelays = append(advertisedRelays, welcome.Relay)
-	}
-	if len(advertisedRelays) > 0 {
-		t.relayEndpoints = dedupeStrings(append(t.relayEndpoints, advertisedRelays...))
-	}
+	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, nodes)
 
 	kind := RouteTransitionInitial
 	switch {

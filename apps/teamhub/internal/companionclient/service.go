@@ -18,6 +18,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companioncrypto"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilerelay"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -251,6 +252,9 @@ func (s *Service) Status(ctx context.Context, tenantID, accountID string) (Statu
 
 // UpdateConfig validates and persists Companion configuration changes.
 func (s *Service) UpdateConfig(ctx context.Context, tenantID, accountID string, input UpdateConfigInput) (StatusView, error) {
+	lock := s.syncLockFor(tenantID, accountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if input.DeviceName != nil && (!utf8.ValidString(*input.DeviceName) || strings.ContainsRune(*input.DeviceName, 0)) {
 		return StatusView{}, fmt.Errorf("%w: device_name contains invalid characters", ErrInvalidConfig)
 	}
@@ -258,6 +262,7 @@ func (s *Service) UpdateConfig(ctx context.Context, tenantID, accountID string, 
 	if err != nil {
 		return StatusView{}, err
 	}
+	previousEndpoint := state.EndpointURL
 	if input.EndpointURL != nil {
 		raw := strings.TrimSpace(*input.EndpointURL)
 		if raw == "" {
@@ -275,6 +280,13 @@ func (s *Service) UpdateConfig(ctx context.Context, tenantID, accountID string, 
 				state.Mode = ModeSelfHosted
 			}
 		}
+	}
+	if previousEndpoint != state.EndpointURL {
+		// The session and discovered Relay identity belong to the old service.
+		state.AuthTokenSealed = nil
+		state.RelayURL = ""
+		state.RelayStaticPublicKey = ""
+		state.RelaySPKIPins = []string{}
 	}
 	if input.Mode != nil {
 		switch *input.Mode {
@@ -369,7 +381,7 @@ func (s *Service) Authenticate(ctx context.Context, tenantID, accountID string, 
 	if err != nil {
 		return StatusView{}, err
 	}
-	state.AuthTokenSealed = sealed
+	priorVault := state.VaultID
 	if !s.IsAirGapped(ctx, tenantID, accountID) {
 		if vaults, listErr := s.cloud.ListVaults(ctx, state.EndpointURL, resp.Token); listErr == nil {
 			switch {
@@ -386,6 +398,28 @@ func (s *Service) Authenticate(ctx context.Context, tenantID, accountID string, 
 			}
 		}
 	}
+	// A sign-in that finishes after an endpoint switch must not overwrite
+	// the new configuration or attach an old session to that service.
+	lock := s.syncLockFor(tenantID, accountID)
+	lock.Lock()
+	defer lock.Unlock()
+	current, found, err := s.repo.GetClientState(ctx, tenantID, accountID)
+	if err != nil {
+		return StatusView{}, err
+	}
+	if s.IsAirGapped(ctx, tenantID, accountID) || (found && current.AirGapped) {
+		return StatusView{}, ErrAirGapped
+	}
+	if found {
+		if current.EndpointURL != state.EndpointURL || current.Mode != state.Mode {
+			return StatusView{}, ErrNotConfigured
+		}
+		if state.VaultID != priorVault && current.VaultID == priorVault {
+			current.VaultID = state.VaultID
+		}
+		state = current
+	}
+	state.AuthTokenSealed = sealed
 	if _, err := s.repo.UpsertClientState(ctx, state); err != nil {
 		return StatusView{}, err
 	}
@@ -1016,11 +1050,11 @@ func (s *Service) RelayStatus(ctx context.Context, tenantID, accountID string, r
 		if state.EndpointURL == "" || state.Mode == ModeLocalOnly {
 			return RelayStatusView{}, ErrNotConfigured
 		}
-		bearerToken, err := s.openBearerToken(state)
-		if err != nil {
-			return RelayStatusView{}, err
+		if !s.trustedRelayEndpoint(state.EndpointURL) {
+			return RelayStatusView{}, ErrInvalidConfig
 		}
-		info, err := s.cloud.RelayInfo(ctx, state.EndpointURL, bearerToken)
+		// Discovery is public. No account credential is needed for this request.
+		info, err := s.cloud.RelayInfo(ctx, state.EndpointURL, "")
 		if err != nil {
 			return RelayStatusView{}, err
 		}
@@ -1028,6 +1062,25 @@ func (s *Service) RelayStatus(ctx context.Context, tenantID, accountID string, r
 		if relayErr != nil {
 			return RelayStatusView{}, fmt.Errorf("%w: companion cloud returned invalid relay_url: %w", ErrInvalidConfig, relayErr)
 		}
+		if !validRelayIdentity(info.StaticPublicKey) {
+			return RelayStatusView{}, fmt.Errorf("%w: invalid companion relay identity", ErrInvalidConfig)
+		}
+		// A slow discovery response must not restore an old endpoint, bearer,
+		// master switch or flight mode after the user changes configuration.
+		lock := s.syncLockFor(tenantID, accountID)
+		lock.Lock()
+		defer lock.Unlock()
+		current, err := s.loadOrInitState(ctx, tenantID, accountID)
+		if err != nil {
+			return RelayStatusView{}, err
+		}
+		if current.EndpointURL != state.EndpointURL || current.Mode != state.Mode {
+			return RelayStatusView{}, ErrNotConfigured
+		}
+		if current.AirGapped || s.IsAirGapped(ctx, tenantID, accountID) {
+			return RelayStatusView{}, ErrAirGapped
+		}
+		state = current
 		state.RelayURL = normalizedRelayURL
 		state.RelayStaticPublicKey = strings.TrimSpace(info.StaticPublicKey)
 		state.RelaySPKIPins = nonNilStrings(info.SPKIPins)
@@ -1092,13 +1145,27 @@ func (s *Service) ActiveRelayNodes(ctx context.Context) ([]RelayNodeSpec, error)
 			)
 			continue
 		}
+		st, found, readErr := s.repo.GetClientState(ctx, nodes[i].TenantID, nodes[i].AccountID)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if !found || !st.RelayEnabled || st.Mode == ModeLocalOnly || st.AirGapped || s.IsAirGapped(ctx, st.TenantID, st.AccountID) || !s.trustedRelayEndpoint(st.EndpointURL) ||
+			st.RelayURL != nodes[i].URL || !validRelayIdentity(st.RelayStaticPublicKey) {
+			continue
+		}
 		nodes[i].URL = normalizedURL
-		if nodes[i].TenantID != "" && nodes[i].AccountID != "" {
-			if st, found, stErr := s.repo.GetClientState(ctx, nodes[i].TenantID, nodes[i].AccountID); stErr == nil && found {
-				if tok, tokErr := s.openBearerToken(st); tokErr == nil {
-					nodes[i].AuthToken = tok
-				}
+		nodes[i].StaticPublicKey = st.RelayStaticPublicKey
+		nodes[i].SPKIPins = nonNilStrings(st.RelaySPKIPins)
+		// Only the issuing HTTPS origin may receive the account bearer. A
+		// separately advertised WSS service authenticates the host by proof.
+		nodes[i].AuthToken = ""
+		if len(st.AuthTokenSealed) > 0 && sameRelayOrigin(st.EndpointURL, normalizedURL) {
+			tok, err := s.openBearerToken(st)
+			if err != nil {
+				s.logger.Warn("companion relay session unavailable", "tenant_id", st.TenantID)
+				continue
 			}
+			nodes[i].AuthToken = tok
 		}
 		filtered = append(filtered, nodes[i])
 	}
@@ -1374,7 +1441,31 @@ func normalizeEndpointURL(raw string) (string, error) {
 	return normalized, nil
 }
 
-// ValidatePublicRelayURL enforces that an upstream-supplied Companion Relay
+func sameRelayOrigin(endpoint, relay string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	u.Scheme = "wss"
+	origin, err := mobilerelay.NormalizeURL(u.String())
+	return err == nil && origin == relay
+}
+
+func validRelayIdentity(raw string) bool {
+	key, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimSpace(raw))
+	return err == nil && len(key) == 32
+}
+
+func (s *Service) trustedRelayEndpoint(raw string) bool {
+	normalized, err := s.normalizeEndpointURL(raw)
+	if err != nil {
+		return false
+	}
+	origin, err := url.Parse(normalized)
+	return err == nil && !mobilerelay.RetiredHost(origin.Hostname()) && (origin.Scheme == "https" || s.allowPrivateEndpoints)
+}
+
+// ValidatePublicRelayURL enforces that a service-advertised Companion Relay
 // URL is a public, TLS-protected wss:// endpoint without credentials, query,
 // fragment, or private/loopback/metadata host targets (#1557).
 func ValidatePublicRelayURL(raw string) (string, error) {
@@ -1384,12 +1475,11 @@ func ValidatePublicRelayURL(raw string) (string, error) {
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil || parsed.Host == "" || strings.ToLower(parsed.Scheme) != "wss" ||
-		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery || strings.Trim(parsed.Path, "/") != "" || mobilerelay.RetiredHost(parsed.Hostname()) {
 		return "", errors.New("relay_url must be an absolute wss:// URL without credentials, query, or fragment")
 	}
 	if err := netaddr.ValidatePublicHostSyntax(parsed.Hostname()); err != nil {
 		return "", fmt.Errorf("relay_url must target a public host: %w", err)
 	}
-	parsed.Scheme = "wss"
-	return strings.TrimRight(parsed.String(), "/"), nil
+	return mobilerelay.NormalizeURL(trimmed)
 }
