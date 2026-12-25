@@ -175,6 +175,8 @@ interface TaskSidebarProps {
   accountId: string;
   activeTabId: string | null;
   actors: TeamHubActor[];
+  /** Hidden engineering tabs (e.g. live Herdr terminal) kept alive across hot-switches. */
+  backgroundTabs?: PanelTab[];
   directPeer?: TeamHubActorRef;
   isDirectRoom?: boolean;
   documents: TeamHubDocument[];
@@ -214,6 +216,7 @@ export function TaskSidebar({
   accountId,
   activeTabId,
   actors,
+  backgroundTabs = [],
   directPeer,
   isDirectRoom = Boolean(directPeer),
   documents,
@@ -269,10 +272,18 @@ export function TaskSidebar({
   if (activeTab?.kind === "terminals" && open && !parkedTerminal) {
     setParkedTerminal(activeTab);
   }
-  const renderedTabs =
-    parkedTerminal && !tabsById[parkedTerminal.id]
-      ? [...tabs, parkedTerminal]
-      : tabs;
+  const hiddenBackgroundTerminals = backgroundTabs.filter(
+    (tab) => tab.kind === "terminals" && !tabsById[tab.id],
+  );
+  const renderedTabs = [
+    ...tabs,
+    ...hiddenBackgroundTerminals,
+    ...(parkedTerminal &&
+    !tabsById[parkedTerminal.id] &&
+    !hiddenBackgroundTerminals.some((tab) => tab.id === parkedTerminal.id)
+      ? [parkedTerminal]
+      : []),
+  ];
   const dirtyTabIds = useDirtySidebarTabIds();
   const hasDirtySidebarTab = openTabIds.some((id) => dirtyTabIds.has(id));
   // Collapse around a mounted terminal or dirty editor without losing state.
@@ -562,7 +573,7 @@ export function TaskSidebar({
               >
                 {(
                   tab.kind === "terminals"
-                    ? parkedTerminal
+                    ? Boolean(parkedTerminal)
                     : mountedIdSet.has(tabId)
                 ) ? (
                   <PanelTabGuardProvider value={tabId}>
@@ -690,6 +701,8 @@ interface MountedPanelTabProps {
   accountId: string;
   activeTabId: string | null;
   actors: TeamHubActor[];
+  /** Hidden engineering tabs (e.g. live Herdr terminal) kept alive across hot-switches. */
+  backgroundTabs?: PanelTab[];
   directPeer?: TeamHubActorRef;
   documents: TeamHubDocument[];
   currentActorId?: string;

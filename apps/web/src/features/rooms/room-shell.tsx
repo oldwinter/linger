@@ -85,12 +85,8 @@ import { pickLandingRoom, readLastRoom } from "./last-room";
 import { InterfaceContext } from "./interface-mode/workspace-context";
 import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
 import { useInterfaceReturnToChat } from "./interface-mode/use-return-to-chat";
-import {
-  PreviewBar,
-  SimpleNonChatBar,
-  ComposerTools,
-  Invitation,
-} from "./interface-mode/mode-controls";
+import { EngineeringRouteBanner } from "./interface-mode/engineering-route-banner";
+import { ComposerTools } from "./interface-mode/mode-controls";
 import { useActionCenterShortcut } from "./action-center-shortcut";
 import {
   OPEN_ACTION_CENTER_EVENT,
@@ -813,16 +809,14 @@ function RoomShellContent({
     },
   );
   const syncMobileDrawerForActionCenter = useCallback(() => {
-    if (simpleMode) {
-      setMobileNavigationOpen(false);
-    } else if (
+    if (
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
       window.matchMedia("(width < 48rem)").matches
     ) {
       setMobileNavigationOpen(true);
     }
-  }, [simpleMode]);
+  }, []);
   useActionCenterShortcut(
     () => {
       if (actionCenterOpen) {
@@ -1171,9 +1165,7 @@ function RoomShellContent({
             currentActorId={currentActorId}
           />
           <div
-            data-interface={
-              simpleMode ? "simple" : preferences.preview ? "preview" : "expert"
-            }
+            data-interface={simpleMode ? "simple" : "expert"}
             className="app-shell relative flex h-dvh min-h-0 flex-col overflow-hidden bg-app-canvas text-app-ink"
             inert={inert}
           >
@@ -1260,9 +1252,9 @@ function RoomShellContent({
                   </div>
                 ) : null}
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
-                  {/* SettingsLayout renders its own SimpleSettingsReturnBar; suppress
-                    SimpleNonChatBar on /settings/* to avoid stacking two return bars. */}
-                  {settingsOpen ? null : <SimpleNonChatBar />}
+                  {settingsOpen ? null : (
+                    <EngineeringRouteBanner tenantId={tenantId} />
+                  )}
                   <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
                   <WrappedBanner />
                   {onConnectComputer ? (
@@ -1325,7 +1317,6 @@ function RoomShellContent({
                     <MeetingCarryBar key={carriedMeeting.meetingId} />
                   </Suspense>
                 ) : null}
-                <PreviewBar />
                 <TearOffHost tenantId={tenantId} rooms={tearOffRooms} />
                 <BotFmMiniBar
                   needsYouCount={needsYouCount}
@@ -1413,7 +1404,6 @@ function RoomShellContent({
         explore: exploreWorkspace,
         returnToChat,
         ComposerTools,
-        Invitation,
         anotherMeRoomId,
         openCrewOrganizer,
         renderCrewProactiveCard:

@@ -1292,10 +1292,14 @@ describe("TrayModule availability", () => {
         ?.enabled,
     ).toBe(false);
 
-    // Renderer reports "simple" -> radio items appear and clicking "Expert Mode" sends IPC.
+    // Renderer reports "simple" -> radio items appear and clicking "Engineering Mode" sends IPC.
     tray.setInterfaceMode("simple");
-    const simpleRadio = flatMenu().find((item) => item.label === "Simple Mode");
-    const expertRadio = flatMenu().find((item) => item.label === "Expert Mode");
+    const simpleRadio = flatMenu().find(
+      (item) => item.label === "Everyday Mode",
+    );
+    const expertRadio = flatMenu().find(
+      (item) => item.label === "Engineering Mode",
+    );
     expect(simpleRadio?.type).toBe("radio");
     expect(simpleRadio?.checked).toBe(true);
     expect(expertRadio?.checked).toBe(false);
@@ -1303,7 +1307,7 @@ describe("TrayModule availability", () => {
     expertRadio?.click?.(undefined as never, undefined, undefined as never);
     expect(send).toHaveBeenCalledWith(IPC.interfaceModeSetEvent, "expert");
     expect(
-      flatMenu().find((item) => item.label === "Expert Mode")?.checked,
+      flatMenu().find((item) => item.label === "Engineering Mode")?.checked,
     ).toBe(true);
 
     // Switching servers clears stale mode so another account is never mutated blindly.
@@ -1644,10 +1648,10 @@ describe("TrayModule availability", () => {
       flatOff.find((item) => item.label === "Dynamic Island HUD")?.icon,
     ).toMatchObject({ symbol: "capsule.inset.filled" });
     expect(
-      flatOff.find((item) => item.label === "Simple Mode")?.icon,
+      flatOff.find((item) => item.label === "Everyday Mode")?.icon,
     ).toMatchObject({ symbol: "leaf" });
     expect(
-      flatOff.find((item) => item.label === "Expert Mode")?.icon,
+      flatOff.find((item) => item.label === "Engineering Mode")?.icon,
     ).toMatchObject({ symbol: "slider.horizontal.3" });
 
     // Enabling Air-Gapped Mode preserves the airplane icon alongside checked: true.

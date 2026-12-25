@@ -17,7 +17,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createAppQueryClient } from "@/app/query-client";
-import { RecentChats } from "@/features/rooms/interface-mode/mode-controls";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { RoomShell } from "@/features/rooms/room-shell";
 import { GlobalSearchDialog } from "@/features/search/global-search-dialog";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -575,31 +575,23 @@ describe("My Helpers QA interaction paths", () => {
     // Enable Simple mode for account acc-1 so the Simple mode `+` button renders
     window.localStorage.setItem("linger:interface:acc-1", "simple");
 
+    function CreateHelperTrigger() {
+      const mode = useInterfaceMode();
+      return (
+        <div data-testid="chat-body">
+          <button onClick={() => mode?.createHelper?.()} type="button">
+            New helper
+          </button>
+        </div>
+      );
+    }
+
     const router = createMemoryRouter(
       [
         {
           children: [
             {
-              element: (
-                <div data-testid="chat-body">
-                  <RecentChats
-                    activity={{
-                      failedRoomIds: [],
-                      failedRooms: [],
-                      failedRoomsByRoomId: new Map(),
-                      isHealthy: true,
-                      runningRoomIds: [],
-                      runningTasks: [],
-                      runningTasksByRoom: new Map(),
-                    }}
-                    onActions={() => undefined}
-                    onSearch={() => undefined}
-                    pending={0}
-                    rooms={roomsList}
-                    tenantId="t-1"
-                  />
-                </div>
-              ),
+              element: <CreateHelperTrigger />,
               path: "rooms/:roomId/chat",
             },
           ],

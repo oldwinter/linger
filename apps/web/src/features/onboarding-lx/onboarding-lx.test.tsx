@@ -750,16 +750,19 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
     );
 
     expect(screen.getByTestId("simple-settings-return-bar")).toHaveTextContent(
-      "Back to Simple Chat",
+      "Back to Everyday Mode",
     );
     expect(screen.getByTestId("simple-settings-essentials-nav")).toBeVisible();
-    // Expert-only sections like Experimental features stay collapsed by default.
+    const toggleButton = screen.getByTestId("simple-settings-toggle-expert");
+    expect(toggleButton).toHaveTextContent("Show all Engineering settings");
+    // Engineering-only sections like Experimental features stay collapsed by default.
     expect(
       screen.queryByRole("link", { name: "Experimental features" }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("simple-settings-toggle-expert"));
-    // Flat expert groups reveal Experimental features and Extensions immediately.
+    fireEvent.click(toggleButton);
+    expect(toggleButton).toHaveTextContent("Back to Everyday settings");
+    // Flat engineering groups reveal Experimental features and Extensions immediately.
     expect(
       screen.getByRole("link", { name: "Experimental features" }),
     ).toBeVisible();

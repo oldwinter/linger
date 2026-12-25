@@ -2244,13 +2244,18 @@ describe("RoomSurface command availability", () => {
         name: translate(roomListMessages.moreActions, { name: "Codex" }),
       });
       const simpleItems = within(simpleMenu).getAllByRole("menuitem");
-      // Simple mode (4 items) stays strictly below Expert mode (5 items).
+      // Everyday mode (4 items: Search, Copy link, Do Not Disturb, Open right workspace)
+      // restores right-panel workspace access while staying below Engineering mode (5 items).
       expect(simpleItems).toHaveLength(4);
       expect(
-        within(simpleMenu).getByRole("menuitem", { name: "Interface mode" }),
+        within(simpleMenu).getByRole("menuitem", {
+          name: translate(roomSurfaceMessages.openRightWorkspace),
+        }),
       ).toBeVisible();
       expect(
-        within(simpleMenu).getByRole("menuitem", { name: /^Settings/ }),
+        within(simpleMenu).getByRole("menuitem", {
+          name: translate(roomSurfaceMessages.doNotDisturbSettings),
+        }),
       ).toBeVisible();
     } finally {
       simpleView.unmount();

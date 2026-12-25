@@ -690,13 +690,10 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     );
 
     const menu = await openMenu();
-    const modeItem = within(menu).getByRole("menuitem", {
-      name: "Interface mode",
+    const switchItem = within(menu).getByRole("menuitem", {
+      name: "Switch to Everyday",
     });
-    fireEvent.keyDown(modeItem, { key: "ArrowRight" });
-    fireEvent.click(
-      await screen.findByRole("menuitemradio", { name: "Simple mode" }),
-    );
+    fireEvent.click(switchItem);
     expect(choose).toHaveBeenCalledWith("simple");
     expect(onNavigate).toHaveBeenCalledTimes(1);
 
@@ -818,12 +815,12 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     );
 
     const menu = await openMenu();
-    const modeSubmenu = within(menu).getByRole("menuitem", {
-      name: "Interface mode",
+    const switchToEngineering = within(menu).getByRole("menuitem", {
+      name: "Switch to Engineering",
     });
-    fireEvent.keyDown(modeSubmenu, { key: "ArrowRight" });
-    const gatewayOption = await screen.findByRole("menuitemradio", {
-      name: "Gateway mode",
+    expect(switchToEngineering).toBeVisible();
+    const gatewayOption = within(menu).getByRole("menuitem", {
+      name: "Gateway Mode",
     });
     fireEvent.click(gatewayOption);
     await waitFor(() => expect(enter).toHaveBeenCalledWith(undefined));

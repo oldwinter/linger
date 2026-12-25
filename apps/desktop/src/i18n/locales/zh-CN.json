@@ -1344,9 +1344,9 @@
     "gatewayModeTooltipStopped": "LingerX · 网关模式 · 已停止",
     "gettingStarted": "新手上手引导…",
     "hudIsland": "桌面灵动岛",
-    "interfaceModeExpert": "专家模式",
+    "interfaceModeExpert": "工程模式",
     "interfaceModeGateway": "网关模式",
-    "interfaceModeSimple": "极简模式",
+    "interfaceModeSimple": "日常模式",
     "interfaceModeUnavailable": "打开主窗口后可切换模式",
     "localModelCheckup": "本地模型体检",
     "localModelCheckupAdvisory": {

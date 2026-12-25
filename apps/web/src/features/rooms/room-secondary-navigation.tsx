@@ -249,6 +249,7 @@ import type { AgentComputerIdentity } from "./agent-computer-identity";
 import { LayoutLauncher } from "./living-ui/launcher";
 import { useAgentLayout } from "./living-ui/use-agent-layout";
 import { ArchivedRoomsSection } from "./archived-rooms-section";
+import { resolveLayoutPolicyFromContext } from "./interface-mode/layout-policy";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { groupDirectRoomsByPurpose } from "@/features/helpers/profile";
 import {
@@ -433,6 +434,7 @@ export function RoomSecondaryNavigation({
   const [createLocalAgentOpen, setCreateLocalAgentOpen] = useState(false);
   const [filterSortMenuOpen, setFilterSortMenuOpen] = useState(false);
   const interfaceMode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(interfaceMode);
   const [filterMode, setFilterModeState] = useState<RoomFilterMode>(() =>
     readRoomFilterMode(accountId),
   );
@@ -1483,7 +1485,9 @@ export function RoomSecondaryNavigation({
     () =>
       buildAnotherMeTreeModel({
         activeRoomId,
-        channelRooms,
+        channelRooms: layoutPolicy.showSecondarySidebarChannelTree
+          ? channelRooms
+          : [],
         channelStatusByProvider: channelRuntimeStatus.byProvider,
         failedRoomIds: failedRooms,
         filterMode,
@@ -1491,8 +1495,14 @@ export function RoomSecondaryNavigation({
         runningTasks: visibleAnotherMeRoom
           ? anotherMeRunningTasks
           : EMPTY_RUNNING_TASKS,
-        sideChats: visibleAnotherMeRoom ? anotherMeSideChats : EMPTY_SIDE_CHATS,
-        threads: visibleAnotherMeRoom ? anotherMeThreads : [],
+        sideChats:
+          layoutPolicy.showSecondarySidebarChannelTree && visibleAnotherMeRoom
+            ? anotherMeSideChats
+            : EMPTY_SIDE_CHATS,
+        threads:
+          layoutPolicy.showSecondarySidebarChannelTree && visibleAnotherMeRoom
+            ? anotherMeThreads
+            : [],
       }),
     [
       activeRoomId,
@@ -1503,6 +1513,7 @@ export function RoomSecondaryNavigation({
       channelRuntimeStatus.byProvider,
       failedRooms,
       filterMode,
+      layoutPolicy.showSecondarySidebarChannelTree,
       runningSubItemRoomIds,
       visibleAnotherMeRoom,
     ],
@@ -1756,8 +1767,15 @@ export function RoomSecondaryNavigation({
                     active={visibleAnotherMeRoom.id === activeRoomId}
                     activeRoomId={activeRoomId}
                     archivingSideChatId={archivingSideChatId}
-                    canCreateSideChat={canCreateAnotherMeSideChat}
-                    channelRooms={channelRooms}
+                    canCreateSideChat={
+                      layoutPolicy.showSecondarySidebarChannelTree &&
+                      canCreateAnotherMeSideChat
+                    }
+                    channelRooms={
+                      layoutPolicy.showSecondarySidebarChannelTree
+                        ? channelRooms
+                        : []
+                    }
                     channelStatusByProvider={channelRuntimeStatus.byProvider}
                     clockNow={workingClock.now}
                     computerIdentity={anotherMeComputer}
@@ -1800,15 +1818,24 @@ export function RoomSecondaryNavigation({
                     runningRoomIds={runningSubItemRoomIds}
                     runningTasks={anotherMeRunningTasks}
                     shadowLine={shadowLine}
-                    sideChats={anotherMeSideChats}
+                    sideChats={
+                      layoutPolicy.showSecondarySidebarChannelTree
+                        ? anotherMeSideChats
+                        : EMPTY_SIDE_CHATS
+                    }
                     tenantId={tenant.id}
-                    threads={anotherMeThreads}
+                    threads={
+                      layoutPolicy.showSecondarySidebarChannelTree
+                        ? anotherMeThreads
+                        : []
+                    }
                     treeModel={anotherMeTreeModel}
                     working={runningSubItemRoomIds.has(visibleAnotherMeRoom.id)}
                   />
                 );
               })()
-            ) : channelRooms.length > 0 &&
+            ) : layoutPolicy.showSecondarySidebarChannelTree &&
+              channelRooms.length > 0 &&
               anotherMeTreeModel.visibleSubItemsCount > 0 ? (
               <div data-testid="another-me-subitems">
                 <AnotherMeSubItemsTree
@@ -1839,17 +1866,28 @@ export function RoomSecondaryNavigation({
                 <>
                   <SidebarFilterSortMenu
                     counts={filterCounts}
+                    everyday={!layoutPolicy.showSecondarySidebarAdvancedFilters}
                     filterMode={filterMode}
                     helperGrouping={sidebarHelpers.helperGrouping}
                     hiddenSectionCount={visibilityResult.effectiveHiddenCount}
                     onChangeFilterMode={setFilterMode}
                     onChangeHelperGrouping={
-                      sidebarHelpers.handleHelperGroupingChange
+                      layoutPolicy.showSecondarySidebarAdvancedFilters
+                        ? sidebarHelpers.handleHelperGroupingChange
+                        : undefined
                     }
                     onChangeSortMode={handleSortModeChange}
-                    onChangeViewMode={setViewMode}
+                    onChangeViewMode={
+                      layoutPolicy.showSecondarySidebarAdvancedFilters
+                        ? setViewMode
+                        : undefined
+                    }
                     onOpenChange={setFilterSortMenuOpen}
-                    onOpenCustomizeSections={openCustomizeSections}
+                    onOpenCustomizeSections={
+                      layoutPolicy.showSecondarySidebarAdvancedFilters
+                        ? openCustomizeSections
+                        : undefined
+                    }
                     open={filterSortMenuOpen}
                     sortMode={organization.sortMode}
                     viewMode={streamPreferences.viewMode}
@@ -1869,6 +1907,7 @@ export function RoomSecondaryNavigation({
                     </Button>
                   ) : null}
                   <AgentCreateMenu
+                    everyday={!layoutPolicy.showSecondarySidebarCrewControls}
                     onTemporaryChat={() => {
                       onCloseMobile();
                       void navigate(
@@ -1884,10 +1923,13 @@ export function RoomSecondaryNavigation({
                       setCreateLocalAgentOpen(true);
                       onCloseMobile();
                     }}
-                    onCreateSection={() =>
-                      setSectionDialogIntent({ mode: "create" })
+                    onCreateSection={
+                      layoutPolicy.showSecondarySidebarCrewControls
+                        ? () => setSectionDialogIntent({ mode: "create" })
+                        : undefined
                     }
                     onOrganizeCrew={
+                      layoutPolicy.showSecondarySidebarCrewControls &&
                       interfaceMode?.openCrewOrganizer
                         ? () => {
                             interfaceMode.openCrewOrganizer?.({
@@ -3007,14 +3049,17 @@ export function RoomSecondaryNavigation({
                         </div>
                       );
                     })}
-                    <HiddenSectionsNoticeBar
-                      hiddenCount={visibilityResult.effectiveHiddenCount}
-                      onOpenCustomize={openCustomizeSections}
-                    />
+                    {layoutPolicy.showSecondarySidebarAdvancedFilters ? (
+                      <HiddenSectionsNoticeBar
+                        hiddenCount={visibilityResult.effectiveHiddenCount}
+                        onOpenCustomize={openCustomizeSections}
+                      />
+                    ) : null}
                   </>
                 );
               })()}
-              {streamPreferences.viewMode === "default" &&
+              {layoutPolicy.showSecondarySidebarCrewControls &&
+              streamPreferences.viewMode === "default" &&
               filterMode === "all" &&
               (shownChats.length > 0 ||
                 organization.customSections.length > 0) ? (
