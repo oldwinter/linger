@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -8,6 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { useEffect } from "react";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -105,11 +107,13 @@ function LocationProbe({
   }) => void;
 }) {
   const location = useLocation();
-  onLocation({
-    pathname: location.pathname,
-    search: location.search,
-    state: location.state,
-  });
+  useEffect(() => {
+    onLocation({
+      pathname: location.pathname,
+      search: location.search,
+      state: location.state,
+    });
+  }, [location.pathname, location.search, location.state, onLocation]);
   return null;
 }
 
@@ -625,5 +629,225 @@ describe("SideChatStrip F13 integration: zero N+1 fetches and lossless return-to
     );
     fireEvent.click(followUpBtn);
     expect(onOpenConversation).toHaveBeenCalledWith("room-b");
+  });
+
+  it("keeps active sibling side-chats enabled when viewing an archived side-chat and reacts to window offline/online events", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const sideChats: TeamHubSideChatSummary[] = [
+      makeSideChat({
+        archived_at: "2026-12-25T10:08:00Z",
+        id: "sc-archived-current",
+        latest_message: {
+          author: {
+            display_name: "Archived Bot",
+            id: "agent-arch",
+            kind: "agent",
+            tenant_id: "tenant-1",
+          },
+          created_at: "2026-12-25T10:05:00Z",
+          id: "msg-arch-1",
+          raw_message: "Archived summary.",
+          room_seq: 1,
+        },
+        title: "Archived Bot",
+      }),
+      makeSideChat({
+        id: "sc-active-sibling",
+        latest_message: {
+          author: {
+            display_name: "Active Sibling Bot",
+            id: "agent-sib",
+            kind: "agent",
+            tenant_id: "tenant-1",
+          },
+          created_at: "2026-12-25T10:07:00Z",
+          id: "msg-sib-2",
+          raw_message: "Active sibling summary ready for follow-up.",
+          room_seq: 2,
+        },
+        title: "Active Sibling Bot",
+      }),
+    ];
+
+    runtime.server.on("GET", "/v0/rooms/{roomId}/side-chats", () => ({
+      items: sideChats,
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/context-telemetry", () => ({
+      items: [],
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: { id: "acc-1" },
+      actors: [],
+    });
+
+    const onLineSpy = vi.spyOn(window.navigator, "onLine", "get");
+    onLineSpy.mockReturnValue(true);
+
+    // Viewing the archived side-chat (`side_chat_of_room_id` set AND `archived_at` set).
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-1/rooms/sc-archived-current/chat"]}
+          >
+            <SideChatStrip
+              canCreate
+              creating={false}
+              currentRoom={makeRoom({
+                archived_at: "2026-12-25T10:08:00Z",
+                id: "sc-archived-current",
+                side_chat_of_room_id: "room-main",
+              })}
+              directRoomId="room-main"
+              mainChatLabel="Main chat"
+              onCreateSideChat={vi.fn()}
+              runningRoomIds={[]}
+              tenantId="tenant-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByTestId("verification-rollup-toggle");
+    fireEvent.click(toggle);
+
+    const archivedBtn = screen.getByTestId(
+      "verification-rollup-followup-side-chat:sc-archived-current",
+    );
+    const activeSiblingBtn = screen.getByTestId(
+      "verification-rollup-followup-side-chat:sc-active-sibling",
+    );
+    expect(archivedBtn.hasAttribute("disabled")).toBe(true);
+    expect(activeSiblingBtn.hasAttribute("disabled")).toBe(false);
+
+    // Reactive offline transition disables active sibling cleanly.
+    onLineSpy.mockReturnValue(false);
+    act(() => {
+      window.dispatchEvent(new Event("offline"));
+    });
+    expect(
+      screen
+        .getByTestId("verification-rollup-followup-side-chat:sc-active-sibling")
+        .hasAttribute("disabled"),
+    ).toBe(true);
+    expect(
+      screen.getByTestId(
+        "verification-rollup-disabled-reason-side-chat:sc-active-sibling",
+      ).textContent,
+    ).toContain("Offline");
+
+    // Reactive online recovery re-enables active sibling while keeping archived disabled.
+    onLineSpy.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(
+      screen
+        .getByTestId("verification-rollup-followup-side-chat:sc-active-sibling")
+        .hasAttribute("disabled"),
+    ).toBe(false);
+    expect(
+      screen
+        .getByTestId(
+          "verification-rollup-followup-side-chat:sc-archived-current",
+        )
+        .hasAttribute("disabled"),
+    ).toBe(true);
+  });
+
+  it("closes HandoffBriefPanel and stages account-scoped follow-up via QueryClientContext on Router jump", async () => {
+    const onClose = vi.fn();
+    const onOpenConversation = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: { id: "acc-handoff-1" },
+      actors: [],
+    });
+
+    const workItems: TeamHubWorkItem[] = [
+      {
+        created_at: "2026-12-25T10:00:00Z",
+        description: "Contract check green.",
+        id: "wi-h1",
+        origin_message_id: "msg-h1",
+        origin_room_id: "room-h1",
+        resolution: "completed",
+        state: "resolved",
+        tenant_id: "tenant-1",
+        title: "Verify contract",
+        updated_at: "2026-12-25T10:05:00Z",
+      } as TeamHubWorkItem,
+      {
+        created_at: "2026-12-25T10:01:00Z",
+        description: "Schema check failed with drift.",
+        id: "wi-h2",
+        origin_message_id: "msg-h2",
+        origin_room_id: "room-h2",
+        resolution: "failed",
+        state: "resolved",
+        tenant_id: "tenant-1",
+        title: "Verify schema",
+        updated_at: "2026-12-25T10:06:00Z",
+      } as TeamHubWorkItem,
+    ];
+
+    let latestLocation = { pathname: "", search: "", state: null as unknown };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/t/tenant-1/rooms/room-main/chat"]}>
+          <LocationProbe
+            onLocation={(loc) => {
+              latestLocation = loc;
+            }}
+          />
+          <HandoffBriefPanel
+            failedRooms={[]}
+            inbox={EMPTY_INBOX}
+            onClose={onClose}
+            onOpenConversation={onOpenConversation}
+            runningTasks={[]}
+            tenantId="tenant-1"
+            workItems={workItems}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByTestId("verification-rollup-toggle");
+    fireEvent.click(toggle);
+    fireEvent.click(
+      screen.getByTestId("verification-rollup-followup-work-item:wi-h2"),
+    );
+
+    await waitFor(() => {
+      expect(latestLocation.pathname).toBe("/t/tenant-1/rooms/room-h2/chat");
+      expect(latestLocation.search).toBe("?message=msg-h2");
+      expect(readSourceJumpNonce(latestLocation.state)).toBeGreaterThan(0);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Follow-up staged under real accountId from QueryClientContext, never leaking to another account.
+    expect(
+      getPendingVerificationFollowUp({
+        accountId: "acc-handoff-1",
+        roomId: "room-h2",
+        tenantId: "tenant-1",
+      })?.message.id,
+    ).toBe("msg-h2");
+    expect(
+      getPendingVerificationFollowUp({
+        accountId: "acc-other",
+        roomId: "room-h2",
+        tenantId: "tenant-1",
+      }),
+    ).toBeNull();
   });
 });

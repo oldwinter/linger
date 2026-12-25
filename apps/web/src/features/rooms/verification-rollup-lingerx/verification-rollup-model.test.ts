@@ -7,7 +7,11 @@ import type {
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 
-import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
+import {
+  clearLocalQueuedPromptsStorage,
+  readRoomComposerDraft,
+  writeRoomComposerDraft,
+} from "../room-drafts";
 import { readSourceJumpNonce } from "../source-jump";
 import {
   buildReturnToSourceNavigation,
@@ -440,30 +444,218 @@ describe("adversarial O(n) sanitization, URL safety & UTF-16 surrogate safety", 
     expect(cleaned).not.toContain("mailto:?subject=leak");
   });
 
-  it("rejects unsafe external URLs and allows only credential-free http(s) URLs", () => {
-    expect(
-      sanitizeVerificationExternalUrl("javascript:alert(1)"),
-    ).toBeUndefined();
+  it("rejects unsafe and secret-bearing external URLs (returning null) while allowing clean http(s) URLs", () => {
+    expect(sanitizeVerificationExternalUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeVerificationExternalUrl("java\tscript:alert(1)")).toBeNull();
     expect(
       sanitizeVerificationExternalUrl(
         "data:text/html,<script>alert(1)</script>",
       ),
-    ).toBeUndefined();
-    expect(
-      sanitizeVerificationExternalUrl("vbscript:msgbox(1)"),
-    ).toBeUndefined();
-    expect(sanitizeVerificationExternalUrl("mailto:")).toBeUndefined();
-    expect(
-      sanitizeVerificationExternalUrl("mailto:?subject=empty"),
-    ).toBeUndefined();
+    ).toBeNull();
+    expect(sanitizeVerificationExternalUrl("vbscript:msgbox(1)")).toBeNull();
+    expect(sanitizeVerificationExternalUrl("mailto:")).toBeNull();
+    expect(sanitizeVerificationExternalUrl("mailto:?subject=empty")).toBeNull();
     expect(
       sanitizeVerificationExternalUrl("https://user:pass@example.com/secret"),
-    ).toBeUndefined();
+    ).toBeNull();
     expect(
       sanitizeVerificationExternalUrl(
-        "https://github.com/oldwinter/linger/pull/2237",
+        "https://opaque_pat_987654321@github.com/org/repo",
       ),
-    ).toBe("https://github.com/oldwinter/linger/pull/2237");
+    ).toBeNull();
+    // Secret-bearing query / fragment parameters must return null (no clickable <a href>).
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report?api_key=abc123456",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report?token=tok_xyz987",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report?auth=secret_auth_val",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report?key=secret_key_val",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report?sig=deadbeef1234",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report#access_token=tok_frag_123",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report?ref=ghp_1234567890abcdefghij",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report#glpat-1234567890abcdef",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report?id=sk-live1234567890",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report?id=AKIAIOSFODNN7EXAMPLE",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://api.example.com/report#eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig12345678",
+      ),
+    ).toBeNull();
+    // Clean http(s) URLs remain allowed.
+    expect(
+      sanitizeVerificationExternalUrl(
+        "https://github.com/oldwinter/linger/pull/2237?tab=checks#summary",
+      ),
+    ).toBe("https://github.com/oldwinter/linger/pull/2237?tab=checks#summary");
+  });
+
+  it("blocks all 14 credential redaction bypass vectors while preserving benign text and ssh://git@github.com", () => {
+    const vectors: readonly {
+      readonly input: string;
+      readonly forbidden: readonly string[];
+    }[] = [
+      // 1. Authorization: Token
+      {
+        forbidden: ["tok_auth_header_999"],
+        input: "Authorization: Token tok_auth_header_999",
+      },
+      // 2. Authorization: ApiKey
+      {
+        forbidden: ["ak_auth_header_888"],
+        input: "Authorization: ApiKey ak_auth_header_888",
+      },
+      // 3. Authorization: OAuth
+      {
+        forbidden: ["oauth_tok_777", "oauth_sig_666"],
+        input:
+          'Authorization: OAuth oauth_consumer_key="ck_1", oauth_token="oauth_tok_777", oauth_signature="oauth_sig_666"',
+      },
+      // 4. Authorization: Digest with response="..."
+      {
+        forbidden: ["Mufasa", "6629fae49393a05397450978507c4ef1"],
+        input:
+          'Authorization: Digest username="Mufasa", realm="testrealm@host.com", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", response="6629fae49393a05397450978507c4ef1"',
+      },
+      // 5. Standalone Basic <base64>
+      {
+        forbidden: ["dXNlcjpwYXNz"],
+        input: "Sent Basic dXNlcjpwYXNz to staging endpoint",
+      },
+      // 6. Unclosed multi-line PEM private key (no -----END marker)
+      {
+        forbidden: [
+          "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+          "vX9k2l3m4n5o6p7q8r9s0t1u2v3w4x5y6z7A8B9C0D1E2F3G4H5I",
+          "shortTail==",
+        ],
+        input: [
+          "Key dump:",
+          "-----BEGIN PRIVATE KEY-----",
+          "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+          "vX9k2l3m4n5o6p7q8r9s0t1u2v3w4x5y6z7A8B9C0D1E2F3G4H5I",
+          "shortTail==",
+          "",
+          "Post-key note kept",
+        ].join("\n"),
+      },
+      // 7. AWS_SECRET_ACCESS_KEY env var
+      {
+        forbidden: ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
+        input: "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      },
+      // 8. camelCase accessToken= & refreshToken= & sessionToken=
+      {
+        forbidden: ["at_camel_111", "rt_camel_222", "st_camel_333"],
+        input:
+          'accessToken="at_camel_111" refreshToken=rt_camel_222 sessionToken:st_camel_333',
+      },
+      // 9. camelCase clientSecret= & dbPassword= & apiKey= & privateKey= (including JSON format)
+      {
+        forbidden: [
+          "cs_camel_444",
+          "db_pw_555",
+          "ak_camel_666",
+          "pk_camel_777",
+        ],
+        input:
+          '{"clientSecret": "cs_camel_444", "dbPassword": "db_pw_555"} apiKey=ak_camel_666 privateKey:pk_camel_777',
+      },
+      // 10. Colon-less PAT URL
+      {
+        forbidden: ["opaque_pat_987654321"],
+        input: "Cloned https://opaque_pat_987654321@github.com/org/repo ok",
+      },
+      // 11. Query secrets (?auth=, ?key=, ?token=, ?api_key=)
+      {
+        forbidden: ["q_auth_111", "q_key_222", "q_tok_333", "q_api_444"],
+        input:
+          "Checked https://api.example.com/v1?auth=q_auth_111&key=q_key_222&token=q_tok_333&api_key=q_api_444&page=2",
+      },
+      // 12. Fragment secret (#access_token=)
+      {
+        forbidden: ["frag_tok_555"],
+        input:
+          "Redirected to https://app.example.com/cb#access_token=frag_tok_555&state=ok",
+      },
+      // 13. Control/tab-obfuscated URI scheme (java\tscript:)
+      {
+        forbidden: ["alert(1)", "script:"],
+        input: "Payload java\tscript:alert(1) blocked",
+      },
+      // 14. CR/LF-obfuscated URI scheme (da\r\nta:)
+      {
+        forbidden: ["text/html", "alert(2)"],
+        input: "Payload da\r\nta:text/html,<script>alert(2)</script> blocked",
+      },
+    ];
+
+    for (const { forbidden, input } of vectors) {
+      const scrubbed = redactGluedSecretsLinear(input);
+      const sanitized = sanitizeVerificationText(input, { maxCodePoints: 400 });
+      for (const secret of forbidden) {
+        expect(scrubbed).not.toContain(secret);
+        expect(sanitized).not.toContain(secret);
+      }
+    }
+
+    // Confirm post-key note after unclosed PEM blank line survives.
+    const pemWithNote = [
+      "-----BEGIN PRIVATE KEY-----",
+      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+      "",
+      "Post-key note kept",
+    ].join("\n");
+    expect(sanitizeVerificationText(pemWithNote)).toContain(
+      "Post-key note kept",
+    );
+
+    // Benign whitelist: normal prose, Basic check, ssh://git@github.com, clean HTTPS URLs remain intact.
+    const benign =
+      "Basic verification passed for ssh://git@github.com/oldwinter/linger and https://github.com/oldwinter/linger/pull/2240?tab=checks";
+    const benignOut = sanitizeVerificationText(benign, { maxCodePoints: 300 });
+    expect(benignOut).toContain("Basic verification passed");
+    expect(benignOut).toContain("ssh://git@github.com/oldwinter/linger");
+    expect(benignOut).toContain(
+      "https://github.com/oldwinter/linger/pull/2240?tab=checks",
+    );
   });
 
   it("preserves UTF-16 surrogate pairs on truncation and strips lone surrogates", () => {
@@ -574,5 +766,80 @@ describe("return-to-source navigation and lossless draft follow-up staging", () 
     );
     expect(consumed?.message.id).toBe("msg-ev-1");
     expect(getPendingVerificationFollowUp(targetScope)).toBeNull();
+  });
+
+  it("sanitizes secrets before persisting to localStorage, forbids cross-account/empty-account matching, and wipes on logout", () => {
+    const accountAScope = {
+      accountId: "acc-a",
+      roomId: "sc-target",
+      tenantId: "tenant-1",
+    };
+    const accountBScope = {
+      accountId: "acc-b",
+      roomId: "sc-target",
+      tenantId: "tenant-1",
+    };
+
+    // Empty accountId must NEVER stage or match across accounts.
+    const emptyStaged = stageVerificationFollowUp({
+      accountId: "",
+      helperName: "Perf Bot",
+      jumpNonce: 1,
+      message: makeMessage({
+        id: "msg-empty-acc",
+        raw_message: "Should not stage",
+        room_id: "sc-target",
+      }),
+      roomId: "sc-target",
+      tenantId: "tenant-1",
+    });
+    expect(emptyStaged).toBeNull();
+    expect(getPendingVerificationFollowUp(accountAScope)).toBeNull();
+
+    // Pre-persistence sanitization: raw secrets must never reach localStorage.
+    writeRoomComposerDraft(accountAScope, {
+      body: "Account A existing draft",
+      documentContexts: [],
+      documentReferences: [],
+      mentions: [],
+      skillReferences: [],
+    });
+
+    const stagedA = stageVerificationFollowUp({
+      accountId: "acc-a",
+      helperName: "Sec Bot",
+      jumpNonce: 2,
+      message: makeMessage({
+        id: "msg-secret-1",
+        raw_message:
+          "Checked Authorization: Token leak_tok_999 and dbPassword=super_secret_pw ok",
+        room_id: "sc-target",
+      }),
+      roomId: "sc-target",
+      tenantId: "tenant-1",
+    });
+    expect(stagedA).not.toBeNull();
+
+    // Verify localStorage does NOT contain raw secrets.
+    const rawStorageDump = Object.keys(window.localStorage)
+      .map((k) => window.localStorage.getItem(k) ?? "")
+      .join("\n");
+    expect(rawStorageDump).not.toContain("leak_tok_999");
+    expect(rawStorageDump).not.toContain("super_secret_pw");
+    expect(rawStorageDump).toContain("Account A existing draft");
+
+    // Account B cannot see or consume Account A's staged follow-up.
+    expect(getPendingVerificationFollowUp(accountBScope)).toBeNull();
+    expect(
+      consumePendingVerificationFollowUp(accountBScope, stagedA!.id),
+    ).toBeNull();
+    expect(getPendingVerificationFollowUp(accountAScope)?.id).toBe(stagedA!.id);
+
+    // Logout (`clearLocalQueuedPromptsStorage` -> `subscribeQueueAuth`) wipes BOTH in-memory and persisted follow-up context.
+    clearLocalQueuedPromptsStorage();
+    expect(getPendingVerificationFollowUp(accountAScope)).toBeNull();
+    const draftAfterLogout = readRoomComposerDraft(accountAScope);
+    expect(draftAfterLogout.contextMessages).toBeUndefined();
+    expect(draftAfterLogout.body).toBe("Account A existing draft");
   });
 });

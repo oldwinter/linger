@@ -14,10 +14,17 @@ import { roomChatPath } from "../room-routes";
 import { flattenCachedMessagesChronological } from "../side-chat/clarity-lingerx/side-chat-recap-preview-model";
 import {
   resolveSideChatDisplayTitle,
-  sanitizeSideChatText,
   SIDE_CHAT_FORKED_CARD_TITLE,
   truncateCodePoints,
 } from "../side-chat/clarity-lingerx/side-chat-title-model";
+import {
+  containsSecretPrefixOrJwt,
+  isSensitiveKeyIdentifier,
+  redactGluedSecretsLinear,
+  sanitizeVerificationText,
+  SENSITIVE_URL_PARAM_NAMES,
+} from "./verification-rollup-sanitizer";
+export { redactGluedSecretsLinear, sanitizeVerificationText };
 import type {
   TenantFailedRoomRun,
   TenantRunningTask,
@@ -84,511 +91,93 @@ export interface VerificationRollupProjection {
 }
 
 export const MIN_VERIFICATION_ROLLUP_ITEMS = 2;
-const MAX_LINEAR_SCAN_CHARS = 65_536;
 const MAX_SCOPE_CODE_POINTS = 120;
 const MAX_CONCLUSION_CODE_POINTS = 220;
 const MAX_HELPER_NAME_CODE_POINTS = 48;
 const MAX_EVIDENCE_EXCERPT_CODE_POINTS = 160;
-const DEFAULT_REDACTED_PLACEHOLDER = "[redacted]";
 
-const GLUED_SECRET_PREFIXES: readonly {
-  readonly prefix: string;
-  readonly minTailLength: number;
-}[] = [
-  { minTailLength: 4, prefix: "github_pat_" },
-  { minTailLength: 4, prefix: "pk_live_" },
-  { minTailLength: 4, prefix: "pk_test_" },
-  { minTailLength: 4, prefix: "rk_live_" },
-  { minTailLength: 4, prefix: "rk_test_" },
-  { minTailLength: 4, prefix: "glpat-" },
-  { minTailLength: 4, prefix: "whsec_" },
-  { minTailLength: 4, prefix: "xoxb-" },
-  { minTailLength: 4, prefix: "xoxp-" },
-  { minTailLength: 4, prefix: "xoxa-" },
-  { minTailLength: 4, prefix: "xoxr-" },
-  { minTailLength: 4, prefix: "xoxs-" },
-  { minTailLength: 4, prefix: "ghp_" },
-  { minTailLength: 4, prefix: "gho_" },
-  { minTailLength: 4, prefix: "ghu_" },
-  { minTailLength: 4, prefix: "ghs_" },
-  { minTailLength: 4, prefix: "ghr_" },
-  { minTailLength: 4, prefix: "npm_" },
-  { minTailLength: 4, prefix: "sk-" },
-  { minTailLength: 12, prefix: "AIza" },
-  { minTailLength: 12, prefix: "AKIA" },
-  { minTailLength: 12, prefix: "ASIA" },
-];
-
-const GLUED_SENSITIVE_KEYS: readonly string[] = [
-  "x-auth-token",
-  "client_secret",
-  "refresh_token",
-  "authorization",
-  "access_token",
-  "private_key",
-  "oauth_token",
-  "x-api-key",
-  "set-cookie",
-  "credential",
-  "password",
-  "api_key",
-  "apikey",
-  "passwd",
-  "secret",
-  "cookie",
-  "token",
-];
-
-const UNSAFE_URI_SCHEMES: readonly string[] = [
-  "javascript:",
-  "vbscript:",
-  "data:",
-  "file:",
-];
-
-const CREDENTIAL_URL_SCHEMES: readonly string[] = [
-  "https://",
-  "http://",
-  "ftp://",
-  "ssh://",
-  "postgres://",
-  "postgresql://",
-  "mysql://",
-  "redis://",
-  "mongodb://",
-  "amqp://",
-];
-
-function isAsciiLetter(code: number): boolean {
-  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
 }
 
-function isAsciiDigit(code: number): boolean {
-  return code >= 0x30 && code <= 0x39;
-}
-
-function isAsciiAlphaNum(code: number): boolean {
-  return isAsciiLetter(code) || isAsciiDigit(code);
-}
-
-function isWhitespaceCode(code: number): boolean {
-  return (
-    code === 0x20 ||
-    code === 0x09 ||
-    code === 0x0a ||
-    code === 0x0d ||
-    code === 0x00a0 ||
-    code === 0x3000
-  );
-}
-
-function isSecretValueChar(code: number): boolean {
-  return (
-    isAsciiAlphaNum(code) ||
-    code === 0x2d || // -
-    code === 0x5f || // _
-    code === 0x2e || // .
-    code === 0x2b || // +
-    code === 0x2f || // /
-    code === 0x3d || // =
-    code === 0x7e // ~
-  );
-}
-
-function isUriStopChar(code: number): boolean {
-  return (
-    isWhitespaceCode(code) ||
-    code === 0x29 || // )
-    code === 0x5d || // ]
-    code === 0x7d || // }
-    code === 0x22 || // "
-    code === 0x27 || // '
-    code === 0x60 || // `
-    code === 0x3c || // <
-    code === 0x3e // >
-  );
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-function isControlOrBidi(code: number): boolean {
-  return (
-    (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
-    (code >= 0x7f && code <= 0x9f) ||
-    code === 0x061c ||
-    code === 0x200b ||
-    code === 0x200c ||
-    code === 0x200e ||
-    code === 0x200f ||
-    code === 0x2060 ||
-    code === 0xfeff ||
-    (code >= 0x202a && code <= 0x202e) ||
-    (code >= 0x2066 && code <= 0x2069)
-  );
-}
-
-/**
- * Strips lone UTF-16 surrogates and control/bidi characters in a single linear
- * pass while preserving every valid non-BMP surrogate pair intact.
- */
-function cleanUtf16Linear(raw: string, maxChars: number): string {
-  const limit = Math.min(raw.length, maxChars);
-  let out = "";
-  for (let i = 0; i < limit; ) {
-    const code = raw.charCodeAt(i);
-    if (isHighSurrogate(code)) {
-      if (i + 1 < limit && isLowSurrogate(raw.charCodeAt(i + 1))) {
-        out += raw.slice(i, i + 2);
-        i += 2;
-      } else {
-        i += 1;
+function hasSecretInUrlParams(rawSegment: string): boolean {
+  if (!rawSegment) return false;
+  const trimmed =
+    rawSegment.startsWith("?") || rawSegment.startsWith("#")
+      ? rawSegment.slice(1)
+      : rawSegment;
+  if (!trimmed) return false;
+  for (const pair of trimmed.split(/[&;]/u)) {
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    if (eq === -1) {
+      if (containsSecretPrefixOrJwt(pair)) return true;
+      try {
+        if (containsSecretPrefixOrJwt(decodeURIComponent(pair))) return true;
+      } catch {
+        // Ignore malformed percent encoding; raw check already ran.
       }
       continue;
     }
-    if (isLowSurrogate(code) || isControlOrBidi(code)) {
-      i += 1;
-      continue;
-    }
-    out += raw[i]!;
-    i += 1;
-  }
-  return out;
-}
-
-function trimTrailingSentencePunct(
-  text: string,
-  start: number,
-  end: number,
-): number {
-  let cursor = end;
-  while (cursor > start) {
-    const c = text.charCodeAt(cursor - 1);
-    if (c === 0x2e || c === 0x2c || c === 0x3b || c === 0x3a) {
-      cursor -= 1;
-    } else {
-      break;
-    }
-  }
-  return cursor;
-}
-
-function matchesAtCaseInsensitive(
-  lower: string,
-  index: number,
-  needle: string,
-): boolean {
-  if (index + needle.length > lower.length) return false;
-  return lower.startsWith(needle, index);
-}
-
-function matchesAtExact(text: string, index: number, needle: string): boolean {
-  if (index + needle.length > text.length) return false;
-  return text.startsWith(needle, index);
-}
-
-/**
- * Single-pass O(n) zero-ReDoS scrubber for glued secrets, tokens, JWTs, PEM
- * blocks, embedded URL credentials, and illegal URI schemes (`javascript:`,
- * `data:`, `vbscript:`, `file:`, empty `mailto:`).
- */
-export function redactGluedSecretsLinear(
-  raw: string,
-  placeholder = DEFAULT_REDACTED_PLACEHOLDER,
-): string {
-  if (!raw) return "";
-  const text = cleanUtf16Linear(raw, MAX_LINEAR_SCAN_CHARS);
-  if (!text) return "";
-  const lower = text.toLowerCase();
-  const len = text.length;
-  const parts: string[] = [];
-  let lastEmit = 0;
-
-  const emitRedaction = (from: number, to: number) => {
-    if (from > lastEmit) {
-      parts.push(text.slice(lastEmit, from));
-    }
-    if (parts[parts.length - 1] !== placeholder) {
-      parts.push(placeholder);
-    }
-    lastEmit = to;
-  };
-
-  let i = 0;
-  while (i < len) {
-    const prevCode = i > 0 ? text.charCodeAt(i - 1) : 0;
-    const atAlphaNumBoundary = i === 0 || !isAsciiAlphaNum(prevCode);
-
-    // 1. PEM private/public key blocks (even when single-line or glued).
+    const rawName = pair.slice(0, eq);
+    const rawVal = pair.slice(eq + 1);
+    const lowerName = rawName.toLowerCase();
     if (
-      text.charCodeAt(i) === 0x2d &&
-      matchesAtCaseInsensitive(lower, i, "-----begin")
+      SENSITIVE_URL_PARAM_NAMES.has(lowerName) ||
+      isSensitiveKeyIdentifier(rawName) ||
+      containsSecretPrefixOrJwt(rawVal)
     ) {
-      const endMarker = lower.indexOf("-----end", i + 10);
-      let stop: number;
-      if (endMarker !== -1) {
-        const closingDashes = text.indexOf("-----", endMarker + 8);
-        stop = closingDashes !== -1 ? closingDashes + 5 : len;
-      } else {
-        const nl = text.indexOf("\n", i);
-        stop = nl !== -1 ? nl : len;
-      }
-      emitRedaction(i, stop);
-      i = stop;
-      continue;
+      return true;
     }
-
-    // 2. Illegal URI schemes (`javascript:`, `data:`, `vbscript:`, `file:`) and empty `mailto:`.
-    if (atAlphaNumBoundary) {
-      let matchedUnsafe = false;
-      for (const scheme of UNSAFE_URI_SCHEMES) {
-        if (matchesAtCaseInsensitive(lower, i, scheme)) {
-          let end = i + scheme.length;
-          while (end < len && !isUriStopChar(text.charCodeAt(end))) {
-            end += 1;
-          }
-          emitRedaction(i, end);
-          i = end;
-          matchedUnsafe = true;
-          break;
-        }
+    try {
+      const decodedName = decodeURIComponent(rawName);
+      const decodedVal = decodeURIComponent(rawVal);
+      if (
+        SENSITIVE_URL_PARAM_NAMES.has(decodedName.toLowerCase()) ||
+        isSensitiveKeyIdentifier(decodedName) ||
+        containsSecretPrefixOrJwt(decodedVal)
+      ) {
+        return true;
       }
-      if (matchedUnsafe) continue;
-
-      if (matchesAtCaseInsensitive(lower, i, "mailto:")) {
-        let end = i + 7;
-        while (end < len && !isUriStopChar(text.charCodeAt(end))) {
-          end += 1;
-        }
-        const address = text.slice(i + 7, end);
-        const queryIdx = address.indexOf("?");
-        const target = (
-          queryIdx >= 0 ? address.slice(0, queryIdx) : address
-        ).trim();
-        const atIdx = target.indexOf("@");
-        const validMailto =
-          atIdx > 0 &&
-          atIdx < target.length - 2 &&
-          target.indexOf(".", atIdx + 1) > atIdx + 1;
-        if (!validMailto) {
-          emitRedaction(i, end);
-          i = end;
-          continue;
-        }
-      }
+    } catch {
+      // Ignore malformed percent encoding; raw check already ran.
     }
-
-    // 3. Embedded credentials in URL authority (`scheme://user:pass@host`).
-    if (atAlphaNumBoundary) {
-      let matchedCredUrl = false;
-      for (const scheme of CREDENTIAL_URL_SCHEMES) {
-        if (!matchesAtCaseInsensitive(lower, i, scheme)) continue;
-        const authStart = i + scheme.length;
-        let urlEnd = authStart;
-        let authEnd = -1;
-        while (urlEnd < len && !isUriStopChar(text.charCodeAt(urlEnd))) {
-          const c = text.charCodeAt(urlEnd);
-          if (authEnd === -1 && (c === 0x2f || c === 0x3f || c === 0x23)) {
-            authEnd = urlEnd;
-          }
-          urlEnd += 1;
-        }
-        if (authEnd === -1) authEnd = urlEnd;
-        const atIdx = text.lastIndexOf("@", authEnd - 1);
-        if (atIdx > authStart) {
-          const colonIdx = text.indexOf(":", authStart);
-          if (colonIdx > authStart && colonIdx < atIdx) {
-            emitRedaction(i, urlEnd);
-            i = urlEnd;
-            matchedCredUrl = true;
-          }
-        }
-        break;
-      }
-      if (matchedCredUrl) continue;
-    }
-
-    // 4. Glued JWT (`eyJ... . ... . ...`).
-    if (atAlphaNumBoundary && matchesAtExact(text, i, "eyJ")) {
-      let end = i + 3;
-      let dots = 0;
-      while (end < len && isSecretValueChar(text.charCodeAt(end))) {
-        if (text.charCodeAt(end) === 0x2e) dots += 1;
-        end += 1;
-      }
-      const trimmedEnd = trimTrailingSentencePunct(text, i, end);
-      if (dots >= 2 && trimmedEnd - i >= 16) {
-        emitRedaction(i, trimmedEnd);
-        i = trimmedEnd;
-        continue;
-      }
-    }
-
-    // 5. Glued secret prefixes (`sk-...`, `ghp_...`, `xoxb-...`, `AIza...`, `AKIA...`, etc.).
-    if (atAlphaNumBoundary) {
-      let matchedPrefix = false;
-      for (const spec of GLUED_SECRET_PREFIXES) {
-        if (!matchesAtExact(text, i, spec.prefix)) continue;
-        let end = i + spec.prefix.length;
-        while (end < len && isSecretValueChar(text.charCodeAt(end))) {
-          end += 1;
-        }
-        const trimmedEnd = trimTrailingSentencePunct(text, i, end);
-        if (trimmedEnd - (i + spec.prefix.length) >= spec.minTailLength) {
-          emitRedaction(i, trimmedEnd);
-          i = trimmedEnd;
-          matchedPrefix = true;
-          break;
-        }
-      }
-      if (matchedPrefix) continue;
-    }
-
-    // 6. Glued `Bearer <token>` or sensitive `key=value` / `key:value` assignments.
-    if (atAlphaNumBoundary) {
-      if (matchesAtCaseInsensitive(lower, i, "bearer")) {
-        let sep = i + 6;
-        while (sep < len && text.charCodeAt(sep) === 0x20) sep += 1;
-        if (
-          sep < len &&
-          (text.charCodeAt(sep) === 0x3a || text.charCodeAt(sep) === 0x3d)
-        ) {
-          sep += 1;
-          while (sep < len && text.charCodeAt(sep) === 0x20) sep += 1;
-        }
-        if (
-          sep > i + 6 &&
-          sep < len &&
-          isSecretValueChar(text.charCodeAt(sep))
-        ) {
-          let end = sep;
-          while (end < len && isSecretValueChar(text.charCodeAt(end))) {
-            end += 1;
-          }
-          const trimmedEnd = trimTrailingSentencePunct(text, sep, end);
-          if (trimmedEnd > sep) {
-            emitRedaction(i, trimmedEnd);
-            i = trimmedEnd;
-            continue;
-          }
-        }
-      }
-
-      let matchedKey = false;
-      for (const key of GLUED_SENSITIVE_KEYS) {
-        if (!matchesAtCaseInsensitive(lower, i, key)) continue;
-        let cursor = i + key.length;
-        while (cursor < len && text.charCodeAt(cursor) === 0x20) cursor += 1;
-        if (cursor >= len) continue;
-        const sepCode = text.charCodeAt(cursor);
-        if (sepCode !== 0x3d && sepCode !== 0x3a && sepCode !== 0xff1a) {
-          continue;
-        }
-        cursor += 1;
-        while (cursor < len && text.charCodeAt(cursor) === 0x20) cursor += 1;
-        // Skip optional quote wrapper.
-        const quote =
-          cursor < len &&
-          (text.charCodeAt(cursor) === 0x22 || text.charCodeAt(cursor) === 0x27)
-            ? text.charCodeAt(cursor)
-            : 0;
-        if (quote) cursor += 1;
-        // Skip optional nested auth scheme (e.g. `Authorization: Bearer xyz`).
-        if (matchesAtCaseInsensitive(lower, cursor, "bearer ")) {
-          cursor += 7;
-          while (cursor < len && text.charCodeAt(cursor) === 0x20) cursor += 1;
-        } else if (matchesAtCaseInsensitive(lower, cursor, "basic ")) {
-          cursor += 6;
-          while (cursor < len && text.charCodeAt(cursor) === 0x20) cursor += 1;
-        }
-        const valueStart = cursor;
-        while (cursor < len) {
-          const c = text.charCodeAt(cursor);
-          if (quote) {
-            if (c === quote) {
-              cursor += 1;
-              break;
-            }
-            if (c === 0x0a || c === 0x0d) break;
-            cursor += 1;
-          } else {
-            if (isUriStopChar(c) || c === 0x2c || c === 0x3b) break;
-            cursor += 1;
-          }
-        }
-        if (cursor > valueStart) {
-          emitRedaction(i, cursor);
-          i = cursor;
-          matchedKey = true;
-          break;
-        }
-      }
-      if (matchedKey) continue;
-    }
-
-    i += 1;
   }
-
-  if (lastEmit === 0) return text;
-  if (lastEmit < len) parts.push(text.slice(lastEmit));
-  return parts.join("");
-}
-
-/**
- * Sanitizes text for the Verification Rollup card in single-pass O(n) time:
- * - Redacts glued secrets, API keys, JWTs, PEM blocks, and illegal URI schemes
- * - Reuses `sanitizeSideChatText` read-only for Markdown & mention cleanup
- * - Truncates safely on Unicode scalar boundaries (never splits surrogate pairs)
- */
-export function sanitizeVerificationText(
-  raw: unknown,
-  options: {
-    readonly maxCodePoints?: number;
-    readonly firstLineOnly?: boolean;
-    readonly redactedPlaceholder?: string;
-  } = {},
-): string {
-  if (typeof raw !== "string" || !raw) return "";
-  const placeholder =
-    options.redactedPlaceholder ?? DEFAULT_REDACTED_PLACEHOLDER;
-  const preScrubbed = redactGluedSecretsLinear(raw, placeholder);
-  const cleaned = sanitizeSideChatText(preScrubbed, {
-    collapseUrls: false,
-    firstLineOnly: options.firstLineOnly ?? false,
-    maxScanChars: MAX_LINEAR_SCAN_CHARS,
-    redactedPlaceholder: placeholder,
-    stripLeadingMentions: true,
-  });
-  const collapsed = cleaned.replaceAll("\n", " ").trim();
-  if (!collapsed) return "";
-  return truncateCodePoints(
-    collapsed,
-    options.maxCodePoints ?? MAX_CONCLUSION_CODE_POINTS,
-  );
+  return false;
 }
 
 /**
  * Validates external evidence URLs using `safeExternalHttpUrl` (read-only) and
- * rejects any embedded credentials (`user:pass@host`) or illegal schemes.
+ * rejects any control-char obfuscation, userinfo credentials (`user:pass@host`
+ * or colon-less `pat@host`), sensitive query/fragment parameters (`api_key`,
+ * `token`, `access_token`, `auth`, `key`, `secret`, `password`, `sig`,
+ * `signature`, etc.), or common secret prefixes (`ghp_`, `glpat-`, `sk-`,
+ * `eyJ`, `AKIA`, etc.). Returns `null` when rejected so no clickable link renders.
  */
 export function sanitizeVerificationExternalUrl(
   raw: string | undefined,
-): string | undefined {
-  if (typeof raw !== "string" || !raw) return undefined;
+): string | null {
+  if (typeof raw !== "string" || !raw) return null;
+  if (hasControlChar(raw)) return null;
   const trimmed = raw.trim();
   const safe = safeExternalHttpUrl(trimmed);
-  if (!safe) return undefined;
+  if (!safe) return null;
   try {
     const parsed = new URL(safe);
-    if (parsed.username || parsed.password) return undefined;
+    if (parsed.username || parsed.password) return null;
+    if (
+      hasSecretInUrlParams(parsed.search) ||
+      hasSecretInUrlParams(parsed.hash)
+    ) {
+      return null;
+    }
     return safe;
   } catch {
-    return undefined;
+    return null;
   }
 }
 

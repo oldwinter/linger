@@ -1,5 +1,9 @@
-import { type InfiniteData, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import {
+  type InfiniteData,
+  QueryClientContext,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useCallback, useContext, useMemo, useSyncExternalStore } from "react";
 import { useInRouterContext, useNavigate } from "react-router";
 
 import type {
@@ -30,8 +34,26 @@ import {
   type VerificationCheckItem,
 } from "./verification-rollup-model";
 
-function isNavigatorOffline(): boolean {
+function subscribeOnlineStatus(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener("online", listener);
+  window.addEventListener("offline", listener);
+  return () => {
+    window.removeEventListener("online", listener);
+    window.removeEventListener("offline", listener);
+  };
+}
+
+function getNavigatorOfflineSnapshot(): boolean {
   return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+
+function useNavigatorOffline(): boolean {
+  return useSyncExternalStore(
+    subscribeOnlineStatus,
+    getNavigatorOfflineSnapshot,
+    () => false,
+  );
 }
 
 function RouterAwareVerificationRollupCard({
@@ -124,13 +146,19 @@ export function SideChatVerificationRollup({
 }: SideChatVerificationRollupProps) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const isOffline = useNavigatorOffline();
 
   const accountId =
     queryClient.getQueryData<CachedIdentitySnapshot>(teamHubIdentityQueryKey)
       ?.account?.id ?? "";
 
+  // Only treat the parent room as archived when viewing the parent room itself;
+  // individual child side-chats already carry their own `sideChat.archived_at`,
+  // so viewing an archived side-chat never disables active sibling side-chats.
+  const parentRoomArchived =
+    !currentRoom.side_chat_of_room_id && Boolean(currentRoom.archived_at);
   const canComposeParent =
-    !currentRoom.archived_at &&
+    !parentRoomArchived &&
     currentRoom.direct_peer_active !== false &&
     currentRoom.participation !== "left" &&
     !currentRoom.channel;
@@ -155,8 +183,8 @@ export function SideChatVerificationRollup({
         cachedMessagesByRoomId,
         canCompose: canComposeParent,
         defaultSideChatTitle,
-        isOffline: isNavigatorOffline(),
-        roomArchived: Boolean(currentRoom.archived_at),
+        isOffline,
+        roomArchived: parentRoomArchived,
         roomId: directRoomId,
         runningRoomIds,
         scopeMode: "room",
@@ -167,9 +195,10 @@ export function SideChatVerificationRollup({
       accountId,
       cachedMessagesByRoomId,
       canComposeParent,
-      currentRoom.archived_at,
       defaultSideChatTitle,
       directRoomId,
+      isOffline,
+      parentRoomArchived,
       runningRoomIds,
       sideChats,
       tenantId,
@@ -210,6 +239,7 @@ export function SideChatVerificationRollup({
 export interface HandoffVerificationRollupProps {
   readonly accountId?: string;
   readonly failedRooms: readonly TenantFailedRoomRun[];
+  readonly onClosePanel?: () => void;
   readonly onOpenConversation?: (roomId: string) => void;
   readonly pendingDecisionWorkItemIds?: ReadonlySet<string>;
   readonly runningTasks: readonly TenantRunningTask[];
@@ -220,24 +250,33 @@ export interface HandoffVerificationRollupProps {
 /**
  * Lazy-mounted verification rollup card for `HandoffBriefPanel`.
  * Purely projects existing Activity Center props with zero network calls and
- * works safely both inside and outside React Router contexts.
+ * works safely both inside and outside React Router / QueryClient contexts.
  */
 export function HandoffVerificationRollup({
-  accountId = "",
+  accountId,
   failedRooms,
+  onClosePanel,
   onOpenConversation,
   pendingDecisionWorkItemIds,
   runningTasks,
   tenantId,
   workItems,
 }: HandoffVerificationRollupProps) {
+  const queryClient = useContext(QueryClientContext);
+  const isOffline = useNavigatorOffline();
+  const resolvedAccountId =
+    accountId?.trim() ||
+    queryClient?.getQueryData<CachedIdentitySnapshot>(teamHubIdentityQueryKey)
+      ?.account?.id ||
+    "";
+
   const projection = useMemo(
     () =>
       buildVerificationRollupProjection({
-        accountId,
+        accountId: resolvedAccountId,
         canCompose: Boolean(onOpenConversation),
         failedRooms,
-        isOffline: isNavigatorOffline(),
+        isOffline,
         pendingDecisionWorkItemIds,
         roomId: `handoff:${tenantId}`,
         runningTasks,
@@ -246,10 +285,11 @@ export function HandoffVerificationRollup({
         workItems,
       }),
     [
-      accountId,
       failedRooms,
+      isOffline,
       onOpenConversation,
       pendingDecisionWorkItemIds,
+      resolvedAccountId,
       runningTasks,
       tenantId,
       workItems,
@@ -267,9 +307,9 @@ export function HandoffVerificationRollup({
         roomId: item.evidenceAnchor.roomId,
         tenantId,
       });
-      if (item.evidenceAnchor.message) {
+      if (item.evidenceAnchor.message && resolvedAccountId) {
         stageVerificationFollowUp({
-          accountId,
+          accountId: resolvedAccountId,
           helperName: item.helperName,
           jumpNonce: nav.state.sourceJumpNonce,
           message: item.evidenceAnchor.message,
@@ -279,11 +319,12 @@ export function HandoffVerificationRollup({
       }
       if (routerNavigate && item.evidenceAnchor.messageId) {
         routerNavigate(nav);
+        onClosePanel?.();
         return;
       }
       onOpenConversation?.(item.evidenceAnchor.roomId);
     },
-    [accountId, onOpenConversation, tenantId],
+    [onClosePanel, onOpenConversation, resolvedAccountId, tenantId],
   );
 
   return (
@@ -313,6 +354,7 @@ export function TopologyVerificationRollup({
   workItems,
 }: TopologyVerificationRollupProps) {
   const queryClient = useQueryClient();
+  const isOffline = useNavigatorOffline();
   const accountId =
     queryClient.getQueryData<CachedIdentitySnapshot>(teamHubIdentityQueryKey)
       ?.account?.id ?? "";
@@ -342,7 +384,7 @@ export function TopologyVerificationRollup({
         backgroundTasks,
         cachedMessagesByRoomId,
         canCompose: true,
-        isOffline: isNavigatorOffline(),
+        isOffline,
         roomId,
         scopeMode: "room",
         tenantId,
@@ -352,6 +394,7 @@ export function TopologyVerificationRollup({
       accountId,
       backgroundTasks,
       cachedMessagesByRoomId,
+      isOffline,
       roomId,
       tenantId,
       workItems,

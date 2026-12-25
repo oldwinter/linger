@@ -1,12 +1,17 @@
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
 import { messageLink } from "../message-link";
-import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
+import {
+  readRoomComposerDraft,
+  subscribeQueueAuth,
+  writeRoomComposerDraft,
+} from "../room-drafts";
 import { roomChatPath } from "../room-routes";
 import {
   createSourceJumpState,
   type SourceJumpNavigationState,
 } from "../source-jump";
+import { sanitizeVerificationText } from "./verification-rollup-sanitizer";
 
 export interface VerificationFollowUpScope {
   readonly accountId: string;
@@ -31,9 +36,22 @@ export interface ReturnToSourceNavigation {
 type Listener = () => void;
 
 const MAX_FOLLOW_UP_EXCERPT_CODE_POINTS = 600;
+const MAX_FOLLOW_UP_AUTHOR_CODE_POINTS = 64;
 const pendingByScopeKey = new Map<string, PendingVerificationFollowUp>();
+const stagedPersistedByScopeKey = new Map<
+  string,
+  {
+    readonly scope: VerificationFollowUpScope;
+    readonly messageIds: Set<string>;
+  }
+>();
 const listenersByScopeKey = new Map<string, Set<Listener>>();
 
+/**
+ * Strict 3-tuple scope normalization: requires non-empty `accountId`,
+ * `tenantId`, and `roomId` so empty-account fallback matching can NEVER leak
+ * pending follow-ups across accounts.
+ */
 function normalizeScope(
   input: VerificationFollowUpScope | null | undefined,
 ): VerificationFollowUpScope | null {
@@ -41,7 +59,7 @@ function normalizeScope(
   const accountId = input.accountId.trim();
   const tenantId = input.tenantId.trim();
   const roomId = input.roomId.trim();
-  if (!tenantId || !roomId) return null;
+  if (!accountId || !tenantId || !roomId) return null;
   return { accountId, roomId, tenantId };
 }
 
@@ -51,33 +69,24 @@ export function verificationFollowUpScopeKey(
   return JSON.stringify([scope.accountId, scope.tenantId, scope.roomId]);
 }
 
-function truncateFollowUpExcerpt(text: string): string {
-  let out = "";
-  let count = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (cp >= 0xd800 && cp <= 0xdfff) continue;
-    if (count >= MAX_FOLLOW_UP_EXCERPT_CODE_POINTS) {
-      return `${out.trimEnd()}\u2026`;
-    }
-    out += ch;
-    count += 1;
-  }
-  return out;
-}
-
 function normalizeFollowUpMessage(
   message: TeamHubMessage,
   tenantId: string,
   roomId: string,
 ): TeamHubMessage {
-  const safeBody = truncateFollowUpExcerpt(
+  const safeBody = sanitizeVerificationText(
     typeof message.raw_message === "string" ? message.raw_message : "",
+    { maxCodePoints: MAX_FOLLOW_UP_EXCERPT_CODE_POINTS },
   );
+  const safeAuthorName =
+    sanitizeVerificationText(message.author.display_name, {
+      firstLineOnly: true,
+      maxCodePoints: MAX_FOLLOW_UP_AUTHOR_CODE_POINTS,
+    }) || (message.author.kind === "agent" ? "Agent" : "User");
   return {
     attachments: [],
     author: {
-      display_name: message.author.display_name,
+      display_name: safeAuthorName,
       id: message.author.id,
       kind: message.author.kind,
       tenant_id: tenantId,
@@ -126,9 +135,10 @@ export function buildReturnToSourceNavigation(input: {
 }
 
 /**
- * Stages a removable follow-up context chip in `RoomComposerDraft.contextMessages`
- * for the target room WITHOUT ever overwriting or clearing existing unsent draft
- * text, and WITHOUT triggering any send action.
+ * Stages a sanitized, removable follow-up context chip in
+ * `RoomComposerDraft.contextMessages` for the exact `(accountId, tenantId, roomId)`
+ * scope WITHOUT ever overwriting or clearing existing unsent draft text, and
+ * WITHOUT triggering any send action.
  */
 export function stageVerificationFollowUp(input: {
   readonly accountId: string;
@@ -150,31 +160,43 @@ export function stageVerificationFollowUp(input: {
     scope.tenantId,
     scope.roomId,
   );
+  const safeHelperName =
+    sanitizeVerificationText(input.helperName, {
+      firstLineOnly: true,
+      maxCodePoints: MAX_FOLLOW_UP_AUTHOR_CODE_POINTS,
+    }) || normalizedMessage.author.display_name;
 
-  // Persist into the target room's RoomComposerDraft.contextMessages when an
-  // accountId is known, strictly preserving body, mentions, documents, and
-  // other draft fields untouched.
-  if (scope.accountId) {
-    const existingDraft = readRoomComposerDraft(scope);
-    const existingContext = existingDraft.contextMessages ?? [];
-    const deduped = existingContext.filter(
-      (item) => item.id !== normalizedMessage.id,
-    );
-    writeRoomComposerDraft(scope, {
-      ...existingDraft,
-      contextMessages: [...deduped, normalizedMessage],
+  // Persist sanitized message into target room's RoomComposerDraft.contextMessages,
+  // strictly preserving body, mentions, documents, and other draft fields untouched.
+  const existingDraft = readRoomComposerDraft(scope);
+  const existingContext = existingDraft.contextMessages ?? [];
+  const deduped = existingContext.filter(
+    (item) => item.id !== normalizedMessage.id,
+  );
+  writeRoomComposerDraft(scope, {
+    ...existingDraft,
+    contextMessages: [...deduped, normalizedMessage],
+  });
+
+  const key = verificationFollowUpScopeKey(scope);
+  const tracked = stagedPersistedByScopeKey.get(key);
+  if (tracked) {
+    tracked.messageIds.add(normalizedMessage.id);
+  } else {
+    stagedPersistedByScopeKey.set(key, {
+      messageIds: new Set([normalizedMessage.id]),
+      scope,
     });
   }
 
   const entry: PendingVerificationFollowUp = {
     createdAt: Date.now(),
-    helperName: input.helperName,
+    helperName: safeHelperName,
     id: `${normalizedMessage.id}:${input.jumpNonce}`,
     jumpNonce: input.jumpNonce,
     message: normalizedMessage,
     scope,
   };
-  const key = verificationFollowUpScopeKey(scope);
   pendingByScopeKey.set(key, entry);
   notifyScope(key);
   return entry;
@@ -185,19 +207,7 @@ export function getPendingVerificationFollowUp(
 ): PendingVerificationFollowUp | null {
   const scope = normalizeScope(scopeInput);
   if (!scope) return null;
-  const exact = pendingByScopeKey.get(verificationFollowUpScopeKey(scope));
-  if (exact) return exact;
-  // When staged from a surface without cached accountId (e.g. Handoff Brief),
-  // match the tenant+room fallback entry and clear it on consume.
-  if (scope.accountId) {
-    const fallbackKey = verificationFollowUpScopeKey({
-      accountId: "",
-      roomId: scope.roomId,
-      tenantId: scope.tenantId,
-    });
-    return pendingByScopeKey.get(fallbackKey) ?? null;
-  }
-  return null;
+  return pendingByScopeKey.get(verificationFollowUpScopeKey(scope)) ?? null;
 }
 
 export function consumePendingVerificationFollowUp(
@@ -213,20 +223,6 @@ export function consumePendingVerificationFollowUp(
     notifyScope(exactKey);
     return exact;
   }
-  if (scope.accountId) {
-    const fallbackKey = verificationFollowUpScopeKey({
-      accountId: "",
-      roomId: scope.roomId,
-      tenantId: scope.tenantId,
-    });
-    const fallback = pendingByScopeKey.get(fallbackKey);
-    if (fallback && fallback.id === entryId) {
-      pendingByScopeKey.delete(fallbackKey);
-      notifyScope(exactKey);
-      notifyScope(fallbackKey);
-      return fallback;
-    }
-  }
   return null;
 }
 
@@ -236,39 +232,48 @@ export function subscribePendingVerificationFollowUp(
 ): () => void {
   const scope = normalizeScope(scopeInput);
   if (!scope) return () => {};
-  const keys = [verificationFollowUpScopeKey(scope)];
-  if (scope.accountId) {
-    keys.push(
-      verificationFollowUpScopeKey({
-        accountId: "",
-        roomId: scope.roomId,
-        tenantId: scope.tenantId,
-      }),
-    );
+  const key = verificationFollowUpScopeKey(scope);
+  let set = listenersByScopeKey.get(key);
+  if (!set) {
+    set = new Set();
+    listenersByScopeKey.set(key, set);
   }
-  for (const key of keys) {
-    let set = listenersByScopeKey.get(key);
-    if (!set) {
-      set = new Set();
-      listenersByScopeKey.set(key, set);
-    }
-    set.add(listener);
-  }
+  set.add(listener);
   return () => {
-    for (const key of keys) {
-      const set = listenersByScopeKey.get(key);
-      set?.delete(listener);
-      if (set && set.size === 0) {
-        listenersByScopeKey.delete(key);
-      }
+    set?.delete(listener);
+    if (set && set.size === 0) {
+      listenersByScopeKey.delete(key);
     }
   };
 }
 
+/**
+ * Clears BOTH in-memory pending follow-ups and any staged follow-up context
+ * messages persisted in `RoomComposerDraft`. Subscribed to `subscribeQueueAuth`
+ * so logout automatically wipes all staged follow-up state without modifying
+ * `local-authenticated-state.ts`.
+ */
 export function clearVerificationFollowUpState(): void {
+  for (const { messageIds, scope } of stagedPersistedByScopeKey.values()) {
+    const existing = readRoomComposerDraft(scope);
+    if (!existing.contextMessages?.length) continue;
+    const remaining = existing.contextMessages.filter(
+      (item) => !messageIds.has(item.id),
+    );
+    if (remaining.length !== existing.contextMessages.length) {
+      writeRoomComposerDraft(scope, {
+        ...existing,
+        contextMessages: remaining,
+      });
+    }
+  }
+  stagedPersistedByScopeKey.clear();
+
   const keys = [...listenersByScopeKey.keys()];
   pendingByScopeKey.clear();
   for (const key of keys) {
     notifyScope(key);
   }
 }
+
+subscribeQueueAuth(clearVerificationFollowUpState);

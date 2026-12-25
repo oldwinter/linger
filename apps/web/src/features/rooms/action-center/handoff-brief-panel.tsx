@@ -440,6 +440,7 @@ function HandoffBriefPanelBody({
             <Suspense fallback={null}>
               <LazyHandoffVerificationRollup
                 failedRooms={failedRooms}
+                onClosePanel={onClose}
                 onOpenConversation={onOpenConversation}
                 pendingDecisionWorkItemIds={pendingDecisionWorkItemIds}
                 runningTasks={runningTasks}
