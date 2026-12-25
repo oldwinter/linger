@@ -44,7 +44,7 @@ public struct LibraryShowcaseView: View {
                     .tag(LibraryShowcaseTab.avatars)
                 Text(TownL10n.string("connect_theme_label", language: language))
                     .tag(LibraryShowcaseTab.designSystem)
-                Text("SVG (58)")
+                Text("SVG (\(TownIconName.allCases.count))")
                     .tag(LibraryShowcaseTab.icons)
             }
             .pickerStyle(.segmented)
