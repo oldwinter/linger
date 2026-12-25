@@ -1,3 +1,4 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { queryOptions } from "@tanstack/react-query";
 
 import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
@@ -6,120 +7,37 @@ import {
   TeamHubTransportError,
 } from "@/features/teamhub/teamhub-error";
 
-export type CliToolAuthState =
-  | "logged_in"
-  | "logged_out"
-  | "not_applicable"
-  | "airgap_skipped"
-  | "unknown";
+type Schemas = components["schemas"];
 
-export type CliToolSandboxReachability =
-  | "ready_for_agents"
-  | "host_only_keychain"
-  | "host_only_sandbox_denied"
-  | "not_installed"
-  | "unknown";
+export type CliToolEntry = Schemas["CliToolEntry"];
+export type CliToolAuthState = CliToolEntry["auth_state"];
+export type CliToolSandboxReachability = CliToolEntry["sandbox_reachability"];
+export type CliToolCategory = CliToolEntry["category"];
+export type CliToolInstaller = Schemas["CliToolInstaller"];
+export type CliToolInstallerPreference = NonNullable<
+  Schemas["CliToolJobRequest"]["installer"]
+>;
+export type CliToolJobAction = Schemas["CliToolAction"];
+export type CliToolJobStatus = Schemas["CliToolJob"]["status"];
+export type CliToolInstallBlockedReason = NonNullable<
+  CliToolEntry["install_blocked_reason"]
+>;
+export type CliToolManagedId = Schemas["CliToolJobRequest"]["tool_id"];
 
-export type CliToolCategory = "code" | "knowledge" | "cloud" | "infra";
-
-export type CliToolInstaller = "brew" | "npm";
-
-export type CliToolInstallerPreference = "auto" | CliToolInstaller;
-
-export type CliToolJobAction = "install" | "upgrade" | "uninstall";
-
-export type CliToolJobStatus = "running" | "succeeded" | "failed" | "cancelled";
-
-export type CliToolInstallBlockedReason =
-  | "airgap"
-  | "missing_installer"
-  | "unsupported_os";
-
-export interface CliToolPrerequisiteInfo {
-  readonly installed: boolean;
-  readonly version?: string;
-  readonly path?: string;
-  readonly global_bin?: string;
-}
-
-export interface CliToolsPrerequisites {
-  readonly brew?: CliToolPrerequisiteInfo;
-  readonly npm?: CliToolPrerequisiteInfo;
-  readonly all_cli?: CliToolPrerequisiteInfo;
-}
-
-export interface CliToolEntry {
-  readonly id: string;
-  readonly display_name: string;
-  readonly category: CliToolCategory;
-  readonly featured: boolean;
-  readonly binary: string;
-  readonly installed: boolean;
-  readonly version?: string;
-  readonly binary_path?: string;
-  readonly auth_state: CliToolAuthState;
-  readonly sandbox_reachability: CliToolSandboxReachability;
-  readonly current_context?: Readonly<Record<string, string>>;
-  readonly context_source?: "native" | "all_cli";
-  readonly supported_installers: readonly CliToolInstaller[];
-  readonly preferred_installer?: CliToolInstaller;
-  readonly can_install: boolean;
-  readonly install_blocked_reason?: CliToolInstallBlockedReason;
-  readonly login_command?: string;
-  readonly sandbox_login_command?: string;
-  readonly active_job_id?: string;
-}
-
-export interface CliToolsStatusResponse {
-  readonly computer_id?: string;
-  readonly online?: boolean;
-  readonly unsupported?: boolean;
-  readonly airgap_enabled: boolean;
-  readonly platform?: string;
-  readonly updated_at?: string;
-  readonly all_cli_enhanced?: boolean;
-  readonly prerequisites: CliToolsPrerequisites;
-  readonly tools: readonly CliToolEntry[];
-  readonly companion?: CliToolEntry;
-}
-
-export interface CliToolStartJobRequest {
-  readonly tool_id: string;
-  readonly action: CliToolJobAction;
-  readonly installer?: CliToolInstallerPreference;
-}
-
-export interface CliToolStartJobResponse {
-  readonly job_id: string;
-  readonly tool_id: string;
-  readonly action: CliToolJobAction;
-  readonly command_preview: string;
-  readonly status: CliToolJobStatus;
-}
-
-export interface CliToolJobResponse {
-  readonly job_id: string;
-  readonly tool_id?: string;
-  readonly action?: CliToolJobAction;
-  readonly status: CliToolJobStatus;
-  readonly exit_code?: number | null;
-  readonly started_at?: string;
-  readonly finished_at?: string | null;
-  readonly command_preview: string;
-  readonly log_lines: readonly string[];
-  readonly next_cursor: number;
-  readonly error_code?: string;
-  readonly error_message?: string;
-}
+export type CliToolsStatusResponse = Schemas["CliToolsStatus"];
+export type CliToolsPrerequisites = CliToolsStatusResponse["prerequisites"];
+export type CliToolStartJobRequest = Schemas["CliToolJobRequest"];
+export type CliToolStartJobResponse = Schemas["CliToolJobStarted"];
+export type CliToolJobResponse = Schemas["CliToolJob"];
 
 export const CLI_TOOLS_STATUS_PATH =
-  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools";
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools" as const;
 export const CLI_TOOLS_JOBS_PATH =
-  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs";
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs" as const;
 export const CLI_TOOLS_JOB_DETAIL_PATH =
-  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}";
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}" as const;
 export const CLI_TOOLS_JOB_CANCEL_PATH =
-  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel";
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel" as const;
 
 export const CLI_TOOL_JOB_POLL_INTERVAL_MS = 1_500;
 
@@ -150,7 +68,7 @@ export const CURATED_CLI_TOOL_IDS = [
   "aws",
   "docker",
   "kubectl",
-] as const;
+] as const satisfies readonly CliToolManagedId[];
 
 export const CURATED_CLI_TOOL_COUNT = CURATED_CLI_TOOL_IDS.length;
 
@@ -164,7 +82,16 @@ export const FEATURED_CLI_TOOL_IDS = new Set<string>([
   "vercel",
 ]);
 
-export const COMPANION_ALL_CLI_ID = "all-cli";
+export const COMPANION_ALL_CLI_ID: CliToolManagedId = "all-cli";
+
+const MANAGED_CLI_TOOL_ID_SET = new Set<string>([
+  ...CURATED_CLI_TOOL_IDS,
+  COMPANION_ALL_CLI_ID,
+]);
+
+export function isManagedCliToolId(value: string): value is CliToolManagedId {
+  return MANAGED_CLI_TOOL_ID_SET.has(value);
+}
 
 /** Nine AI coding harnesses strictly excluded from Shared CLI Tools. */
 export const EXCLUDED_AI_HARNESS_IDS = new Set<string>([
@@ -182,33 +109,6 @@ export const EXCLUDED_AI_HARNESS_IDS = new Set<string>([
 export const HOMEBREW_INSTALL_COMMAND =
   '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"';
 export const NODEJS_DOWNLOAD_URL = "https://nodejs.org";
-
-interface CliToolsTransportApi {
-  GET(
-    url: string,
-    init: {
-      readonly params: {
-        readonly path: Readonly<Record<string, string>>;
-        readonly query?: Readonly<Record<string, string | number | boolean>>;
-      };
-      readonly signal?: AbortSignal;
-    },
-  ): Promise<{ readonly data?: unknown }>;
-  POST(
-    url: string,
-    init: {
-      readonly params: {
-        readonly path: Readonly<Record<string, string>>;
-      };
-      readonly body?: unknown;
-      readonly signal?: AbortSignal;
-    },
-  ): Promise<{ readonly data?: unknown }>;
-}
-
-function cliToolsTransport(api: TeamHubApi): CliToolsTransportApi {
-  return api as unknown as CliToolsTransportApi;
-}
 
 // Module-level monotonic counter so switching computers or reconnecting always
 // produces a unique generation that discards stale responses, job polls, and modals.
@@ -245,13 +145,13 @@ export function fetchLocalCliToolsStatus(
   },
 ): Promise<CliToolsStatusResponse> {
   return teamHubData(
-    cliToolsTransport(api).GET(CLI_TOOLS_STATUS_PATH, {
+    api.GET(CLI_TOOLS_STATUS_PATH, {
       params: {
         path: { computerId, tenantId },
         ...(options?.refresh ? { query: { refresh: true } } : {}),
       },
       signal: options?.signal,
-    }) as Promise<{ readonly data?: CliToolsStatusResponse }>,
+    }),
   );
 }
 
@@ -278,10 +178,10 @@ export function startLocalCliToolJob(
   body: CliToolStartJobRequest,
 ): Promise<CliToolStartJobResponse> {
   return teamHubData(
-    cliToolsTransport(api).POST(CLI_TOOLS_JOBS_PATH, {
+    api.POST(CLI_TOOLS_JOBS_PATH, {
       body,
       params: { path: { computerId, tenantId } },
-    }) as Promise<{ readonly data?: CliToolStartJobResponse }>,
+    }),
   );
 }
 
@@ -296,7 +196,7 @@ export function fetchLocalCliToolJob(
   },
 ): Promise<CliToolJobResponse> {
   return teamHubData(
-    cliToolsTransport(api).GET(CLI_TOOLS_JOB_DETAIL_PATH, {
+    api.GET(CLI_TOOLS_JOB_DETAIL_PATH, {
       params: {
         path: { computerId, jobId, tenantId },
         ...(options?.cursor !== undefined
@@ -304,7 +204,7 @@ export function fetchLocalCliToolJob(
           : {}),
       },
       signal: options?.signal,
-    }) as Promise<{ readonly data?: CliToolJobResponse }>,
+    }),
   );
 }
 
@@ -315,9 +215,9 @@ export function cancelLocalCliToolJob(
   jobId: string,
 ): Promise<CliToolJobResponse> {
   return teamHubData(
-    cliToolsTransport(api).POST(CLI_TOOLS_JOB_CANCEL_PATH, {
+    api.POST(CLI_TOOLS_JOB_CANCEL_PATH, {
       params: { path: { computerId, jobId, tenantId } },
-    }) as Promise<{ readonly data?: CliToolJobResponse }>,
+    }),
   );
 }
 
@@ -445,10 +345,9 @@ export function isToolNeedsAttention(tool: CliToolEntry): boolean {
 }
 
 /**
- * Splits a raw snapshot into the curated 18-tool list (strictly excluding all
- * 9 AI coding harnesses and companion `all-cli`) plus the optional companion
- * `all-cli` entry regardless of whether the backend placed `all-cli` in
- * `snapshot.companion` or inside `snapshot.tools`.
+ * Splits a raw `CliToolsStatus` payload into the curated 18-tool list (strictly
+ * excluding all 9 AI coding harnesses and companion `all-cli`) plus the
+ * companion `all-cli` entry and enhanced flag from `prerequisites.all_cli`.
  */
 export function partitionCliToolsSnapshot(
   snapshot: CliToolsStatusResponse | undefined,
@@ -466,22 +365,21 @@ export function partitionCliToolsSnapshot(
   }
   const rawTools = Array.isArray(snapshot.tools) ? snapshot.tools : [];
   const curatedTools: CliToolEntry[] = [];
-  let companionFromTools: CliToolEntry | undefined;
+  let companionTool: CliToolEntry | undefined;
 
   for (const entry of rawTools) {
     if (!entry || typeof entry.id !== "string") continue;
     const normalizedId = entry.id.trim().toLowerCase();
     if (EXCLUDED_AI_HARNESS_IDS.has(normalizedId)) continue;
     if (normalizedId === COMPANION_ALL_CLI_ID) {
-      companionFromTools = entry;
+      companionTool = entry;
       continue;
     }
     curatedTools.push(entry);
   }
 
-  const companionTool = snapshot.companion ?? companionFromTools;
   const allCliEnhanced = Boolean(
-    snapshot.all_cli_enhanced ||
+    snapshot.prerequisites?.all_cli?.active ||
     snapshot.prerequisites?.all_cli?.installed ||
     companionTool?.installed,
   );

@@ -18,7 +18,6 @@ import {
 } from "@/features/rooms/interface-mode/workspace-context";
 import { label as networkActivityLabel } from "@/features/system-monitor/network-activity-shared";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubApiPath } from "@/features/teamhub/teamhub-api";
 import cliToolsZhCn from "@/i18n/locales/lingerx/cli-tools-lingerx.zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
@@ -48,10 +47,6 @@ afterEach(() => {
   }
   vi.restoreAllMocks();
 });
-
-function asPath(path: string): TeamHubApiPath {
-  return path as unknown as TeamHubApiPath;
-}
 
 function makeCurated18Tools(
   overridesById: Record<string, Partial<CliToolEntry>> = {},
@@ -356,11 +351,9 @@ function makeStatusSnapshot(
   overrides: Partial<CliToolsStatusResponse> = {},
 ): CliToolsStatusResponse {
   return {
-    computer_id: "computer-jenny-mac",
-    online: true,
+    checked_at: "2026-12-25T10:00:00Z",
+    os: "darwin",
     airgap_enabled: false,
-    platform: "darwin",
-    all_cli_enhanced: true,
     prerequisites: {
       brew: {
         installed: true,
@@ -376,6 +369,8 @@ function makeStatusSnapshot(
         installed: true,
         version: "0.4.2",
         path: "/opt/homebrew/bin/all-cli",
+        schema_version: "0.1",
+        active: true,
       },
     },
     tools: [...makeCurated18Tools(), makeAllCliCompanion()],
@@ -470,7 +465,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
         },
       ],
     });
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () => snapshot);
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => snapshot);
 
     renderCliToolsPanel({ runtime, simple: false });
 
@@ -533,9 +528,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
   it("defaults to Featured filter in Everyday mode and hides Containers & DevOps, installer selector, and companion row", async () => {
     const runtime = createTestTeamHubRuntime();
     installDefaultHerdrOffline(runtime);
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
-      makeStatusSnapshot(),
-    );
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => makeStatusSnapshot());
 
     renderCliToolsPanel({ runtime, simple: true });
 
@@ -575,7 +568,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
         },
       }),
     });
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () => snapshot);
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => snapshot);
 
     renderCliToolsPanel({ runtime, simple: false });
 
@@ -607,10 +600,10 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     const runtime = createTestTeamHubRuntime();
     installDefaultHerdrOffline(runtime);
     const snapshot = makeStatusSnapshot({
-      all_cli_enhanced: false,
       prerequisites: {
         brew: { installed: false },
         npm: { installed: false },
+        all_cli: { installed: false, active: false },
       },
       tools: makeCurated18Tools({
         linear: {
@@ -619,7 +612,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
         },
       }),
     });
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () => snapshot);
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => snapshot);
 
     renderCliToolsPanel({ runtime, simple: false });
 
@@ -645,7 +638,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     installDefaultHerdrOffline(runtime);
 
     let linearInstalled = false;
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
       makeStatusSnapshot({
         tools: makeCurated18Tools(
           linearInstalled
@@ -663,19 +656,21 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     );
 
     const startedBodies: unknown[] = [];
-    runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), ({ body }) => {
+    runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, ({ body }) => {
       startedBodies.push(body);
       return {
         job_id: "job-linear-1",
         tool_id: "linear",
         action: "install",
+        installer: "brew",
         command_preview: "brew install schpet/tap/linear",
         status: "running",
+        started_at: "2026-12-25T10:00:00Z",
       };
     });
 
     const seenCursors: string[] = [];
-    runtime.server.on("GET", asPath(CLI_TOOLS_JOB_DETAIL_PATH), ({ query }) => {
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, ({ query }) => {
       const cursor = query.get("cursor") ?? "0";
       seenCursors.push(cursor);
       if (cursor === "0") {
@@ -763,10 +758,8 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
   it("cancels a running job cleanly and stops polling on unmount", async () => {
     const runtime = createTestTeamHubRuntime();
     installDefaultHerdrOffline(runtime);
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
-      makeStatusSnapshot(),
-    );
-    runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), () => ({
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => makeStatusSnapshot());
+    runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
       job_id: "job-cancel-1",
       tool_id: "linear",
       action: "install",
@@ -774,7 +767,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
       status: "running",
     }));
     let pollCalls = 0;
-    runtime.server.on("GET", asPath(CLI_TOOLS_JOB_DETAIL_PATH), () => {
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, () => {
       pollCalls += 1;
       return {
         job_id: "job-cancel-1",
@@ -785,7 +778,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
       };
     });
     let cancelCalls = 0;
-    runtime.server.on("POST", asPath(CLI_TOOLS_JOB_CANCEL_PATH), () => {
+    runtime.server.on("POST", CLI_TOOLS_JOB_CANCEL_PATH, () => {
       cancelCalls += 1;
       return {
         job_id: "job-cancel-1",
@@ -824,11 +817,9 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
   it("requires two-step confirmation before uninstalling a tool", async () => {
     const runtime = createTestTeamHubRuntime();
     installDefaultHerdrOffline(runtime);
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
-      makeStatusSnapshot(),
-    );
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => makeStatusSnapshot());
     const jobRequests: unknown[] = [];
-    runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), ({ body }) => {
+    runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, ({ body }) => {
       jobRequests.push(body);
       return {
         job_id: "job-uninstall-rg",
@@ -838,7 +829,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
         status: "running",
       };
     });
-    runtime.server.on("GET", asPath(CLI_TOOLS_JOB_DETAIL_PATH), () => ({
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, () => ({
       job_id: "job-uninstall-rg",
       status: "succeeded",
       command_preview: "brew uninstall ripgrep",
@@ -884,16 +875,16 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
       resolveMac = resolve;
     });
 
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), ({ params }) => {
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, ({ params }) => {
       if (params.computerId === "computer-jenny-mac") {
         return macPromise;
       }
       return makeStatusSnapshot({
-        computer_id: "computer-linux-box",
-        all_cli_enhanced: false,
+        os: "linux",
         prerequisites: {
           brew: { installed: false },
           npm: { installed: true, version: "10.9.0" },
+          all_cli: { installed: false, active: false },
         },
         tools: makeCurated18Tools({
           gh: {
@@ -937,7 +928,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     // 1. Track B locked 409 CLI_TOOLS_UNSUPPORTED_DAEMON
     const runtime409 = createTestTeamHubRuntime();
     installDefaultHerdrOffline(runtime409);
-    runtime409.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+    runtime409.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
       teamHubErrorResponse(
         409,
         "CLI_TOOLS_UNSUPPORTED_DAEMON",
@@ -959,7 +950,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     cleanup();
     const runtime404 = createTestTeamHubRuntime();
     installDefaultHerdrOffline(runtime404);
-    runtime404.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+    runtime404.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
       teamHubErrorResponse(404, "NOT_FOUND", "route not found"),
     );
 
@@ -973,7 +964,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     const offlineRuntime = createTestTeamHubRuntime();
     offlineRuntime.seed.localComputers[0]!.status = "offline";
     let statusCalled = 0;
-    offlineRuntime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () => {
+    offlineRuntime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => {
       statusCalled += 1;
       return makeStatusSnapshot();
     });
@@ -1095,10 +1086,10 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     for (const item of httpCases) {
       const runtime = createTestTeamHubRuntime();
       installDefaultHerdrOffline(runtime);
-      runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+      runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
         makeStatusSnapshot(),
       );
-      runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), () =>
+      runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () =>
         teamHubErrorResponse(item.status, item.code, item.code),
       );
 
@@ -1114,17 +1105,17 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     {
       const runtime = createTestTeamHubRuntime();
       installDefaultHerdrOffline(runtime);
-      runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+      runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
         makeStatusSnapshot(),
       );
-      runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), () => ({
+      runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
         job_id: "job-missing-1",
         tool_id: "linear",
         action: "install",
         command_preview: "brew install schpet/tap/linear",
         status: "running",
       }));
-      runtime.server.on("GET", asPath(CLI_TOOLS_JOB_DETAIL_PATH), () =>
+      runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, () =>
         teamHubErrorResponse(404, "CLI_TOOL_JOB_NOT_FOUND", "job missing"),
       );
 
@@ -1159,17 +1150,17 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     for (const tc of terminalCases) {
       const runtime = createTestTeamHubRuntime();
       installDefaultHerdrOffline(runtime);
-      runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
+      runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
         makeStatusSnapshot(),
       );
-      runtime.server.on("POST", asPath(CLI_TOOLS_JOBS_PATH), () => ({
+      runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
         job_id: `job-${tc.errorCode}`,
         tool_id: "linear",
         action: "install",
         command_preview: "brew install schpet/tap/linear",
         status: "running",
       }));
-      runtime.server.on("GET", asPath(CLI_TOOLS_JOB_DETAIL_PATH), () => ({
+      runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, () => ({
         job_id: `job-${tc.errorCode}`,
         tool_id: "linear",
         action: "install",
@@ -1192,9 +1183,7 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
 
   it("shows progressive LingerX Terminal sign-in when herdr-core is online and sends only allowlisted backend login commands", async () => {
     const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", asPath(CLI_TOOLS_STATUS_PATH), () =>
-      makeStatusSnapshot(),
-    );
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => makeStatusSnapshot());
     runtime.server.on(
       "GET",
       "/api/v1/computers/{computerId}/herdr-core/status",

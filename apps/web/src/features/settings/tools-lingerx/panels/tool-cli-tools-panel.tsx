@@ -62,6 +62,7 @@ import {
   HOMEBREW_INSTALL_COMMAND,
   isCliToolsOfflineError,
   isCliToolsUnsupportedError,
+  isManagedCliToolId,
   isTerminalCliToolJobStatus,
   isToolNeedsAttention,
   isToolReadyForAgents,
@@ -500,6 +501,7 @@ export function ToolCliToolsPanel() {
     installer?: CliToolInstallerPreference,
   ) => {
     if (!tenantId || !computerId || !isOnline) return;
+    if (!isManagedCliToolId(tool.id)) return;
     const gen = connectionGen;
     setActionError(null);
     setCancelError(null);
@@ -517,12 +519,15 @@ export function ToolCliToolsPanel() {
       );
       if (activeGenRef.current !== gen) return;
       setPendingUninstall(null);
+      const parsedStart = Date.parse(started.started_at);
       setJobSnapshot({
         action: started.action,
         command_preview: started.command_preview,
+        installer: started.installer,
         job_id: started.job_id,
         log_lines: [],
         next_cursor: 0,
+        started_at: started.started_at,
         status: started.status,
         tool_id: started.tool_id,
       });
@@ -533,7 +538,7 @@ export function ToolCliToolsPanel() {
         connectionGen: gen,
         jobId: started.job_id,
         open: true,
-        startedAtMs: Date.now(),
+        startedAtMs: Number.isFinite(parsedStart) ? parsedStart : Date.now(),
         tenantId,
         toolId: tool.id,
         toolName: tool.display_name,
@@ -708,12 +713,10 @@ export function ToolCliToolsPanel() {
   }, [filteredTools, isEverydayMode]);
 
   const isUnsupported = Boolean(
-    snapshot?.unsupported ||
-    (statusQuery.isError && isCliToolsUnsupportedError(statusQuery.error)),
+    statusQuery.isError && isCliToolsUnsupportedError(statusQuery.error),
   );
   const isQueryOffline = Boolean(
-    snapshot?.online === false ||
-    (statusQuery.isError && isCliToolsOfflineError(statusQuery.error)),
+    statusQuery.isError && isCliToolsOfflineError(statusQuery.error),
   );
 
   const headerActions = (
