@@ -30,9 +30,6 @@ import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import { isDesktopAirgapEnabled } from "./airgap-guard.js";
 import {
   DEFAULT_BROWSER_ENV_ID,
-  clearPreviewPartitionForEnv,
-  clearPreviewSiteInEnv,
-  importManualCookiesToPreviewPartition,
   isValidBrowserEnvColor,
   normalizeBrowserEnvId,
 } from "./browser-environments-lingerx.js";
@@ -41,7 +38,12 @@ import {
   type DaemonControlRequester,
   resolveDaemonControlSocketPath,
 } from "./local-vaults.js";
-import { closePreviewViewsForEnv } from "./preview-views.js";
+import {
+  clearPreviewPartitionForEnv,
+  clearPreviewSiteInEnv,
+  closePreviewViewsForEnv,
+  importManualCookiesToPreviewPartition,
+} from "./preview-views.js";
 
 const VALID_STATES = new Set<OpenKitchenSessionState>([
   "idle",

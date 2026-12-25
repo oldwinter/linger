@@ -2,9 +2,7 @@
 // Clean-room LingerX Electron partition manager for multi-environment isolated
 // preview containers and zero-permission single-domain manual cookie import.
 
-import { session, type CookiesSetDetails, type Session } from "electron";
-
-import { checkDesktopSessionUrl } from "./airgap-guard.js";
+import type { CookiesSetDetails, Session } from "electron";
 
 // Previews in the built-in default environment keep their legacy partition name
 // so existing user sign-ins survive upgrade with zero migration.
@@ -103,18 +101,15 @@ export function previewPartitionForEnv(rawEnvId?: unknown): string {
   return `${PREVIEW_ENV_PARTITION_PREFIX}${envId}`;
 }
 
-const previewSessions = new Map<string, Session>();
-
 /**
- * Returns the hardened Electron Session for an isolated preview environment,
- * applying the exact same minimal permissions and Flight Mode network guard
- * as the built-in default preview partition.
+ * Applies LingerX's minimal permissions and Flight Mode network guard onto an
+ * isolated preview Electron Session instance provided by the thin Electron
+ * host adapter (`preview-views.ts`).
  */
-export function ensurePreviewSessionForEnv(rawEnvId?: unknown): Session {
-  const partition = previewPartitionForEnv(rawEnvId);
-  const cached = previewSessions.get(partition);
-  if (cached) return cached;
-  const target = session.fromPartition(partition);
+export function configurePreviewSessionSecurity(
+  target: Session,
+  isAllowedUrl: (url: string) => boolean,
+): Session {
   target.setPermissionRequestHandler((_contents, permission, done) =>
     done(PREVIEW_PERMISSIONS.has(permission)),
   );
@@ -125,24 +120,13 @@ export function ensurePreviewSessionForEnv(rawEnvId?: unknown): Session {
   target.setUSBProtectedClassesHandler?.(() => []);
   target.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
   target.webRequest?.onBeforeRequest?.((details, callback) => {
-    if (
-      !checkDesktopSessionUrl(details.url, {
-        source: "browser",
-        kind: "preview",
-      })
-    ) {
+    if (!isAllowedUrl(details.url)) {
       callback({ cancel: true });
       return;
     }
     callback({});
   });
-  previewSessions.set(partition, target);
   return target;
-}
-
-/** Clears the in-process partition cache (used by unit tests). */
-export function resetPreviewSessionsForTests(): void {
-  previewSessions.clear();
 }
 
 export function hostMatchesManagedDomain(
@@ -485,11 +469,11 @@ export function parseManualCookiesForDomain(
 }
 
 /**
- * Writes validated single-domain cookies into the Electron preview partition
- * belonging strictly to rawEnvId.
+ * Writes validated single-domain cookies into the provided Electron preview
+ * Session without touching any other partition.
  */
-export async function importManualCookiesToPreviewPartition(
-  rawEnvId: string,
+export async function importManualCookiesToSession(
+  ses: Session,
   targetDomain: string,
   rawText: string,
 ): Promise<number> {
@@ -497,7 +481,6 @@ export async function importManualCookiesToPreviewPartition(
   if (!parsed.ok) {
     throw new Error(parsed.errorMessage ?? "Invalid cookies");
   }
-  const ses = ensurePreviewSessionForEnv(rawEnvId);
   if (!ses.cookies?.set) return 0;
   let written = 0;
   for (const cookie of parsed.cookies) {
@@ -523,16 +506,15 @@ export async function importManualCookiesToPreviewPartition(
 }
 
 /**
- * Clears cookies and origin storage for one website domain inside the target
- * isolated preview partition without affecting other sites or environments.
+ * Clears cookies and origin storage for one website domain inside the provided
+ * Electron preview Session without affecting other sites or environments.
  */
-export async function clearPreviewSiteInEnv(
-  rawEnvId: string | undefined,
+export async function clearSiteInPreviewSession(
+  ses: Session,
   rawDomain: string,
 ): Promise<void> {
   const domain = normalizeManageableDomain(rawDomain);
   if (!domain) return;
-  const ses = ensurePreviewSessionForEnv(rawEnvId);
   const origins = new Set<string>([
     `https://${domain}`,
     `https://www.${domain}`,
@@ -559,19 +541,9 @@ export async function clearPreviewSiteInEnv(
 }
 
 /**
- * Wipes all storage and HTTP cache for an isolated preview partition. Hard
- * refuses clearing the built-in default partition unless allowDefault is set
- * (so deleting an environment can never wipe the default partition).
+ * Wipes all storage and HTTP cache on the provided Electron preview Session.
  */
-export async function clearPreviewPartitionForEnv(
-  rawEnvId: string,
-  options?: { readonly allowDefault?: boolean },
-): Promise<void> {
-  const envId = normalizeBrowserEnvId(rawEnvId, Boolean(options?.allowDefault));
-  if (!envId) {
-    throw new Error("Cannot clear the protected default preview partition");
-  }
-  const ses = ensurePreviewSessionForEnv(envId);
+export async function clearAllInPreviewSession(ses: Session): Promise<void> {
   if (ses.clearStorageData) {
     await ses.clearStorageData();
   }

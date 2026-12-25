@@ -19,8 +19,12 @@ import {
 import {
   DEFAULT_BROWSER_ENV_ID,
   PREVIEW_PARTITION,
-  ensurePreviewSessionForEnv,
+  clearAllInPreviewSession,
+  clearSiteInPreviewSession,
+  configurePreviewSessionSecurity,
+  importManualCookiesToSession,
   normalizeBrowserEnvId,
+  previewPartitionForEnv,
 } from "./browser-environments-lingerx.js";
 import {
   LocalImageQueue,
@@ -232,6 +236,78 @@ export function windowBounds(
     return undefined;
   }
   return scaled;
+}
+
+const previewSessions = new Map<string, Session>();
+
+/**
+ * Thin Electron host adapter returning the hardened Session for an isolated
+ * preview environment partition.
+ */
+export function ensurePreviewSessionForEnv(rawEnvId?: unknown): Session {
+  const partition = previewPartitionForEnv(rawEnvId);
+  const cached = previewSessions.get(partition);
+  if (cached) return cached;
+  const target = configurePreviewSessionSecurity(
+    session.fromPartition(partition),
+    (url) =>
+      checkDesktopSessionUrl(url, { source: "browser", kind: "preview" }),
+  );
+  previewSessions.set(partition, target);
+  return target;
+}
+
+/** Clears the in-process preview partition cache (used by unit tests). */
+export function resetPreviewSessionsForTests(): void {
+  previewSessions.clear();
+}
+
+/**
+ * Writes validated single-domain cookies into the Electron preview partition
+ * belonging strictly to rawEnvId.
+ */
+export async function importManualCookiesToPreviewPartition(
+  rawEnvId: string,
+  targetDomain: string,
+  rawText: string,
+): Promise<number> {
+  if (typeof session?.fromPartition !== "function") return 0;
+  return importManualCookiesToSession(
+    ensurePreviewSessionForEnv(rawEnvId),
+    targetDomain,
+    rawText,
+  );
+}
+
+/**
+ * Clears cookies and origin storage for one website domain inside the target
+ * isolated preview partition without affecting other sites or environments.
+ */
+export async function clearPreviewSiteInEnv(
+  rawEnvId: string | undefined,
+  rawDomain: string,
+): Promise<void> {
+  if (typeof session?.fromPartition !== "function") return;
+  return clearSiteInPreviewSession(
+    ensurePreviewSessionForEnv(rawEnvId),
+    rawDomain,
+  );
+}
+
+/**
+ * Wipes all storage and HTTP cache for an isolated preview partition. Hard
+ * refuses clearing the built-in default partition unless allowDefault is set.
+ */
+export async function clearPreviewPartitionForEnv(
+  rawEnvId: string,
+  options?: { readonly allowDefault?: boolean },
+): Promise<void> {
+  const envId = normalizeBrowserEnvId(rawEnvId, Boolean(options?.allowDefault));
+  if (!envId) {
+    throw new Error("Cannot clear the protected default preview partition");
+  }
+  if (typeof session?.fromPartition !== "function") return;
+  return clearAllInPreviewSession(ensurePreviewSessionForEnv(envId));
 }
 
 function previewWebPreferences(

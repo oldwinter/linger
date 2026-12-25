@@ -86,16 +86,18 @@ vi.mock("./airgap-guard.js", () => ({
 import {
   DEFAULT_BROWSER_ENV_ID,
   PREVIEW_PARTITION,
-  clearPreviewPartitionForEnv,
-  clearPreviewSiteInEnv,
-  ensurePreviewSessionForEnv,
-  importManualCookiesToPreviewPartition,
   isValidBrowserEnvColor,
   normalizeBrowserEnvId,
   parseManualCookiesForDomain,
   previewPartitionForEnv,
-  resetPreviewSessionsForTests,
 } from "./browser-environments-lingerx.js";
+import {
+  clearPreviewPartitionForEnv,
+  clearPreviewSiteInEnv,
+  ensurePreviewSessionForEnv,
+  importManualCookiesToPreviewPartition,
+  resetPreviewSessionsForTests,
+} from "./preview-views.js";
 import { OpenKitchenBridge } from "./open-kitchen.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
 import { IPC } from "../shared/api.js";

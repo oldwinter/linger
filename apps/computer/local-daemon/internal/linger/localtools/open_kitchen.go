@@ -2414,7 +2414,11 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 			)
 		}
 		if op.getUserChrome() == nil && op.manager != nil {
-			op.manager.recordOpenKitchenVisitedSiteForEnv(op.getBrowserEnvID(), effectiveURL)
+			if envID := op.getBrowserEnvID(); envID == DefaultBrowserEnvironmentID {
+				op.manager.recordOpenKitchenVisitedSite(effectiveURL)
+			} else {
+				op.manager.recordOpenKitchenVisitedSiteForEnv(envID, effectiveURL)
+			}
 		}
 	}
 
@@ -2465,7 +2469,11 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 						freshText, _, _ := extractToolResultTextAndFrames(fresh)
 						freshURL, freshTitle := extractPageURLAndTitle(freshText)
 						if freshURL != "" && op.getUserChrome() == nil && op.manager != nil {
-							op.manager.recordOpenKitchenVisitedSiteForEnv(op.getBrowserEnvID(), freshURL)
+							if envID := op.getBrowserEnvID(); envID == DefaultBrowserEnvironmentID {
+								op.manager.recordOpenKitchenVisitedSite(freshURL)
+							} else {
+								op.manager.recordOpenKitchenVisitedSiteForEnv(envID, freshURL)
+							}
 						}
 						hub.RecordStepResultForHandle(ctx, stepHandle, "browser_snapshot", freshURL, freshTitle, true)
 						hub.markBrowsingAfterResumeForHandle(stepHandle)
