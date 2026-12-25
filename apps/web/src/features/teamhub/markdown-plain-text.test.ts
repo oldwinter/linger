@@ -50,6 +50,76 @@ describe("markdownPlainText", () => {
       "const a = **b**;",
     );
   });
+
+  it("strips emphasis and link syntax around inline code spans", () => {
+    expect(
+      markdownPlainText(
+        "**`#2175` \u521a\u63a8\u5165\u65b0\u63d0\u4ea4**\uff0c~~\u5220\u9664 `old_fn()` \u8c03\u7528~~\uff0c__\u4fdd\u7559 `new_fn()` \u5165\u53e3__",
+      ),
+    ).toBe(
+      "#2175 \u521a\u63a8\u5165\u65b0\u63d0\u4ea4\uff0c\u5220\u9664 old_fn() \u8c03\u7528\uff0c\u4fdd\u7559 new_fn() \u5165\u53e3",
+    );
+    expect(
+      markdownPlainText(
+        "*`one`* and **`two` `three`** and [`PR #2175`](https://example.com/pr/2175)",
+      ),
+    ).toBe("one and two three and PR #2175");
+    expect(
+      markdownPlainText("![`diagram`](https://example.com/image.png)"),
+    ).toBe("diagram");
+  });
+
+  it("does not leave emphasis markers for multiple bold code spans on one line", () => {
+    expect(
+      markdownPlainText(
+        "**\u76f4\u63a5\u8df3\u8fc7\u65e7 `#2175` \u5361**\uff0c\u5148\u6279 **`#2265`\uff08\u9501 B\uff09** \u4e0e **`#2277`\uff08\u9501 A\uff09**",
+      ),
+    ).toBe(
+      "\u76f4\u63a5\u8df3\u8fc7\u65e7 #2175 \u5361\uff0c\u5148\u6279 #2265\uff08\u9501 B\uff09 \u4e0e #2277\uff08\u9501 A\uff09",
+    );
+  });
+
+  it("keeps multi-backtick code contents literal", () => {
+    expect(
+      markdownPlainText(
+        "Use ``a ` b`` and `**a** <a> https://example.com/x` safely",
+      ),
+    ).toBe("Use a ` b and **a** <a> https://example.com/x safely");
+  });
+
+  it("keeps private-use input characters literal while protecting code", () => {
+    expect(markdownPlainText("before \uE002 and **`inside`** after")).toBe(
+      "before \uE002 and inside after",
+    );
+  });
+
+  it("does not pair emphasis across inline code spans", () => {
+    expect(markdownPlainText("**A** (`x`) **B**")).toBe("A (x) B");
+    expect(markdownPlainText("*A*`x`*B*")).toBe("AxB");
+    expect(markdownPlainText("~~A~~`x`~~B~~")).toBe("AxB");
+    expect(markdownPlainText("__A__`x`__B__")).toBe("AxB");
+    expect(markdownPlainText("**A** and **B**")).toBe("A and B");
+  });
+
+  it("preserves long private-use input and remains linear with many code spans", () => {
+    const input =
+      "\uE000".repeat(12_000) +
+      "\uE001".repeat(12_000) +
+      "\uE002".repeat(12_000) +
+      "`x`".repeat(4_000);
+    const started = performance.now();
+    const plain = markdownPlainText(input);
+    const elapsed = performance.now() - started;
+
+    expect(plain).toBe(
+      "\uE000".repeat(12_000) +
+        "\uE001".repeat(12_000) +
+        "\uE002".repeat(12_000) +
+        "x".repeat(4_000),
+    );
+    expect(elapsed).toBeLessThan(1_000);
+  });
+
   it("returns empty string for null or undefined inputs (#999)", () => {
     expect(markdownPlainText(null)).toBe("");
     expect(markdownPlainText(undefined)).toBe("");
@@ -99,6 +169,23 @@ describe("stripMarkdownForTts", () => {
       "Review https://www.github.com/simplexai-labs/linger/pull/1062?tab=files#diff-1. Also check <https://docs.example.com/v2/guide?ref=top> and tts_auto_read_reply with foo__bar__baz and __bold__.";
     expect(stripMarkdownForTts(input)).toBe(
       "Review github.com. Also check docs.example.com and tts_auto_read_reply with foo__bar__baz and bold.",
+    );
+  });
+
+  it("strips outer inline syntax while preserving code literals and snake_case", () => {
+    const sample =
+      "**`old_fn()`** and ~~`new_fn()`~~ with __`snake_case`__ and foo_`bar`_baz";
+    expect(stripMarkdownForTts(sample)).toBe(
+      "old_fn() and new_fn() with snake_case and foo_bar_baz",
+    );
+  });
+
+  it("keeps code immediately after a collapsed URL", () => {
+    expect(stripMarkdownForTts("See https://example.com/`foo` now")).toBe(
+      "See example.comfoo now",
+    );
+    expect(stripMarkdownForTts("Run https://example.com/`old_fn()`.")).toBe(
+      "Run example.comold_fn().",
     );
   });
 
