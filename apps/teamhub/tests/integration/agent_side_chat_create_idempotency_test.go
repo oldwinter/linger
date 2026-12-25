@@ -53,20 +53,7 @@ func TestAgentSideChatCreateOperationIDLostResponseConflictConcurrencyAndBranchR
 	bob := seedPeerHuman(t, env)
 	bobRoomID := createPrivateRoom(t, env, bob, "Bob Isolated Room", "bob-side-chat-isolated-room")
 
-	// Seed a root conversation message in Alice's Direct Room for branch replay tests.
-	status, _, body = env.request(alice, http.MethodPost, "/v0/rooms/"+metaRoomID+"/messages", map[string]any{
-		"raw_message": "Compare migration strategies for side chat replay.",
-		"segments":    []map[string]any{{"type": "text", "content": "Compare migration strategies for side chat replay."}},
-	}, "side-chat-idem-root-msg")
-	if status != http.StatusCreated {
-		t.Fatalf("seed root message status=%d body=%s", status, body)
-	}
-	var rootMsg struct {
-		ID string `json:"id"`
-	}
-	decode(t, body, &rootMsg)
-
-	// Issue a signed AnotherMe Run Token bound to Alice's Direct Room.
+	// The Run Token defaults to the private Group Room created by newAgentCLIIdentity.
 	now := time.Now().UTC()
 	expiresAt := now.Add(10 * time.Minute)
 	claims := agentcredential.RunTokenClaims{
@@ -198,15 +185,19 @@ func TestAgentSideChatCreateOperationIDLostResponseConflictConcurrencyAndBranchR
 	if replayed.Id == "" || replayed.Title != "Lost response check" || replayed.SideChatOfRoomId != metaRoomID {
 		t.Fatalf("unexpected replayed side chat summary: %+v", replayed)
 	}
-	if got := countRows(t, env, `SELECT count(*) FROM rooms WHERE side_chat_of_room_id=$1 AND name='Lost response check'`, metaRoomID); got != 1 {
-		t.Fatalf("expected exactly 1 Side Chat room after lost-response retry, got %d", got)
+	rooms := countRows(t, env, `SELECT count(*) FROM rooms WHERE side_chat_of_room_id=$1 AND name='Lost response check'`, metaRoomID)
+	if rooms != 1 {
+		t.Fatalf("expected exactly 1 Side Chat room after lost-response retry, got %d", rooms)
 	}
-	if got := countRows(t, env, `SELECT count(*) FROM messages WHERE room_id=$1`, replayed.Id); got != 1 {
-		t.Fatalf("expected exactly 1 initial prompt message after lost-response retry, got %d", got)
+	prompts := countRows(t, env, `SELECT count(*) FROM messages WHERE room_id=$1`, replayed.Id)
+	if prompts != 1 {
+		t.Fatalf("expected exactly 1 initial prompt message after lost-response retry, got %d", prompts)
 	}
-	if got := countRows(t, env, `SELECT count(*) FROM command_replays WHERE operation='createSideChat' AND key='op_side_chat_lost_1' AND resource_id=$1`, replayed.Id); got != 1 {
-		t.Fatalf("expected durable createSideChat replay record, got %d", got)
+	replays := countRows(t, env, `SELECT count(*) FROM command_replays WHERE operation='createSideChat' AND key='op_side_chat_lost_1' AND resource_id=$1`, replayed.Id)
+	if replays != 1 {
+		t.Fatalf("expected durable createSideChat replay record, got %d", replays)
 	}
+	t.Logf("Lost response retry: HTTP %d, rooms=%d, prompts=%d, command_replays=%d", retryStatus, rooms, prompts, replays)
 
 	// 2. Reusing the same operation_id with changed payload or different room fails with 409 idempotency_conflict.
 	conflictStatus, conflictBody := callCreate("op_side_chat_lost_1", map[string]any{
@@ -226,7 +217,7 @@ func TestAgentSideChatCreateOperationIDLostResponseConflictConcurrencyAndBranchR
 		t.Fatalf("different room conflict status=%d body=%s", otherRoomConflictStatus, otherRoomConflictBody)
 	}
 
-	// 3. Cross-tenant / unauthorized Room is rejected with 404 before touching idempotency.
+	// 3. An unauthorized Room must fail before an existing key can reveal a conflict.
 	unauthStatus, unauthBody := callCreate("op_side_chat_lost_1", map[string]any{
 		"room_id":      bobRoomID,
 		"title":        "Lost response check",
@@ -235,6 +226,23 @@ func TestAgentSideChatCreateOperationIDLostResponseConflictConcurrencyAndBranchR
 	if unauthStatus != http.StatusNotFound {
 		t.Fatalf("unauthorized room status=%d want 404 body=%s", unauthStatus, unauthBody)
 	}
+	assertRejectedWithoutReplay := func(opID string, payload map[string]any, wantStatus int, wantCode teamhubagentapi.AgentApiErrorCode) {
+		t.Helper()
+		status, body := callCreate(opID, payload)
+		var response teamhubagentapi.AgentApiErrorEnvelope
+		decode(t, body, &response)
+		if status != wantStatus || response.Error.Code != wantCode {
+			t.Fatalf("%s status=%d body=%s, want %d/%s", opID, status, body, wantStatus, wantCode)
+		}
+		rows := countRows(t, env, `SELECT count(*) FROM command_replays WHERE key=$1`, opID)
+		if rows != 0 {
+			t.Fatalf("rejected operation %s left %d replay rows", opID, rows)
+		}
+		t.Logf("%s: HTTP %d %s, command_replays=%d", opID, status, response.Error.Code, rows)
+	}
+	assertRejectedWithoutReplay("op_unauthorized", map[string]any{
+		"room_id": bobRoomID, "title": "Unauthorized",
+	}, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound)
 
 	// 4. A distinct operation_id with the same payload creates a second Side Chat.
 	secondStatus, secondBody := callCreate("op_side_chat_distinct_2", map[string]any{
@@ -282,31 +290,40 @@ func TestAgentSideChatCreateOperationIDLostResponseConflictConcurrencyAndBranchR
 			t.Fatalf("concurrent attempt %d status=%d id=%q want %q body=%s", i, statuses[i], ids[i], ids[0], bodies[i])
 		}
 	}
-	if got := countRows(t, env, `SELECT count(*) FROM rooms WHERE side_chat_of_room_id=$1 AND name='Concurrent cabin'`, groupRoomID); got != 1 {
-		t.Fatalf("expected 1 concurrent /btw cabin, got %d", got)
+	cabins := countRows(t, env, `SELECT count(*) FROM rooms WHERE side_chat_of_room_id=$1 AND name='Concurrent cabin'`, groupRoomID)
+	if cabins != 1 {
+		t.Fatalf("expected 1 concurrent /btw cabin, got %d", cabins)
 	}
+	t.Logf("Concurrent /btw retries: HTTP %v, rooms=%d", statuses, cabins)
 
-	// 6. Named branch_request_id and operation_id cooperate without creating duplicates.
-	branchPayload := map[string]any{
-		"title":                  "Branch replay title",
-		"forked_from_message_id": rootMsg.ID,
-		"branch_request_id":      "br_idem_1",
-		"operation_id":           "op_branch_1",
+	// 6. Named branches require a Direct Room and a fork point from that same Room.
+	direct := requestDirectRoom(alice, env.server.URL, "actor_acme_official")
+	if direct.err != nil || direct.roomID == "" {
+		t.Fatalf("open Direct Room: %v status=%d", direct.err, direct.status)
 	}
-	b1Status, b1Body := callCreate("op_branch_1", branchPayload)
+	directRoomID := direct.roomID
+	rootMsg := createHumanMessage(t, env, alice, directRoomID, "Compare migration strategies for side chat replay.", "side-chat-idem-root-msg")
+	branchPayload := func(operationID, title string) map[string]any {
+		return map[string]any{
+			"room_id":                directRoomID,
+			"title":                  title,
+			"forked_from_message_id": rootMsg,
+			"branch_request_id":      "br_idem_1",
+			"operation_id":           operationID,
+		}
+	}
+	b1Status, b1Body := callCreate("op_branch_1", branchPayload("op_branch_1", "Branch replay title"))
 	if b1Status != http.StatusCreated {
 		t.Fatalf("branch create status=%d body=%s", b1Status, b1Body)
 	}
 	var branch1 teamhubagentapi.AgentSideChatSummary
 	decode(t, b1Body, &branch1)
+	if branch1.Id == "" || branch1.SideChatOfRoomId != directRoomID || branch1.ForkedFromMessageId == nil || *branch1.ForkedFromMessageId != rootMsg {
+		t.Fatalf("unexpected branch origin: %+v", branch1)
+	}
 
 	// Same branch_request_id under a fresh operation_id replays the existing branch and binds the new operation_id.
-	b2Status, b2Body := callCreate("op_branch_2", map[string]any{
-		"title":                  "Branch replay title",
-		"forked_from_message_id": rootMsg.ID,
-		"branch_request_id":      "br_idem_1",
-		"operation_id":           "op_branch_2",
-	})
+	b2Status, b2Body := callCreate("op_branch_2", branchPayload("op_branch_2", "Branch replay title"))
 	if b2Status != http.StatusCreated {
 		t.Fatalf("branch replay with new operation_id status=%d body=%s", b2Status, b2Body)
 	}
@@ -315,16 +332,37 @@ func TestAgentSideChatCreateOperationIDLostResponseConflictConcurrencyAndBranchR
 	if branch2.Id != branch1.Id {
 		t.Fatalf("branch replay created duplicate: first=%q second=%q", branch1.Id, branch2.Id)
 	}
-	if got := countRows(t, env, `SELECT count(*) FROM rooms WHERE side_chat_of_room_id=$1 AND name='Branch replay title'`, metaRoomID); got != 1 {
-		t.Fatalf("expected 1 branch side chat, got %d", got)
+	for _, key := range []struct{ operation, token string }{
+		{"createChatBranch", "br_idem_1"},
+		{"createSideChat", "op_branch_1"},
+		{"createSideChat", "op_branch_2"},
+	} {
+		if got := countRows(t, env, `SELECT count(*) FROM command_replays WHERE operation=$1 AND key=$2 AND resource_id=$3`, key.operation, key.token, branch1.Id); got != 1 {
+			t.Fatalf("expected one replay binding %s to the original branch, got %d", key.token, got)
+		}
 	}
 
-	// Reusing op_branch_2 with a different request now fails with 409 idempotency_conflict.
+	// Omit the branch key to prove the new operation binding rejects changed input on its own.
 	bConflictStatus, bConflictBody := callCreate("op_branch_2", map[string]any{
-		"title":        "Unrelated branch",
-		"operation_id": "op_branch_2",
+		"room_id": directRoomID, "title": "Unrelated branch", "operation_id": "op_branch_2",
 	})
 	if bConflictStatus != http.StatusConflict || !bytes.Contains(bConflictBody, []byte("idempotency_conflict")) {
 		t.Fatalf("reused branch-bound operation_id status=%d body=%s", bConflictStatus, bConflictBody)
 	}
+	assertRejectedWithoutReplay("op_branch_3", branchPayload("op_branch_3", "Changed branch title"),
+		http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict)
+	branches := countRows(t, env, `SELECT count(*) FROM rooms WHERE side_chat_of_room_id=$1`, directRoomID)
+	if branches != 1 {
+		t.Fatalf("expected 1 branch side chat, got %d", branches)
+	}
+	t.Logf("Direct Room branch: HTTP %d/%d, branches=%d, both operation IDs bound, changed operation payload HTTP %d", b1Status, b2Status, branches, bConflictStatus)
+
+	// 7. Reject a fresh key after the parent Group Room is archived.
+	status, _, body = env.request(alice, http.MethodPut, "/v0/rooms/"+groupRoomID+"/archive", map[string]any{"archived": true}, "")
+	if status != http.StatusOK {
+		t.Fatalf("archive parent room status=%d body=%s", status, body)
+	}
+	assertRejectedWithoutReplay("op_archived", map[string]any{
+		"room_id": groupRoomID, "title": "Archived parent",
+	}, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict)
 }

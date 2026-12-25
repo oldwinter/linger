@@ -378,38 +378,75 @@ func TestAgentSideChatCreateForwardsOperationIDAndValidatesInput(t *testing.T) {
 		t.Fatalf("header-only status=%d op=%q body=%s", headerOnly.Code, svc.lastCreateOp, headerOnly.Body.String())
 	}
 
-	// Reject mismatched header/body, blank body, blank header, and invalid characters before hitting the service.
-	callsBeforeRejects := svc.createOpCalls
+	// Preserve each header value, including explicit empty and repeated fields.
 	for _, tc := range []struct {
 		name   string
-		header string
-		body   map[string]any
+		header []string
+		idem   []string
+		bodyOp *string
+		wantOp *string // nil means the request must fail before the service call.
 	}{
-		{"mismatched header and body", "op_header_a", map[string]any{"title": "X", "operation_id": "op_body_b"}},
-		{"blank body operation_id", "", map[string]any{"title": "X", "operation_id": "   "}},
-		{"blank header operation_id", "   ", map[string]any{"title": "X"}},
-		{"overlong operation_id", "", map[string]any{"title": "X", "operation_id": strings.Repeat("a", 129)}},
-		{"control chars in operation_id", "", map[string]any{"title": "X", "operation_id": "op\nbad"}},
+		{name: "Idempotency-Key only", idem: []string{"op_key"}, wantOp: new("op_key")},
+		{name: "all sources agree", header: []string{"op_1"}, idem: []string{"op_1"}, bodyOp: new("op_1"), wantOp: new("op_1")},
+		{name: "operation ID omitted", wantOp: new("")},
+		{name: "maximum length", bodyOp: new(strings.Repeat("a", 128)), wantOp: new(strings.Repeat("a", 128))},
+		{name: "mismatched header and body", header: []string{"op_a"}, bodyOp: new("op_b")},
+		{name: "mismatched headers", header: []string{"op_a"}, idem: []string{"op_b"}},
+		{name: "mismatched Idempotency-Key and body", idem: []string{"op_a"}, bodyOp: new("op_b")},
+		{name: "repeated operation header", header: []string{"op_a", "op_b"}},
+		{name: "repeated Idempotency-Key", idem: []string{"op_a", "op_a"}},
+		{name: "empty first operation header", header: []string{"", "op_b"}},
+		{name: "empty operation header", header: []string{""}},
+		{name: "empty Idempotency-Key", idem: []string{""}},
+		{name: "blank operation header", header: []string{"   "}},
+		{name: "invalid Idempotency-Key", idem: []string{"op/bad"}},
+		{name: "padded operation header", header: []string{" op_1"}},
+		{name: "tab in Idempotency-Key", idem: []string{"op_1\t"}},
+		{name: "empty body operation_id", bodyOp: new("")},
+		{name: "blank body operation_id", bodyOp: new("   ")},
+		{name: "overlong operation_id", bodyOp: new(strings.Repeat("a", 129))},
+		{name: "control chars in operation_id", bodyOp: new("op\nbad")},
+		{name: "trailing newline", bodyOp: new("op_1\n")},
+		{name: "surrounding controls", bodyOp: new("\r\nop_1\t")},
+		{name: "surrounding spaces", bodyOp: new(" op_1 ")},
+		{name: "overlong padded operation_id", bodyOp: new(" op_1" + strings.Repeat(" ", 124))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
-			raw, _ := json.Marshal(tc.body)
+			body := map[string]string{"title": "X"}
+			if tc.bodyOp != nil {
+				body["operation_id"] = *tc.bodyOp
+			}
+			raw, _ := json.Marshal(body)
 			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/side-chats/create", bytes.NewReader(raw))
 			req.Header.Set("Authorization", "Bearer th_run_test")
 			req.Header.Set("Content-Type", "application/json")
-			if tc.header != "" {
-				req.Header.Set("X-TeamHub-Operation-Id", tc.header)
+			for _, value := range tc.header {
+				req.Header.Add("X-TeamHub-Operation-Id", value)
+			}
+			for _, value := range tc.idem {
+				req.Header.Add("Idempotency-Key", value)
 			}
 			c.Request = req
+			before, plainBefore := svc.createOpCalls, svc.createCalls
 			app.createAgentSideChat(c)
+			if tc.wantOp != nil {
+				if rec.Code != http.StatusCreated || svc.createOpCalls != before+1 || svc.lastCreateOp != *tc.wantOp {
+					t.Fatalf("status=%d calls=%d operation=%q want %q", rec.Code, svc.createOpCalls-before, svc.lastCreateOp, *tc.wantOp)
+				}
+				if *tc.wantOp == "" && svc.createCalls != plainBefore+1 {
+					t.Fatal("omitted operation_id must use the non-idempotent path")
+				}
+				return
+			}
+			if svc.createOpCalls != before || svc.createCalls != plainBefore {
+				t.Fatal("invalid operation_id reached the service")
+			}
 			errCode, reqID := decodeAgentAPIError(t, rec)
 			if rec.Code != http.StatusBadRequest || errCode != "invalid_request" || reqID == "" {
 				t.Fatalf("%s status=%d code=%q body=%s", tc.name, rec.Code, errCode, rec.Body.String())
 			}
 		})
-	}
-	if svc.createOpCalls != callsBeforeRejects {
-		t.Fatalf("invalid operation_id calls reached service: before=%d after=%d", callsBeforeRejects, svc.createOpCalls)
 	}
 }

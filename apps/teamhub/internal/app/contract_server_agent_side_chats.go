@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -38,33 +36,27 @@ type agentSideChatIdempotencyService interface {
 }
 
 func resolveSideChatCreateOperationID(c *gin.Context, bodyOperationID *string) (string, bool) {
-	rawHeader := c.GetHeader("X-TeamHub-Operation-Id")
-	headerOp := strings.TrimSpace(rawHeader)
-	if rawHeader != "" && (headerOp == "" || !utf8.ValidString(headerOp) || !cliOperationIDPattern.MatchString(headerOp)) {
-		return "", false
-	}
-	rawIdem := c.GetHeader("Idempotency-Key")
-	idemOp := strings.TrimSpace(rawIdem)
-	if rawIdem != "" && (idemOp == "" || !utf8.ValidString(idemOp) || !cliOperationIDPattern.MatchString(idemOp)) {
-		return "", false
-	}
-	bodyOp := ""
+	var operationID string
 	if bodyOperationID != nil {
-		bodyOp = strings.TrimSpace(*bodyOperationID)
-		if bodyOp == "" || !utf8.ValidString(bodyOp) || !cliOperationIDPattern.MatchString(bodyOp) {
+		operationID = *bodyOperationID
+		if !cliOperationIDPattern.MatchString(operationID) {
 			return "", false
 		}
 	}
-	if headerOp != "" && idemOp != "" && headerOp != idemOp {
-		return "", false
+	for _, name := range []string{"X-TeamHub-Operation-Id", "Idempotency-Key"} {
+		values := c.Request.Header.Values(name)
+		if len(values) == 0 {
+			continue
+		}
+		if len(values) != 1 || !cliOperationIDPattern.MatchString(values[0]) {
+			return "", false
+		}
+		if operationID != "" && operationID != values[0] {
+			return "", false
+		}
+		operationID = values[0]
 	}
-	if headerOp != "" && bodyOp != "" && headerOp != bodyOp {
-		return "", false
-	}
-	if headerOp == "" && idemOp != "" && bodyOp != "" && idemOp != bodyOp {
-		return "", false
-	}
-	return resolveSidebarOperationID(c, bodyOperationID), true
+	return operationID, true
 }
 
 type sideChatDeleteConfirmParams struct {
