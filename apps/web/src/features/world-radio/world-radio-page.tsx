@@ -733,11 +733,17 @@ export function WorldRadioPage({
     radio.errorCode === "no_matching_stations",
   );
 
-  function clearCountryFilterLabel(code: string): string {
+  function countryFilterAccessibility(code: string) {
     const country = formatCountryName(code, language);
-    return country === code
-      ? t(countryFilterMessages.clearByCode, { code })
-      : t(countryFilterMessages.clear, { country, code });
+    // Keep English place names out of the short action read by Live Voice.
+    // They can exceed its length limit or contain verbs such as "ban".
+    if (language === "en" || country === code) {
+      return {
+        "aria-label": t(countryFilterMessages.clearByCode, { code }),
+        "aria-description": country === code ? undefined : country,
+      };
+    }
+    return { "aria-label": t(countryFilterMessages.clear, { country, code }) };
   }
 
   function themeName(id: WorldRadioResolvedGlobeTheme): string {
@@ -1399,7 +1405,7 @@ export function WorldRadioPage({
                     </button>
                     {radio.countryLock ? (
                       <button
-                        aria-label={clearCountryFilterLabel(radio.countryLock)}
+                        {...countryFilterAccessibility(radio.countryLock)}
                         className="wr-chip"
                         data-active="true"
                         onClick={() => setWorldRadioCountryLock(null)}

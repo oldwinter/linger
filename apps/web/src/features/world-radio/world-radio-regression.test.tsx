@@ -13,25 +13,16 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import {
-  afterEach,
-  assert,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { getBotFmState, resetBotFmForTest } from "@/features/bot-fm/store";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import {
-  collectVoiceElements,
-  resetVoiceUiForTest,
-  voiceClick,
-  voiceRiskyTarget,
-} from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
+  readPageTargets,
+  runPageAction,
+} from "@/features/rooms/chat/voice-mode/live/voice-live-page-tools";
+import { resetVoiceUiForTest } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setWorldRadioFetchForTest } from "@/features/teamhub/world-radio-client";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -79,6 +70,7 @@ import {
   formatWorldRadioPostcardCopy,
   renderWorldRadioPostcard,
 } from "./world-radio-postcard";
+import { readWorldRadioPreferences } from "./world-radio-storage";
 
 function capturePostcard() {
   const draws: { text: string; y: number }[] = [];
@@ -1225,30 +1217,58 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
   });
 
   it.each([
-    ["en", true, "AU", "Clear Australia (AU) filter"],
-    ["en", false, "JP", "Clear Japan (JP) filter"],
-    ["zh-CN", true, "JP", "\u6e05\u9664\u65e5\u672c\uff08JP\uff09\u7b5b\u9009"],
+    ["en", true, "AU", "Clear country filter (AU)", "Australia"],
+    ["en", false, "JP", "Clear country filter (JP)", "Japan"],
+    ["en", true, "AL", "Clear country filter (AL)", "Albania"],
+    ["en", false, "BD", "Clear country filter (BD)", "Bangladesh"],
+    ["en", true, "LB", "Clear country filter (LB)", "Lebanon"],
+    [
+      "en",
+      false,
+      "SH",
+      "Clear country filter (SH)",
+      new Intl.DisplayNames("en", { type: "region" }).of("SH"),
+    ],
+    [
+      "zh-CN",
+      true,
+      "JP",
+      "\u6e05\u9664\u65e5\u672c\uff08JP\uff09\u7b5b\u9009",
+      undefined,
+    ],
     [
       "zh-CN",
       false,
       "AU",
       "\u6e05\u9664\u6fb3\u5927\u5229\u4e9a\uff08AU\uff09\u7b5b\u9009",
+      undefined,
     ],
-    ["en", false, "AA", "Clear AA filter"],
-    ["zh-CN", true, "AA", "\u6e05\u9664 AA \u7b5b\u9009"],
+    ["en", false, "AA", "Clear country filter (AA)", undefined],
+    ["zh-CN", true, "AA", "\u6e05\u9664 AA \u7b5b\u9009", undefined],
   ] as const)(
     "clears the %s country filter by voice and keyboard (embedded=%s, %s) without tuning",
-    async (language, embedded, code, name) => {
+    async (language, embedded, code, name, description) => {
       await setLanguage(language);
       const request = vi.fn<typeof fetch>(
         async () => new Response(null, { status: 404 }),
       );
       setWorldRadioFetchForTest(request);
-      const engine = createDelayedSingletonAudioEngine();
+      const engine = createDelayedSingletonAudioEngine(1);
       setWorldRadioAudioEngineFactoryForTest(() => engine);
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const context = {
+        client: runtime.client,
+        tenantId: "demo",
+        roomId: "room",
+        queryClient,
+        exitVoiceMode: vi.fn(),
+      };
       render(
-        <QueryClientProvider client={new QueryClient()}>
-          <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
             <MemoryRouter>
               <WorldRadioPage embedded={embedded} tenantId="demo" />
             </MemoryRouter>
@@ -1258,29 +1278,47 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
       await waitFor(() =>
         expect(getWorldRadioState().catalogLoaded).toBe(true),
       );
-      const { currentStation, playbackStatus } = getWorldRadioState();
+      if (code === "AL") {
+        await act(async () => {
+          await tuneWorldRadioStation(makeTestStation("sample", "Sample FM"), {
+            playStatic: false,
+          });
+        });
+        expect(getWorldRadioState().playbackStatus).toBe("playing");
+      }
+      const { accountId, currentStation, playbackStatus } =
+        getWorldRadioState();
+      const initialCalls = structuredClone(engine.calls);
       request.mockClear();
       expect(screen.queryByRole("button", { name })).toBeNull();
+      expect(screen.queryByRole("button", { name: code })).toBeNull();
       act(() => setWorldRadioCountryLock(code));
+      const locked = readWorldRadioPreferences(accountId);
+      expect(locked.countryLock).toBe(code);
       const button = screen.getByRole("button", { name });
       expect(button).toHaveTextContent(code);
+      if (description) expect(button).toHaveAccessibleDescription(description);
+      else expect(button).not.toHaveAccessibleDescription();
       // Give the bridge a visible target in jsdom, which has no layout.
       vi.spyOn(button, "getBoundingClientRect").mockReturnValue(
         new DOMRect(10, 10, 60, 24),
       );
-      expect(collectVoiceElements(120, { riskyTargets: true })).toContainEqual(
-        expect.objectContaining({ name }),
-      );
-      expect(voiceRiskyTarget(button, name)).toBe(false);
       expect(button).not.toHaveAttribute("data-voice-risk");
-      const target = collectVoiceElements().find((item) => item.name === name);
-      assert.isDefined(target);
-      act(() => {
-        expect(voiceClick(target.id)).toBe(name);
+      expect(readPageTargets(context).split("\n")).toContain("e1 " + name);
+      await act(async () => {
+        const result = await runPageAction(
+          { action: "click", target: "e1" },
+          context,
+        );
+        expect(result.status).toBe("done");
       });
       expect(button).not.toBeInTheDocument();
       const cleared = { countryLock: null, currentStation, playbackStatus };
       expect(getWorldRadioState()).toMatchObject(cleared);
+      expect(readWorldRadioPreferences(accountId)).toEqual({
+        ...locked,
+        countryLock: null,
+      });
 
       act(() => setWorldRadioCountryLock(code));
       const focused = screen.getByRole("button", { name });
@@ -1295,7 +1333,11 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
       expect(focused).not.toBeInTheDocument();
       expect(getWorldRadioState()).toMatchObject(cleared);
       expect(request).not.toHaveBeenCalled();
-      expect(engine.calls.playStream).toEqual([]);
+      expect(engine.calls).toEqual(initialCalls);
+      expect(readWorldRadioPreferences(accountId)).toEqual({
+        ...locked,
+        countryLock: null,
+      });
     },
   );
 
