@@ -48,7 +48,7 @@ var allowedWindowsConsoleSpawns = map[string]string{
 	"internal/lingercli/cmd_open.go:openExternalURI":                               "Opens a visible linger:// or lingerx:// URI via process.RunWindowed",
 	"internal/linger/localtools/agent_browser_win.go:windowsAgentBrowserLaunch":    "Launches the user's visible GUI browser window for Computer Use",
 	"internal/linger/localtools/browser_pairing.go:launchChromeURL":                "Launches the user's visible Chrome GUI window for extension pairing",
-	"internal/linger/localtools/native_browser.go:nativeBrowserFor":                "Launches a visible managed Chrome window via process.RunWindowed",
+	"internal/linger/localtools/native_browser.go:nativeBrowserForEnv":             "Launches a visible managed Chrome window via process.RunWindowed",
 	"internal/linger/webaccess/headless.go:startHeadlessBrowser":                   "Launches GUI-subsystem Chrome/Edge in --headless=new via process.RunWindowed",
 	"internal/linger/webaccess/window_windows.go:waitWindowsEverydayBrowserSettle": "Launches the user's visible everyday GUI browser on cold start so restored windows settle before CH4 opens its own window",
 
