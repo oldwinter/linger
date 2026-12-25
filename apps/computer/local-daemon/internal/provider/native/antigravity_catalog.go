@@ -261,6 +261,7 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 		if err != nil || needsAuth || opts.SkipModelCatalog {
 			result.AuthenticationRequired = needsAuth
 			if err == nil && !needsAuth {
+				observer.waitCommands(ctx, session.SessionID, antigravityProbeUsageSettle)
 				result.AvailableCommands = observer.availableCommands(session.SessionID)
 			}
 			return err

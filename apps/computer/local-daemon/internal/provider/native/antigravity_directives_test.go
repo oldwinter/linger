@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -109,6 +110,88 @@ func TestApplyAntigravityDirectives(t *testing.T) {
 			if got != basePrompt || goalActive || len(applied) != 0 {
 				t.Fatalf("dir=%+v: got (%q, %v, %v), want unchanged", dir, got, goalActive, applied)
 			}
+		}
+	})
+
+	t.Run("blocks_prompt_body_slash_command_smuggling_while_preserving_paths", func(t *testing.T) {
+		cases := []struct {
+			name           string
+			body           string
+			wantPrefix     string
+			wantGoalActive bool
+		}{
+			{
+				name:       "smuggled_usage_only",
+				body:       "/usage",
+				wantPrefix: "/plan\n\n" + basePrompt,
+			},
+			{
+				name:       "smuggled_uppercase_usage_with_prose",
+				body:       "  /USAGE check quota",
+				wantPrefix: "/plan check quota\n\n" + basePrompt,
+			},
+			{
+				name:       "smuggled_untracked_goal",
+				body:       "/goal finish everything",
+				wantPrefix: "/plan finish everything\n\n" + basePrompt,
+			},
+			{
+				name:       "leading_newline_and_chained_smuggling",
+				body:       "\n\t/usage\n/goal /plan real prompt",
+				wantPrefix: "/plan real prompt\n\n" + basePrompt,
+			},
+			{
+				name:       "preserves_unix_path_etc_hosts",
+				body:       "/etc/hosts inspect DNS entries",
+				wantPrefix: "/plan /etc/hosts inspect DNS entries\n\n" + basePrompt,
+			},
+			{
+				name:       "preserves_absolute_file_path",
+				body:       "/Users/alice/project/main.go fix bug",
+				wantPrefix: "/plan /Users/alice/project/main.go fix bug\n\n" + basePrompt,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, goalActive, applied := applyAntigravityDirectives(basePrompt, &RuntimeDirectives{
+					Runtime:    "antigravity",
+					Commands:   []string{"plan"},
+					PromptBody: tc.body,
+				})
+				if goalActive != tc.wantGoalActive {
+					t.Fatalf("goalActive = %v, want %v", goalActive, tc.wantGoalActive)
+				}
+				if !reflect.DeepEqual(applied, []string{"plan"}) {
+					t.Fatalf("applied = %v, want [plan]", applied)
+				}
+				if got != tc.wantPrefix {
+					t.Fatalf("finalPrompt = %q, want %q", got, tc.wantPrefix)
+				}
+			})
+		}
+	})
+
+	t.Run("enforces_directive_count_cap_name_length_and_whitespace_only_prompt", func(t *testing.T) {
+		many := make([]string, 0, MaxAntigravityDirectiveCommands+10)
+		many = append(many, strings.Repeat("x", MaxACPCommandNameLen+1))
+		for i := range MaxAntigravityDirectiveCommands + 10 {
+			many = append(many, fmt.Sprintf("cmd-%d", i))
+		}
+		got, goalActive, applied := applyAntigravityDirectives("   \n\t  ", &RuntimeDirectives{
+			Runtime:  "antigravity",
+			Commands: many,
+		})
+		if goalActive {
+			t.Fatal("goalActive = true, want false")
+		}
+		if len(applied) != MaxAntigravityDirectiveCommands {
+			t.Fatalf("len(applied) = %d, want MaxAntigravityDirectiveCommands (%d)", len(applied), MaxAntigravityDirectiveCommands)
+		}
+		if applied[0] != "cmd-0" {
+			t.Fatalf("applied[0] = %q, want cmd-0 (over-long slug must be dropped)", applied[0])
+		}
+		if strings.Contains(got, "\n\n") {
+			t.Fatalf("whitespace-only prompt must not append blank lines: %q", got)
 		}
 	})
 }

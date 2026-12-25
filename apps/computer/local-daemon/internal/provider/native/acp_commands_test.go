@@ -3,9 +3,12 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestParseACPAvailableCommands(t *testing.T) {
@@ -43,6 +46,99 @@ func TestParseACPAvailableCommands(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("parseACPAvailableCommands(object) = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("rejects_nested_object_envelopes_without_recursion_dos", func(t *testing.T) {
+		depth2 := json.RawMessage(`{"availableCommands":{"availableCommands":[{"name":"goal","description":"nested"}]}}`)
+		if got := parseACPAvailableCommands(depth2); got != nil {
+			t.Fatalf("parseACPAvailableCommands(depth2) = %#v, want nil", got)
+		}
+
+		const depth = 5000
+		var b strings.Builder
+		b.Grow(depth*24 + 32)
+		for range depth {
+			b.WriteString(`{"availableCommands":`)
+		}
+		b.WriteString(`[{"name":"goal"}]`)
+		for range depth {
+			b.WriteByte('}')
+		}
+		payload := json.RawMessage(b.String())
+
+		started := time.Now()
+		got := parseACPAvailableCommands(payload)
+		elapsed := time.Since(started)
+		if got != nil {
+			t.Fatalf("parseACPAvailableCommands(depth=5000) = %#v, want nil", got)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("parseACPAvailableCommands(depth=5000) took %v, expected non-recursive linear rejection", elapsed)
+		}
+	})
+
+	t.Run("enforces_command_count_name_description_and_hint_bounds", func(t *testing.T) {
+		entries := make([]map[string]any, 0, MaxACPAvailableCommands+50)
+		// Rejected 65-char name and accepted 64-char name.
+		tooLongName := strings.Repeat("a", MaxACPCommandNameLen+1)
+		exactMaxName := strings.Repeat("b", MaxACPCommandNameLen)
+		entries = append(entries,
+			map[string]any{"name": tooLongName, "description": "too long"},
+			map[string]any{
+				"name":        exactMaxName,
+				"description": strings.Repeat("d", MaxACPCommandDescriptionRunes+100),
+				"input":       map[string]any{"hint": strings.Repeat("h", MaxACPCommandHintRunes+80)},
+			},
+		)
+		for i := range MaxACPAvailableCommands + 20 {
+			entries = append(entries, map[string]any{
+				"name":        fmt.Sprintf("cmd-%d", i),
+				"description": "ok",
+			})
+		}
+		raw, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := parseACPAvailableCommands(raw)
+		if len(got) != MaxACPAvailableCommands {
+			t.Fatalf("len(got) = %d, want MaxACPAvailableCommands (%d)", len(got), MaxACPAvailableCommands)
+		}
+		if got[0].Name != exactMaxName {
+			t.Fatalf("got[0].Name = %q (len %d), want exact max-len name", got[0].Name, len(got[0].Name))
+		}
+		if utf8.RuneCountInString(got[0].Description) != MaxACPCommandDescriptionRunes {
+			t.Fatalf("description runes = %d, want %d", utf8.RuneCountInString(got[0].Description), MaxACPCommandDescriptionRunes)
+		}
+		if got[0].Input == nil || utf8.RuneCountInString(got[0].Input.Hint) != MaxACPCommandHintRunes {
+			t.Fatalf("hint = %+v, want %d runes", got[0].Input, MaxACPCommandHintRunes)
+		}
+	})
+
+	t.Run("strips_control_chars_ansi_escapes_and_collapses_newlines", func(t *testing.T) {
+		raw, err := json.Marshal([]map[string]any{
+			{
+				"name":        "goal",
+				"description": "\x1b[31mRun\x1b[0m\x00\r\n\t\x1b]0;window-title\x07until\x7f   done\nnow",
+				"input":       map[string]any{"hint": " \x00\x1b[1mobjective\x1b[0m\r\n\tline2\x7f "},
+			},
+			{
+				"name":        "clean-hint-only-ctrl",
+				"description": "\x00\x1b[31m\x1b[0m\x7f",
+				"input":       map[string]any{"hint": "\x00\x1b[32m\r\n\t"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := parseACPAvailableCommands(raw)
+		want := []RuntimeCommand{
+			{Name: "goal", Description: "Run until done now", Input: &RuntimeCommandInput{Hint: "objective line2"}},
+			{Name: "clean-hint-only-ctrl", Description: ""},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("parseACPAvailableCommands(ctrl/ansi) = %#v, want %#v", got, want)
 		}
 	})
 
@@ -125,6 +221,22 @@ func TestAntigravityCatalogProbePopulatesAvailableCommands(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("ProbeAntigravityWithOptions: %v", err)
+		}
+		if !reflect.DeepEqual(probe.AvailableCommands, want) {
+			t.Fatalf("probe.AvailableCommands = %#v, want %#v", probe.AvailableCommands, want)
+		}
+	})
+
+	t.Run("skip_model_catalog_captures_async_delayed_commands", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeAvailableCommandsEnv:      rawCommands,
+			agyFakeAvailableCommandsDelayEnv: "10",
+		})
+		probe, err := ProbeAntigravityWithOptions(t.Context(), h.inv, AntigravityProbeOptions{
+			SkipModelCatalog: true,
+		})
+		if err != nil {
+			t.Fatalf("ProbeAntigravityWithOptions(SkipModelCatalog): %v", err)
 		}
 		if !reflect.DeepEqual(probe.AvailableCommands, want) {
 			t.Fatalf("probe.AvailableCommands = %#v, want %#v", probe.AvailableCommands, want)

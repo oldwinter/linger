@@ -3,7 +3,12 @@ package native
 import (
 	"slices"
 	"strings"
+	"unicode"
 )
+
+// MaxAntigravityDirectiveCommands caps the number of hoisted Antigravity
+// slash commands prepended to a single ACP prompt.
+const MaxAntigravityDirectiveCommands = 8
 
 // RuntimeDirectives carries structured, explicit slash-command directives for
 // an Operation so the Local Daemon can hoist runtime-native commands (such as
@@ -29,6 +34,43 @@ func (d *RuntimeDirectives) Clone() *RuntimeDirectives {
 
 const antigravityGoalModeNote = "Goal mode note: while working toward the goal, send intermediate progress updates to the room with `--continuing` when appropriate. Once all verification criteria are satisfied (or if cancelled), deliver the final user-facing summary message to the room without `--continuing`."
 
+// isLeadingSlashCommandToken reports whether token is a slash-command token
+// (`^/[A-Za-z0-9][A-Za-z0-9_-]*$` with no interior `/`). Genuine filesystem
+// paths such as `/etc/hosts` contain a second `/` and return false.
+func isLeadingSlashCommandToken(token string) bool {
+	if len(token) < 2 || token[0] != '/' {
+		return false
+	}
+	if strings.IndexByte(token[1:], '/') >= 0 {
+		return false
+	}
+	return acpCommandNamePattern.MatchString(strings.ToLower(token[1:]))
+}
+
+// sanitizeAntigravityDirectivePromptBody trims surrounding whitespace and
+// strips any consecutive leading slash-command tokens (separated by spaces or
+// newlines) so PromptBody cannot smuggle extra chained commands such as
+// `/usage` or an untracked `/goal` onto the byte-0 directive prefix, while
+// preserving genuine filesystem paths like `/etc/hosts`.
+func sanitizeAntigravityDirectivePromptBody(raw string) string {
+	rest := strings.TrimSpace(raw)
+	for len(rest) > 0 && rest[0] == '/' {
+		idx := strings.IndexFunc(rest, unicode.IsSpace)
+		var token, after string
+		if idx < 0 {
+			token = rest
+		} else {
+			token = rest[:idx]
+			after = strings.TrimLeftFunc(rest[idx:], unicode.IsSpace)
+		}
+		if !isLeadingSlashCommandToken(token) {
+			break
+		}
+		rest = after
+	}
+	return rest
+}
+
 // applyAntigravityDirectives hoists validated Antigravity slash commands to
 // byte 0 of the ACP session/prompt text block after all LingerX context frames
 // have already been assembled into prompt.
@@ -43,9 +85,13 @@ func applyAntigravityDirectives(prompt string, dir *RuntimeDirectives) (finalPro
 	if targetRuntime != "" && !strings.EqualFold(targetRuntime, "antigravity") {
 		return prompt, false, nil
 	}
-	seen := make(map[string]struct{}, len(dir.Commands))
-	applied = make([]string, 0, len(dir.Commands))
+	limit := min(len(dir.Commands), MaxAntigravityDirectiveCommands)
+	seen := make(map[string]struct{}, limit)
+	applied = make([]string, 0, limit)
 	for _, raw := range dir.Commands {
+		if len(applied) >= MaxAntigravityDirectiveCommands {
+			break
+		}
 		name, ok := normalizeACPCommandName(raw)
 		if !ok || name == "usage" {
 			continue
@@ -70,12 +116,12 @@ func applyAntigravityDirectives(prompt string, dir *RuntimeDirectives) (finalPro
 	}
 	prefix := prefixBuilder.String()
 
-	body := strings.TrimSpace(dir.PromptBody)
+	body := sanitizeAntigravityDirectivePromptBody(dir.PromptBody)
 	header := prefix
 	if body != "" {
 		header = prefix + " " + body
 	}
-	if prompt != "" {
+	if strings.TrimSpace(prompt) != "" {
 		finalPrompt = header + "\n\n" + prompt
 	} else {
 		finalPrompt = header

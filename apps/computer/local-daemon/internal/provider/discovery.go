@@ -1389,6 +1389,7 @@ func DiagnosticsJSON(observations []RuntimeDiagnostic) (json.RawMessage, error) 
 		if wire[i].ExecutableOverride == "" {
 			wire[i].ExecutableOverrideSource = ""
 		}
+		wire[i].AvailableCommands = native.SanitizeRuntimeCommands(wire[i].AvailableCommands, redact.Text)
 	}
 	return json.Marshal(wire)
 }
