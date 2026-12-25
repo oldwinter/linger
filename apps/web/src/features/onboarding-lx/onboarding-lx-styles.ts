@@ -27,6 +27,11 @@ const ONBOARDING_LX_CSS = `
   background: rgba(5, 6, 10, 0.74);
 }
 
+:root[data-theme="dark"][data-theme-variant="black"]
+  .app-dialog.olx-modal-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.82);
+}
+
 .olx-backdrop {
   position: fixed;
   inset: 0;
@@ -41,6 +46,10 @@ const ONBOARDING_LX_CSS = `
 
 :root[data-theme="dark"] .olx-backdrop {
   background: rgba(5, 6, 10, 0.74);
+}
+
+:root[data-theme="dark"][data-theme-variant="black"] .olx-backdrop {
+  background: rgba(0, 0, 0, 0.82);
 }
 
 .olx-modal,
@@ -96,6 +105,27 @@ const ONBOARDING_LX_CSS = `
     0 2px 0 rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14);
   --olx-mini-bg: #13211e;
   --olx-switch-off: rgba(255, 255, 255, 0.18);
+  --olx-seg-off: rgba(255, 255, 255, 0.16);
+}
+
+:root[data-theme="dark"][data-theme-variant="black"] .olx-modal,
+:root[data-theme="dark"][data-theme-variant="black"] .olx-drawer-root,
+:root[data-theme="dark"][data-theme-variant="black"] .olx-starters-scope {
+  --olx-surface: var(--app-surface, #111111);
+  --olx-surface-soft: var(--app-surface-soft, #212121);
+  --olx-card-bg: #0c0c0c;
+  --olx-card-hover: #1a1a1a;
+  --olx-border: rgba(255, 255, 255, 0.12);
+  --olx-inner-stroke: rgba(255, 255, 255, 0.08);
+  --olx-text: var(--app-ink, #f0f0f0);
+  --olx-muted: var(--app-muted, #adadad);
+  --olx-keycap-bg: linear-gradient(180deg, #1f1f1f 0%, #141414 100%);
+  --olx-keycap-border: rgba(255, 255, 255, 0.16);
+  --olx-keycap-text: #f0f0f0;
+  --olx-keycap-shadow:
+    0 2px 0 rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --olx-mini-bg: #0b1613;
+  --olx-switch-off: rgba(255, 255, 255, 0.2);
   --olx-seg-off: rgba(255, 255, 255, 0.16);
 }
 

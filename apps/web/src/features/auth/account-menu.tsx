@@ -16,7 +16,13 @@ import {
   Sun02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import {
   countGatewayModeBusyItems,
@@ -64,6 +70,33 @@ import { cn } from "@/lib/cn";
 
 import { accountMenuMessages } from "./account-menu.messages";
 import { authMessages } from "./auth.messages";
+
+const ACCOUNT_THEME_OPTIONS = [
+  {
+    value: "system",
+    label: themeMessages.system,
+    icon: ComputerIcon,
+  },
+  {
+    value: "light",
+    label: themeMessages.light,
+    icon: Sun02Icon,
+  },
+  {
+    value: "dark",
+    label: themeMessages.dark,
+    icon: Moon02Icon,
+  },
+  {
+    value: "black",
+    label: themeMessages.black,
+    icon: MoonEclipseIcon,
+  },
+] as const satisfies ReadonlyArray<{
+  readonly value: ThemePreference;
+  readonly label: (typeof themeMessages)[keyof typeof themeMessages];
+  readonly icon: typeof ComputerIcon;
+}>;
 
 interface UpdatePresentation {
   // Compact single status line inside the Updates row when active.
@@ -674,35 +707,48 @@ export function AccountMenu({
                 className="grid grid-cols-2 gap-0.5 rounded-lg bg-app-hover p-0.5"
                 role="radiogroup"
               >
-                {(
-                  [
-                    {
-                      value: "system",
-                      label: themeMessages.system,
-                      icon: ComputerIcon,
-                    },
-                    {
-                      value: "light",
-                      label: themeMessages.light,
-                      icon: Sun02Icon,
-                    },
-                    {
-                      value: "dark",
-                      label: themeMessages.dark,
-                      icon: Moon02Icon,
-                    },
-                    {
-                      value: "black",
-                      label: themeMessages.black,
-                      icon: MoonEclipseIcon,
-                    },
-                  ] as const satisfies ReadonlyArray<{
-                    readonly value: ThemePreference;
-                    readonly label: (typeof themeMessages)[keyof typeof themeMessages];
-                    readonly icon: typeof ComputerIcon;
-                  }>
-                ).map((option) => {
+                {ACCOUNT_THEME_OPTIONS.map((option, index) => {
                   const active = preference === option.value;
+                  const focusable =
+                    active ||
+                    (!ACCOUNT_THEME_OPTIONS.some(
+                      (entry) => entry.value === preference,
+                    ) &&
+                      index === 0);
+                  const handleRadioKeyDown = (
+                    event: ReactKeyboardEvent<HTMLButtonElement>,
+                  ) => {
+                    let nextIndex: number | undefined;
+                    if (
+                      event.key === "ArrowRight" ||
+                      event.key === "ArrowDown"
+                    ) {
+                      nextIndex = (index + 1) % ACCOUNT_THEME_OPTIONS.length;
+                    } else if (
+                      event.key === "ArrowLeft" ||
+                      event.key === "ArrowUp"
+                    ) {
+                      nextIndex =
+                        (index - 1 + ACCOUNT_THEME_OPTIONS.length) %
+                        ACCOUNT_THEME_OPTIONS.length;
+                    } else if (event.key === "Home") {
+                      nextIndex = 0;
+                    } else if (event.key === "End") {
+                      nextIndex = ACCOUNT_THEME_OPTIONS.length - 1;
+                    }
+                    if (nextIndex === undefined) return;
+                    const next = ACCOUNT_THEME_OPTIONS[nextIndex];
+                    if (!next) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setPreference(next.value);
+                    const group = event.currentTarget.parentElement;
+                    const radios =
+                      group?.querySelectorAll<HTMLButtonElement>(
+                        '[role="radio"]',
+                      );
+                    radios?.[nextIndex]?.focus();
+                  };
                   return (
                     <button
                       aria-checked={active}
@@ -717,7 +763,9 @@ export function AccountMenu({
                         event.stopPropagation();
                         setPreference(option.value);
                       }}
+                      onKeyDown={handleRadioKeyDown}
                       role="radio"
+                      tabIndex={focusable ? 0 : -1}
                       type="button"
                     >
                       <Icon className="shrink-0" icon={option.icon} size={14} />
@@ -727,12 +775,29 @@ export function AccountMenu({
                 })}
               </div>
               <button
-                aria-pressed={atmosphere.preferences.enabled}
-                className="mt-1 flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
+                aria-pressed={
+                  atmosphere.suppressedByBlackTheme
+                    ? false
+                    : atmosphere.preferences.enabled
+                }
+                className={cn(
+                  "mt-1 flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs font-medium text-app-muted transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none",
+                  atmosphere.suppressedByBlackTheme
+                    ? "cursor-not-allowed opacity-60"
+                    : "hover:bg-app-hover hover:text-app-ink",
+                )}
+                data-atmosphere-state={
+                  atmosphere.suppressedByBlackTheme
+                    ? "paused-black"
+                    : atmosphere.preferences.enabled
+                      ? "active"
+                      : "off"
+                }
                 data-testid="account-menu-atmosphere-toggle"
-                data-voice-risk="never"
+                disabled={atmosphere.suppressedByBlackTheme}
                 onClick={(event) => {
                   event.stopPropagation();
+                  if (atmosphere.suppressedByBlackTheme) return;
                   atmosphere.setEnabled(!atmosphere.preferences.enabled);
                 }}
                 type="button"
@@ -748,19 +813,21 @@ export function AccountMenu({
                     }}
                   />
                   <span className="truncate">
-                    {atmosphere.preferences.enabled
-                      ? t(liveAtmosphereMessages.menuToggleOn, {
-                          phase: t(
-                            atmosphere.phase === "dawn"
-                              ? liveAtmosphereMessages.phaseDawn
-                              : atmosphere.phase === "noon"
-                                ? liveAtmosphereMessages.phaseNoon
-                                : atmosphere.phase === "dusk"
-                                  ? liveAtmosphereMessages.phaseDusk
-                                  : liveAtmosphereMessages.phaseNight,
-                          ),
-                        })
-                      : t(liveAtmosphereMessages.menuToggleOff)}
+                    {atmosphere.suppressedByBlackTheme
+                      ? t(liveAtmosphereMessages.suppressedByBlack)
+                      : atmosphere.preferences.enabled
+                        ? t(liveAtmosphereMessages.menuToggleOn, {
+                            phase: t(
+                              atmosphere.phase === "dawn"
+                                ? liveAtmosphereMessages.phaseDawn
+                                : atmosphere.phase === "noon"
+                                  ? liveAtmosphereMessages.phaseNoon
+                                  : atmosphere.phase === "dusk"
+                                    ? liveAtmosphereMessages.phaseDusk
+                                    : liveAtmosphereMessages.phaseNight,
+                            ),
+                          })
+                        : t(liveAtmosphereMessages.menuToggleOff)}
                   </span>
                 </span>
               </button>

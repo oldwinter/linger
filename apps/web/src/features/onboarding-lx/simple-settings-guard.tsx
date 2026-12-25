@@ -48,6 +48,7 @@ export function SimpleSettingsReturnBar({
     >
       <button
         className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        data-desktop-no-drag=""
         data-testid="simple-settings-back-btn"
         onClick={mode.returnToChat}
         type="button"
@@ -56,9 +57,10 @@ export function SimpleSettingsReturnBar({
         <span>{t(m.settingsBackToSimple)}</span>
       </button>
       {onboarding && pairing ? (
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5" data-desktop-no-drag="">
           <button
-            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-desktop-no-drag=""
             data-testid="simple-settings-quick-pair-phone"
             onClick={() => onboarding.openPhonePairing()}
             type="button"

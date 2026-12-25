@@ -6,8 +6,10 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
+import { useEffect, useId, useLayoutEffect, useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { shouldIgnoreWrappedKeyboardEvent } from "./wrapped-keyboard";
 import {
@@ -837,6 +839,15 @@ export function Act5SummaryStage({
    Web Desktop Wallpaper Preview Modal
    ========================================================================== */
 
+const DESKTOP_PREVIEW_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
 export function DesktopPreviewModal({
   open,
   previewDataUrl,
@@ -854,30 +865,92 @@ export function DesktopPreviewModal({
 }) {
   const t = useT();
   const paletteLabel = usePaletteLabel();
+  const titleId = useId();
+  const modalRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const modalEl = modalRef.current;
+    if (!modalEl) return;
+    if (!modalEl.contains(document.activeElement)) {
+      const firstFocusable = modalEl.querySelector<HTMLElement>(
+        DESKTOP_PREVIEW_FOCUSABLE_SELECTOR,
+      );
+      (firstFocusable ?? modalEl).focus({ preventScroll: true });
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        onClose();
+        return;
+      }
+      if (event.key === "Tab") {
+        const modalEl = modalRef.current;
+        if (!modalEl) return;
+        const focusables = Array.from(
+          modalEl.querySelectorAll<HTMLElement>(
+            DESKTOP_PREVIEW_FOCUSABLE_SELECTOR,
+          ),
+        ).filter(
+          (el) =>
+            !el.closest("[inert]") && el.getAttribute("aria-hidden") !== "true",
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          modalEl.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !modalEl.contains(active) || active === modalEl) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+          return;
+        }
+        if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+          return;
+        }
+        if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onClose, open]);
 
   if (!open) return null;
 
   return (
-    <div
-      aria-modal="true"
-      className="lxw-modal-backdrop is-open"
-      data-testid="wrapped-desktop-preview-modal"
-      role="dialog"
+    <ModalDialog
+      ariaLabel={t(m.desktopModalTitle)}
+      className="lxw-modal-dialog"
+      closeOnBackdrop
+      onClose={onClose}
     >
-      <button
-        aria-label={t(m.navClose)}
-        className="lxw-modal-dismiss"
-        data-voice-close
-        onClick={onClose}
+      <div
+        aria-labelledby={titleId}
+        className="lxw-desktop-modal"
+        data-testid="wrapped-desktop-preview-modal"
+        ref={modalRef}
         tabIndex={-1}
-        type="button"
-      />
-      <div className="lxw-desktop-modal">
+      >
         <div className="lxw-desktop-modal-head">
           <div>
-            <div className="lxw-desktop-modal-title">
+            <h2 className="lxw-desktop-modal-title" id={titleId}>
               {t(m.desktopModalTitle)}
-            </div>
+            </h2>
             <div className="lxw-desktop-modal-sub">{t(m.desktopModalSub)}</div>
           </div>
           <button
@@ -932,6 +1005,6 @@ export function DesktopPreviewModal({
           </button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

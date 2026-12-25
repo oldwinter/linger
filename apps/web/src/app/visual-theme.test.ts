@@ -178,4 +178,13 @@ describe("visual-theme.css contrast and globals.css laptop layout guards", () =>
       /@media\s*\(max-width:\s*70rem\)\s*\{[\s\S]*?\.app-room-layout\s+\.panel-sidebar/u,
     );
   });
+
+  it("binds Tailwind v4 dark: variant to LingerX data-theme=dark after @import rules", () => {
+    const visualImportIdx = globalsCss.indexOf('@import "./visual-theme.css";');
+    const customVariantIdx = globalsCss.indexOf(
+      '@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));',
+    );
+    expect(visualImportIdx).toBeGreaterThan(-1);
+    expect(customVariantIdx).toBeGreaterThan(visualImportIdx);
+  });
 });

@@ -2,7 +2,13 @@ import {
   ArrowRight01Icon,
   InformationCircleIcon,
 } from "@hugeicons/core-free-icons";
-import { type FormEvent, type KeyboardEvent, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useId,
+  useRef,
+  useState,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -40,6 +46,7 @@ export function AgentTaskCloseGuardBanner({
   onOpenItem,
 }: AgentTaskCloseGuardBannerProps) {
   const { t } = useTranslation();
+  const reasonId = useId();
   const [forceFormOpen, setForceFormOpen] = useState(false);
   const [reason, setReason] = useState("");
   const forceTriggerRef = useRef<HTMLButtonElement>(null);
@@ -81,13 +88,13 @@ export function AgentTaskCloseGuardBanner({
 
   return (
     <div
-      className="flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-foreground"
+      className="flex flex-col gap-2 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) p-2.5 text-xs text-foreground"
       data-testid="close-guard-banner"
       role="alert"
     >
       <div className="flex items-start gap-1.5">
         <Icon
-          className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400"
+          className="mt-0.5 shrink-0 text-app-warning"
           icon={InformationCircleIcon}
           size={14}
         />
@@ -137,7 +144,7 @@ export function AgentTaskCloseGuardBanner({
       {!forceFormOpen ? (
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           <button
-            className="inline-flex h-7 items-center rounded-md border border-amber-600/40 bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="inline-flex h-7 items-center rounded-md border border-(--app-status-warning-border) bg-app-surface px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             disabled={isSubmitting}
             onClick={() => setForceFormOpen(true)}
             ref={forceTriggerRef}
@@ -158,14 +165,14 @@ export function AgentTaskCloseGuardBanner({
         <form className="flex flex-col gap-1.5 pt-0.5" onSubmit={handleSubmit}>
           <label
             className="text-[11px] font-medium text-foreground"
-            htmlFor="agent-task-force-close-reason"
+            htmlFor={reasonId}
           >
             {t(m.closeGuardForceReasonLabel)}
           </label>
           <textarea
             className="min-h-[56px] w-full resize-none rounded-md border border-border bg-background px-2 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-1 focus:ring-ring"
             disabled={isSubmitting}
-            id="agent-task-force-close-reason"
+            id={reasonId}
             maxLength={500}
             onChange={(event) => setReason(event.target.value)}
             onKeyDown={handleForceFormKeyDown}
@@ -176,6 +183,7 @@ export function AgentTaskCloseGuardBanner({
           <div className="flex items-center gap-1.5">
             <button
               className="inline-flex h-7 items-center rounded-md bg-[var(--app-danger)] px-2.5 text-xs font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-40"
+              data-voice-risk="never"
               disabled={!reason.trim() || isSubmitting}
               onKeyDown={handleForceFormKeyDown}
               type="submit"

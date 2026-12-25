@@ -385,7 +385,7 @@ export function EngineLogsPanel({
           </div>
 
           {/* Scrollable Log Viewport with Smart Auto-Scroll Lock */}
-          <div className="relative overflow-hidden rounded-xl border border-border/80 bg-muted/35 dark:bg-black/40">
+          <div className="relative overflow-hidden rounded-xl border border-border/80 bg-app-canvas">
             <div
               className="h-72 overflow-y-auto overflow-x-auto px-3 py-2.5 font-mono text-[11.5px] leading-5 tabular-nums text-foreground/90 sm:h-80"
               data-auto-follow={autoFollow ? "true" : "false"}

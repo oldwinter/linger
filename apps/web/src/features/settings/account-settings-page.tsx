@@ -505,8 +505,10 @@ function LiveAtmosphereSettingRow() {
   const atmosphere = useLiveAtmosphere();
   const phaseLabel = atmospherePhaseLabel(atmosphere.phase, t);
   const manualPhasePinned = atmosphere.preferences.phaseOverride !== "auto";
+  const pausedByBlack = atmosphere.suppressedByBlackTheme;
+  const worldRadioSyncDisabled = manualPhasePinned || pausedByBlack;
   const worldRadioSyncActive =
-    !manualPhasePinned && atmosphere.preferences.syncWorldRadio;
+    !worldRadioSyncDisabled && atmosphere.preferences.syncWorldRadio;
   const previewState: "active" | "paused-black" | "off" = !atmosphere
     .preferences.enabled
     ? "off"
@@ -644,10 +646,18 @@ function LiveAtmosphereSettingRow() {
       <div className="flex flex-wrap items-center justify-end gap-2">
         <input
           aria-label={t(liveAtmosphereMessages.toggleLabel)}
-          checked={atmosphere.preferences.enabled}
-          className="agent-connector-switch"
+          checked={atmosphere.effectiveEnabled}
+          className={cn(
+            "agent-connector-switch",
+            pausedByBlack && "cursor-not-allowed opacity-50",
+          )}
+          data-atmosphere-state={previewState}
           data-testid="live-atmosphere-toggle"
-          onChange={(event) => atmosphere.setEnabled(event.target.checked)}
+          disabled={pausedByBlack}
+          onChange={(event) => {
+            if (pausedByBlack) return;
+            atmosphere.setEnabled(event.target.checked);
+          }}
           role="switch"
           type="checkbox"
         />
@@ -656,6 +666,7 @@ function LiveAtmosphereSettingRow() {
             <Select
               align="right"
               aria-label={t(liveAtmosphereMessages.phaseLabel)}
+              disabled={pausedByBlack}
               onValueChange={(value) => {
                 if (
                   value === "auto" ||
@@ -690,6 +701,7 @@ function LiveAtmosphereSettingRow() {
               <Select
                 align="right"
                 aria-label={t(liveAtmosphereMessages.locationLabel)}
+                disabled={pausedByBlack}
                 onValueChange={(value) => {
                   atmosphere.setCityId(value === "__local__" ? null : value);
                 }}
@@ -710,32 +722,35 @@ function LiveAtmosphereSettingRow() {
               aria-pressed={worldRadioSyncActive}
               className={cn(
                 "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-                manualPhasePinned
+                worldRadioSyncDisabled
                   ? "cursor-not-allowed border-border/60 bg-muted/45 text-muted-foreground/65"
                   : worldRadioSyncActive
                     ? "border-foreground/85 bg-foreground text-background shadow-xs hover:bg-foreground/90"
                     : "border-border bg-transparent text-muted-foreground hover:border-border-hover hover:bg-muted/50 hover:text-foreground",
               )}
               data-sync-state={
-                manualPhasePinned
-                  ? "disabled-manual"
-                  : worldRadioSyncActive
-                    ? "on"
-                    : "off"
+                pausedByBlack
+                  ? "paused-black"
+                  : manualPhasePinned
+                    ? "disabled-manual"
+                    : worldRadioSyncActive
+                      ? "on"
+                      : "off"
               }
               data-testid="live-atmosphere-world-radio-sync"
-              data-voice-risk="never"
-              disabled={manualPhasePinned}
+              disabled={worldRadioSyncDisabled}
               onClick={() => {
-                if (manualPhasePinned) return;
+                if (worldRadioSyncDisabled) return;
                 atmosphere.setSyncWorldRadio(
                   !atmosphere.preferences.syncWorldRadio,
                 );
               }}
               title={
-                manualPhasePinned
-                  ? t(liveAtmosphereMessages.syncWorldRadioAutoOnlyHint)
-                  : t(liveAtmosphereMessages.syncWorldRadioHint)
+                pausedByBlack
+                  ? t(liveAtmosphereMessages.suppressedByBlack)
+                  : manualPhasePinned
+                    ? t(liveAtmosphereMessages.syncWorldRadioAutoOnlyHint)
+                    : t(liveAtmosphereMessages.syncWorldRadioHint)
               }
               type="button"
             >
@@ -746,7 +761,7 @@ function LiveAtmosphereSettingRow() {
                   aria-hidden="true"
                   className={cn(
                     "size-1.5 shrink-0 rounded-full",
-                    manualPhasePinned
+                    worldRadioSyncDisabled
                       ? "bg-muted-foreground/45"
                       : "border border-current opacity-70",
                   )}

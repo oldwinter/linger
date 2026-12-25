@@ -590,7 +590,7 @@ export function WorkflowTemplatesPanel({
         ) : null}
         {validationErrors.length > 0 ? (
           <div
-            className="rounded-lg border border-red-300/50 bg-red-50/60 p-3 text-xs text-red-800"
+            className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs text-(--app-status-danger-text)"
             role="alert"
           >
             <p className="font-medium">{t(m.workflowInvalid)}</p>
@@ -656,7 +656,7 @@ export function WorkflowTemplatesPanel({
                         : t(m.workflowNoArtifacts)}
                     </span>
                     {row.blockedBy.length > 0 ? (
-                      <span className="text-red-700">
+                      <span className="text-app-danger">
                         {t(m.workflowBlocked, {
                           steps: row.blockedBy.join(", "),
                         })}
@@ -964,7 +964,7 @@ function WorkflowRunView({
               <span className="text-app-muted">{stepLabels[step.status]}</span>
             </div>
             {step.error ? (
-              <p className="mt-2 text-[11px] text-red-700">{step.error}</p>
+              <p className="mt-2 text-[11px] text-app-danger">{step.error}</p>
             ) : null}
             <div className="mt-2 flex flex-wrap gap-1.5">
               {step.status === "awaiting_confirmation" ? (

@@ -90,7 +90,7 @@ export function AgentTaskDecisionCard({
 
   return (
     <div
-      className="rounded-[10px] border border-border bg-foreground/[0.025] p-2 dark:bg-foreground/[0.04]"
+      className="rounded-[10px] border border-border bg-app-surface-soft/50 p-2"
       data-testid={`sidebar-decision-${decision.decision_id}`}
     >
       <DecisionCard
@@ -231,7 +231,7 @@ function QuickReplyQuestionCard({
 
   return (
     <div
-      className="rounded-[10px] border border-border bg-foreground/[0.03] p-2.5 dark:bg-foreground/[0.04]"
+      className="rounded-[10px] border border-border bg-app-surface-soft/55 p-2.5"
       data-testid={`sidebar-decision-${decision.decision_id}`}
     >
       <div className="mb-2 flex items-start justify-between gap-2">
@@ -247,7 +247,7 @@ function QuickReplyQuestionCard({
 
       {submitted ? (
         <p
-          className="flex items-center gap-1.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400"
+          className="flex items-center gap-1.5 py-1 text-xs font-medium text-app-success"
           role="status"
         >
           <Icon icon={Tick02Icon} size={13} />
@@ -267,10 +267,10 @@ function QuickReplyQuestionCard({
                   className={cn(
                     "flex min-h-[34px] w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] leading-[19px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50",
                     isFirst && !isCheckbox
-                      ? "bg-card shadow-outline hover:bg-card/80 dark:bg-muted dark:hover:bg-muted/80"
+                      ? "bg-app-surface shadow-outline hover:bg-app-hover"
                       : isSelected
-                        ? "bg-foreground/[0.07] dark:bg-foreground/[0.1]"
-                        : "hover:bg-foreground/[0.05]",
+                        ? "bg-app-selected"
+                        : "hover:bg-app-hover",
                   )}
                   disabled={!canDecide || submitting}
                   key={option.id}

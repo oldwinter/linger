@@ -2112,4 +2112,29 @@ describe("ActionCenterDrawer", () => {
     const recentSection = screen.getByTestId("live-center-recently-completed");
     expect(recentSection.querySelector(".uppercase")).toBeNull();
   });
+
+  it("uses the defined --app-overlay scrim token and attaches action-center-backdrop clearance", () => {
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={[]}
+          onClose={vi.fn()}
+          rooms={[]}
+          runningRoomIds={[]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    const backdrop = screen.getByTestId("action-center-backdrop");
+    expect(backdrop).toHaveClass("action-center-backdrop");
+
+    const scrim = screen.getByTestId("action-center-scrim");
+    expect(scrim.className).toContain("bg-(--app-overlay)");
+    expect(scrim.className).not.toContain("--app-backdrop");
+
+    const drawer = screen.getByTestId("action-center-drawer");
+    expect(drawer).toHaveClass("action-center-drawer-panel");
+    expect(drawer).toHaveAttribute("data-desktop-no-drag", "");
+  });
 });
