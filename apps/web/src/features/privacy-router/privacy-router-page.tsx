@@ -512,7 +512,10 @@ export function PrivacyRouterPage({
           </section>
 
           {enterpriseLock?.active ? (
-            <EnterprisePolicyLockCard lock={enterpriseLock} />
+            <EnterprisePolicyLockCard
+              key={`enterprise-lock:${tenantId}:${computerId ?? ""}`}
+              lock={enterpriseLock}
+            />
           ) : null}
 
           <PrivacyAirlockSettingsPanel
@@ -527,7 +530,7 @@ export function PrivacyRouterPage({
               updatePolicy.isPending ||
               Boolean(enterpriseLock?.privacyAirlockLocked)
             }
-            key={`airlock-panel:${computerId ?? ""}`}
+            key={`airlock-panel:${tenantId}:${computerId ?? ""}`}
             onLocalClassifierChange={handleLocalClassifierChange}
             onPolicyModeChange={handlePolicyModeChange}
             onPurgeSession={handlePurgeSession}
@@ -547,7 +550,7 @@ export function PrivacyRouterPage({
             }
             compareResult={compareClassifiers.data ?? null}
             isComparing={compareClassifiers.isPending}
-            key={`dry-run:${computerId ?? ""}`}
+            key={`dry-run:${tenantId}:${computerId ?? ""}`}
             onRunTest={handleRunDryRun}
             policy={overview.policy}
           />
@@ -555,6 +558,7 @@ export function PrivacyRouterPage({
           {teamHubRuntime && resolvedTenantId && computerId ? (
             <AutoreviewConsoleSection
               computerId={computerId}
+              key={`autoreview:${resolvedTenantId}:${computerId}`}
               tenantId={resolvedTenantId}
             />
           ) : null}
@@ -573,6 +577,7 @@ export function PrivacyRouterPage({
             ) : null}
             <SavingsCockpitCard
               isUpdatingReferenceModel={setReferenceModel.isPending}
+              key={`savings:${tenantId}:${computerId ?? ""}`}
               onSelectReferenceModel={handleSelectReferenceModel}
               pricingModels={pricingModels}
               snapshot={overview.savings}
@@ -581,7 +586,10 @@ export function PrivacyRouterPage({
         </div>
       )}
 
-      <LocalCredentialVaultSection highlight={highlightVault} />
+      <LocalCredentialVaultSection
+        highlight={highlightVault}
+        key={`vault:${tenantId}`}
+      />
     </div>
   );
 }

@@ -22,6 +22,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { cn } from "@/lib/cn";
 import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
@@ -104,6 +105,8 @@ export function parseHelperMaterialEntries({
  */
 export function HelperWorkspaceBar({
   activeRunsCount = 0,
+  deleteKnowledgeError = null,
+  deletingKnowledgeSourceIds,
   documents = [],
   guardrailsSlot,
   helper,
@@ -114,6 +117,7 @@ export function HelperWorkspaceBar({
   onCompleteGoal,
   onConfigureReminders,
   onDeleteKnowledgeSource,
+  onDismissDeleteKnowledgeError,
   onInspectGoal,
   onRestore,
   onReuseExperience,
@@ -123,6 +127,8 @@ export function HelperWorkspaceBar({
   workItems = [],
 }: {
   readonly activeRunsCount?: number;
+  readonly deleteKnowledgeError?: string | null;
+  readonly deletingKnowledgeSourceIds?: ReadonlySet<string>;
   readonly documents?: readonly TeamHubDocument[];
   readonly guardrailsSlot?: ReactNode;
   readonly helper: HelperProfileSummary;
@@ -133,6 +139,7 @@ export function HelperWorkspaceBar({
   readonly onCompleteGoal?: (item: TeamHubWorkItem) => void;
   readonly onConfigureReminders?: () => void;
   readonly onDeleteKnowledgeSource?: (sourceId: string) => void;
+  readonly onDismissDeleteKnowledgeError?: () => void;
   readonly onInspectGoal?: (item: TeamHubWorkItem) => void;
   readonly onRestore?: () => void;
   readonly onReuseExperience?: () => void;
@@ -276,6 +283,7 @@ export function HelperWorkspaceBar({
 
   // Reference helper: Quiet Q&A + saved materials
   if (helper.purpose === "reference") {
+    const hiddenMaterialsCount = Math.max(0, materials.length - 6);
     return (
       <section
         aria-label={t(m.workspaceReferenceHeading)}
@@ -293,10 +301,25 @@ export function HelperWorkspaceBar({
               <Icon icon={BookOpen01Icon} size={13} />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block truncate font-medium text-foreground">
-                {materials.length > 0
-                  ? t(m.workspaceMaterialsCount, { count: materials.length })
-                  : t(m.workspaceReferenceHeading)}
+              <span className="flex items-center gap-1.5 font-medium text-foreground">
+                <span className="truncate">
+                  {materials.length > 0
+                    ? t(m.workspaceMaterialsCount, { count: materials.length })
+                    : t(m.workspaceReferenceHeading)}
+                </span>
+                {hiddenMaterialsCount > 0 ? (
+                  <span
+                    aria-label={t(uxr.helperMaterialsOverflowAria, {
+                      count: hiddenMaterialsCount,
+                    })}
+                    className="inline-flex shrink-0 items-center rounded-full bg-muted px-1.5 py-0.5 text-2xs font-medium tabular-nums text-muted-foreground"
+                    data-testid="helper-materials-overflow-badge"
+                  >
+                    {t(uxr.helperMaterialsOverflowBadge, {
+                      count: hiddenMaterialsCount,
+                    })}
+                  </span>
+                ) : null}
               </span>
               <span className="block truncate text-2xs text-app-muted">
                 {helper.expectation || t(m.workspaceReferenceQuiet)}
@@ -328,6 +351,26 @@ export function HelperWorkspaceBar({
             </div>
           ) : null}
         </div>
+        {deleteKnowledgeError ? (
+          <div
+            className="flex items-center justify-between gap-2 border-t border-border bg-(--app-status-danger-surface) px-3.5 py-2 text-xs text-(--app-status-danger-text)"
+            data-testid="helper-delete-knowledge-error"
+            role="alert"
+          >
+            <span className="min-w-0 flex-1">{deleteKnowledgeError}</span>
+            {onDismissDeleteKnowledgeError ? (
+              <Button
+                data-voice-close=""
+                onClick={onDismissDeleteKnowledgeError}
+                size="compact"
+                tone="ghost"
+                type="button"
+              >
+                {t(uxr.dismissAction)}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         {expanded ? (
           <div className="border-t border-border bg-muted/25 px-3.5 py-2.5">
             {materials.length === 0 ? (
@@ -335,50 +378,77 @@ export function HelperWorkspaceBar({
                 {t(m.workspaceMaterialEmpty)}
               </p>
             ) : (
-              <ul className="space-y-1.5">
-                {materials.slice(0, 6).map((entry) => (
-                  <li
-                    className="flex items-start justify-between gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-1.5"
-                    key={entry.id}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-medium text-foreground">
-                        {entry.title}
-                      </p>
-                      {entry.preview ? (
-                        <p className="mt-0.5 truncate text-2xs text-app-muted">
-                          {entry.preview}
-                        </p>
-                      ) : null}
-                      {entry.provenance ? (
-                        <p className="mt-0.5 truncate text-2xs text-app-subtle">
-                          {t(m.saveSnippetSourceLabel, {
-                            source: entry.provenance,
-                          })}
-                        </p>
-                      ) : null}
-                    </div>
-                    {entry.knowledgeSourceId &&
-                    helper.canWriteMaterials &&
-                    onDeleteKnowledgeSource ? (
-                      <Button
-                        aria-label={t(a11y.removeMaterialTarget, {
-                          title: entry.title,
-                        })}
-                        data-voice-risk="never"
-                        onClick={() =>
-                          onDeleteKnowledgeSource(entry.knowledgeSourceId!)
-                        }
-                        size="compactIcon"
-                        tone="ghost"
-                        type="button"
+              <>
+                <ul className="space-y-1.5">
+                  {materials.slice(0, 6).map((entry) => {
+                    const isDeleting = Boolean(
+                      entry.knowledgeSourceId &&
+                      deletingKnowledgeSourceIds?.has(entry.knowledgeSourceId),
+                    );
+                    return (
+                      <li
+                        className="flex items-start justify-between gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-1.5"
+                        key={entry.id}
                       >
-                        <Icon icon={Delete02Icon} size={13} />
-                      </Button>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium text-foreground">
+                            {entry.title}
+                          </p>
+                          {entry.preview ? (
+                            <p className="mt-0.5 truncate text-2xs text-app-muted">
+                              {entry.preview}
+                            </p>
+                          ) : null}
+                          {entry.provenance ? (
+                            <p className="mt-0.5 truncate text-2xs text-app-subtle">
+                              {t(m.saveSnippetSourceLabel, {
+                                source: entry.provenance,
+                              })}
+                            </p>
+                          ) : null}
+                        </div>
+                        {entry.knowledgeSourceId &&
+                        helper.canWriteMaterials &&
+                        onDeleteKnowledgeSource ? (
+                          <Button
+                            aria-label={t(a11y.removeMaterialTarget, {
+                              title: entry.title,
+                            })}
+                            data-voice-risk="never"
+                            disabled={isDeleting}
+                            loading={isDeleting}
+                            onClick={() =>
+                              onDeleteKnowledgeSource(entry.knowledgeSourceId!)
+                            }
+                            size="compactIcon"
+                            tone="ghost"
+                            type="button"
+                          >
+                            <Icon icon={Delete02Icon} size={13} />
+                          </Button>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+                {hiddenMaterialsCount > 0 ? (
+                  <p
+                    className="mt-2 flex items-center gap-1.5 text-2xs text-app-muted tabular-nums"
+                    data-testid="helper-materials-overflow-row"
+                  >
+                    <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                      {t(uxr.helperMaterialsOverflowBadge, {
+                        count: hiddenMaterialsCount,
+                      })}
+                    </span>
+                    <span>
+                      {t(uxr.helperMaterialsOverflowAria, {
+                        count: hiddenMaterialsCount,
+                      })}
+                    </span>
+                  </p>
+                ) : null}
+              </>
             )}
           </div>
         ) : null}
@@ -387,6 +457,10 @@ export function HelperWorkspaceBar({
   }
 
   // Goal helper: Multiple goals, parallel progress, pending user choices, completion
+  const hiddenCompletedGoalsCount = Math.max(
+    0,
+    goalSummary.completedGoals.length - 3,
+  );
   return (
     <section
       aria-label={t(m.workspaceGoalsHeading)}
@@ -424,10 +498,25 @@ export function HelperWorkspaceBar({
               </span>
             ) : null}
             {goalSummary.completedGoals.length > 0 ? (
-              <span className="whitespace-nowrap text-2xs text-app-muted tabular-nums">
-                {t(m.workspaceCompletedCount, {
-                  count: goalSummary.completedGoals.length,
-                })}
+              <span className="inline-flex items-center gap-1 whitespace-nowrap text-2xs text-app-muted tabular-nums">
+                <span>
+                  {t(m.workspaceCompletedCount, {
+                    count: goalSummary.completedGoals.length,
+                  })}
+                </span>
+                {hiddenCompletedGoalsCount > 0 ? (
+                  <span
+                    aria-label={t(uxr.helperGoalsOverflowAria, {
+                      count: hiddenCompletedGoalsCount,
+                    })}
+                    className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground"
+                    data-testid="helper-goals-overflow-badge"
+                  >
+                    {t(uxr.helperGoalsOverflowBadge, {
+                      count: hiddenCompletedGoalsCount,
+                    })}
+                  </span>
+                ) : null}
               </span>
             ) : null}
           </span>
@@ -535,6 +624,23 @@ export function HelperWorkspaceBar({
                   </span>
                 </li>
               ))}
+              {hiddenCompletedGoalsCount > 0 ? (
+                <li
+                  className="flex items-center gap-1.5 px-2.5 py-1 text-2xs text-app-muted tabular-nums"
+                  data-testid="helper-goals-overflow-row"
+                >
+                  <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                    {t(uxr.helperGoalsOverflowBadge, {
+                      count: hiddenCompletedGoalsCount,
+                    })}
+                  </span>
+                  <span>
+                    {t(uxr.helperGoalsOverflowAria, {
+                      count: hiddenCompletedGoalsCount,
+                    })}
+                  </span>
+                </li>
+              ) : null}
             </ul>
           )}
         </div>

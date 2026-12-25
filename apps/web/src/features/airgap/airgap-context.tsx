@@ -39,6 +39,7 @@ const DEFAULT_AIRGAP_CONTEXT: AirgapRuntimeState = {
   available: false,
   enabled: false,
   busy: false,
+  error: null,
   orgPolicyLocked: false,
   blockedCount: 0,
   enforcement: defaultEnforcement(false),
@@ -73,6 +74,12 @@ function hasAirgapStateChange(
     return true;
   }
   if (patch.busy !== undefined && patch.busy !== prev.busy) {
+    return true;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(patch, "error") &&
+    patch.error !== prev.error
+  ) {
     return true;
   }
   if (
@@ -128,6 +135,7 @@ export function AirgapProvider({
     available: initialState?.available ?? false,
     enabled: initialState?.enabled ?? false,
     busy: initialState?.busy ?? false,
+    error: initialState?.error ?? null,
     orgPolicyLocked: initialState?.orgPolicyLocked ?? false,
     updatedAt: initialState?.updatedAt,
     source: initialState?.source,
@@ -171,6 +179,7 @@ export function AirgapProvider({
     const e = syncState.enforcement;
     return {
       ...syncState,
+      error: syncState.error ?? null,
       orgPolicyLocked: Boolean(syncState.orgPolicyLocked),
       hasUnreachableProcess:
         e.desktop === "unreachable" ||

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { showToast } from "@/components/ui/toast-store";
 import { useRoomWorkItems } from "@/features/rooms/chat/use-room-work-items";
@@ -21,6 +21,7 @@ import type {
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import { ActiveGuardrailsPill } from "./guardrails-lingerx/active-guardrails-pill";
@@ -115,6 +116,21 @@ export function HelperRoomWorkspace({
     null,
   );
   const [reuseOpen, setReuseOpen] = useState(false);
+  const [deleteKnowledgeError, setDeleteKnowledgeError] = useState<
+    string | null
+  >(null);
+  const [deletingKnowledgeSourceIds, setDeletingKnowledgeSourceIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const deletingKnowledgeIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const overviewQuery = useQuery({
     ...helperOverviewQueryOptions(client, tenantId, agentActorId),
@@ -363,6 +379,38 @@ export function HelperRoomWorkspace({
       }),
   });
 
+  async function handleDeleteKnowledgeSource(sourceId: string) {
+    if (deletingKnowledgeIdsRef.current.has(sourceId)) return;
+    deletingKnowledgeIdsRef.current.add(sourceId);
+    setDeleteKnowledgeError(null);
+    setDeletingKnowledgeSourceIds((prev) => {
+      const next = new Set(prev);
+      next.add(sourceId);
+      return next;
+    });
+    try {
+      await deleteKnowledgeMutation.mutateAsync(sourceId);
+    } catch (cause) {
+      if (mountedRef.current) {
+        const message =
+          cause instanceof TeamHubError && cause.message.trim()
+            ? cause.message
+            : t(uxr.helperDeleteKnowledgeFailed);
+        setDeleteKnowledgeError(message);
+      }
+    } finally {
+      deletingKnowledgeIdsRef.current.delete(sourceId);
+      if (mountedRef.current) {
+        setDeletingKnowledgeSourceIds((prev) => {
+          if (!prev.has(sourceId)) return prev;
+          const next = new Set(prev);
+          next.delete(sourceId);
+          return next;
+        });
+      }
+    }
+  }
+
   const archiveError = archiveMutation.error
     ? archiveMutation.error instanceof TeamHubError &&
       archiveMutation.error.message
@@ -380,6 +428,8 @@ export function HelperRoomWorkspace({
     <>
       <HelperWorkspaceBar
         activeRunsCount={activeRunsCount}
+        deleteKnowledgeError={deleteKnowledgeError}
+        deletingKnowledgeSourceIds={deletingKnowledgeSourceIds}
         documents={documents}
         guardrailsSlot={
           !helper.archived && resolvedAgent ? (
@@ -406,8 +456,9 @@ export function HelperRoomWorkspace({
         onCompleteGoal={(item) => setCompletingItem(item)}
         onConfigureReminders={onOpenRoutines}
         onDeleteKnowledgeSource={(sourceId) =>
-          deleteKnowledgeMutation.mutate(sourceId)
+          void handleDeleteKnowledgeSource(sourceId)
         }
+        onDismissDeleteKnowledgeError={() => setDeleteKnowledgeError(null)}
         onInspectGoal={() => onOpenTaskPanel()}
         onRestore={helper.canArchive ? onOpenRestore : undefined}
         onReuseExperience={() => setReuseOpen(true)}
