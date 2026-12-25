@@ -1,0 +1,1622 @@
+[
+  {
+    "entry": "models",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 2,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 2,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 3,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 3,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "windows",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "windows",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "intel",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "intel",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "linux",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "linux",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "unknown",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "unknown",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "partial",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "partial",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "free23",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "free23",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "free29",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "free29",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "low",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "low",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "missing",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "missing",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "auto",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "auto",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "unavailable",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "unavailable",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "wrong",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "wrong",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "denied",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "denied",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "blocked",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "blocked",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "offline",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": true,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "offline",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": true,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "flight",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "flight",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "readonly",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": true,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "readonly",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": true,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "retry",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "重试 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"重试 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 重试",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "retry",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "重试 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"重试 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 重试",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "ready",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "ready",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "windows",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "windows",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "unknown",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "unknown",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "low",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "low",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "flight",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "flight",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "missing",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "models",
+    "s": "missing",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 2,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 2,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 3,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "ready",
+    "lang": "zh-CN",
+    "attempt": 3,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "windows",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "windows",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "intel",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "intel",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "linux",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "linux",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "unknown",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "unknown",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "partial",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "partial",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "free23",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "free23",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "free29",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "free29",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "low",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "low",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "missing",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "missing",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "auto",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "auto",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "unavailable",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "unavailable",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "wrong",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "wrong",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "denied",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "denied",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "blocked",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "blocked",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "offline",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": true,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "offline",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "flight",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "flight",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "readonly",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "下载 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": true,
+    "ax": "- button \"下载 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "readonly",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "下载 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": true,
+    "ax": "- button \"下载 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 下载",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "retry",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "重试 Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 FunASR Nano。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"重试 Qwen3-ASR 1.7B (8-bit)\" [disabled]: 重试",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "retry",
+    "lang": "zh-CN",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "重试 Qwen3-TTS CustomVoice（8-bit）",
+    "hint": [
+      "需要 Apple 芯片 Mac（M 系列）；当前电脑推荐使用跨平台的 Kokoro v1.1（中英文混读）。"
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"重试 Qwen3-TTS CustomVoice（8-bit）\" [disabled]: 重试",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "ready",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "ready",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "windows",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "windows",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "unknown",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "unknown",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "low",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "low",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "flight",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "flight",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "missing",
+    "lang": "en",
+    "attempt": 1,
+    "role": "asr",
+    "disabled": true,
+    "name": "Download Qwen3-ASR 1.7B (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-ASR 1.7B (8-bit)\" [disabled]: Download",
+    "calls": []
+  },
+  {
+    "entry": "voice",
+    "s": "missing",
+    "lang": "en",
+    "attempt": 1,
+    "role": "tts",
+    "disabled": true,
+    "name": "Download Qwen3-TTS CustomVoice (8-bit)",
+    "hint": [
+      "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer."
+    ],
+    "lightDisabled": false,
+    "ax": "- button \"Download Qwen3-TTS CustomVoice (8-bit)\" [disabled]: Download",
+    "calls": []
+  }
+]
