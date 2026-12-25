@@ -42,6 +42,7 @@ import type {
   OpenKitchenSessionView,
   OpenKitchenWindow,
 } from "./open-kitchen-types";
+import { WatchPipPopOutButton } from "./watch-pip-lingerx/watch-pip-controls";
 
 const LazyOpenKitchenExpandedModal = lazy(() =>
   import("./open-kitchen-expanded-modal").then((mod) => ({
@@ -461,6 +462,12 @@ export function OpenKitchenViewportCard({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {isActive ? (
+              <WatchPipPopOutButton
+                mode="popout"
+                sessionId={session.sessionId}
+              />
+            ) : null}
             {isActive ? (
               <button
                 aria-label={t(m.emergencyStopAria)}

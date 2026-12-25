@@ -29,6 +29,7 @@ import type {
   OpenKitchenProfileSitesSnapshot,
   OpenKitchenWindow,
 } from "./open-kitchen-types";
+import { WatchPipPreferencesCard } from "./watch-pip-lingerx/watch-pip-controls";
 
 function formatCompactBytes(bytes: number): string {
   if (bytes <= 0) return "—";
@@ -386,6 +387,7 @@ export function OpenKitchenSessionsSection({
           })}
         </ul>
       )}
+      {!compact ? <WatchPipPreferencesCard /> : null}
     </section>
   );
 }

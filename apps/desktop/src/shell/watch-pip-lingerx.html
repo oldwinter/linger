@@ -1,0 +1,972 @@
+<!doctype html>
+<!--
+  LingerX Floating Watch PiP Window (Alma A9 Phase 1)
+  Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone,
+  ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src app:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title data-t="pageTitle">LingerX Watch PiP</title>
+    <style>
+      @font-face {
+        font-family: "Geist";
+        src: url("app://watch-pip/geist.woff2") format("woff2");
+        font-weight: 100 900;
+        font-display: swap;
+      }
+
+      :root {
+        color-scheme: dark;
+        --pip-bg: rgba(18, 19, 23, 0.88);
+        --pip-surface: rgba(26, 28, 34, 0.82);
+        --pip-surface-strong: rgba(20, 22, 28, 0.92);
+        --pip-border: rgba(255, 255, 255, 0.14);
+        --pip-text: #f4f5f7;
+        --pip-muted: rgba(244, 245, 247, 0.72);
+        --pip-pill-bg: rgba(15, 17, 22, 0.76);
+        --pip-btn-bg: rgba(24, 26, 33, 0.84);
+        --pip-btn-hover: rgba(44, 48, 60, 0.94);
+        --pip-primary-bg: #f59e0b;
+        --pip-primary-text: #111318;
+        --pip-danger-bg: #dc2626;
+        --pip-danger-hover: #b91c1c;
+        --pip-danger-text: #ffffff;
+        --pip-veil-bg: rgba(14, 16, 22, 0.78);
+        --pip-amber-bg: rgba(245, 158, 11, 0.18);
+        --pip-amber-border: rgba(245, 158, 11, 0.5);
+        --pip-amber-text: #fde68a;
+        --pip-emerald: #10b981;
+      }
+
+      [data-theme="light"] {
+        color-scheme: light;
+        --pip-bg: rgba(246, 247, 250, 0.92);
+        --pip-surface: rgba(255, 255, 255, 0.88);
+        --pip-surface-strong: rgba(255, 255, 255, 0.95);
+        --pip-border: rgba(15, 23, 42, 0.12);
+        --pip-text: #0f172a;
+        --pip-muted: rgba(15, 23, 42, 0.68);
+        --pip-pill-bg: rgba(255, 255, 255, 0.86);
+        --pip-btn-bg: rgba(255, 255, 255, 0.9);
+        --pip-btn-hover: rgba(241, 245, 249, 0.98);
+        --pip-primary-bg: #d97706;
+        --pip-primary-text: #ffffff;
+        --pip-veil-bg: rgba(248, 250, 252, 0.86);
+        --pip-amber-bg: rgba(217, 119, 6, 0.12);
+        --pip-amber-border: rgba(217, 119, 6, 0.36);
+        --pip-amber-text: #92400e;
+      }
+
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        font-family:
+          "Geist",
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+        background: var(--pip-bg);
+        color: var(--pip-text);
+        user-select: none;
+        -webkit-user-select: none;
+      }
+
+      .pip-root {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        background: var(--pip-bg);
+        border: 1px solid var(--pip-border);
+        border-radius: 12px;
+        overflow: hidden;
+        -webkit-app-region: drag;
+        transition:
+          opacity 420ms cubic-bezier(0.22, 1, 0.36, 1),
+          transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .pip-root.is-completing {
+        opacity: 0;
+        transform: scale(0.94);
+      }
+
+      .pip-stage {
+        position: relative;
+        flex: 1 1 auto;
+        min-height: 0;
+        width: 100%;
+        background: #0d0f14;
+        overflow: hidden;
+      }
+
+      [data-theme="light"] .pip-stage.is-empty {
+        background: #f1f5f9;
+      }
+
+      .pip-frame {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        pointer-events: none;
+      }
+
+      .pip-empty {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 16px;
+        text-align: center;
+        font-size: 12px;
+        color: var(--pip-muted);
+      }
+
+      .pip-cursor-ring {
+        position: absolute;
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        border: 2px solid #f59e0b;
+        background: rgba(245, 158, 11, 0.22);
+        box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.14);
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+        transition:
+          left 140ms ease-out,
+          top 140ms ease-out;
+      }
+
+      /* Top-right Control Fog action bar: hidden at rest, fades in on hover/focus */
+      .pip-control-fog {
+        position: absolute;
+        top: 8px;
+        right: 8px;
+        z-index: 20;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px;
+        border-radius: 9px;
+        background: var(--pip-pill-bg);
+        border: 1px solid var(--pip-border);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        opacity: 0;
+        transform: translateY(-2px);
+        transition:
+          opacity 160ms ease,
+          transform 160ms ease;
+        -webkit-app-region: no-drag;
+      }
+
+      .pip-root:hover .pip-control-fog,
+      .pip-root:focus-within .pip-control-fog,
+      .pip-root.is-controls-pinned .pip-control-fog {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      .pip-btn {
+        appearance: none;
+        border: 1px solid transparent;
+        background: var(--pip-btn-bg);
+        color: var(--pip-text);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 1;
+        height: 24px;
+        padding: 0 8px;
+        border-radius: 6px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        cursor: pointer;
+        white-space: nowrap;
+        -webkit-app-region: no-drag;
+        transition:
+          background-color 120ms ease,
+          opacity 120ms ease;
+      }
+
+      .pip-btn:hover {
+        background: var(--pip-btn-hover);
+      }
+
+      .pip-btn:focus-visible {
+        outline: 2px solid #f59e0b;
+        outline-offset: 1px;
+      }
+
+      .pip-btn--primary {
+        background: var(--pip-primary-bg);
+        color: var(--pip-primary-text);
+        font-weight: 600;
+      }
+
+      .pip-btn--primary:hover {
+        filter: brightness(1.06);
+        background: var(--pip-primary-bg);
+      }
+
+      .pip-btn--danger {
+        background: var(--pip-danger-bg);
+        color: var(--pip-danger-text);
+        font-weight: 600;
+      }
+
+      .pip-btn--danger:hover {
+        background: var(--pip-danger-hover);
+      }
+
+      .pip-btn--icon {
+        width: 24px;
+        padding: 0;
+        font-size: 13px;
+      }
+
+      /* Subtle bottom-left resting status pill */
+      .pip-status-pill {
+        position: absolute;
+        left: 8px;
+        bottom: 8px;
+        z-index: 12;
+        max-width: calc(100% - 16px);
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 9px;
+        border-radius: 999px;
+        background: var(--pip-pill-bg);
+        border: 1px solid var(--pip-border);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        font-size: 11px;
+        line-height: 1.25;
+        pointer-events: none;
+      }
+
+      .pip-root.has-multi-stack .pip-status-pill {
+        bottom: 40px;
+      }
+
+      .pip-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        flex: 0 0 auto;
+        background: var(--pip-emerald);
+      }
+
+      .pip-dot.is-warning {
+        background: #f59e0b;
+      }
+
+      .pip-domain {
+        font-weight: 600;
+        color: var(--pip-text);
+        white-space: nowrap;
+        flex: 0 1 auto;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 130px;
+      }
+
+      .pip-sep {
+        color: var(--pip-muted);
+        flex: 0 0 auto;
+      }
+
+      .pip-step {
+        color: var(--pip-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex: 1 1 auto;
+      }
+
+      /* Privacy veil + Take Over overlay (always visible when active) */
+      .pip-privacy-veil {
+        position: absolute;
+        inset: 0;
+        z-index: 16;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        padding: 38px 16px 14px;
+        text-align: center;
+        background: var(--pip-veil-bg);
+        backdrop-filter: blur(22px) saturate(140%);
+        -webkit-backdrop-filter: blur(22px) saturate(140%);
+      }
+
+      .pip-shield-badge {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--pip-amber-bg);
+        border: 1px solid var(--pip-amber-border);
+        color: var(--pip-amber-text);
+        font-size: 16px;
+      }
+
+      .pip-veil-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--pip-text);
+      }
+
+      .pip-veil-body {
+        max-width: 280px;
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--pip-muted);
+      }
+
+      .pip-takeover-bar {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 2px;
+        padding: 6px 10px;
+        border-radius: 9px;
+        background: var(--pip-amber-bg);
+        border: 1px solid var(--pip-amber-border);
+        -webkit-app-region: no-drag;
+      }
+
+      .pip-takeover-label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--pip-amber-text);
+        width: 100%;
+      }
+
+      /* Flight Mode paused overlay */
+      .pip-flight-card {
+        position: absolute;
+        inset: 0;
+        z-index: 25;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 18px;
+        text-align: center;
+        background: var(--pip-surface-strong);
+      }
+
+      .pip-flight-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: var(--pip-amber-bg);
+        border: 1px solid var(--pip-amber-border);
+        color: var(--pip-amber-text);
+        font-size: 11.5px;
+        font-weight: 600;
+      }
+
+      .pip-flight-body {
+        max-width: 260px;
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--pip-muted);
+      }
+
+      /* Multi-session switcher capsule bar (only shown when items.length >= 2) */
+      .pip-stack-bar {
+        position: absolute;
+        left: 8px;
+        right: 8px;
+        bottom: 7px;
+        z-index: 18;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 4px;
+        border-radius: 999px;
+        background: var(--pip-pill-bg);
+        border: 1px solid var(--pip-border);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        overflow-x: auto;
+        scrollbar-width: none;
+        -webkit-app-region: no-drag;
+      }
+
+      .pip-stack-bar::-webkit-scrollbar {
+        display: none;
+      }
+
+      .pip-chip {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--pip-muted);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 999px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        white-space: nowrap;
+        max-width: 150px;
+        flex: 0 0 auto;
+      }
+
+      .pip-chip.is-active {
+        background: var(--pip-surface);
+        border-color: var(--pip-border);
+        color: var(--pip-text);
+        font-weight: 600;
+      }
+
+      .pip-chip-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .pip-root,
+        .pip-control-fog,
+        .pip-cursor-ring,
+        .pip-btn {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="pip-root" id="pip-root" data-testid="watch-pip-root">
+      <div class="pip-stage" id="pip-stage">
+        <img id="pip-frame" class="pip-frame" alt="" draggable="false" hidden />
+        <div class="pip-empty" id="pip-empty" hidden>
+          <span id="pip-empty-text" data-t="waitingFrame"
+            >Waiting for browser view…</span
+          >
+        </div>
+        <div
+          class="pip-cursor-ring"
+          id="pip-cursor"
+          aria-hidden="true"
+          hidden
+        ></div>
+
+        <div
+          class="pip-privacy-veil"
+          id="pip-privacy-veil"
+          data-testid="watch-pip-privacy-veil"
+          role="status"
+          hidden
+        >
+          <div class="pip-shield-badge" aria-hidden="true">
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 3l7 3v6c0 5-3.5 8-7 9-3.5-1-7-4-7-9V6l7-3z" />
+              <path d="M9.5 12l1.8 1.8 3.7-3.8" />
+            </svg>
+          </div>
+          <p class="pip-veil-title" id="pip-veil-title"></p>
+          <p class="pip-veil-body" id="pip-veil-body"></p>
+          <div
+            class="pip-takeover-bar"
+            id="pip-takeover-bar"
+            data-testid="watch-pip-takeover-bar"
+          >
+            <span class="pip-takeover-label" id="pip-takeover-label"></span>
+            <button
+              type="button"
+              class="pip-btn pip-btn--primary"
+              id="pip-veil-takeover"
+              data-testid="watch-pip-veil-takeover"
+              data-t="takeOverAction"
+            >
+              Take Over
+            </button>
+            <button
+              type="button"
+              class="pip-btn pip-btn--danger"
+              id="pip-veil-stop"
+              data-testid="watch-pip-veil-stop"
+              data-t="stopAction"
+            >
+              Stop
+            </button>
+          </div>
+        </div>
+
+        <div
+          class="pip-flight-card"
+          id="pip-flight-card"
+          data-testid="watch-pip-flight-card"
+          role="alert"
+          hidden
+        >
+          <div class="pip-flight-pill">
+            <svg
+              aria-hidden="true"
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path
+                d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"
+              />
+            </svg>
+            <span data-t="flightModeTitle">Flight Mode is on</span>
+          </div>
+          <p class="pip-flight-body" data-t="flightModeBody">
+            External browsing is paused while Flight Mode is active.
+          </p>
+          <button
+            type="button"
+            class="pip-btn"
+            id="pip-flight-close"
+            data-testid="watch-pip-flight-close"
+            data-t="closeAction"
+          >
+            Close
+          </button>
+        </div>
+
+        <div
+          class="pip-control-fog"
+          id="pip-control-fog"
+          data-testid="watch-pip-controls"
+        >
+          <button
+            type="button"
+            class="pip-btn pip-btn--primary"
+            id="pip-btn-takeover"
+            data-testid="watch-pip-takeover"
+            data-t="takeOverAction"
+          >
+            Take Over
+          </button>
+          <button
+            type="button"
+            class="pip-btn"
+            id="pip-btn-focus"
+            data-testid="watch-pip-open-main"
+            data-t="openMainAction"
+          >
+            Open in LingerX
+          </button>
+          <button
+            type="button"
+            class="pip-btn pip-btn--danger"
+            id="pip-btn-stop"
+            data-testid="watch-pip-stop"
+            data-t="stopAction"
+          >
+            Stop
+          </button>
+          <button
+            type="button"
+            class="pip-btn pip-btn--icon"
+            id="pip-btn-close"
+            data-testid="watch-pip-close"
+            aria-label="Close"
+            data-t-aria-label="closeAction"
+            data-t-title="closeAction"
+          >
+            &times;
+          </button>
+        </div>
+
+        <div
+          class="pip-status-pill"
+          id="pip-status-pill"
+          data-testid="watch-pip-status-pill"
+          hidden
+        >
+          <span class="pip-dot" id="pip-status-dot"></span>
+          <span class="pip-domain" id="pip-status-domain"></span>
+          <span class="pip-sep" id="pip-status-sep">&middot;</span>
+          <span class="pip-step" id="pip-status-step"></span>
+        </div>
+
+        <div
+          class="pip-stack-bar"
+          id="pip-stack-bar"
+          data-testid="watch-pip-stack-bar"
+          role="tablist"
+          hidden
+        ></div>
+      </div>
+    </main>
+
+    <script>
+      (function () {
+        const api = window.lingerWatchPip;
+        const SAFE_FRAME_RE = /^data:image\/(?:png|jpeg|webp);base64,/i;
+        const SAFE_COLOR_RE = /^#[0-9a-f]{3,8}$/i;
+
+        const root = document.getElementById("pip-root");
+        const stage = document.getElementById("pip-stage");
+        const frameImg = document.getElementById("pip-frame");
+        const emptyEl = document.getElementById("pip-empty");
+        const cursorEl = document.getElementById("pip-cursor");
+        const veilEl = document.getElementById("pip-privacy-veil");
+        const veilTitleEl = document.getElementById("pip-veil-title");
+        const veilBodyEl = document.getElementById("pip-veil-body");
+        const takeoverBarEl = document.getElementById("pip-takeover-bar");
+        const takeoverLabelEl = document.getElementById("pip-takeover-label");
+        const veilTakeoverBtn = document.getElementById("pip-veil-takeover");
+        const veilStopBtn = document.getElementById("pip-veil-stop");
+        const flightCardEl = document.getElementById("pip-flight-card");
+        const flightCloseBtn = document.getElementById("pip-flight-close");
+        const controlFogEl = document.getElementById("pip-control-fog");
+        const btnTakeover = document.getElementById("pip-btn-takeover");
+        const btnFocus = document.getElementById("pip-btn-focus");
+        const btnStop = document.getElementById("pip-btn-stop");
+        const btnClose = document.getElementById("pip-btn-close");
+        const statusPill = document.getElementById("pip-status-pill");
+        const statusDot = document.getElementById("pip-status-dot");
+        const statusDomain = document.getElementById("pip-status-domain");
+        const statusSep = document.getElementById("pip-status-sep");
+        const statusStep = document.getElementById("pip-status-step");
+        const stackBar = document.getElementById("pip-stack-bar");
+
+        let currentSnapshot = null;
+
+        function privacyBodyFor(reason) {
+          switch (reason) {
+            case "two_factor":
+              return t("privacyVeilTwoFactor");
+            case "passkey_sso":
+              return t("privacyVeilPasskey");
+            case "qr_code":
+              return t("privacyVeilQr");
+            case "captcha":
+              return t("privacyVeilCaptcha");
+            case "vault_fill":
+              return t("privacyVeilVault");
+            case "locked":
+              return t("privacyVeilLocked");
+            default:
+              return t("privacyVeilLogin");
+          }
+        }
+
+        function activeItemFrom(snap) {
+          if (!snap || !Array.isArray(snap.items) || snap.items.length === 0) {
+            return null;
+          }
+          if (snap.selectedSessionId) {
+            const matched = snap.items.find(
+              (entry) => entry.sessionId === snap.selectedSessionId,
+            );
+            if (matched) return matched;
+          }
+          return snap.items[0];
+        }
+
+        function clearFrameElement() {
+          frameImg.removeAttribute("src");
+          frameImg.hidden = true;
+        }
+
+        function render(snap) {
+          currentSnapshot = snap;
+          if (!snap) return;
+
+          document.documentElement.dataset.theme =
+            snap.theme === "light" ? "light" : "dark";
+
+          if (snap.airgapPaused) {
+            clearFrameElement();
+            emptyEl.hidden = true;
+            cursorEl.hidden = true;
+            veilEl.hidden = true;
+            statusPill.hidden = true;
+            stackBar.hidden = true;
+            controlFogEl.hidden = true;
+            flightCardEl.hidden = false;
+            root.classList.remove(
+              "is-completing",
+              "has-multi-stack",
+              "is-controls-pinned",
+            );
+            return;
+          }
+
+          controlFogEl.hidden = false;
+          flightCardEl.hidden = true;
+          const item = activeItemFrom(snap);
+          if (!item) {
+            clearFrameElement();
+            emptyEl.hidden = false;
+            cursorEl.hidden = true;
+            veilEl.hidden = true;
+            statusPill.hidden = true;
+            stackBar.hidden = true;
+            stage.classList.add("is-empty");
+            root.classList.remove(
+              "is-completing",
+              "has-multi-stack",
+              "is-controls-pinned",
+            );
+            return;
+          }
+
+          root.classList.toggle("is-completing", Boolean(item.completing));
+          const multi = snap.items.length > 1;
+          root.classList.toggle("has-multi-stack", multi);
+
+          const isVeiled =
+            Boolean(snap.locked) ||
+            Boolean(item.privacyVeil) ||
+            item.state === "needs_takeover";
+          root.classList.toggle("is-controls-pinned", isVeiled);
+
+          btnTakeover.hidden =
+            isVeiled || (!item.canTakeOver && item.state !== "needs_takeover");
+          btnFocus.hidden = false;
+          btnStop.hidden = isVeiled;
+
+          if (isVeiled) {
+            clearFrameElement();
+            emptyEl.hidden = true;
+            cursorEl.hidden = true;
+            stage.classList.remove("is-empty");
+            veilEl.hidden = false;
+            veilTitleEl.textContent = t("privacyVeilTitle");
+            veilBodyEl.textContent = privacyBodyFor(
+              snap.locked ? "locked" : item.privacyReason,
+            );
+            takeoverLabelEl.textContent = t("takeOverBannerTitle");
+            takeoverBarEl.hidden = Boolean(snap.locked);
+          } else {
+            veilEl.hidden = true;
+            const validFrame =
+              typeof item.frameDataUrl === "string" &&
+              SAFE_FRAME_RE.test(item.frameDataUrl)
+                ? item.frameDataUrl
+                : null;
+            if (validFrame) {
+              if (frameImg.getAttribute("src") !== validFrame) {
+                frameImg.setAttribute("src", validFrame);
+              }
+              frameImg.alt = item.pageTitle || item.domain || "";
+              frameImg.hidden = false;
+              emptyEl.hidden = true;
+              stage.classList.remove("is-empty");
+            } else {
+              clearFrameElement();
+              emptyEl.hidden = false;
+              stage.classList.add("is-empty");
+            }
+
+            if (
+              validFrame &&
+              item.cursor &&
+              item.cursor.viewportWidth > 0 &&
+              item.cursor.viewportHeight > 0
+            ) {
+              const leftPct = Math.max(
+                0,
+                Math.min(
+                  100,
+                  (item.cursor.x / item.cursor.viewportWidth) * 100,
+                ),
+              );
+              const topPct = Math.max(
+                0,
+                Math.min(
+                  100,
+                  (item.cursor.y / item.cursor.viewportHeight) * 100,
+                ),
+              );
+              cursorEl.style.left = leftPct + "%";
+              cursorEl.style.top = topPct + "%";
+              cursorEl.hidden = false;
+            } else {
+              cursorEl.hidden = true;
+            }
+          }
+
+          // Resting status pill (hidden during full privacy veil to keep card clean)
+          statusPill.hidden = isVeiled;
+          if (!isVeiled) {
+            const envColor =
+              typeof item.envColor === "string" &&
+              SAFE_COLOR_RE.test(item.envColor)
+                ? item.envColor
+                : "";
+            statusDot.classList.toggle(
+              "is-warning",
+              item.state === "needs_takeover",
+            );
+            statusDot.style.background = envColor;
+            const domainText =
+              item.domain || item.pageTitle || t("sessionFallbackLabel");
+            const stepText = item.stepSummary || t("liveStatusDefault");
+            statusDomain.textContent = domainText;
+            statusSep.hidden = !stepText;
+            statusStep.textContent = stepText;
+          }
+
+          // Multi-session switcher capsule bar
+          stackBar.hidden = !multi;
+          stackBar.textContent = "";
+          if (multi) {
+            for (const entry of snap.items) {
+              const chip = document.createElement("button");
+              chip.type = "button";
+              chip.className =
+                "pip-chip" +
+                (entry.sessionId === item.sessionId ? " is-active" : "");
+              chip.setAttribute("role", "tab");
+              chip.setAttribute(
+                "aria-selected",
+                entry.sessionId === item.sessionId ? "true" : "false",
+              );
+              chip.dataset.sessionId = entry.sessionId;
+              const dot = document.createElement("span");
+              dot.className =
+                "pip-dot" +
+                (entry.state === "needs_takeover" || entry.privacyVeil
+                  ? " is-warning"
+                  : "");
+              if (
+                typeof entry.envColor === "string" &&
+                SAFE_COLOR_RE.test(entry.envColor)
+              ) {
+                dot.style.background = entry.envColor;
+              }
+              const label = document.createElement("span");
+              label.className = "pip-chip-label";
+              label.textContent =
+                entry.domain || entry.pageTitle || t("sessionFallbackLabel");
+              chip.appendChild(dot);
+              chip.appendChild(label);
+              chip.addEventListener("click", () => {
+                api?.select(entry.sessionId);
+              });
+              stackBar.appendChild(chip);
+            }
+          }
+        }
+
+        function currentSessionId() {
+          const item = activeItemFrom(currentSnapshot);
+          return item ? item.sessionId : undefined;
+        }
+
+        btnTakeover.addEventListener("click", () => {
+          const id = currentSessionId();
+          if (id) api?.takeover(id);
+        });
+        veilTakeoverBtn.addEventListener("click", () => {
+          const id = currentSessionId();
+          if (id) api?.takeover(id);
+        });
+        btnFocus.addEventListener("click", () => {
+          const id = currentSessionId();
+          if (id) api?.focusRoom(id);
+        });
+        btnStop.addEventListener("click", () => {
+          const id = currentSessionId();
+          if (id) api?.stop(id);
+        });
+        veilStopBtn.addEventListener("click", () => {
+          const id = currentSessionId();
+          if (id) api?.stop(id);
+        });
+        btnClose.addEventListener("click", () => {
+          api?.dismiss(currentSessionId());
+        });
+        flightCloseBtn.addEventListener("click", () => {
+          api?.dismiss();
+        });
+
+        window.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          api?.openMenu();
+        });
+
+        function applyStaticTranslations() {
+          for (const el of document.querySelectorAll("[data-t]")) {
+            el.textContent = t(el.dataset.t);
+          }
+          for (const attr of ["title", "aria-label", "placeholder", "alt"]) {
+            for (const el of document.querySelectorAll(
+              "[data-t-" + attr + "]",
+            )) {
+              el.setAttribute(attr, t(el.getAttribute("data-t-" + attr)));
+            }
+          }
+        }
+
+        if (api) {
+          api.onStateChanged((snap) => render(snap));
+          api.onLanguageChanged((payload) => {
+            if (payload && payload.messages) {
+              MESSAGES.language = payload.language || MESSAGES.language;
+              MESSAGES.messages = payload.messages;
+              document.documentElement.lang = MESSAGES.language;
+            }
+            applyStaticTranslations();
+            if (currentSnapshot) render(currentSnapshot);
+          });
+          void api.getSnapshot().then((snap) => render(snap));
+        }
+      })();
+    </script>
+  </body>
+</html>
