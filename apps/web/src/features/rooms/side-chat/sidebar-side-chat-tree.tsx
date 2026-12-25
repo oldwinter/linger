@@ -32,12 +32,18 @@ import {
   sidebarSideChatLinkClass,
 } from "./sidebar-side-chat-styles";
 import {
+  CollapsedRowSignalIndicator,
+  resolveCollapsedRowSignal,
+  type CollapsedRowSignal,
+} from "../sidebar-stream-lingerx/collapsed-row-signal";
+import {
   isSideChatRunning,
   sideChatActivityIso,
   type ParentSideChatRollup,
 } from "./sidebar-side-chats";
 
 export function SideChatTreeToggle({
+  collapsedSignal,
   expanded,
   listId,
   name,
@@ -45,6 +51,7 @@ export function SideChatTreeToggle({
   rollup,
   roomId,
 }: {
+  collapsedSignal?: CollapsedRowSignal | null;
   expanded: boolean;
   listId: string;
   name: string;
@@ -59,6 +66,14 @@ export function SideChatTreeToggle({
         count: rollup.activeCount,
         name,
       });
+  const resolvedSignal =
+    collapsedSignal !== undefined
+      ? collapsedSignal
+      : resolveCollapsedRowSignal({
+          hasFailed: rollup.hasFailedChild,
+          hasRunning: rollup.hasRunningChild,
+          unreadCount: rollup.unreadCount,
+        });
 
   return (
     <button
@@ -90,20 +105,10 @@ export function SideChatTreeToggle({
       {!expanded ? (
         <>
           <span>{rollup.activeCount}</span>
-          {rollup.hasRunningChild ? (
-            <Spinner size={10} />
-          ) : rollup.unreadCount > 0 ? (
-            <span
-              aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full bg-(--app-unread)"
-            />
-          ) : rollup.hasFailedChild ? (
-            <Icon
-              className="text-app-danger"
-              icon={AlertCircleIcon}
-              size={11}
-            />
-          ) : null}
+          <CollapsedRowSignalIndicator
+            signal={resolvedSignal}
+            testId={`side-chat-collapsed-signal-${roomId}`}
+          />
         </>
       ) : null}
     </button>

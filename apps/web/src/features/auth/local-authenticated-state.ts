@@ -11,6 +11,7 @@ import { clearReplyTelemetryVisibility } from "@/features/rooms/chat/reply-telem
 import { purgeMessageReplyTelemetry } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-store";
 import { clearReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
 import { stopReadAloud } from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
+import { clearSidebarStreamPreferences } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream-storage";
 import { clearAllVoiceCallSummaries } from "@/features/rooms/chat/voice-mode/voice-call-summary-store";
 import { invalidateDocumentCopyChecks } from "@/features/rooms/documents/room-document-local-copies";
 import {
@@ -47,6 +48,7 @@ export function clearLocalAuthenticatedStorage() {
   purgeMessageReplyTelemetry();
   stopReadAloud();
   clearReadAloudRate();
+  clearSidebarStreamPreferences();
   clearAllVoiceCallSummaries();
   clearAllMeetingCompanionRecaps();
   clearAllWikiRefreshDismissals();

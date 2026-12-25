@@ -56,6 +56,11 @@ import {
   sidebarSideChatLinkClass,
 } from "../sidebar-side-chat-styles";
 import { isSideChatRunning, sideChatActivityIso } from "../sidebar-side-chats";
+import {
+  CollapsedRowSignalIndicator,
+  resolveCollapsedRowSignal,
+  type CollapsedRowSignal,
+} from "../../sidebar-stream-lingerx/collapsed-row-signal";
 import { anotherMeChannelsMessages as m } from "./another-me-channels.messages";
 import {
   resolveChannelRoomUnreadCount,
@@ -223,6 +228,7 @@ export function AnotherMeCardContextMenu({
  */
 export function AnotherMeTreeToggle({
   activeSurface,
+  collapsedSignal,
   expanded,
   listId,
   name,
@@ -231,6 +237,7 @@ export function AnotherMeTreeToggle({
   roomId,
 }: {
   readonly activeSurface: boolean;
+  readonly collapsedSignal?: CollapsedRowSignal | null;
   readonly expanded: boolean;
   readonly listId: string;
   readonly name: string;
@@ -239,8 +246,18 @@ export function AnotherMeTreeToggle({
   readonly roomId: string;
 }) {
   const t = useT();
-  const hasAlert = rollup.hasFailedChild || rollup.hasDangerChild;
-  const hasWarning = !hasAlert && rollup.hasWarningChild;
+  const resolvedSignal =
+    collapsedSignal !== undefined
+      ? collapsedSignal
+      : resolveCollapsedRowSignal({
+          failedCount:
+            rollup.dangerCount +
+            (rollup.hasFailedChild && rollup.dangerCount === 0 ? 1 : 0),
+          hasFailed: rollup.hasFailedChild || rollup.hasDangerChild,
+          hasRunning: rollup.hasRunningChild,
+          unreadCount: rollup.unreadCount,
+          warningCount: rollup.warningCount,
+        });
   const attentionCount = rollup.dangerCount + rollup.warningCount;
   const summaryParts = [
     t(m.rollupSummaryItemCount, { count: rollup.activeCount }),
@@ -301,38 +318,11 @@ export function AnotherMeTreeToggle({
       ) : (
         <>
           <span>{rollup.activeCount}</span>
-          {rollup.hasRunningChild ? (
-            <span
-              className="inline-flex shrink-0 items-center"
-              data-testid="another-me-collapsed-running-spinner"
-            >
-              <Spinner size={10} />
-            </span>
-          ) : null}
-          {rollup.unreadCount > 0 ? (
-            <span
-              aria-hidden="true"
-              className="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full bg-(--app-unread) px-1 text-[9px] leading-none font-semibold text-(--app-unread-foreground) tabular-nums"
-              data-testid="another-me-collapsed-unread-dot"
-            >
-              {rollup.unreadCount > 99 ? "99+" : rollup.unreadCount}
-            </span>
-          ) : null}
-          {hasAlert ? (
-            <span
-              aria-hidden="true"
-              className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-full bg-destructive text-destructive-foreground"
-              data-testid="another-me-collapsed-danger-indicator"
-            >
-              <Icon icon={AlertCircleIcon} size={10} />
-            </span>
-          ) : hasWarning ? (
-            <span
-              aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full bg-app-warning"
-              data-testid="another-me-collapsed-warning-dot"
-            />
-          ) : null}
+          <CollapsedRowSignalIndicator
+            onSurfaceAccent={activeSurface}
+            signal={resolvedSignal}
+            testId="another-me-collapsed-signal"
+          />
         </>
       )}
     </button>

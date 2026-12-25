@@ -33,6 +33,8 @@ import { subscribeReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read
 import { readAloudMessages } from "@/features/rooms/read-aloud-lingerx/read-aloud.messages";
 import { commandPaletteLingerxMessages } from "@/features/search/command-palette-lingerx/command-palette-lingerx.messages";
 import { subscribeCommandPalettePins } from "@/features/search/command-palette-lingerx/command-palette-pins-storage";
+import { sidebarStreamMessages } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream.messages";
+import { subscribeSidebarStreamPreferences } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream-storage";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -79,6 +81,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     chatUxMessages.browserPreferenceLabel,
   "features/search/command-palette-lingerx/command-palette-pins-storage.ts":
     commandPaletteLingerxMessages.browserPreferenceLabel,
+  "features/rooms/sidebar-stream-lingerx/sidebar-stream-storage.ts":
+    sidebarStreamMessages.browserPreferenceLabel,
 };
 
 /**
@@ -131,6 +135,7 @@ export function BrowserPreferencesSettings({
       subscribeReadAloudRate(refresh),
       subscribeChatUxPreferences(refresh),
       subscribeCommandPalettePins(refresh),
+      subscribeSidebarStreamPreferences(refresh),
     ];
     refresh();
     return () => {
