@@ -9181,6 +9181,7 @@
     "unfloatPanelToggle": "取消浮窗"
   },
   "liveRunCapsule": {
+    "backToCurrentStep": "回到当前步骤",
     "collapseDetails": "收起实时运行详情",
     "compactionBadge": "正在压缩上下文",
     "expandDetails": "展开实时运行详情",

@@ -5,6 +5,7 @@ export const liveRunCapsuleMessages = defineMessages("liveRunCapsule", {
   expandDetails: "Expand live run details",
   collapseDetails: "Collapse live run details",
   stepProgress: "{completed}/{total}",
+  backToCurrentStep: "Back to current step",
   noPlanYet: "No step plan published yet.",
   steerLabel: "Steer or follow up with {name}",
   steerPlaceholder: "Guide {name} with a follow-up…",
