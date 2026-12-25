@@ -220,6 +220,7 @@ type RunSpec struct {
 	WithoutNativeWebTools bool
 	// Readiness counts the spawns, sessions and recycles of this Operation.
 	Readiness           *ReadinessCounters
+	RuntimeDirectives   *RuntimeDirectives
 	ExposeTurnStarted   bool
 	StartupBudget       time.Duration
 	FirstProgressBudget time.Duration

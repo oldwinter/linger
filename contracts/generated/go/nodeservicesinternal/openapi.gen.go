@@ -818,6 +818,12 @@ func (e ExportDocumentResultMediaType) Valid() bool {
 // Defines values for HerdrCoreToolName.
 const (
 	Answer               HerdrCoreToolName = "answer"
+	ArchiveConversation  HerdrCoreToolName = "archive_conversation"
+	ArchiveCreate        HerdrCoreToolName = "archive_create"
+	ArchiveDelete        HerdrCoreToolName = "archive_delete"
+	ArchiveList          HerdrCoreToolName = "archive_list"
+	ArchiveReopen        HerdrCoreToolName = "archive_reopen"
+	Branch               HerdrCoreToolName = "branch"
 	Conversation         HerdrCoreToolName = "conversation"
 	ConversationSubagent HerdrCoreToolName = "conversation_subagent"
 	DocGet               HerdrCoreToolName = "doc_get"
@@ -833,14 +839,33 @@ const (
 	Keys                 HerdrCoreToolName = "keys"
 	Kill                 HerdrCoreToolName = "kill"
 	Label                HerdrCoreToolName = "label"
+	LandedCheck          HerdrCoreToolName = "landed_check"
 	List                 HerdrCoreToolName = "list"
 	Machines             HerdrCoreToolName = "machines"
+	ModelsList           HerdrCoreToolName = "models_list"
+	MutesSet             HerdrCoreToolName = "mutes_set"
+	PermissionModeSet    HerdrCoreToolName = "permission_mode_set"
+	PinsSet              HerdrCoreToolName = "pins_set"
 	Put                  HerdrCoreToolName = "put"
 	Read                 HerdrCoreToolName = "read"
+	RecapGenerate        HerdrCoreToolName = "recap_generate"
+	RecapGet             HerdrCoreToolName = "recap_get"
+	RepliesGenerate      HerdrCoreToolName = "replies_generate"
+	Rewind               HerdrCoreToolName = "rewind"
+	RewindPoints         HerdrCoreToolName = "rewind_points"
+	RewindPreview        HerdrCoreToolName = "rewind_preview"
 	Rm                   HerdrCoreToolName = "rm"
 	Run                  HerdrCoreToolName = "run"
+	ScheduleResumeDelete HerdrCoreToolName = "schedule_resume_delete"
+	ScheduleResumeSet    HerdrCoreToolName = "schedule_resume_set"
+	ScheduledSendDelete  HerdrCoreToolName = "scheduled_send_delete"
+	ScheduledSendList    HerdrCoreToolName = "scheduled_send_list"
+	ScheduledSendSet     HerdrCoreToolName = "scheduled_send_set"
+	Search               HerdrCoreToolName = "search"
 	Send                 HerdrCoreToolName = "send"
 	SessionRepair        HerdrCoreToolName = "session_repair"
+	SleepSettingsGet     HerdrCoreToolName = "sleep_settings_get"
+	SleepSettingsSet     HerdrCoreToolName = "sleep_settings_set"
 	Status               HerdrCoreToolName = "status"
 	Templates            HerdrCoreToolName = "templates"
 	Wait                 HerdrCoreToolName = "wait"
@@ -857,6 +882,18 @@ const (
 func (e HerdrCoreToolName) Valid() bool {
 	switch e {
 	case Answer:
+		return true
+	case ArchiveConversation:
+		return true
+	case ArchiveCreate:
+		return true
+	case ArchiveDelete:
+		return true
+	case ArchiveList:
+		return true
+	case ArchiveReopen:
+		return true
+	case Branch:
 		return true
 	case Conversation:
 		return true
@@ -888,21 +925,59 @@ func (e HerdrCoreToolName) Valid() bool {
 		return true
 	case Label:
 		return true
+	case LandedCheck:
+		return true
 	case List:
 		return true
 	case Machines:
+		return true
+	case ModelsList:
+		return true
+	case MutesSet:
+		return true
+	case PermissionModeSet:
+		return true
+	case PinsSet:
 		return true
 	case Put:
 		return true
 	case Read:
 		return true
+	case RecapGenerate:
+		return true
+	case RecapGet:
+		return true
+	case RepliesGenerate:
+		return true
+	case Rewind:
+		return true
+	case RewindPoints:
+		return true
+	case RewindPreview:
+		return true
 	case Rm:
 		return true
 	case Run:
 		return true
+	case ScheduleResumeDelete:
+		return true
+	case ScheduleResumeSet:
+		return true
+	case ScheduledSendDelete:
+		return true
+	case ScheduledSendList:
+		return true
+	case ScheduledSendSet:
+		return true
+	case Search:
+		return true
 	case Send:
 		return true
 	case SessionRepair:
+		return true
+	case SleepSettingsGet:
+		return true
+	case SleepSettingsSet:
 		return true
 	case Status:
 		return true

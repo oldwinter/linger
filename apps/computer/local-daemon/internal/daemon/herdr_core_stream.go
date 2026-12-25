@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -270,7 +271,7 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 	if err := bridge.writeJSON(map[string]any{
 		"type":                 "attached",
 		"address":              req.Address,
-		"terminal":             serializeHerdrCoreTerminal(attachSession.Result.Terminal),
+		"terminal":             d.enrichHerdrCoreTerminalMap(attachSession.Result.Terminal, serializeHerdrCoreTerminal(attachSession.Result.Terminal)),
 		"cols":                 effectiveCols,
 		"rows":                 effectiveRows,
 		"observe":              req.Observe,
@@ -292,6 +293,7 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		})
 	}
 
+	d.onHerdrCoreViewerAttach(req.Address)
 	go bridge.run()
 	return map[string]any{"status": "accepted", "session_id": req.SessionID}
 }
@@ -506,6 +508,14 @@ func (b *herdrCoreAttachBridge) enrichEventNotification(ev *herdrcore.EventNotif
 }
 
 func (b *herdrCoreAttachBridge) run() {
+	defer func() {
+		b.mu.Lock()
+		addr := b.address
+		cols := b.cols
+		rows := b.rows
+		b.mu.Unlock()
+		b.daemon.onHerdrCoreViewerDetach(addr, cols, rows, cols > 0 && cols <= 90)
+	}()
 	defer b.daemon.herdrCoreStreamsWG.Done()
 	defer b.daemon.unregisterHerdrCoreStream(b.sessionID, b)
 	defer b.teardown("stream_ended")
@@ -578,6 +588,12 @@ func (b *herdrCoreAttachBridge) pumpPTYToWS() {
 			if len(ev.Data) == 0 {
 				continue
 			}
+			if bytes.Contains(ev.Data, []byte("\x1b]7577;")) {
+				b.mu.Lock()
+				addr := b.address
+				b.mu.Unlock()
+				b.daemon.ObserveHerdrCoreOutput(addr, string(ev.Data))
+			}
 			if err := b.writeBinary(sess, ev.Data); err != nil {
 				return
 			}
@@ -615,6 +631,10 @@ func (b *herdrCoreAttachBridge) pumpWSToPTY() {
 				b.sendClosed("pty_write_error")
 				return
 			}
+			b.mu.Lock()
+			typedAddr := b.address
+			b.mu.Unlock()
+			b.daemon.getHerdrCoreUX().sleep.RecordTypedInto(typedAddr)
 		case websocket.TextMessage:
 			b.handleClientControl(payload)
 		}

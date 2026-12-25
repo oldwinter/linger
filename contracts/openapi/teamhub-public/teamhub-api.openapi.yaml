@@ -6348,6 +6348,81 @@ paths:
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/gallery:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [Documents]
+      operationId: listLibraryGalleryImages
+      summary: List cross-conversation raster images visible to the current Human in one Tenant.
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
+        - name: origin
+          in: query
+          schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryOriginFilter' }
+        - name: room_id
+          in: query
+          schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: Paginated accessible conversation images excluding per-account soft-hidden items.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryPage' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/gallery/clear:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    post:
+      tags: [Documents]
+      operationId: clearLibraryGalleryImages
+      summary: Soft-hide currently visible gallery images for the current Account without modifying source conversations.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryClearRequest' }
+      responses:
+        '200':
+          description: Count of gallery images newly hidden for the current Account.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryClearResult' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/gallery/{documentVersionId}:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+      - name: documentVersionId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    delete:
+      tags: [Documents]
+      operationId: hideLibraryGalleryImage
+      summary: Soft-hide one image version from the current Account's gallery without deleting the source Message or Document.
+      responses:
+        '204':
+          description: Image hidden from the caller's gallery.
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
   /v0/tenants/{tenantId}/library/trash:
     parameters:
       - name: tenantId
@@ -9080,6 +9155,44 @@ paths:
     $ref: '../paths/web-herdr-core.yaml#/worktreeRemove'
   /api/v1/computers/{computerId}/herdr-core/worktrees/prune:
     $ref: '../paths/web-herdr-core.yaml#/worktreePrune'
+  /api/v1/computers/{computerId}/herdr-core/sleep-settings:
+    $ref: '../paths/web-herdr-core.yaml#/sleepSettings'
+  /api/v1/computers/{computerId}/herdr-core/archive:
+    $ref: '../paths/web-herdr-core.yaml#/archive'
+  /api/v1/computers/{computerId}/herdr-core/archive/conversation:
+    $ref: '../paths/web-herdr-core.yaml#/archiveConversation'
+  /api/v1/computers/{computerId}/herdr-core/archive/reopen:
+    $ref: '../paths/web-herdr-core.yaml#/archiveReopen'
+  /api/v1/computers/{computerId}/herdr-core/archive/{id}:
+    $ref: '../paths/web-herdr-core.yaml#/archiveItem'
+  /api/v1/computers/{computerId}/herdr-core/rewind/points:
+    $ref: '../paths/web-herdr-core.yaml#/rewindPoints'
+  /api/v1/computers/{computerId}/herdr-core/rewind/preview:
+    $ref: '../paths/web-herdr-core.yaml#/rewindPreview'
+  /api/v1/computers/{computerId}/herdr-core/rewind:
+    $ref: '../paths/web-herdr-core.yaml#/rewind'
+  /api/v1/computers/{computerId}/herdr-core/branch:
+    $ref: '../paths/web-herdr-core.yaml#/branch'
+  /api/v1/computers/{computerId}/herdr-core/search:
+    $ref: '../paths/web-herdr-core.yaml#/search'
+  /api/v1/computers/{computerId}/herdr-core/mutes:
+    $ref: '../paths/web-herdr-core.yaml#/mutes'
+  /api/v1/computers/{computerId}/herdr-core/pins:
+    $ref: '../paths/web-herdr-core.yaml#/pins'
+  /api/v1/computers/{computerId}/herdr-core/scheduled-send:
+    $ref: '../paths/web-herdr-core.yaml#/scheduledSend'
+  /api/v1/computers/{computerId}/herdr-core/schedule-resume:
+    $ref: '../paths/web-herdr-core.yaml#/scheduleResume'
+  /api/v1/computers/{computerId}/herdr-core/models:
+    $ref: '../paths/web-herdr-core.yaml#/models'
+  /api/v1/computers/{computerId}/herdr-core/permission-mode:
+    $ref: '../paths/web-herdr-core.yaml#/permissionMode'
+  /api/v1/computers/{computerId}/herdr-core/recap:
+    $ref: '../paths/web-herdr-core.yaml#/recap'
+  /api/v1/computers/{computerId}/herdr-core/replies:
+    $ref: '../paths/web-herdr-core.yaml#/replies'
+  /api/v1/computers/{computerId}/herdr-core/landed:
+    $ref: '../paths/web-herdr-core.yaml#/landed'
   /v0/local-benchmarks/submissions:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/benchmarkSubmissions'
   /v0/local-benchmarks/leaderboard:

@@ -70,7 +70,9 @@ export function useLibraryFolderLevel({
   const browsedTree = tab === "shared" ? sharedTree : tree;
   const browsedItems = filterDocumentTreeItems(browsedTree.data?.items);
   const requestedFolderId =
-    tab === "meetings" ? undefined : (requestedFolder ?? undefined);
+    tab === "meetings" || tab === "gallery"
+      ? undefined
+      : (requestedFolder ?? undefined);
   const trail = folderTrail(browsedItems, requestedFolderId);
   // A deleted or unknown folder falls back to the tab root.
   const folderId = trail.length > 0 ? requestedFolderId : undefined;

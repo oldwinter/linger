@@ -1591,6 +1591,7 @@ export function TerminalWorkspace({
                               client={client}
                               draft={draftByPane[pane.id] ?? ""}
                               key={pane.id}
+                              status={status}
                               onClearQuotes={() => {
                                 setStagedQuotesByPane((prev) => {
                                   if (!(pane.id in prev)) return prev;

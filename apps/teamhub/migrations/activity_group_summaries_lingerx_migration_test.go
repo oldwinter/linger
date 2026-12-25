@@ -7,9 +7,9 @@ import (
 )
 
 func TestActivityGroupSummariesLingerXMigration(t *testing.T) {
-	raw, err := os.ReadFile("01044_activity_group_summaries_lingerx.sql")
+	raw, err := os.ReadFile("01045_activity_group_summaries_lingerx.sql")
 	if err != nil {
-		t.Fatalf("read 01044_activity_group_summaries_lingerx.sql: %v", err)
+		t.Fatalf("read 01045_activity_group_summaries_lingerx.sql: %v", err)
 	}
 	sql := string(raw)
 	upPart, downPart, ok := strings.Cut(sql, "-- +goose Down")
