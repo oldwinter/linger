@@ -218,6 +218,7 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
     "Enter at least 2 valid characters (bare .app or .exe suffixes are not allowed).",
   privacyPolicyNoScreenshot: "No screenshot (keep redacted text)",
   privacyPolicyBlockAll: "Block all capture",
+  privacyExclusionPolicyLabel: "Exclusion policy",
   privacyAddExclusion: "Add exclusion",
   privacyRemoveExclusion: "Remove",
   privacyExclusionEmpty:
