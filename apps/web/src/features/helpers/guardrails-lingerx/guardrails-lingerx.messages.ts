@@ -50,4 +50,33 @@ export const guardrailsLingerxMessages = defineMessages("guardrailsLingerx", {
   manageAllRulesLink: "Manage all rules",
   openRecoveryLink: "Time Machine",
   loadingDetails: "Loading guardrails\u2026",
+  sectionSandboxTitle: "OS kernel sandbox",
+  sandboxEnforcedStatus: "{backend} enforced",
+  sandboxDegradedStatus: "Not enforced (degraded)",
+  sandboxBackendNone: "None",
+  sandboxNetworkAirgap: "Air-Gap blocked",
+  sandboxNetworkLoopback: "Loopback only",
+  sandboxNetworkOutbound: "Outbound allowed",
+  sandboxReadOnlySweepBadge: "Read-only sweep",
+  sandboxWritableLabel: "Writable scopes",
+  sandboxDeniedLabel: "Blocked by kernel",
+  sandboxGitReposLabel: "Controlled Git repos",
+  sandboxDegradedHelperMissing:
+    "Sandbox helper is missing on this computer; commands run without OS-level isolation.",
+  sandboxDegradedNested:
+    "Already inside a nested sandbox; inner OS sandbox could not attach.",
+  sandboxDegradedUnavailable:
+    "OS sandbox is currently unavailable on this computer.",
+  sandboxDegradedUnsupportedKernel:
+    "Kernel version does not support this OS sandbox backend.",
+  sandboxDegradedUnsupportedOs:
+    "Current operating system does not support kernel sandboxing.",
+  sandboxScopeWorkspace: "Workspace",
+  sandboxScopeTemp: "Temp scratch",
+  sandboxScopePlayground: "Playground",
+  sandboxDeniedSsh: "SSH keys",
+  sandboxDeniedKeychain: "System Keychain",
+  sandboxDeniedCredentials: "Credentials",
+  sandboxDeniedSecrets: "Env secrets",
+  sandboxDeniedBrowserProfiles: "Browser profiles",
 });

@@ -16,6 +16,20 @@ export const receiptNetworkMessages = defineMessages("receiptNetwork", {
   confirmed: "Confirmed outbound {traffic}",
 });
 
+export const receiptSandboxMessages = defineMessages("receiptSandbox", {
+  enforcedWithZeroCreds:
+    "OS sandbox: {backend} enforced \u00b7 0 credential access",
+  enforcedBasic: "OS sandbox: {backend} enforced",
+  readOnlySuffix: " \u00b7 Read-only",
+  degraded: "OS sandbox: Not enforced (degraded)",
+  degradedWithReason: "OS sandbox: Not enforced ({reason})",
+  reasonHelperMissing: "helper missing",
+  reasonNestedSandbox: "nested sandbox",
+  reasonUnavailable: "unavailable",
+  reasonUnsupportedKernel: "unsupported kernel",
+  reasonUnsupportedOs: "unsupported OS",
+});
+
 /**
  * Beginner-friendly copy for the tail-of-message Semantic Action Receipt
  * linked to LingerX Network Activity monitoring.

@@ -1,4 +1,4 @@
-import { ShieldCheckIcon } from "@hugeicons/core-free-icons";
+import { Shield01Icon, ShieldCheckIcon } from "@hugeicons/core-free-icons";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import {
   lazy,
@@ -11,9 +11,11 @@ import {
 } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type {
   TeamHubHelperKnowledgeSource,
+  TeamHubLocalComputerPage,
   TeamHubProactiveRuleBook,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
@@ -25,6 +27,7 @@ import {
   summarizeActiveGuardrails,
   type GuardrailKnowledgeSourceLike,
 } from "./guardrails-model";
+import { extractSandboxPassportFromComputers } from "./sandbox-passport-model";
 
 const LazyGuardrailsHygienePopover = lazy(
   () => import("./guardrails-hygiene-popover"),
@@ -81,6 +84,19 @@ export function ActiveGuardrailsPill({
       "knowledge-sources",
     ],
   });
+  const cachedComputers = useQuery<TeamHubLocalComputerPage>({
+    queryFn: skipToken,
+    queryKey: localComputersQueryKey(tenantId),
+  });
+
+  const sandboxPassport = useMemo(
+    () =>
+      extractSandboxPassportFromComputers(
+        cachedComputers.data?.items,
+        agent.runtime?.placement,
+      ),
+    [agent.runtime?.placement, cachedComputers.data?.items],
+  );
 
   const resolvedKnowledgeSources = useMemo(() => {
     if (knowledgeSources !== undefined) return knowledgeSources;
@@ -148,12 +164,18 @@ export function ActiveGuardrailsPill({
         : expertParts.join(" \u00b7 ");
 
   const hasNever = summary.neverRedlines.length > 0;
+  const sandboxDegraded = sandboxPassport !== null && !sandboxPassport.enforced;
+  // Never render a green shield when OS kernel sandboxing is degraded.
   const iconToneClass =
     summary.totalCount === 0
       ? "text-app-muted"
-      : hasNever
-        ? "text-(--app-status-warning-text)"
-        : "text-(--app-status-success-text)";
+      : sandboxDegraded
+        ? hasNever
+          ? "text-(--app-status-warning-text)"
+          : "text-app-muted"
+        : hasNever
+          ? "text-(--app-status-warning-text)"
+          : "text-(--app-status-success-text)";
 
   const triggerButton = (
     <>
@@ -170,6 +192,9 @@ export function ActiveGuardrailsPill({
               ? "border-app-border-strong bg-app-surface-soft text-app-ink"
               : "border-app-border/75 bg-app-surface-soft/65 text-app-muted hover:border-app-border-strong hover:bg-app-surface-soft hover:text-app-ink",
         )}
+        data-sandbox-enforced={
+          sandboxPassport ? String(sandboxPassport.enforced) : undefined
+        }
         data-testid="active-guardrails-pill"
         data-voice-close={open ? "" : undefined}
         onClick={() => setOpen((current) => !current)}
@@ -178,7 +203,7 @@ export function ActiveGuardrailsPill({
       >
         <Icon
           className={cn("shrink-0", iconToneClass)}
-          icon={ShieldCheckIcon}
+          icon={sandboxDegraded ? Shield01Icon : ShieldCheckIcon}
           size={12}
         />
         <span className="min-w-0 truncate">{label}</span>

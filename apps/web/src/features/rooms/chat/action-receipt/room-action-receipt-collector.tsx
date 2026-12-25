@@ -1,8 +1,12 @@
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 
+import { extractSandboxPassportFromComputers } from "@/features/helpers/guardrails-lingerx/sandbox-passport-model";
+import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import { useActivity } from "@/features/system-monitor/network-activity";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
+  TeamHubLocalComputerPage,
   TeamHubMessage,
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
@@ -40,6 +44,16 @@ export function RoomActionReceiptCollector({
   const activity = useActivity(client, tenantId, {
     pollIntervalMs: hasActiveRun ? 1000 : false,
   });
+  // Passive cache subscription: reads local computers inventory already
+  // fetched by composer/guardrails/settings without issuing extra requests.
+  const cachedComputers = useQuery<TeamHubLocalComputerPage>({
+    queryFn: skipToken,
+    queryKey: localComputersQueryKey(tenantId),
+  });
+  const sandboxPassport = useMemo(
+    () => extractSandboxPassportFromComputers(cachedComputers.data?.items),
+    [cachedComputers.data?.items],
+  );
   const activityData = activity.query.data;
   const networkEvents = Array.isArray(activityData?.events)
     ? activityData.events
@@ -57,6 +71,7 @@ export function RoomActionReceiptCollector({
         roomId,
         runStatuses,
         runtimePresentationEventsByRunStatusId,
+        sandboxPassport,
       }),
     [
       messages,
@@ -65,6 +80,7 @@ export function RoomActionReceiptCollector({
       roomId,
       runStatuses,
       runtimePresentationEventsByRunStatusId,
+      sandboxPassport,
     ],
   );
 

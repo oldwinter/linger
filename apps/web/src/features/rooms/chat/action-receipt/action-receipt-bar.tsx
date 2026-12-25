@@ -4,6 +4,7 @@ import {
   EyeIcon,
   MoreHorizontalIcon,
   Shield01Icon,
+  ShieldCheckIcon,
   Tick02Icon,
   ViewOffSlashIcon,
 } from "@hugeicons/core-free-icons";
@@ -13,6 +14,12 @@ import { Link, useInRouterContext } from "react-router";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
+import {
+  formatSandboxBackendName,
+  hasCredentialDenial,
+  type SandboxPassportDegradedReason,
+  type SandboxPassportSummary,
+} from "@/features/helpers/guardrails-lingerx/sandbox-passport-model";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -20,6 +27,7 @@ import { cn } from "@/lib/cn";
 import {
   actionReceiptMessages as m,
   receiptNetworkMessages as network,
+  receiptSandboxMessages as sandboxCopy,
 } from "./action-receipt.messages";
 import {
   collapseReceiptSamples,
@@ -148,6 +156,44 @@ function formatUntouchedItem(
     case "off_device":
       return t(m.untouchedOffDevice);
   }
+}
+
+function formatShortDegradedReason(
+  reason: SandboxPassportDegradedReason,
+  t: Translate,
+): string {
+  switch (reason) {
+    case "helper_missing":
+      return t(sandboxCopy.reasonHelperMissing);
+    case "nested_sandbox":
+      return t(sandboxCopy.reasonNestedSandbox);
+    case "sandbox_unavailable":
+      return t(sandboxCopy.reasonUnavailable);
+    case "unsupported_kernel":
+      return t(sandboxCopy.reasonUnsupportedKernel);
+    case "unsupported_os":
+      return t(sandboxCopy.reasonUnsupportedOs);
+  }
+}
+
+function formatSandboxSealLine(
+  passport: SandboxPassportSummary,
+  t: Translate,
+): string {
+  if (!passport.enforced) {
+    return passport.degradedReason
+      ? t(sandboxCopy.degradedWithReason, {
+          reason: formatShortDegradedReason(passport.degradedReason, t),
+        })
+      : t(sandboxCopy.degraded);
+  }
+  const backend = formatSandboxBackendName(passport.backend, t);
+  const base = hasCredentialDenial(passport)
+    ? t(sandboxCopy.enforcedWithZeroCreds, { backend })
+    : t(sandboxCopy.enforcedBasic, { backend });
+  return passport.readOnlySweep
+    ? `${base}${t(sandboxCopy.readOnlySuffix)}`
+    : base;
 }
 
 interface ActionReceiptDetailsCardProps {
@@ -302,6 +348,38 @@ function ActionReceiptDetailsCard({
           ) : null}
         </dd>
       </dl>
+
+      {receipt.sandboxPassport ? (
+        <div
+          className="mt-2.5 flex items-center gap-1.5 border-t border-app-border/60 pt-2 text-[11px]"
+          data-passport-backend={receipt.sandboxPassport.backend}
+          data-passport-enforced={String(receipt.sandboxPassport.enforced)}
+          data-testid="action-receipt-sandbox-seal"
+        >
+          <Icon
+            className={cn(
+              "shrink-0",
+              receipt.sandboxPassport.enforced
+                ? "text-app-success"
+                : "text-app-muted",
+            )}
+            icon={
+              receipt.sandboxPassport.enforced ? ShieldCheckIcon : Shield01Icon
+            }
+            size={12}
+          />
+          <span
+            className={cn(
+              "min-w-0 [overflow-wrap:anywhere]",
+              receipt.sandboxPassport.enforced
+                ? "font-medium text-app-ink"
+                : "text-app-muted",
+            )}
+          >
+            {formatSandboxSealLine(receipt.sandboxPassport, t)}
+          </span>
+        </div>
+      ) : null}
 
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-app-border/60 pt-2 text-[11px] text-app-muted">
         <span className="tabular-nums">

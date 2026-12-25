@@ -1,5 +1,6 @@
 import { connectedAppDisplayName } from "../../cards/connected-app-names";
 import type { Translate } from "@/i18n/language";
+import type { SandboxPassportSummary } from "@/features/helpers/guardrails-lingerx/sandbox-passport-model";
 import {
   distinctSamples,
   hasEstimatedBytes,
@@ -94,6 +95,8 @@ export interface DeriveRoomActionReceiptsInput {
   readonly networkEvents: readonly ActivityEvent[];
   /** Whether local Network Activity observation is active for this session. */
   readonly networkObserved: boolean;
+  /** Optional sanitized OS kernel Sandbox Passport for the active Computer. */
+  readonly sandboxPassport?: SandboxPassportSummary | null;
 }
 
 interface ActivityRecord {
@@ -543,6 +546,9 @@ export function deriveRoomActionReceipts(
       readItems,
       roomId,
       runId: runStatus.run_id,
+      ...(input.sandboxPassport
+        ? { sandboxPassport: input.sandboxPassport }
+        : {}),
       totalSteps,
       untouched,
       writeItems,
