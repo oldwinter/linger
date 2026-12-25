@@ -172,7 +172,8 @@ export class HapticsLingerxModule implements Module {
     this.#existsSync = options.existsSync ?? existsSync;
     this.#spawn =
       options.spawn ??
-      ((command, args, spawnOptions) => spawn(command, args, spawnOptions));
+      ((command, args, spawnOptions) =>
+        spawn(command, args, { ...spawnOptions, windowsHide: true }));
     this.#idleTimeoutMs = Math.max(
       1,
       options.idleTimeoutMs ?? DEFAULT_HAPTICS_IDLE_TIMEOUT_MS,

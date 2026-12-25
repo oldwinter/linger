@@ -246,6 +246,7 @@ describe("HapticsLingerxModule lifecycle", () => {
       [],
       expect.objectContaining({
         stdio: ["pipe", "ignore", "ignore"],
+        windowsHide: true,
       }),
     );
     expect(h.spawned[0]!.stdin.writes).toEqual(["alignment,28,level\n"]);
