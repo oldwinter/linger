@@ -154,7 +154,10 @@ export const trustNetworkMessages = defineMessages("trustNetwork", {
 export const trustNetworkRelayStatusMessages = defineMessages(
   "trustNetworkRelayStatusLingerx",
   {
+    companionConnectedBadge: "Companion Connected · Sync Available",
+    companionSignInRequiredBadge: "Companion Sign-in Required",
     localOnlyBadge: "Local-only · No relay",
     syncNoRelayHint: "Configure a Companion relay to sync",
+    syncSignInRequiredHint: "Sign in to Companion to sync",
   },
 );

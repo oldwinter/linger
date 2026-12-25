@@ -373,28 +373,45 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
 
   const status = statusQuery.data;
   const relayUrl = status.relay_url?.trim() ?? "";
-  const hasRelay = Boolean(relayUrl);
-  const syncDisabled =
-    status.air_gapped || !hasRelay || mutations.syncRelay.isPending;
+  const hasRelayUrl = Boolean(relayUrl);
+  const hasCompanionSync = Boolean(status.companion_configured);
+  const canSyncRelay = !status.air_gapped && hasCompanionSync;
+  const syncDisabled = !canSyncRelay || mutations.syncRelay.isPending;
   const syncDisabledHint =
-    !status.air_gapped && !hasRelay ? t(r.syncNoRelayHint) : undefined;
+    !status.air_gapped && !hasCompanionSync
+      ? hasRelayUrl
+        ? t(r.syncSignInRequiredHint)
+        : t(r.syncNoRelayHint)
+      : undefined;
   const relayBadge = status.air_gapped
     ? {
         icon: AirplaneModeIcon,
         label: t(m.airGappedBadge),
         tone: "warning" as const,
       }
-    : hasRelay
-      ? {
-          icon: ShieldCheckIcon,
-          label: t(m.onlineBadge),
-          tone: "success" as const,
-        }
-      : {
-          icon: Shield01Icon,
-          label: t(r.localOnlyBadge),
-          tone: "neutral" as const,
-        };
+    : hasCompanionSync
+      ? hasRelayUrl
+        ? {
+            icon: ShieldCheckIcon,
+            label: t(m.onlineBadge),
+            tone: "success" as const,
+          }
+        : {
+            icon: ShieldCheckIcon,
+            label: t(r.companionConnectedBadge),
+            tone: "info" as const,
+          }
+      : hasRelayUrl
+        ? {
+            icon: Shield01Icon,
+            label: t(r.companionSignInRequiredBadge),
+            tone: "neutral" as const,
+          }
+        : {
+            icon: Shield01Icon,
+            label: t(r.localOnlyBadge),
+            tone: "neutral" as const,
+          };
   const invites = Array.isArray(invitesQuery.data?.items)
     ? invitesQuery.data.items.filter(Boolean)
     : [];
@@ -434,7 +451,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   }
 
   async function handleSync() {
-    if (status.air_gapped || !hasRelay) return;
+    if (!canSyncRelay) return;
     const res = await runLockedAction("sync", () =>
       mutations.syncRelay.mutateAsync(),
     );
