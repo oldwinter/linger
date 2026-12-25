@@ -1,0 +1,15 @@
+{
+  "automationsA11yLabels": {
+    "filterToolbarLabel": "自动化筛选工具栏",
+    "groupAddRoutineInTarget": "添加自动化：{target}",
+    "groupOpenRoomInTarget": "进入对话：{target}",
+    "hideSourceDetailsForTarget": "收起技术详情：{target}",
+    "reconnectSourceForTarget": "重连 / 排查：{target}",
+    "showSourceDetailsForTarget": "查看技术详情：{target}",
+    "targetKindChannel": "渠道",
+    "targetKindDirect": "私聊",
+    "targetKindRoom": "对话",
+    "targetNumbered": "{name} #{number}",
+    "targetWithKind": "{name}（{kind}）"
+  }
+}

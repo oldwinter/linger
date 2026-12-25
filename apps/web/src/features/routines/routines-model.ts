@@ -8,7 +8,10 @@ import {
   routineEventRules,
   sanitizeExternalTargetDisplay,
 } from "@/features/rooms/task-sidebar/routine-cadence";
-import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
+import {
+  actorDisplayName,
+  agentDisplayName,
+} from "@/features/teamhub/starter-agent-text";
 import type {
   TeamHubRoomListItem,
   TeamHubRoutine,
@@ -16,6 +19,8 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 import { sourceTranslation, type Translate } from "@/i18n/language";
+
+import { automationsA11yLabelsMessages as a11y } from "./automations-a11y-labels.messages";
 
 export type RoutineFilterStatus =
   | "all"
@@ -219,6 +224,157 @@ export function roomLabelFor(
   return name || safeFallback;
 }
 
+type RoomDisambiguationKind = "channel" | "direct" | "room";
+
+function roomDisambiguationKind(
+  room: TeamHubRoomListItem | undefined,
+): RoomDisambiguationKind {
+  if (safeTrim(room?.channel)) return "channel";
+  if (room?.kind === "direct") return "direct";
+  return "room";
+}
+
+function roomDisambiguationKindLabel(
+  kind: RoomDisambiguationKind,
+  t: Translate,
+): string {
+  switch (kind) {
+    case "channel":
+      return t(a11y.targetKindChannel);
+    case "direct":
+      return t(a11y.targetKindDirect);
+    case "room":
+      return t(a11y.targetKindRoom);
+  }
+}
+
+function normalizeDisplayLabel(value: string): string {
+  return value.trim().replace(/\s+/gu, " ");
+}
+
+function compareStableId(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+/**
+ * Resolves localized display labels for every distinct Room referenced by the
+ * full (unfiltered) routine list, disambiguating collisions deterministically
+ * so search/filter changes never cause a target label or aria-label to jump.
+ */
+export function buildRoutineRoomLabels(
+  routines: readonly TeamHubRoutine[],
+  roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
+  t: Translate = sourceTranslation.t,
+): ReadonlyMap<string, string> {
+  const uniqueRoomIds: string[] = [];
+  const seenIds = new Set<string>();
+  for (const routine of routines) {
+    const roomId = typeof routine.room_id === "string" ? routine.room_id : "";
+    if (seenIds.has(roomId)) continue;
+    seenIds.add(roomId);
+    uniqueRoomIds.push(roomId);
+  }
+
+  const byBaseKey = new Map<
+    string,
+    Array<{
+      readonly roomId: string;
+      readonly kind: RoomDisambiguationKind;
+      readonly baseLabel: string;
+    }>
+  >();
+
+  for (const roomId of uniqueRoomIds) {
+    const room = roomsById.get(roomId);
+    const baseLabel = normalizeDisplayLabel(roomLabelFor(room, roomId, t));
+    const key = baseLabel.toLowerCase();
+    const bucket = byBaseKey.get(key) ?? [];
+    bucket.push({
+      roomId,
+      kind: roomDisambiguationKind(room),
+      baseLabel,
+    });
+    byBaseKey.set(key, bucket);
+  }
+
+  // Pass 1: distinguish colliding targets of different kinds (for example,
+  // a WeChat channel vs a plain Room named WeChat / localized equivalent).
+  const byCandidateKey = new Map<
+    string,
+    Array<{ readonly roomId: string; readonly candidate: string }>
+  >();
+
+  for (const [baseKey, items] of byBaseKey) {
+    if (!baseKey) {
+      const group = byCandidateKey.get("") ?? [];
+      for (const item of items) {
+        group.push({ roomId: item.roomId, candidate: "" });
+      }
+      byCandidateKey.set("", group);
+      continue;
+    }
+
+    const distinctKinds = new Set(items.map((item) => item.kind));
+    const useKind = items.length > 1 && distinctKinds.size > 1;
+    for (const item of items) {
+      const candidate = useKind
+        ? t(a11y.targetWithKind, {
+            name: item.baseLabel,
+            kind: roomDisambiguationKindLabel(item.kind, t),
+          })
+        : item.baseLabel;
+      const candidateKey = candidate.toLowerCase();
+      const group = byCandidateKey.get(candidateKey) ?? [];
+      group.push({ roomId: item.roomId, candidate });
+      byCandidateKey.set(candidateKey, group);
+    }
+  }
+
+  // Pass 2: assign deterministic numbered suffixes to remaining ties (such as
+  // two default "New Agent" direct chats or two same-named plain Rooms),
+  // skipping any label already taken by another target.
+  const labels = new Map<string, string>();
+  const takenLower = new Set<string>();
+  for (const [candidateKey, group] of byCandidateKey) {
+    if (candidateKey && group.length === 1) {
+      labels.set(group[0]!.roomId, group[0]!.candidate);
+      takenLower.add(candidateKey);
+    }
+  }
+
+  for (const [candidateKey, group] of byCandidateKey) {
+    if (!candidateKey) {
+      for (const item of group) {
+        labels.set(item.roomId, "");
+      }
+      continue;
+    }
+    if (group.length === 1) continue;
+    let index = 0;
+    const sorted = [...group].sort((a, b) =>
+      compareStableId(a.roomId, b.roomId),
+    );
+    for (const item of sorted) {
+      let label: string;
+      let lower: string;
+      do {
+        index += 1;
+        label = t(a11y.targetNumbered, {
+          name: item.candidate,
+          number: index,
+        });
+        lower = label.toLowerCase();
+      } while (takenLower.has(lower) || byCandidateKey.has(lower));
+      takenLower.add(lower);
+      labels.set(item.roomId, label);
+    }
+  }
+
+  return labels;
+}
+
 export function isRoutineTargetArchived(
   room: TeamHubRoomListItem | undefined,
 ): boolean {
@@ -294,6 +450,7 @@ export function matchesSearchQuery(
   context: RoutineRoomContext,
   normalizedQuery: string,
   quotaShortId?: string,
+  extraDisplayTerms?: readonly (string | null | undefined)[],
 ): boolean {
   if (!normalizedQuery) return true;
   if (quotaShortId) {
@@ -305,6 +462,7 @@ export function matchesSearchQuery(
     routine.instruction,
     context.roomName,
     context.wakeTargetName,
+    ...(extraDisplayTerms ?? []),
     routine.model_override,
     routine.precheck_command,
     routine.listener?.app,
@@ -341,20 +499,24 @@ export function filterRoutines({
   agentsByActorId,
   nowMs,
   quotaTasks,
+  roomDisplayNamesById,
   roomFilter,
   roomsById,
   routines,
   searchQuery,
   statusFilter,
+  t,
 }: {
   agentsByActorId: ReadonlyMap<string, TeamHubTenantAgent>;
   nowMs: number;
   quotaTasks?: ReturnType<typeof quotaWaitTasks>;
+  roomDisplayNamesById?: ReadonlyMap<string, string>;
   roomFilter: string;
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
   routines: readonly TeamHubRoutine[];
   searchQuery: string;
   statusFilter: RoutineFilterStatus;
+  t?: Translate;
 }): TeamHubRoutine[] {
   const normalizedQuery = searchQuery.trim().toLowerCase();
   return routines.filter((routine) => {
@@ -369,11 +531,20 @@ export function filterRoutines({
       roomsById,
       agentsByActorId,
     );
+    const localizedRoomName = t
+      ? roomLabelFor(context.room, context.roomId, t)
+      : undefined;
+    const disambiguatedRoomName = roomDisplayNamesById?.get(context.roomId);
+    const localizedWakeTargetName =
+      t && context.wakeTargetName
+        ? agentDisplayName(context.wakeTargetName, t)
+        : undefined;
     return matchesSearchQuery(
       routine,
       context,
       normalizedQuery,
       quotaTasks?.get(routine.id)?.shortId,
+      [localizedRoomName, disambiguatedRoomName, localizedWakeTargetName],
     );
   });
 }
@@ -433,6 +604,7 @@ export function groupRoutinesByRoom(
   routines: readonly TeamHubRoutine[],
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
   nowMs: number,
+  roomDisplayNamesById?: ReadonlyMap<string, string>,
 ): RoutineGroup[] {
   const byRoom = new Map<string, TeamHubRoutine[]>();
   for (const routine of routines) {
@@ -455,7 +627,7 @@ export function groupRoutinesByRoom(
     groups.push({
       roomId,
       room,
-      roomName: roomLabelFor(room, roomId),
+      roomName: roomDisplayNamesById?.get(roomId) ?? roomLabelFor(room, roomId),
       isDirect: room?.kind === "direct",
       isArchived: isRoutineTargetArchived(room),
       activeCount,

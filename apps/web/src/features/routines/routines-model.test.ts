@@ -8,6 +8,7 @@ import type {
 import { loadTranslation } from "@/i18n/language";
 
 import {
+  buildRoutineRoomLabels,
   compareUpcomingRoutines,
   computeRoutineStats,
   filterRoutines,
@@ -500,5 +501,165 @@ describe("routines-model", () => {
     );
     expect(groups).toHaveLength(1);
     expect(groups[0]!.roomName).toBe("room-null-name");
+  });
+
+  it("disambiguates colliding room labels deterministically without suffixing unique rooms", async () => {
+    const { t: zhT } = await loadTranslation("zh-CN");
+    const peer = { ...makeRoom().created_by, kind: "agent" as const };
+    const roomsById = new Map<string, TeamHubRoomListItem>([
+      [
+        "room-agent-a",
+        makeRoom({
+          id: "room-agent-a",
+          kind: "direct",
+          direct_peer: { ...peer, id: "a1", display_name: "New Agent" },
+        }),
+      ],
+      [
+        "room-agent-b",
+        makeRoom({
+          id: "room-agent-b",
+          kind: "direct",
+          direct_peer: { ...peer, id: "a2", display_name: "New Agent" },
+        }),
+      ],
+      [
+        "room-agent-literal",
+        makeRoom({
+          id: "room-agent-literal",
+          name: "\u65b0 Agent #1",
+        }),
+      ],
+      [
+        "room-wechat-ch",
+        makeRoom({
+          id: "room-wechat-ch",
+          channel: "wechat",
+          name: "WeChat",
+        }),
+      ],
+      [
+        "room-wechat-plain-1",
+        makeRoom({
+          id: "room-wechat-plain-1",
+          name: "\u5fae\u4fe1",
+        }),
+      ],
+      [
+        "room-wechat-plain-2",
+        makeRoom({
+          id: "room-wechat-plain-2",
+          name: "\u5fae\u4fe1",
+        }),
+      ],
+      [
+        "room-unique",
+        makeRoom({
+          id: "room-unique",
+          name: "Release Ops",
+        }),
+      ],
+    ]);
+
+    const routines = [...roomsById.keys()].map((roomId, index) =>
+      makeRoutine({ id: `rt-${index}`, room_id: roomId }),
+    );
+
+    const zhLabels = buildRoutineRoomLabels(routines, roomsById, zhT);
+    expect(zhLabels.get("room-unique")).toBe("Release Ops");
+    expect(zhLabels.get("room-wechat-ch")).toBe(
+      "\u5fae\u4fe1\uff08\u6e20\u9053\uff09",
+    );
+    expect(zhLabels.get("room-wechat-plain-1")).toBe(
+      "\u5fae\u4fe1\uff08\u5bf9\u8bdd\uff09 #1",
+    );
+    expect(zhLabels.get("room-wechat-plain-2")).toBe(
+      "\u5fae\u4fe1\uff08\u5bf9\u8bdd\uff09 #2",
+    );
+    // Skips "#1" because room-agent-literal already claims "\u65b0 Agent #1".
+    expect(zhLabels.get("room-agent-literal")).toBe("\u65b0 Agent #1");
+    expect(zhLabels.get("room-agent-a")).toBe("\u65b0 Agent #2");
+    expect(zhLabels.get("room-agent-b")).toBe("\u65b0 Agent #3");
+    expect(new Set(zhLabels.values()).size).toBe(roomsById.size);
+  });
+
+  it("matches raw, localized, and disambiguated room and wake-target names in filterRoutines", async () => {
+    const { t: zhT } = await loadTranslation("zh-CN");
+    const peer = {
+      ...makeRoom().created_by,
+      id: "actor-new",
+      kind: "agent" as const,
+      display_name: "New Agent",
+    };
+    const roomsById = new Map<string, TeamHubRoomListItem>([
+      [
+        "room-agent",
+        makeRoom({
+          id: "room-agent",
+          kind: "direct",
+          name: "Direct",
+          direct_peer: peer,
+        }),
+      ],
+      [
+        "room-wechat",
+        makeRoom({
+          id: "room-wechat",
+          channel: "wechat",
+          name: "WeChat",
+        }),
+      ],
+      [
+        "room-wechat-plain",
+        makeRoom({
+          id: "room-wechat-plain",
+          name: "\u5fae\u4fe1",
+        }),
+      ],
+    ]);
+    const routines = [
+      makeRoutine({
+        id: "r-agent",
+        room_id: "room-agent",
+        mention_actor_id: "actor-new",
+        name: "Briefing",
+      }),
+      makeRoutine({
+        id: "r-wechat-ch",
+        room_id: "room-wechat",
+        name: "Channel Sync",
+      }),
+      makeRoutine({
+        id: "r-wechat-room",
+        room_id: "room-wechat-plain",
+        name: "Team Sync",
+      }),
+    ];
+    const roomDisplayNamesById = buildRoutineRoomLabels(
+      routines,
+      roomsById,
+      zhT,
+    );
+
+    const search = (query: string) =>
+      filterRoutines({
+        agentsByActorId: new Map(),
+        nowMs: NOW_MS,
+        roomDisplayNamesById,
+        roomFilter: "all",
+        roomsById,
+        routines,
+        searchQuery: query,
+        statusFilter: "all",
+        t: zhT,
+      }).map((item) => item.id);
+
+    expect(search("\u65b0 agent")).toEqual(["r-agent"]);
+    expect(search("New Agent")).toEqual(["r-agent"]);
+    expect(search("\u5fae\u4fe1")).toEqual(["r-wechat-ch", "r-wechat-room"]);
+    expect(search("WeChat")).toEqual(["r-wechat-ch"]);
+    expect(search("\u5fae\u4fe1\uff08\u6e20\u9053\uff09")).toEqual([
+      "r-wechat-ch",
+    ]);
   });
 });
