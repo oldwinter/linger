@@ -321,11 +321,8 @@ type audioDownloadTracker struct {
 	gen           uint64
 	engine        string
 	engineStarted bool
-	active        bool
-	failed        bool
-	errCode       string
-	errMsg        string
-	cancel        context.CancelFunc
+	audioDownloadView
+	cancel context.CancelFunc
 }
 
 func (w *managedAudioWorker) markModelLoaded(modelID string) {
@@ -901,10 +898,11 @@ func (p *AudioProvider) probeStatus(ctx context.Context) (ManagerStatus, bool) {
 }
 
 type audioDownloadView struct {
-	active  bool
-	failed  bool
-	errCode string
-	errMsg  string
+	active       bool
+	failed       bool
+	engineFailed bool
+	errCode      string
+	errMsg       string
 }
 
 func deriveAudioModelSnapshotState(
@@ -917,7 +915,11 @@ func deriveAudioModelSnapshotState(
 	if dl.active {
 		return "downloading", nil
 	}
-	if dl.failed {
+	// The shared engine can be repaired independently of a voice download.
+	// Never hide a failed model transfer or infer recovery from a missing probe.
+	repaired := dl.engineFailed && hasEngine && eng.Installed && eng.State == "installed" &&
+		eng.Error == nil && ms.Installed && ms.State == "installed" && ms.Error == nil
+	if dl.failed && !repaired {
 		if dl.errCode != "" {
 			return "failed", &wire.LocalSpeechError{Code: dl.errCode, Message: dl.errMsg}
 		}
@@ -1027,12 +1029,7 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 	dlViews := make(map[string]audioDownloadView, len(p.downloads))
 	for k, tr := range p.downloads {
 		if tr != nil {
-			dlViews[k] = audioDownloadView{
-				active:  tr.active,
-				failed:  tr.failed,
-				errCode: tr.errCode,
-				errMsg:  tr.errMsg,
-			}
+			dlViews[k] = tr.audioDownloadView
 		}
 	}
 	loadedModels := make(map[string]bool)
@@ -1213,12 +1210,7 @@ func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTts
 	dlViews := make(map[string]audioDownloadView, len(p.downloads))
 	for k, tr := range p.downloads {
 		if tr != nil {
-			dlViews[k] = audioDownloadView{
-				active:  tr.active,
-				failed:  tr.failed,
-				errCode: tr.errCode,
-				errMsg:  tr.errMsg,
-			}
+			dlViews[k] = tr.audioDownloadView
 		}
 	}
 	loadedModels := make(map[string]bool)
@@ -1784,14 +1776,14 @@ func (p *AudioProvider) startModelDownloadWithEngine(ctx context.Context, entry 
 	p.downloadGen++
 	gen := p.downloadGen
 	tracker := &audioDownloadTracker{
-		gen:    gen,
-		engine: entry.Engine,
-		active: true,
+		gen:               gen,
+		engine:            entry.Engine,
+		audioDownloadView: audioDownloadView{active: true},
 	}
 	p.downloads[entry.ID] = tracker
 	p.mu.Unlock()
 
-	markFailed := func(err error) {
+	markFailed := func(err error, engineFailed bool) {
 		code := "DOWNLOAD_FAILED"
 		msg := err.Error()
 		var actErr *ManagerActionError
@@ -1805,6 +1797,7 @@ func (p *AudioProvider) startModelDownloadWithEngine(ctx context.Context, entry 
 		if cur := p.downloads[entry.ID]; cur != nil && cur.gen == gen {
 			cur.active = false
 			cur.failed = true
+			cur.engineFailed = engineFailed
 			cur.errCode = code
 			cur.errMsg = msg
 			cur.cancel = nil
@@ -1832,7 +1825,7 @@ func (p *AudioProvider) startModelDownloadWithEngine(ctx context.Context, entry 
 						if errors.As(engErr, &actErr) && actErr.Code == "JOB_RUNNING" {
 							engineStarted = true
 						} else {
-							markFailed(engErr)
+							markFailed(engErr, true)
 							return engErr
 						}
 					} else {
@@ -1869,7 +1862,7 @@ func (p *AudioProvider) startModelDownloadWithEngine(ctx context.Context, entry 
 					})
 				}
 			}
-			markFailed(err)
+			markFailed(err, false)
 			return err
 		}
 	}
@@ -2044,6 +2037,7 @@ func (p *AudioProvider) startProgressPoll(modelID, engineID string, gen uint64, 
 						}
 					case hasEngine && !es.Installed && (es.State == "failed" || (es.Error != nil && es.Error.Code != "") || tracker.engineStarted):
 						tracker.failed = true
+						tracker.engineFailed = true
 						if es.Error != nil && es.Error.Code != "" {
 							tracker.errCode = normalizeSpeechRefusalCode(es.Error.Code)
 							tracker.errMsg = es.Error.Message
