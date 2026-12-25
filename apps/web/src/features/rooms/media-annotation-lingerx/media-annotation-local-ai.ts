@@ -1,0 +1,698 @@
+import {
+  MAX_LIVE_OCR_FILE_BYTES,
+  runLocalComputerOcr,
+} from "@/features/local-models/multi-angle/ocr-queries";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import {
+  createVoiceCompanionClient,
+  VoiceCompanionApiError,
+} from "@/features/voice-companion/api";
+import {
+  bytesToBase64,
+  encodeMonoPcm16Wav,
+} from "@/features/voice-companion/wav-utils";
+
+import {
+  clampBoxRect,
+  computeScaledDimensions,
+  type NormalizedBoxRect,
+} from "./media-annotation-model";
+import { isCanvasSecurityError } from "./media-annotation-video-capture";
+
+const DEFAULT_OCR_MODEL_ID = "pp-ocrv6-medium";
+const MAX_OCR_CROP_EDGE_PX = 2048;
+const TARGET_ASR_SAMPLE_RATE_HZ = 16_000;
+const MAX_ASR_WINDOW_SEC = 8;
+const MAX_ASR_WINDOWS = 60;
+const SILENCE_RMS_THRESHOLD = 0.0015;
+
+export interface StudioLocalOcrSuccess {
+  readonly ok: true;
+  readonly latencyMs: number;
+  readonly lineCount: number;
+  readonly provider: string;
+  readonly text: string;
+}
+
+export type StudioLocalOcrErrorReason =
+  | "aborted"
+  | "computer_offline"
+  | "cors_restricted"
+  | "crop_failed"
+  | "model_unavailable"
+  | "request_failed";
+
+export interface StudioLocalOcrFailure {
+  readonly ok: false;
+  readonly detail?: string;
+  readonly reason: StudioLocalOcrErrorReason;
+}
+
+export type StudioLocalOcrResult =
+  | StudioLocalOcrSuccess
+  | StudioLocalOcrFailure;
+
+export interface StudioLocalOcrInput {
+  readonly client: TeamHubClient | null;
+  readonly computerId?: string;
+  readonly naturalHeight: number;
+  readonly naturalWidth: number;
+  readonly rect: NormalizedBoxRect;
+  readonly signal?: AbortSignal;
+  readonly source: CanvasImageSource;
+  readonly tenantId: string | null;
+}
+
+export interface VideoTranscriptSegment {
+  readonly id: string;
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly text: string;
+}
+
+export type StudioLocalAsrErrorReason =
+  | "aborted"
+  | "asr_unavailable"
+  | "audio_unsupported"
+  | "cors_restricted"
+  | "no_speech";
+
+export type StudioLocalAsrResult =
+  | {
+      readonly ok: true;
+      readonly segments: readonly VideoTranscriptSegment[];
+    }
+  | {
+      readonly ok: false;
+      readonly detail?: string;
+      readonly reason: StudioLocalAsrErrorReason;
+    };
+
+export interface StudioLocalAsrClipResponse {
+  readonly duration_ms?: number;
+  readonly language?: string;
+  readonly segments?: readonly {
+    readonly end?: number;
+    readonly start?: number;
+    readonly text?: string;
+  }[];
+  readonly transcript?: string;
+}
+
+export interface TranscribeVideoLocallyInput {
+  readonly audioContextFactory?: () => AudioContext;
+  readonly fetchImpl?: typeof fetch;
+  readonly language?: string;
+  readonly onProgress?: (completed: number, total: number) => void;
+  readonly onSegment?: (segment: VideoTranscriptSegment) => void;
+  readonly signal?: AbortSignal;
+  readonly transcribeClip?: (input: {
+    readonly audio_wav_base64: string;
+    readonly language?: string;
+    readonly mime_type: string;
+  }) => Promise<StudioLocalAsrClipResponse>;
+  readonly videoUrl: string;
+}
+
+export interface SpeechAudioWindow {
+  readonly endSec: number;
+  readonly pcm: Float32Array;
+  readonly startSec: number;
+}
+
+/**
+ * Resolves the active tenant ID from the current browser pathname (`/t/:id/...`)
+ * without requiring a React Router context (safe in standalone studio tests).
+ */
+export function resolveTenantIdFromLocation(): string | null {
+  if (typeof window === "undefined") return null;
+  const match = /^\/t\/([^/?#]+)/u.exec(window.location.pathname ?? "");
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+export function resolveLocalModelsSettingsHref(
+  tenantId: string | null | undefined,
+): string | null {
+  const trimmed = tenantId?.trim();
+  if (!trimmed) return null;
+  return `/t/${encodeURIComponent(trimmed)}/settings/models`;
+}
+
+function extractBase64FromDataUrl(dataUrl: string): string {
+  const commaIndex = dataUrl.indexOf(",");
+  return commaIndex >= 0 ? dataUrl.slice(commaIndex + 1) : dataUrl;
+}
+
+function estimateBase64ByteLength(base64: string): number {
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+}
+
+/**
+ * Crops the normalized rectangle from the loaded image/frame onto a local
+ * offscreen `<canvas>` and encodes it as a PNG base64 payload bounded within
+ * the local OCR endpoint's 2.5 MiB live cap.
+ */
+export function cropNormalizedBoxToPngBase64(input: {
+  readonly naturalHeight: number;
+  readonly naturalWidth: number;
+  readonly rect: NormalizedBoxRect;
+  readonly source: CanvasImageSource;
+}):
+  | {
+      readonly ok: true;
+      readonly base64: string;
+      readonly height: number;
+      readonly mimeType: "image/png";
+      readonly width: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "cors_restricted" | "crop_failed";
+    } {
+  const safeW = Math.max(1, Math.round(input.naturalWidth));
+  const safeH = Math.max(1, Math.round(input.naturalHeight));
+  const clamped = clampBoxRect(input.rect);
+
+  const sx = Math.max(0, Math.min(safeW - 1, Math.floor(clamped.x * safeW)));
+  const sy = Math.max(0, Math.min(safeH - 1, Math.floor(clamped.y * safeH)));
+  const sw = Math.max(
+    1,
+    Math.min(safeW - sx, Math.ceil(clamped.width * safeW)),
+  );
+  const sh = Math.max(
+    1,
+    Math.min(safeH - sy, Math.ceil(clamped.height * safeH)),
+  );
+
+  const edgeLimits = [MAX_OCR_CROP_EDGE_PX, 1280, 768] as const;
+
+  for (const maxEdge of edgeLimits) {
+    const { height, width } = computeScaledDimensions(sw, sh, maxEdge);
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return { ok: false, reason: "crop_failed" };
+
+    try {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(input.source, sx, sy, sw, sh, 0, 0, width, height);
+      const dataUrl = canvas.toDataURL("image/png");
+      if (!dataUrl || dataUrl === "data:,") {
+        return { ok: false, reason: "crop_failed" };
+      }
+      const base64 = extractBase64FromDataUrl(dataUrl);
+      if (
+        estimateBase64ByteLength(base64) <= MAX_LIVE_OCR_FILE_BYTES ||
+        maxEdge === edgeLimits[edgeLimits.length - 1]
+      ) {
+        return {
+          base64,
+          height,
+          mimeType: "image/png",
+          ok: true,
+          width,
+        };
+      }
+    } catch (error) {
+      if (isCanvasSecurityError(error)) {
+        return { ok: false, reason: "cors_restricted" };
+      }
+      return { ok: false, reason: "crop_failed" };
+    }
+  }
+
+  return { ok: false, reason: "crop_failed" };
+}
+
+function errorMessageText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return "";
+}
+
+function classifyLocalOcrError(error: unknown): StudioLocalOcrFailure {
+  if (error instanceof DOMException && error.name === "AbortError") {
+    return { ok: false, reason: "aborted" };
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return { ok: false, reason: "aborted" };
+  }
+  const message = errorMessageText(error);
+  const lower = message.toLowerCase();
+  if (
+    lower.includes("offline") ||
+    lower.includes("not connected") ||
+    lower.includes("network")
+  ) {
+    return { detail: message, ok: false, reason: "computer_offline" };
+  }
+  if (
+    lower.includes("not installed") ||
+    lower.includes("unavailable") ||
+    lower.includes("not ready") ||
+    lower.includes("onnx") ||
+    lower.includes("ocr") ||
+    lower.includes("model") ||
+    lower.includes("503") ||
+    lower.includes("501") ||
+    lower.includes("404")
+  ) {
+    return { detail: message, ok: false, reason: "model_unavailable" };
+  }
+  return { detail: message, ok: false, reason: "request_failed" };
+}
+
+/**
+ * Runs local-only PP-OCRv6 text recognition on a cropped box region via the
+ * Sponsor's connected local Computer (`/v0/.../local-models/ocr`). Strictly
+ * never falls back to any cloud model or external service.
+ */
+export async function runStudioLocalOcr(
+  input: StudioLocalOcrInput,
+): Promise<StudioLocalOcrResult> {
+  if (input.signal?.aborted) {
+    return { ok: false, reason: "aborted" };
+  }
+  if (!input.client || !input.tenantId) {
+    return { ok: false, reason: "model_unavailable" };
+  }
+
+  const cropped = cropNormalizedBoxToPngBase64({
+    naturalHeight: input.naturalHeight,
+    naturalWidth: input.naturalWidth,
+    rect: input.rect,
+    source: input.source,
+  });
+  if (!cropped.ok) {
+    return cropped;
+  }
+
+  try {
+    let resolvedComputerId = input.computerId?.trim() || "";
+    if (!resolvedComputerId) {
+      const computers = await input.client.listTenantLocalComputers(
+        input.tenantId,
+        { signal: input.signal },
+      );
+      if (input.signal?.aborted) {
+        return { ok: false, reason: "aborted" };
+      }
+      const list = computers.items ?? [];
+      const online = list.find((item) => item.status === "online");
+      resolvedComputerId = online?.computer_id ?? "";
+      if (!resolvedComputerId) {
+        return { ok: false, reason: "computer_offline" };
+      }
+    }
+
+    const response = await runLocalComputerOcr(
+      input.client,
+      input.tenantId,
+      resolvedComputerId,
+      {
+        image_base64: cropped.base64,
+        mime_type: cropped.mimeType,
+        model: DEFAULT_OCR_MODEL_ID,
+      },
+      input.signal,
+    );
+    if (input.signal?.aborted) {
+      return { ok: false, reason: "aborted" };
+    }
+
+    const joinedLines = (response.lines ?? [])
+      .map((line) => line.text?.trim() ?? "")
+      .filter((line) => line.length > 0)
+      .join("\n");
+    const text = (response.text?.trim() || joinedLines).trim();
+    return {
+      latencyMs: Math.max(0, Math.round(response.latency_ms ?? 0)),
+      lineCount: response.lines?.length ?? (text ? 1 : 0),
+      ok: true,
+      provider: response.provider ?? "cpu",
+      text,
+    };
+  } catch (error) {
+    return classifyLocalOcrError(error);
+  }
+}
+
+function mixAudioBufferToMono(buffer: AudioBuffer): Float32Array {
+  const channels = buffer.numberOfChannels;
+  if (channels <= 1) {
+    return buffer.getChannelData(0);
+  }
+  const length = buffer.length;
+  const out = new Float32Array(length);
+  for (let ch = 0; ch < channels; ch += 1) {
+    const channelData = buffer.getChannelData(ch);
+    for (let i = 0; i < length; i += 1) {
+      out[i] = (out[i] ?? 0) + (channelData[i] ?? 0) / channels;
+    }
+  }
+  return out;
+}
+
+export function resampleMonoPcmTo16k(
+  samples: Float32Array,
+  sourceRateHz: number,
+): Float32Array {
+  if (sourceRateHz === TARGET_ASR_SAMPLE_RATE_HZ || samples.length === 0) {
+    return samples;
+  }
+  const ratio = sourceRateHz / TARGET_ASR_SAMPLE_RATE_HZ;
+  const outputLength = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i += 1) {
+    const pos = i * ratio;
+    const left = Math.floor(pos);
+    const right = Math.min(samples.length - 1, left + 1);
+    const frac = pos - left;
+    out[i] = (samples[left] ?? 0) * (1 - frac) + (samples[right] ?? 0) * frac;
+  }
+  return out;
+}
+
+function computeRms(
+  samples: Float32Array,
+  startIndex: number,
+  endIndex: number,
+): number {
+  const count = endIndex - startIndex;
+  if (count <= 0) return 0;
+  let sumSq = 0;
+  for (let i = startIndex; i < endIndex; i += 1) {
+    const s = samples[i] ?? 0;
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / count);
+}
+
+/**
+ * Partitions mono 16 kHz PCM into non-silent speech windows (<= 8s each) with
+ * exact sample-derived timestamps, skipping silent gaps and aligning cuts near
+ * low-energy pauses so keyword jumps land accurately within <= 500ms.
+ */
+export function extractSpeechWindows(
+  samples: Float32Array,
+  sampleRateHz: number = TARGET_ASR_SAMPLE_RATE_HZ,
+  options?: {
+    readonly maxWindowSec?: number;
+    readonly maxWindows?: number;
+  },
+): SpeechAudioWindow[] {
+  if (samples.length === 0 || sampleRateHz <= 0) return [];
+  const maxWindowSamples = Math.max(
+    sampleRateHz,
+    Math.round((options?.maxWindowSec ?? MAX_ASR_WINDOW_SEC) * sampleRateHz),
+  );
+  const maxWindows = Math.max(1, options?.maxWindows ?? MAX_ASR_WINDOWS);
+  const frameStep = Math.max(1, Math.round(sampleRateHz * 0.25));
+
+  const windows: SpeechAudioWindow[] = [];
+  let cursor = 0;
+
+  while (cursor < samples.length && windows.length < maxWindows) {
+    // Advance past leading silence in 250ms steps.
+    while (cursor < samples.length) {
+      const probeEnd = Math.min(samples.length, cursor + frameStep);
+      if (computeRms(samples, cursor, probeEnd) >= SILENCE_RMS_THRESHOLD) {
+        break;
+      }
+      cursor = probeEnd;
+    }
+    if (cursor >= samples.length) break;
+
+    const hardEnd = Math.min(samples.length, cursor + maxWindowSamples);
+    let cutEnd = hardEnd;
+
+    // Prefer splitting at a quiet 250ms pocket in the last third of the window.
+    if (hardEnd < samples.length) {
+      const searchStart = Math.min(
+        hardEnd,
+        cursor + Math.round(maxWindowSamples * 0.65),
+      );
+      let lowestRms = Number.POSITIVE_INFINITY;
+      for (
+        let pos = searchStart;
+        pos + frameStep <= hardEnd;
+        pos += frameStep
+      ) {
+        const rms = computeRms(samples, pos, pos + frameStep);
+        if (rms < lowestRms) {
+          lowestRms = rms;
+          cutEnd = pos + frameStep;
+        }
+      }
+    }
+
+    // Trim trailing silence from the window so timestamps stay tight.
+    let trimmedEnd = cutEnd;
+    while (trimmedEnd - frameStep > cursor) {
+      if (
+        computeRms(samples, trimmedEnd - frameStep, trimmedEnd) >=
+        SILENCE_RMS_THRESHOLD
+      ) {
+        break;
+      }
+      trimmedEnd -= frameStep;
+    }
+
+    if (computeRms(samples, cursor, trimmedEnd) >= SILENCE_RMS_THRESHOLD) {
+      windows.push({
+        endSec: Number((trimmedEnd / sampleRateHz).toFixed(2)),
+        pcm: samples.subarray(cursor, trimmedEnd),
+        startSec: Number((cursor / sampleRateHz).toFixed(2)),
+      });
+    }
+    cursor = cutEnd;
+  }
+
+  return windows;
+}
+
+/**
+ * Extracts and transcribes a video's audio track strictly through the local
+ * loopback ASR service (`/v1/voice-companion/audio/transcribe`). Never routes
+ * audio bytes to cloud services.
+ */
+export async function transcribeVideoUrlLocally(
+  input: TranscribeVideoLocallyInput,
+): Promise<StudioLocalAsrResult> {
+  if (input.signal?.aborted) {
+    return { ok: false, reason: "aborted" };
+  }
+
+  const AudioCtx =
+    input.audioContextFactory ??
+    (typeof AudioContext !== "undefined" ? () => new AudioContext() : null);
+  if (!AudioCtx) {
+    return { ok: false, reason: "audio_unsupported" };
+  }
+
+  const fetchImpl = input.fetchImpl ?? globalThis.fetch?.bind(globalThis);
+  if (!fetchImpl) {
+    return { ok: false, reason: "audio_unsupported" };
+  }
+
+  let arrayBuffer: ArrayBuffer;
+  try {
+    const response = await fetchImpl(input.videoUrl, {
+      credentials: "same-origin",
+      signal: input.signal,
+    });
+    if (!response.ok) {
+      return {
+        detail: `Video audio fetch failed (${response.status})`,
+        ok: false,
+        reason: "cors_restricted",
+      };
+    }
+    arrayBuffer = await response.arrayBuffer();
+  } catch (error) {
+    if (input.signal?.aborted) {
+      return { ok: false, reason: "aborted" };
+    }
+    return {
+      detail: errorMessageText(error),
+      ok: false,
+      reason: "cors_restricted",
+    };
+  }
+
+  if (input.signal?.aborted) {
+    return { ok: false, reason: "aborted" };
+  }
+
+  let windows: SpeechAudioWindow[];
+  const audioContext = AudioCtx();
+  try {
+    const decoded = await audioContext.decodeAudioData(arrayBuffer.slice(0));
+    const mono = mixAudioBufferToMono(decoded);
+    const pcm16k = resampleMonoPcmTo16k(mono, decoded.sampleRate);
+    windows = extractSpeechWindows(pcm16k, TARGET_ASR_SAMPLE_RATE_HZ);
+  } catch (error) {
+    return {
+      detail: errorMessageText(error),
+      ok: false,
+      reason: "audio_unsupported",
+    };
+  } finally {
+    await audioContext.close().catch(() => {});
+  }
+
+  if (windows.length === 0) {
+    return { ok: false, reason: "no_speech" };
+  }
+
+  const transcribeClip: (clipInput: {
+    readonly audio_wav_base64: string;
+    readonly language?: string;
+    readonly mime_type: string;
+  }) => Promise<StudioLocalAsrClipResponse> =
+    input.transcribeClip ??
+    ((clipInput) => createVoiceCompanionClient().transcribeAudio(clipInput));
+
+  const segments: VideoTranscriptSegment[] = [];
+  let segSeq = 0;
+
+  for (let i = 0; i < windows.length; i += 1) {
+    if (input.signal?.aborted) {
+      return { ok: false, reason: "aborted" };
+    }
+    const win = windows[i]!;
+    input.onProgress?.(i, windows.length);
+
+    try {
+      const wavBytes = encodeMonoPcm16Wav(win.pcm, TARGET_ASR_SAMPLE_RATE_HZ);
+      const response = await transcribeClip({
+        audio_wav_base64: bytesToBase64(wavBytes),
+        language: input.language,
+        mime_type: "audio/wav",
+      });
+      if (input.signal?.aborted) {
+        return { ok: false, reason: "aborted" };
+      }
+
+      if (Array.isArray(response.segments) && response.segments.length > 0) {
+        for (const sub of response.segments) {
+          const text = (sub.text ?? "").trim();
+          if (!text) continue;
+          const startSec = Number(
+            (win.startSec + Math.max(0, sub.start ?? 0)).toFixed(2),
+          );
+          const endSec = Number(
+            Math.max(
+              startSec,
+              win.startSec + Math.max(0, sub.end ?? win.endSec - win.startSec),
+            ).toFixed(2),
+          );
+          const segment: VideoTranscriptSegment = {
+            endSec,
+            id: `asr-${++segSeq}`,
+            startSec,
+            text,
+          };
+          segments.push(segment);
+          input.onSegment?.(segment);
+        }
+      } else {
+        const text = (response.transcript ?? "").trim();
+        if (text) {
+          const segment: VideoTranscriptSegment = {
+            endSec: win.endSec,
+            id: `asr-${++segSeq}`,
+            startSec: win.startSec,
+            text,
+          };
+          segments.push(segment);
+          input.onSegment?.(segment);
+        }
+      }
+    } catch (error) {
+      if (input.signal?.aborted) {
+        return { ok: false, reason: "aborted" };
+      }
+      if (
+        error instanceof VoiceCompanionApiError ||
+        (error instanceof Error &&
+          /503|501|404|unavailable|network|asr/iu.test(error.message))
+      ) {
+        return {
+          detail: errorMessageText(error),
+          ok: false,
+          reason: "asr_unavailable",
+        };
+      }
+      return {
+        detail: errorMessageText(error),
+        ok: false,
+        reason: "asr_unavailable",
+      };
+    }
+  }
+
+  input.onProgress?.(windows.length, windows.length);
+
+  if (segments.length === 0) {
+    return { ok: false, reason: "no_speech" };
+  }
+  return { ok: true, segments };
+}
+
+export function filterTranscriptSegments(
+  segments: readonly VideoTranscriptSegment[],
+  query: string,
+): readonly VideoTranscriptSegment[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return segments;
+  return segments.filter((segment) =>
+    segment.text.toLowerCase().includes(normalized),
+  );
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === "function"
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy textarea fallback.
+    }
+  }
+  if (
+    typeof document !== "undefined" &&
+    document.body &&
+    typeof document.execCommand === "function"
+  ) {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    textarea.style.pointerEvents = "none";
+    document.body.appendChild(textarea);
+    try {
+      textarea.select();
+      return Boolean(document.execCommand("copy"));
+    } catch {
+      return false;
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  }
+  return false;
+}

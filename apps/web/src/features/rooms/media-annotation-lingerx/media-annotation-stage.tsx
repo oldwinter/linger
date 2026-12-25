@@ -1,4 +1,10 @@
-import { Delete02Icon, Tick02Icon } from "@hugeicons/core-free-icons";
+import {
+  Copy01Icon,
+  Delete02Icon,
+  EyeIcon,
+  ShieldCheckIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
 import {
   useEffect,
   useLayoutEffect,
@@ -22,6 +28,7 @@ import {
   type ResolvedBoxPlacement,
   type ResolvedPinPlacement,
 } from "./media-annotation-geometry";
+import { copyTextToClipboard } from "./media-annotation-local-ai";
 import {
   MIN_BOX_DRAG_PX,
   MIN_BOX_SIZE_NORMALIZED,
@@ -37,6 +44,7 @@ import type {
   BoxAnnotation,
   MediaAnnotationItem,
   PinAnnotation,
+  RedactAnnotation,
 } from "./media-annotation-types";
 
 export interface MediaAnnotationStageProps {
@@ -48,8 +56,11 @@ export interface MediaAnnotationStageProps {
   readonly imageSrc: string;
   readonly naturalHeight: number;
   readonly naturalWidth: number;
+  readonly ocrBusyBoxId?: string | null;
   readonly onAddBox: (rect: NormalizedBoxRect) => void;
+  readonly onAddOcrBox?: (rect: NormalizedBoxRect) => void;
   readonly onAddPin: (x: number, y: number) => void;
+  readonly onAddRedact?: (rect: NormalizedBoxRect) => void;
   readonly onCancelEditor: () => void;
   readonly onCaptureHistorySnapshot: () => AnnotationHistorySnapshot;
   readonly onChangeNoteDraft: (id: string, note: string) => void;
@@ -60,12 +71,14 @@ export interface MediaAnnotationStageProps {
   readonly onImageLoaded?: (width: number, height: number) => void;
   readonly onImeEscapeGuard?: () => void;
   readonly onMovePin: (id: string, x: number, y: number) => void;
+  readonly onScanBoxText?: (box: BoxAnnotation) => void;
   readonly onSelectAnnotation: (
     id: string | null,
     openEditor?: boolean,
   ) => void;
   readonly onSubmitShortcut: () => void;
   readonly onUpdateBox: (id: string, rect: NormalizedBoxRect) => void;
+  readonly onUpdateRedact?: (id: string, rect: NormalizedBoxRect) => void;
   readonly selectedId: string | null;
   readonly timestampLabel?: string;
   readonly tool: AnnotationTool;
@@ -118,6 +131,24 @@ type DragInteraction =
       readonly origin: NormalizedBoxRect;
       readonly moved: boolean;
       readonly snapshot: AnnotationHistorySnapshot;
+    }
+  | {
+      readonly kind: "move_redact";
+      readonly id: string;
+      readonly pointerId: number;
+      readonly startClientX: number;
+      readonly startClientY: number;
+      readonly origin: NormalizedBoxRect;
+      readonly moved: boolean;
+      readonly snapshot: AnnotationHistorySnapshot;
+    }
+  | {
+      readonly kind: "resize_redact";
+      readonly id: string;
+      readonly pointerId: number;
+      readonly origin: NormalizedBoxRect;
+      readonly moved: boolean;
+      readonly snapshot: AnnotationHistorySnapshot;
     };
 
 const DRAG_CLICK_THRESHOLD_PX = 4;
@@ -138,8 +169,11 @@ export function MediaAnnotationStage({
   imageSrc,
   naturalHeight,
   naturalWidth,
+  ocrBusyBoxId = null,
   onAddBox,
+  onAddOcrBox,
   onAddPin,
+  onAddRedact,
   onCancelEditor,
   onCaptureHistorySnapshot,
   onChangeNoteDraft,
@@ -150,9 +184,11 @@ export function MediaAnnotationStage({
   onImageLoaded,
   onImeEscapeGuard,
   onMovePin,
+  onScanBoxText,
   onSelectAnnotation,
   onSubmitShortcut,
   onUpdateBox,
+  onUpdateRedact,
   selectedId,
   timestampLabel,
   tool,
@@ -326,6 +362,43 @@ export function MediaAnnotationStage({
         });
         return;
       }
+      if (drag.kind === "move_redact") {
+        const dxPx = event.clientX - drag.startClientX;
+        const dyPx = event.clientY - drag.startClientY;
+        if (!drag.moved && Math.hypot(dxPx, dyPx) < DRAG_CLICK_THRESHOLD_PX) {
+          return;
+        }
+        dragRef.current = { ...drag, moved: true };
+        const dxNorm = dxPx / rect.width;
+        const dyNorm = dyPx / rect.height;
+        onUpdateRedact?.(drag.id, {
+          x: drag.origin.x + dxNorm,
+          y: drag.origin.y + dyNorm,
+          width: drag.origin.width,
+          height: drag.origin.height,
+        });
+        return;
+      }
+      if (drag.kind === "resize_redact") {
+        const coords = getSurfaceCoords(event.clientX, event.clientY);
+        if (!coords) return;
+        dragRef.current = { ...drag, moved: true };
+        const nextWidth = Math.max(
+          MIN_BOX_SIZE_NORMALIZED,
+          coords.nx - drag.origin.x,
+        );
+        const nextHeight = Math.max(
+          MIN_BOX_SIZE_NORMALIZED,
+          coords.ny - drag.origin.y,
+        );
+        onUpdateRedact?.(drag.id, {
+          x: drag.origin.x,
+          y: drag.origin.y,
+          width: Math.min(1 - drag.origin.x, nextWidth),
+          height: Math.min(1 - drag.origin.y, nextHeight),
+        });
+        return;
+      }
     }
 
     if (draftBox && boxPointerId === event.pointerId) {
@@ -377,14 +450,19 @@ export function MediaAnnotationStage({
         widthNorm >= MIN_BOX_SIZE_NORMALIZED &&
         heightNorm >= MIN_BOX_SIZE_NORMALIZED
       ) {
-        onAddBox(
-          clampBoxRect({
-            x: minX,
-            y: minY,
-            width: widthNorm,
-            height: heightNorm,
-          }),
-        );
+        const rect = clampBoxRect({
+          x: minX,
+          y: minY,
+          width: widthNorm,
+          height: heightNorm,
+        });
+        if (tool === "redact" && onAddRedact) {
+          onAddRedact(rect);
+        } else if (tool === "ocr" && onAddOcrBox) {
+          onAddOcrBox(rect);
+        } else {
+          onAddBox(rect);
+        }
       }
     }
   }
@@ -461,6 +539,56 @@ export function MediaAnnotationStage({
     };
   }
 
+  function startRedactMove(
+    mask: RedactAnnotation,
+    event: PointerEvent<HTMLButtonElement>,
+  ) {
+    if (disabled || event.button !== 0) return;
+    event.stopPropagation();
+    event.preventDefault();
+    surfaceRef.current?.setPointerCapture?.(event.pointerId);
+    onSelectAnnotation(mask.id, false);
+    dragRef.current = {
+      kind: "move_redact",
+      id: mask.id,
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      origin: {
+        x: mask.x,
+        y: mask.y,
+        width: mask.width,
+        height: mask.height,
+      },
+      moved: false,
+      snapshot: onCaptureHistorySnapshot(),
+    };
+  }
+
+  function startRedactResize(
+    mask: RedactAnnotation,
+    event: PointerEvent<HTMLButtonElement>,
+  ) {
+    if (disabled || event.button !== 0) return;
+    event.stopPropagation();
+    event.preventDefault();
+    surfaceRef.current?.setPointerCapture?.(event.pointerId);
+    onSelectAnnotation(mask.id, false);
+    dragRef.current = {
+      kind: "resize_redact",
+      id: mask.id,
+      pointerId: event.pointerId,
+      origin: {
+        x: mask.x,
+        y: mask.y,
+        width: mask.width,
+        height: mask.height,
+      },
+      moved: false,
+      snapshot: onCaptureHistorySnapshot(),
+    };
+  }
+
   const renderStageSize = (() => {
     if (layout && layout.stageWidth > 0 && layout.stageHeight > 0) {
       return { height: layout.stageHeight, width: layout.stageWidth };
@@ -480,6 +608,9 @@ export function MediaAnnotationStage({
   );
   const boxItems = annotations.filter(
     (item): item is BoxAnnotation => item.kind === "box",
+  );
+  const redactItems = annotations.filter(
+    (item): item is RedactAnnotation => item.kind === "redact",
   );
   const pinPlacements = resolvePinPlacements(
     pinItems,
@@ -621,7 +752,7 @@ export function MediaAnnotationStage({
         className={`relative select-none rounded-xl bg-app-surface shadow-xl ring-1 ring-app-border ${
           disabled
             ? "cursor-wait"
-            : tool === "box"
+            : tool === "box" || tool === "redact" || tool === "ocr"
               ? "cursor-crosshair"
               : "cursor-cell"
         }`}
@@ -756,6 +887,18 @@ export function MediaAnnotationStage({
           </svg>
         ) : null}
 
+        {redactItems.map((item) => (
+          <RedactMarker
+            disabled={disabled}
+            key={item.id}
+            mask={item}
+            onDelete={() => onDeleteAnnotation(item.id)}
+            onPointerDownMove={(event) => startRedactMove(item, event)}
+            onPointerDownResize={(event) => startRedactResize(item, event)}
+            selected={selectedId === item.id}
+          />
+        ))}
+
         {boxItems.map((item) => {
           const placement = boxPlacementById.get(item.id);
           if (!placement) return null;
@@ -794,13 +937,33 @@ export function MediaAnnotationStage({
         {draftPreviewRect ? (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute z-20 rounded-lg border-2 shadow-sm ring-1 ring-white/80"
+            className={`pointer-events-none absolute z-20 rounded-lg border-2 shadow-sm ring-1 ring-white/80 ${
+              tool === "ocr" ? "border-dashed" : ""
+            }`}
+            data-draft-tool={tool}
             data-testid="media-annotation-draft-box"
-            style={{
-              ...draftPreviewRect,
-              backgroundColor: ANNOTATION_MARKER_FILL_SOFT,
-              borderColor: ANNOTATION_MARKER_FILL,
-            }}
+            style={
+              tool === "redact"
+                ? {
+                    ...draftPreviewRect,
+                    backgroundColor: "#18181b",
+                    backgroundImage:
+                      "repeating-conic-gradient(#18181b 0% 25%, #27272a 0% 50%)",
+                    backgroundSize: "12px 12px",
+                    borderColor: "#e4e4e7",
+                  }
+                : tool === "ocr"
+                  ? {
+                      ...draftPreviewRect,
+                      backgroundColor: "rgba(2, 132, 199, 0.14)",
+                      borderColor: "#0284c7",
+                    }
+                  : {
+                      ...draftPreviewRect,
+                      backgroundColor: ANNOTATION_MARKER_FILL_SOFT,
+                      borderColor: ANNOTATION_MARKER_FILL,
+                    }
+            }
           />
         ) : null}
 
@@ -815,7 +978,7 @@ export function MediaAnnotationStage({
 
       {/* Render note editor in the outer viewport container so ultra-tall or
           narrow stages (e.g. 800x8000 screenshots) never squeeze the input. */}
-      {editingItem ? (
+      {editingItem && editingItem.kind !== "redact" ? (
         <InlineNotePopover
           disabled={disabled}
           draftNote={editingNoteDraft}
@@ -824,12 +987,18 @@ export function MediaAnnotationStage({
           layout={layout}
           naturalHeight={naturalHeight}
           naturalWidth={naturalWidth}
+          ocrBusy={ocrBusyBoxId === editingItem.id}
           onCancel={onCancelEditor}
           onChangeDraft={(next) => onChangeNoteDraft(editingItem.id, next)}
           onCommit={onCommitNoteDraft}
           onCommitAndSubmit={onSubmitShortcut}
           onDelete={() => onDeleteAnnotation(editingItem.id)}
           onImeEscapeGuard={onImeEscapeGuard}
+          onScanBoxText={
+            editingItem.kind === "box" && onScanBoxText
+              ? () => onScanBoxText(editingItem)
+              : undefined
+          }
           renderStageWidth={renderStageSize.width}
         />
       ) : null}
@@ -1011,6 +1180,100 @@ function BoxMarker({
   );
 }
 
+function RedactMarker({
+  disabled,
+  mask,
+  onDelete,
+  onPointerDownMove,
+  onPointerDownResize,
+  selected,
+}: {
+  readonly disabled: boolean;
+  readonly mask: RedactAnnotation;
+  readonly onDelete: () => void;
+  readonly onPointerDownMove: (event: PointerEvent<HTMLButtonElement>) => void;
+  readonly onPointerDownResize: (
+    event: PointerEvent<HTMLButtonElement>,
+  ) => void;
+  readonly selected: boolean;
+}) {
+  const t = useT();
+  const label = t(m.redactMarkerAria, { number: mask.number });
+
+  return (
+    <div
+      className="group/redact absolute z-12"
+      data-annotation-id={mask.id}
+      data-annotation-interactive="true"
+      data-annotation-kind="redact"
+      data-testid={`annotation-redact-${mask.number}`}
+      style={{
+        left: `${mask.x * 100}%`,
+        top: `${mask.y * 100}%`,
+        width: `${mask.width * 100}%`,
+        height: `${mask.height * 100}%`,
+      }}
+    >
+      <button
+        aria-label={label}
+        className={`h-full w-full cursor-move rounded-sm border border-zinc-300/80 shadow-sm transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait ${
+          selected ? "ring-2 ring-app-focus" : ""
+        }`}
+        disabled={disabled}
+        onKeyDown={(event) => {
+          if (
+            (event.key === "Backspace" || event.key === "Delete") &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            onDelete();
+          }
+        }}
+        onPointerDown={onPointerDownMove}
+        style={{
+          backgroundColor: "#18181b",
+          backgroundImage:
+            "repeating-conic-gradient(#18181b 0% 25%, #27272a 0% 50%)",
+          backgroundSize: "12px 12px",
+        }}
+        title={label}
+        type="button"
+      >
+        <span className="pointer-events-none absolute top-1 left-1 inline-flex size-5 items-center justify-center rounded-full bg-zinc-900/90 text-zinc-100 ring-1 ring-white/40">
+          <Icon icon={ShieldCheckIcon} size={11} />
+        </span>
+      </button>
+      <button
+        aria-label={t(m.deleteRedactAria, { number: mask.number })}
+        className="absolute -top-2 -right-2 inline-flex size-5 items-center justify-center rounded-full border border-white/80 bg-zinc-900 text-zinc-100 shadow-sm transition-colors hover:bg-destructive hover:text-destructive-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+        data-annotation-interactive="true"
+        data-testid={`annotation-redact-delete-${mask.number}`}
+        data-voice-risk="never"
+        disabled={disabled}
+        onClick={(event) => {
+          event.stopPropagation();
+          onDelete();
+        }}
+        title={t(m.deleteRedactAria, { number: mask.number })}
+        type="button"
+      >
+        <Icon icon={Delete02Icon} size={11} />
+      </button>
+      <button
+        aria-label={t(m.resizeRedactAria, { number: mask.number })}
+        className="absolute -right-2 -bottom-2 size-4 cursor-nwse-resize rounded-full border-2 border-white bg-zinc-800 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait"
+        data-annotation-interactive="true"
+        disabled={disabled}
+        onPointerDown={onPointerDownResize}
+        type="button"
+      />
+    </div>
+  );
+}
+
 function InlineNotePopover({
   disabled,
   draftNote,
@@ -1018,37 +1281,46 @@ function InlineNotePopover({
   layout,
   naturalHeight,
   naturalWidth,
+  ocrBusy = false,
   onCancel,
   onChangeDraft,
   onCommit,
   onCommitAndSubmit,
   onDelete,
   onImeEscapeGuard,
+  onScanBoxText,
   renderStageWidth,
 }: {
   readonly disabled: boolean;
   readonly draftNote: string;
-  readonly item: MediaAnnotationItem;
+  readonly item: PinAnnotation | BoxAnnotation;
   readonly layout: StageLayout | null;
   readonly naturalHeight: number;
   readonly naturalWidth: number;
+  readonly ocrBusy?: boolean;
   readonly onCancel: () => void;
   readonly onChangeDraft: (note: string) => void;
   readonly onCommit: () => void;
   readonly onCommitAndSubmit: () => void;
   readonly onDelete: () => void;
   readonly onImeEscapeGuard?: () => void;
+  readonly onScanBoxText?: () => void;
   readonly renderStageWidth: number;
 }) {
   const t = useT();
   const inputRef = useRef<HTMLInputElement>(null);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     const id = requestAnimationFrame(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
     });
-    return () => cancelAnimationFrame(id);
+    return () => {
+      cancelAnimationFrame(id);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
   }, []);
 
   const isTallPortrait =
@@ -1165,7 +1437,7 @@ function InlineNotePopover({
           className="h-7 min-w-0 flex-1 rounded-md border border-app-border bg-app-surface px-2 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none disabled:opacity-60"
           data-testid="media-annotation-note-input"
           disabled={disabled}
-          maxLength={240}
+          maxLength={1000}
           onChange={(event) => onChangeDraft(event.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={t(m.notePlaceholder, { number: item.number })}
@@ -1173,6 +1445,44 @@ function InlineNotePopover({
           type="text"
           value={draftNote}
         />
+        {onScanBoxText ? (
+          <button
+            aria-label={t(m.scanBoxText)}
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+            data-testid="media-annotation-note-ocr"
+            disabled={disabled || ocrBusy}
+            onClick={onScanBoxText}
+            title={t(m.scanBoxText)}
+            type="button"
+          >
+            <Icon icon={EyeIcon} size={14} />
+          </button>
+        ) : null}
+        {draftNote.trim().length > 0 ? (
+          <button
+            aria-label={t(copied ? m.copiedNote : m.copyNote)}
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+            data-testid="media-annotation-note-copy"
+            disabled={disabled}
+            onClick={() => {
+              void copyTextToClipboard(draftNote.trim())
+                .then((ok) => {
+                  if (!ok) return;
+                  setCopied(true);
+                  if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+                  copyTimerRef.current = setTimeout(
+                    () => setCopied(false),
+                    1600,
+                  );
+                })
+                .catch(() => {});
+            }}
+            title={t(copied ? m.copiedNote : m.copyNote)}
+            type="button"
+          >
+            <Icon icon={copied ? Tick02Icon : Copy01Icon} size={13} />
+          </button>
+        ) : null}
         <button
           aria-label={t(m.saveNote)}
           className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"

@@ -4,6 +4,7 @@ import type {
   CapturedFrameData,
   MediaAnnotationItem,
   PinAnnotation,
+  RedactAnnotation,
   VideoAnnotatedFrame,
 } from "./media-annotation-types";
 
@@ -198,9 +199,12 @@ export function resolveFrameTimestampLabels(
 export function renumberAnnotations(
   items: readonly MediaAnnotationItem[],
 ): MediaAnnotationItem[] {
-  return items.map((item, index) =>
-    item.number === index + 1 ? item : { ...item, number: index + 1 },
-  );
+  let calloutSeq = 0;
+  let redactSeq = 0;
+  return items.map((item) => {
+    const nextNumber = item.kind === "redact" ? ++redactSeq : ++calloutSeq;
+    return item.number === nextNumber ? item : { ...item, number: nextNumber };
+  });
 }
 
 export function sortVideoFramesAscending(
@@ -238,8 +242,9 @@ export function formatImageAnnotationsText({
   emptyNoteFallback,
   header,
 }: FormatImageTextInput): string {
-  if (annotations.length === 0) return "";
-  const lines = annotations.map((item) => {
+  const callouts = annotations.filter((item) => item.kind !== "redact");
+  if (callouts.length === 0) return "";
+  const lines = callouts.map((item) => {
     const note = item.note.trim() || emptyNoteFallback;
     return `${item.number}. ${note}`;
   });
@@ -257,8 +262,8 @@ export function formatVideoAnnotationsText({
   emptyNoteFallback,
   timestampLabels,
 }: FormatVideoTextInput): string {
-  const sorted = sortVideoFramesAscending(frames).filter(
-    (frame) => frame.annotations.length > 0,
+  const sorted = sortVideoFramesAscending(frames).filter((frame) =>
+    frame.annotations.some((item) => item.kind !== "redact"),
   );
   if (sorted.length === 0) return "";
   const labels = timestampLabels ?? resolveFrameTimestampLabels(frames);
@@ -266,6 +271,7 @@ export function formatVideoAnnotationsText({
   for (const frame of sorted) {
     const stamp = labels.get(frame.id) ?? formatTimestamp(frame.timestampSec);
     for (const item of frame.annotations) {
+      if (item.kind === "redact") continue;
       const note = item.note.trim() || emptyNoteFallback;
       lines.push(`[${stamp}] #${item.number} ${note}`);
     }
@@ -319,7 +325,14 @@ export type MediaAnnotationAction =
       readonly naturalHeight: number;
     }
   | { readonly type: "add_pin"; readonly x: number; readonly y: number }
-  | { readonly type: "add_box"; readonly rect: NormalizedBoxRect }
+  | {
+      readonly type: "add_box";
+      readonly rect: NormalizedBoxRect;
+      readonly id?: string;
+      readonly note?: string;
+      readonly openEditor?: boolean;
+    }
+  | { readonly type: "add_redact"; readonly rect: NormalizedBoxRect }
   | {
       readonly type: "select_annotation";
       readonly id: string | null;
@@ -336,6 +349,12 @@ export type MediaAnnotationAction =
     }
   | {
       readonly type: "update_box";
+      readonly id: string;
+      readonly rect: NormalizedBoxRect;
+      readonly recordHistory?: boolean;
+    }
+  | {
+      readonly type: "update_redact";
       readonly id: string;
       readonly rect: NormalizedBoxRect;
       readonly recordHistory?: boolean;
@@ -445,6 +464,22 @@ export function getActiveFrame(
 
 export function getTotalAnnotationCount(state: MediaAnnotationState): number {
   return state.frames.reduce((sum, frame) => sum + frame.annotations.length, 0);
+}
+
+export function getRedactionCount(state: MediaAnnotationState): number {
+  return state.frames.reduce(
+    (sum, frame) =>
+      sum + frame.annotations.filter((item) => item.kind === "redact").length,
+    0,
+  );
+}
+
+export function getCalloutAnnotationCount(state: MediaAnnotationState): number {
+  return state.frames.reduce(
+    (sum, frame) =>
+      sum + frame.annotations.filter((item) => item.kind !== "redact").length,
+    0,
+  );
 }
 
 export function getAnnotatedFrameCount(state: MediaAnnotationState): number {
@@ -574,10 +609,12 @@ export function mediaAnnotationReducer(
       const active = getActiveFrame(state);
       if (!active) return state;
       const id = `ann-${state.nextIdSeq}`;
+      const calloutNumber =
+        active.annotations.filter((item) => item.kind !== "redact").length + 1;
       const pin: PinAnnotation = {
         kind: "pin",
         id,
-        number: active.annotations.length + 1,
+        number: calloutNumber,
         x: clampNormalized(action.x),
         y: clampNormalized(action.y),
         note: "",
@@ -606,16 +643,18 @@ export function mediaAnnotationReducer(
       const active = getActiveFrame(state);
       if (!active) return state;
       const clamped = clampBoxRect(action.rect);
-      const id = `ann-${state.nextIdSeq}`;
+      const id = action.id ?? `ann-${state.nextIdSeq}`;
+      const calloutNumber =
+        active.annotations.filter((item) => item.kind !== "redact").length + 1;
       const box: BoxAnnotation = {
         kind: "box",
         id,
-        number: active.annotations.length + 1,
+        number: calloutNumber,
         x: clamped.x,
         y: clamped.y,
         width: clamped.width,
         height: clamped.height,
-        note: "",
+        note: action.note ?? "",
       };
       const nextFrames = updateActiveFrame(state, (frame) => ({
         ...frame,
@@ -632,7 +671,44 @@ export function mediaAnnotationReducer(
         ...history,
         frames: nextFrames,
         selectedId: id,
-        editingId: id,
+        editingId: action.openEditor === false ? null : id,
+        nextIdSeq: state.nextIdSeq + 1,
+      };
+    }
+
+    case "add_redact": {
+      const active = getActiveFrame(state);
+      if (!active) return state;
+      const clamped = clampBoxRect(action.rect);
+      const id = `ann-${state.nextIdSeq}`;
+      const redactNumber =
+        active.annotations.filter((item) => item.kind === "redact").length + 1;
+      const mask: RedactAnnotation = {
+        kind: "redact",
+        id,
+        number: redactNumber,
+        x: clamped.x,
+        y: clamped.y,
+        width: clamped.width,
+        height: clamped.height,
+        note: "",
+      };
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: [...frame.annotations, mask],
+      }));
+      const history = appendHistory(
+        state,
+        nextFrames,
+        state.frameMediaKeys,
+        state.mediaPool,
+      );
+      return {
+        ...state,
+        ...history,
+        frames: nextFrames,
+        selectedId: id,
+        editingId: null,
         nextIdSeq: state.nextIdSeq + 1,
       };
     }
@@ -724,6 +800,50 @@ export function mediaAnnotationReducer(
         ...frame,
         annotations: frame.annotations.map((item) =>
           item.id === action.id && item.kind === "box"
+            ? {
+                ...item,
+                x: nextRect.x,
+                y: nextRect.y,
+                width: nextRect.width,
+                height: nextRect.height,
+              }
+            : item,
+        ),
+      }));
+      const history = action.recordHistory
+        ? appendHistory(
+            state,
+            nextFrames,
+            state.frameMediaKeys,
+            state.mediaPool,
+          )
+        : { mediaPool: state.mediaPool, past: state.past };
+      return {
+        ...state,
+        ...history,
+        frames: nextFrames,
+      };
+    }
+
+    case "update_redact": {
+      const active = getActiveFrame(state);
+      const existing = active?.annotations.find(
+        (item) => item.id === action.id,
+      );
+      if (!existing || existing.kind !== "redact") return state;
+      const nextRect = clampBoxRect(action.rect);
+      if (
+        existing.x === nextRect.x &&
+        existing.y === nextRect.y &&
+        existing.width === nextRect.width &&
+        existing.height === nextRect.height
+      ) {
+        return state;
+      }
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: frame.annotations.map((item) =>
+          item.id === action.id && item.kind === "redact"
             ? {
                 ...item,
                 x: nextRect.x,

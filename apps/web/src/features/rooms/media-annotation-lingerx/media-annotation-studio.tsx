@@ -1,9 +1,12 @@
 import {
   AlertCircleIcon,
   Cancel01Icon,
+  CpuIcon,
   CropIcon,
   Delete02Icon,
+  EyeIcon,
   Film01Icon,
+  Grid2X2Icon,
   Location01Icon,
   Undo02Icon,
 } from "@hugeicons/core-free-icons";
@@ -19,6 +22,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
@@ -28,6 +32,15 @@ import {
   renderAnnotatedImageFile,
 } from "./media-annotation-canvas";
 import { ANNOTATION_MARKER_FILL } from "./media-annotation-geometry";
+import {
+  resolveLocalModelsSettingsHref,
+  resolveTenantIdFromLocation,
+  runStudioLocalOcr,
+  type StudioLocalAsrResult,
+  type StudioLocalOcrInput,
+  type StudioLocalOcrResult,
+  type TranscribeVideoLocallyInput,
+} from "./media-annotation-local-ai";
 import {
   MAX_VIDEO_FRAMES,
   buildAnnotatedFilename,
@@ -39,17 +52,21 @@ import {
   formatVideoAnnotationsText,
   getActiveFrame,
   getAnnotatedFrameCount,
+  getCalloutAnnotationCount,
+  getRedactionCount,
   getTotalAnnotationCount,
   mediaAnnotationReducer,
   resolveFrameTimestampLabels,
   sortVideoFramesAscending,
   type MediaAnnotationState,
+  type NormalizedBoxRect,
 } from "./media-annotation-model";
 import { mediaAnnotationMessages as m } from "./media-annotation.messages";
 import { MediaAnnotationStage } from "./media-annotation-stage";
 import type {
   AnnotationSubmitPayload,
   AnnotationSubmitResult,
+  BoxAnnotation,
   CapturedFrameData,
   MediaAnnotationRequest,
 } from "./media-annotation-types";
@@ -59,6 +76,13 @@ import {
 } from "./media-annotation-video-strip";
 
 export interface MediaAnnotationStudioProps {
+  readonly computerId?: string;
+  readonly localAsrRunner?: (
+    input: TranscribeVideoLocallyInput,
+  ) => Promise<StudioLocalAsrResult>;
+  readonly localOcrRunner?: (
+    input: StudioLocalOcrInput,
+  ) => Promise<StudioLocalOcrResult>;
   readonly onClose: (sessionId: number) => void;
   readonly onSubmit: (
     sessionId: number,
@@ -66,6 +90,13 @@ export interface MediaAnnotationStudioProps {
   ) => AnnotationSubmitResult;
   readonly request: MediaAnnotationRequest;
   readonly sessionId: number;
+  readonly tenantId?: string;
+}
+
+interface OcrBannerState {
+  readonly kind: "done" | "notice" | "scanning";
+  readonly showLocalModelsLink?: boolean;
+  readonly text: string;
 }
 
 interface EditingNoteDraft {
@@ -100,12 +131,25 @@ function isSidebarTabShortcut(event: KeyboardEvent): boolean {
  * multi-frame video timestamp annotation. Loaded lazily via `React.lazy()`.
  */
 export function MediaAnnotationStudio({
+  computerId,
+  localAsrRunner,
+  localOcrRunner = runStudioLocalOcr,
   onClose,
   onSubmit,
   request,
   sessionId,
+  tenantId: tenantIdProp,
 }: MediaAnnotationStudioProps) {
   const t = useT();
+  const runtime = useOptionalTeamHubRuntime();
+  const resolvedTenantId = useMemo(
+    () => tenantIdProp?.trim() || resolveTenantIdFromLocation(),
+    [tenantIdProp],
+  );
+  const localModelsHref = useMemo(
+    () => resolveLocalModelsSettingsHref(resolvedTenantId),
+    [resolvedTenantId],
+  );
   const [state, dispatch] = useReducer(
     mediaAnnotationReducer,
     request,
@@ -122,6 +166,8 @@ export function MediaAnnotationStudio({
   const [editingDraft, setEditingDraft] = useState<EditingNoteDraft | null>(
     null,
   );
+  const [ocrBusyBoxId, setOcrBusyBoxId] = useState<string | null>(null);
+  const [ocrBanner, setOcrBanner] = useState<OcrBannerState | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(() => {
     if (
       request.kind === "video" &&
@@ -139,6 +185,8 @@ export function MediaAnnotationStudio({
   const editingDraftRef = useRef<EditingNoteDraft | null>(null);
   const submittingRef = useRef(false);
   const exportGenerationRef = useRef(0);
+  const ocrGenerationRef = useRef(0);
+  const ocrAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const imeEscapeGuardRef = useRef(false);
 
@@ -155,6 +203,9 @@ export function MediaAnnotationStudio({
     return () => {
       mountedRef.current = false;
       exportGenerationRef.current += 1;
+      ocrGenerationRef.current += 1;
+      ocrAbortRef.current?.abort();
+      ocrAbortRef.current = null;
       submittingRef.current = false;
     };
   }, []);
@@ -167,6 +218,8 @@ export function MediaAnnotationStudio({
   const activeFrame = getActiveFrame(state);
   const activeAnnotations = activeFrame?.annotations ?? [];
   const totalAnnotations = getTotalAnnotationCount(state);
+  const totalCallouts = getCalloutAnnotationCount(state);
+  const totalRedactions = getRedactionCount(state);
   const annotatedFrameCount = getAnnotatedFrameCount(state);
   const canUndo = state.past.length > 0;
   const canSubmit = totalAnnotations > 0 && !submitting && !showVideoPicker;
@@ -234,13 +287,128 @@ export function MediaAnnotationStudio({
     return nextState;
   }, [clearEditingDraft]);
 
+  const cancelPendingOcr = useCallback(() => {
+    ocrGenerationRef.current += 1;
+    ocrAbortRef.current?.abort();
+    ocrAbortRef.current = null;
+    setOcrBusyBoxId(null);
+    setOcrBanner((current) => (current?.kind === "scanning" ? null : current));
+  }, []);
+
+  const runOcrForBox = useCallback(
+    async (boxId: string, rect: NormalizedBoxRect) => {
+      if (submittingRef.current || !mountedRef.current) return;
+      const frame = getActiveFrame(stateRef.current);
+      if (!frame) return;
+
+      const generation = ocrGenerationRef.current + 1;
+      ocrGenerationRef.current = generation;
+      ocrAbortRef.current?.abort();
+      const controller = new AbortController();
+      ocrAbortRef.current = controller;
+
+      setOcrBusyBoxId(boxId);
+      setOcrBanner({ kind: "scanning", text: t(m.ocrScanning) });
+
+      const isStale = () =>
+        !mountedRef.current ||
+        ocrGenerationRef.current !== generation ||
+        controller.signal.aborted;
+
+      try {
+        const img = await loadImageElement(frame.dataUrl);
+        if (isStale()) return;
+
+        const result = await localOcrRunner({
+          client: runtime?.client ?? null,
+          computerId,
+          naturalHeight: img.naturalHeight || frame.naturalHeight || 1,
+          naturalWidth: img.naturalWidth || frame.naturalWidth || 1,
+          rect,
+          signal: controller.signal,
+          source: img,
+          tenantId: resolvedTenantId,
+        });
+        if (isStale()) return;
+
+        if (ocrAbortRef.current === controller) {
+          ocrAbortRef.current = null;
+        }
+        setOcrBusyBoxId(null);
+
+        if (!result.ok) {
+          if (result.reason === "aborted") {
+            setOcrBanner(null);
+            return;
+          }
+          const showLink =
+            result.reason === "model_unavailable" && Boolean(localModelsHref);
+          setOcrBanner({
+            kind: "notice",
+            showLocalModelsLink: showLink,
+            text: t(
+              result.reason === "model_unavailable"
+                ? m.ocrModelUnavailable
+                : result.reason === "computer_offline"
+                  ? m.ocrComputerOffline
+                  : result.reason === "cors_restricted"
+                    ? m.ocrCorsRestricted
+                    : m.ocrFailed,
+            ),
+          });
+          return;
+        }
+
+        const recognized = result.text.trim();
+        if (!recognized) {
+          setOcrBanner({ kind: "notice", text: t(m.ocrEmptyNotice) });
+          return;
+        }
+
+        // Verify the target box still exists on the active frame before updating.
+        const latestFrame = getActiveFrame(stateRef.current);
+        if (!latestFrame?.annotations.some((item) => item.id === boxId)) {
+          setOcrBanner(null);
+          return;
+        }
+
+        const clipped = recognized.slice(0, 1000);
+        dispatch({ id: boxId, note: clipped, type: "update_note" });
+        dispatch({ id: boxId, openEditor: true, type: "select_annotation" });
+        const draft = { id: boxId, note: clipped };
+        editingDraftRef.current = draft;
+        setEditingDraft(draft);
+        setOcrBanner({
+          kind: "done",
+          text: t(m.ocrDoneSummary, { ms: result.latencyMs }),
+        });
+      } catch {
+        if (isStale()) return;
+        if (ocrAbortRef.current === controller) {
+          ocrAbortRef.current = null;
+        }
+        setOcrBusyBoxId(null);
+        setOcrBanner({ kind: "notice", text: t(m.ocrFailed) });
+      }
+    },
+    [
+      computerId,
+      localModelsHref,
+      localOcrRunner,
+      resolvedTenantId,
+      runtime?.client,
+      t,
+    ],
+  );
+
   const invalidateAndClose = useCallback(() => {
     exportGenerationRef.current += 1;
+    cancelPendingOcr();
     submittingRef.current = false;
     clearEditingDraft();
     setSubmitting(false);
     onClose(sessionId);
-  }, [clearEditingDraft, onClose, sessionId]);
+  }, [cancelPendingOcr, clearEditingDraft, onClose, sessionId]);
 
   const markImeEscapeGuard = useCallback(() => {
     imeEscapeGuardRef.current = true;
@@ -476,6 +644,12 @@ export function MediaAnnotationStudio({
         } else if (event.key === "2") {
           event.preventDefault();
           dispatch({ type: "set_tool", tool: "box" });
+        } else if (event.key === "3") {
+          event.preventDefault();
+          dispatch({ type: "set_tool", tool: "redact" });
+        } else if (event.key === "4") {
+          event.preventDefault();
+          dispatch({ type: "set_tool", tool: "ocr" });
         }
       }
     };
@@ -569,12 +743,19 @@ export function MediaAnnotationStudio({
                     annotations: totalAnnotations,
                     frames: annotatedFrameCount,
                   })
-                : t(m.annotationCount, { count: totalAnnotations })}
+                : totalRedactions > 0 && totalCallouts > 0
+                  ? t(m.annotationAndMaskCount, {
+                      annotations: totalCallouts,
+                      masks: totalRedactions,
+                    })
+                  : totalRedactions > 0
+                    ? t(m.redactionCount, { count: totalRedactions })
+                    : t(m.annotationCount, { count: totalCallouts })}
             </span>
           ) : null}
         </div>
 
-        {/* Restrained Pin / Box Tool Switcher */}
+        {/* Restrained Pin / Box / Mosaic / Local OCR Tool Switcher */}
         <div
           aria-label={t(m.toolGroupAria)}
           className="inline-flex items-center gap-1 rounded-lg border border-app-border bg-app-surface-soft p-0.5"
@@ -582,7 +763,7 @@ export function MediaAnnotationStudio({
         >
           <button
             aria-pressed={state.tool === "pin"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
               state.tool === "pin"
                 ? "bg-app-surface text-app-ink shadow-sm"
                 : "text-app-muted hover:text-app-ink"
@@ -598,7 +779,7 @@ export function MediaAnnotationStudio({
           </button>
           <button
             aria-pressed={state.tool === "box"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
               state.tool === "box"
                 ? "bg-app-surface text-app-ink shadow-sm"
                 : "text-app-muted hover:text-app-ink"
@@ -611,6 +792,38 @@ export function MediaAnnotationStudio({
           >
             <Icon icon={CropIcon} size={14} />
             <span>{t(m.toolBox)}</span>
+          </button>
+          <button
+            aria-pressed={state.tool === "redact"}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
+              state.tool === "redact"
+                ? "bg-app-surface text-app-ink shadow-sm"
+                : "text-app-muted hover:text-app-ink"
+            }`}
+            data-testid="media-annotation-tool-redact"
+            disabled={showVideoPicker || submitting}
+            onClick={() => dispatch({ type: "set_tool", tool: "redact" })}
+            title={t(m.toolRedactHint)}
+            type="button"
+          >
+            <Icon icon={Grid2X2Icon} size={14} />
+            <span>{t(m.toolRedact)}</span>
+          </button>
+          <button
+            aria-pressed={state.tool === "ocr"}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
+              state.tool === "ocr"
+                ? "bg-app-surface text-app-ink shadow-sm"
+                : "text-app-muted hover:text-app-ink"
+            }`}
+            data-testid="media-annotation-tool-ocr"
+            disabled={showVideoPicker || submitting}
+            onClick={() => dispatch({ type: "set_tool", tool: "ocr" })}
+            title={t(m.toolOcrHint)}
+            type="button"
+          >
+            <Icon icon={EyeIcon} size={14} />
+            <span>{t(m.toolOcr)}</span>
           </button>
         </div>
 
@@ -637,6 +850,7 @@ export function MediaAnnotationStudio({
             }
             onClick={() => {
               if (submittingRef.current) return;
+              cancelPendingOcr();
               setConfirmingDiscard(false);
               clearEditingDraft();
               dispatch({ type: "clear_active_frame" });
@@ -732,6 +946,56 @@ export function MediaAnnotationStudio({
         </div>
       ) : null}
 
+      {/* Inline Calm Local OCR Status / Setup Strip (Never falls back to cloud) */}
+      {ocrBanner && !showVideoPicker ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-app-surface-soft px-4 py-2 text-xs text-app-ink"
+          data-ocr-banner-kind={ocrBanner.kind}
+          data-testid="media-annotation-ocr-banner"
+          role="status"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Icon
+              className="shrink-0 text-app-muted"
+              icon={CpuIcon}
+              size={14}
+            />
+            <span className="min-w-0">{ocrBanner.text}</span>
+            {ocrBanner.showLocalModelsLink && localModelsHref ? (
+              <a
+                className="shrink-0 font-medium text-primary underline-offset-2 hover:underline"
+                data-testid="media-annotation-open-local-models"
+                href={localModelsHref}
+              >
+                {t(m.openLocalModels)}
+              </a>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {ocrBanner.kind === "scanning" ? (
+              <Button
+                data-testid="media-annotation-ocr-cancel"
+                onClick={cancelPendingOcr}
+                size="compact"
+                tone="ghost"
+              >
+                {t(m.ocrCancel)}
+              </Button>
+            ) : (
+              <Button
+                aria-label={t(commonMessages.close)}
+                data-voice-close
+                onClick={() => setOcrBanner(null)}
+                size="compactIcon"
+                tone="ghost"
+              >
+                <Icon icon={Cancel01Icon} size={14} />
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : null}
+
       {/* Main Content Area: Stage or Video Moment Picker */}
       {showVideoPicker ? (
         <VideoMomentPicker
@@ -741,6 +1005,8 @@ export function MediaAnnotationStudio({
           initialTimestampSec={
             activeFrame?.timestampSec ?? request.initialTimestampSec
           }
+          localAsrRunner={localAsrRunner}
+          localModelsHref={localModelsHref}
           onBack={() => setPickingMoment(false)}
           onCaptureError={handleVideoCaptureError}
           onCaptureFrame={handleAddCapturedVideoFrame}
@@ -756,17 +1022,37 @@ export function MediaAnnotationStudio({
           imageSrc={activeFrame.dataUrl}
           naturalHeight={activeFrame.naturalHeight}
           naturalWidth={activeFrame.naturalWidth}
+          ocrBusyBoxId={ocrBusyBoxId}
           onAddBox={(rect) => {
             if (submittingRef.current) return;
             flushEditingDraft();
             setConfirmingDiscard(false);
             dispatch({ type: "add_box", rect });
           }}
+          onAddOcrBox={(rect) => {
+            if (submittingRef.current) return;
+            const current = flushEditingDraft();
+            const boxId = `ann-${current.nextIdSeq}`;
+            setConfirmingDiscard(false);
+            dispatch({
+              id: boxId,
+              openEditor: false,
+              rect,
+              type: "add_box",
+            });
+            void runOcrForBox(boxId, rect);
+          }}
           onAddPin={(x, y) => {
             if (submittingRef.current) return;
             flushEditingDraft();
             setConfirmingDiscard(false);
             dispatch({ type: "add_pin", x, y });
+          }}
+          onAddRedact={(rect) => {
+            if (submittingRef.current) return;
+            flushEditingDraft();
+            setConfirmingDiscard(false);
+            dispatch({ type: "add_redact", rect });
           }}
           onCancelEditor={() => {
             clearEditingDraft();
@@ -787,6 +1073,9 @@ export function MediaAnnotationStudio({
           }}
           onDeleteAnnotation={(id) => {
             if (submittingRef.current) return;
+            if (ocrBusyBoxId === id) {
+              cancelPendingOcr();
+            }
             if (editingDraftRef.current?.id === id) {
               clearEditingDraft();
             }
@@ -811,6 +1100,15 @@ export function MediaAnnotationStudio({
             if (submittingRef.current) return;
             dispatch({ type: "move_pin", id, x, y, recordHistory: false });
           }}
+          onScanBoxText={(box: BoxAnnotation) => {
+            if (submittingRef.current) return;
+            void runOcrForBox(box.id, {
+              height: box.height,
+              width: box.width,
+              x: box.x,
+              y: box.y,
+            });
+          }}
           onSelectAnnotation={(id, openEditor) => {
             if (submittingRef.current) return;
             if (
@@ -827,6 +1125,10 @@ export function MediaAnnotationStudio({
           onUpdateBox={(id, rect) => {
             if (submittingRef.current) return;
             dispatch({ type: "update_box", id, rect, recordHistory: false });
+          }}
+          onUpdateRedact={(id, rect) => {
+            if (submittingRef.current) return;
+            dispatch({ type: "update_redact", id, rect, recordHistory: false });
           }}
           selectedId={state.selectedId}
           timestampLabel={activeTimestampLabel}
@@ -859,12 +1161,14 @@ export function MediaAnnotationStudio({
           frames={state.frames}
           onAddMoment={() => {
             if (submittingRef.current) return;
+            cancelPendingOcr();
             flushEditingDraft();
             setConfirmingDiscard(false);
             setPickingMoment(true);
           }}
           onDeleteFrame={(frameId) => {
             if (submittingRef.current) return;
+            cancelPendingOcr();
             if (frameId === stateRef.current.activeFrameId) {
               clearEditingDraft();
             } else {
@@ -879,6 +1183,7 @@ export function MediaAnnotationStudio({
           }}
           onSelectFrame={(frameId) => {
             if (submittingRef.current) return;
+            cancelPendingOcr();
             flushEditingDraft();
             setPickingMoment(false);
             dispatch({ type: "select_video_frame", frameId });
