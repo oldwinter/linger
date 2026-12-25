@@ -89,6 +89,7 @@ import { BrowserSelectionWatchPanel } from "./browser-selection-watch-panel";
 import { RoutineListRow } from "./routine-list-row";
 import { RoutineRunsDrawer } from "./routine-runs-drawer";
 import {
+  buildRoutineRoomLabels,
   compareUpcomingRoutines,
   computeRoutineStats,
   filterRoutines,
@@ -343,6 +344,10 @@ export function RoutinesPage() {
   }, [agents]);
 
   const creationRooms = useMemo(() => selectableCreationRooms(rooms), [rooms]);
+  const roomLabelsById = useMemo(
+    () => buildRoutineRoomLabels(routines, roomsById, t),
+    [roomsById, routines, t],
+  );
   const targets = useMemo(
     () =>
       actionTargets(
@@ -353,7 +358,7 @@ export function RoutinesPage() {
             agentsByActorId,
           );
           const roomName = safeTargetName(
-            roomLabelFor(room, "", t),
+            roomLabelsById.get(routine.room_id) ?? roomLabelFor(room, "", t),
             routine.room_id,
             room?.direct_peer?.id,
           );
@@ -379,7 +384,7 @@ export function RoutinesPage() {
         }),
         t,
       ),
-    [agentsByActorId, quotaTasks, roomsById, routines, t],
+    [agentsByActorId, quotaTasks, roomLabelsById, roomsById, routines, t],
   );
 
   function openSelectionWatchAutomation(prefill: RoutineDialogPrefill) {
@@ -398,7 +403,7 @@ export function RoutinesPage() {
   );
 
   // Populate the Agent/Room dropdown with every Room that owns at least one
-  // Routine, sorted cleanly by display name.
+  // Routine, sorted cleanly by disambiguated display name.
   const filterRoomOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const routine of routines) {
@@ -409,10 +414,14 @@ export function RoutinesPage() {
       .map(([roomId, count]) => ({
         count,
         id: roomId,
-        label: roomLabelFor(roomsById.get(roomId), roomId, t),
+        label:
+          roomLabelsById.get(roomId) ??
+          roomLabelFor(roomsById.get(roomId), roomId, t),
       }))
-      .sort((a, b) => a.label.localeCompare(b.label));
-  }, [roomsById, routines, t]);
+      .sort(
+        (a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id),
+      );
+  }, [roomLabelsById, roomsById, routines, t]);
 
   const effectiveRoomFilter =
     roomFilter === "all" ||
@@ -426,31 +435,42 @@ export function RoutinesPage() {
         agentsByActorId,
         nowMs,
         quotaTasks,
+        roomDisplayNamesById: roomLabelsById,
         roomFilter: effectiveRoomFilter,
         roomsById,
         routines,
         searchQuery,
         statusFilter,
+        t,
       }),
     [
       agentsByActorId,
       effectiveRoomFilter,
       nowMs,
       quotaTasks,
+      roomLabelsById,
       roomsById,
       routines,
       searchQuery,
       statusFilter,
+      t,
     ],
   );
 
   const groupedRoutines = useMemo(
     () =>
-      groupRoutinesByRoom(filteredRoutines, roomsById, nowMs).map((group) => ({
+      groupRoutinesByRoom(
+        filteredRoutines,
+        roomsById,
+        nowMs,
+        roomLabelsById,
+      ).map((group) => ({
         ...group,
-        roomName: roomLabelFor(group.room, group.roomId, t),
+        roomName:
+          roomLabelsById.get(group.roomId) ??
+          roomLabelFor(group.room, group.roomId, t),
       })),
-    [filteredRoutines, nowMs, roomsById, t],
+    [filteredRoutines, nowMs, roomLabelsById, roomsById, t],
   );
 
   const upcomingRoutines = useMemo(
@@ -716,7 +736,9 @@ export function RoutinesPage() {
     );
     const context = {
       ...rawContext,
-      roomName: roomLabelFor(rawContext.room, rawContext.roomId, t),
+      roomName:
+        roomLabelsById.get(rawContext.roomId) ??
+        roomLabelFor(rawContext.room, rawContext.roomId, t),
       wakeTargetName: rawContext.wakeTargetName
         ? agentDisplayName(rawContext.wakeTargetName, t)
         : undefined,
@@ -1245,11 +1267,9 @@ export function RoutinesPage() {
             setDialogState(null);
           }}
           roomContext={(() => {
-            const label = roomLabelFor(
-              dialogState.room,
-              dialogState.room.id,
-              t,
-            );
+            const label =
+              roomLabelsById.get(dialogState.room.id) ??
+              roomLabelFor(dialogState.room, dialogState.room.id, t);
             const avatarRoom = localizedAvatarRoom(dialogState.room, label);
             return (
               <div className="flex items-center justify-between gap-2">
@@ -1294,11 +1314,9 @@ export function RoutinesPage() {
           }}
           roomContext={(() => {
             const targetRoom = roomsById.get(dialogState.routine.room_id);
-            const label = roomLabelFor(
-              targetRoom,
-              dialogState.routine.room_id,
-              t,
-            );
+            const label =
+              roomLabelsById.get(dialogState.routine.room_id) ??
+              roomLabelFor(targetRoom, dialogState.routine.room_id, t);
             const avatarRoom = localizedAvatarRoom(targetRoom, label);
             return (
               <div className="flex items-center gap-2">
@@ -1343,12 +1361,12 @@ function RoutineRoomGroupSection({
 }) {
   const t = useT();
   const roomHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(group.roomId)}/chat`;
-  const safeGroupName = group.roomName.trim();
+  const safeGroupName = group.roomName.trim().replace(/\s+/gu, " ");
   const avatarRoom = localizedAvatarRoom(group.room, group.roomName);
 
   return (
     <section
-      aria-label={group.roomName}
+      aria-label={safeGroupName || undefined}
       className="flex flex-col gap-2"
       data-testid={`routines-group-${group.roomId}`}
     >
@@ -1374,7 +1392,11 @@ function RoutineRoomGroupSection({
         <div className="flex shrink-0 items-center gap-1">
           {onAddRoutine ? (
             <button
-              aria-label={t(m.newRoutineInTarget, { target: group.roomName })}
+              aria-label={
+                safeGroupName
+                  ? t(a11y.groupAddRoutineInTarget, { target: safeGroupName })
+                  : undefined
+              }
               className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={onAddRoutine}
               type="button"

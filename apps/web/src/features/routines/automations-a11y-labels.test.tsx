@@ -42,13 +42,20 @@ const LOCALE_EXPECTATIONS = [
     language: "en" as const,
     newAgentLabel: "New Agent",
     wechatLabel: "WeChat",
+    plainWechatRoomName: "WeChat",
+    wechatChannelDisambiguated: "WeChat (Channel)",
+    wechatRoomDisambiguated: "WeChat (Room)",
+    newAgentFirst: "New Agent #1",
+    newAgentSecond: "New Agent #2",
     filterToolbarLabel: a11y.filterToolbarLabel.source,
     filterStatusLabel: m.filterStatusLabel.source,
+    filterTargetLabel: m.filterTargetLabel.source,
     openChatVisible: m.groupOpenRoom.source,
+    addRoutineVisible: m.groupAddRoutine.source,
     openRoomFor: (target: string) =>
       a11y.groupOpenRoomInTarget.source.replace("{target}", target),
     addRoutineFor: (target: string) =>
-      m.newRoutineInTarget.source.replace("{target}", target),
+      a11y.groupAddRoutineInTarget.source.replace("{target}", target),
     showDetailsVisible: dm.showDetails.source,
     hideDetailsVisible: dm.hideDetails.source,
     reconnectVisible: rm.sourceReconnectAction.source,
@@ -64,13 +71,20 @@ const LOCALE_EXPECTATIONS = [
     language: "zh-CN" as const,
     newAgentLabel: "\u65b0 Agent",
     wechatLabel: "\u5fae\u4fe1",
+    plainWechatRoomName: "\u5fae\u4fe1",
+    wechatChannelDisambiguated: "\u5fae\u4fe1\uff08\u6e20\u9053\uff09",
+    wechatRoomDisambiguated: "\u5fae\u4fe1\uff08\u5bf9\u8bdd\uff09",
+    newAgentFirst: "\u65b0 Agent #1",
+    newAgentSecond: "\u65b0 Agent #2",
     filterToolbarLabel: zhA11y.filterToolbarLabel,
     filterStatusLabel: zhBase.routinesHub.filterStatusLabel,
+    filterTargetLabel: zhBase.routinesHub.filterTargetLabel,
     openChatVisible: zhBase.routinesHub.groupOpenRoom,
+    addRoutineVisible: zhBase.routinesHub.groupAddRoutine,
     openRoomFor: (target: string) =>
       zhA11y.groupOpenRoomInTarget.replace("{target}", target),
     addRoutineFor: (target: string) =>
-      zhBase.routinesHub.newRoutineInTarget.replace("{target}", target),
+      zhA11y.groupAddRoutineInTarget.replace("{target}", target),
     showDetailsVisible: zhDiag.showDetails,
     hideDetailsVisible: zhDiag.hideDetails,
     reconnectVisible: zhBase.routines.sourceReconnectAction,
@@ -285,17 +299,28 @@ describe.each(LOCALE_EXPECTATIONS)(
         expect(
           within(groupSection).getByRole("heading", { level: 2, name }),
         ).toBeVisible();
+        const addButton = within(groupSection).getByRole("button", {
+          name: expected.addRoutineFor(name),
+        });
+        expect(addButton).toBeVisible();
+        expect(addButton.textContent?.trim()).toBe(expected.addRoutineVisible);
+        // WCAG 2.5.3 Label in Name: accessible name begins with continuous visible label.
         expect(
-          within(groupSection).getByRole("button", {
-            name: expected.addRoutineFor(name),
-          }),
-        ).toBeVisible();
+          addButton
+            .getAttribute("aria-label")
+            ?.startsWith(expected.addRoutineVisible),
+        ).toBe(true);
 
         const openLink = within(groupSection).getByRole("link", {
           name: expected.openRoomFor(name),
         });
         expect(openLink).toBeVisible();
         expect(openLink.textContent?.trim()).toBe(expected.openChatVisible);
+        expect(
+          openLink
+            .getAttribute("aria-label")
+            ?.startsWith(expected.openChatVisible),
+        ).toBe(true);
         seenLinkNames.add(openLink.getAttribute("aria-label") ?? "");
       }
       expect(seenLinkNames.size).toBe(expectedTargets.length);
@@ -365,6 +390,11 @@ describe.each(LOCALE_EXPECTATIONS)(
       expect(authShowButton.textContent?.trim()).toBe(
         expected.showDetailsVisible,
       );
+      expect(
+        authShowButton
+          .getAttribute("aria-label")
+          ?.startsWith(expected.showDetailsVisible),
+      ).toBe(true);
       expect(ciShowButton.textContent?.trim()).toBe(
         expected.showDetailsVisible,
       );
@@ -376,6 +406,11 @@ describe.each(LOCALE_EXPECTATIONS)(
         name: expected.reconnectFor("GitHub CI Status Sync"),
       });
       expect(authReconnect.textContent?.trim()).toBe(expected.reconnectVisible);
+      expect(
+        authReconnect
+          .getAttribute("aria-label")
+          ?.startsWith(expected.reconnectVisible),
+      ).toBe(true);
       expect(ciReconnect.textContent?.trim()).toBe(expected.reconnectVisible);
 
       // Expanding one alert updates its accessible name to the Hide details target label
@@ -387,6 +422,11 @@ describe.each(LOCALE_EXPECTATIONS)(
       expect(authHideButton.textContent?.trim()).toBe(
         expected.hideDetailsVisible,
       );
+      expect(
+        authHideButton
+          .getAttribute("aria-label")
+          ?.startsWith(expected.hideDetailsVisible),
+      ).toBe(true);
       expect(
         screen.getByRole("button", {
           name: expected.showDetailsFor("GitHub CI Status Sync"),
@@ -485,6 +525,252 @@ describe.each(LOCALE_EXPECTATIONS)(
           name: expected.reconnectFor(expected.untitledAutomation),
         }),
       ).toBeVisible();
+    });
+
+    it("falls back to bare Open chat and Add automation labels without trailing separators when a group target name is blank", async () => {
+      await setLanguage(expected.language);
+      const rooms = buildRooms();
+      const blankRoom: TeamHubRoomListItem = {
+        ...rooms[2]!,
+        id: "   ",
+        name: "   ",
+      };
+      const blankRoutine: TeamHubRoutine = {
+        ...buildRoutines()[0]!,
+        id: "rt-blank-room",
+        room_id: "   ",
+        name: "Orphan Automation",
+      };
+
+      renderRoutinesPage([blankRoom], [blankRoutine]);
+      const groupedView = await screen.findByTestId("routines-grouped-view");
+      const groupSection = groupedView.querySelector("section");
+      expect(groupSection).not.toBeNull();
+      expect(groupSection!).not.toHaveAttribute("aria-label");
+
+      const openLink = within(groupSection!).getByRole("link", {
+        name: expected.openChatVisible,
+      });
+      expect(openLink).not.toHaveAttribute("aria-label");
+
+      const addButton = within(groupSection!).getByRole("button", {
+        name: expected.addRoutineVisible,
+      });
+      expect(addButton).not.toHaveAttribute("aria-label");
+    });
+
+    it("disambiguates colliding localized targets (WeChat channel vs plain Room, dual New Agents) stably across filter changes", async () => {
+      await setLanguage(expected.language);
+      const baseRooms = buildRooms();
+      const baseRoutines = buildRoutines();
+
+      const rooms: TeamHubRoomListItem[] = [
+        {
+          ...baseRooms[0]!,
+          id: "room-new-agent-a",
+        },
+        {
+          ...baseRooms[0]!,
+          id: "room-new-agent-b",
+          direct_peer: {
+            ...baseRooms[0]!.direct_peer!,
+            id: "actor-new-agent-b",
+          },
+        },
+        {
+          ...baseRooms[1]!,
+          id: "room-wechat-channel",
+        },
+        {
+          ...baseRooms[2]!,
+          id: "room-wechat-plain",
+          name: expected.plainWechatRoomName,
+        },
+        baseRooms[2]!,
+      ];
+
+      const routines: TeamHubRoutine[] = [
+        {
+          ...baseRoutines[0]!,
+          id: "rt-agent-a",
+          room_id: "room-new-agent-a",
+          name: "Alpha Agent Check",
+        },
+        {
+          ...baseRoutines[0]!,
+          id: "rt-agent-b",
+          room_id: "room-new-agent-b",
+          mention_actor_id: "actor-new-agent-b",
+          name: "Beta Agent Check",
+        },
+        {
+          ...baseRoutines[1]!,
+          id: "rt-wechat-ch",
+          room_id: "room-wechat-channel",
+          name: "Channel Digest",
+        },
+        {
+          ...baseRoutines[1]!,
+          id: "rt-wechat-plain",
+          room_id: "room-wechat-plain",
+          name: "Room Digest",
+        },
+        {
+          ...baseRoutines[2]!,
+          id: "rt-release-ops",
+          room_id: "room-release-ops",
+        },
+      ];
+
+      renderRoutinesPage(rooms, routines);
+      await screen.findByTestId("routines-grouped-view");
+
+      // Target filter dropdown options must all be uniquely disambiguated.
+      const targetTrigger = screen.getByRole("combobox", {
+        name: expected.filterTargetLabel,
+      });
+      fireEvent.click(targetTrigger);
+      const listbox = await screen.findByRole("listbox");
+      const optionTexts = within(listbox)
+        .getAllByRole("option")
+        .map((option) => option.textContent?.trim() ?? "");
+
+      expect(optionTexts).toContain(
+        `${expected.wechatChannelDisambiguated} (1)`,
+      );
+      expect(optionTexts).toContain(`${expected.wechatRoomDisambiguated} (1)`);
+      expect(optionTexts).toContain(`${expected.newAgentFirst} (1)`);
+      expect(optionTexts).toContain(`${expected.newAgentSecond} (1)`);
+      expect(optionTexts).toContain("Release Ops (1)");
+      expect(new Set(optionTexts).size).toBe(optionTexts.length);
+
+      // Close dropdown before inspecting groups.
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      const expectedGroups = [
+        {
+          testId: "routines-group-room-wechat-channel",
+          label: expected.wechatChannelDisambiguated,
+        },
+        {
+          testId: "routines-group-room-wechat-plain",
+          label: expected.wechatRoomDisambiguated,
+        },
+        {
+          testId: "routines-group-room-new-agent-a",
+          label: expected.newAgentFirst,
+        },
+        {
+          testId: "routines-group-room-new-agent-b",
+          label: expected.newAgentSecond,
+        },
+        {
+          testId: "routines-group-room-release-ops",
+          label: "Release Ops",
+        },
+      ];
+
+      const openLinkLabels = new Set<string>();
+      const addButtonLabels = new Set<string>();
+      for (const { testId, label } of expectedGroups) {
+        const groupSection = screen.getByTestId(testId);
+        expect(groupSection).toHaveAttribute("aria-label", label);
+        expect(
+          within(groupSection).getByRole("heading", { level: 2, name: label }),
+        ).toBeVisible();
+
+        const openLink = within(groupSection).getByRole("link", {
+          name: expected.openRoomFor(label),
+        });
+        expect(
+          openLink
+            .getAttribute("aria-label")
+            ?.startsWith(expected.openChatVisible),
+        ).toBe(true);
+        openLinkLabels.add(openLink.getAttribute("aria-label") ?? "");
+
+        const addButton = within(groupSection).getByRole("button", {
+          name: expected.addRoutineFor(label),
+        });
+        expect(
+          addButton
+            .getAttribute("aria-label")
+            ?.startsWith(expected.addRoutineVisible),
+        ).toBe(true);
+        addButtonLabels.add(addButton.getAttribute("aria-label") ?? "");
+      }
+      expect(openLinkLabels.size).toBe(expectedGroups.length);
+      expect(addButtonLabels.size).toBe(expectedGroups.length);
+
+      // Filtering down to a single colliding item must NOT cause its disambiguated label to jump.
+      const searchInput = screen.getByTestId("routines-search-input");
+      fireEvent.change(searchInput, { target: { value: "Channel Digest" } });
+
+      expect(
+        screen.queryByTestId("routines-group-room-wechat-plain"),
+      ).toBeNull();
+      const channelOnlyGroup = screen.getByTestId(
+        "routines-group-room-wechat-channel",
+      );
+      expect(channelOnlyGroup).toHaveAttribute(
+        "aria-label",
+        expected.wechatChannelDisambiguated,
+      );
+      expect(
+        within(channelOnlyGroup).getByRole("link", {
+          name: expected.openRoomFor(expected.wechatChannelDisambiguated),
+        }),
+      ).toBeVisible();
+
+      fireEvent.change(searchInput, { target: { value: "Beta Agent Check" } });
+      expect(
+        screen.queryByTestId("routines-group-room-new-agent-a"),
+      ).toBeNull();
+      const secondAgentGroup = screen.getByTestId(
+        "routines-group-room-new-agent-b",
+      );
+      expect(secondAgentGroup).toHaveAttribute(
+        "aria-label",
+        expected.newAgentSecond,
+      );
+      expect(
+        within(secondAgentGroup).getByRole("link", {
+          name: expected.openRoomFor(expected.newAgentSecond),
+        }),
+      ).toBeVisible();
+    });
+
+    it("matches both localized display names and raw English target names in search", async () => {
+      await setLanguage(expected.language);
+      renderRoutinesPage();
+
+      await screen.findByTestId("routines-grouped-view");
+      const searchInput = screen.getByTestId("routines-search-input");
+
+      // Localized display names (case-insensitive)
+      fireEvent.change(searchInput, {
+        target: { value: expected.newAgentLabel.toLowerCase() },
+      });
+      expect(screen.getByTestId("routines-group-room-new-agent")).toBeVisible();
+      expect(screen.queryByTestId("routines-group-room-wechat")).toBeNull();
+      expect(
+        screen.queryByTestId("routines-group-room-release-ops"),
+      ).toBeNull();
+
+      fireEvent.change(searchInput, {
+        target: { value: expected.wechatLabel },
+      });
+      expect(screen.getByTestId("routines-group-room-wechat")).toBeVisible();
+      expect(screen.queryByTestId("routines-group-room-new-agent")).toBeNull();
+
+      // Raw English source names continue to match even in zh-CN
+      fireEvent.change(searchInput, { target: { value: "New Agent" } });
+      expect(screen.getByTestId("routines-group-room-new-agent")).toBeVisible();
+      expect(screen.queryByTestId("routines-group-room-wechat")).toBeNull();
+
+      fireEvent.change(searchInput, { target: { value: "wechat" } });
+      expect(screen.getByTestId("routines-group-room-wechat")).toBeVisible();
+      expect(screen.queryByTestId("routines-group-room-new-agent")).toBeNull();
     });
   },
 );
