@@ -243,33 +243,3 @@ func (r *SessionRepairer) executeRepair(ctx context.Context, client SessionClien
 		LoginSession:     finalStatus,
 	}, nil
 }
-
-// collectRetiredHolderPIDs identifies non-current PTY holders that still own
-// live terminals, plus the current holder when the core itself is running in a
-// non-GUI session so its terminals are handed off after restart.
-func collectRetiredHolderPIDs(coreGUI bool, status StatusResult) []uint32 {
-	seen := make(map[uint32]struct{})
-	var pids []uint32
-	addPID := func(pid uint32) {
-		if pid <= 1 {
-			return
-		}
-		if _, exists := seen[pid]; exists {
-			return
-		}
-		seen[pid] = struct{}{}
-		pids = append(pids, pid)
-	}
-	for _, holder := range status.Holders {
-		if holder.Terminals == 0 {
-			continue
-		}
-		if !holder.Current || !coreGUI {
-			addPID(holder.PID)
-		}
-	}
-	if !coreGUI && status.Holder != nil && status.Holder.Terminals > 0 {
-		addPID(status.Holder.PID)
-	}
-	return pids
-}
