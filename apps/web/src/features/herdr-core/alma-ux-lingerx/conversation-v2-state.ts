@@ -488,7 +488,16 @@ export function useConversationV2Stream({
     let retryAttempt = 0;
 
     const scheduleReconnect = (overrideDelayMs?: number) => {
-      if (requestEpochRef.current !== epoch || !autoRefreshRef.current) return;
+      if (requestEpochRef.current !== epoch) return;
+      if (!autoRefreshRef.current) {
+        clearReconnectTimer();
+        if (refreshAbortRef.current === null) {
+          setState((prev) =>
+            prev.isRefreshing ? { ...prev, isRefreshing: false } : prev,
+          );
+        }
+        return;
+      }
       clearReconnectTimer();
       const delay =
         overrideDelayMs !== undefined
@@ -502,7 +511,12 @@ export function useConversationV2Stream({
       }
       setState((prev) =>
         prev.mode === "active"
-          ? { ...prev, streamStatus: "reconnecting" }
+          ? {
+              ...prev,
+              streamStatus: "reconnecting",
+              isRefreshing:
+                refreshAbortRef.current === null ? false : prev.isRefreshing,
+            }
           : prev,
       );
       reconnectTimerRef.current = window.setTimeout(() => {
@@ -555,6 +569,7 @@ export function useConversationV2Stream({
 
     const reloadAfterSessionChange = async () => {
       if (requestEpochRef.current !== epoch || !client.getConversation) return;
+      const abortedEarlier = earlierAbortRef.current !== null;
       activeAbortRef.current?.abort();
       earlierAbortRef.current?.abort();
       earlierAbortRef.current = null;
@@ -567,6 +582,11 @@ export function useConversationV2Stream({
       itemsRef.current = [];
       startRef.current = 0;
       endRef.current = 0;
+      if (abortedEarlier) {
+        setState((prev) =>
+          prev.isLoadingEarlier ? { ...prev, isLoadingEarlier: false } : prev,
+        );
+      }
 
       const controller = new AbortController();
       activeAbortRef.current = controller;
@@ -586,6 +606,23 @@ export function useConversationV2Stream({
       } catch (error) {
         if (isAbortError(error) || requestEpochRef.current !== epoch) return;
         handleStreamError(error);
+      } finally {
+        if (requestEpochRef.current === epoch) {
+          setState((prev) => {
+            const clearRefreshing =
+              prev.isRefreshing && refreshAbortRef.current === null;
+            const clearLoadingEarlier =
+              prev.isLoadingEarlier && earlierAbortRef.current === null;
+            if (!clearRefreshing && !clearLoadingEarlier) return prev;
+            return {
+              ...prev,
+              isRefreshing: clearRefreshing ? false : prev.isRefreshing,
+              isLoadingEarlier: clearLoadingEarlier
+                ? false
+                : prev.isLoadingEarlier,
+            };
+          });
+        }
       }
     };
 
@@ -661,6 +698,8 @@ export function useConversationV2Stream({
             queued: page.queued ?? prev.queued,
             settings: page.settings ?? prev.settings,
             pendingSubagents: page.pending_subagents ?? prev.pendingSubagents,
+            isRefreshing:
+              refreshAbortRef.current === null ? false : prev.isRefreshing,
             isRetainingEmptyGrace:
               merged.length > 0 ? false : prev.isRetainingEmptyGrace,
             error: null,
@@ -1006,14 +1045,19 @@ export function useConversationV2Stream({
           };
         });
         return merged.addedCount;
-      } catch (error) {
-        if (!isAbortError(error) && requestEpochRef.current === epoch) {
-          setState((prev) => ({ ...prev, isLoadingEarlier: false }));
-        }
+      } catch {
         return 0;
       } finally {
-        if (requestEpochRef.current === epoch) {
+        if (earlierAbortRef.current === controller) {
+          earlierAbortRef.current = null;
           loadingEarlierLockRef.current = false;
+          if (requestEpochRef.current === epoch) {
+            setState((prev) =>
+              prev.isLoadingEarlier
+                ? { ...prev, isLoadingEarlier: false }
+                : prev,
+            );
+          }
         }
       }
     },
@@ -1104,6 +1148,14 @@ export function useConversationV2Stream({
     } finally {
       if (refreshAbortRef.current === controller) {
         refreshAbortRef.current = null;
+      }
+      if (
+        requestEpochRef.current === epoch &&
+        refreshAbortRef.current === null
+      ) {
+        setState((prev) =>
+          prev.isRefreshing ? { ...prev, isRefreshing: false } : prev,
+        );
       }
     }
   }, [

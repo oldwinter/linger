@@ -2292,6 +2292,317 @@ describe("Wave 2B: Gate Round 2 Regressions (P1-1..P1-5, P2-1..P2-5, Nits)", () 
       vi.useRealTimers();
     }
   });
+
+  it("P1-3a: always resets isRefreshing on delegated reload failure (autoRefresh:false 5xx, autoRefresh:true 429 Retry-After, and SSE session_changed abort)", async () => {
+    // Subcase 1: autoRefresh=false + refresh() hits truncation -> delegated reload throws 500
+    let reloadAttemptsOff = 0;
+    const clientOff = createMockClient({
+      getConversation: vi.fn(async (query: { since?: number }) => {
+        if (query.since !== undefined) {
+          return sampleV2Page({
+            session_id: "sess-1",
+            start: 0,
+            end: 80,
+            has_more: false,
+            items: [],
+          });
+        }
+        reloadAttemptsOff += 1;
+        if (reloadAttemptsOff === 1) {
+          return sampleV2Page({ session_id: "sess-1", start: 0, end: 500 });
+        }
+        throw new HerdrCoreApiError({
+          status: 500,
+          kind: "error",
+          message: "Internal error",
+        });
+      }),
+    });
+
+    const { result: resOff, unmount: unmountOff } = renderHook(() =>
+      useConversationV2Stream({
+        client: clientOff,
+        address: "t-p1-3a-off",
+        createdMs: 1_000,
+        enabled: true,
+        autoRefresh: false,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(resOff.current.isV2Active).toBe(true);
+    });
+
+    await act(async () => {
+      await resOff.current.refresh();
+    });
+    expect(reloadAttemptsOff).toBe(2);
+    expect(resOff.current.isRefreshing).toBe(false);
+    unmountOff();
+
+    // Subcase 2: autoRefresh=true + refresh() hits truncation -> delegated reload throws 429 Retry-After,
+    // AND SSE session_changed aborts an in-flight refresh followed by a failing reload -> isRefreshing never deadlocks
+    let streamHandlers: HerdrCoreConversationStreamHandlers | null = null;
+    let fullLoadCount = 0;
+    let refreshMode: "truncate" | "hang" = "truncate";
+
+    const clientOn = createMockClient({
+      getConversation: vi.fn(
+        async (query: { since?: number }, signal?: AbortSignal) => {
+          if (query.since !== undefined) {
+            if (refreshMode === "hang") {
+              return new Promise<HerdrCoreConversationPageResponse>(
+                (_resolve, reject) => {
+                  signal?.addEventListener(
+                    "abort",
+                    () => {
+                      const err = new Error("Aborted");
+                      err.name = "AbortError";
+                      reject(err);
+                    },
+                    { once: true },
+                  );
+                },
+              );
+            }
+            return sampleV2Page({
+              session_id: "sess-1",
+              start: 0,
+              end: 50,
+              has_more: false,
+              items: [],
+            });
+          }
+          fullLoadCount += 1;
+          if (fullLoadCount === 1) {
+            return sampleV2Page({ session_id: "sess-1", start: 0, end: 500 });
+          }
+          if (fullLoadCount === 2) {
+            throw new HerdrCoreApiError({
+              status: 429,
+              kind: "rate_limited",
+              message: "Rate limited",
+              retryAfterSeconds: 5,
+            });
+          }
+          throw new HerdrCoreApiError({
+            status: 503,
+            kind: "error",
+            message: "Service unavailable",
+          });
+        },
+      ),
+      subscribeConversationStream: vi.fn(async (_p, handlers, signal) => {
+        streamHandlers = handlers;
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    });
+
+    const { result: resOn, unmount: unmountOn } = renderHook(() =>
+      useConversationV2Stream({
+        client: clientOn,
+        address: "t-p1-3a-on",
+        createdMs: 1_000,
+        enabled: true,
+        autoRefresh: true,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(resOn.current.isV2Active).toBe(true);
+      expect(streamHandlers).not.toBeNull();
+    });
+
+    // Delegated reload fails with 429 Retry-After -> streamStatus becomes reconnecting AND isRefreshing resets to false
+    await act(async () => {
+      await resOn.current.refresh();
+    });
+    expect(resOn.current.streamStatus).toBe("reconnecting");
+    expect(resOn.current.isRefreshing).toBe(false);
+
+    // Mid-flight refresh aborted by SSE session_changed whose reload throws 503 -> isRefreshing resets to false
+    refreshMode = "hang";
+    act(() => {
+      void resOn.current.refresh();
+    });
+    expect(resOn.current.isRefreshing).toBe(true);
+
+    await act(async () => {
+      streamHandlers!.onMessage({
+        kind: "session_changed",
+        data: { session_id: "sess-2", start: 0, end: 0 },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(resOn.current.isRefreshing).toBe(false);
+    });
+    unmountOn();
+  });
+
+  it("P1-3b: resets isLoadingEarlier on session_id mismatch and guards loadEarlier finally by controller ownership", async () => {
+    let streamHandlers: HerdrCoreConversationStreamHandlers | null = null;
+    let initialLoadCount = 0;
+    const oldBeforeDeferred = deferred<HerdrCoreConversationPageResponse>();
+    const newBeforeDeferred = deferred<HerdrCoreConversationPageResponse>();
+    let beforeCallIndex = 0;
+
+    const getConversation = vi.fn(
+      async (query: { before?: number; since?: number }) => {
+        if (query.before !== undefined) {
+          beforeCallIndex += 1;
+          if (beforeCallIndex === 1) {
+            // Mismatched session_id early return
+            return sampleV2Page({
+              session_id: "sess-stale-other",
+              start: 0,
+              end: 100,
+              has_more: false,
+              items: [{ id: "wrong-0", kind: "user", text: "Wrong session" }],
+            });
+          }
+          if (beforeCallIndex === 2) {
+            // Old loadEarlier #1 that intentionally settles AFTER reload + new loadEarlier #2 starts
+            return oldBeforeDeferred.promise;
+          }
+          // New loadEarlier #2 for sess-2
+          return newBeforeDeferred.promise;
+        }
+        initialLoadCount += 1;
+        if (initialLoadCount === 1) {
+          return sampleV2Page({
+            session_id: "sess-1",
+            start: 100,
+            end: 500,
+            has_more: true,
+          });
+        }
+        return sampleV2Page({
+          session_id: "sess-2",
+          start: 200,
+          end: 600,
+          has_more: true,
+          items: [{ id: "s2-a1", kind: "assistant", text: "Session 2 ready" }],
+        });
+      },
+    );
+
+    const client = createMockClient({
+      getConversation,
+      subscribeConversationStream: vi.fn(async (_p, handlers, signal) => {
+        streamHandlers = handlers;
+        handlers.onOpen?.();
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    });
+
+    const { result, unmount } = renderHook(() =>
+      useConversationV2Stream({
+        client,
+        address: "t-p1-3b",
+        createdMs: 1_000,
+        enabled: true,
+        autoRefresh: true,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.isV2Active).toBe(true);
+      expect(streamHandlers).not.toBeNull();
+    });
+
+    // 1) Mismatched session_id early return MUST reset isLoadingEarlier to false and release lock
+    let added = -1;
+    await act(async () => {
+      added = await result.current.loadEarlier();
+    });
+    expect(added).toBe(0);
+    expect(result.current.isLoadingEarlier).toBe(false);
+
+    // 2) Start old loadEarlier #1 (before=100), then trigger session_changed -> reloadAfterSessionChange
+    let oldLoadPromise: Promise<number>;
+    act(() => {
+      oldLoadPromise = result.current.loadEarlier();
+    });
+    expect(result.current.isLoadingEarlier).toBe(true);
+
+    await act(async () => {
+      streamHandlers!.onMessage({
+        kind: "session_changed",
+        data: { session_id: "sess-2", start: 0, end: 0 },
+      });
+    });
+
+    await waitFor(() => {
+      expect(result.current.sessionId).toBe("sess-2");
+      expect(result.current.isLoadingEarlier).toBe(false);
+    });
+
+    // 3) Start new loadEarlier #2 (before=200) while old #1 has NOT settled yet
+    let newLoadPromise: Promise<number>;
+    act(() => {
+      newLoadPromise = result.current.loadEarlier();
+    });
+    expect(result.current.isLoadingEarlier).toBe(true);
+    const before200CallsAfterStart = getConversation.mock.calls.filter(
+      (c) => c[0]?.before === 200,
+    ).length;
+    expect(before200CallsAfterStart).toBe(1);
+
+    // 4) Now let old #1 settle -> its finally MUST NOT clear new #2's lock or isLoadingEarlier!
+    await act(async () => {
+      oldBeforeDeferred.resolve(
+        sampleV2Page({
+          session_id: "sess-1",
+          start: 0,
+          end: 100,
+          has_more: false,
+          items: [{ id: "old-0", kind: "user", text: "Stale page" }],
+        }),
+      );
+      await oldLoadPromise!;
+    });
+
+    expect(result.current.isLoadingEarlier).toBe(true);
+
+    // Calling loadEarlier() again while #2 is still in flight MUST be blocked by #2's lock
+    let duplicateAdded = -1;
+    await act(async () => {
+      duplicateAdded = await result.current.loadEarlier();
+    });
+    expect(duplicateAdded).toBe(0);
+    expect(
+      getConversation.mock.calls.filter((c) => c[0]?.before === 200),
+    ).toHaveLength(1);
+
+    // 5) Resolve #2 -> prepends cleanly and resets isLoadingEarlier to false
+    await act(async () => {
+      newBeforeDeferred.resolve(
+        sampleV2Page({
+          session_id: "sess-2",
+          start: 0,
+          end: 200,
+          has_more: false,
+          items: [{ id: "s2-u0", kind: "user", text: "Session 2 earlier" }],
+        }),
+      );
+      await newLoadPromise!;
+    });
+
+    expect(result.current.isLoadingEarlier).toBe(false);
+    expect(result.current.items.map((i) => i.text)).toEqual([
+      "Session 2 earlier",
+      "Session 2 ready",
+    ]);
+    unmount();
+  });
 });
 
 describe("Wave 2B: Strict 1:1 i18n Parity & Voice-Risk Marker Compliance", () => {
