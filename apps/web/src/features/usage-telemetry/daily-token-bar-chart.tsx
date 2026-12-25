@@ -50,6 +50,7 @@ export function DailyTokenBarChart({
 }: DailyTokenBarChartProps) {
   const t = useT();
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
   const [rovingIndex, setRovingIndex] = useState<number>(0);
   const barRefs = useRef<Array<SVGGElement | null>>([]);
 
@@ -297,7 +298,7 @@ export function DailyTokenBarChart({
               index === lastIndex ||
               (index % labelStep === 0 && lastIndex - index >= minEndGap);
             const isHovered = activeIndex === index;
-
+            const isFocused = focusedIndex === index;
             const totalTokens = totals[index] ?? 0;
 
             return (
@@ -306,12 +307,16 @@ export function DailyTokenBarChart({
                   date: bucket.date,
                   tokens: formatCompactTokens(totalTokens),
                 })}
-                className="cursor-pointer focus:outline-none focus-visible:outline-2 focus-visible:outline-ring"
+                className="cursor-pointer focus:outline-none"
                 data-day={bucket.date}
                 key={bucket.date}
-                onBlur={() => setActiveIndex(null)}
+                onBlur={() => {
+                  setFocusedIndex(null);
+                  setActiveIndex(null);
+                }}
                 onFocus={() => {
                   setRovingIndex(index);
+                  setFocusedIndex(index);
                   setActiveIndex(index);
                 }}
                 onKeyDown={(event) => handleBarKeyDown(event, index)}
@@ -328,6 +333,8 @@ export function DailyTokenBarChart({
                   }
                   height={INNER_HEIGHT}
                   rx={isDense ? 1.5 : 3}
+                  stroke={isFocused ? "var(--color-ring)" : "none"}
+                  strokeWidth={isFocused ? 1.75 : 0}
                   width={Math.max(slotWidth - (isDense ? 0 : 2), barWidth)}
                   x={PAD_LEFT + index * slotWidth + (isDense ? 0 : 1)}
                   y={PAD_TOP}
