@@ -206,7 +206,9 @@ describe("RemindersPanel dialog and classification regressions", () => {
       name: "Waiting for event",
     });
     fireEvent.click(
-      within(waitingSection).getByRole("button", { name: "Edit automation" }),
+      within(waitingSection).getByRole("button", {
+        name: /^Edit automation:/,
+      }),
     );
     const editDialog = await screen.findByRole("dialog", {
       name: "Edit automation",
@@ -316,7 +318,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
     await waitFor(() => expect(upsertWatchPr).toHaveBeenCalledTimes(1));
     expect(updateRoutine).not.toHaveBeenCalled();
 
-    const normalEdit = await openRoutine(/Daily brief/);
+    const normalEdit = await openRoutine(/^Daily brief/);
     fireEvent.click(
       within(normalEdit).getByRole("tab", { name: "Event wait" }),
     );
@@ -329,7 +331,9 @@ describe("RemindersPanel dialog and classification regressions", () => {
       name: "Waiting for event",
     });
     fireEvent.click(
-      within(waitingSection).getByRole("button", { name: "Edit automation" }),
+      within(waitingSection).getByRole("button", {
+        name: /^Edit automation:/,
+      }),
     );
     const watchEdit = await screen.findByRole("dialog", {
       name: "Edit automation",
@@ -374,7 +378,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
     const existing = createReminder();
     const updateRoutine = vi.fn<TestRouteHandler>(() => existing);
     renderPanel({ listRoomRoutines: list([existing]), updateRoutine }, false);
-    const dialog = await openRoutine(/Daily brief/);
+    const dialog = await openRoutine(/^Daily brief/);
     fireEvent.click(within(dialog).getByTestId("routine-advanced-toggle"));
     const input = within(dialog).getByLabelText("Precheck command");
     expect(
@@ -425,7 +429,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
       { listRoomRoutines: list([futureEnumRoutine]), updateRoutine },
       false,
     );
-    const dialog = await openRoutine(/Original hourly/);
+    const dialog = await openRoutine(/^Original hourly/);
     fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
       target: { value: "Renamed hourly" },
     });
@@ -515,7 +519,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
     ).toBeNull();
 
     fireEvent.click(
-      within(section).getByRole("button", { name: "Edit automation" }),
+      within(section).getByRole("button", { name: /^Edit automation:/ }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Edit automation",
@@ -597,7 +601,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
       name: "Event listeners",
     });
     fireEvent.click(
-      within(section).getByRole("button", { name: "Edit automation" }),
+      within(section).getByRole("button", { name: /^Edit automation:/ }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Edit automation",
@@ -668,7 +672,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
     const section = await screen.findByRole("region", { name: "Recurring" });
     expect(within(section).getByText("RRULE")).toBeVisible();
     fireEvent.click(
-      within(section).getByRole("button", { name: "Edit automation" }),
+      within(section).getByRole("button", { name: /^Edit automation:/ }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Edit automation",

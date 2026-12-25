@@ -10,6 +10,8 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { useMeetings } from "./memory-queries";
 import { memorySubpagesMessages as m } from "./memory-subpages.messages";
@@ -150,6 +152,13 @@ function MeetingStoryPageContent({
               >
                 <p className="text-sm text-foreground">{sentence}</p>
                 <Button
+                  aria-label={
+                    compactAriaTarget(sentence)
+                      ? t(uxa.chooseStoryBeatTarget, {
+                          sentence: compactAriaTarget(sentence),
+                        })
+                      : undefined
+                  }
                   aria-pressed={selectedTold === index}
                   className="mt-3"
                   onClick={() => {

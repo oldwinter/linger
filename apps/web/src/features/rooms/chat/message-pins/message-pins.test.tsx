@@ -1124,7 +1124,7 @@ describe("Pinned messages copy", () => {
 
     fireEvent.click(
       within(rows[0]!).getByRole("button", {
-        name: translate(chatMessages.copyLinkToThisMessage),
+        name: /^Copy link to pinned message:/,
       }),
     );
 
@@ -1158,7 +1158,7 @@ describe("Pinned messages copy", () => {
 
     fireEvent.click(
       within(rows[0]!).getByRole("button", {
-        name: translate(chatMessages.copyLinkToThisMessage),
+        name: /^Copy link to pinned message:/,
       }),
     );
 

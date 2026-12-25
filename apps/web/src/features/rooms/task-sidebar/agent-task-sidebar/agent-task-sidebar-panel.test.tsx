@@ -992,7 +992,11 @@ describe("AgentTaskSidebarPanel", () => {
     expect(row).toHaveTextContent("Morning CI digest");
     expect(screen.queryByTestId("agent-automations-empty-prompt")).toBeNull();
 
-    fireEvent.click(within(row).getByRole("button", { name: "Pause" }));
+    fireEvent.click(
+      within(row).getByRole("button", {
+        name: "Pause automation: Morning CI digest",
+      }),
+    );
     await waitFor(() =>
       expect(spies.routineToggles).toEqual([
         { enabled: false, id: "routine-morning" },
@@ -1171,7 +1175,11 @@ describe("AgentTaskSidebarPanel", () => {
     );
     expect(listenerRow).toHaveTextContent("Gmail Inbox Watch");
     expect(listenerRow).toHaveTextContent("Listening");
-    fireEvent.click(within(listenerRow).getByRole("button", { name: "Pause" }));
+    fireEvent.click(
+      within(listenerRow).getByRole("button", {
+        name: "Pause automation: Gmail Inbox Watch",
+      }),
+    );
     await waitFor(() =>
       expect(spies.routineToggles).toEqual([
         { enabled: false, id: "routine-gmail-listener" },

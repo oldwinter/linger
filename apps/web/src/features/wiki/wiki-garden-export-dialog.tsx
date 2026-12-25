@@ -40,6 +40,8 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { formatDateTime } from "@/lib/date-format";
 
 import { WikiMarkdownDiffView, type WikiDiffViewMode } from "./wiki-diff-view";
@@ -291,11 +293,13 @@ function buildAbsoluteShareUrl(sharePath: string | undefined): string {
 }
 
 function SpaWikiLink({
+  ariaLabel,
   children,
   className,
   onBeforeNavigate,
   to,
 }: {
+  ariaLabel?: string;
   children: ReactNode;
   className: string;
   onBeforeNavigate?: () => void;
@@ -304,6 +308,7 @@ function SpaWikiLink({
   const navigate = useNavigate();
   return (
     <a
+      aria-label={ariaLabel}
       className={className}
       href={to}
       onClick={(event) => {
@@ -328,11 +333,13 @@ function SpaWikiLink({
 }
 
 function RouterAwareWikiLink({
+  ariaLabel,
   children,
   className,
   onBeforeNavigate,
   to,
 }: {
+  ariaLabel?: string;
   children: ReactNode;
   className: string;
   onBeforeNavigate?: () => void;
@@ -341,13 +348,14 @@ function RouterAwareWikiLink({
   const inRouter = useInRouterContext();
   if (!inRouter) {
     return (
-      <a className={className} href={to}>
+      <a aria-label={ariaLabel} className={className} href={to}>
         {children}
       </a>
     );
   }
   return (
     <SpaWikiLink
+      ariaLabel={ariaLabel}
       className={className}
       onBeforeNavigate={onBeforeNavigate}
       to={to}
@@ -427,6 +435,15 @@ function GardenBlockedAlertCard({
                 </span>
                 {matchedDocId ? (
                   <RouterAwareWikiLink
+                    ariaLabel={
+                      compactAriaTarget(finding.file || finding.masked_location)
+                        ? t(uxa.editBlockedPageTarget, {
+                            target: compactAriaTarget(
+                              finding.file || finding.masked_location,
+                            ),
+                          })
+                        : undefined
+                    }
                     className="inline-flex min-h-11 items-center gap-1 rounded border border-app-border bg-app-surface px-2.5 py-1 text-[11px] font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                     onBeforeNavigate={onNavigateToDocument}
                     to={wikiDocumentPath(tenantId, matchedDocId)}
@@ -1210,6 +1227,17 @@ export function WikiGardenExportDialog({
                                 </span>
                                 {item.document_id ? (
                                   <RouterAwareWikiLink
+                                    ariaLabel={
+                                      compactAriaTarget(
+                                        item.title || item.page_key,
+                                      )
+                                        ? t(uxa.editWikiPageTarget, {
+                                            title: compactAriaTarget(
+                                              item.title || item.page_key,
+                                            ),
+                                          })
+                                        : undefined
+                                    }
                                     className="inline-flex min-h-11 items-center gap-1 rounded border border-app-border bg-app-surface-soft px-2.5 py-1 text-[11px] font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
                                     onBeforeNavigate={onClose}
                                     to={wikiDocumentPath(
@@ -1546,6 +1574,13 @@ export function WikiGardenExportDialog({
                           </div>
                           {!snap.revoked && !confirming ? (
                             <Button
+                              aria-label={
+                                compactAriaTarget(snap.title)
+                                  ? t(uxa.revokeGardenSnapshotTarget, {
+                                      title: compactAriaTarget(snap.title),
+                                    })
+                                  : undefined
+                              }
                               className="h-auto min-h-11 sm:min-h-8"
                               data-voice-risk="never"
                               disabled={revokingId === snap.id}
@@ -1569,6 +1604,13 @@ export function WikiGardenExportDialog({
                             <span>{t(m.gardenSnapshotRevokeConfirmHint)}</span>
                             <div className="flex flex-wrap items-center gap-2">
                               <Button
+                                aria-label={
+                                  compactAriaTarget(snap.title)
+                                    ? t(uxa.cancelRevokeGardenSnapshotTarget, {
+                                        title: compactAriaTarget(snap.title),
+                                      })
+                                    : undefined
+                                }
                                 className="h-auto min-h-11 sm:min-h-9"
                                 data-voice-close
                                 disabled={revokingId === snap.id}
@@ -1579,6 +1621,13 @@ export function WikiGardenExportDialog({
                                 {t(commonMessages.cancel)}
                               </Button>
                               <Button
+                                aria-label={
+                                  compactAriaTarget(snap.title)
+                                    ? t(uxa.confirmRevokeGardenSnapshotTarget, {
+                                        title: compactAriaTarget(snap.title),
+                                      })
+                                    : undefined
+                                }
                                 className="h-auto min-h-11 sm:min-h-9"
                                 data-voice-risk="never"
                                 disabled={revokingId === snap.id}

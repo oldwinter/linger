@@ -18,6 +18,11 @@ import { useMemo, useRef, useState } from "react";
 import { desktopPinnedCards } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import {
+  focusRovingElement,
+  resolveNextRovingIndex,
+  resolveRovingTabStopIndex,
+} from "@/components/ui/roving-focus";
 import { Select, SelectItem } from "@/components/ui/select";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -28,6 +33,8 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import {
@@ -246,40 +253,57 @@ export function LivePanelSpecView({
     <div className="space-y-3" data-testid="live-panel-readonly-spec">
       {tabs.length > 1 ? (
         <div
+          aria-label={t(uxa.livePanelTabsAria)}
           className="flex flex-wrap items-center gap-1 border-b border-border/70 pb-2"
           role="tablist"
         >
-          <button
-            aria-selected={activeTab === "all"}
-            className={cn(
-              "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-              activeTab === "all"
-                ? "bg-primary/15 text-primary"
-                : "text-muted-foreground hover:bg-app-hover hover:text-foreground",
-            )}
-            onClick={() => setActiveTab("all")}
-            role="tab"
-            type="button"
-          >
-            {t(m.allTabsFilter)}
-          </button>
-          {tabs.map((tab) => (
-            <button
-              aria-selected={activeTab === tab}
-              className={cn(
-                "rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors",
-                activeTab === tab
-                  ? "bg-primary/15 text-primary"
-                  : "text-muted-foreground hover:bg-app-hover hover:text-foreground",
-              )}
-              key={tab}
-              onClick={() => setActiveTab(tab)}
-              role="tab"
-              type="button"
-            >
-              {tab}
-            </button>
-          ))}
+          {(() => {
+            const tabValues = ["all", ...tabs] as const;
+            const tabStopIndex = resolveRovingTabStopIndex(
+              tabValues,
+              tabValues.indexOf(activeTab),
+            );
+            return tabValues.map((tabId, index) => {
+              const selected = activeTab === tabId;
+              return (
+                <button
+                  aria-selected={selected}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    tabId !== "all" && "capitalize",
+                    selected
+                      ? "bg-primary/15 text-primary"
+                      : "text-muted-foreground hover:bg-app-hover hover:text-foreground",
+                  )}
+                  key={tabId}
+                  onClick={() => setActiveTab(tabId)}
+                  onKeyDown={(event) => {
+                    const nextIndex = resolveNextRovingIndex(
+                      tabValues,
+                      index,
+                      event.key,
+                    );
+                    if (nextIndex === null) return;
+                    event.preventDefault();
+                    const nextTab = tabValues[nextIndex];
+                    if (!nextTab) return;
+                    setActiveTab(nextTab);
+                    focusRovingElement(
+                      event,
+                      '[role="tablist"]',
+                      '[role="tab"]',
+                      nextIndex,
+                    );
+                  }}
+                  role="tab"
+                  tabIndex={index === tabStopIndex ? 0 : -1}
+                  type="button"
+                >
+                  {tabId === "all" ? t(m.allTabsFilter) : tabId}
+                </button>
+              );
+            });
+          })()}
         </div>
       ) : null}
 
@@ -846,7 +870,13 @@ export function LivePanelCard({
 
         <div className="flex shrink-0 flex-wrap items-center gap-1">
           <Button
-            aria-label={t(m.refreshNow)}
+            aria-label={
+              compactAriaTarget(widget.title)
+                ? t(uxa.refreshPanelTarget, {
+                    title: compactAriaTarget(widget.title),
+                  })
+                : t(m.refreshNow)
+            }
             data-testid={`live-panel-refresh-${widget.id}`}
             data-voice-risk="never"
             disabled={busyOp === "refresh"}
@@ -863,7 +893,13 @@ export function LivePanelCard({
             ) : null}
           </Button>
           <Button
-            aria-label={t(m.shareAction)}
+            aria-label={
+              compactAriaTarget(widget.title)
+                ? t(uxa.sharePanelTarget, {
+                    title: compactAriaTarget(widget.title),
+                  })
+                : t(m.shareAction)
+            }
             data-testid={`live-panel-share-${widget.id}`}
             onClick={() => setShareOpen(true)}
             size="compact"
@@ -878,40 +914,57 @@ export function LivePanelCard({
 
       {tabs.length > 1 ? (
         <div
+          aria-label={t(uxa.livePanelTabsAria)}
           className="flex flex-wrap items-center gap-1 border-b border-border/60 pb-2"
           role="tablist"
         >
-          <button
-            aria-selected={activeTab === "all"}
-            className={cn(
-              "rounded-md px-2 py-0.5 text-xs font-medium transition-colors",
-              activeTab === "all"
-                ? "bg-primary/15 text-primary"
-                : "text-muted-foreground hover:bg-app-hover hover:text-foreground",
-            )}
-            onClick={() => setActiveTab("all")}
-            role="tab"
-            type="button"
-          >
-            {t(m.allTabsFilter)}
-          </button>
-          {tabs.map((tab) => (
-            <button
-              aria-selected={activeTab === tab}
-              className={cn(
-                "rounded-md px-2 py-0.5 text-xs font-medium capitalize transition-colors",
-                activeTab === tab
-                  ? "bg-primary/15 text-primary"
-                  : "text-muted-foreground hover:bg-app-hover hover:text-foreground",
-              )}
-              key={tab}
-              onClick={() => setActiveTab(tab)}
-              role="tab"
-              type="button"
-            >
-              {tab}
-            </button>
-          ))}
+          {(() => {
+            const tabValues = ["all", ...tabs] as const;
+            const tabStopIndex = resolveRovingTabStopIndex(
+              tabValues,
+              tabValues.indexOf(activeTab),
+            );
+            return tabValues.map((tabId, index) => {
+              const selected = activeTab === tabId;
+              return (
+                <button
+                  aria-selected={selected}
+                  className={cn(
+                    "rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    tabId !== "all" && "capitalize",
+                    selected
+                      ? "bg-primary/15 text-primary"
+                      : "text-muted-foreground hover:bg-app-hover hover:text-foreground",
+                  )}
+                  key={tabId}
+                  onClick={() => setActiveTab(tabId)}
+                  onKeyDown={(event) => {
+                    const nextIndex = resolveNextRovingIndex(
+                      tabValues,
+                      index,
+                      event.key,
+                    );
+                    if (nextIndex === null) return;
+                    event.preventDefault();
+                    const nextTab = tabValues[nextIndex];
+                    if (!nextTab) return;
+                    setActiveTab(nextTab);
+                    focusRovingElement(
+                      event,
+                      '[role="tablist"]',
+                      '[role="tab"]',
+                      nextIndex,
+                    );
+                  }}
+                  role="tab"
+                  tabIndex={index === tabStopIndex ? 0 : -1}
+                  type="button"
+                >
+                  {tabId === "all" ? t(m.allTabsFilter) : tabId}
+                </button>
+              );
+            });
+          })()}
         </div>
       ) : null}
 
@@ -996,7 +1049,13 @@ export function LivePanelCard({
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]">
         <div className="flex flex-wrap items-center gap-1">
           <button
-            aria-label={t(m.dockHomeAria)}
+            aria-label={
+              compactAriaTarget(widget.title)
+                ? t(uxa.dockPanelHomeTarget, {
+                    title: compactAriaTarget(widget.title),
+                  })
+                : t(m.dockHomeAria)
+            }
             aria-pressed={Boolean(widget.dock_home)}
             className={cn(
               "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors",
@@ -1014,7 +1073,13 @@ export function LivePanelCard({
           </button>
 
           <button
-            aria-label={t(m.dockSidebarAria)}
+            aria-label={
+              compactAriaTarget(widget.title)
+                ? t(uxa.dockPanelSidebarTarget, {
+                    title: compactAriaTarget(widget.title),
+                  })
+                : t(m.dockSidebarAria)
+            }
             aria-pressed={Boolean(widget.dock_sidebar)}
             className={cn(
               "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors",
@@ -1032,7 +1097,16 @@ export function LivePanelCard({
           </button>
 
           <button
-            aria-label={t(m.floatPanelAria)}
+            aria-label={
+              compactAriaTarget(widget.title)
+                ? t(
+                    isFloating ? uxa.unfloatPanelTarget : uxa.floatPanelTarget,
+                    {
+                      title: compactAriaTarget(widget.title),
+                    },
+                  )
+                : t(m.floatPanelAria)
+            }
             aria-pressed={isFloating}
             className={cn(
               "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors",
@@ -1074,6 +1148,13 @@ export function LivePanelCard({
           {confirmDelete ? (
             <div className="flex items-center gap-1">
               <Button
+                aria-label={
+                  compactAriaTarget(widget.title)
+                    ? t(uxa.confirmDeletePanelTarget, {
+                        title: compactAriaTarget(widget.title),
+                      })
+                    : undefined
+                }
                 data-voice-risk="never"
                 disabled={busyOp !== null}
                 onClick={() => void handleDelete()}
@@ -1095,7 +1176,13 @@ export function LivePanelCard({
             </div>
           ) : (
             <button
-              aria-label={t(m.deleteAction)}
+              aria-label={
+                compactAriaTarget(widget.title)
+                  ? t(uxa.deletePanelTarget, {
+                      title: compactAriaTarget(widget.title),
+                    })
+                  : t(m.deleteAction)
+              }
               className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground"
               data-voice-risk="never"
               onClick={() => setConfirmDelete(true)}
