@@ -53,7 +53,7 @@ export const openKitchenMessages = defineMessages("openKitchen", {
   quickKeyTab: "Tab",
   quickKeyBackspace: "Backspace",
   manageLoginsToggle: "Manage saved site logins",
-  hideLoginsToggle: "Hide saved site logins",
+  hideLoginsToggle: "Collapse saved site logins",
   packRequiredTitle: "Install the Browser Control pack to watch live",
   packRequiredBody:
     "Your slim install leaves out the optional browser pack to save space. Install it on demand to watch live browsing and step in when sites ask for login.",

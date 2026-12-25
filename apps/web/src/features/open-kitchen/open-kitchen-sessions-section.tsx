@@ -226,6 +226,7 @@ export function OpenKitchenSessionsSection({
           </Button>
           {sites.length > 0 && !confirmClearAll ? (
             <Button
+              data-voice-risk="never"
               disabled={clearingAll}
               onClick={() => setConfirmClearAll(true)}
               size="compact"
@@ -264,6 +265,7 @@ export function OpenKitchenSessionsSection({
               ) : (
                 <>
                   <Button
+                    data-voice-risk="never"
                     disabled={installingPack}
                     onClick={() => void handleConfirmPackInstall()}
                     size="compact"
@@ -279,6 +281,7 @@ export function OpenKitchenSessionsSection({
                     </span>
                   </Button>
                   <Button
+                    data-voice-close=""
                     disabled={installingPack}
                     onClick={() => setInstallPlanSize(null)}
                     size="compact"
@@ -303,6 +306,7 @@ export function OpenKitchenSessionsSection({
           </p>
           <div className="flex items-center gap-2">
             <Button
+              data-voice-close=""
               disabled={clearingAll}
               onClick={() => setConfirmClearAll(false)}
               size="compact"
@@ -311,6 +315,7 @@ export function OpenKitchenSessionsSection({
               {t(m.sessionsClearAllCancel)}
             </Button>
             <Button
+              data-voice-risk="never"
               disabled={clearingAll}
               onClick={() => void handleClearAll()}
               size="compact"

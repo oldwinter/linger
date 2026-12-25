@@ -91,6 +91,35 @@ function findMatchingWorkItem(
   return undefined;
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+].join(", ");
+
+function getDrawerFocusables(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+  ).filter(
+    (el) =>
+      !el.hasAttribute("disabled") &&
+      el.getAttribute("aria-disabled") !== "true" &&
+      !el.closest("[inert], [aria-hidden='true']"),
+  );
+}
+
+function isNarrowOverlayViewport(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 1279.98px)").matches
+  );
+}
+
 export interface StudioApprovalDrawerProps {
   readonly agent: LiveStudioAgentEntry;
   readonly onClose: () => void;
@@ -115,10 +144,80 @@ export function StudioApprovalDrawer({
   const isError = agent.state === "error";
   const inbox = useNeedsYouInbox(tenantId, isNeedsYou);
 
-  const [submitting, setSubmitting] = useState<"approve" | "deny" | null>(null);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const submittingRef = useRef(false);
+  const [submittingState, setSubmittingState] = useState<{
+    readonly agentId: string;
+    readonly decision: "approve" | "deny";
+    readonly decisionId: string;
+  } | null>(null);
+  const [submitErrorState, setSubmitErrorState] = useState<{
+    readonly agentId: string;
+    readonly decisionId: string;
+    readonly message: string;
+  } | null>(null);
+  const inflightDecisionIdsRef = useRef(new Set<string>());
   const resolvedDecisionIdsRef = useRef(new Set<string>());
+  const activeAgentIdRef = useRef(agent.actor_id);
+  const mountedRef = useRef(true);
+  const drawerRef = useRef<HTMLElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+
+  // Capture the triggering opener BEFORE the initial focus effect moves focus
+  // into the drawer, and restore focus via microtask on close/unmount unless
+  // another control (such as a newly opened drawer) has already taken focus.
+  useEffect(() => {
+    mountedRef.current = true;
+    if (typeof document !== "undefined") {
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        !drawerRef.current?.contains(active)
+      ) {
+        openerRef.current = active;
+      }
+    }
+    const drawerEl = drawerRef.current;
+    return () => {
+      mountedRef.current = false;
+      const opener = openerRef.current;
+      if (!opener) return;
+      const activeAtUnmount =
+        typeof document !== "undefined" ? document.activeElement : null;
+      const focusWasInClosingDrawer =
+        activeAtUnmount === null ||
+        activeAtUnmount === document.body ||
+        activeAtUnmount === document.documentElement ||
+        Boolean(drawerEl && drawerEl.contains(activeAtUnmount));
+      if (!focusWasInClosingDrawer) return;
+      queueMicrotask(() => {
+        const currentActive =
+          typeof document !== "undefined" ? document.activeElement : null;
+        const safeToRestore =
+          currentActive === null ||
+          currentActive === document.body ||
+          currentActive === document.documentElement ||
+          Boolean(drawerEl && drawerEl.contains(currentActive));
+        if (
+          safeToRestore &&
+          opener.isConnected &&
+          typeof opener.focus === "function"
+        ) {
+          opener.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, []);
+
+  useEffect(() => {
+    activeAgentIdRef.current = agent.actor_id;
+    const el = drawerRef.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [agent.actor_id]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -127,6 +226,41 @@ export function StudioApprovalDrawer({
         event.preventDefault();
         event.stopPropagation();
         onClose();
+        return;
+      }
+      if (
+        event.key === "Tab" &&
+        !event.defaultPrevented &&
+        isNarrowOverlayViewport()
+      ) {
+        const drawerEl = drawerRef.current;
+        if (!drawerEl) return;
+        const focusables = getDrawerFocusables(drawerEl);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          drawerEl.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        if (!active || !drawerEl.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus({ preventScroll: true });
+          return;
+        }
+        if (event.shiftKey) {
+          if (active === first || active === drawerEl) {
+            event.preventDefault();
+            last.focus({ preventScroll: true });
+          }
+        } else if (active === last) {
+          event.preventDefault();
+          first.focus({ preventScroll: true });
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown, true);
@@ -198,12 +332,26 @@ export function StudioApprovalDrawer({
     ? `/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(workItemId)}`
     : null;
 
+  const currentDecisionId = matchedDecision?.decision_id;
+  const submitting =
+    submittingState &&
+    submittingState.agentId === agent.actor_id &&
+    submittingState.decisionId === currentDecisionId
+      ? submittingState.decision
+      : null;
+  const submitError =
+    submitErrorState &&
+    submitErrorState.agentId === agent.actor_id &&
+    submitErrorState.decisionId === currentDecisionId
+      ? submitErrorState.message
+      : null;
+
   const submitDecision = async (decision: "approve" | "deny") => {
     if (
       !runtime ||
       !matchedDecision ||
       submitting ||
-      submittingRef.current ||
+      inflightDecisionIdsRef.current.has(matchedDecision.decision_id) ||
       resolvedDecisionIdsRef.current.has(matchedDecision.decision_id)
     ) {
       return;
@@ -211,9 +359,23 @@ export function StudioApprovalDrawer({
     if (decision === "approve" && !allowDrawerApprove) return;
     if (decision === "deny" && !allowDrawerDeny) return;
 
-    submittingRef.current = true;
-    setSubmitting(decision);
-    setSubmitError(null);
+    const targetActorId = agent.actor_id;
+    const targetAgentName = agent.display_name;
+    const targetDecisionId = matchedDecision.decision_id;
+
+    inflightDecisionIdsRef.current.add(targetDecisionId);
+    setSubmittingState({
+      agentId: targetActorId,
+      decision,
+      decisionId: targetDecisionId,
+    });
+    setSubmitErrorState((prev) =>
+      prev &&
+      prev.agentId === targetActorId &&
+      prev.decisionId === targetDecisionId
+        ? null
+        : prev,
+    );
     try {
       await teamHubData(
         runtime.client.api.POST("/v0/decisions/{decisionId}", {
@@ -221,10 +383,10 @@ export function StudioApprovalDrawer({
             decision,
             expected_version: matchedDecision.card.version,
           },
-          params: { path: { decisionId: matchedDecision.decision_id } },
+          params: { path: { decisionId: targetDecisionId } },
         }),
       );
-      resolvedDecisionIdsRef.current.add(matchedDecision.decision_id);
+      resolvedDecisionIdsRef.current.add(targetDecisionId);
 
       // Update Live Studio snapshot immediately so the Agent returns to
       // working/idle in place without waiting for the next poll cycle.
@@ -241,7 +403,7 @@ export function StudioApprovalDrawer({
                       Boolean(entry) && typeof entry === "object",
                   )
                   .map((entry) =>
-                    entry.actor_id === agent.actor_id
+                    entry.actor_id === targetActorId
                       ? {
                           ...entry,
                           decision_id: undefined,
@@ -265,13 +427,29 @@ export function StudioApprovalDrawer({
         }),
       ]);
 
-      onDecisionResolved(agent.display_name);
-      onClose();
+      onDecisionResolved(targetAgentName);
+      if (mountedRef.current && activeAgentIdRef.current === targetActorId) {
+        onClose();
+      }
     } catch {
-      setSubmitError(t(m.drawerDecisionFailed));
+      if (mountedRef.current && activeAgentIdRef.current === targetActorId) {
+        setSubmitErrorState({
+          agentId: targetActorId,
+          decisionId: targetDecisionId,
+          message: t(m.drawerDecisionFailed),
+        });
+      }
     } finally {
-      submittingRef.current = false;
-      setSubmitting(null);
+      inflightDecisionIdsRef.current.delete(targetDecisionId);
+      if (mountedRef.current) {
+        setSubmittingState((prev) =>
+          prev &&
+          prev.agentId === targetActorId &&
+          prev.decisionId === targetDecisionId
+            ? null
+            : prev,
+        );
+      }
     }
   };
 
@@ -282,163 +460,224 @@ export function StudioApprovalDrawer({
       : t(m.drawerAgentTitle);
 
   return (
-    <aside
-      aria-label={title}
-      className="rounded-2xl border border-border bg-app-surface p-4 shadow-lg"
-      data-testid="live-studio-approval-drawer"
-      data-voice-closable="true"
+    <div
+      className="fixed inset-0 z-40 flex items-end justify-center p-3 sm:items-center sm:p-6 xl:static xl:inset-auto xl:z-auto xl:block xl:p-0"
+      data-testid="live-studio-approval-drawer-shell"
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="size-10 shrink-0">
-            <AgentAvatarPortrait animate={false} avatarKey={avatarKey} />
+      <div
+        aria-hidden="true"
+        className="fixed inset-0 bg-(--app-overlay) backdrop-blur-[2px] xl:hidden"
+        data-testid="live-studio-approval-drawer-backdrop"
+        onClick={onClose}
+      />
+      <aside
+        aria-label={title}
+        className="relative z-10 max-h-[85vh] w-full max-w-md overflow-y-auto rounded-2xl border border-border bg-app-surface p-4 shadow-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-ring xl:static xl:z-auto xl:max-h-none xl:max-w-none xl:overflow-visible"
+        data-testid="live-studio-approval-drawer"
+        data-voice-closable="true"
+        ref={drawerRef}
+        tabIndex={-1}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="size-10 shrink-0">
+              <AgentAvatarPortrait animate={false} avatarKey={avatarKey} />
+            </div>
+            <div className="min-w-0">
+              <h2 className="truncate text-sm font-semibold text-app-ink">
+                {agent.display_name}
+              </h2>
+              <p className="truncate text-xs text-app-muted">
+                {agent.role || title}
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold text-app-ink">
-              {agent.display_name}
-            </h2>
-            <p className="truncate text-xs text-app-muted">
-              {agent.role || title}
-            </p>
-          </div>
+          <button
+            aria-label={t(m.drawerClose)}
+            className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-app-surface-soft text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-close
+            onClick={onClose}
+            type="button"
+          >
+            <Icon icon={Cancel01Icon} size={14} />
+          </button>
         </div>
-        <button
-          aria-label={t(m.drawerClose)}
-          className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-app-surface-soft text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          data-voice-close
-          onClick={onClose}
-          type="button"
-        >
-          <Icon icon={Cancel01Icon} size={14} />
-        </button>
-      </div>
 
-      <div className="mt-4 space-y-3">
-        {isNeedsYou ? (
-          inbox.isLoading ? (
-            <p className="text-xs text-app-muted">
-              {t(m.drawerLoadingDecision)}
-            </p>
-          ) : matchedDecision ? (
-            <>
-              <div className="flex flex-wrap items-center gap-2">
-                <StatusPill tone={showHighRiskGuard ? "danger" : "warning"}>
-                  {showHighRiskGuard
-                    ? t(m.drawerRiskHigh)
-                    : t(m.drawerRiskStandard)}
-                </StatusPill>
-                <span className="text-xs text-app-muted">
-                  {t(m.drawerDecisionRoomLabel, {
-                    room: matchedDecision.room_name,
-                  })}
-                </span>
-              </div>
-
-              <div className="rounded-xl border border-border bg-app-surface-soft p-3">
-                <p className="text-sm font-medium text-app-ink">
-                  {drawerCardTitle}
-                </p>
-                {showDistinctSummary ? (
-                  <p className="mt-1 text-xs leading-5 text-app-body">
-                    {drawerCardSummary}
-                  </p>
-                ) : null}
-                {patchDiff ? (
-                  <p className="mt-2 font-mono text-xs text-app-muted tabular-nums">
-                    {t(m.drawerDiffLines, {
-                      added: patchDiff.added,
-                      removed: patchDiff.removed,
+        <div className="mt-4 space-y-3">
+          {isNeedsYou ? (
+            inbox.isLoading ? (
+              <p className="text-xs text-app-muted">
+                {t(m.drawerLoadingDecision)}
+              </p>
+            ) : matchedDecision ? (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusPill tone={showHighRiskGuard ? "danger" : "warning"}>
+                    {showHighRiskGuard
+                      ? t(m.drawerRiskHigh)
+                      : t(m.drawerRiskStandard)}
+                  </StatusPill>
+                  <span className="text-xs text-app-muted">
+                    {t(m.drawerDecisionRoomLabel, {
+                      room: matchedDecision.room_name,
                     })}
+                  </span>
+                </div>
+
+                <div className="rounded-xl border border-border bg-app-surface-soft p-3">
+                  <p className="text-sm font-medium text-app-ink">
+                    {drawerCardTitle}
+                  </p>
+                  {showDistinctSummary ? (
+                    <p className="mt-1 text-xs leading-5 text-app-body">
+                      {drawerCardSummary}
+                    </p>
+                  ) : null}
+                  {patchDiff ? (
+                    <p className="mt-2 font-mono text-xs text-app-muted tabular-nums">
+                      {t(m.drawerDiffLines, {
+                        added: patchDiff.added,
+                        removed: patchDiff.removed,
+                      })}
+                    </p>
+                  ) : null}
+                </div>
+
+                {showHighRiskGuard ? (
+                  <div
+                    className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs leading-5 text-(--app-status-danger-text)"
+                    data-testid="high-risk-review-guard"
+                  >
+                    {t(m.drawerHighRiskNotice)}
+                  </div>
+                ) : null}
+
+                {submitError ? (
+                  <p
+                    className="text-xs text-(--app-status-danger-text)"
+                    role="alert"
+                  >
+                    {submitError}
                   </p>
                 ) : null}
-              </div>
 
-              {showHighRiskGuard ? (
-                <div
-                  className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs leading-5 text-(--app-status-danger-text)"
-                  data-testid="high-risk-review-guard"
-                >
-                  {t(m.drawerHighRiskNotice)}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {allowDrawerApprove ? (
+                    <Button
+                      data-voice-risk="confirm"
+                      disabled={submitting !== null}
+                      loading={submitting === "approve"}
+                      onClick={() => void submitDecision("approve")}
+                      size="compact"
+                      tone="primary"
+                    >
+                      <Icon icon={Tick02Icon} size={14} />
+                      <span>
+                        {submitting === "approve"
+                          ? t(m.drawerApproving)
+                          : t(m.drawerApprove)}
+                      </span>
+                    </Button>
+                  ) : null}
+
+                  {allowDrawerDeny ? (
+                    <Button
+                      data-voice-risk={
+                        isCliActionConfirmationCard(matchedDecision.card)
+                          ? "never"
+                          : "confirm"
+                      }
+                      disabled={submitting !== null}
+                      loading={submitting === "deny"}
+                      onClick={() => void submitDecision("deny")}
+                      size="compact"
+                      tone="danger"
+                    >
+                      <Icon icon={Cancel01Icon} size={14} />
+                      <span>
+                        {submitting === "deny"
+                          ? t(m.drawerDeclining)
+                          : t(m.drawerDecline)}
+                      </span>
+                    </Button>
+                  ) : null}
+
+                  {roomHref ? (
+                    <Link
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
+                      to={roomHref}
+                    >
+                      <span>
+                        {showHighRiskGuard
+                          ? t(m.drawerOpenRoomDiff)
+                          : t(m.drawerOpenRoom)}
+                      </span>
+                      <Icon icon={ArrowRight01Icon} size={12} />
+                    </Link>
+                  ) : null}
                 </div>
-              ) : null}
-
-              {submitError ? (
-                <p
-                  className="text-xs text-(--app-status-danger-text)"
-                  role="alert"
-                >
-                  {submitError}
+              </>
+            ) : matchedWorkItem ? (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-border bg-app-surface-soft p-3">
+                  <p className="text-sm font-medium text-app-ink">
+                    {matchedWorkItem.work_item.title}
+                  </p>
+                  {matchedWorkItem.work_item.wait_reason ? (
+                    <p className="mt-1 text-xs leading-5 text-app-body">
+                      {matchedWorkItem.work_item.wait_reason}
+                    </p>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {roomHref ? (
+                    <Link
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
+                      to={roomHref}
+                    >
+                      <span>{t(m.drawerOpenRoom)}</span>
+                      <Icon icon={ArrowRight01Icon} size={12} />
+                    </Link>
+                  ) : null}
+                  {workItemHref ? (
+                    <Link
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
+                      to={workItemHref}
+                    >
+                      <span>{t(m.drawerOpenWorkItem)}</span>
+                      <Icon icon={ArrowRight01Icon} size={12} />
+                    </Link>
+                  ) : null}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <p className="text-xs leading-5 text-app-muted">
+                  {t(m.drawerNoMatchingDecision)}
                 </p>
-              ) : null}
-
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {allowDrawerApprove ? (
-                  <Button
-                    data-voice-risk="confirm"
-                    disabled={submitting !== null}
-                    loading={submitting === "approve"}
-                    onClick={() => void submitDecision("approve")}
-                    size="compact"
-                    tone="primary"
-                  >
-                    <Icon icon={Tick02Icon} size={14} />
-                    <span>
-                      {submitting === "approve"
-                        ? t(m.drawerApproving)
-                        : t(m.drawerApprove)}
-                    </span>
-                  </Button>
-                ) : null}
-
-                {allowDrawerDeny ? (
-                  <Button
-                    data-voice-risk={
-                      isCliActionConfirmationCard(matchedDecision.card)
-                        ? "never"
-                        : "confirm"
-                    }
-                    disabled={submitting !== null}
-                    loading={submitting === "deny"}
-                    onClick={() => void submitDecision("deny")}
-                    size="compact"
-                    tone="danger"
-                  >
-                    <Icon icon={Cancel01Icon} size={14} />
-                    <span>
-                      {submitting === "deny"
-                        ? t(m.drawerDeclining)
-                        : t(m.drawerDecline)}
-                    </span>
-                  </Button>
-                ) : null}
-
                 {roomHref ? (
                   <Link
                     className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
                     to={roomHref}
                   >
-                    <span>
-                      {showHighRiskGuard
-                        ? t(m.drawerOpenRoomDiff)
-                        : t(m.drawerOpenRoom)}
-                    </span>
+                    <span>{t(m.drawerOpenRoom)}</span>
                     <Icon icon={ArrowRight01Icon} size={12} />
                   </Link>
                 ) : null}
               </div>
-            </>
-          ) : matchedWorkItem ? (
+            )
+          ) : (
             <div className="space-y-3">
-              <div className="rounded-xl border border-border bg-app-surface-soft p-3">
-                <p className="text-sm font-medium text-app-ink">
-                  {matchedWorkItem.work_item.title}
+              {agent.activity_label ? (
+                <p className="rounded-xl border border-border bg-app-surface-soft p-3 text-xs leading-5 text-app-body">
+                  {agent.activity_label}
                 </p>
-                {matchedWorkItem.work_item.wait_reason ? (
-                  <p className="mt-1 text-xs leading-5 text-app-body">
-                    {matchedWorkItem.work_item.wait_reason}
-                  </p>
-                ) : null}
-              </div>
+              ) : null}
+              {isError && agent.error_streak > 0 ? (
+                <p className="text-xs leading-5 text-(--app-status-danger-text)">
+                  {t(m.drawerErrorStreakDetail, { count: agent.error_streak })}
+                </p>
+              ) : null}
               <div className="flex flex-wrap items-center gap-2">
                 {roomHref ? (
                   <Link
@@ -460,57 +699,9 @@ export function StudioApprovalDrawer({
                 ) : null}
               </div>
             </div>
-          ) : (
-            <div className="space-y-3">
-              <p className="text-xs leading-5 text-app-muted">
-                {t(m.drawerNoMatchingDecision)}
-              </p>
-              {roomHref ? (
-                <Link
-                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
-                  to={roomHref}
-                >
-                  <span>{t(m.drawerOpenRoom)}</span>
-                  <Icon icon={ArrowRight01Icon} size={12} />
-                </Link>
-              ) : null}
-            </div>
-          )
-        ) : (
-          <div className="space-y-3">
-            {agent.activity_label ? (
-              <p className="rounded-xl border border-border bg-app-surface-soft p-3 text-xs leading-5 text-app-body">
-                {agent.activity_label}
-              </p>
-            ) : null}
-            {isError && agent.error_streak > 0 ? (
-              <p className="text-xs leading-5 text-(--app-status-danger-text)">
-                {t(m.drawerErrorStreakDetail, { count: agent.error_streak })}
-              </p>
-            ) : null}
-            <div className="flex flex-wrap items-center gap-2">
-              {roomHref ? (
-                <Link
-                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
-                  to={roomHref}
-                >
-                  <span>{t(m.drawerOpenRoom)}</span>
-                  <Icon icon={ArrowRight01Icon} size={12} />
-                </Link>
-              ) : null}
-              {workItemHref ? (
-                <Link
-                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
-                  to={workItemHref}
-                >
-                  <span>{t(m.drawerOpenWorkItem)}</span>
-                  <Icon icon={ArrowRight01Icon} size={12} />
-                </Link>
-              ) : null}
-            </div>
-          </div>
-        )}
-      </div>
-    </aside>
+          )}
+        </div>
+      </aside>
+    </div>
   );
 }
