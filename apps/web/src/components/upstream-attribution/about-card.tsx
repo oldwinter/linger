@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { DesktopAboutLinkTarget } from "@/features/auth/desktop-update";
+import { aboutActionMessages } from "@/features/settings/about-settings.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -103,6 +104,9 @@ export function UpstreamAttributionAboutCard({
               <p className="text-xs text-muted-foreground">{t(item.hint)}</p>
             </div>
             <Button
+              aria-label={t(aboutActionMessages.openAttribution, {
+                target: t(item.title),
+              })}
               onClick={() => void onOpenLink(item.target, item.url)}
               size="compact"
               tone="secondary"

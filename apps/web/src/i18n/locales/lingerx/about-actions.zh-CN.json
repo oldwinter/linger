@@ -1,0 +1,9 @@
+{
+  "aboutActions": {
+    "copiedPath": "已复制{folder}路径",
+    "copyPath": "复制{folder}路径",
+    "open": "打开{target}",
+    "openAttribution": "打开{target}",
+    "openProjectRepo": "打开 LingerX {target}"
+  }
+}

@@ -38,7 +38,10 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { AboutDirectoriesSection } from "./about-data-migration-row";
-import { aboutSettingsMessages as m } from "./about-settings.messages";
+import {
+  aboutActionMessages,
+  aboutSettingsMessages as m,
+} from "./about-settings.messages";
 import { DesktopUpdatesSettings } from "./desktop-updates-settings";
 import { SaveDiagnosticsButton } from "./save-diagnostics-button";
 import { SettingsPageHeading } from "./settings-page-heading";
@@ -1818,6 +1821,9 @@ export function AboutSettingsPage() {
               </p>
             </div>
             <Button
+              aria-label={t(aboutActionMessages.openProjectRepo, {
+                target: t(m.linkGitHub),
+              })}
               onClick={() => void handleOpenLink("repo", GITHUB_REPO_URL)}
               size="compact"
               tone="secondary"
@@ -1836,6 +1842,9 @@ export function AboutSettingsPage() {
               </p>
             </div>
             <Button
+              aria-label={t(aboutActionMessages.open, {
+                target: t(m.linkReleases),
+              })}
               onClick={() =>
                 void handleOpenLink("releases", GITHUB_RELEASES_URL)
               }
