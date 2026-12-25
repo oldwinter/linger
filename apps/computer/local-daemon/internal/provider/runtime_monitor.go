@@ -1173,6 +1173,12 @@ func filterDueDiscoveryRuntimes(
 		}
 		diag := findRuntimeDiagnostic(current, kind)
 		if readyRefreshInterval > 0 && !urgent[kind] && isHealthyReadyRuntime(diag, transientFailures, backoff) {
+			// A replacement wrapper cannot use the verified login. Revalidate it
+			// on this idle full tick without resetting backoff or probing peers.
+			if diag.AntigravityFileLogin.Script != nil && runtimeExecutableChanged(*diag) {
+				due = append(due, kind)
+				continue
+			}
 			verifiedAt, hasVerified := lastReadyVerifiedAt[kind]
 			if hasVerified && now.Sub(verifiedAt) < readyRefreshInterval {
 				anySkipped = true
