@@ -135,6 +135,19 @@ func TestExtensionInstalledInProfileDetectsUnpackedPreferences(t *testing.T) {
 	}
 }
 
+func TestBrowserPairingBuiltInBrowserHasNoExtensionGroup(t *testing.T) {
+	t.Parallel()
+	m := newPairingTestManager(t, t.TempDir(), t.TempDir(), "comp", "Studio")
+	status, err := m.BrowserConnection(t.Context(), "tenant", "owner", "skip", "", "")
+	if err != nil || status.State != browserIsolated || status.Mode != "isolated" || status.Extension != "" {
+		t.Fatalf("unexpected built-in browser status: %+v err=%v", status, err)
+	}
+	raw, err := json.Marshal(status)
+	if err != nil || bytes.Contains(raw, []byte("tab_group")) || bytes.Contains(raw, []byte("LingerX Assistant")) {
+		t.Fatalf("built-in browser advertised extension grouping: %s err=%v", raw, err)
+	}
+}
+
 func TestBrowserPairingTicketLifecycleAndSingleUse(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()
@@ -220,8 +233,8 @@ func TestBrowserPairingTicketLifecycleAndSingleUse(t *testing.T) {
 	})
 	rec = httptest.NewRecorder()
 	bridge.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/browser/ticket/verify", bytes.NewReader(validVerify)))
-	if !strings.Contains(rec.Body.String(), `"ok":true`) || !strings.Contains(rec.Body.String(), `"grant-abc"`) || !strings.Contains(rec.Body.String(), `"tab_group_color":"purple"`) {
-		t.Fatalf("expected valid ticket verify with purple tab_group_color, got %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"ok":true`) || !strings.Contains(rec.Body.String(), `"grant-abc"`) || !strings.Contains(rec.Body.String(), `"tab_group_color":"purple"`) || !strings.Contains(rec.Body.String(), `"tab_group_title":"LingerX Assistant"`) {
+		t.Fatalf("expected valid ticket verify with purple LingerX Assistant group, got %s", rec.Body.String())
 	}
 
 	// Replay fails because the ticket was consumed; post-verify reject_ticket
