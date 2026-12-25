@@ -27,9 +27,11 @@ func TestRunRustXNGBlockedByAirgap(t *testing.T) {
 	svc := New(nil, nil, Endpoints{RustXNG: srv.URL, Client: srv.Client()}, nil)
 
 	prev := airgap.Enabled()
-	airgap.SetEnabled(false, "test_prime", false)
+	if _, err := airgap.SetEnabled(false, "test_prime", false); err != nil {
+		t.Fatalf("disable airgap: %v", err)
+	}
 	t.Cleanup(func() {
-		airgap.SetEnabled(prev, "test_cleanup", false)
+		_, _ = airgap.SetEnabled(prev, "test_cleanup", false)
 	})
 
 	req := Request{
@@ -47,7 +49,9 @@ func TestRunRustXNGBlockedByAirgap(t *testing.T) {
 	}
 
 	// Enabling Air-Gapped Mode must block both live and cached RustXNG queries.
-	airgap.SetEnabled(true, "test", false)
+	if _, err := airgap.SetEnabled(true, "test", false); err != nil {
+		t.Fatalf("enable airgap: %v", err)
+	}
 	out, passed, err := svc.RunRustXNG(context.Background(), req)
 	if !errors.Is(err, airgap.ErrBlocked) {
 		t.Fatalf("RunRustXNG under airgap err = %v, want airgap.ErrBlocked", err)
@@ -62,9 +66,11 @@ func TestRunRustXNGBlockedByAirgap(t *testing.T) {
 
 func TestRunRustXNGLogsWarningWhenAllEnginesUnresponsive(t *testing.T) {
 	prev := airgap.Enabled()
-	airgap.SetEnabled(false, "test_unresponsive", false)
+	if _, err := airgap.SetEnabled(false, "test_unresponsive", false); err != nil {
+		t.Fatalf("disable airgap: %v", err)
+	}
 	t.Cleanup(func() {
-		airgap.SetEnabled(prev, "test_cleanup", false)
+		_, _ = airgap.SetEnabled(prev, "test_cleanup", false)
 	})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
