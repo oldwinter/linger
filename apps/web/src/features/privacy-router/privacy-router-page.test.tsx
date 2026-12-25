@@ -5,9 +5,14 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import privacyPausedBadgeZhCN from "@/i18n/locales/lingerx/privacy-paused-badge-lingerx.zh-CN.json";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   createPrivacyRouterClient,
@@ -18,7 +23,10 @@ import {
 } from "./api";
 import { PrivacyRouterPage } from "./privacy-router-page";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
 
 function makeOverview(): PrivacyRouterOverview {
   return {
@@ -399,4 +407,274 @@ describe("PrivacyRouterPage", () => {
     resolveCompare(makeCompareResponse());
     await screen.findByText(/\{\{EMAIL_1\}\}/);
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "shows paused status in header badge and audit box when policy mode is off with zero masked entities (%s)",
+    async (lang) => {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      }
+      const base = makeOverview();
+      const overview: PrivacyRouterOverview = {
+        ...base,
+        policy: { ...base.policy, mode: "off" },
+        session_audit: {
+          ...base.session_audit,
+          total_masked: 0,
+          total_rehydrated: 0,
+          entity_counts: {},
+        },
+        pending_decisions: [],
+      };
+      const client: PrivacyRouterClient = {
+        getOverview: vi.fn().mockResolvedValue(overview),
+        updatePrivacyPolicy: vi.fn().mockResolvedValue(overview.policy),
+        updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+        purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+        submitDecision: vi.fn().mockResolvedValue(undefined),
+        setReferenceModel: vi.fn().mockResolvedValue(overview.savings),
+      };
+
+      renderPage(client);
+
+      const expectedPaused =
+        lang === "zh-CN"
+          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx.shieldPaused
+          : "Paused";
+      const expectedClean =
+        lang === "zh-CN" ? zhCN.privacyRouter.shieldClean : "Clean";
+      const expectedPolicyDescOff =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.policyDescOff
+          : "Protection paused. Content is sent as-is until you turn protection back on.";
+      const expectedNoEntities =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.shieldNoEntities
+          : "No sensitive entities masked in this session yet.";
+
+      const header = await waitFor(() => {
+        const el = document.querySelector(
+          '[data-privacy-router-page="true"] header',
+        );
+        expect(el).not.toBeNull();
+        expect(
+          within(el as HTMLElement).getByText(expectedPaused),
+        ).toBeVisible();
+        return el as HTMLElement;
+      });
+      const statusBadge = header.querySelector(".town-badge");
+      expect(statusBadge).toHaveClass("town-badge-danger");
+      expect(within(header).queryByText(expectedClean)).toBeNull();
+      expect(screen.getByText(expectedPolicyDescOff)).toBeVisible();
+      expect(screen.queryByText(expectedNoEntities)).toBeNull();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps paused status in header badge when policy mode is off even if prior entities were masked (%s)",
+    async (lang) => {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      }
+      const base = makeOverview();
+      const overview: PrivacyRouterOverview = {
+        ...base,
+        policy: { ...base.policy, mode: "off" },
+        session_audit: {
+          ...base.session_audit,
+          total_masked: 4,
+          total_rehydrated: 4,
+          entity_counts: { EMAIL: 2, INTERNAL_IP: 2 },
+        },
+        pending_decisions: [],
+      };
+      const client: PrivacyRouterClient = {
+        getOverview: vi.fn().mockResolvedValue(overview),
+        updatePrivacyPolicy: vi.fn().mockResolvedValue(overview.policy),
+        updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+        purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+        submitDecision: vi.fn().mockResolvedValue(undefined),
+        setReferenceModel: vi.fn().mockResolvedValue(overview.savings),
+      };
+
+      renderPage(client);
+
+      const expectedPaused =
+        lang === "zh-CN"
+          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx.shieldPaused
+          : "Paused";
+      const unexpectedMasked =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.shieldActiveCount.other.replace("{count}", "4")
+          : "4 masked";
+
+      const header = await waitFor(() => {
+        const el = document.querySelector(
+          '[data-privacy-router-page="true"] header',
+        );
+        expect(el).not.toBeNull();
+        expect(
+          within(el as HTMLElement).getByText(expectedPaused),
+        ).toBeVisible();
+        return el as HTMLElement;
+      });
+      expect(header.querySelector(".town-badge")).toHaveClass(
+        "town-badge-danger",
+      );
+      expect(within(header).queryByText(unexpectedMasked)).toBeNull();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "prioritizes pending decision count over paused status in header badge when policy mode is off (%s)",
+    async (lang) => {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      }
+      const base = makeOverview();
+      const overview: PrivacyRouterOverview = {
+        ...base,
+        policy: { ...base.policy, mode: "off" },
+        pending_decisions: [
+          {
+            decision_id: "dec-off-1",
+            session_id: "sess-live",
+            endpoint: "https://api.anthropic.com/v1/messages",
+            reason: "Detected private key material",
+            entity_counts: { PRIVATE_KEY: 1 },
+            choices: ["pseudonymize_and_send", "fallback_local", "abort"],
+            created_at: "2026-12-02T16:31:00Z",
+          },
+        ],
+      };
+      const client: PrivacyRouterClient = {
+        getOverview: vi.fn().mockResolvedValue(overview),
+        updatePrivacyPolicy: vi.fn().mockResolvedValue(overview.policy),
+        updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+        purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+        submitDecision: vi.fn().mockResolvedValue(undefined),
+        setReferenceModel: vi.fn().mockResolvedValue(overview.savings),
+      };
+
+      renderPage(client);
+
+      const expectedPending =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.shieldPendingCount.other.replace("{count}", "1")
+          : "1 pending";
+      const expectedPaused =
+        lang === "zh-CN"
+          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx.shieldPaused
+          : "Paused";
+
+      const header = await waitFor(() => {
+        const el = document.querySelector(
+          '[data-privacy-router-page="true"] header',
+        );
+        expect(el).not.toBeNull();
+        expect(
+          within(el as HTMLElement).getByText(expectedPending),
+        ).toBeVisible();
+        return el as HTMLElement;
+      });
+      expect(header.querySelector(".town-badge")).toHaveClass(
+        "town-badge-danger",
+      );
+      expect(within(header).queryByText(expectedPaused)).toBeNull();
+    },
+  );
+
+  it.each([
+    {
+      expectedToneClass: "town-badge-success",
+      lang: "en" as const,
+      mode: "standard" as const,
+      totalMasked: 0,
+    },
+    {
+      expectedToneClass: "town-badge-success",
+      lang: "zh-CN" as const,
+      mode: "standard" as const,
+      totalMasked: 0,
+    },
+    {
+      expectedToneClass: "town-badge-success",
+      lang: "en" as const,
+      mode: "strict" as const,
+      totalMasked: 4,
+    },
+    {
+      expectedToneClass: "town-badge-success",
+      lang: "zh-CN" as const,
+      mode: "strict" as const,
+      totalMasked: 4,
+    },
+    {
+      expectedToneClass: "town-badge-warning",
+      lang: "en" as const,
+      mode: "permissive" as const,
+      totalMasked: 0,
+    },
+    {
+      expectedToneClass: "town-badge-warning",
+      lang: "zh-CN" as const,
+      mode: "permissive" as const,
+      totalMasked: 0,
+    },
+  ])(
+    "preserves active protection badge states when policy mode is $mode with $totalMasked masked ($lang)",
+    async ({ expectedToneClass, lang, mode, totalMasked }) => {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      }
+      const base = makeOverview();
+      const overview: PrivacyRouterOverview = {
+        ...base,
+        policy: { ...base.policy, mode },
+        session_audit: {
+          ...base.session_audit,
+          total_masked: totalMasked,
+          total_rehydrated: totalMasked,
+          entity_counts: totalMasked > 0 ? { EMAIL: totalMasked } : {},
+        },
+        pending_decisions: [],
+      };
+      const client: PrivacyRouterClient = {
+        getOverview: vi.fn().mockResolvedValue(overview),
+        updatePrivacyPolicy: vi.fn().mockResolvedValue(overview.policy),
+        updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+        purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+        submitDecision: vi.fn().mockResolvedValue(undefined),
+        setReferenceModel: vi.fn().mockResolvedValue(overview.savings),
+      };
+
+      renderPage(client);
+
+      const expectedStatus =
+        totalMasked > 0
+          ? lang === "zh-CN"
+            ? zhCN.privacyRouter.shieldActiveCount.other.replace(
+                "{count}",
+                String(totalMasked),
+              )
+            : `${String(totalMasked)} masked`
+          : lang === "zh-CN"
+            ? zhCN.privacyRouter.shieldClean
+            : "Clean";
+
+      const header = await waitFor(() => {
+        const el = document.querySelector(
+          '[data-privacy-router-page="true"] header',
+        );
+        expect(el).not.toBeNull();
+        expect(
+          within(el as HTMLElement).getByText(expectedStatus),
+        ).toBeVisible();
+        return el as HTMLElement;
+      });
+      expect(header.querySelector(".town-badge")).toHaveClass(
+        expectedToneClass,
+      );
+    },
+  );
 });
