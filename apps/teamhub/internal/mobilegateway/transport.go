@@ -515,15 +515,6 @@ type namedInterfaceAddr struct {
 	addr      net.Addr
 }
 
-// lanURLs lists ws:// origins on every direct IPv4 address of this machine:
-// RFC 1918 LAN addresses on physical interfaces first, then RFC 6598
-// shared/overlay addresses (100.64.0.0/10, such as Tailscale).
-func lanURLs(port int) []string {
-	buckets := ClassifyInterfaceEntries(collectOSInterfaceEntries())
-	hosts := append(append([]string{}, buckets.LAN...), buckets.Tailscale...)
-	return buildDirectWebSocketURLs(hosts, port)
-}
-
 func directURLsFromAddrs(addrs []net.Addr, port int) []string {
 	named := make([]namedInterfaceAddr, 0, len(addrs))
 	for _, addr := range addrs {

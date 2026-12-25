@@ -167,7 +167,7 @@ export function VirtualLanManualHostsField({
           <input
             aria-describedby={validationError ? `${hintId} ${errorId}` : hintId}
             aria-invalid={Boolean(validationError)}
-            className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+            className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
             data-testid={`${testIdPrefix}-input`}
             disabled={disabled || saveMutation.isPending}
             id={inputId}

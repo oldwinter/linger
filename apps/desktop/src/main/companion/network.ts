@@ -118,7 +118,7 @@ export function isBenchmarkOrProxyTunIpv4(ip: string): boolean {
 }
 
 const EXCLUDED_VIRTUAL_ADAPTER_RE =
-  /vmware|vmnet|vmenet|virtualbox|vboxnet|vethernet|hyper-v|wsl|docker|^br-|^veth|virbr|^lxc|^lxd|podman|cni|flannel|mihomo|clash|bridge\d|parallels|vnic|npcap|^awdl|^llw|^anpi|^tailscale/iu;
+  /vmware|vmnet|vmenet|virtualbox|vboxnet|vethernet|hyper-v|wsl|docker|^br-|^veth|virbr|^lxc|^lxd|podman|cni|flannel|mihomo|clash|^bridge|parallels|vnic|npcap|^awdl|^llw|^anpi|^tailscale/iu;
 const MESH_VIRTUAL_LAN_ADAPTER_RE =
   /easytier|^et_|zerotier|^zt|^feth\d|netbird|^wt\d|nebula/iu;
 const TUNNEL_VIRTUAL_LAN_ADAPTER_RE = /wireguard|^wg\d|^tun|^tap|^utun/iu;

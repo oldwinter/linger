@@ -30,10 +30,14 @@ var (
 type DirectAddrBucket string
 
 const (
-	BucketExcluded  DirectAddrBucket = "excluded"
-	BucketLAN       DirectAddrBucket = "lan"
+	// BucketExcluded contains addresses that must not be advertised.
+	BucketExcluded DirectAddrBucket = "excluded"
+	// BucketLAN contains addresses on physical local-area network interfaces.
+	BucketLAN DirectAddrBucket = "lan"
+	// BucketTailscale contains addresses from the Tailscale shared overlay.
 	BucketTailscale DirectAddrBucket = "tailscale"
-	BucketVPN       DirectAddrBucket = "vpn"
+	// BucketVPN contains addresses from accepted virtual-LAN adapters.
+	BucketVPN DirectAddrBucket = "vpn"
 )
 
 // InterfaceAddrEntry describes one IPv4 address bound to a named OS interface.
@@ -54,7 +58,7 @@ type DirectAddressBuckets struct {
 }
 
 var (
-	excludedVirtualAdapterRe = regexp.MustCompile(`(?i)(?:vmware|vmnet|vmenet|virtualbox|vboxnet|vethernet|hyper-v|wsl|docker|^br-|^veth|virbr|^lxc|^lxd|podman|cni|flannel|mihomo|clash|bridge\d|parallels|vnic|npcap|^awdl|^llw|^anpi|^tailscale)`)
+	excludedVirtualAdapterRe = regexp.MustCompile(`(?i)(?:vmware|vmnet|vmenet|virtualbox|vboxnet|vethernet|hyper-v|wsl|docker|^br-|^veth|virbr|^lxc|^lxd|podman|cni|flannel|mihomo|clash|^bridge|parallels|vnic|npcap|^awdl|^llw|^anpi|^tailscale)`)
 	meshVirtualLanAdapterRe  = regexp.MustCompile(`(?i)(?:easytier|^et_|zerotier|^zt|^feth\d|netbird|^wt\d|nebula)`)
 	tunnelVirtualLanAdapter  = regexp.MustCompile(`(?i)(?:wireguard|^wg\d|^tun|^tap|^utun)`)
 	manualVirtualNetHostRe   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$`)
@@ -80,12 +84,6 @@ func IsMeshVirtualLanAdapter(name string) bool {
 func IsTunnelVirtualLanAdapter(name string) bool {
 	trimmed := strings.TrimSpace(name)
 	return trimmed != "" && tunnelVirtualLanAdapter.MatchString(trimmed)
-}
-
-func isVirtualOrNonLanInterface(name string) bool {
-	return IsExcludedVirtualAdapter(name) ||
-		IsMeshVirtualLanAdapter(name) ||
-		IsTunnelVirtualLanAdapter(name)
 }
 
 func isCGNATIPv4(ip net.IP) bool {

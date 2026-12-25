@@ -146,7 +146,6 @@ func TestUpdateMobileRelaysManualVirtualNetHostsSecurityAndValidation(t *testing
 
 	// 6. Desktop loopback internal bearer token authorizes PATCH /v0/mobile/relays.
 	t.Run("desktop_loopback_bearer_token_authorizes_manual_virtual_net_sync", func(t *testing.T) {
-		gin.SetMode(gin.TestMode)
 		secret := make([]byte, 32)
 		_, _ = rand.Read(secret)
 		gwKey, err := mobilegateway.NewStaticKey(secret)
