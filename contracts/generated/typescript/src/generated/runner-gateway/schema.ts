@@ -438,6 +438,7 @@ export const runnerGatewayEnvelopeSchema = {
         "compaction_token_details",
         "dsh_runtime",
         "model_response_telemetry",
+        "cli_tools",
         "dsh_extensions",
         "model_response_truncation",
         "system_telemetry_pinned_source",
@@ -3932,6 +3933,10 @@ export const runnerGatewayEnvelopeSchema = {
         "hardware_accel_set",
         "dsh_settings_get",
         "dsh_settings_set",
+        "cli_tools_status",
+        "cli_tools_start_job",
+        "cli_tools_get_job",
+        "cli_tools_cancel_job",
         "dsh_extensions_list",
         "dsh_extensions_set_enabled",
         "dsh_extensions_install",
@@ -9234,6 +9239,11 @@ export const runnerGatewayEnvelopeSchema = {
             "Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.",
           $ref: "#/$defs/HostMemoryPressurePolicy",
         },
+        cli_tools_supported: {
+          description:
+            "Curated CLI tools control is available after runner.welcome advertises cli_tools.",
+          type: "boolean",
+        },
         dsh_extensions_supported: {
           description:
             "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
@@ -9291,6 +9301,11 @@ export const runnerGatewayEnvelopeSchema = {
           items: {
             $ref: "#/$defs/AgentRunnerSnapshot",
           },
+        },
+        cli_tools_supported: {
+          description:
+            "Curated CLI tools control is available after runner.welcome advertises cli_tools.",
+          type: "boolean",
         },
         dsh_extensions_supported: {
           description:

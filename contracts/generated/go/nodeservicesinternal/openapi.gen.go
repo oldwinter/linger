@@ -1093,6 +1093,10 @@ const (
 	AutoreviewStatus            LocalAiControlRequestAction = "autoreview_status"
 	AutoreviewUpdateConfig      LocalAiControlRequestAction = "autoreview_update_config"
 	AutoreviewUpsertRule        LocalAiControlRequestAction = "autoreview_upsert_rule"
+	CliToolsCancelJob           LocalAiControlRequestAction = "cli_tools_cancel_job"
+	CliToolsGetJob              LocalAiControlRequestAction = "cli_tools_get_job"
+	CliToolsStartJob            LocalAiControlRequestAction = "cli_tools_start_job"
+	CliToolsStatus              LocalAiControlRequestAction = "cli_tools_status"
 	DshExtensionsInstall        LocalAiControlRequestAction = "dsh_extensions_install"
 	DshExtensionsList           LocalAiControlRequestAction = "dsh_extensions_list"
 	DshExtensionsProbe          LocalAiControlRequestAction = "dsh_extensions_probe"
@@ -1167,6 +1171,14 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case AutoreviewUpdateConfig:
 		return true
 	case AutoreviewUpsertRule:
+		return true
+	case CliToolsCancelJob:
+		return true
+	case CliToolsGetJob:
+		return true
+	case CliToolsStartJob:
+		return true
+	case CliToolsStatus:
 		return true
 	case DshExtensionsInstall:
 		return true

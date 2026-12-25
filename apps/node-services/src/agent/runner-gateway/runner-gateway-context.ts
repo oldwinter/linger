@@ -370,6 +370,7 @@ export interface ConnectedRunner {
   windowsGitBash: boolean;
   /** Whether this Computer positively advertised dsh_extensions support post-welcome. */
   dshExtensionsSupported: boolean;
+  cliToolsSupported: boolean;
   /** Whether the Computer explicitly advertised `byok_display_name` post-welcome. */
   byokDisplayNameSupported: boolean;
   /**

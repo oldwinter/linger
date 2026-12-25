@@ -248,3 +248,58 @@ describe("Runner Gateway DeepSeek Harness extensions forward compatibility", () 
     });
   });
 });
+
+describe("Runner Gateway CLI tool negotiation", () => {
+  it.each([
+    "cli_tools_status",
+    "cli_tools_start_job",
+    "cli_tools_get_job",
+    "cli_tools_cancel_job",
+  ] as const)("requires an explicit advertisement for %s", async (action) => {
+    const { gateway, connection, sent } = await connectComputer("0.86.0");
+    expect(
+      sent.find((env) => env.type === "runner.welcome")?.service_features,
+    ).toContain("cli_tools");
+    const invoke = () => gateway.localAiControl({ ...target, action });
+    await expect(invoke()).rejects.toMatchObject({
+      code: "CLI_TOOLS_UNSUPPORTED_DAEMON",
+    });
+    expect(sent.some((env) => env.type === "execute")).toBe(false);
+    const advertise = (supported: boolean) =>
+      connection.receive(
+        parseDaemonToAgentEnvelope({
+          type: "runner.runtime_diagnostics",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: supported ? 1 : 2,
+          runtime_diagnostics: runtimeDiagnostics(),
+          cli_tools_supported: supported,
+        }),
+      );
+    await advertise(true);
+    const pending = invoke();
+    await vi.waitFor(() =>
+      expect(sent.some((env) => env.type === "execute")).toBe(true),
+    );
+    const cmd = sent.find(
+      (env) => env.type === "execute" && env.kind === "local_ai_control",
+    );
+    if (cmd?.type !== "execute" || cmd.kind !== "local_ai_control")
+      throw new Error("missing command");
+    expect(cmd.action).toBe(action);
+    await connection.receive(
+      parseDaemonToAgentEnvelope({
+        ...cmd,
+        type: "executed",
+        outcome: "succeeded",
+        result: { ok: true },
+      }),
+    );
+    await expect(pending).resolves.toEqual({ action, result: { ok: true } });
+    await advertise(false);
+    await expect(invoke()).rejects.toMatchObject({
+      code: "CLI_TOOLS_UNSUPPORTED_DAEMON",
+    });
+  });
+});

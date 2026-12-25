@@ -64,6 +64,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "compaction_token_details",
     "dsh_runtime",
     "model_response_telemetry",
+    "cli_tools",
     "dsh_extensions",
     "model_response_truncation",
     "system_telemetry_pinned_source",

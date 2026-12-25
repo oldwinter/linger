@@ -209,8 +209,11 @@ func TestTerminalEnvironmentAppendsCommonRuntimeDirectories(t *testing.T) {
 	// Without a terminal PATH the user's own directories precede the inherited
 	// /usr/local/bin, which can hold an older global install.
 	want := strings.Join([]string{filepath.Join(root, ".local/bin"), filepath.Join(root, ".npm-global/bin"),
-		filepath.Join(root, ".volta/bin"), filepath.Join(root, ".bun/bin"), filepath.Join(root, ".claude/local"),
+		filepath.Join(root, ".volta/bin"), filepath.Join(root, ".bun/bin"), filepath.Join(root, "go/bin"), filepath.Join(root, ".cargo/bin"), filepath.Join(root, ".local/share/mise/shims"), filepath.Join(root, ".asdf/shims"), filepath.Join(root, ".claude/local"),
 		"/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"}, ":")
+	if runtime.GOOS == "linux" {
+		want += ":/home/linuxbrew/.linuxbrew/bin"
+	}
 	if environment["PATH"] != want {
 		t.Fatalf("PATH=%q, want %q", environment["PATH"], want)
 	}

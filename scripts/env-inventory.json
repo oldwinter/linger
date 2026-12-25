@@ -387,6 +387,11 @@
         "TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY"
       ]
     },
+    "host-cli-tools": {
+      "owner": "out-of-env",
+      "description": "The Local Computer Daemon checks whether Linear CLI authentication is configured on the host. It does not forward the key to probes or package managers.",
+      "names": ["LINEAR_API_KEY"]
+    },
     "local-cli": {
       "owner": "out-of-env",
       "description": "Optional per-invocation overrides for the local linger / lingerx CLI (apps/computer/local-daemon/internal/lingercli) to target a specific local instance, TeamHub URL, tenant, local identity key, or pre-authenticated session cookie; not part of .env.",
