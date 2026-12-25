@@ -729,22 +729,22 @@ func formatAntigravityOfferedList(items []string) string {
 	return strings.Join(unique, ", ")
 }
 
-func antigravityConfigOptionValues(options []acpConfigOption, id string) []string {
-	var opt *acpConfigOption
+func antigravityConfigOption(options []acpConfigOption, id string) *acpConfigOption {
 	for i := range options {
 		if options[i].Category == id {
-			opt = &options[i]
-			break
+			return &options[i]
 		}
 	}
-	if opt == nil {
-		for i := range options {
-			if options[i].ID == id {
-				opt = &options[i]
-				break
-			}
+	for i := range options {
+		if options[i].ID == id {
+			return &options[i]
 		}
 	}
+	return nil
+}
+
+func antigravityConfigOptionValues(options []acpConfigOption, id string) []string {
+	opt := antigravityConfigOption(options, id)
 	if opt == nil || len(opt.Options) == 0 {
 		return nil
 	}
