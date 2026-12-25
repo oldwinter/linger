@@ -1498,6 +1498,88 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Inspect the curated CLI tools on an owned Local Computer. */
+    get: operations["getLocalComputerCliTools"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Start a curated package operation on an owned Local Computer. */
+    post: operations["startLocalComputerCliToolJob"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        jobId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read job state and incremental redacted output. */
+    get: operations["getLocalComputerCliToolJob"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        jobId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Cancel a CLI package operation and return its state. */
+    post: operations["cancelLocalComputerCliToolJob"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
     parameters: {
       query?: never;
@@ -14848,6 +14930,135 @@ export interface components {
     /** @description Request body to toggle host DeepSeek Harness extension reuse on a Local Computer. */
     LocalDshSettingsUpdateRequest: {
       allow_host_plugins: boolean;
+    };
+    /** @enum {string} */
+    CliToolInstaller: "brew" | "npm";
+    CliToolEntry: {
+      id: string;
+      display_name: string;
+      /** @enum {string} */
+      category: "code" | "knowledge" | "cloud" | "infra";
+      featured: boolean;
+      binary: string;
+      installed: boolean;
+      version?: string;
+      binary_path?: string;
+      /** @enum {string} */
+      auth_state:
+        | "logged_in"
+        | "logged_out"
+        | "not_applicable"
+        | "airgap_skipped"
+        | "unknown";
+      /** @enum {string} */
+      sandbox_reachability:
+        | "ready_for_agents"
+        | "host_only_keychain"
+        | "host_only_sandbox_denied"
+        | "not_installed"
+        | "unknown";
+      current_context?: {
+        [key: string]: string;
+      };
+      /** @enum {string} */
+      context_source?: "native" | "all_cli";
+      supported_installers: components["schemas"]["CliToolInstaller"][];
+      preferred_installer?: components["schemas"]["CliToolInstaller"];
+      can_install: boolean;
+      /** @enum {string} */
+      install_blocked_reason?:
+        | "airgap"
+        | "missing_installer"
+        | "unsupported_os";
+      login_command?: string;
+      sandbox_login_command?: string;
+      active_job_id?: string;
+    };
+    CliToolsStatus: {
+      /** Format: date-time */
+      checked_at: string;
+      /** @enum {string} */
+      os: "darwin" | "linux" | "windows";
+      airgap_enabled: boolean;
+      prerequisites: {
+        brew: {
+          installed: boolean;
+          version?: string;
+          path?: string;
+        };
+        npm: {
+          installed: boolean;
+          version?: string;
+          path?: string;
+          global_bin?: string;
+        };
+        all_cli: {
+          installed: boolean;
+          version?: string;
+          path?: string;
+          schema_version?: string;
+          active?: boolean;
+        };
+      };
+      tools: components["schemas"]["CliToolEntry"][];
+    };
+    /** @enum {string} */
+    CliToolAction: "install" | "upgrade" | "uninstall";
+    CliToolJobRequest: {
+      /** @enum {string} */
+      tool_id:
+        | "gh"
+        | "linear"
+        | "glab"
+        | "obsidian"
+        | "opencli"
+        | "rg"
+        | "fd"
+        | "yq"
+        | "uv"
+        | "just"
+        | "rclone"
+        | "all-cli"
+        | "vercel"
+        | "wrangler"
+        | "railway"
+        | "netlify"
+        | "aws"
+        | "docker"
+        | "kubectl";
+      action: components["schemas"]["CliToolAction"];
+      /** @enum {string} */
+      installer?: "auto" | "brew" | "npm";
+    };
+    CliToolJobStarted: {
+      job_id: string;
+      tool_id: string;
+      action: components["schemas"]["CliToolAction"];
+      installer: components["schemas"]["CliToolInstaller"];
+      command_preview: string;
+      /** @enum {string} */
+      status: "running";
+      /** Format: date-time */
+      started_at: string;
+    };
+    CliToolJob: {
+      job_id: string;
+      tool_id: string;
+      action: components["schemas"]["CliToolAction"];
+      installer: components["schemas"]["CliToolInstaller"];
+      /** @enum {string} */
+      status: "running" | "succeeded" | "failed" | "cancelled";
+      exit_code?: number;
+      /** Format: date-time */
+      started_at: string;
+      /** Format: date-time */
+      finished_at?: string;
+      command_preview: string;
+      log_lines: string[];
+      next_cursor: number;
+      truncated?: boolean;
+      error_code?: string;
+      error_message?: string;
     };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
@@ -32643,6 +32854,172 @@ export interface operations {
       409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerCliTools: {
+    parameters: {
+      query?: {
+        refresh?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Inspect the curated CLI tools on an owned Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CliToolsStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  startLocalComputerCliToolJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CliToolJobRequest"];
+      };
+    };
+    responses: {
+      /** @description Start a curated package operation on an owned Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CliToolJobStarted"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getLocalComputerCliToolJob: {
+    parameters: {
+      query?: {
+        cursor?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        jobId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Read job state and incremental redacted output. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CliToolJob"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  cancelLocalComputerCliToolJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        jobId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancel a CLI package operation and return its state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CliToolJob"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   getLocalComputerDshExtensions: {

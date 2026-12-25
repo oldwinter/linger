@@ -1814,6 +1814,14 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools:
+    $ref: '../paths/teamhub-public-cli-tools.yaml#/getLocalComputerCliTools'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs:
+    $ref: '../paths/teamhub-public-cli-tools.yaml#/startLocalComputerCliToolJob'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}:
+    $ref: '../paths/teamhub-public-cli-tools.yaml#/getLocalComputerCliToolJob'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel:
+    $ref: '../paths/teamhub-public-cli-tools.yaml#/cancelLocalComputerCliToolJob'
   /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions:
     parameters:
       - $ref: '#/components/parameters/TenantId'

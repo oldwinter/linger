@@ -12,6 +12,7 @@ import (
 	"time"
 
 	bench "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/benchmark"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clitools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	localmodelspkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	multimodalpkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
@@ -27,6 +28,7 @@ const (
 )
 
 type localAiControlP2 struct {
+	cliTools                  *clitools.Manager
 	perfRollup                PerfRollupProvider
 	benchmarkMgr              *bench.Manager
 	hubSearchSem              chan struct{}
@@ -129,6 +131,10 @@ func classifyLocalAiControlError(err error) (code, message string, retryable boo
 	}
 	if code, msg, ok := classifyAutoReviewError(err); ok {
 		return code, msg, false
+	}
+	var cliErr *clitools.Error
+	if errors.As(err, &cliErr) {
+		return cliErr.Code, cliErr.Message, false
 	}
 	var dshErr *dshplugins.Error
 	if errors.As(err, &dshErr) {

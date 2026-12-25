@@ -2138,6 +2138,312 @@ func (e CliActionRiskFlag) Valid() bool {
 	}
 }
 
+// Defines values for CliToolAction.
+const (
+	CliToolActionInstall   CliToolAction = "install"
+	CliToolActionUninstall CliToolAction = "uninstall"
+	CliToolActionUpgrade   CliToolAction = "upgrade"
+)
+
+// Valid indicates whether the value is a known member of the CliToolAction enum.
+func (e CliToolAction) Valid() bool {
+	switch e {
+	case CliToolActionInstall:
+		return true
+	case CliToolActionUninstall:
+		return true
+	case CliToolActionUpgrade:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntryAuthState.
+const (
+	CliToolEntryAuthStateAirgapSkipped CliToolEntryAuthState = "airgap_skipped"
+	CliToolEntryAuthStateLoggedIn      CliToolEntryAuthState = "logged_in"
+	CliToolEntryAuthStateLoggedOut     CliToolEntryAuthState = "logged_out"
+	CliToolEntryAuthStateNotApplicable CliToolEntryAuthState = "not_applicable"
+	CliToolEntryAuthStateUnknown       CliToolEntryAuthState = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntryAuthState enum.
+func (e CliToolEntryAuthState) Valid() bool {
+	switch e {
+	case CliToolEntryAuthStateAirgapSkipped:
+		return true
+	case CliToolEntryAuthStateLoggedIn:
+		return true
+	case CliToolEntryAuthStateLoggedOut:
+		return true
+	case CliToolEntryAuthStateNotApplicable:
+		return true
+	case CliToolEntryAuthStateUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntryCategory.
+const (
+	CliToolEntryCategoryCloud     CliToolEntryCategory = "cloud"
+	CliToolEntryCategoryCode      CliToolEntryCategory = "code"
+	CliToolEntryCategoryInfra     CliToolEntryCategory = "infra"
+	CliToolEntryCategoryKnowledge CliToolEntryCategory = "knowledge"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntryCategory enum.
+func (e CliToolEntryCategory) Valid() bool {
+	switch e {
+	case CliToolEntryCategoryCloud:
+		return true
+	case CliToolEntryCategoryCode:
+		return true
+	case CliToolEntryCategoryInfra:
+		return true
+	case CliToolEntryCategoryKnowledge:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntryContextSource.
+const (
+	CliToolEntryContextSourceAllCli CliToolEntryContextSource = "all_cli"
+	CliToolEntryContextSourceNative CliToolEntryContextSource = "native"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntryContextSource enum.
+func (e CliToolEntryContextSource) Valid() bool {
+	switch e {
+	case CliToolEntryContextSourceAllCli:
+		return true
+	case CliToolEntryContextSourceNative:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntryInstallBlockedReason.
+const (
+	CliToolEntryInstallBlockedReasonAirgap           CliToolEntryInstallBlockedReason = "airgap"
+	CliToolEntryInstallBlockedReasonMissingInstaller CliToolEntryInstallBlockedReason = "missing_installer"
+	CliToolEntryInstallBlockedReasonUnsupportedOs    CliToolEntryInstallBlockedReason = "unsupported_os"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntryInstallBlockedReason enum.
+func (e CliToolEntryInstallBlockedReason) Valid() bool {
+	switch e {
+	case CliToolEntryInstallBlockedReasonAirgap:
+		return true
+	case CliToolEntryInstallBlockedReasonMissingInstaller:
+		return true
+	case CliToolEntryInstallBlockedReasonUnsupportedOs:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntrySandboxReachability.
+const (
+	CliToolEntrySandboxReachabilityHostOnlyKeychain      CliToolEntrySandboxReachability = "host_only_keychain"
+	CliToolEntrySandboxReachabilityHostOnlySandboxDenied CliToolEntrySandboxReachability = "host_only_sandbox_denied"
+	CliToolEntrySandboxReachabilityNotInstalled          CliToolEntrySandboxReachability = "not_installed"
+	CliToolEntrySandboxReachabilityReadyForAgents        CliToolEntrySandboxReachability = "ready_for_agents"
+	CliToolEntrySandboxReachabilityUnknown               CliToolEntrySandboxReachability = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntrySandboxReachability enum.
+func (e CliToolEntrySandboxReachability) Valid() bool {
+	switch e {
+	case CliToolEntrySandboxReachabilityHostOnlyKeychain:
+		return true
+	case CliToolEntrySandboxReachabilityHostOnlySandboxDenied:
+		return true
+	case CliToolEntrySandboxReachabilityNotInstalled:
+		return true
+	case CliToolEntrySandboxReachabilityReadyForAgents:
+		return true
+	case CliToolEntrySandboxReachabilityUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolInstaller.
+const (
+	CliToolInstallerBrew CliToolInstaller = "brew"
+	CliToolInstallerNpm  CliToolInstaller = "npm"
+)
+
+// Valid indicates whether the value is a known member of the CliToolInstaller enum.
+func (e CliToolInstaller) Valid() bool {
+	switch e {
+	case CliToolInstallerBrew:
+		return true
+	case CliToolInstallerNpm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolJobStatus.
+const (
+	CliToolJobStatusCancelled CliToolJobStatus = "cancelled"
+	CliToolJobStatusFailed    CliToolJobStatus = "failed"
+	CliToolJobStatusRunning   CliToolJobStatus = "running"
+	CliToolJobStatusSucceeded CliToolJobStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the CliToolJobStatus enum.
+func (e CliToolJobStatus) Valid() bool {
+	switch e {
+	case CliToolJobStatusCancelled:
+		return true
+	case CliToolJobStatusFailed:
+		return true
+	case CliToolJobStatusRunning:
+		return true
+	case CliToolJobStatusSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolJobRequestInstaller.
+const (
+	CliToolJobRequestInstallerAuto CliToolJobRequestInstaller = "auto"
+	CliToolJobRequestInstallerBrew CliToolJobRequestInstaller = "brew"
+	CliToolJobRequestInstallerNpm  CliToolJobRequestInstaller = "npm"
+)
+
+// Valid indicates whether the value is a known member of the CliToolJobRequestInstaller enum.
+func (e CliToolJobRequestInstaller) Valid() bool {
+	switch e {
+	case CliToolJobRequestInstallerAuto:
+		return true
+	case CliToolJobRequestInstallerBrew:
+		return true
+	case CliToolJobRequestInstallerNpm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolJobRequestToolId.
+const (
+	CliToolJobRequestToolIdAllCli   CliToolJobRequestToolId = "all-cli"
+	CliToolJobRequestToolIdAws      CliToolJobRequestToolId = "aws"
+	CliToolJobRequestToolIdDocker   CliToolJobRequestToolId = "docker"
+	CliToolJobRequestToolIdFd       CliToolJobRequestToolId = "fd"
+	CliToolJobRequestToolIdGh       CliToolJobRequestToolId = "gh"
+	CliToolJobRequestToolIdGlab     CliToolJobRequestToolId = "glab"
+	CliToolJobRequestToolIdJust     CliToolJobRequestToolId = "just"
+	CliToolJobRequestToolIdKubectl  CliToolJobRequestToolId = "kubectl"
+	CliToolJobRequestToolIdLinear   CliToolJobRequestToolId = "linear"
+	CliToolJobRequestToolIdNetlify  CliToolJobRequestToolId = "netlify"
+	CliToolJobRequestToolIdObsidian CliToolJobRequestToolId = "obsidian"
+	CliToolJobRequestToolIdOpencli  CliToolJobRequestToolId = "opencli"
+	CliToolJobRequestToolIdRailway  CliToolJobRequestToolId = "railway"
+	CliToolJobRequestToolIdRclone   CliToolJobRequestToolId = "rclone"
+	CliToolJobRequestToolIdRg       CliToolJobRequestToolId = "rg"
+	CliToolJobRequestToolIdUv       CliToolJobRequestToolId = "uv"
+	CliToolJobRequestToolIdVercel   CliToolJobRequestToolId = "vercel"
+	CliToolJobRequestToolIdWrangler CliToolJobRequestToolId = "wrangler"
+	CliToolJobRequestToolIdYq       CliToolJobRequestToolId = "yq"
+)
+
+// Valid indicates whether the value is a known member of the CliToolJobRequestToolId enum.
+func (e CliToolJobRequestToolId) Valid() bool {
+	switch e {
+	case CliToolJobRequestToolIdAllCli:
+		return true
+	case CliToolJobRequestToolIdAws:
+		return true
+	case CliToolJobRequestToolIdDocker:
+		return true
+	case CliToolJobRequestToolIdFd:
+		return true
+	case CliToolJobRequestToolIdGh:
+		return true
+	case CliToolJobRequestToolIdGlab:
+		return true
+	case CliToolJobRequestToolIdJust:
+		return true
+	case CliToolJobRequestToolIdKubectl:
+		return true
+	case CliToolJobRequestToolIdLinear:
+		return true
+	case CliToolJobRequestToolIdNetlify:
+		return true
+	case CliToolJobRequestToolIdObsidian:
+		return true
+	case CliToolJobRequestToolIdOpencli:
+		return true
+	case CliToolJobRequestToolIdRailway:
+		return true
+	case CliToolJobRequestToolIdRclone:
+		return true
+	case CliToolJobRequestToolIdRg:
+		return true
+	case CliToolJobRequestToolIdUv:
+		return true
+	case CliToolJobRequestToolIdVercel:
+		return true
+	case CliToolJobRequestToolIdWrangler:
+		return true
+	case CliToolJobRequestToolIdYq:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolJobStartedStatus.
+const (
+	CliToolJobStartedStatusRunning CliToolJobStartedStatus = "running"
+)
+
+// Valid indicates whether the value is a known member of the CliToolJobStartedStatus enum.
+func (e CliToolJobStartedStatus) Valid() bool {
+	switch e {
+	case CliToolJobStartedStatusRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolsStatusOs.
+const (
+	CliToolsStatusOsDarwin  CliToolsStatusOs = "darwin"
+	CliToolsStatusOsLinux   CliToolsStatusOs = "linux"
+	CliToolsStatusOsWindows CliToolsStatusOs = "windows"
+)
+
+// Valid indicates whether the value is a known member of the CliToolsStatusOs enum.
+func (e CliToolsStatusOs) Valid() bool {
+	switch e {
+	case CliToolsStatusOsDarwin:
+		return true
+	case CliToolsStatusOsLinux:
+		return true
+	case CliToolsStatusOsWindows:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for CompanionAuthRequestAction.
 const (
 	CompanionAuthActionLogin    CompanionAuthRequestAction = "login"
@@ -20223,6 +20529,129 @@ type CliActionDiffItem struct {
 
 // CliActionRiskFlag Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
 type CliActionRiskFlag string
+
+// CliToolAction defines model for CliToolAction.
+type CliToolAction string
+
+// CliToolEntry defines model for CliToolEntry.
+type CliToolEntry struct {
+	ActiveJobId          *string                           `json:"active_job_id,omitempty"`
+	AuthState            CliToolEntryAuthState             `json:"auth_state"`
+	Binary               string                            `json:"binary"`
+	BinaryPath           *string                           `json:"binary_path,omitempty"`
+	CanInstall           bool                              `json:"can_install"`
+	Category             CliToolEntryCategory              `json:"category"`
+	ContextSource        *CliToolEntryContextSource        `json:"context_source,omitempty"`
+	CurrentContext       *map[string]string                `json:"current_context,omitempty"`
+	DisplayName          string                            `json:"display_name"`
+	Featured             bool                              `json:"featured"`
+	Id                   string                            `json:"id"`
+	InstallBlockedReason *CliToolEntryInstallBlockedReason `json:"install_blocked_reason,omitempty"`
+	Installed            bool                              `json:"installed"`
+	LoginCommand         *string                           `json:"login_command,omitempty"`
+	PreferredInstaller   *CliToolInstaller                 `json:"preferred_installer,omitempty"`
+	SandboxLoginCommand  *string                           `json:"sandbox_login_command,omitempty"`
+	SandboxReachability  CliToolEntrySandboxReachability   `json:"sandbox_reachability"`
+	SupportedInstallers  []CliToolInstaller                `json:"supported_installers"`
+	Version              *string                           `json:"version,omitempty"`
+}
+
+// CliToolEntryAuthState defines model for CliToolEntry.AuthState.
+type CliToolEntryAuthState string
+
+// CliToolEntryCategory defines model for CliToolEntry.Category.
+type CliToolEntryCategory string
+
+// CliToolEntryContextSource defines model for CliToolEntry.ContextSource.
+type CliToolEntryContextSource string
+
+// CliToolEntryInstallBlockedReason defines model for CliToolEntry.InstallBlockedReason.
+type CliToolEntryInstallBlockedReason string
+
+// CliToolEntrySandboxReachability defines model for CliToolEntry.SandboxReachability.
+type CliToolEntrySandboxReachability string
+
+// CliToolInstaller defines model for CliToolInstaller.
+type CliToolInstaller string
+
+// CliToolJob defines model for CliToolJob.
+type CliToolJob struct {
+	Action         CliToolAction    `json:"action"`
+	CommandPreview string           `json:"command_preview"`
+	ErrorCode      *string          `json:"error_code,omitempty"`
+	ErrorMessage   *string          `json:"error_message,omitempty"`
+	ExitCode       *int             `json:"exit_code,omitempty"`
+	FinishedAt     *time.Time       `json:"finished_at,omitempty"`
+	Installer      CliToolInstaller `json:"installer"`
+	JobId          string           `json:"job_id"`
+	LogLines       []string         `json:"log_lines"`
+	NextCursor     int              `json:"next_cursor"`
+	StartedAt      time.Time        `json:"started_at"`
+	Status         CliToolJobStatus `json:"status"`
+	ToolId         string           `json:"tool_id"`
+	Truncated      *bool            `json:"truncated,omitempty"`
+}
+
+// CliToolJobStatus defines model for CliToolJob.Status.
+type CliToolJobStatus string
+
+// CliToolJobRequest defines model for CliToolJobRequest.
+type CliToolJobRequest struct {
+	Action    CliToolAction               `json:"action"`
+	Installer *CliToolJobRequestInstaller `json:"installer,omitempty"`
+	ToolId    CliToolJobRequestToolId     `json:"tool_id"`
+}
+
+// CliToolJobRequestInstaller defines model for CliToolJobRequest.Installer.
+type CliToolJobRequestInstaller string
+
+// CliToolJobRequestToolId defines model for CliToolJobRequest.ToolId.
+type CliToolJobRequestToolId string
+
+// CliToolJobStarted defines model for CliToolJobStarted.
+type CliToolJobStarted struct {
+	Action         CliToolAction           `json:"action"`
+	CommandPreview string                  `json:"command_preview"`
+	Installer      CliToolInstaller        `json:"installer"`
+	JobId          string                  `json:"job_id"`
+	StartedAt      time.Time               `json:"started_at"`
+	Status         CliToolJobStartedStatus `json:"status"`
+	ToolId         string                  `json:"tool_id"`
+}
+
+// CliToolJobStartedStatus defines model for CliToolJobStarted.Status.
+type CliToolJobStartedStatus string
+
+// CliToolsStatus defines model for CliToolsStatus.
+type CliToolsStatus struct {
+	AirgapEnabled bool             `json:"airgap_enabled"`
+	CheckedAt     time.Time        `json:"checked_at"`
+	Os            CliToolsStatusOs `json:"os"`
+	Prerequisites struct {
+		AllCli struct {
+			Active        *bool   `json:"active,omitempty"`
+			Installed     bool    `json:"installed"`
+			Path          *string `json:"path,omitempty"`
+			SchemaVersion *string `json:"schema_version,omitempty"`
+			Version       *string `json:"version,omitempty"`
+		} `json:"all_cli"`
+		Brew struct {
+			Installed bool    `json:"installed"`
+			Path      *string `json:"path,omitempty"`
+			Version   *string `json:"version,omitempty"`
+		} `json:"brew"`
+		Npm struct {
+			GlobalBin *string `json:"global_bin,omitempty"`
+			Installed bool    `json:"installed"`
+			Path      *string `json:"path,omitempty"`
+			Version   *string `json:"version,omitempty"`
+		} `json:"npm"`
+	} `json:"prerequisites"`
+	Tools []CliToolEntry `json:"tools"`
+}
+
+// CliToolsStatusOs defines model for CliToolsStatus.Os.
+type CliToolsStatusOs string
 
 // CommitmentExcerpt defines model for CommitmentExcerpt.
 type CommitmentExcerpt struct {
@@ -39077,6 +39506,16 @@ type GetLocalAiCompanionHealthParams struct {
 	ComputerId *Id `form:"computer_id,omitempty" json:"computer_id,omitempty"`
 }
 
+// GetLocalComputerCliToolsParams defines parameters for GetLocalComputerCliTools.
+type GetLocalComputerCliToolsParams struct {
+	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
+}
+
+// GetLocalComputerCliToolJobParams defines parameters for GetLocalComputerCliToolJob.
+type GetLocalComputerCliToolJobParams struct {
+	Cursor *int `form:"cursor,omitempty" json:"cursor,omitempty"`
+}
+
 // GetLocalComputerLocalGatewayParams defines parameters for GetLocalComputerLocalGateway.
 type GetLocalComputerLocalGatewayParams struct {
 	// Force Bypass the negative backoff cache for an explicit owner-initiated refresh.
@@ -40137,6 +40576,9 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
+
+// StartLocalComputerCliToolJobJSONRequestBody defines body for StartLocalComputerCliToolJob for application/json ContentType.
+type StartLocalComputerCliToolJobJSONRequestBody = CliToolJobRequest
 
 // InstallLocalComputerDshExtensionJSONRequestBody defines body for InstallLocalComputerDshExtension for application/json ContentType.
 type InstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionInstallRequest

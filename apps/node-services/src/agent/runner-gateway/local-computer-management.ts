@@ -340,6 +340,16 @@ const DSH_EXTENSIONS_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
   "dsh_extensions_refresh_market",
 ]);
 
+const CLI_TOOLS_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
+  "cli_tools_status",
+  "cli_tools_start_job",
+  "cli_tools_get_job",
+  "cli_tools_cancel_job",
+]);
+
+export const isCliToolsControlAction = (action: string): boolean =>
+  CLI_TOOLS_CONTROL_ACTIONS.has(action);
+
 export const isDshExtensionsControlAction = (action: string): boolean =>
   DSH_EXTENSIONS_CONTROL_ACTIONS.has(action);
 // The first release that decodes `warmup` on `execute:model_invoke` so

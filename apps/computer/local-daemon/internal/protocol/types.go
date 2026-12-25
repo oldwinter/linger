@@ -92,6 +92,7 @@ type Event struct {
 	Sequence               uint64          `json:"seq,omitempty"`
 	Revision               uint64          `json:"revision,omitempty"`
 	WindowsGitBash         *bool           `json:"windows_git_bash,omitempty"`
+	CLIToolsSupported      *bool           `json:"cli_tools_supported,omitempty"`
 	DshExtensionsSupported *bool           `json:"dsh_extensions_supported,omitempty"`
 	ActiveOperations       json.RawMessage `json:"active_operations,omitempty"`
 	AgentRunners           json.RawMessage `json:"agent_runners,omitempty"`

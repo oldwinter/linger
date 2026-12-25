@@ -446,6 +446,7 @@ type Daemon struct {
 	// dshExtensions holds whether the current Agent Service declared
 	// serviceFeatureDSHExtensions in its welcome.
 	dshExtensions atomic.Bool
+	cliTools      atomic.Bool
 	// antigravityHistory holds whether the current Agent Service declared
 	// serviceFeatureAntigravityHistory in its welcome.
 	antigravityHistory atomic.Bool

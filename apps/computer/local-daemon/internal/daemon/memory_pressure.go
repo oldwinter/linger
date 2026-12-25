@@ -193,6 +193,7 @@ type heartbeatPayload struct {
 	HostRAMTotalBytes      *uint64                        `json:"host_ram_total_bytes,omitempty"`
 	HostRAMAvailableBytes  *uint64                        `json:"host_ram_available_bytes,omitempty"`
 	PressurePolicy         *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+	CLIToolsSupported      *bool                          `json:"cli_tools_supported,omitempty"`
 	DshExtensionsSupported *bool                          `json:"dsh_extensions_supported,omitempty"`
 }
 
@@ -201,6 +202,9 @@ func (d *Daemon) buildHeartbeatPayload() (heartbeatPayload, string) {
 	if d.runnerDraining.Load() {
 		draining := d.IsDraining()
 		payload.Draining = &draining
+	}
+	if d.cliTools.Load() {
+		payload.CLIToolsSupported = new(true)
 	}
 	if d.dshExtensions.Load() {
 		supported := true

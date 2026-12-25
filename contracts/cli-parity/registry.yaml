@@ -2819,6 +2819,34 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Interactive DeepSeek Harness host extension reuse toggle in Settings > Computers.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools
+    operation_id: getLocalComputerCliTools
+    domain: models
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Inspect the curated CLI tools on an owned Local Computer.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs
+    operation_id: startLocalComputerCliToolJob
+    domain: models
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Start a curated package operation on an owned Local Computer.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}
+    operation_id: getLocalComputerCliToolJob
+    domain: models
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Read job state and incremental redacted output.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel
+    operation_id: cancelLocalComputerCliToolJob
+    domain: models
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Cancel a CLI package operation and return its state.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions
     operation_id: getLocalComputerDshExtensions
     domain: models

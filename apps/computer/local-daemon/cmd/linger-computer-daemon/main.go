@@ -899,6 +899,19 @@ func run(args []string) (resultErr error) {
 	if toolInstallation != nil {
 		nodeExecutable = toolInstallation.NodePath
 	}
+	refreshDiagnostics := func(refreshCtx context.Context) {
+		probeStarted := time.Now()
+		if next, discoverErr := discover(refreshCtx, currentDiscoveryOptions()); discoverErr == nil {
+			inventory.reconcileDiscovery(probeStarted, next.Diagnostics)
+			if pubErr := applyDiscovered(refreshCtx, next); pubErr != nil {
+				slog.Warn("runtime_setup.runtime_publish_failed", "error", pubErr)
+			}
+		}
+		select {
+		case runtimeRefresh <- struct{}{}:
+		default:
+		}
+	}
 	runtimeSetup := runtimesetup.New(runtimesetup.Options{
 		ToolHandle:              localModelsToolHandle,
 		HarnessRoot:             localmodels.HarnessRoot(localModelsStateDir),
@@ -917,19 +930,7 @@ func run(args []string) (resultErr error) {
 			}
 			return controller.RuntimeStatus(runtimeKind)
 		},
-		RefreshDiagnostics: func(refreshCtx context.Context) {
-			probeStarted := time.Now()
-			if next, discoverErr := discover(refreshCtx, currentDiscoveryOptions()); discoverErr == nil {
-				inventory.reconcileDiscovery(probeStarted, next.Diagnostics)
-				if pubErr := applyDiscovered(refreshCtx, next); pubErr != nil {
-					slog.Warn("runtime_setup.runtime_publish_failed", "error", pubErr)
-				}
-			}
-			select {
-			case runtimeRefresh <- struct{}{}:
-			default:
-			}
-		},
+		RefreshDiagnostics: refreshDiagnostics,
 		ProbeRuntimeReady: func(probeCtx context.Context, runtimeKind string) bool {
 			opts := currentDiscoveryOptions()
 			opts.Runtimes = []string{runtimeKind}
@@ -1102,6 +1103,8 @@ func run(args []string) (resultErr error) {
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(signalCtx)
 	defer cancel()
+	closeCLITools := localDaemon.LocalAiControl().ConfigureCLITools(ctx, terminalCache, currentProviderEnvironment, refreshDiagnostics)
+	defer closeCLITools()
 	kitUpdater := buildDaemonKitUpdater(
 		computer,
 		absoluteConfig,

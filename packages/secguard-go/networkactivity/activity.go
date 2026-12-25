@@ -36,6 +36,7 @@ const (
 	SourceCitationFavicon = "citation_favicon"
 	SourceTrustA2A        = "trust_a2a"
 	SourceBrowser         = "browser"
+	SourceCLITools        = "cli_tools"
 )
 
 // ReasonBlockedByAirgap tags network activity events stopped before dialing by
@@ -166,7 +167,7 @@ func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, 
 		kind = "unknown"
 	}
 	cleanedHost := target(targetHost)
-	if source == SourceWorldRadio || source == SourceBrowser || source == SourceAtlasVideo || source == SourceCitationFavicon {
+	if source == SourceCLITools || source == SourceWorldRadio || source == SourceBrowser || source == SourceAtlasVideo || source == SourceCitationFavicon {
 		cleanedHost = sanitizeWorldRadioHost(targetHost)
 	}
 	l.record(Event{
@@ -214,6 +215,9 @@ func (l *Ledger) RecordTransfer(
 		state = "complete"
 	}
 	cleanedHost := target(targetHost)
+	if source == SourceCLITools {
+		cleanedHost = sanitizeWorldRadioHost(targetHost)
+	}
 	b := "internet"
 	if cleanedHost == "localhost" {
 		b = "local"

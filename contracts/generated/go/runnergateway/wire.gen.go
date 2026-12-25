@@ -4375,6 +4375,7 @@ type RunnerHeartbeat struct {
 	HostRamTotalBytes        *uint64                   `json:"host_ram_total_bytes,omitempty"`
 	HostRamAvailableBytes    *uint64                   `json:"host_ram_available_bytes,omitempty"`
 	HostMemoryPressurePolicy *HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+	CLIToolsSupported        *bool                     `json:"cli_tools_supported,omitempty"`
 	DshExtensionsSupported   *bool                     `json:"dsh_extensions_supported,omitempty"`
 }
 
@@ -4399,6 +4400,7 @@ type RunnerRuntimeDiagnostics struct {
 	WindowsGitBash         *bool               `json:"windows_git_bash,omitempty"`
 	ActiveOperations       []ActiveOperation   `json:"active_operations,omitempty"`
 	AgentRunners           []json.RawMessage   `json:"agent_runners,omitempty"`
+	CLIToolsSupported      *bool               `json:"cli_tools_supported,omitempty"`
 	DshExtensionsSupported *bool               `json:"dsh_extensions_supported,omitempty"`
 	ByokDisplayName        *bool               `json:"byok_display_name,omitempty"`
 }

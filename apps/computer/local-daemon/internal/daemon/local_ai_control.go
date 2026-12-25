@@ -1511,6 +1511,10 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 			return nil, errors.New("invalid dsh_settings_set payload")
 		}
 		return c.dshSettingsSet(*req.AllowHostPlugins)
+	case "cli_tools_status", "cli_tools_get_job":
+		return c.cliToolsAction(ctx, action, rawPayload)
+	case "cli_tools_start_job", "cli_tools_cancel_job":
+		return c.cliToolsAction(ctx, action, rawPayload)
 	case "dsh_extensions_list":
 		return c.dshExtensionsList(ctx)
 	case "dsh_extensions_set_enabled":
