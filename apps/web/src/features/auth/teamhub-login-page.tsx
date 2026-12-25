@@ -33,6 +33,7 @@ import {
   clearDesktopLocalAccountSignedOut,
   desktopLocalAccount,
 } from "./desktop-local-account";
+import { LoginSiteData } from "./login-site-data";
 import {
   type AuthenticationResult,
   formatAuthenticationError,
@@ -46,22 +47,45 @@ export function TeamHubLoginPage({
 }: {
   onAuthenticated?: (result: AuthenticationResult) => Promise<void> | void;
 }) {
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const returnTo = safeAuthenticationReturnTo(searchParams.get("return_to"));
   const authentication = useTeamHubAuthentication({
     onAuthenticated,
     returnTo,
   });
   const workspaceState = useDesktopLocalWorkspaceState();
+  if (workspaceState !== "remote") {
+    return (
+      <LocalWorkspaceLaunchSurface
+        authentication={authentication}
+        ready={workspaceState === "local"}
+      />
+    );
+  }
+
+  return (
+    <LoginSiteData>
+      <RemoteLogin authentication={authentication} returnTo={returnTo} />
+    </LoginSiteData>
+  );
+}
+
+function RemoteLogin({
+  authentication,
+  returnTo,
+}: {
+  authentication: AuthenticationController;
+  returnTo: string | null;
+}) {
+  const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
   const t = useT();
   const [ssoError, setSsoError] = useState<string | null>(null);
   const [startingSsoSlug, setStartingSsoSlug] = useState<string | null>(null);
   const startingSsoRef = useRef(false);
-  const ssoProvidersQuery = useQuery({
-    ...publicEnterpriseSSOProvidersQueryOptions(client),
-    enabled: workspaceState === "remote",
-  });
+  const ssoProvidersQuery = useQuery(
+    publicEnterpriseSSOProvidersQueryOptions(client),
+  );
   const rawSsoProviders = ssoProvidersQuery.data?.enterprise_mode
     ? ssoProvidersQuery.data.providers
     : [];
@@ -123,15 +147,6 @@ export function TeamHubLoginPage({
     const next = new URLSearchParams(searchParams);
     next.delete("reason");
     setSearchParams(next, { replace: true });
-  }
-
-  if (workspaceState !== "remote") {
-    return (
-      <LocalWorkspaceLaunchSurface
-        authentication={authentication}
-        ready={workspaceState === "local"}
-      />
-    );
   }
 
   return (

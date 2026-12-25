@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { defineGlobalProperty } from "@/test/global-properties";
+
 import {
   installVitePreloadRecovery,
   withLocalPreloadRetry,
@@ -135,6 +137,54 @@ describe("Vite preload recovery", () => {
 
     expect(failure.defaultPrevented).toBe(true);
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("only accesses session storage during recovery and retries after access is restored", () => {
+    const eventTarget = new EventTarget();
+    const reload = vi.fn();
+    const storage = createStorage();
+    const get = vi
+      .fn(() => storage)
+      .mockImplementationOnce(() => {
+        throw new DOMException("Storage is disabled", "SecurityError");
+      });
+    defineGlobalProperty(globalThis, "sessionStorage", { get });
+    const stop = installVitePreloadRecovery({
+      buildId: "a",
+      eventTarget,
+      reload,
+    });
+    expect(get).not.toHaveBeenCalled();
+
+    const blocked = createPreloadError("blocked");
+    eventTarget.dispatchEvent(blocked);
+    expect(blocked.defaultPrevented).toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+
+    eventTarget.dispatchEvent(createPreloadError("restored"));
+    eventTarget.dispatchEvent(createPreloadError("repeated"));
+    expect(reload).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it("does not reload without saving the recovery marker", () => {
+    const eventTarget = new EventTarget();
+    const reload = vi.fn();
+    const storage = createStorage();
+    vi.spyOn(storage, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage is full", "QuotaExceededError");
+    });
+    const stop = installVitePreloadRecovery({
+      buildId: "a",
+      eventTarget,
+      reload,
+      storage,
+    });
+    const failure = createPreloadError("failed");
+    eventTarget.dispatchEvent(failure);
+    expect(failure.defaultPrevented).toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+    stop();
   });
 
   it("leaves the error to the route boundary when session storage is unavailable", () => {
