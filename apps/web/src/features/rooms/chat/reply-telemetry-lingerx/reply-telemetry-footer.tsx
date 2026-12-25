@@ -323,7 +323,7 @@ export function ReplyTelemetryFooter({
         "relative mt-1 max-w-full",
         visibility === "hover" &&
           !isOpen &&
-          "opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100",
+          "opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100",
       )}
       data-testid="reply-telemetry-footer"
       data-visibility={visibility}
@@ -337,7 +337,7 @@ export function ReplyTelemetryFooter({
         aria-expanded={isOpen}
         aria-label={t(m.triggerDetailsAria)}
         className={cn(
-          "inline-flex max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md px-1 py-0.5 text-left text-[11px] leading-4 tabular-nums text-app-subtle transition-colors",
+          "inline-flex min-h-8 min-w-8 max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md px-1.5 py-1 text-left text-[11px] leading-4 tabular-nums text-app-subtle transition-colors",
           "hover:bg-app-surface-soft/80 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
           isOpen && "bg-app-surface-soft text-app-ink",
         )}

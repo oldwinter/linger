@@ -1251,7 +1251,7 @@ function EntryCard({
                   </WikiEntryLink>
                   <button
                     aria-label={t(m.refreshPage, { title: name })}
-                    className="absolute top-1/2 right-0 flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    className="absolute top-1/2 right-0 flex size-8 min-h-8 min-w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
                     data-voice-risk="never"
                     disabled={refreshDisabled}
                     onClick={() => onRefreshPage(entry)}
