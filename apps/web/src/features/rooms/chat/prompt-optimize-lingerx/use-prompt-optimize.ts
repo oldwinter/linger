@@ -5,6 +5,8 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type MutableRefObject,
+  type RefObject,
 } from "react";
 
 import { showToast } from "@/components/ui/toast-store";
@@ -15,7 +17,6 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import type { RoomComposerDocumentReference } from "../../room-drafts";
-import type { ComposerDraft } from "../use-composer-draft";
 import {
   isLocalModelUnavailableError,
   isPromptOptimizeAbortError,
@@ -25,6 +26,20 @@ import {
   type PromptOptimizeRunner,
 } from "./prompt-optimize-client";
 import { promptOptimizeMessages as m } from "./prompt-optimize-lingerx.messages";
+
+export interface PromptOptimizeDraftTarget {
+  readonly body: string;
+  readonly bodyRef: RefObject<string>;
+  readonly pendingCaretRef: MutableRefObject<number | null>;
+  readonly selectedDocumentsRef: MutableRefObject<
+    RoomComposerDocumentReference[]
+  >;
+  readonly selectedMentionsRef: MutableRefObject<TeamHubActorRef[]>;
+  readonly selectedMentionTokensRef: MutableRefObject<Record<string, string>>;
+  readonly selectedSkillsRef: MutableRefObject<TeamHubMessageSkillReference[]>;
+  readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
+  readonly updateBody: (nextBody: string) => void;
+}
 
 export interface PromptOptimizeUndoSnapshot {
   readonly appliedBody: string;
@@ -39,7 +54,7 @@ export interface PromptOptimizeUndoSnapshot {
 
 export interface UsePromptOptimizeInput {
   readonly disabled: boolean;
-  readonly draft: ComposerDraft;
+  readonly draft: PromptOptimizeDraftTarget;
   readonly enabled: boolean;
   readonly getSelectionElement?: () => HTMLTextAreaElement | null;
   readonly mode?: PromptOptimizeRequest["mode"];
