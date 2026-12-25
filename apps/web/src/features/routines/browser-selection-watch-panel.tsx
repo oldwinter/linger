@@ -281,17 +281,17 @@ export function BrowserSelectionWatchPanel({
             {t(m.selectionWatchSubtitle)}
           </p>
         </div>
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-app-surface-soft px-2.5 py-1 text-2xs font-medium text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-app-surface-soft px-2.5 py-1 text-2xs font-medium text-muted-foreground">
           <span
             aria-hidden="true"
-            className="size-1.5 rounded-full bg-sky-500"
+            className="size-1.5 rounded-full bg-app-info"
           />
           {t(m.selectionWatchControlledBrowser)}
         </span>
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-[1.2fr_0.8fr]">
-        <div className="min-w-0 rounded-lg border border-border bg-app-surface-soft p-3">
+        <div className="min-w-0 rounded-lg bg-app-surface-soft p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-foreground">
               <Icon icon={Target02Icon} size={14} />
@@ -302,11 +302,11 @@ export function BrowserSelectionWatchPanel({
             </span>
           </div>
 
-          <div className="mt-3 overflow-hidden rounded-lg border border-border bg-background">
-            <div className="border-b border-border/70 px-3 py-2 text-2xs text-muted-foreground">
+          <div className="mt-3 overflow-hidden rounded-lg bg-background">
+            <div className="px-3 pt-2.5 pb-1 text-2xs text-muted-foreground">
               {t(m.selectionWatchPreviewHeading)}
             </div>
-            <div className="space-y-2 p-3 text-xs">
+            <div className="space-y-2 p-3 pt-1.5 text-xs">
               {displayRegions.map((region) => {
                 if (!region.selectable) {
                   return (
@@ -511,7 +511,7 @@ export function BrowserSelectionWatchPanel({
             </Select>
           </label>
 
-          <label className="flex items-start gap-2 rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs text-foreground">
+          <label className="flex items-start gap-2 rounded-lg bg-app-surface-soft px-3 py-2 text-xs text-foreground">
             <input
               checked={quietWhenUnchanged}
               className="mt-0.5 size-3.5 accent-primary"
@@ -542,7 +542,7 @@ export function BrowserSelectionWatchPanel({
             </StatusPill>
           </div>
           <div className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
-            <div className="rounded-md border border-border/70 bg-card px-2.5 py-2">
+            <div className="rounded-md bg-card/90 px-2.5 py-2">
               <span className="block text-2xs text-muted-foreground">
                 {t(m.selectionWatchBaselineLabel)}
               </span>
@@ -550,7 +550,7 @@ export function BrowserSelectionWatchPanel({
                 {SELECTED_BASELINE}
               </span>
             </div>
-            <div className="rounded-md border border-border/70 bg-card px-2.5 py-2">
+            <div className="rounded-md bg-card/90 px-2.5 py-2">
               <span className="block text-2xs text-muted-foreground">
                 {t(m.selectionWatchCurrentLabel)}
               </span>

@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  Link,
   NavLink,
   Outlet,
   useLocation,
@@ -305,7 +306,11 @@ export function SettingsLayout() {
     visible(item) &&
     !(isSimpleMode && SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to));
   const activeNonEssentialItem = onNonEssentialSegment
-    ? items.find((item) => item.to === sectionSegment)
+    ? items.find(
+        (item) =>
+          item.to === sectionSegment ||
+          (item.to === "system" && sectionSegment === "resources"),
+      )
     : undefined;
   // In collapsed Simple Mode, keep search strictly restricted to curated Simple
   // essentials so expert destinations (MCP, Skills, Tools) never leak into search
@@ -337,6 +342,9 @@ export function SettingsLayout() {
     }
   };
 
+  const isSystemSectionActive =
+    sectionSegment === "system" || sectionSegment === "resources";
+
   const link = (
     item: SettingsNavItem,
     options?: {
@@ -346,6 +354,7 @@ export function SettingsLayout() {
     },
   ) => (
     <SettingsLink
+      forceActive={item.to === "system" && isSystemSectionActive}
       highlighted={options?.highlighted}
       key={item.to}
       onKeyDown={onNavKeyDown}
@@ -563,6 +572,7 @@ function SettingsSectionLoading({ computers }: { computers: boolean }) {
 }
 
 function SettingsLink({
+  forceActive = false,
   highlighted = false,
   onKeyDown,
   onMouseEnter,
@@ -575,6 +585,7 @@ function SettingsLink({
   statusDot,
   to,
 }: {
+  forceActive?: boolean;
   highlighted?: boolean;
   onKeyDown: KeyboardEventHandler<HTMLElement>;
   onMouseEnter?: () => void;
@@ -589,31 +600,17 @@ function SettingsLink({
 }) {
   const displayLabel =
     showBreadcrumb && secondaryLabel ? secondaryLabel : label;
-  return (
-    <NavLink
-      data-search-highlighted={highlighted ? "true" : undefined}
-      end={!matchSubpaths}
-      onKeyDown={onKeyDown}
-      onMouseEnter={onMouseEnter}
-      className={({ isActive }) =>
-        cn(
-          "flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none md:text-sm",
-          isActive
-            ? "bg-app-selected font-medium text-app-ink"
-            : highlighted
-              ? "bg-app-hover font-medium text-app-ink"
-              : "text-app-muted hover:bg-app-hover hover:text-app-ink",
-        )
-      }
-      // Like native macOS, a mouse click leaves no focus on the link, so a
-      // later modifier key press cannot paint a focus ring on it; Tab still
-      // focuses. Blurring after the click keeps the previous field's blur
-      // (and its save) intact.
-      onClick={(event) => {
-        if (event.detail > 0) event.currentTarget.blur();
-      }}
-      to={to}
-    >
+  const linkClassName = (isActive: boolean) =>
+    cn(
+      "flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none md:text-sm",
+      isActive || forceActive
+        ? "bg-app-selected font-medium text-app-ink"
+        : highlighted
+          ? "bg-app-hover font-medium text-app-ink"
+          : "text-app-muted hover:bg-app-hover hover:text-app-ink",
+    );
+  const content = (
+    <>
       {icon}
       <span className="truncate">{displayLabel}</span>
       {statusDot ? (
@@ -634,6 +631,44 @@ function SettingsLink({
           {count}
         </span>
       ) : null}
+    </>
+  );
+
+  if (forceActive) {
+    return (
+      <Link
+        aria-current="page"
+        className={linkClassName(true)}
+        data-search-highlighted={highlighted ? "true" : undefined}
+        onClick={(event) => {
+          if (event.detail > 0) event.currentTarget.blur();
+        }}
+        onKeyDown={onKeyDown}
+        onMouseEnter={onMouseEnter}
+        to={to}
+      >
+        {content}
+      </Link>
+    );
+  }
+
+  return (
+    <NavLink
+      data-search-highlighted={highlighted ? "true" : undefined}
+      end={!matchSubpaths}
+      onKeyDown={onKeyDown}
+      onMouseEnter={onMouseEnter}
+      className={({ isActive }) => linkClassName(isActive)}
+      // Like native macOS, a mouse click leaves no focus on the link, so a
+      // later modifier key press cannot paint a focus ring on it; Tab still
+      // focuses. Blurring after the click keeps the previous field's blur
+      // (and its save) intact.
+      onClick={(event) => {
+        if (event.detail > 0) event.currentTarget.blur();
+      }}
+      to={to}
+    >
+      {content}
     </NavLink>
   );
 }
