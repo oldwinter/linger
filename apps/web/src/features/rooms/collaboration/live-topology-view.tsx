@@ -12,6 +12,8 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import {
   type KeyboardEvent,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -50,6 +52,12 @@ import {
 import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import type { CalmStatusTone } from "../calm-status-lingerx/calm-status-model";
 import { liveTopologyMessages as m } from "./live-topology.messages";
+
+const LazyTopologyVerificationRollup = lazy(async () => ({
+  default: (
+    await import("../verification-rollup-lingerx/verification-rollup-mounts")
+  ).TopologyVerificationRollup,
+}));
 
 const STATE_RING_CLASSES: Record<LiveTopologyNodeState, string> = {
   needs_you: "border-app-danger/80 bg-(--app-status-danger-surface)",
@@ -366,6 +374,17 @@ export function LiveTopologyView({
           </span>
         ) : null}
       </div>
+
+      {(workItems?.length ?? 0) + backgroundTasks.length >= 2 ? (
+        <Suspense fallback={null}>
+          <LazyTopologyVerificationRollup
+            backgroundTasks={backgroundTasks}
+            roomId={roomId}
+            tenantId={tenantId}
+            workItems={workItems ?? []}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Responsive SVG + interactive HTML node topology canvas */}
       <div className="mx-3 overflow-hidden rounded-xl border border-app-border">
