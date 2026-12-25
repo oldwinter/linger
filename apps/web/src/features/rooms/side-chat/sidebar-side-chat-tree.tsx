@@ -32,12 +32,26 @@ import {
   sidebarSideChatLinkClass,
 } from "./sidebar-side-chat-styles";
 import {
+  CollapsedRowSignalIndicator,
+  resolveCollapsedRowSignal,
+  type CollapsedRowSignal,
+} from "../sidebar-stream-lingerx/collapsed-row-signal";
+import {
   isSideChatRunning,
   sideChatActivityIso,
   type ParentSideChatRollup,
 } from "./sidebar-side-chats";
 
+export interface SideChatCollapsedSummary {
+  readonly hasFailed?: boolean;
+  readonly hasRunning?: boolean;
+  readonly unreadCount?: number;
+  readonly waitingApprovalCount?: number;
+}
+
 export function SideChatTreeToggle({
+  collapsedSignal,
+  collapsedSummary,
   expanded,
   listId,
   name,
@@ -45,6 +59,8 @@ export function SideChatTreeToggle({
   rollup,
   roomId,
 }: {
+  collapsedSignal?: CollapsedRowSignal | null;
+  collapsedSummary?: SideChatCollapsedSummary;
   expanded: boolean;
   listId: string;
   name: string;
@@ -53,12 +69,41 @@ export function SideChatTreeToggle({
   roomId: string;
 }) {
   const t = useT();
-  const label = expanded
+  const baseLabel = expanded
     ? t(roomListMessages.sideChatsCollapse, { name })
     : t(roomListMessages.sideChatsExpand, {
         count: rollup.activeCount,
         name,
       });
+  const effectiveFailed = collapsedSummary?.hasFailed ?? rollup.hasFailedChild;
+  const effectiveWaiting = collapsedSummary?.waitingApprovalCount ?? 0;
+  const effectiveUnread = collapsedSummary?.unreadCount ?? rollup.unreadCount;
+  const effectiveRunning =
+    collapsedSummary?.hasRunning ?? rollup.hasRunningChild;
+  const statusParts = expanded
+    ? []
+    : [
+        ...(effectiveFailed ? [t(roomListMessages.lastRunFailed)] : []),
+        ...(effectiveWaiting > 0
+          ? [t(roomListMessages.anotherMeWaitingApproval)]
+          : []),
+        ...(effectiveUnread > 0
+          ? [t(roomListMessages.unreadMessages, { count: effectiveUnread })]
+          : []),
+        ...(effectiveRunning ? [t(roomListMessages.agentWorking)] : []),
+      ];
+  const label =
+    statusParts.length > 0
+      ? `${baseLabel} · ${statusParts.join(" · ")}`
+      : baseLabel;
+  const resolvedSignal =
+    collapsedSignal !== undefined
+      ? collapsedSignal
+      : resolveCollapsedRowSignal({
+          hasFailed: rollup.hasFailedChild,
+          hasRunning: rollup.hasRunningChild,
+          unreadCount: rollup.unreadCount,
+        });
 
   return (
     <button
@@ -90,20 +135,10 @@ export function SideChatTreeToggle({
       {!expanded ? (
         <>
           <span>{rollup.activeCount}</span>
-          {rollup.hasRunningChild ? (
-            <Spinner size={10} />
-          ) : rollup.unreadCount > 0 ? (
-            <span
-              aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full bg-(--app-unread)"
-            />
-          ) : rollup.hasFailedChild ? (
-            <Icon
-              className="text-app-danger"
-              icon={AlertCircleIcon}
-              size={11}
-            />
-          ) : null}
+          <CollapsedRowSignalIndicator
+            signal={resolvedSignal}
+            testId={`side-chat-collapsed-signal-${roomId}`}
+          />
         </>
       ) : null}
     </button>

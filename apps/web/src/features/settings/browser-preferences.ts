@@ -102,6 +102,10 @@ import {
   clearCommandPalettePins,
   hasCommandPalettePins,
 } from "@/features/search/command-palette-lingerx/command-palette-pins-storage";
+import {
+  clearSidebarStreamPreferences,
+  hasSidebarStreamPreferences,
+} from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream-storage";
 
 export type BrowserActors = readonly TeamHubActor[] | undefined;
 
@@ -290,5 +294,11 @@ export const browserPreferences: readonly BrowserPreference[] = [
     label: "Pinned command palette actions",
     module:
       "features/search/command-palette-lingerx/command-palette-pins-storage.ts",
+  },
+  {
+    clear: clearSidebarStreamPreferences,
+    hasAnything: hasSidebarStreamPreferences,
+    label: "Sidebar view mode and visible sections",
+    module: "features/rooms/sidebar-stream-lingerx/sidebar-stream-storage.ts",
   },
 ];

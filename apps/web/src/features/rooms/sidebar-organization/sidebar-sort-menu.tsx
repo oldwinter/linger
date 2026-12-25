@@ -1,6 +1,7 @@
 import {
   Cancel01Icon,
   ListFilterIcon,
+  Settings01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -26,6 +27,8 @@ import { cn } from "@/lib/cn";
 import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { roomListMessages as m } from "../room-list.messages";
 import type { RoomFilterMode } from "../room-unread-filter";
+import { sidebarStreamMessages } from "../sidebar-stream-lingerx/sidebar-stream.messages";
+import type { SidebarViewMode } from "../sidebar-stream-lingerx/sidebar-stream-storage";
 import type { RoomSidebarSortMode } from "./sidebar-organization-storage";
 
 export interface SidebarFilterCounts {
@@ -153,22 +156,30 @@ export function SidebarFilterSortMenu({
   counts,
   filterMode,
   helperGrouping = "default",
+  hiddenSectionCount = 0,
   onChangeFilterMode,
   onChangeHelperGrouping,
   onChangeSortMode,
+  onChangeViewMode,
   onOpenChange,
+  onOpenCustomizeSections,
   open: controlledOpen,
   sortMode,
+  viewMode = "default",
 }: {
   counts: SidebarFilterCounts;
   filterMode: RoomFilterMode;
   helperGrouping?: HelperSidebarGrouping;
+  hiddenSectionCount?: number;
   onChangeFilterMode: (mode: RoomFilterMode) => void;
   onChangeHelperGrouping?: (grouping: HelperSidebarGrouping) => void;
   onChangeSortMode: (mode: RoomSidebarSortMode) => void;
+  onChangeViewMode?: (mode: SidebarViewMode) => void;
   onOpenChange?: (open: boolean) => void;
+  onOpenCustomizeSections?: () => void;
   open?: boolean;
   sortMode: RoomSidebarSortMode;
+  viewMode?: SidebarViewMode;
 }) {
   const t = useT();
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -190,7 +201,9 @@ export function SidebarFilterSortMenu({
   const isModified =
     filterMode !== "all" ||
     sortMode !== "default" ||
-    helperGrouping !== "default";
+    helperGrouping !== "default" ||
+    viewMode !== "default" ||
+    hiddenSectionCount > 0;
   const signalDotTone: "running" | "unread" | null =
     filterMode === "all"
       ? counts.running > 0
@@ -322,6 +335,56 @@ export function SidebarFilterSortMenu({
       { items: sortItems, label: t(m.sortSectionLabel) },
     ];
 
+    if (onChangeViewMode || onOpenCustomizeSections) {
+      const viewItems: ActionMenuItem[] = [];
+      if (onChangeViewMode) {
+        const viewOptions: readonly {
+          readonly label:
+            | typeof sidebarStreamMessages.viewModeDefault
+            | typeof sidebarStreamMessages.viewModeStatus;
+          readonly mode: SidebarViewMode;
+        }[] = [
+          { label: sidebarStreamMessages.viewModeDefault, mode: "default" },
+          { label: sidebarStreamMessages.viewModeStatus, mode: "status" },
+        ];
+        for (const option of viewOptions) {
+          const selected = option.mode === viewMode;
+          viewItems.push({
+            checked: selected,
+            className: selected
+              ? "bg-foreground/[0.06] font-medium"
+              : undefined,
+            dataAttributes: { "data-view-mode": option.mode },
+            icon: selected ? <Icon icon={Tick02Icon} size={14} /> : null,
+            id: `view-mode-${option.mode}`,
+            label: t(option.label),
+            onSelect: () => onChangeViewMode(option.mode),
+            testId: `sidebar-view-mode-${option.mode}`,
+          });
+        }
+      }
+      if (onOpenCustomizeSections) {
+        viewItems.push({
+          dataAttributes: { "data-sidebar-customize-sections": "true" },
+          icon: <Icon icon={Settings01Icon} size={14} />,
+          id: "customize-sidebar-sections",
+          label:
+            hiddenSectionCount > 0
+              ? t(sidebarStreamMessages.customizeSectionsActionWithHidden, {
+                  count: hiddenSectionCount,
+                })
+              : t(sidebarStreamMessages.customizeSectionsAction),
+          onSelect: onOpenCustomizeSections,
+          separatorBefore: viewItems.length > 0,
+          testId: "sidebar-customize-sections-trigger",
+        });
+      }
+      result.push({
+        items: viewItems,
+        label: t(sidebarStreamMessages.viewModeLabel),
+      });
+    }
+
     if (onChangeHelperGrouping) {
       const groupingItems: ActionMenuItem[] = HELPER_GROUPINGS.map((option) => {
         const selected = option.grouping === helperGrouping;
@@ -346,11 +409,15 @@ export function SidebarFilterSortMenu({
     counts,
     filterMode,
     helperGrouping,
+    hiddenSectionCount,
     onChangeFilterMode,
     onChangeHelperGrouping,
     onChangeSortMode,
+    onChangeViewMode,
+    onOpenCustomizeSections,
     sortMode,
     t,
+    viewMode,
   ]);
 
   return (
