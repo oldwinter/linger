@@ -751,6 +751,7 @@ export function StorageCleanupPanel({
               </Button>
               <Button
                 data-testid="storage-confirm-cleanup-proceed"
+                data-voice-risk="never"
                 disabled={busy || confirmDrifted}
                 onClick={() => void handleConfirmRun()}
                 size="compact"

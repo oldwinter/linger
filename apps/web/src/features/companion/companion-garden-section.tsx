@@ -268,6 +268,7 @@ export function CompanionGardenSection({
             <span>{t(m.gardenLocalExportAction)}</span>
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={hostedPublishDisabled}
             loading={publishMutation.isPending}
             onClick={() => handlePublish({ localOnly: false })}
@@ -420,6 +421,7 @@ export function CompanionGardenSection({
                         </>
                       ) : null}
                       <Button
+                        data-voice-risk="never"
                         disabled={hostedPublishDisabled}
                         onClick={() =>
                           handlePublish({
@@ -499,6 +501,7 @@ export function CompanionGardenSection({
                         />
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
+                            data-voice-risk="never"
                             disabled={
                               status.air_gapped ||
                               domainInput.trim().length < 3 ||
@@ -517,6 +520,7 @@ export function CompanionGardenSection({
                             {t(m.gardenCustomDomainBindAction)}
                           </Button>
                           <Button
+                            data-voice-risk="never"
                             disabled={
                               status.air_gapped ||
                               !activeDomain.trim() ||

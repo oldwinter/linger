@@ -833,7 +833,6 @@ export function WikiGardenExportDialog({
                 <>
                   <Button
                     className="h-auto min-h-11 w-full sm:min-h-8 sm:w-auto"
-                    data-voice-risk="never"
                     onClick={() => void handleCopy()}
                     size="compact"
                     tone="secondary"
@@ -856,7 +855,6 @@ export function WikiGardenExportDialog({
                   </Button>
                   <Button
                     className="h-auto min-h-11 w-full sm:min-h-8 sm:w-auto"
-                    data-voice-risk="never"
                     onClick={handleDownload}
                     size="compact"
                     tone="primary"
@@ -1445,6 +1443,7 @@ export function WikiGardenExportDialog({
                   />
                   <Button
                     className="h-auto min-h-11 sm:min-h-8"
+                    data-voice-risk="never"
                     disabled={
                       allowlistedItems.length === 0 ||
                       createSnapshotMutation.isPending ||
@@ -1548,7 +1547,7 @@ export function WikiGardenExportDialog({
                           {!snap.revoked && !confirming ? (
                             <Button
                               className="h-auto min-h-11 sm:min-h-8"
-                              data-voice-risk="confirm"
+                              data-voice-risk="never"
                               disabled={revokingId === snap.id}
                               onClick={() => {
                                 setRevokeError(null);
@@ -1581,7 +1580,7 @@ export function WikiGardenExportDialog({
                               </Button>
                               <Button
                                 className="h-auto min-h-11 sm:min-h-9"
-                                data-voice-risk="confirm"
+                                data-voice-risk="never"
                                 disabled={revokingId === snap.id}
                                 onClick={() => {
                                   if (

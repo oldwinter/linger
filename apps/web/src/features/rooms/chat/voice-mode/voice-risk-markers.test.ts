@@ -145,6 +145,38 @@ const notActions: Record<string, string> = {
     "expands the read-only webhook payload summary ('Payload' is not a payment action)",
   "/src/features/work-items/task-budget.tsx: taskBudget.exhausted":
     "status line inside the read-only <summary> disclosure; clicking only expands or collapses budget details",
+  "/src/features/enterprise/enterprise-audit-tab.tsx: enterprise.auditBoundaryInternet":
+    "read-only audit log boundary filter option ('Internet / Blocked'); it filters audit entries without mutating policy",
+  "/src/features/memory-governance/correction-rule-card.tsx: memoryGovernance.evidenceToggleHide":
+    "folds the inline matched reminders evidence list in place; it closes no dialog or panel",
+  "/src/features/personal-pulse/moments-page.tsx: personalPulse.hideHiddenMoments":
+    "toggles the read-only snoozed & muted Moments filter in place; it closes no dialog or panel",
+  "/src/features/resource-manager/minimal-resource-view.tsx: resourceManager.coreEngineCollapse":
+    "collapses the inline Core Engine component list in place; it closes no dialog or panel",
+  "/src/features/rooms/archived-rooms-section.tsx: roomList.archivedSectionToggle":
+    "expands or collapses the read-only Archived Rooms sidebar section; it archives nothing",
+  "/src/features/rooms/archived-rooms-section.tsx: helpers.archivedHelpersTitle":
+    "opens the read-only Archived Helpers lookup drawer; it archives or deletes nothing",
+  "/src/features/settings/shadow-rule-review-page.tsx: myRules.leaveInShadow":
+    "advances to the next shadow rule card locally without promoting, editing, or deleting anything",
+  "/src/features/system-monitor/network-activity-panel.tsx: networkActivity.noSend":
+    "read-only status badge inside a <summary> disclosure row ('Stopped before sending'); clicking only expands event details",
+  "/src/features/trust-network/trust-network-page.tsx: trustNetwork.closeGroupAction":
+    "permanently closes an isolated trust group (marked data-voice-risk='never'); it closes no UI dialog or panel",
+  "/src/features/vault-recovery/vault-mirror-browser.tsx: vaultRecovery.mirrorHideAdvancedFiles":
+    "folds the inline advanced config file rows in place; it closes no dialog or panel",
+  "/src/features/wiki/wiki-curation-panel.tsx: wiki.archivedBadge":
+    "status badge inside the read-only curation <summary> disclosure; clicking only expands or collapses annotations",
+  "/src/features/wiki/wiki-curation-panel.tsx: wiki.hide":
+    "persists hiding the Wiki page from the catalog (marked data-voice-risk='never'); it closes no UI dialog or panel",
+  "/src/features/wiki/wiki-proposals-panel.tsx: wiki.proposalsHideNoteAction":
+    "folds the inline decision note input in place; it closes no dialog or panel",
+  "/src/features/work-items/work-items-page.tsx: workItems.archived":
+    "read-only filter toggle showing archived work items in the dashboard; it archives nothing",
+  "/src/features/world-radio/world-radio-page.tsx: worldRadio.favoriteRemove":
+    "toggles the local World Radio station favorite heart in place; reversible UI preference",
+  "/src/features/world-radio/world-radio-popover.tsx: worldRadio.favoriteRemove":
+    "toggles the local World Radio station favorite heart in place; reversible UI preference",
 };
 
 type Need = "confirm" | "never" | "close";

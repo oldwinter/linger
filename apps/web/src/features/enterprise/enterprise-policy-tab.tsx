@@ -469,7 +469,7 @@ export function EnterprisePolicyTab({
         {canWrite ? (
           <div className="flex flex-wrap items-center gap-2">
             <Button
-              data-voice-risk="confirm"
+              data-voice-risk="never"
               onClick={applyStrictAirgapPreset}
               size="compact"
               tone="secondary"
@@ -479,6 +479,7 @@ export function EnterprisePolicyTab({
             </Button>
             <Button
               data-enterprise-save-policy="true"
+              data-voice-risk="never"
               loading={updatePolicy.isPending}
               onClick={handleSavePolicy}
               size="compact"

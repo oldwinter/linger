@@ -419,7 +419,6 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
                   aria-pressed={isFavorite}
                   className="wr-chip"
                   data-active={isFavorite}
-                  data-voice-risk={isFavorite ? "never" : undefined}
                   onClick={() => toggleWorldRadioFavorite(station)}
                   type="button"
                 >

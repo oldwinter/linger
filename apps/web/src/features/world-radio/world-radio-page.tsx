@@ -1481,7 +1481,6 @@ export function WorldRadioPage({
                   aria-pressed={isFavorite}
                   className="wr-hud-btn wr-dock-icon-btn"
                   data-active={isFavorite}
-                  data-voice-risk={isFavorite ? "never" : undefined}
                   onClick={() => toggleWorldRadioFavorite(station)}
                   title={isFavorite ? t(m.favoriteRemove) : t(m.favoriteAdd)}
                   type="button"

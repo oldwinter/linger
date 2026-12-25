@@ -357,6 +357,7 @@ export function LocalModelEngineUpgradeSection({
       </div>
       {view.viewer_is_owner && onUpgradeEngine ? (
         <Button
+          data-voice-risk="never"
           disabled={!canAct}
           onClick={onUpgradeEngine}
           size="compact"
@@ -443,6 +444,7 @@ export function UpgradeEngineDialog({
               {t(commonMessages.cancel)}
             </Button>
             <Button
+              data-voice-risk="never"
               disabled={disabled}
               onClick={onForceTerminate}
               size="compact"
@@ -451,6 +453,7 @@ export function UpgradeEngineDialog({
               {t(m.upgradeEngineConfirmForceNow)}
             </Button>
             <Button
+              data-voice-risk="never"
               disabled={disabled}
               onClick={onDeferUntilIdle}
               size="compact"
@@ -465,6 +468,7 @@ export function UpgradeEngineDialog({
               {t(commonMessages.cancel)}
             </Button>
             <Button
+              data-voice-risk="never"
               disabled={disabled}
               onClick={onConfirm}
               size="compact"

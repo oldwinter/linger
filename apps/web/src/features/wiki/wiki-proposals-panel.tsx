@@ -633,7 +633,6 @@ function WikiProposalsPanelContent({
                       <div className="pt-0.5">
                         <button
                           className="text-[11px] text-app-muted underline-offset-2 hover:text-app-ink hover:underline"
-                          data-voice-close={noteOpen ? "" : undefined}
                           disabled={busy}
                           onClick={() =>
                             setExpandedNotes((current) => ({

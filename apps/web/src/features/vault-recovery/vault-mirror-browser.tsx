@@ -384,7 +384,6 @@ function VaultMirrorBrowserContent({
                     <div className="border-t border-app-border pt-2">
                       <button
                         className="w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
-                        data-voice-close={showAdvancedInSimple ? "" : undefined}
                         onClick={() => setShowAdvancedInSimple((prev) => !prev)}
                         type="button"
                       >
@@ -595,6 +594,7 @@ function VaultMirrorBrowserContent({
                         !detail.entry.apply_back_blocked &&
                         detail.entry.sync_status !== "orphaned_local_edit" ? (
                           <Button
+                            data-voice-risk="never"
                             loading={applyPending}
                             onClick={() =>
                               void runScopedVaultAction(() =>
@@ -737,6 +737,7 @@ function VaultMirrorBrowserContent({
             </label>
             <Button
               className="self-end justify-self-end"
+              data-voice-risk="never"
               loading={policySaving}
               size="compact"
               tone="secondary"

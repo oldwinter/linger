@@ -1105,6 +1105,7 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                           </Button>
                           <Button
                             className="rounded-lg"
+                            data-voice-risk="never"
                             disabled={isUpdating || isDeleting}
                             loading={isRunning}
                             onClick={() => void handleRunWithAnotherMe(idea)}

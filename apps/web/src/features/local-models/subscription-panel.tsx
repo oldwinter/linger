@@ -1121,6 +1121,7 @@ export function SubscriptionPanel({
                 ) : null}
               </div>
               <Button
+                data-voice-risk="never"
                 disabled={!canSubmit}
                 loading={isSwitching}
                 onClick={handleApply}
@@ -1189,6 +1190,7 @@ export function SubscriptionPanel({
                 {t(commonMessages.cancel)}
               </Button>
               <Button
+                data-voice-risk="never"
                 disabled={!canSubmit}
                 onClick={() => {
                   setConfirmTerminateOpen(false);

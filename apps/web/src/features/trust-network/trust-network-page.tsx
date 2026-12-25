@@ -1444,7 +1444,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                     </button>
                     {grp.status === "active" ? (
                       <Button
-                        data-voice-close="true"
+                        data-voice-risk="never"
                         disabled={mutations.closeGroup.isPending}
                         onClick={() => void handleCloseGroup(grp.id)}
                         size="compact"

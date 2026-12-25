@@ -376,6 +376,7 @@ export function PinnedMessagesControl({
                                 {t(m.goToMessage)}
                               </Button>
                               <Button
+                                data-voice-risk="never"
                                 disabled={unpinning}
                                 onClick={() => {
                                   if (

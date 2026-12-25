@@ -741,6 +741,7 @@ export function MarkdownPreviewEditor({
           <div className="flex flex-wrap items-center gap-1.5">
             <Button
               data-testid="md-conflict-overwrite"
+              data-voice-risk="never"
               loading={saving}
               onClick={() => void handleOverwriteSave()}
               size="compact"

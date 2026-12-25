@@ -150,6 +150,7 @@ export function RemoveComputerDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={!ready || busy}
             loading={busy}
             onClick={() => void confirm()}

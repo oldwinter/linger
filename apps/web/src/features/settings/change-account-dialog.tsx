@@ -137,6 +137,7 @@ export function ChangeAccountDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={!canSubmit}
             form={formId}
             loading={mutation.isPending}
@@ -217,6 +218,7 @@ export function ChangeAccountDialog({
                 )}
                 aria-pressed={showPassword}
                 className="absolute right-1.5 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-risk="never"
                 onClick={() => setShowPassword((value) => !value)}
                 type="button"
               >
