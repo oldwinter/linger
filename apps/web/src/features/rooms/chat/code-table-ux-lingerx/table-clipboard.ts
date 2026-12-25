@@ -77,6 +77,9 @@ export function sanitizeTableHref(
     ) {
       return null;
     }
+    if (parsed.protocol === "mailto:" && !parsed.pathname.trim()) {
+      return null;
+    }
     return parsed.href;
   } catch {
     return null;

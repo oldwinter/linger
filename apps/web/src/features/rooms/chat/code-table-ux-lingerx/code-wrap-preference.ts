@@ -58,7 +58,8 @@ export function clearCodeWrapPreference(): void {
   try {
     window.localStorage.removeItem(CODE_WRAP_STORAGE_KEY);
   } catch {
-    // Ignore storage removal errors in restricted contexts.
+    // Keep memory fallback active so read-only storage cannot re-read a stale value.
+    useMemoryFallback = true;
   }
   notifyPreferenceChange(CODE_WRAP_CHANGE_EVENT);
 }

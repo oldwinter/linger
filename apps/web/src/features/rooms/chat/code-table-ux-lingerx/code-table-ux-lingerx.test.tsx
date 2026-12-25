@@ -170,6 +170,90 @@ describe("Rich-text chat table copy & alignment", () => {
       container.querySelector(".tiptap-table-scroll-viewport"),
     ).toHaveClass("col-span-full");
   });
+
+  it("invokes navigator.clipboard.write and LAN HTTP execCommand fallback synchronously inside onClick", () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const originalClipboardItem = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "ClipboardItem",
+    );
+    const originalExecCommand = Object.getOwnPropertyDescriptor(
+      document,
+      "execCommand",
+    );
+
+    class FakeClipboardItem {
+      constructor(public readonly payloads: Record<string, Blob>) {}
+    }
+
+    try {
+      const writeSpy = vi.fn(() => Promise.resolve());
+      Object.defineProperty(globalThis, "ClipboardItem", {
+        configurable: true,
+        value: FakeClipboardItem,
+        writable: true,
+      });
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { write: writeSpy },
+        writable: true,
+      });
+
+      const { unmount } = render(
+        <MessageMarkdown authorKind="agent" body={ALIGNED_TABLE_MD} />,
+      );
+      const button = screen.getByRole("button", {
+        name: "Copy table as rich text",
+      });
+
+      // Must fire synchronously inside click before any microtask/await.
+      fireEvent.click(button);
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+      unmount();
+
+      // LAN HTTP non-secure context: navigator.clipboard is undefined, so
+      // document.execCommand("copy") must run synchronously inside onClick.
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: undefined,
+        writable: true,
+      });
+      const execCopy = vi.fn(() => true);
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: execCopy,
+      });
+
+      render(<MessageMarkdown authorKind="agent" body={ALIGNED_TABLE_MD} />);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Copy table as rich text" }),
+      );
+      expect(execCopy).toHaveBeenCalledWith("copy");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+      if (originalClipboardItem) {
+        Object.defineProperty(
+          globalThis,
+          "ClipboardItem",
+          originalClipboardItem,
+        );
+      } else {
+        delete (globalThis as { ClipboardItem?: unknown }).ClipboardItem;
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, "execCommand", originalExecCommand);
+      } else {
+        delete (document as { execCommand?: unknown }).execCommand;
+      }
+    }
+  });
 });
 
 describe("Long code block word-wrap toggle & preference store", () => {
@@ -276,6 +360,19 @@ describe("Long code block word-wrap toggle & preference store", () => {
     expect(readCodeWrapPreference()).toBe(false);
   });
 
+  it("keeps cleared state in memory when removeItem throws on read-only storage", () => {
+    window.localStorage.setItem(CODE_WRAP_STORAGE_KEY, "true");
+    expect(readCodeWrapPreference()).toBe(true);
+
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new DOMException("Read-only storage", "SecurityError");
+    });
+
+    clearCodeWrapPreference();
+    expect(readCodeWrapPreference()).toBe(false);
+    expect(hasCodeWrapPreference()).toBe(false);
+  });
+
   it("supports per-block override while honoring global default and resets on clear", () => {
     const { container } = render(
       <MessageMarkdown
@@ -347,10 +444,21 @@ describe("Long code block word-wrap toggle & preference store", () => {
     const pre = container.querySelector("pre")!;
     const code = container.querySelector("code")!;
 
+    expect(container.querySelector(".message-code-meta")).toHaveClass(
+      "overflow-hidden",
+      "whitespace-nowrap",
+    );
+    expect(toggle).toHaveTextContent("Wrap");
+    expect(toggle).toHaveAttribute("title", "Wrap long code lines");
+    expect(toggle.querySelector("span")).toHaveClass("max-[420px]:sr-only");
+
     expect(expand).toHaveAttribute("aria-expanded", "false");
     expect(code).not.toHaveTextContent("item_28");
 
     fireEvent.click(toggle);
+    expect(toggle).toHaveTextContent("No wrap");
+    expect(toggle).toHaveAttribute("title", "Scroll code horizontally");
+    expect(toggle).not.toHaveClass("text-app-ink");
     expect(pre).toHaveAttribute("data-code-wrap", "true");
     expect(pre).toHaveClass("whitespace-pre-wrap", "break-words");
     expect(code).toHaveAttribute("data-code-wrap", "true");

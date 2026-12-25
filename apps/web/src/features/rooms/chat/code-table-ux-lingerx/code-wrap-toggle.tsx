@@ -10,9 +10,11 @@ import { codeTableUxMessages as m } from "./code-table-ux-lingerx.messages";
  * `MarkdownCodeBlock`'s `.message-code-actions` bar (skipped for Mermaid).
  */
 export function CodeWrapToggle({
+  collapsible = false,
   onToggle,
   wrapped,
 }: {
+  readonly collapsible?: boolean;
   readonly onToggle: () => void;
   readonly wrapped: boolean;
 }) {
@@ -26,14 +28,16 @@ export function CodeWrapToggle({
     <button
       aria-label={ariaLabel}
       aria-pressed={wrapped}
-      className={`message-code-toggle cursor-pointer whitespace-nowrap${wrapped ? " text-app-ink" : ""}`}
+      className="message-code-toggle cursor-pointer whitespace-nowrap"
       data-code-wrap-toggle="true"
       onClick={onToggle}
-      title={label}
+      title={ariaLabel}
       type="button"
     >
       <Icon icon={wrapped ? ScrollHorizontalIcon : TextWrapIcon} size={13} />
-      <span>{label}</span>
+      <span className={collapsible ? "max-[420px]:sr-only" : undefined}>
+        {label}
+      </span>
     </button>
   );
 }

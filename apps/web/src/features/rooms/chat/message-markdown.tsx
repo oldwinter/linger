@@ -1274,11 +1274,11 @@ function MarkdownCodeBlock({
       data-language={language}
     >
       <div className="message-code-header">
-        <div className="message-code-meta">
-          <span className="message-code-lang">
+        <div className="message-code-meta overflow-hidden whitespace-nowrap">
+          <span className="message-code-lang truncate">
             {language ?? t(chatMessages.codeBlockDefaultLabel)}
           </span>
-          <span className="message-code-lines">
+          <span className="message-code-lines shrink-0">
             {t(chatMessages.codeLineCount, { count: lineCount })}
           </span>
         </div>
@@ -1305,7 +1305,11 @@ function MarkdownCodeBlock({
             </button>
           ) : null}
           {!isMermaid && (
-            <CodeWrapToggle onToggle={toggleWrap} wrapped={isWrapped} />
+            <CodeWrapToggle
+              collapsible={collapsible}
+              onToggle={toggleWrap}
+              wrapped={isWrapped}
+            />
           )}
           {!isMermaid && (
             <CodeDownloadButton code={normalizedCode} language={language} />

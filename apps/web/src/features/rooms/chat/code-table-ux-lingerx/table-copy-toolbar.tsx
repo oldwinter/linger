@@ -9,14 +9,16 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
 import { codeTableUxMessages as m } from "./code-table-ux-lingerx.messages";
+import { copyTableElementToClipboard } from "./table-clipboard";
 
 type CopyState = "idle" | "copied" | "failed";
 
 /**
  * Compact top-right rich-text table copy bar mounted inside
  * `.tiptap-table-scroll-wrapper` above `.tiptap-table-scroll-viewport` so table
- * column headers are never occluded. Lazy-loads the DOM serializer and
- * clipboard writer only on click so Room Chat static JS closure stays lean.
+ * column headers are never occluded. Invokes clipboard writes synchronously
+ * inside the click handler to preserve user activation in Safari/WebKit and
+ * LAN HTTP `execCommand("copy")` fallbacks.
  */
 export function TableCopyToolbar({
   hasQuoteAction = false,
@@ -61,18 +63,14 @@ export function TableCopyToolbar({
   const handleCopy = () => {
     const table = tableRef.current;
     if (!table) return;
-    void import("./table-clipboard")
-      .then(({ copyTableElementToClipboard }) =>
-        copyTableElementToClipboard(table),
-      )
-      .then(
-        () => {
-          if (mountedRef.current) setCopyState("copied");
-        },
-        () => {
-          if (mountedRef.current) setCopyState("failed");
-        },
-      );
+    void copyTableElementToClipboard(table).then(
+      () => {
+        if (mountedRef.current) setCopyState("copied");
+      },
+      () => {
+        if (mountedRef.current) setCopyState("failed");
+      },
+    );
   };
 
   return (
