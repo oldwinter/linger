@@ -46,4 +46,20 @@ func TestSegmentKeyGoldenVectorsMatchTypeScript(t *testing.T) {
 	if got != want {
 		t.Fatalf("golden vector mismatch: got %q, want %q", got, want)
 	}
+
+	// Cross-tier BOM (U+FEFF) and NEL (U+0085) edge whitespace must trim
+	// identically in Go and TypeScript so segment keys and signatures never drift.
+	bomAndNel := SegmentKey("\uFEFFlinger\u0085", []string{"\uFEFFmsg-1\u0085", "\uFEFF\u0085", "\u0085msg-2\uFEFF"})
+	if bomAndNel != want {
+		t.Fatalf("BOM/NEL cross-tier vector mismatch: got %q, want %q", bomAndNel, want)
+	}
+	if blank := SegmentKey("linger", []string{"\uFEFF", "\u0085", "\uFEFF \u0085"}); blank != "" {
+		t.Fatalf("BOM/NEL-only IDs must produce empty key, got %q", blank)
+	}
+
+	sigBase := EntrySignature([]Entry{{ID: "msg-1", Kind: "agent_progress", Status: "completed"}})
+	sigBOM := EntrySignature([]Entry{{ID: "\uFEFFmsg-1\u0085", Kind: "\u0085agent_progress\uFEFF", Status: "\uFEFFcompleted\u0085"}})
+	if sigBase == "" || sigBOM != sigBase {
+		t.Fatalf("EntrySignature BOM/NEL mismatch: got %q, want %q", sigBOM, sigBase)
+	}
 }

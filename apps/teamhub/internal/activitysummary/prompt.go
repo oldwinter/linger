@@ -25,8 +25,12 @@ const (
 	MaxDetailChars = 600
 	// MaxContextChars caps supplementary metadata text across entries.
 	MaxContextChars = 300
+	// MaxActorRunes caps sanitized actor display names.
+	MaxActorRunes = 48
 	// MaxToolNameRunes caps normalized action/tool labels.
 	MaxToolNameRunes = 64
+	// MaxEntryIDRunes caps sanitized entry IDs retained on queued entries.
+	MaxEntryIDRunes = 128
 )
 
 // Entry is the minimal-disclosure description of one collapsed activity item.
@@ -42,14 +46,125 @@ type Entry struct {
 }
 
 var (
-	reInlineSecret = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:th_run|th_agent|th_sess|lmc)_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
-	reBearerToken  = regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	reInlineSecret     = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:th_run|th_agent|th_sess|lmc)_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	reBearerToken      = regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	reKeyValueSecret   = regexp.MustCompile(`(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|pwd|token|secret)\s*[:=]\s*[^\s,;]{4,}`)
+	rePEMHeader        = regexp.MustCompile(`(?i)-{3,}\s*BEGIN [A-Z0-9 ]{1,40}KEY\s*-{3,}`)
+	reModelDelimiter   = regexp.MustCompile(`<\|[^|>]{0,64}\|>`)
+	reAngleDelimiter   = regexp.MustCompile(`<{1,2}/?[A-Za-z][^>]{0,64}>{1,2}`)
+	reFenceOrRule      = regexp.MustCompile("```+|~~~+|#{2,}|-{3,}|={3,}")
+	reBracketDirective = regexp.MustCompile(`(?i)\[\s*/?\s*(?:inst|sys|system|assistant|user|prompt|instruction|ignore|override)[^\]]{0,64}\]`)
 )
 
+var allowedEntryKinds = map[string]string{
+	"agent_comm":      "agent_comm",
+	"agent_dispatch":  "agent_dispatch",
+	"agent_progress":  "agent_progress",
+	"room_notice":     "room_notice",
+	"settled_card":    "settled_card",
+	"background_task": "background_task",
+	"work_item":       "work_item",
+	"memory_update":   "memory_update",
+}
+
+var allowedEntryStatuses = map[string]string{
+	"planned":              "planned",
+	"queued":               "queued",
+	"pending":              "pending",
+	"running":              "running",
+	"in_progress":          "in_progress",
+	"waiting":              "waiting",
+	"waiting_for_approval": "waiting_for_approval",
+	"open":                 "open",
+	"completed":            "completed",
+	"done":                 "done",
+	"resolved":             "resolved",
+	"failed":               "failed",
+	"error":                "error",
+	"canceled":             "canceled",
+	"cancelled":            "cancelled",
+	"timed_out":            "timed_out",
+	"timeout":              "timeout",
+	"blocked":              "blocked",
+	"skipped":              "skipped",
+	"stopped":              "stopped",
+	"idle":                 "idle",
+	"approved":             "approved",
+	"rejected":             "rejected",
+	"denied":               "denied",
+	"answered":             "answered",
+	"submitted":            "submitted",
+	"dismissed":            "dismissed",
+	"expired":              "expired",
+	"confirmed":            "confirmed",
+	"declined":             "declined",
+	"closed":               "closed",
+	"accepted":             "accepted",
+	"executing":            "executing",
+	"authorizing":          "authorizing",
+}
+
+// NormalizeEntryKind returns the canonical whitelisted activity kind, or ""
+// if raw is not in the supported OpenAPI enum set.
+func NormalizeEntryKind(raw string) string {
+	key := strings.ToLower(trimSegmentWhitespace(stripControlAndFormat(raw)))
+	return allowedEntryKinds[key]
+}
+
+// NormalizeEntryStatus returns a canonical whitelisted status token, or "" if
+// raw is unrecognized or contains attacker-controlled prose/injection payloads.
+func NormalizeEntryStatus(raw string) string {
+	cleaned := strings.ToLower(sanitizePromptText(raw))
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = strings.ReplaceAll(cleaned, "-", "_")
+	cleaned = strings.ReplaceAll(cleaned, " ", "_")
+	return allowedEntryStatuses[cleaned]
+}
+
+// SanitizeActor applies minimal-disclosure cleaning, secret scrubbing,
+// delimiter stripping, and rune truncation to an activity actor display name.
+func SanitizeActor(raw string) string {
+	s := stripControlAndFormat(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.ContainsAny(s, "/\\") {
+		s = KeyArg(s)
+	}
+	s = scrubInlineSecrets(sanitizePromptText(s))
+	return truncateRunes(strings.TrimSpace(s), MaxActorRunes)
+}
+
+// SanitizeSubject strips control/format characters and prompt-injection
+// delimiters, scrubs inline secrets, and caps length at MaxEntrySubjectRunes.
+func SanitizeSubject(raw string) string {
+	s := scrubInlineSecrets(sanitizePromptText(raw))
+	return truncateRunes(strings.TrimSpace(s), MaxEntrySubjectRunes)
+}
+
+// SanitizeEntry normalizes and scrubs every field of an Entry before it enters
+// the background queue or prompt builder.
+func SanitizeEntry(entry Entry) Entry {
+	return Entry{
+		ID:      truncateRunes(trimSegmentWhitespace(stripControlAndFormat(entry.ID)), MaxEntryIDRunes),
+		Kind:    NormalizeEntryKind(entry.Kind),
+		Actor:   SanitizeActor(entry.Actor),
+		Action:  NormalizeToolName(entry.Action),
+		Subject: SanitizeSubject(entry.Subject),
+		Status:  NormalizeEntryStatus(entry.Status),
+		Target:  KeyArg(entry.Target),
+	}
+}
+
 // NormalizeToolName strips runtime-specific namespace prefixes such as
-// "default_api:", "functions.", "mcp_tools_", and "mcp__server__tool".
+// "default_api:", "functions.", "mcp_tools_", and "mcp__server__tool",
+// removes control characters and prompt-injection delimiters, reduces any
+// embedded URLs or paths to minimal-disclosure form, and scrubs inline secrets.
 func NormalizeToolName(raw string) string {
-	s := sanitizeInline(raw)
+	s := stripControlAndFormat(raw)
 	if s == "" {
 		return ""
 	}
@@ -61,24 +176,31 @@ func NormalizeToolName(raw string) string {
 	}
 	if rest, ok := strings.CutPrefix(s, "mcp__"); ok {
 		parts := strings.Split(rest, "__")
-		if len(parts) >= 2 && strings.TrimSpace(parts[len(parts)-1]) != "" {
-			s = strings.TrimSpace(parts[len(parts)-1])
+		if len(parts) >= 2 && trimSegmentWhitespace(parts[len(parts)-1]) != "" {
+			s = trimSegmentWhitespace(parts[len(parts)-1])
 		}
 	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.ContainsAny(s, "/\\") {
+		s = KeyArg(s)
+	}
+	s = scrubInlineSecrets(sanitizePromptText(s))
 	return truncateRunes(strings.TrimSpace(s), MaxToolNameRunes)
 }
 
-// KeyArg extracts only a safe basename or URL hostname from raw, scrubbing
-// control characters and secret-like tokens, then truncating to MaxKeyArgRunes.
+// KeyArg extracts only a safe basename or URL hostname from raw, stripping
+// control/format characters and prompt-injection delimiters, scrubbing
+// secret-like tokens, then truncating to MaxKeyArgRunes.
 func KeyArg(raw string) string {
-	s := sanitizeInline(raw)
+	s := stripControlAndFormat(raw)
 	if s == "" {
 		return ""
 	}
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		if parsed, err := url.Parse(s); err == nil && parsed.Hostname() != "" {
-			return truncateRunes(parsed.Hostname(), MaxKeyArgRunes)
+			host := scrubInlineSecrets(sanitizePromptText(parsed.Hostname()))
+			return truncateRunes(strings.TrimSpace(host), MaxKeyArgRunes)
 		}
 	}
 	if strings.ContainsAny(s, "/\\") {
@@ -88,7 +210,7 @@ func KeyArg(raw string) string {
 			s = base
 		}
 	}
-	s = scrubInlineSecrets(s)
+	s = scrubInlineSecrets(sanitizePromptText(s))
 	return truncateRunes(strings.TrimSpace(s), MaxKeyArgRunes)
 }
 
@@ -144,26 +266,27 @@ func BuildPrompt(entries []Entry) (instructions string, prompt string) {
 }
 
 func formatPromptEntry(entry Entry, detailBudget, contextBudget *int) string {
-	kind := truncateRunes(sanitizeInline(entry.Kind), 32)
+	clean := SanitizeEntry(entry)
+	kind := clean.Kind
 	if kind == "" {
 		kind = "activity"
 	}
 	var parts []string
 	parts = append(parts, "["+kind+"]")
 
-	if actor := consumeBudget(truncateRunes(sanitizeInline(entry.Actor), 48), contextBudget); actor != "" {
+	if actor := consumeBudget(clean.Actor, contextBudget); actor != "" {
 		parts = append(parts, actor)
 	}
-	if action := consumeBudget(NormalizeToolName(entry.Action), contextBudget); action != "" {
+	if action := consumeBudget(clean.Action, contextBudget); action != "" {
 		parts = append(parts, action)
 	}
-	if target := consumeBudget(KeyArg(entry.Target), contextBudget); target != "" {
+	if target := consumeBudget(clean.Target, contextBudget); target != "" {
 		parts = append(parts, "target="+target)
 	}
-	if status := consumeBudget(truncateRunes(sanitizeInline(entry.Status), 32), contextBudget); status != "" {
+	if status := consumeBudget(clean.Status, contextBudget); status != "" {
 		parts = append(parts, "status="+status)
 	}
-	if subject := consumeBudget(truncateRunes(scrubInlineSecrets(sanitizeInline(entry.Subject)), MaxEntrySubjectRunes), detailBudget); subject != "" {
+	if subject := consumeBudget(clean.Subject, detailBudget); subject != "" {
 		parts = append(parts, subject)
 	}
 	return strings.Join(parts, " ")
@@ -183,27 +306,51 @@ func consumeBudget(text string, budget *int) string {
 	return clipped
 }
 
-func sanitizeInline(raw string) string {
+func stripControlAndFormat(raw string) string {
 	if raw == "" {
 		return ""
 	}
 	mapped := strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' {
+		switch r {
+		case '\n', '\r', '\t', '\v', '\f', '\u0085', '\u2028', '\u2029':
 			return ' '
 		}
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
 			return -1
 		}
 		return r
 	}, raw)
-	return strings.TrimSpace(reWhitespace.ReplaceAllString(mapped, " "))
+	return trimSegmentWhitespace(reWhitespace.ReplaceAllString(mapped, " "))
+}
+
+func sanitizePromptText(raw string) string {
+	s := stripControlAndFormat(raw)
+	if s == "" {
+		return ""
+	}
+	s = rePEMHeader.ReplaceAllString(s, " ")
+	s = reModelDelimiter.ReplaceAllString(s, " ")
+	s = reAngleDelimiter.ReplaceAllString(s, " ")
+	s = reBracketDirective.ReplaceAllString(s, " ")
+	s = reFenceOrRule.ReplaceAllString(s, " ")
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case '<', '>', '`', '[', ']':
+			return ' '
+		default:
+			return r
+		}
+	}, s)
+	return trimSegmentWhitespace(reWhitespace.ReplaceAllString(s, " "))
 }
 
 func scrubInlineSecrets(s string) string {
 	if s == "" {
 		return ""
 	}
+	s = rePEMHeader.ReplaceAllString(s, "[Redacted]")
 	s = reBearerToken.ReplaceAllString(s, "[Redacted]")
+	s = reKeyValueSecret.ReplaceAllString(s, "[Redacted]")
 	s = reInlineSecret.ReplaceAllString(s, "[Redacted]")
 	return s
 }

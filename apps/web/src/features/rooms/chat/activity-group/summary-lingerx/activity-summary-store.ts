@@ -22,6 +22,7 @@ interface BatchResponsePayload {
 
 const MAX_SUMMARY_CACHE = 2048;
 const MAX_ASKED_KEYS = 4096;
+const MAX_TRACKED_ROOMS = 64;
 const BATCH_DEBOUNCE_MS = 40;
 const FALLBACK_POLL_DELAYS_MS = [3500, 6000] as const;
 
@@ -141,8 +142,26 @@ class ActivitySummaryStore {
         clearTimeout(roomState.pollTimer);
         roomState.pollTimer = undefined;
       }
+      this.#cleanupRoomIfIdle(roomId);
     }
     this.#emit(key);
+  }
+
+  /** Returns the number of currently pending segment keys (all rooms or one). */
+  pendingCount(roomId?: string): number {
+    if (roomId !== undefined) {
+      return this.#rooms.get(roomId)?.pendingItems.size ?? 0;
+    }
+    let total = 0;
+    for (const roomState of this.#rooms.values()) {
+      total += roomState.pendingItems.size;
+    }
+    return total;
+  }
+
+  /** Returns the number of rooms currently tracked with active queues/timers. */
+  trackedRoomCount(): number {
+    return this.#rooms.size;
   }
 
   /** Clears all cached entries and timers (test helper). */
@@ -160,6 +179,9 @@ class ActivitySummaryStore {
   #getOrCreateRoomState(roomId: string, api: TeamHubApi): RoomBatchState {
     let state = this.#rooms.get(roomId);
     if (!state) {
+      if (this.#rooms.size >= MAX_TRACKED_ROOMS) {
+        this.#evictOldestRoom();
+      }
       state = {
         api,
         queued: new Map(),
@@ -171,6 +193,21 @@ class ActivitySummaryStore {
       this.#rooms.set(roomId, state);
     }
     return state;
+  }
+
+  #evictOldestRoom(): void {
+    const oldestKey = this.#rooms.keys().next().value;
+    if (oldestKey === undefined) return;
+    const oldest = this.#rooms.get(oldestKey);
+    if (oldest) {
+      if (oldest.batchTimer) clearTimeout(oldest.batchTimer);
+      if (oldest.pollTimer) clearTimeout(oldest.pollTimer);
+      oldest.batchTimer = undefined;
+      oldest.pollTimer = undefined;
+      oldest.queued.clear();
+      oldest.pendingItems.clear();
+    }
+    this.#rooms.delete(oldestKey);
   }
 
   #markAsked(key: string): void {
@@ -232,6 +269,9 @@ class ActivitySummaryStore {
         return;
       }
       if (!payload) {
+        if (readOnlyPoll && state.pendingItems.size > 0) {
+          this.#scheduleFallbackPoll(roomId, state);
+        }
         return;
       }
 
@@ -298,8 +338,11 @@ class ActivitySummaryStore {
   #scheduleFallbackPoll(roomId: string, state: RoomBatchState): void {
     if (state.pollTimer) return;
     if (state.pollAttempt >= FALLBACK_POLL_DELAYS_MS.length) {
-      // Stop polling after 2 read-only fallback attempts; SSE will still
-      // hydrate if generation completes later.
+      // Fallback polling exhausted: release pending state and timer references
+      // so abandoned or failed rooms cannot retain memory indefinitely.
+      state.pendingItems.clear();
+      state.pollAttempt = 0;
+      state.refetchAfterFlight = false;
       return;
     }
     const delay = FALLBACK_POLL_DELAYS_MS[state.pollAttempt]!;

@@ -554,7 +554,7 @@ func (s *Service) runJob(job summaryJob) {
 	cleaned := Summary{
 		Zh:    CleanSummary(rawSummary.Zh),
 		En:    CleanSummary(rawSummary.En),
-		Model: truncateRunes(sanitizeInline(rawSummary.Model), 120),
+		Model: truncateRunes(stripControlAndFormat(rawSummary.Model), 120),
 	}
 	if !cleaned.NonEmpty() {
 		// Invalid or generic output enters per-key cooldown without tripping
@@ -634,7 +634,7 @@ func deduplicateItems(raw []BatchItem, maxItems int) []BatchItem {
 		if len(out) >= maxItems {
 			break
 		}
-		key := strings.TrimSpace(item.SegmentKey)
+		key := trimSegmentWhitespace(item.SegmentKey)
 		if key == "" {
 			continue
 		}
@@ -650,6 +650,8 @@ func deduplicateItems(raw []BatchItem, maxItems int) []BatchItem {
 
 func cloneEntries(entries []Entry) []Entry {
 	cp := make([]Entry, len(entries))
-	copy(cp, entries)
+	for i, entry := range entries {
+		cp[i] = SanitizeEntry(entry)
+	}
 	return cp
 }

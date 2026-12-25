@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/activitysummary"
@@ -14,6 +16,16 @@ import (
 const (
 	maxActivitySummaryBatchBodyBytes = 256 << 10
 	maxActivitySummaryEntriesPerItem = 40
+	// OpenAPI maxLength constraints (Unicode code points) from
+	// contracts/openapi/components/activity-group-summary.yaml.
+	maxActivitySummarySegmentKeyLen = 96
+	maxActivitySummarySignatureLen  = 96
+	maxActivitySummaryEntryIDLen    = 128
+	maxActivitySummaryActorLen      = 80
+	maxActivitySummaryActionLen     = 120
+	maxActivitySummarySubjectLen    = 220
+	maxActivitySummaryStatusLen     = 48
+	maxActivitySummaryTargetLen     = 120
 )
 
 type activitySummaryRoomAuthorizer interface {
@@ -59,31 +71,57 @@ func (a *App) serveBatchActivityGroupSummaries(
 
 	items := make([]activitysummary.BatchItem, 0, len(req.Items))
 	for _, item := range req.Items {
-		segKey := strings.TrimSpace(item.SegmentKey)
-		if segKey == "" || len(segKey) > 96 || len(item.Entries) == 0 || len(item.Entries) > maxActivitySummaryEntriesPerItem {
+		rawSegKey := item.SegmentKey
+		rawSig := stringValue(item.EntrySignature)
+		segKey := strings.TrimSpace(rawSegKey)
+		if !validActivitySummaryTextLength(rawSegKey, maxActivitySummarySegmentKeyLen) ||
+			segKey == "" ||
+			hasControlRune(segKey) ||
+			!validActivitySummaryTextLength(rawSig, maxActivitySummarySignatureLen) ||
+			hasControlRune(rawSig) ||
+			len(item.Entries) == 0 ||
+			len(item.Entries) > maxActivitySummaryEntriesPerItem {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid activity group summary item")
 			return
 		}
 		entries := make([]activitysummary.Entry, 0, len(item.Entries))
 		for _, e := range item.Entries {
-			entryID := strings.TrimSpace(e.Id)
-			if entryID == "" || len(entryID) > 128 || !validActivitySummaryEntryKind(e.Kind) {
+			rawID := e.Id
+			entryID := strings.TrimSpace(rawID)
+			actor := stringValue(e.Actor)
+			action := stringValue(e.Action)
+			subject := stringValue(e.Subject)
+			status := stringValue(e.Status)
+			target := stringValue(e.Target)
+			if !validActivitySummaryTextLength(rawID, maxActivitySummaryEntryIDLen) ||
+				entryID == "" ||
+				!validActivitySummaryEntryKind(e.Kind) ||
+				!validActivitySummaryTextLength(actor, maxActivitySummaryActorLen) ||
+				!validActivitySummaryTextLength(action, maxActivitySummaryActionLen) ||
+				!validActivitySummaryTextLength(subject, maxActivitySummarySubjectLen) ||
+				!validActivitySummaryTextLength(status, maxActivitySummaryStatusLen) ||
+				!validActivitySummaryTextLength(target, maxActivitySummaryTargetLen) {
 				a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid activity group summary entry")
 				return
 			}
-			entries = append(entries, activitysummary.Entry{
+			sanitized := activitysummary.SanitizeEntry(activitysummary.Entry{
 				ID:      entryID,
 				Kind:    string(e.Kind),
-				Actor:   stringValue(e.Actor),
-				Action:  stringValue(e.Action),
-				Subject: stringValue(e.Subject),
-				Status:  stringValue(e.Status),
-				Target:  stringValue(e.Target),
+				Actor:   actor,
+				Action:  action,
+				Subject: subject,
+				Status:  status,
+				Target:  target,
 			})
+			if sanitized.ID == "" || sanitized.Kind == "" {
+				a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid activity group summary entry")
+				return
+			}
+			entries = append(entries, sanitized)
 		}
 		items = append(items, activitysummary.BatchItem{
 			SegmentKey:     segKey,
-			EntrySignature: stringValue(item.EntrySignature),
+			EntrySignature: strings.TrimSpace(rawSig),
 			Entries:        entries,
 		})
 	}
@@ -145,4 +183,20 @@ func validActivitySummaryEntryKind(kind httpapi.ActivityGroupSummaryEntryKind) b
 	default:
 		return false
 	}
+}
+
+func validActivitySummaryTextLength(raw string, maxRunes int) bool {
+	if !utf8.ValidString(raw) {
+		return false
+	}
+	return utf8.RuneCountInString(raw) <= maxRunes
+}
+
+func hasControlRune(raw string) bool {
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
+			return true
+		}
+	}
+	return false
 }

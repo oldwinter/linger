@@ -104,6 +104,16 @@ export function sha256HexUtf8(text: string): string {
   return hex;
 }
 
+// Shared cross-tier whitespace set matching Go's `isSegmentWhitespace`
+// (ASCII whitespace, Unicode Zs/line/paragraph separators, U+0085 NEL, and
+// U+FEFF BOM) so Go and Web never drift on leading/trailing whitespace.
+const SEGMENT_WHITESPACE_EDGE_RE =
+  /^[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]+|[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]+$/gu;
+
+function trimSegmentWhitespace(value: string): string {
+  return value.replace(SEGMENT_WHITESPACE_EDGE_RE, "");
+}
+
 /**
  * Computes `<scope>:<first 16 hex of SHA-256(scope + ":" + cleanIds.join("|"))>`.
  * Trims whitespace and drops empty IDs; returns "" when no IDs remain.
@@ -112,10 +122,11 @@ export function computeActivitySegmentKey(
   ids: readonly string[],
   scope: string = DEFAULT_ACTIVITY_SUMMARY_SCOPE,
 ): string {
-  const cleanScope = scope.trim() || DEFAULT_ACTIVITY_SUMMARY_SCOPE;
+  const cleanScope =
+    trimSegmentWhitespace(scope) || DEFAULT_ACTIVITY_SUMMARY_SCOPE;
   const cleanIds: string[] = [];
   for (const raw of ids) {
-    const trimmed = raw.trim();
+    const trimmed = trimSegmentWhitespace(raw);
     if (trimmed) cleanIds.push(trimmed);
   }
   if (cleanIds.length === 0) return "";
@@ -135,9 +146,11 @@ export function computeActivityEntrySignature(
 ): string {
   const parts: string[] = [];
   for (const entry of entries) {
-    const id = entry.id.trim();
+    const id = trimSegmentWhitespace(entry.id);
     if (!id) continue;
-    parts.push(`${id}|${entry.kind.trim()}|${(entry.status ?? "").trim()}`);
+    parts.push(
+      `${id}|${trimSegmentWhitespace(entry.kind)}|${trimSegmentWhitespace(entry.status ?? "")}`,
+    );
   }
   if (parts.length === 0) return "";
   return sha256HexUtf8(parts.join("\n")).slice(0, 16);

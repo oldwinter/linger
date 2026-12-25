@@ -5,12 +5,17 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
   TeamHubMessage,
+  TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import type { ActivityEntry } from "../activity-group-model";
+import {
+  type ActivityEntry,
+  workItemStatusGlyph,
+} from "../activity-group-model";
 import { AgentActivityGroup } from "../agent-activity-group";
+import type { RoomWorkItemStatusKind } from "../../use-room-work-items";
 import {
   activitySummaryStore,
   notifyRoomActivitySummariesReady,
@@ -19,7 +24,10 @@ import {
   buildActivitySummaryRequestItem,
   isActivityGroupSettled,
 } from "./payload-builder";
-import { computeActivitySegmentKey } from "./segment-key";
+import {
+  computeActivityEntrySignature,
+  computeActivitySegmentKey,
+} from "./segment-key";
 
 const TENANT_ID = "tenant-1";
 const ROOM_ID = "room-1";
@@ -97,6 +105,29 @@ describe("activity-group summary-lingerx", () => {
     expect(otherScope.startsWith("herdr:")).toBe(true);
 
     expect(computeActivitySegmentKey(["", "   "])).toBe("");
+
+    // Cross-tier BOM (U+FEFF) and NEL (U+0085) whitespace parity with Go.
+    const bomAndNel = computeActivitySegmentKey(
+      ["\uFEFFmsg-1\u0085", "\uFEFF\u0085", "\u0085msg-2\uFEFF"],
+      "\uFEFFlinger\u0085",
+    );
+    expect(bomAndNel).toBe(golden);
+    expect(
+      computeActivitySegmentKey(["\uFEFF", "\u0085", "\uFEFF \u0085"]),
+    ).toBe("");
+
+    const sigBase = computeActivityEntrySignature([
+      { id: "msg-1", kind: "agent_progress", status: "completed" },
+    ]);
+    const sigBomNel = computeActivityEntrySignature([
+      {
+        id: "\uFEFFmsg-1\u0085",
+        kind: "\u0085agent_progress\uFEFF",
+        status: "\uFEFFcompleted\u0085",
+      },
+    ]);
+    expect(sigBase).not.toBe("");
+    expect(sigBomNel).toBe(sigBase);
   });
 
   it("builds minimal-disclosure payloads and scrubs inline secrets", () => {
@@ -347,7 +378,7 @@ describe("activity-group summary-lingerx", () => {
     expect(postMock).toHaveBeenCalledTimes(1);
   });
 
-  it("treats groups with running background tasks or active room runs as unsettled", () => {
+  it("treats groups with running background tasks, active work items, or active room runs as unsettled", () => {
     const settledEntries = [
       makeCommEntry("s1", "Step 1"),
       makeCommEntry("s2", "Step 2"),
@@ -355,5 +386,127 @@ describe("activity-group summary-lingerx", () => {
     expect(isActivityGroupSettled(settledEntries, false)).toBe(true);
     expect(isActivityGroupSettled(settledEntries, true)).toBe(false);
     expect(isActivityGroupSettled([settledEntries[0]!], false)).toBe(false);
+
+    const makeWorkItemEntry = (
+      id: string,
+      statusKind: RoomWorkItemStatusKind,
+    ): ActivityEntry => {
+      const workItem: TeamHubWorkItem = {
+        assignees: [],
+        created_at: "2026-12-26T01:00:00Z",
+        created_by: SCOUT,
+        description: `Work item ${statusKind}`,
+        explicit_access_grants: [],
+        id,
+        kind: "task",
+        number: 1,
+        origin_room_id: ROOM_ID,
+        priority: "medium",
+        referenced_actors: [],
+        state:
+          statusKind === "completed" ||
+          statusKind === "failed" ||
+          statusKind === "canceled"
+            ? "resolved"
+            : "in_progress",
+        tenant_id: TENANT_ID,
+        title: `Work item ${statusKind}`,
+        updated_at: "2026-12-26T01:00:00Z",
+        updated_by: SCOUT,
+        version: 1,
+      };
+      return {
+        clickable: true,
+        createdAt: "2026-12-26T01:00:00Z",
+        id,
+        kind: "work_item",
+        statusGlyph: workItemStatusGlyph(statusKind),
+        statusKind,
+        workItem,
+      };
+    };
+
+    for (const activeStatus of [
+      "open",
+      "running",
+      "in_progress",
+      "waiting",
+      "waiting_for_approval",
+    ] as const) {
+      expect(
+        isActivityGroupSettled(
+          [
+            makeCommEntry("w-pre", "Prep"),
+            makeWorkItemEntry("wi-1", activeStatus),
+          ],
+          false,
+        ),
+        `work_item status ${activeStatus} must remain unsettled`,
+      ).toBe(false);
+    }
+
+    for (const terminalStatus of ["completed", "failed", "canceled"] as const) {
+      expect(
+        isActivityGroupSettled(
+          [
+            makeCommEntry("w-pre", "Prep"),
+            makeWorkItemEntry("wi-2", terminalStatus),
+          ],
+          false,
+        ),
+        `work_item status ${terminalStatus} should be settled`,
+      ).toBe(true);
+    }
+  });
+
+  it("clears pending room state and timers once fallback polling exhausts", async () => {
+    vi.useFakeTimers();
+    const entries = [
+      makeCommEntry("poll-1", "Step 1"),
+      makeCommEntry("poll-2", "Step 2"),
+    ];
+    const key = computeActivitySegmentKey(["poll-1", "poll-2"]);
+
+    const postMock = vi.fn().mockResolvedValue({
+      data: { summaries: {}, pending: [key] },
+      response: new Response(null, { status: 200 }),
+    });
+    const runtime = createTestTeamHubRuntime();
+    runtime.client.api.POST = postMock as typeof runtime.client.api.POST;
+
+    const item = buildActivitySummaryRequestItem(entries, DISPLAY_NAMES)!;
+    activitySummaryStore.request(runtime.client.api, ROOM_ID, item);
+
+    // 40ms initial batch -> enters pending and schedules poll 1 (3500ms).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(45);
+    });
+    expect(postMock).toHaveBeenCalledTimes(1);
+    expect(activitySummaryStore.pendingCount(ROOM_ID)).toBe(1);
+    expect(activitySummaryStore.trackedRoomCount()).toBe(1);
+
+    // Poll 1 (3500ms) -> still pending, schedules poll 2 (6000ms).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3500);
+    });
+    expect(postMock).toHaveBeenCalledTimes(2);
+    expect(activitySummaryStore.pendingCount(ROOM_ID)).toBe(1);
+
+    // Poll 2 (6000ms) -> exhausted, must clear pending state and release room entry.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(postMock).toHaveBeenCalledTimes(3);
+    expect(activitySummaryStore.pendingCount(ROOM_ID)).toBe(0);
+    expect(activitySummaryStore.trackedRoomCount()).toBe(0);
+
+    // Subsequent SSE notifications or extra elapsed time must not trigger leaks or calls.
+    await act(async () => {
+      notifyRoomActivitySummariesReady(ROOM_ID);
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(postMock).toHaveBeenCalledTimes(3);
+    expect(activitySummaryStore.pendingCount(ROOM_ID)).toBe(0);
+    expect(activitySummaryStore.trackedRoomCount()).toBe(0);
   });
 });
