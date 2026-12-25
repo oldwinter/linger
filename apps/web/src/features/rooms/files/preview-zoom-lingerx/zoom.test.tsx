@@ -5,6 +5,38 @@ import { zoomMessage } from "./gestures";
 import { PreviewZoom } from "./index";
 
 describe("preview zoom", () => {
+  it.each([375, 390])(
+    "keeps the card outside the scaled content at %ipx",
+    (width) => {
+      render(
+        <div style={{ width }}>
+          <MessageHtmlFragment html="<input>" title="Narrow editor" />
+        </div>,
+      );
+      const frame = screen.getByTitle<HTMLIFrameElement>("Narrow editor");
+      const content = frame.parentElement!;
+      const card = content.parentElement!;
+      const win = frame.contentWindow;
+      expect(card).toHaveClass("card-surface", "overflow-clip");
+      expect(card).toHaveStyle({ width: "100%" });
+      expect(frame).toHaveClass("w-full");
+      expect(frame).not.toHaveClass("card-surface");
+      for (const [deltaY, factor] of [
+        [-800, 3],
+        [800, 0.5],
+      ] as const) {
+        fireEvent.wheel(card, { ctrlKey: true, deltaY });
+        expect(parseFloat(content.style.width) * factor).toBeCloseTo(100);
+        expect(content.style.transform).toBe(`scale(${factor})`);
+        expect(card.style.transform).toBe("");
+        expect(parseFloat(card.style.height)).toBe(
+          parseFloat(frame.style.height) * factor,
+        );
+        expect(frame.contentWindow).toBe(win);
+      }
+    },
+  );
+
   it("preserves the live document and ignores other frame messages", () => {
     render(<MessageHtmlFragment html="<input>" title="Editor" />);
     const frame = screen.getByTitle<HTMLIFrameElement>("Editor");

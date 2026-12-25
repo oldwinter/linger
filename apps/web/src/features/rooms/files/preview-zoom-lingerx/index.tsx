@@ -179,8 +179,14 @@ export function PreviewZoom({
   return (
     <div
       ref={host}
-      className="group/zoom relative h-full min-h-0 w-full overflow-clip"
-      style={fragment ? { height: fragmentHeight * factor } : undefined}
+      // Paint the card on the clipping box itself. Only the scaled document
+      // belongs inside the clip, so its shadow and corners stay at CSS size.
+      className={`group/zoom relative min-h-0 overflow-clip ${fragment ? "card-surface card-wide" : "h-full w-full"}`}
+      style={
+        fragment
+          ? { width: "100%", height: fragmentHeight * factor }
+          : undefined
+      }
     >
       <div
         className="origin-top-left"

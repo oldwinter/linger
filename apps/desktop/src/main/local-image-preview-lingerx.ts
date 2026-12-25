@@ -8,6 +8,48 @@ const maxBytes = 10 * 1024 * 1024;
 const maxEdge = 640;
 const unavailable = { ok: false } as const;
 
+// Admit one file read/decode and retain only the latest waiting hover. The
+// pending request holds a path, never a file buffer or a renderer.
+export class LocalImageQueue {
+  #active?: AbortController;
+  #pending?: { start(): void; cancel(): void };
+
+  request(read: (signal: AbortSignal) => Promise<LocalImagePreview>) {
+    return new Promise<LocalImagePreview>((resolve) => {
+      const start = async () => {
+        const controller = new AbortController();
+        this.#active = controller;
+        try {
+          const result = await read(controller.signal);
+          resolve(controller.signal.aborted ? unavailable : result);
+        } catch {
+          resolve(unavailable);
+        } finally {
+          this.#active = undefined;
+          const next = this.#pending;
+          this.#pending = undefined;
+          next?.start();
+        }
+      };
+      if (!this.#active) {
+        void start();
+        return;
+      }
+      this.#pending?.cancel();
+      this.#pending = {
+        start: () => void start(),
+        cancel: () => resolve(unavailable),
+      };
+    });
+  }
+
+  cancel = () => {
+    this.#pending?.cancel();
+    this.#pending = undefined;
+    this.#active?.abort();
+  };
+}
+
 function imageType(data: Buffer) {
   if (data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") return "png";
   if (data.subarray(0, 3).toString("hex") === "ffd8ff") return "jpeg";

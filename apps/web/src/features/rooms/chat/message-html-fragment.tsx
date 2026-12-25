@@ -231,7 +231,7 @@ export function HtmlFragmentFrame({
       {nearViewport ? (
         <PreviewZoom fragmentHeight={height + 2} fragmentWidth={width}>
           <iframe
-            className="block card-surface card-wide"
+            className="block w-full border-0"
             data-html-fragment=""
             name={outerFrameName}
             onLoad={syncTheme}
