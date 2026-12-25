@@ -8,6 +8,7 @@ import { getLanguage } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { botFmMessages as m } from "./bot-fm.messages";
+import { botFmUxMessages as botFmUx } from "./bot-fm-ux.messages";
 import {
   type BotFmSignalKind,
   dispatchBotFmActivityEvent,
@@ -140,8 +141,10 @@ export function useBotFmEvents({
         ? roomsRef.current.find((item) => item.id === roomId)
         : undefined;
       const roomName = roomId
-        ? room?.name || room?.direct_peer?.display_name || "Room"
-        : "Workspace";
+        ? room?.name ||
+          room?.direct_peer?.display_name ||
+          t(botFmUx.fallbackRoomName)
+        : t(botFmUx.fallbackWorkspaceName);
       const summary =
         kind === "needs_you"
           ? t(m.eventNeedsYouSummary)

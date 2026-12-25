@@ -111,7 +111,11 @@ describe("MeetingCoachSidebar", () => {
     ).toBeInTheDocument();
 
     // Pin the risk card.
-    fireEvent.click(screen.getByRole("button", { name: "Pin to notes" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Pin Security / Compliance Gate to notes",
+      }),
+    );
     expect(onTogglePinCard).toHaveBeenCalledWith("card-risk", true);
 
     // Switch back to All and filter to Pinned only.
