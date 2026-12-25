@@ -449,7 +449,7 @@ describe("ModelRuntimePresetsPanel", () => {
     );
 
     const toggle = screen.getByRole("button", {
-      name: /Default run settings/i,
+      name: /Adjust/i,
     });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByLabelText(/Conversation memory length/i)).toBeNull();

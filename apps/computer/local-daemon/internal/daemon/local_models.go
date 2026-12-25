@@ -261,7 +261,7 @@ type localModelPresetProvider interface {
 // window when posture is missing, and falls back to the nominal catalog window
 // only when discovered is zero.
 func (d *Daemon) resolveLocalModelContextWindow(runtimeType, model string, discovered int) int {
-	base := 0
+	var base int
 	if effective := d.localModelEffectiveContextWindow(runtimeType, model); effective > 0 {
 		base = effective
 	} else if discovered > 0 {

@@ -1245,11 +1245,7 @@ func handleGetModelPresets(w http.ResponseWriter, r *http.Request, opts ModelPre
 			writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_read_failed", redact.Text(err.Error()))
 			return
 		}
-		writeLocalModelsControlOK(w, ModelPresetsListView{
-			Version:   doc.Version,
-			UpdatedAt: doc.UpdatedAt,
-			Presets:   doc.Presets,
-		})
+		writeLocalModelsControlOK(w, ModelPresetsListView(doc))
 		return
 	}
 	if !ValidModelID(modelID) {

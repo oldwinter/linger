@@ -5,7 +5,7 @@ export const modelRuntimePresetsMessages = defineMessages(
   {
     actionApplyReload: "Apply now & reload",
     actionApplyingReload: "Applying & reloading...",
-    actionCollapse: "Hide",
+    actionCollapse: "Collapse",
     actionCopyConfig: "Copy configuration",
     actionExpand: "Adjust",
     actionRestoreDefaults: "Restore defaults",

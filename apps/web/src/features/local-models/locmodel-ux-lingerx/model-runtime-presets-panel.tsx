@@ -410,14 +410,7 @@ export function ModelRuntimePresetsPanel({
       data-model-presets-panel=""
       data-model-presets-readonly={isEngineReadOnly ? "true" : "false"}
     >
-      <button
-        aria-controls={contentId}
-        aria-expanded={open}
-        className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/35"
-        data-presets-toggle=""
-        onClick={() => setOpen((current) => !current)}
-        type="button"
-      >
+      <div className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <Icon
             className="shrink-0 text-muted-foreground"
@@ -444,7 +437,14 @@ export function ModelRuntimePresetsPanel({
             </p>
           </div>
         </div>
-        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-muted-foreground">
+        <button
+          aria-controls={contentId}
+          aria-expanded={open}
+          className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+          data-presets-toggle=""
+          onClick={() => setOpen((current) => !current)}
+          type="button"
+        >
           <span>{t(open ? pm.actionCollapse : pm.actionExpand)}</span>
           <Icon
             className={cn(
@@ -454,8 +454,8 @@ export function ModelRuntimePresetsPanel({
             icon={ArrowDown01Icon}
             size={13}
           />
-        </span>
-      </button>
+        </button>
+      </div>
 
       {open ? (
         <div
@@ -961,6 +961,7 @@ export function ModelRuntimePresetsPanel({
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2.5">
                 <Button
                   data-presets-restore-defaults=""
+                  data-voice-risk="confirm"
                   disabled={controlsDisabled || (!hasCustomPreset && !dirty)}
                   loading={savingMode === "delete"}
                   onClick={() => void handleRestoreDefaults()}
@@ -982,6 +983,7 @@ export function ModelRuntimePresetsPanel({
                     <>
                       <Button
                         data-presets-save-next-load=""
+                        data-voice-risk="confirm"
                         disabled={controlsDisabled || !dirty}
                         loading={savingMode === "next_load"}
                         onClick={() => void handleSave(false)}
@@ -994,6 +996,7 @@ export function ModelRuntimePresetsPanel({
                       </Button>
                       <Button
                         data-presets-apply-reload=""
+                        data-voice-risk="confirm"
                         disabled={
                           reloadDisabled || (!dirty && !hasCustomPreset)
                         }
@@ -1010,6 +1013,7 @@ export function ModelRuntimePresetsPanel({
                   ) : (
                     <Button
                       data-presets-save=""
+                      data-voice-risk="confirm"
                       disabled={controlsDisabled || !dirty}
                       loading={savingMode === "next_load"}
                       onClick={() => void handleSave(false)}
