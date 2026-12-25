@@ -1853,3 +1853,129 @@ func TestPreGetSeqPerRoomClearsPreRunStatusesSSEAndPreservesOn503(t *testing.T) 
 		}
 	}
 }
+
+func TestSingleRoomEmptyRunStatusesPreservesOtherRoomActivityFallback(t *testing.T) {
+	fake, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(fake.Close)
+	fake.SeedAllFixtures()
+
+	targetURL, err := url.Parse(fake.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	var intercept atomic.Bool
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if intercept.Load() {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/room-activity") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"running_room_ids":["room_ops"],"failed_room_ids":[],"running_tasks":[]}`))
+				return
+			}
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/rooms/room_ops/run-statuses") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"UNAVAILABLE","message":"room_ops run-statuses 503"}}`))
+				return
+			}
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/rooms/room_general/run-statuses") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"items":[]}`))
+				return
+			}
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/rooms/room_general/runs/run_gen_a/cancel") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"run_id":"run_gen_a","status":"already_terminal"}`))
+				return
+			}
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	t.Cleanup(store.Close)
+	if _, err := store.LoginDirect(context.Background(), proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+
+	intercept.Store(true)
+
+	// 1. Full host refresh reports room_ops running while room_ops /run-statuses fails with 503
+	// so room_ops has no cached activeRuns row and relies solely on workingRoomIDs["room_ops"].
+	if err := store.RefreshActiveHost(context.Background()); err != nil {
+		t.Fatalf("RefreshActiveHost: %v", err)
+	}
+	if runs := store.RoomRunStatuses("room_ops"); len(runs) != 0 {
+		t.Fatalf("expected no cached run rows for room_ops after 503, got %+v", runs)
+	}
+	snap := store.Snapshot()
+	if !snap.HasRoomRunningActivity("room_ops") {
+		t.Fatalf("expected room_ops HasRoomRunningActivity=true after /room-activity + 503 fallback")
+	}
+	if snap.HasRoomRunningActivity("room_general") {
+		t.Fatalf("expected room_general HasRoomRunningActivity=false initially")
+	}
+
+	// 2. Initial LoadRoomMessages on room_general returning empty {"items":[]} must NOT clear room_ops.
+	if err := store.LoadRoomMessages(context.Background(), "room_general", false); err != nil {
+		t.Fatalf("LoadRoomMessages(initial): %v", err)
+	}
+	snap = store.Snapshot()
+	if !snap.HasRoomRunningActivity("room_ops") {
+		t.Fatalf("initial LoadRoomMessages on room_general cleared room_ops HasRoomRunningActivity")
+	}
+	if snap.HasRoomRunningActivity("room_general") {
+		t.Fatalf("expected room_general HasRoomRunningActivity=false after initial empty load")
+	}
+
+	// 3. Pagination LoadRoomMessages on room_general returning empty {"items":[]} must NOT clear room_ops.
+	if err := store.LoadRoomMessages(context.Background(), "room_general", true); err != nil {
+		t.Fatalf("LoadRoomMessages(older): %v", err)
+	}
+	snap = store.Snapshot()
+	if !snap.HasRoomRunningActivity("room_ops") {
+		t.Fatalf("pagination LoadRoomMessages on room_general cleared room_ops HasRoomRunningActivity")
+	}
+	if snap.HasRoomRunningActivity("room_general") {
+		t.Fatalf("expected room_general HasRoomRunningActivity=false after pagination empty load")
+	}
+
+	// 4. Single-room cancel/reconcile on room_general must clear room_general without clearing room_ops.
+	now := time.Now().UTC().Truncate(time.Second)
+	store.mu.Lock()
+	store.activeRuns = append(store.activeRuns, api.RoomRunStatus{
+		RunID:        "run_gen_a",
+		RoomID:       "room_general",
+		Agent:        api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+		Status:       "active",
+		EventOrdinal: 5,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	})
+	store.updateWorkingRoomLocked("room_general")
+	store.mu.Unlock()
+
+	if !store.Snapshot().HasRoomRunningActivity("room_general") {
+		t.Fatalf("expected room_general HasRoomRunningActivity=true with active run_gen_a")
+	}
+	res, err := store.CancelRunWithRequestID(context.Background(), "room_general", "run_gen_a", "req-cross-room")
+	if err != nil || res.Status != "already_terminal" {
+		t.Fatalf("CancelRunWithRequestID: res=%+v err=%v", res, err)
+	}
+	snap = store.Snapshot()
+	if !snap.HasRoomRunningActivity("room_ops") {
+		t.Fatalf("single-room cancel on room_general cleared room_ops HasRoomRunningActivity")
+	}
+	if snap.HasRoomRunningActivity("room_general") {
+		t.Fatalf("expected room_general HasRoomRunningActivity=false after already_terminal cancel")
+	}
+}

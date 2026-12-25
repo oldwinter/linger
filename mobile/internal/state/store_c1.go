@@ -1734,7 +1734,7 @@ func (s *AppStore) CancelRunWithRequestID(ctx context.Context, roomID, runID, re
 			if !foundActive {
 				s.recordConfirmedTerminalIDLocked(roomID, runID)
 			}
-			s.rebuildWorkingRoomsLocked()
+			s.updateWorkingRoomLocked(roomID)
 			delete(s.cancelAttemptSeq, attemptKey)
 			s.transientError = ""
 			s.statusMessage = i18n.T("state.toast.run_cancel_requested")
@@ -1919,7 +1919,7 @@ func (s *AppStore) dropActiveRunLocked(roomID, runID string) {
 	}
 	if changed {
 		s.activeRuns = next
-		s.rebuildWorkingRoomsLocked()
+		s.updateWorkingRoomLocked(roomID)
 		s.pruneRunMutationSeqLocked()
 	}
 	s.pruneCancelAttemptSeqForRoomLocked(roomID)
@@ -2073,7 +2073,7 @@ func (s *AppStore) mergeAlreadyTerminalRefreshLocked(roomID, canceledRunID strin
 		return next[i].UpdatedAt.After(next[j].UpdatedAt)
 	})
 	s.activeRuns = next
-	s.rebuildWorkingRoomsLocked()
+	s.updateWorkingRoomLocked(roomID)
 	s.pruneCancelAttemptSeqForRoomLocked(roomID)
 }
 
@@ -2390,7 +2390,7 @@ func (s *AppStore) handleLiveRoomEvent(ctx context.Context, gen uint64, ev api.R
 				s.recordTerminalRunLocked(run)
 				delete(s.cancelAttemptSeq, cancelAttemptKey(run.RoomID, run.RunID))
 			}
-			s.rebuildWorkingRoomsLocked()
+			s.updateWorkingRoomLocked(run.RoomID)
 			s.mu.Unlock()
 		}
 		s.ScheduleStudioSnapshotRefresh()
@@ -2471,9 +2471,28 @@ func (s *AppStore) mergeRoomRunsSinceLocked(roomID string, runs []api.RoomRunSta
 		return next[i].UpdatedAt.After(next[j].UpdatedAt)
 	})
 	s.activeRuns = next
-	s.rebuildWorkingRoomsLocked()
+	s.updateWorkingRoomLocked(roomID)
 	s.pruneCancelAttemptSeqForRoomLocked(roomID)
 	s.pruneRunMutationSeqLocked()
+}
+
+// updateWorkingRoomLocked recomputes s.workingRoomIDs only for roomID without
+// clearing working indicators recorded for other rooms (such as a room reported
+// running by /room-activity whose /run-statuses GET failed with 503).
+func (s *AppStore) updateWorkingRoomLocked(roomID string) {
+	if roomID == "" {
+		return
+	}
+	if s.workingRoomIDs == nil {
+		s.workingRoomIDs = make(map[string]bool)
+	}
+	for _, run := range s.activeRuns {
+		if run.RoomID == roomID && run.Status == "active" && !run.Replied {
+			s.workingRoomIDs[roomID] = true
+			return
+		}
+	}
+	delete(s.workingRoomIDs, roomID)
 }
 
 func (s *AppStore) rebuildWorkingRoomsLocked() {
