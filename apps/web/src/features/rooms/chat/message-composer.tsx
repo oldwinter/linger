@@ -88,9 +88,11 @@ import { useVoicePackAvailability } from "./voice-mode/use-voice-pack-availabili
 
 import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
 import {
+  LazyAtRearviewList as AtRearviewList,
   LazyComposerResizeHandle as ComposerResizeHandle,
   LazyComposerSlashMenu as ComposerSlashMenu,
   LazyImageAttachmentDialog,
+  LazyRearviewComposerChips as RearviewComposerChips,
   LazyVoiceModeControls as VoiceModeControls,
 } from "./message-composer-lazy";
 
@@ -861,6 +863,8 @@ function useMessageComposer(
     activeMentionIndex: picker.activeMentionIndex,
     activePickerLength: templateTarget?.open ? 0 : picker.activePickerLength,
     appDiscovery: picker.appDiscovery,
+    rearviewComposer: picker.rearviewComposer,
+    rearviewMentions: picker.rearviewMentions,
     availableMentionTabs: picker.availableMentionTabs,
     availableSkillSources: picker.availableSkillSources,
     ariaLabel: ariaLabel ?? t(composerMessages.messageRoom),
@@ -1023,6 +1027,7 @@ function MessageComposerView({
   const compact =
     !controller.blockQuote.quote &&
     documentContexts.length === 0 &&
+    controller.rearviewComposer.attachedEntries.length === 0 &&
     controller.unresolvedDocuments.length === 0 &&
     selectedContextMessages.length === 0 &&
     selectedFiles.length === 0 &&
@@ -1114,6 +1119,16 @@ function MessageComposerView({
             )
           }
         />
+        {controller.rearviewComposer.attachedEntries.length > 0 ? (
+          <Suspense fallback={null}>
+            <RearviewComposerChips
+              entries={controller.rearviewComposer.attachedEntries}
+              onJumpToRoom={controller.rearviewComposer.jumpToSourceRoom}
+              onRegisterNavigate={controller.rearviewComposer.registerNavigate}
+              onRemove={controller.rearviewComposer.removeAttachedEntry}
+            />
+          </Suspense>
+        ) : null}
         <ReplyContextPreview
           messages={selectedContextMessages}
           onRemove={onRemoveContextMessage}
@@ -1233,7 +1248,8 @@ function MessageComposerView({
               (!body.trim() &&
                 !controller.blockQuote.quote &&
                 selectedFiles.length === 0 &&
-                documentContexts.length === 0)
+                documentContexts.length === 0 &&
+                controller.rearviewComposer.attachedEntries.length === 0)
             }
             stagedQuoteReply={stagedQuoteReply}
             submitting={submitting}
@@ -1251,6 +1267,7 @@ function ComposerPickerMenus({
     admittableAgentIds,
     appDiscovery,
     atPickerItems,
+    rearviewMentions,
     availableMentionTabs,
     availableSkillSources,
     closePicker,
@@ -1287,6 +1304,7 @@ function ComposerPickerMenus({
           activeIndex={activeMentionIndex}
           admittableAgentIds={admittableAgentIds}
           appDiscovery={appDiscovery}
+          rearviewMentions={rearviewMentions}
           computerIdentities={mentionComputerIdentities}
           computerLabels={mentionComputerLabels}
           items={atPickerItems}
@@ -1605,6 +1623,7 @@ function ComposerSendControls({
     onCancel,
     openFocusSheet,
     queueModifierHeld,
+    rearviewComposer,
     resolvingDocumentLinks,
     selectedFiles,
     send,
@@ -1700,7 +1719,8 @@ function ComposerSendControls({
         (!body.trim() &&
           !blockQuote.quote &&
           selectedFiles.length === 0 &&
-          documentContexts.length === 0)
+          documentContexts.length === 0 &&
+          rearviewComposer.attachedEntries.length === 0)
       }
     />
   );
@@ -2659,6 +2679,7 @@ function MentionMenu({
   activeIndex,
   admittableAgentIds,
   appDiscovery,
+  rearviewMentions,
   computerIdentities,
   computerLabels,
   items,
@@ -2675,6 +2696,7 @@ function MentionMenu({
   activeIndex: number;
   admittableAgentIds?: ReadonlySet<string>;
   appDiscovery?: ReturnType<typeof useComposerPicker>["appDiscovery"];
+  rearviewMentions?: ReturnType<typeof useComposerPicker>["rearviewMentions"];
   computerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
   computerLabels?: ReadonlyMap<string, string>;
   items: AtPickerItem[];
@@ -3044,7 +3066,8 @@ function MentionMenu({
                 />
               ))
             )
-          ) : appDiscovery?.hasContent ? null : (
+          ) : appDiscovery?.hasContent ||
+            rearviewMentions?.hasContent ? null : (
             <p className="px-3 py-5 text-center text-xs text-app-muted">
               {t(
                 tab === "docs"
@@ -3056,6 +3079,11 @@ function MentionMenu({
             </p>
           )}
           {appDiscovery && <AtAppDiscoveryList state={appDiscovery} />}
+          {rearviewMentions ? (
+            <Suspense fallback={null}>
+              <AtRearviewList state={rearviewMentions} />
+            </Suspense>
+          ) : null}
         </div>
       </div>
     </div>

@@ -60,6 +60,7 @@ import type { WatchPipModule } from "./watch-pip-lingerx/module.js";
 import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
+import { registerRearviewIpcHandlers } from "./desktop-ipc-rearview-lingerx.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
@@ -1924,6 +1925,11 @@ export class DesktopIpcModule implements Module {
         () => app.getPath("userData"),
         ctx,
       ),
+      registerRearviewIpcHandlers({
+        handleMainFrame,
+        rejectForbiddenKeys,
+        getRearviewDir: () => path.join(app.getPath("userData"), "rearview"),
+      }),
     );
   }
 

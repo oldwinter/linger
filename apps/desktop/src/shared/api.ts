@@ -1136,6 +1136,7 @@ export interface LingerDesktopApi {
   readonly gatewayMode?: DesktopGatewayModeApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
+  readonly rearview?: import("./rearview-lingerx.js").DesktopRearviewApi;
   readonly developerMode?: DesktopDeveloperModeApi;
   readonly dockVisibility?: DesktopDockVisibilityApi;
   readonly powerAwake?: DesktopPowerAwakeApi;

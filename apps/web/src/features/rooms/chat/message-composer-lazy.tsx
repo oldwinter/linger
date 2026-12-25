@@ -17,3 +17,13 @@ export const LazyImageAttachmentDialog = lazy(async () => ({
   default: (await import("./composer-image-preview-modal"))
     .ImageAttachmentDialog,
 }));
+
+export const LazyAtRearviewList = lazy(async () => ({
+  default: (await import("@/features/rearview-lingerx/at-rearview-list"))
+    .AtRearviewList,
+}));
+
+export const LazyRearviewComposerChips = lazy(async () => ({
+  default: (await import("@/features/rearview-lingerx/rearview-composer-chips"))
+    .RearviewComposerChips,
+}));

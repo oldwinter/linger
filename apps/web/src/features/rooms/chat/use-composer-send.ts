@@ -71,7 +71,7 @@ export function useComposerSend({
   onDidSend,
   onSend,
   onStageAttachment,
-  picker: { closePicker },
+  picker: { closePicker, rearviewComposer },
   resolveDocumentLink,
   voice: { voiceMaterials, voiceMode },
   voiceModeTarget,
@@ -103,7 +103,8 @@ export function useComposerSend({
       (!normalized &&
         !blockQuote.quote &&
         selectedFiles.length === 0 &&
-        documentContexts.length === 0)
+        documentContexts.length === 0 &&
+        rearviewComposer.attachedEntries.length === 0)
     ) {
       return;
     }
@@ -144,6 +145,11 @@ export function useComposerSend({
       const attachmentIdempotencyKey = attachmentIntentKeyRef.current;
       const committedDocumentContexts = documentContexts;
       const hasMentionTokens = Object.keys(mentionTokens).length > 0;
+      const baseBody = excerpt
+        ? blockQuote.bodyWithQuote(excerpt, normalized)
+        : normalized;
+      const bodyWithRearview =
+        rearviewComposer.appendPublicTrailToBody(baseBody);
       const value: MessageComposition = {
         ...(attachmentIdempotencyKey && onStageAttachment
           ? {
@@ -160,9 +166,7 @@ export function useComposerSend({
           ? { deliveryMode: effectiveDeliveryMode }
           : {}),
         ...(excerpt ? { contextMessages: [] } : {}),
-        body: excerpt
-          ? blockQuote.bodyWithQuote(excerpt, normalized)
-          : normalized,
+        body: bodyWithRearview,
         files: committedAttachments.map((attachment) => attachment.file),
         mentions,
         ...(hasMentionTokens ? { mentionTokens } : {}),
@@ -189,6 +193,7 @@ export function useComposerSend({
       // Selected material belongs to the one message it was sent with.
       for (const material of materials) voiceMaterials?.remove(material.id);
       blockQuote.clear();
+      rearviewComposer.clearAttachedEntries();
       setDocumentContexts([]);
       updateBody("", []);
       setAttachmentError(null);

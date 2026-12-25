@@ -1,0 +1,439 @@
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { AirgapProvider, useAirgap } from "@/features/airgap/airgap-context";
+import { readSourceJumpNonce } from "@/features/rooms/source-jump";
+import { searchSettings } from "@/features/settings/settings-search";
+import { useT } from "@/i18n/use-translation";
+
+import { AtRearviewList } from "./at-rearview-list";
+import { RearviewLedgerCard } from "./rearview-card";
+import {
+  filterRearviewMentionEntries,
+  formatPublicRearviewPromptBlock,
+  parseRearviewMentionQuery,
+  toPublicRearviewEntry,
+  type RearviewClient,
+  type RearviewEntry,
+  type RearviewFreezeResult,
+  type RearviewStatus,
+} from "./rearview-client";
+import { RearviewComposerChips } from "./rearview-composer-chips";
+import { useAtRearviewMentions } from "./use-at-rearview-mentions";
+
+const SAMPLE_ENTRIES: readonly RearviewEntry[] = [
+  {
+    i: "rv_err12345",
+    t: "2026-12-26T09:12Z",
+    c: "turn>read!>provider",
+    m: "!",
+    x: { roomId: "room-private-err", runId: "run-private-err" },
+  },
+  {
+    i: "rv_unk67890",
+    t: "2026-12-26T09:08Z",
+    c: "turn>websearch?>provider?",
+    m: "?",
+    x: { roomId: "room-private-unk" },
+  },
+  {
+    i: "rv_ok111111",
+    t: "2026-12-26T09:01Z",
+    c: "turn>read>provider",
+    m: "\u2713",
+    x: { roomId: "room-private-ok" },
+  },
+];
+
+function createMockClient(overrides?: Partial<RearviewClient>): RearviewClient {
+  let ackedMilestone = 0;
+  const statusFn = vi.fn(
+    async (): Promise<RearviewStatus> => ({
+      available: true,
+      count: 100,
+      lastMilestone: 100,
+      ackedMilestone,
+      pendingMilestoneAck: 100 > ackedMilestone,
+      okCount: 98,
+      errorCount: 1,
+      unknownCount: 1,
+      snapshotsDir: "/tmp/rearview/snapshots",
+    }),
+  );
+  const ackFn = vi.fn(async (req?: { readonly milestone?: number }) => {
+    ackedMilestone = Math.max(ackedMilestone, req?.milestone ?? 100);
+    return {
+      count: 100,
+      lastMilestone: 100,
+      ackedMilestone,
+      pendingMilestoneAck: 100 > ackedMilestone,
+    };
+  });
+  const freezeFn = vi.fn(
+    async (req?: {
+      readonly filter?: "all" | "issues";
+    }): Promise<RearviewFreezeResult> => {
+      ackedMilestone = 100;
+      const filter = req?.filter ?? "all";
+      const rows =
+        filter === "issues"
+          ? SAMPLE_ENTRIES.filter((entry) => entry.m !== "\u2713")
+          : SAMPLE_ENTRIES;
+      const lines = [
+        "# LingerX Rearview Public Trail Snapshot",
+        "# Public columns only: UTC_MINUTE ID CHAIN RECEIPT (no prompts, paths, identities, or room pointers)",
+        `# Filter: ${filter} | Entries: ${rows.length} | Exported: 2026-12-26T09:15Z`,
+        ...rows.map((row) => `${row.t} ${row.i} ${row.c} ${row.m}`),
+      ];
+      return {
+        path: "/tmp/rearview/snapshots/rearview-2026-12-26-abc.txt",
+        filename: "rearview-2026-12-26-abc.txt",
+        lineCount: rows.length,
+        previewLines: lines.slice(0, 20),
+        content: `${lines.join("\n")}\n`,
+        filter,
+      };
+    },
+  );
+  return {
+    status: statusFn,
+    entries: vi.fn(async () => SAMPLE_ENTRIES),
+    entry: vi.fn(
+      async ({ id }) => SAMPLE_ENTRIES.find((e) => e.i === id) ?? null,
+    ),
+    stats: vi.fn(async () => ({
+      total: 3,
+      byMark: { "\u2713": 1, "?": 1, "!": 1 },
+      byRoot: { turn: 3 },
+      byWaypoint: {},
+    })),
+    freeze: freezeFn,
+    ack: ackFn,
+    openSnapshotsFolder: vi.fn(async () => ({
+      ok: true,
+      path: "/tmp/rearview/snapshots",
+    })),
+    ...overrides,
+  };
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  const nonce = readSourceJumpNonce(location.state);
+  return (
+    <output data-testid="location-probe">
+      {location.pathname}|{nonce ?? "none"}
+    </output>
+  );
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("RearviewLedgerCard", () => {
+  it("renders metrics, Everyday human labels with raw tooltip, milestone dot, and public-only snapshot modal", async () => {
+    const client = createMockClient();
+    render(
+      <MemoryRouter initialEntries={["/t/t1/settings/system"]}>
+        <RearviewLedgerCard client={client} tenantId="t1" />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("rearview-recent-list")).toBeInTheDocument();
+    });
+
+    // Milestone dot is visible prior to freeze.
+    expect(screen.getByTestId("rearview-milestone-dot")).toBeInTheDocument();
+
+    // Everyday human labels shown; raw chain available on hover title.
+    const errRow = screen.getByTestId("rearview-row-rv_err12345");
+    expect(errRow.textContent).toContain(
+      "Chat \u203a Read file ! \u203a Model reply",
+    );
+    expect(
+      errRow.querySelector('[title="turn>read!>provider"]'),
+    ).not.toBeNull();
+
+    // Freeze public snapshot clears milestone dot and shows strictly 4 public columns.
+    fireEvent.click(screen.getByTestId("rearview-freeze-button"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("rearview-snapshot-dialog"),
+      ).toBeInTheDocument();
+    });
+    const preview =
+      screen.getByTestId("rearview-snapshot-preview").textContent ?? "";
+    expect(preview).toContain(
+      "2026-12-26T09:12Z rv_err12345 turn>read!>provider !",
+    );
+    expect(preview).not.toContain("room-private");
+    expect(preview).not.toContain("run-private");
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("rearview-milestone-dot")).toBeNull();
+    });
+
+    // Open folder button calls Desktop IPC with frozen filename.
+    fireEvent.click(screen.getByTestId("rearview-snapshot-open-folder"));
+    expect(client.openSnapshotsFolder).toHaveBeenCalledWith({
+      filename: "rearview-2026-12-26-abc.txt",
+    });
+  });
+
+  it("jumps back to source room using local x.roomId and createSourceJumpState()", async () => {
+    const client = createMockClient();
+    render(
+      <MemoryRouter initialEntries={["/t/t1/settings/system"]}>
+        <RearviewLedgerCard client={client} tenantId="t1" />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("rearview-jump-rv_err12345"),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("rearview-jump-rv_err12345"));
+    const probe = screen.getByTestId("location-probe").textContent ?? "";
+    expect(probe).toMatch(/^\/t\/t1\/rooms\/room-private-err\|\d+$/);
+  });
+
+  it("degrades quietly with zero network calls when Desktop IPC is unavailable", () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    render(
+      <MemoryRouter>
+        <RearviewLedgerCard client={null} tenantId="t1" />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.getByTestId("rearview-desktop-only-notice"),
+    ).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("works 100% offline in Airgap mode with zero blockedCount increase", async () => {
+    const client = createMockClient();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    function AirgapProbe() {
+      const airgap = useAirgap();
+      return (
+        <output data-testid="airgap-blocked-count">
+          {String(airgap.blockedCount)}
+        </output>
+      );
+    }
+
+    render(
+      <AirgapProvider>
+        <MemoryRouter initialEntries={["/t/t1/settings/system"]}>
+          <RearviewLedgerCard client={client} tenantId="t1" />
+          <AirgapProbe />
+        </MemoryRouter>
+      </AirgapProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("rearview-recent-list")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("rearview-freeze-button"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("rearview-snapshot-dialog"),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("airgap-blocked-count").textContent).toBe("0");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("rearview @mention picker, public-only composer chip, and settings search", () => {
+  it("matches @\u8db3\u8ff9, @\u5012\u540e\u955c, @rearview, @rv_ triggers and prioritizes issue entries", () => {
+    expect(parseRearviewMentionQuery("\u8db3\u8ff9").matched).toBe(true);
+    expect(parseRearviewMentionQuery("\u5012\u540e\u955c").matched).toBe(true);
+    expect(parseRearviewMentionQuery("rearview").matched).toBe(true);
+    expect(parseRearviewMentionQuery("rv_err").matched).toBe(true);
+    expect(parseRearviewMentionQuery("r").matched).toBe(false);
+    expect(parseRearviewMentionQuery("alice").matched).toBe(false);
+
+    const parsedIssues = parseRearviewMentionQuery("rearview !");
+    expect(parsedIssues.filterMark).toBe("!");
+    expect(
+      filterRearviewMentionEntries(SAMPLE_ENTRIES, parsedIssues).map(
+        (e) => e.i,
+      ),
+    ).toEqual(["rv_err12345"]);
+
+    const publicPrompt = formatPublicRearviewPromptBlock(
+      SAMPLE_ENTRIES.map(toPublicRearviewEntry),
+    );
+    expect(publicPrompt).toContain(
+      "2026-12-26T09:12Z rv_err12345 turn>read!>provider !",
+    );
+    expect(publicPrompt).not.toContain("room-private");
+    expect(publicPrompt).not.toContain("run-private");
+  });
+
+  it("wires useAtRearviewMentions -> AtRearviewList -> RearviewComposerChips with zero cloud calls", async () => {
+    const client = createMockClient();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    let currentBody = "check @\u8db3\u8ff9";
+    const draftBridge = {
+      bodyRef: { current: currentBody },
+      pendingCaretRef: { current: null as number | null },
+      updateBody: vi.fn((next: string) => {
+        currentBody = next;
+        draftBridge.bodyRef.current = next;
+      }),
+    };
+    const closePicker = vi.fn();
+    let composedOut = "";
+
+    function Harness() {
+      const mentions = useAtRearviewMentions({
+        client,
+        closePicker,
+        draft: draftBridge,
+        historyScope: {
+          accountId: "a1",
+          tenantId: "t1",
+          roomId: "room-current",
+        },
+        mentionQuery: { start: 6, end: 9, query: "\u8db3\u8ff9" },
+        open: true,
+        tab: "all",
+      });
+      composedOut = mentions.appendPublicTrailToBody("Why did this fail?");
+      return (
+        <div>
+          <AtRearviewList
+            state={{
+              activeIndex: 0,
+              desktopAvailable: mentions.desktopAvailable,
+              entries: mentions.visibleEntries,
+              hasContent: mentions.hasContent,
+              isLoading: mentions.isLoading,
+              listId: "rv-list",
+              offset: 0,
+              onSelectionChange: () => {},
+              query: "\u8db3\u8ff9",
+              registerNavigate: mentions.registerNavigate,
+              selectEntry: mentions.selectEntry,
+            }}
+          />
+          <RearviewComposerChips
+            entries={mentions.attachedEntries}
+            onJumpToRoom={mentions.jumpToSourceRoom}
+            onRegisterNavigate={mentions.registerNavigate}
+            onRemove={mentions.removeAttachedEntry}
+          />
+        </div>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/t/t1/rooms/room-current"]}>
+        <Harness />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("at-rearview-option-rv_err12345"),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("at-rearview-option-rv_err12345"));
+    expect(closePicker).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByTestId("rearview-composer-chip-rv_err12345"),
+    ).toBeInTheDocument();
+
+    // Outgoing message body carries strictly 4 public columns and zero private metadata.
+    expect(composedOut).toContain(
+      "2026-12-26T09:12Z rv_err12345 turn>read!>provider !",
+    );
+    expect(composedOut).not.toContain("room-private-err");
+    expect(composedOut).not.toContain("run-private-err");
+
+    // Clicking local jump-back navigates using x.roomId + createSourceJumpState().
+    fireEvent.click(
+      screen.getByTestId("rearview-composer-chip-jump-rv_err12345"),
+    );
+    const probe = screen.getByTestId("location-probe").textContent ?? "";
+    expect(probe).toMatch(/^\/t\/t1\/rooms\/room-private-err\|\d+$/);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("matches Rearview keywords in settings-search across Everyday and Engineering layouts", () => {
+    function SearchProbe({
+      mode,
+    }: {
+      readonly mode: "everyday" | "engineering";
+    }) {
+      const t = useT();
+      const items =
+        mode === "everyday"
+          ? [{ icon: null, label: "Privacy & Storage", to: "system" }]
+          : [
+              { icon: null, label: "Privacy Airlock", to: "privacy-router" },
+              { icon: null, label: "System", to: "system" },
+            ];
+      const byZh = searchSettings(items, "\u5012\u540e\u955c", t);
+      const byTrail = searchSettings(items, "trail", t);
+      return (
+        <output data-testid={`search-${mode}`}>
+          {byZh[0]?.to ?? "none"}|{byTrail[0]?.to ?? "none"}
+        </output>
+      );
+    }
+
+    render(
+      <>
+        <SearchProbe mode="everyday" />
+        <SearchProbe mode="engineering" />
+      </>,
+    );
+
+    expect(screen.getByTestId("search-everyday").textContent).toBe(
+      "system#rearview|system#rearview",
+    );
+    expect(screen.getByTestId("search-engineering").textContent).toBe(
+      "privacy-router#rearview|privacy-router#rearview",
+    );
+  });
+
+  it("contains zero network or upload primitives across apps/web/src/features/rearview-lingerx/", () => {
+    const dir = import.meta.dirname;
+    const files = readdirSync(dir)
+      .filter((name) => /\.(ts|tsx)$/.test(name) && !name.includes(".test."))
+      .map((name) => path.join(dir, name));
+    expect(files.length).toBeGreaterThanOrEqual(6);
+    for (const file of files) {
+      const content = readFileSync(file, "utf8");
+      for (const pattern of [
+        /\bfetch\s*\(/,
+        /\baxios\b/,
+        /\bXMLHttpRequest\b/,
+        /\bWebSocket\b/,
+        /setup-telemetry/,
+      ]) {
+        expect(
+          pattern.test(content),
+          `${path.basename(file)} matched ${pattern}`,
+        ).toBe(false);
+      }
+    }
+  });
+});
