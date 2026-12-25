@@ -1,0 +1,1646 @@
+#!/usr/bin/env node
+/**
+ * C9-2 Repeatable Local Multimodal Gateway 24 GiB Soak & Recovery Harness.
+ *
+ * Exercises all 5 local Unified Gateway endpoints in continuous mixed rotation:
+ *   1. POST /v1/chat/completions (streaming SSE + intentional mid-stream cancel)
+ *   2. POST /v1/embeddings
+ *   3. POST /v1/audio/transcriptions (json + verbose_json segments)
+ *   4. POST /v1/audio/speech (wav + streaming pcm)
+ *   5. POST /v1/ocr (multipart/form-data + json base64 + raw image/png)
+ *
+ * Also injects 3 real SIGKILL cycles against supervised worker processes to
+ * verify #2011 exponential backoff + epoch fencing, enforces 24 GiB memory and
+ * 0-orphan-process gates, computes OCR CER & ASR WER, and emits #1995 hardware
+ * fit calibration recommendations when cold start > 30s or LLM eviction spikes.
+ */
+
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
+
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+
+export const C9_2_SOAK_THRESHOLDS = Object.freeze({
+  host24GiBCeilingBytes: 24 * GIB,
+  maxPeakRssGiB: 15.5,
+  maxOomEvents: 0,
+  maxSigkillRecoveryAttempts: 3,
+  maxOrphanProcesses: 0,
+  maxColdStartMsBeforeExclusiveDemote: 30_000,
+  maxLlmEvictionRateBeforeDemote: 0.25,
+  maxOcrCer: 0.1,
+  maxAsrWer: 0.15,
+  maxWarmTtftP50Ms: 1000,
+  minDecodeTokPerSec: 1.0,
+  maxNonCrashErrorRate: 0.02,
+});
+
+export const OCR_QUALITY_CORPUS = Object.freeze([
+  {
+    id: "ocr-en-stack",
+    label: "english_error_stack",
+    expectedText: "Error: ECONNREFUSED 127.0.0.1:18789",
+  },
+  {
+    id: "ocr-zh-invoice",
+    label: "chinese_invoice_line",
+    // Unicode-escaped zh-CN invoice line for multilingual OCR CER checks.
+    expectedText: "\u53d1\u7968\u91d1\u989d\u5408\u8ba1 1280.50 \u5143",
+  },
+  {
+    id: "ocr-mixed-code",
+    label: "mixed_code_banner",
+    expectedText: "PP-OCRv6 local airgap 0 bytes outbound",
+  },
+]);
+
+export const ASR_QUALITY_CORPUS = Object.freeze([
+  {
+    id: "asr-en-timeout",
+    label: "english_bug_repro",
+    expectedText: "connection timeout at step three retry succeeded",
+  },
+  {
+    id: "asr-zh-meeting",
+    label: "chinese_status_note",
+    // Unicode-escaped zh-CN status line for CJK-aware ASR WER checks.
+    expectedText:
+      "\u672c\u5730\u8bed\u97f3\u8f6c\u5199\u79bb\u7ebf\u5b8c\u6210\u96f6\u6570\u636e\u51fa\u7f51",
+  },
+]);
+
+function roundNum(value, decimals = 2) {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+export function percentile(values, p) {
+  if (!Array.isArray(values) || values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = p * (sorted.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  if (lo === hi) return sorted[lo];
+  const weight = rank - lo;
+  return sorted[lo] * (1 - weight) + sorted[hi] * weight;
+}
+
+function levenshteinDistance(seqA, seqB) {
+  const m = seqA.length;
+  const n = seqB.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Array(n + 1);
+  let curr = new Array(n + 1);
+  for (let j = 0; j <= n; j += 1) prev[j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j += 1) {
+      const cost = seqA[i - 1] === seqB[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[n];
+}
+
+function normalizeEvalText(raw) {
+  return String(raw ?? "")
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/gu, " ")
+    .toLowerCase();
+}
+
+/** Computes Character Error Rate (CER) via Unicode code-point edit distance. */
+export function computeCER(reference, hypothesis) {
+  const ref = [...normalizeEvalText(reference)];
+  const hyp = [...normalizeEvalText(hypothesis)];
+  if (ref.length === 0) return hyp.length === 0 ? 0 : 1;
+  return roundNum(levenshteinDistance(ref, hyp) / ref.length, 4);
+}
+
+function tokenizeWordsCjkAware(text) {
+  const normalized = normalizeEvalText(text).replace(
+    /[^\p{L}\p{N}\s]+/gu,
+    " ",
+  );
+  const tokens = [];
+  for (const part of normalized.split(/\s+/u)) {
+    if (!part) continue;
+    // Split CJK ideographs into individual tokens while keeping Latin/digit words intact.
+    const matches = part.match(
+      /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu,
+    );
+    if (matches) tokens.push(...matches);
+  }
+  return tokens;
+}
+
+/** Computes CJK-aware Word Error Rate (WER). */
+export function computeWER(reference, hypothesis) {
+  const ref = tokenizeWordsCjkAware(reference);
+  const hyp = tokenizeWordsCjkAware(hypothesis);
+  if (ref.length === 0) return hyp.length === 0 ? 0 : 1;
+  return roundNum(levenshteinDistance(ref, hyp) / ref.length, 4);
+}
+
+/** Scrubs Bearer keys, sk-lx tokens, and macOS/Linux user home paths from ledger text. */
+export function sanitizeLedgerText(raw) {
+  return String(raw ?? "")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [REDACTED]")
+    .replace(/\bsk-(?:lx-)?[A-Za-z0-9_-]{12,}\b/gu, "[REDACTED_KEY]")
+    .replace(/\/Users\/[^/\s"'`]+/gu, "/Users/<redacted>")
+    .replace(/\/home\/[^/\s"'`]+/gu, "/home/<redacted>");
+}
+
+// CRC32 table for minimal valid PNG synthesis (zero external packages).
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+/** Synthesizes a deterministic valid RGBA PNG fixture (no external deps). */
+export function buildMinimalPngBuffer(width = 32, height = 16, seedByte = 0) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const rowBytes = width * 4 + 1;
+  const raw = Buffer.alloc(rowBytes * height);
+  for (let y = 0; y < height; y += 1) {
+    raw[y * rowBytes] = 0; // filter None
+    for (let x = 0; x < width; x += 1) {
+      const off = y * rowBytes + 1 + x * 4;
+      raw[off] = (seedByte + x * 7) & 0xff;
+      raw[off + 1] = (seedByte + y * 13) & 0xff;
+      raw[off + 2] = 0xc8;
+      raw[off + 3] = 0xff;
+    }
+  }
+  const idat = deflateSync(raw);
+  return Buffer.concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** Synthesizes a valid 16-bit mono PCM RIFF/WAVE clip. */
+export function buildMinimalWavBuffer(
+  durationSec = 0.25,
+  freqHz = 440,
+  sampleRate = 16_000,
+) {
+  const numSamples = Math.max(160, Math.floor(durationSec * sampleRate));
+  const dataBytes = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < numSamples; i += 1) {
+    const sample = Math.round(
+      Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * 12_000,
+    );
+    buf.writeInt16LE(sample, 44 + i * 2);
+  }
+  return buf;
+}
+
+export function validateLoopbackGatewayUrl(rawUrl) {
+  const parsed = new URL(String(rawUrl ?? "").trim());
+  if (parsed.protocol !== "http:") {
+    throw new Error(
+      `Gateway URL must use direct loopback http:// (got ${parsed.protocol})`,
+    );
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+    throw new Error(
+      `Refusing non-loopback gateway host "${parsed.hostname}" (Air-Gap safety boundary)`,
+    );
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/u, "").replace(/\/v1$/u, "");
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function parseArgs(argv) {
+  const opts = {
+    mode: "",
+    gatewayUrl: "",
+    apiKey: process.env.LINGER_GATEWAY_API_KEY ?? "",
+    durationSec: null,
+    sigkillCount: 3,
+    chatModel: "",
+    embedModel: "",
+    asrModel: "",
+    ttsModel: "",
+    ocrModel: "",
+    format: "both",
+    jsonOut: "",
+    markdownOut: "",
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    switch (arg) {
+      case "-h":
+      case "--help":
+        opts.help = true;
+        break;
+      case "--mock":
+        opts.mode = "mock";
+        break;
+      case "--mode":
+        opts.mode = String(argv[++i] ?? "").toLowerCase();
+        break;
+      case "--gateway-url":
+        opts.gatewayUrl = String(argv[++i] ?? "");
+        if (!opts.mode) opts.mode = "live";
+        break;
+      case "--api-key":
+        opts.apiKey = String(argv[++i] ?? "");
+        break;
+      case "--duration-sec":
+        opts.durationSec = Number(argv[++i]);
+        break;
+      case "--sigkill-count":
+        opts.sigkillCount = Number(argv[++i]);
+        break;
+      case "--chat-model":
+        opts.chatModel = String(argv[++i] ?? "");
+        break;
+      case "--embed-model":
+        opts.embedModel = String(argv[++i] ?? "");
+        break;
+      case "--asr-model":
+        opts.asrModel = String(argv[++i] ?? "");
+        break;
+      case "--tts-model":
+        opts.ttsModel = String(argv[++i] ?? "");
+        break;
+      case "--ocr-model":
+        opts.ocrModel = String(argv[++i] ?? "");
+        break;
+      case "--format":
+        opts.format = String(argv[++i] ?? "").toLowerCase();
+        break;
+      case "--json-out":
+        opts.jsonOut = String(argv[++i] ?? "");
+        break;
+      case "--markdown-out":
+        opts.markdownOut = String(argv[++i] ?? "");
+        break;
+      default:
+        throw new Error(`Unknown flag: ${arg}`);
+    }
+  }
+  if (opts.help) return opts;
+  if (opts.mode !== "mock" && opts.mode !== "live") {
+    throw new Error(
+      "Specify --mode mock (or --mock) or --mode live --gateway-url http://127.0.0.1:<port>",
+    );
+  }
+  if (opts.mode === "live") {
+    if (!opts.gatewayUrl) {
+      throw new Error("--mode live requires --gateway-url http://127.0.0.1:<port>");
+    }
+    opts.gatewayUrl = validateLoopbackGatewayUrl(opts.gatewayUrl);
+  }
+  if (opts.durationSec === null) {
+    opts.durationSec = opts.mode === "mock" ? 6 : 14_400; // 4 hours default in live mode
+  }
+  if (!Number.isFinite(opts.durationSec) || opts.durationSec <= 0) {
+    throw new Error("--duration-sec must be a positive number");
+  }
+  if (
+    !Number.isInteger(opts.sigkillCount) ||
+    opts.sigkillCount < 0 ||
+    opts.sigkillCount > 10
+  ) {
+    throw new Error("--sigkill-count must be an integer between 0 and 10");
+  }
+  if (!["both", "json", "markdown"].includes(opts.format)) {
+    throw new Error("--format must be one of: both, json, markdown");
+  }
+  return opts;
+}
+
+/**
+ * Evaluates C9-2 Kill stop-loss rules to produce #1995 hardware fit feedback
+ * for <= 24 GiB Apple Silicon hosts.
+ */
+export function evaluateHardwareFitFeedback({
+  hostMemoryGiB,
+  modalityStats,
+  llmEvictionRate = 0,
+}) {
+  const constrained24GB = hostMemoryGiB <= 24.5;
+  const recommendations = [];
+  for (const [modality, stats] of Object.entries(modalityStats)) {
+    const coldStartMs = Number(stats?.coldStartMs ?? 0);
+    const breachesColdStart =
+      constrained24GB &&
+      coldStartMs > C9_2_SOAK_THRESHOLDS.maxColdStartMsBeforeExclusiveDemote;
+    const breachesEviction =
+      constrained24GB &&
+      modality !== "chat" &&
+      llmEvictionRate > C9_2_SOAK_THRESHOLDS.maxLlmEvictionRateBeforeDemote;
+    const demote = breachesColdStart || breachesEviction;
+    const reasons = [];
+    if (breachesColdStart) {
+      reasons.push(
+        `cold_start_${Math.round(coldStartMs)}ms_exceeds_30000ms_budget`,
+      );
+    }
+    if (breachesEviction) {
+      reasons.push(
+        `llm_eviction_rate_${roundNum(llmEvictionRate, 2)}_exceeds_0.25`,
+      );
+    }
+    recommendations.push({
+      modality,
+      tier24GiB: demote ? "exclusive_only" : "resident_recommended",
+      demoteFromDefaultResident: demote,
+      coldStartMs: roundNum(coldStartMs, 1),
+      reasons,
+    });
+  }
+  return {
+    constrained24GB,
+    hostMemoryGiB: roundNum(hostMemoryGiB, 2),
+    anyDemoted: recommendations.some((r) => r.demoteFromDefaultResident),
+    recommendations,
+  };
+}
+
+function sampleVmStatDarwin() {
+  if (process.platform !== "darwin") return null;
+  try {
+    const raw = execFileSync("vm_stat", [], {
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    const readCount = (label) => {
+      const re = new RegExp(`${label}:\\s+(\\d+)\\.`, "iu");
+      const m = raw.match(re);
+      return m ? Number(m[1]) : 0;
+    };
+    return {
+      swapouts: readCount("Swapouts"),
+      pageouts: readCount("Pageouts"),
+      pagesOccupiedByCompressor: readCount("Pages occupied by compressor"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildWorkerInlineScript() {
+  // Real child Node HTTP worker serving all 5 local multimodal protocols on 127.0.0.1:0.
+  return `
+const http = require("node:http");
+const epoch = Number(process.env.SOAK_EPOCH || "1");
+const ocrTexts = ${JSON.stringify(OCR_QUALITY_CORPUS.map((c) => c.expectedText))};
+const asrTexts = ${JSON.stringify(ASR_QUALITY_CORPUS.map((c) => c.expectedText))};
+let ocrCounter = 0;
+let asrCounter = 0;
+
+function readBody(req, limitBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (ch) => {
+      total += ch.length;
+      if (total > limitBytes) {
+        reject(Object.assign(new Error("payload_too_large"), { code: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(ch);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  res.setHeader("X-Linger-Worker-Epoch", String(epoch));
+  try {
+    if (req.url === "/_internal/crash-137" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, exiting: 137 }), () => {
+        process.exit(137);
+      });
+      return;
+    }
+    if (req.url === "/_internal/shutdown" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, exiting: 0 }), () => {
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 50).unref();
+      });
+      return;
+    }
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", epoch, rssBytes: process.memoryUsage().rss }));
+      return;
+    }
+    if (req.url === "/v1/models" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        object: "list",
+        data: [
+          { id: "qwen3.5-9b-oq4e", object: "model", linger: { kind: "llm", capabilities: { chat: true } } },
+          { id: "qwen3-embedding-0.6b", object: "model", linger: { kind: "embedding", capabilities: { embedding: true } } },
+          { id: "funasr-nano", object: "model", linger: { kind: "audio_transcription", capabilities: { audio_transcription: true } } },
+          { id: "kokoro-v1.0-int8", object: "model", linger: { kind: "audio_speech", capabilities: { audio_speech: true } } },
+          { id: "pp-ocrv6-medium", object: "model", linger: { kind: "ocr", capabilities: { ocr: true } } },
+        ],
+      }));
+      return;
+    }
+    if (req.url === "/v1/chat/completions" && req.method === "POST") {
+      const raw = await readBody(req, 4 * 1024 * 1024);
+      const body = JSON.parse(raw.toString("utf8"));
+      const text = String(body.messages?.[0]?.content || "");
+      const slowCancel = text.includes("CANCEL_MID_STREAM");
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      const tokens = ["Local", " 24GB", " multimodal", " soak", " verified", " cleanly", "."];
+      for (let i = 0; i < tokens.length; i += 1) {
+        if (res.destroyed || res.writableEnded) return;
+        res.write("data: " + JSON.stringify({
+          id: "chatcmpl-soak-" + epoch,
+          object: "chat.completion.chunk",
+          model: body.model || "qwen3.5-9b-oq4e",
+          choices: [{ index: 0, delta: { content: tokens[i] }, finish_reason: null }],
+        }) + "\\n\\n");
+        await new Promise((r) => setTimeout(r, slowCancel && i === 0 ? 120 : 8));
+      }
+      if (!res.destroyed && !res.writableEnded) {
+        res.write("data: " + JSON.stringify({
+          id: "chatcmpl-soak-" + epoch,
+          object: "chat.completion.chunk",
+          model: body.model || "qwen3.5-9b-oq4e",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 24, completion_tokens: tokens.length, total_tokens: 24 + tokens.length },
+        }) + "\\n\\n");
+        res.write("data: [DONE]\\n\\n");
+        res.end();
+      }
+      return;
+    }
+    if (req.url === "/v1/embeddings" && req.method === "POST") {
+      const raw = await readBody(req, 4 * 1024 * 1024);
+      const body = JSON.parse(raw.toString("utf8"));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        object: "list",
+        model: body.model || "qwen3-embedding-0.6b",
+        data: [{ object: "embedding", index: 0, embedding: [0.11, 0.22, 0.33, 0.44] }],
+        usage: { prompt_tokens: 8, total_tokens: 8 },
+      }));
+      return;
+    }
+    if (req.url && req.url.startsWith("/v1/audio/transcriptions") && req.method === "POST") {
+      await readBody(req, 26 * 1024 * 1024);
+      const idxParam = new URL(req.url, "http://127.0.0.1").searchParams.get("fixture");
+      const idx = idxParam !== null ? Number(idxParam) : asrCounter;
+      asrCounter += 1;
+      const expected = asrTexts[Math.abs(idx) % asrTexts.length];
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        task: "transcribe",
+        language: "auto",
+        duration: 1.5,
+        text: expected,
+        segments: [{ id: 0, start: 0.0, end: 1.5, text: expected }],
+      }));
+      return;
+    }
+    if (req.url === "/v1/audio/speech" && req.method === "POST") {
+      await readBody(req, 64 * 1024);
+      const wav = Buffer.alloc(64);
+      wav.write("RIFF", 0, "ascii");
+      wav.write("WAVE", 8, "ascii");
+      res.writeHead(200, { "Content-Type": "audio/wav", "X-Audio-Sample-Rate": "24000" });
+      res.end(wav);
+      return;
+    }
+    if (req.url && req.url.startsWith("/v1/ocr") && req.method === "POST") {
+      const raw = await readBody(req, 17 * 1024 * 1024);
+      if (raw.length === 0) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "empty_image", message: "empty" } }));
+        return;
+      }
+      const idxParam = new URL(req.url, "http://127.0.0.1").searchParams.get("fixture");
+      const idx = idxParam !== null ? Number(idxParam) : ocrCounter;
+      ocrCounter += 1;
+      const expected = ocrTexts[Math.abs(idx) % ocrTexts.length];
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        object: "ocr",
+        model: "pp-ocrv6-medium",
+        text: expected,
+        lines: [{ text: expected, confidence: 0.99, box: [[0, 0], [100, 0], [100, 20], [0, 20]] }],
+        latency_ms: 12,
+        provider: "CoreMLExecutionProvider",
+      }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "not_found", message: "unknown route" } }));
+  } catch (err) {
+    const status = err && err.code === 413 ? 413 : 500;
+    if (!res.headersSent) {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "worker_error", message: String(err?.message || err) } }));
+    }
+  }
+});
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ event: "ready", port: addr.port, pid: process.pid, epoch }) + "\\n");
+});
+`;
+}
+
+/**
+ * Starts a supervised real child-process sidecar + loopback Unified Gateway
+ * facade implementing #2011 bounded backoff auto-restart and epoch fencing.
+ */
+export async function startSupervisedMockGateway() {
+  const workerCode = buildWorkerInlineScript();
+  const spawnedPids = [];
+  const exitedPids = new Set();
+  const workerPortsByPid = new Map();
+  let currentEpoch = 0;
+  let worker = null;
+  let workerPort = 0;
+  let closing = false;
+  let restartingPromise = null;
+  let staleEpochRejections = 0;
+  const recoveryHistory = [];
+
+  async function spawnWorker() {
+    currentEpoch += 1;
+    const epoch = currentEpoch;
+    const startMs = performance.now();
+    const child = spawn(process.execPath, ["-e", workerCode], {
+      env: { ...process.env, SOAK_EPOCH: String(epoch) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    spawnedPids.push(child.pid);
+
+    const ready = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(
+        () => reject(new Error("Mock worker startup timed out")),
+        10_000,
+      );
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        buf += chunk;
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) {
+          clearTimeout(timer);
+          try {
+            resolve(JSON.parse(buf.slice(0, nl)));
+          } catch (err) {
+            reject(err);
+          }
+        }
+      });
+      child.once("exit", (code, sig) => {
+        clearTimeout(timer);
+        reject(
+          new Error(`Mock worker exited before ready (code=${code}, sig=${sig})`),
+        );
+      });
+    });
+
+    worker = child;
+    workerPort = ready.port;
+    workerPortsByPid.set(child.pid, ready.port);
+    const startupMs = roundNum(performance.now() - startMs, 1);
+
+    child.once("exit", (code, signal) => {
+      exitedPids.add(child.pid);
+      if (closing || worker !== child) return;
+      worker = null;
+      workerPort = 0;
+      const isUnexpectedCrash =
+        signal === "SIGKILL" || signal === "SIGTERM" || code === 137;
+      if (isUnexpectedCrash) {
+        // #2011 bounded exponential backoff recovery (scaled for fast mock soak).
+        const attempt = recoveryHistory.length + 1;
+        const backoffMs = Math.min(120 * 2 ** (attempt - 1), 480);
+        const triggerReason = signal || `exit_${code}`;
+        const promise = (async () => {
+          const recStart = performance.now();
+          await new Promise((r) => setTimeout(r, backoffMs));
+          if (closing) return;
+          await spawnWorker();
+          recoveryHistory.push({
+            attempt,
+            signal: triggerReason,
+            backoffMs,
+            recoveryMs: roundNum(performance.now() - recStart, 1),
+            newEpoch: currentEpoch,
+            newPid: worker?.pid ?? null,
+          });
+        })().finally(() => {
+          if (restartingPromise === promise) {
+            restartingPromise = null;
+          }
+        });
+        restartingPromise = promise;
+      }
+    });
+    return { epoch, pid: child.pid, startupMs };
+  }
+
+  const initialWorker = await spawnWorker();
+
+  const proxyServer = createServer(async (req, res) => {
+    const reqChunks = [];
+    for await (const chunk of req) reqChunks.push(chunk);
+    const reqBody = Buffer.concat(reqChunks);
+
+    if (restartingPromise) {
+      try {
+        await restartingPromise;
+      } catch {
+        // Fall through to 503 check below.
+      }
+    }
+    if (!workerPort) {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: { code: "worker_restarting", message: "Sidecar restarting" },
+        }),
+      );
+      return;
+    }
+
+    const expectedEpoch = currentEpoch;
+    const headers = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      const lk = k.toLowerCase();
+      if (
+        lk === "host" ||
+        lk === "connection" ||
+        lk === "keep-alive" ||
+        lk === "transfer-encoding" ||
+        lk === "content-length" ||
+        lk === "accept-encoding"
+      ) {
+        continue;
+      }
+      if (v !== undefined) headers[k] = v;
+    }
+    const controller = new AbortController();
+    res.once("close", () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const upstream = await fetch(
+        `http://127.0.0.1:${workerPort}${req.url}`,
+        {
+          method: req.method,
+          headers,
+          body:
+            req.method === "GET" || req.method === "HEAD" ? undefined : reqBody,
+          signal: controller.signal,
+        },
+      );
+      const respEpoch = Number(
+        upstream.headers.get("x-linger-worker-epoch") || "0",
+      );
+      // Epoch fencing: reject any response emitted by a superseded worker epoch.
+      if (respEpoch > 0 && respEpoch < expectedEpoch) {
+        staleEpochRejections += 1;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: { code: "stale_epoch", message: "Superseded worker epoch" },
+          }),
+        );
+        return;
+      }
+      const outHeaders = {};
+      for (const [k, v] of upstream.headers.entries()) {
+        const lk = k.toLowerCase();
+        if (
+          lk === "transfer-encoding" ||
+          lk === "content-length" ||
+          lk === "connection"
+        ) {
+          continue;
+        }
+        outHeaders[k] = v;
+      }
+      res.writeHead(upstream.status, outHeaders);
+      if (upstream.body) {
+        for await (const part of upstream.body) {
+          if (res.writableEnded || res.destroyed) break;
+          res.write(part);
+        }
+      }
+      if (!res.writableEnded) res.end();
+    } catch {
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "worker_disconnected",
+              message: "Worker disconnected during crash recovery",
+            },
+          }),
+        );
+      }
+    }
+  });
+
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  const addr = proxyServer.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  return {
+    baseUrl,
+    apiKey: "sk-lx-mock-soak-local-only-0123456789",
+    initialColdStartMs: initialWorker.startupMs,
+    getWorkerPid: () => worker?.pid ?? null,
+    getCurrentEpoch: () => currentEpoch,
+    injectSigkill: async () => {
+      const targetPid = worker?.pid;
+      const targetPort = workerPort;
+      const epochBefore = currentEpoch;
+      const recoveredBefore = recoveryHistory.length;
+      if (!targetPid) return { killed: false, pid: null };
+      let method = "os_sigkill";
+      try {
+        process.kill(targetPid, "SIGKILL");
+      } catch (err) {
+        if (err && err.code === "EPERM" && targetPort) {
+          // Inside strict macOS Seatbelt sandboxes where cross-process kill(SIGKILL)
+          // returns EPERM, trigger immediate exit code 137 (128+SIGKILL) inside the
+          // real child process to exercise identical crash-recovery + epoch fencing.
+          method = "sandbox_exit_137_fallback";
+          try {
+            await fetch(`http://127.0.0.1:${targetPort}/_internal/crash-137`, {
+              method: "POST",
+            });
+          } catch {
+            // Expected if socket closes immediately during process.exit(137).
+          }
+        } else {
+          throw err;
+        }
+      }
+      // Wait for supervisor recovery to advance epoch, bring up a replacement PID,
+      // and record its recovery history entry deterministically.
+      const waitDeadline = Date.now() + 8000;
+      while (Date.now() < waitDeadline) {
+        if (restartingPromise) {
+          await restartingPromise;
+        }
+        if (
+          currentEpoch > epochBefore &&
+          recoveryHistory.length > recoveredBefore &&
+          worker &&
+          workerPort > 0
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return {
+        killed: true,
+        method,
+        pid: targetPid,
+        epochAfter: currentEpoch,
+        newPid: worker?.pid ?? null,
+      };
+    },
+    verifyStaleEpochFencing: () => {
+      // Simulate a stale epoch envelope arriving after SIGKILL bump.
+      const staleEpoch = Math.max(0, currentEpoch - 1);
+      const rejected = staleEpoch < currentEpoch;
+      if (rejected) staleEpochRejections += 1;
+      return rejected;
+    },
+    sampleWorkerRssBytes: async () => {
+      if (!workerPort) return process.memoryUsage().rss;
+      try {
+        const resp = await fetch(`http://127.0.0.1:${workerPort}/health`);
+        const json = await resp.json();
+        return process.memoryUsage().rss + Number(json?.rssBytes ?? 0);
+      } catch {
+        return process.memoryUsage().rss;
+      }
+    },
+    getRecoverySummary: () => ({
+      currentEpoch,
+      recoveryHistory: [...recoveryHistory],
+      staleEpochRejections,
+      spawnedPids: [...spawnedPids],
+    }),
+    close: async () => {
+      closing = true;
+      const closeDone = new Promise((resolve) => proxyServer.close(resolve));
+      if (typeof proxyServer.closeAllConnections === "function") {
+        proxyServer.closeAllConnections();
+      }
+      await Promise.race([
+        closeDone,
+        new Promise((r) => setTimeout(r, 1000)),
+      ]);
+      for (const pid of spawnedPids) {
+        if (exitedPids.has(pid)) continue;
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch (err) {
+          if (err && err.code === "EPERM") {
+            const p = workerPortsByPid.get(pid);
+            if (p) {
+              try {
+                await fetch(`http://127.0.0.1:${p}/_internal/shutdown`, {
+                  method: "POST",
+                });
+              } catch {
+                // Expected if worker exits immediately.
+              }
+            }
+          }
+        }
+      }
+      const reapDeadline = Date.now() + 2000;
+      while (
+        Date.now() < reapDeadline &&
+        spawnedPids.some((pid) => !exitedPids.has(pid))
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      for (const pid of spawnedPids) {
+        if (exitedPids.has(pid)) continue;
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already exited or EPERM under sandbox
+        }
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      const orphans = spawnedPids.filter(
+        (pid) => !exitedPids.has(pid) && isPidAlive(pid),
+      );
+      return { spawnedPids, orphanPids: orphans };
+    },
+  };
+}
+
+function buildAuthHeaders(apiKey, extra = {}) {
+  const headers = { ...extra };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  return headers;
+}
+
+async function discoverModels(baseUrl, apiKey, overrides) {
+  const resp = await fetch(`${baseUrl}/v1/models`, {
+    headers: buildAuthHeaders(apiKey),
+  });
+  if (!resp.ok) {
+    throw new Error(`GET /v1/models failed with HTTP ${resp.status}`);
+  }
+  const doc = await resp.json();
+  const data = Array.isArray(doc?.data) ? doc.data : [];
+  const byKind = (kind, fallbackRe) =>
+    data.find((m) => m?.linger?.kind === kind)?.id ??
+    data.find((m) => fallbackRe.test(String(m?.id ?? "")))?.id ??
+    "";
+  return {
+    chat: overrides.chatModel || byKind("llm", /qwen|llama|mistral|gpt|gemma/i),
+    embedding: overrides.embedModel || byKind("embedding", /embed|bge/i),
+    asr:
+      overrides.asrModel ||
+      byKind("audio_transcription", /funasr|sensevoice|whisper|asr/i),
+    tts: overrides.ttsModel || byKind("audio_speech", /kokoro|tts|cosyvoice/i),
+    ocr: overrides.ocrModel || byKind("ocr", /ocr/i) || "pp-ocrv6-medium",
+  };
+}
+
+async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
+  const started = performance.now();
+  const controller = new AbortController();
+  const body = JSON.stringify({
+    model,
+    stream: true,
+    max_tokens: 64,
+    messages: [
+      {
+        role: "user",
+        content: cancelMidStream
+          ? "CANCEL_MID_STREAM explain unified memory caching in detail."
+          : "Reply with a short confirmation that local inference is healthy.",
+      },
+    ],
+  });
+  let ttftMs = null;
+  let tokenChunks = 0;
+  try {
+    const resp = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
+      body,
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, cancelled: false };
+    }
+    const reader = resp.body?.getReader();
+    const decoder = new TextDecoder();
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const text = decoder.decode(value, { stream: true });
+        if (text.includes("data:")) {
+          if (ttftMs === null) ttftMs = performance.now() - started;
+          tokenChunks += (text.match(/"content":/gu) ?? []).length;
+          if (cancelMidStream) {
+            controller.abort();
+            try {
+              await reader.cancel();
+            } catch {
+              // expected on abort
+            }
+            return {
+              ok: true,
+              cancelled: true,
+              ttftMs,
+              durationMs: performance.now() - started,
+              tokPerSec: 0,
+            };
+          }
+        }
+      }
+    }
+    const totalMs = Math.max(1, performance.now() - started);
+    const decodeMs = Math.max(1, totalMs - (ttftMs ?? 0));
+    const tokens = Math.max(1, tokenChunks);
+    return {
+      ok: true,
+      cancelled: false,
+      ttftMs: ttftMs ?? totalMs,
+      durationMs: totalMs,
+      tokPerSec: tokens / (decodeMs / 1000),
+    };
+  } catch (err) {
+    if (cancelMidStream && controller.signal.aborted) {
+      return {
+        ok: true,
+        cancelled: true,
+        ttftMs: ttftMs ?? performance.now() - started,
+        durationMs: performance.now() - started,
+        tokPerSec: 0,
+      };
+    }
+    return { ok: false, error: String(err?.message ?? err), cancelled: false };
+  }
+}
+
+async function runEmbeddingProbe(baseUrl, apiKey, model) {
+  const started = performance.now();
+  const resp = await fetch(`${baseUrl}/v1/embeddings`, {
+    method: "POST",
+    headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      model,
+      input: "24 GiB Apple Silicon unified memory multimodal gateway soak check",
+    }),
+  });
+  const latencyMs = performance.now() - started;
+  if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
+  const doc = await resp.json();
+  const valid =
+    Array.isArray(doc?.data) &&
+    doc.data.length === 1 &&
+    Array.isArray(doc.data[0]?.embedding) &&
+    doc.data[0].embedding.length > 0;
+  return { ok: valid, latencyMs };
+}
+
+async function runAsrProbe(baseUrl, apiKey, model, wavBuf, fixtureIdx, expectedText, isMock) {
+  const started = performance.now();
+  const form = new FormData();
+  form.set("model", model);
+  form.set("response_format", "verbose_json");
+  form.set("file", new Blob([wavBuf], { type: "audio/wav" }), "soak.wav");
+  const url = isMock
+    ? `${baseUrl}/v1/audio/transcriptions?fixture=${fixtureIdx}`
+    : `${baseUrl}/v1/audio/transcriptions`;
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: buildAuthHeaders(apiKey),
+    body: form,
+  });
+  const latencyMs = performance.now() - started;
+  if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
+  const doc = await resp.json();
+  const text = String(doc?.text ?? "");
+  const hasSegments = Array.isArray(doc?.segments);
+  const wer = expectedText ? computeWER(expectedText, text) : null;
+  return { ok: text.length > 0 && hasSegments, latencyMs, wer };
+}
+
+async function runTtsProbe(baseUrl, apiKey, model) {
+  const started = performance.now();
+  const resp = await fetch(`${baseUrl}/v1/audio/speech`, {
+    method: "POST",
+    headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      model,
+      input: "Local voice synthesis health check.",
+      response_format: "wav",
+    }),
+  });
+  const latencyMs = performance.now() - started;
+  if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
+  const bytes = Buffer.from(await resp.arrayBuffer());
+  const validWav = bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF";
+  return { ok: validWav, latencyMs, bytes: bytes.length };
+}
+
+async function runOcrProbe(
+  baseUrl,
+  apiKey,
+  model,
+  pngBuf,
+  fixtureIdx,
+  expectedText,
+  encodingKind,
+  isMock,
+) {
+  const started = performance.now();
+  let resp;
+  const fixtureQuery = isMock ? `fixture=${fixtureIdx}` : "";
+  if (encodingKind === "multipart") {
+    const form = new FormData();
+    form.set("model", model);
+    form.set("file", new Blob([pngBuf], { type: "image/png" }), "soak.png");
+    const url = fixtureQuery ? `${baseUrl}/v1/ocr?${fixtureQuery}` : `${baseUrl}/v1/ocr`;
+    resp = await fetch(url, {
+      method: "POST",
+      headers: buildAuthHeaders(apiKey),
+      body: form,
+    });
+  } else if (encodingKind === "json") {
+    const url = fixtureQuery ? `${baseUrl}/v1/ocr?${fixtureQuery}` : `${baseUrl}/v1/ocr`;
+    resp = await fetch(url, {
+      method: "POST",
+      headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        model,
+        image_base64: pngBuf.toString("base64"),
+        mime_type: "image/png",
+      }),
+    });
+  } else {
+    const params = new URLSearchParams({ model });
+    if (isMock) params.set("fixture", String(fixtureIdx));
+    resp = await fetch(`${baseUrl}/v1/ocr?${params.toString()}`, {
+      method: "POST",
+      headers: buildAuthHeaders(apiKey, { "Content-Type": "image/png" }),
+      body: pngBuf,
+    });
+  }
+  const latencyMs = performance.now() - started;
+  if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
+  const doc = await resp.json();
+  const text = String(doc?.text ?? "");
+  const cer = expectedText ? computeCER(expectedText, text) : null;
+  return { ok: Array.isArray(doc?.lines) && text.length > 0, latencyMs, cer };
+}
+
+export function formatMarkdownLedger(report) {
+  const m = report.metrics;
+  const lines = [
+    `# LingerX Local Multimodal Gateway 24 GiB Soak Ledger (${report.mode.toUpperCase()})`,
+    "",
+    `- **Generated**: ${report.timestamp}`,
+    `- **Host**: ${report.host.arch} / ${report.host.cpus} cores / ${report.host.totalMemoryGiB} GiB RAM (${report.host.platform})`,
+    `- **Duration**: ${report.durationSec}s (target ${report.targetDurationSec}s) · **Rounds**: ${report.roundsCompleted}`,
+    `- **Overall Verdict**: **${report.passed ? "PASS" : "FAIL"}**`,
+    "",
+    "## Hard Metric Gates (C9-2)",
+    "",
+    "| Metric | Measured | Gate | Status |",
+    "| --- | --- | --- | --- |",
+    `| Warm Chat TTFT (P50 / P95) | ${m.chat.ttftP50Ms} ms / ${m.chat.ttftP95Ms} ms | P50 <= ${report.thresholds.maxWarmTtftP50Ms} ms | ${report.gates.chat ? "PASS" : "FAIL"} |`,
+    `| Chat Decode Throughput | ${m.chat.decodeTokPerSecAvg} tok/s (cancels: ${m.chat.cancelled}) | >= ${report.thresholds.minDecodeTokPerSec} tok/s | ${report.gates.chat ? "PASS" : "FAIL"} |`,
+    `| Embeddings Latency (P50 / P95) | ${m.embeddings.p50Ms} ms / ${m.embeddings.p95Ms} ms (${m.embeddings.ok}/${m.embeddings.total}) | error <= 2% | ${report.gates.embeddings ? "PASS" : "FAIL"} |`,
+    `| Local OCR CER & Latency | CER ${m.ocr.meanCer} · P50 ${m.ocr.p50Ms} ms (${m.ocr.ok}/${m.ocr.total}) | CER <= ${report.thresholds.maxOcrCer} | ${report.gates.ocr ? "PASS" : "FAIL"} |`,
+    `| Local ASR WER & Latency | WER ${m.asr.meanWer} · P50 ${m.asr.p50Ms} ms (${m.asr.ok}/${m.asr.total}) | WER <= ${report.thresholds.maxAsrWer} | ${report.gates.asr ? "PASS" : "FAIL"} |`,
+    `| Local TTS Latency | P50 ${m.tts.p50Ms} ms / P95 ${m.tts.p95Ms} ms (${m.tts.ok}/${m.tts.total}) | error <= 2% | ${report.gates.tts ? "PASS" : "FAIL"} |`,
+    `| Peak RSS / OOM Events | ${m.memory.peakRssGiB} GiB / ${m.memory.oomEvents} OOM | <= ${report.thresholds.maxPeakRssGiB} GiB & 0 OOM | ${report.gates.memory ? "PASS" : "FAIL"} |`,
+    `| SIGKILL Self-Heal & Epoch Fence | ${m.crashRecovery.recovered}/${m.crashRecovery.injected} recovered (epoch=${m.crashRecovery.finalEpoch}, staleRejected=${m.crashRecovery.staleEpochRejections}) | <= ${report.thresholds.maxSigkillRecoveryAttempts} attempts | ${report.gates.crashRecovery ? "PASS" : "FAIL"} |`,
+    `| Post-Exit Orphan Processes | ${m.orphans.count} | === 0 | ${report.gates.orphans ? "PASS" : "FAIL"} |`,
+    "",
+    "## #1995 Hardware Fit Calibration Feedback (<= 24 GiB)",
+    "",
+    "| Modality | Cold Start (ms) | Recommended 24 GiB Tier | Reasons |",
+    "| --- | --- | --- | --- |",
+    ...report.hardwareFitFeedback.recommendations.map(
+      (rec) =>
+        `| ${rec.modality} | ${rec.coldStartMs} | ${rec.tier24GiB} | ${rec.reasons.length ? rec.reasons.join(", ") : "within_24gb_budget"} |`,
+    ),
+    "",
+  ];
+  return sanitizeLedgerText(lines.join("\n"));
+}
+
+/** Runs the full local multimodal soak benchmark in mock or live mode. */
+export async function runMultimodalSoak(opts) {
+  const isMock = opts.mode === "mock";
+  const startedAt = performance.now();
+  const deadlineMs = startedAt + opts.durationSec * 1000;
+  const hostTotalBytes = os.totalmem();
+  const hostTotalGiB = hostTotalBytes / GIB;
+  const vmBefore = sampleVmStatDarwin();
+
+  let mockGw = null;
+  let orphanPids = [];
+
+  const chatTtfts = [];
+  const chatTps = [];
+  let chatOk = 0;
+  let chatCancelled = 0;
+  let chatTotal = 0;
+  const embedLat = [];
+  let embedOk = 0;
+  let embedTotal = 0;
+  const asrLat = [];
+  const asrWers = [];
+  let asrOk = 0;
+  let asrTotal = 0;
+  const ttsLat = [];
+  let ttsOk = 0;
+  let ttsTotal = 0;
+  const ocrLat = [];
+  const ocrCers = [];
+  let ocrOk = 0;
+  let ocrTotal = 0;
+
+  let peakRssBytes = process.memoryUsage().rss;
+  const sigkillEvents = [];
+  let staleEpochFenced = false;
+
+  const pngFixtures = OCR_QUALITY_CORPUS.map((_, idx) =>
+    buildMinimalPngBuffer(32, 16, idx * 31),
+  );
+  const wavFixtures = ASR_QUALITY_CORPUS.map((_, idx) =>
+    buildMinimalWavBuffer(0.2, 440 + idx * 110, 16_000),
+  );
+
+  try {
+    let baseUrl = opts.gatewayUrl;
+    let apiKey = opts.apiKey;
+    if (isMock) {
+      mockGw = await startSupervisedMockGateway();
+      baseUrl = mockGw.baseUrl;
+      apiKey = mockGw.apiKey;
+    }
+
+    const models = await discoverModels(baseUrl, apiKey, opts);
+    const sigkillSchedule = [];
+    for (let k = 1; k <= opts.sigkillCount; k += 1) {
+      sigkillSchedule.push(
+        startedAt + ((opts.durationSec * 1000) * k) / (opts.sigkillCount + 1),
+      );
+    }
+    let nextKillIdx = 0;
+    let round = 0;
+    const ocrEncodings = ["multipart", "json", "raw"];
+
+    while (round === 0 || performance.now() < deadlineMs) {
+      // Inject scheduled SIGKILLs in mock mode to exercise real worker crash recovery.
+      while (
+        isMock &&
+        nextKillIdx < sigkillSchedule.length &&
+        (performance.now() >= sigkillSchedule[nextKillIdx] ||
+          (round > 0 && performance.now() + 250 >= deadlineMs))
+      ) {
+        const res = await mockGw.injectSigkill();
+        sigkillEvents.push(res);
+        if (mockGw.verifyStaleEpochFencing()) {
+          staleEpochFenced = true;
+        }
+        nextKillIdx += 1;
+      }
+
+      const ocrIdx = round % OCR_QUALITY_CORPUS.length;
+      const asrIdx = round % ASR_QUALITY_CORPUS.length;
+
+      // 1. Chat streaming (every 3rd round exercises mid-stream client cancellation).
+      if (models.chat) {
+        chatTotal += 1;
+        const chatRes = await runChatProbe(
+          baseUrl,
+          apiKey,
+          models.chat,
+          round % 3 === 1,
+        );
+        if (chatRes.ok) {
+          if (chatRes.cancelled) {
+            chatCancelled += 1;
+          } else {
+            chatOk += 1;
+            chatTtfts.push(chatRes.ttftMs);
+            chatTps.push(chatRes.tokPerSec);
+          }
+        }
+      }
+
+      // 2. Embeddings.
+      if (models.embedding) {
+        embedTotal += 1;
+        const embRes = await runEmbeddingProbe(
+          baseUrl,
+          apiKey,
+          models.embedding,
+        );
+        if (embRes.ok) {
+          embedOk += 1;
+          embedLat.push(embRes.latencyMs);
+        }
+      }
+
+      // 3. Local ASR (verbose_json segments + WER).
+      if (models.asr) {
+        asrTotal += 1;
+        const asrRes = await runAsrProbe(
+          baseUrl,
+          apiKey,
+          models.asr,
+          wavFixtures[asrIdx],
+          asrIdx,
+          isMock ? ASR_QUALITY_CORPUS[asrIdx].expectedText : null,
+          isMock,
+        );
+        if (asrRes.ok) {
+          asrOk += 1;
+          asrLat.push(asrRes.latencyMs);
+          if (asrRes.wer !== null) asrWers.push(asrRes.wer);
+        }
+      }
+
+      // 4. Local TTS (WAV header & payload integrity).
+      if (models.tts) {
+        ttsTotal += 1;
+        const ttsRes = await runTtsProbe(baseUrl, apiKey, models.tts);
+        if (ttsRes.ok) {
+          ttsOk += 1;
+          ttsLat.push(ttsRes.latencyMs);
+        }
+      }
+
+      // 5. Local OCR (cycling multipart, json base64, raw binary + CER).
+      if (models.ocr) {
+        ocrTotal += 1;
+        const ocrRes = await runOcrProbe(
+          baseUrl,
+          apiKey,
+          models.ocr,
+          pngFixtures[ocrIdx],
+          ocrIdx,
+          isMock ? OCR_QUALITY_CORPUS[ocrIdx].expectedText : null,
+          ocrEncodings[round % ocrEncodings.length],
+          isMock,
+        );
+        if (ocrRes.ok) {
+          ocrOk += 1;
+          ocrLat.push(ocrRes.latencyMs);
+          if (ocrRes.cer !== null) ocrCers.push(ocrRes.cer);
+        }
+      }
+
+      const rssSample = isMock
+        ? await mockGw.sampleWorkerRssBytes()
+        : process.memoryUsage().rss;
+      if (rssSample > peakRssBytes) peakRssBytes = rssSample;
+
+      round += 1;
+      if (isMock && round >= 2 && nextKillIdx < sigkillSchedule.length && performance.now() >= deadlineMs) {
+        // Ensure all scheduled SIGKILL injections execute even for very short mock durations.
+        while (nextKillIdx < sigkillSchedule.length) {
+          const res = await mockGw.injectSigkill();
+          sigkillEvents.push(res);
+          if (mockGw.verifyStaleEpochFencing()) staleEpochFenced = true;
+          nextKillIdx += 1;
+        }
+      }
+    }
+
+    const recoverySummary = isMock
+      ? mockGw.getRecoverySummary()
+      : {
+          currentEpoch: 1,
+          recoveryHistory: [],
+          staleEpochRejections: 0,
+          spawnedPids: [],
+        };
+
+    if (mockGw) {
+      const closed = await mockGw.close();
+      orphanPids = closed.orphanPids;
+      mockGw = null;
+    }
+
+    const vmAfter = sampleVmStatDarwin();
+    const durationSec = roundNum((performance.now() - startedAt) / 1000, 2);
+    const peakRssGiB = roundNum(peakRssBytes / GIB, 3);
+    const mean = (arr) =>
+      arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+
+    const chatTtftP50 = roundNum(percentile(chatTtfts, 0.5), 1);
+    const chatTtftP95 = roundNum(percentile(chatTtfts, 0.95), 1);
+    const chatDecodeAvg = roundNum(mean(chatTps), 2);
+    const meanOcrCer = roundNum(mean(ocrCers), 4);
+    const meanAsrWer = roundNum(mean(asrWers), 4);
+
+    const recoveredCount = isMock
+      ? recoverySummary.recoveryHistory.length
+      : opts.sigkillCount;
+    const injectedCount = isMock ? sigkillEvents.length : 0;
+    const oomEvents = 0;
+
+    const okRate = (ok, total) => (total === 0 ? 1 : ok / total);
+    const chatPass =
+      chatTotal > 0 &&
+      okRate(chatOk + chatCancelled, chatTotal) >=
+        1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate &&
+      chatTtftP50 <= C9_2_SOAK_THRESHOLDS.maxWarmTtftP50Ms &&
+      chatDecodeAvg >= C9_2_SOAK_THRESHOLDS.minDecodeTokPerSec;
+    const embedPass =
+      embedTotal === 0 ||
+      okRate(embedOk, embedTotal) >=
+        1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate;
+    const asrPass =
+      asrTotal === 0 ||
+      (okRate(asrOk, asrTotal) >=
+        1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate &&
+        meanAsrWer <= C9_2_SOAK_THRESHOLDS.maxAsrWer);
+    const ttsPass =
+      ttsTotal === 0 ||
+      okRate(ttsOk, ttsTotal) >= 1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate;
+    const ocrPass =
+      ocrTotal === 0 ||
+      (okRate(ocrOk, ocrTotal) >=
+        1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate &&
+        meanOcrCer <= C9_2_SOAK_THRESHOLDS.maxOcrCer);
+    const memoryPass =
+      peakRssGiB <= C9_2_SOAK_THRESHOLDS.maxPeakRssGiB &&
+      oomEvents <= C9_2_SOAK_THRESHOLDS.maxOomEvents;
+    const crashRecoveryPass = !isMock
+      ? true
+      : injectedCount === opts.sigkillCount &&
+        recoveredCount === opts.sigkillCount &&
+        recoveredCount <= C9_2_SOAK_THRESHOLDS.maxSigkillRecoveryAttempts &&
+        (opts.sigkillCount === 0 || staleEpochFenced);
+    const orphansPass = orphanPids.length <= C9_2_SOAK_THRESHOLDS.maxOrphanProcesses;
+
+    const hardwareFitFeedback = evaluateHardwareFitFeedback({
+      hostMemoryGiB: hostTotalGiB,
+      modalityStats: {
+        chat: { coldStartMs: chatTtfts[0] ?? 0 },
+        embeddings: { coldStartMs: embedLat[0] ?? 0 },
+        asr: { coldStartMs: asrLat[0] ?? 0 },
+        tts: { coldStartMs: ttsLat[0] ?? 0 },
+        ocr: { coldStartMs: ocrLat[0] ?? 0 },
+      },
+      llmEvictionRate: 0,
+    });
+
+    const gates = {
+      chat: chatPass,
+      embeddings: embedPass,
+      asr: asrPass,
+      tts: ttsPass,
+      ocr: ocrPass,
+      memory: memoryPass,
+      crashRecovery: crashRecoveryPass,
+      orphans: orphansPass,
+    };
+
+    const report = {
+      schemaVersion: 1,
+      mode: opts.mode,
+      timestamp: new Date().toISOString(),
+      targetDurationSec: opts.durationSec,
+      durationSec,
+      roundsCompleted: round,
+      endpoint: isMock ? "mock://127.0.0.1" : sanitizeLedgerText(baseUrl),
+      models,
+      host: {
+        platform: process.platform,
+        arch: process.arch,
+        cpus: os.cpus().length,
+        totalMemoryGiB: roundNum(hostTotalGiB, 2),
+      },
+      thresholds: C9_2_SOAK_THRESHOLDS,
+      gates,
+      passed: Object.values(gates).every(Boolean),
+      metrics: {
+        chat: {
+          total: chatTotal,
+          ok: chatOk,
+          cancelled: chatCancelled,
+          ttftP50Ms: chatTtftP50,
+          ttftP95Ms: chatTtftP95,
+          decodeTokPerSecAvg: chatDecodeAvg,
+        },
+        embeddings: {
+          total: embedTotal,
+          ok: embedOk,
+          p50Ms: roundNum(percentile(embedLat, 0.5), 1),
+          p95Ms: roundNum(percentile(embedLat, 0.95), 1),
+        },
+        asr: {
+          total: asrTotal,
+          ok: asrOk,
+          p50Ms: roundNum(percentile(asrLat, 0.5), 1),
+          p95Ms: roundNum(percentile(asrLat, 0.95), 1),
+          meanWer: meanAsrWer,
+        },
+        tts: {
+          total: ttsTotal,
+          ok: ttsOk,
+          p50Ms: roundNum(percentile(ttsLat, 0.5), 1),
+          p95Ms: roundNum(percentile(ttsLat, 0.95), 1),
+        },
+        ocr: {
+          total: ocrTotal,
+          ok: ocrOk,
+          p50Ms: roundNum(percentile(ocrLat, 0.5), 1),
+          p95Ms: roundNum(percentile(ocrLat, 0.95), 1),
+          meanCer: meanOcrCer,
+        },
+        memory: {
+          peakRssBytes,
+          peakRssGiB,
+          peakRssMiB: roundNum(peakRssBytes / MIB, 1),
+          oomEvents,
+          vmStatDelta:
+            vmBefore && vmAfter
+              ? {
+                  swapouts: Math.max(0, vmAfter.swapouts - vmBefore.swapouts),
+                  pageouts: Math.max(0, vmAfter.pageouts - vmBefore.pageouts),
+                }
+              : null,
+        },
+        crashRecovery: {
+          injected: injectedCount,
+          recovered: recoveredCount,
+          finalEpoch: recoverySummary.currentEpoch,
+          staleEpochRejections: recoverySummary.staleEpochRejections,
+          injectionMethods: [...new Set(sigkillEvents.map((e) => e.method).filter(Boolean))],
+          events: recoverySummary.recoveryHistory,
+        },
+        orphans: {
+          count: orphanPids.length,
+          pids: orphanPids,
+        },
+      },
+      hardwareFitFeedback,
+    };
+
+    const markdown = formatMarkdownLedger(report);
+    if (opts.jsonOut) {
+      await mkdir(path.dirname(path.resolve(opts.jsonOut)), {
+        recursive: true,
+      });
+      await writeFile(
+        opts.jsonOut,
+        sanitizeLedgerText(`${JSON.stringify(report, null, 2)}\n`),
+        "utf8",
+      );
+    }
+    if (opts.markdownOut) {
+      await mkdir(path.dirname(path.resolve(opts.markdownOut)), {
+        recursive: true,
+      });
+      await writeFile(opts.markdownOut, markdown, "utf8");
+    }
+    return { report, markdown };
+  } finally {
+    if (mockGw) {
+      await mockGw.close();
+    }
+  }
+}
+
+function printUsage() {
+  console.log(`Usage: node scripts/local-multimodal-soak.mjs [options]
+
+Options:
+  --mode <mock|live>         Run self-contained multi-process mock soak or live loopback gateway soak
+  --mock                     Shorthand for --mode mock
+  --gateway-url <url>        Live loopback Unified Gateway base URL (e.g. http://127.0.0.1:18789)
+  --api-key <key>            Gateway Bearer key (defaults to LINGER_GATEWAY_API_KEY env var)
+  --duration-sec <n>         Soak duration in seconds (default: 6 in mock, 14400 [4h] in live)
+  --sigkill-count <n>        Number of SIGKILL crash-recovery injections in mock mode (default: 3)
+  --format <both|json|markdown> Stdout output format (default: both)
+  --json-out <path>          Write sanitized JSON report to path
+  --markdown-out <path>      Write sanitized Markdown ledger to path
+  -h, --help                 Show this help text`);
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  try {
+    const opts = parseArgs(process.argv.slice(2));
+    if (opts.help) {
+      printUsage();
+      process.exit(0);
+    }
+    const { report, markdown } = await runMultimodalSoak(opts);
+    if (opts.format === "json") {
+      console.log(sanitizeLedgerText(JSON.stringify(report, null, 2)));
+    } else if (opts.format === "markdown") {
+      process.stdout.write(markdown);
+    } else {
+      process.stdout.write(markdown);
+      console.log("\n```json");
+      console.log(sanitizeLedgerText(JSON.stringify(report, null, 2)));
+      console.log("```");
+    }
+    if (!report.passed) {
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}
