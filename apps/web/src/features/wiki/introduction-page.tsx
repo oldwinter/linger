@@ -3,7 +3,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -47,10 +47,14 @@ const leads: Array<{ id: IntroductionLead; label: Message<string> }> = [
 
 /** A card Another Me would hand a friend, then kept on today's Pocket note. */
 export function IntroductionPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <IntroductionPageContent key={tenantId} tenantId={tenantId} />;
+}
+
+function IntroductionPageContent({ tenantId }: { readonly tenantId: string }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const t = useT();
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const profile = useQuery(personalProfileQueryOptions(client, tenantId));
   const identity = useQuery(teamHubIdentityQueryOptions(client));
   const accountId = identity.data?.account.id;
@@ -63,6 +67,17 @@ export function IntroductionPage() {
     serverUpdatedAt: string;
   } | null>(null);
   const [kept, setKept] = useState(false);
+  const scopeKey = `${tenantId}\0${lead}`;
+  const activeScopeRef = useRef(scopeKey);
+  const seqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    seqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+    };
+  }, [scopeKey]);
   const current = profile.data?.current?.profile;
   const lines = current ? introductionLines(current) : undefined;
   const paragraphs = lines ? introductionParagraphs(lines, lead, t) : [];
@@ -95,6 +110,11 @@ export function IntroductionPage() {
     text: string;
   }) => {
     if (!today || !note || pending || (!override && alreadyKept)) return;
+    const reqScope = scopeKey;
+    const reqSeq = ++seqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope || seqRef.current !== reqSeq;
+    const targetTenantId = tenantId;
     const next = override
       ? override.text
       : noteWithIntroduction(todayText, note);
@@ -110,7 +130,7 @@ export function IntroductionPage() {
     try {
       const saved = await teamHubData(
         client.api.PUT("/v0/tenants/{tenantId}/me/pocket-notes/today", {
-          params: { path: { tenantId } },
+          params: { path: { tenantId: targetTenantId } },
           body: {
             text: next,
             ...(expectedUpdatedAt !== undefined
@@ -119,23 +139,31 @@ export function IntroductionPage() {
           },
         }),
       );
-      storeTodayPocketNote(queryClient, tenantId, saved);
-      broadcastPocketNoteUpdated({ accountId, note: saved, tenantId });
+      if (isStale()) return;
+      storeTodayPocketNote(queryClient, targetTenantId, saved);
+      broadcastPocketNoteUpdated({
+        accountId,
+        note: saved,
+        tenantId: targetTenantId,
+      });
       setConflict(null);
       setKept(true);
     } catch (cause) {
+      if (isStale()) return;
       if (isPocketNoteConflictError(cause)) {
         try {
           const latest = await fetchTodayPocketNote(
             client,
             queryClient,
-            tenantId,
+            targetTenantId,
           );
+          if (isStale()) return;
           setConflict({
             attemptedText: next,
             serverUpdatedAt: pocketNoteExpectedUpdatedAt(latest.note) ?? "",
           });
         } catch {
+          if (isStale()) return;
           setConflict({
             attemptedText: next,
             serverUpdatedAt: pocketNoteExpectedUpdatedAt(todayNote) ?? "",
@@ -147,11 +175,15 @@ export function IntroductionPage() {
         );
       }
     } finally {
-      setPending(false);
+      if (!isStale()) {
+        setPending(false);
+      }
     }
   };
 
   const reloadLatest = () => {
+    seqRef.current += 1;
+    setPending(false);
     setConflict(null);
     setError(null);
     void queryClient.invalidateQueries({
@@ -200,6 +232,8 @@ export function IntroductionPage() {
                 aria-pressed={lead === item.id}
                 key={item.id}
                 onClick={() => {
+                  seqRef.current += 1;
+                  setPending(false);
                   setLead(item.id);
                   setKept(false);
                   setConflict(null);
