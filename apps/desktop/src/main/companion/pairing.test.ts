@@ -633,6 +633,126 @@ describe("PairingManager", () => {
     }
   });
 
+  it("repairs disk snapshots on revokeAll retry, revokeDevice retry, and flush after transient device/session I/O failures", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+
+    const pairTwo = async (manager: PairingManager) => {
+      const w1 = manager.openPairingWindow();
+      const first = await manager.pair({
+        pin: w1.pin,
+        device_name: "Phone 1",
+        platform: "ios",
+      });
+      if (!first.ok) throw new Error("expected first pair success");
+
+      const w2 = manager.openPairingWindow();
+      const second = await manager.pair({
+        pin: w2.pin,
+        device_name: "Phone 2",
+        platform: "android",
+      });
+      if (!second.ok) throw new Error("expected second pair success");
+      return { first: first.payload, second: second.payload };
+    };
+
+    const assertZeroOnDisk = (
+      dir: string,
+      deviceIds: readonly string[],
+    ): void => {
+      const reloaded = createManager({ dir }).manager;
+      expect(reloaded.deviceCount()).toBe(0);
+      for (const id of deviceIds) {
+        expect(reloaded.getDevice(id)).toBeUndefined();
+        expect(reloaded.getDeviceSession(id)).toBeUndefined();
+      }
+      reloaded.flush();
+    };
+
+    // Case 1: device-only write failure (devices.json blocked, sessions succeed) -> retry revokeAllDevices repairs disk.
+    {
+      const { dir, manager } = createManager();
+      const { first, second } = await pairTwo(manager);
+      const devicesPath = path.join(dir, "devices.json");
+      rmSync(devicesPath, { force: true });
+      mkdirSync(devicesPath);
+      try {
+        expect(() => manager.revokeAllDevices()).toThrow();
+        expect(manager.deviceCount()).toBe(0);
+      } finally {
+        rmSync(devicesPath, { recursive: true, force: true });
+      }
+      expect(manager.revokeAllDevices()).toBe(0);
+      assertZeroOnDisk(dir, [first.device_id, second.device_id]);
+    }
+
+    // Case 2: session-only write failure (devices.json succeeds, device-sessions.json blocked) -> flush() repairs disk.
+    {
+      const { dir, manager } = createManager();
+      const { first, second } = await pairTwo(manager);
+      const sessionsPath = path.join(dir, "device-sessions.json");
+      rmSync(sessionsPath, { force: true });
+      mkdirSync(sessionsPath);
+      try {
+        expect(() => manager.revokeAllDevices()).toThrow();
+        expect(manager.deviceCount()).toBe(0);
+      } finally {
+        rmSync(sessionsPath, { recursive: true, force: true });
+      }
+      manager.flush();
+      assertZeroOnDisk(dir, [first.device_id, second.device_id]);
+    }
+
+    // Case 3a: read-only directory EACCES failing both snapshots -> retry revokeAllDevices repairs disk.
+    {
+      const { dir, manager } = createManager();
+      const { first, second } = await pairTwo(manager);
+      chmodSync(dir, 0o500);
+      try {
+        expect(() => manager.revokeAllDevices()).toThrow();
+        expect(manager.deviceCount()).toBe(0);
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+      expect(manager.revokeAllDevices()).toBe(0);
+      assertZeroOnDisk(dir, [first.device_id, second.device_id]);
+    }
+
+    // Case 3b: read-only directory EACCES failing both snapshots -> flush() repairs disk.
+    {
+      const { dir, manager } = createManager();
+      const { first, second } = await pairTwo(manager);
+      chmodSync(dir, 0o500);
+      try {
+        expect(() => manager.revokeAllDevices()).toThrow();
+        expect(manager.deviceCount()).toBe(0);
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+      manager.flush();
+      assertZeroOnDisk(dir, [first.device_id, second.device_id]);
+    }
+
+    // Case 3c: read-only directory EACCES during single revokeDevice -> retry revokeDevice repairs disk.
+    {
+      const { dir, manager } = createManager();
+      const { first, second } = await pairTwo(manager);
+      chmodSync(dir, 0o500);
+      try {
+        expect(() => manager.revokeDevice(first.device_id)).toThrow();
+        expect(manager.getDevice(first.device_id)).toBeUndefined();
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+      expect(manager.revokeDevice(first.device_id)).toBe(false);
+      const reloaded = createManager({ dir }).manager;
+      expect(reloaded.deviceCount()).toBe(1);
+      expect(reloaded.getDevice(first.device_id)).toBeUndefined();
+      expect(reloaded.getDeviceSession(first.device_id)).toBeUndefined();
+      expect(reloaded.getDevice(second.device_id)).toBeDefined();
+      reloaded.flush();
+    }
+  });
+
   it("disables previous-token grace when rotationGraceMs is 0", async () => {
     const { manager } = createManager({ rotationGraceMs: 0 });
     const w = manager.openPairingWindow();

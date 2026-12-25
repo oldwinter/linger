@@ -1972,8 +1972,8 @@ export class CompanionGateway {
         res.destroy();
       }
       this.#options.log?.warn("companion.proxy_error", {
-        path: pathname,
-        error: String(error),
+        path: sanitizeLogPath(pathname),
+        error_code: safeErrorCode(error),
       });
     });
 

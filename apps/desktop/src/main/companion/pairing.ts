@@ -304,7 +304,8 @@ export class PairingManager {
   #latestPairId: string | undefined;
   #lastPairingOutcome: MobileCompanionPairingOutcome | undefined;
   #touchTimer: NodeJS.Timeout | undefined;
-  #touchDirty = false;
+  #devicesPersistPending = false;
+  #sessionsPersistPending = false;
 
   constructor(options: PairingManagerOptions) {
     this.#options = options;
@@ -549,8 +550,9 @@ export class PairingManager {
 
     this.#devices.set(deviceId, deviceRecord);
     this.#sessions.set(deviceId, sessionRecord);
-    this.#persistDevices();
-    this.#persistSessions();
+    this.#devicesPersistPending = true;
+    this.#sessionsPersistPending = true;
+    this.#flushPendingSnapshots();
     this.#inflightPairIds.delete(pairId);
     if (shouldRecordOutcome()) {
       this.#lastPairingOutcome = {
@@ -644,13 +646,17 @@ export class PairingManager {
       ...existing,
       last_seen_at: new Date(this.#now()).toISOString(),
     });
-    this.#touchDirty = true;
+    this.#devicesPersistPending = true;
     if (!this.#touchTimer) {
       this.#touchTimer = setTimeout(() => {
         this.#touchTimer = undefined;
-        if (this.#touchDirty) {
-          this.#touchDirty = false;
-          this.#persistDevices();
+        if (this.#devicesPersistPending) {
+          try {
+            this.#persistDevices();
+            this.#devicesPersistPending = false;
+          } catch {
+            // Keep #devicesPersistPending set so a later flush or mutation retries.
+          }
         }
       }, this.#touchFlushMs);
       this.#touchTimer.unref();
@@ -693,7 +699,7 @@ export class PairingManager {
     } else {
       this.#rotationGrace.delete(deviceId);
     }
-    this.#touchDirty = false;
+    this.#devicesPersistPending = false;
     this.#options.log?.info("companion.token_rotated", {
       device_id: deviceId,
       grace_ttl_ms: this.#rotationGraceMs,
@@ -711,7 +717,9 @@ export class PairingManager {
       session_cookie: sessionCookie,
       updated_at: new Date(this.#now()).toISOString(),
     });
+    this.#sessionsPersistPending = true;
     this.#persistSessions();
+    this.#sessionsPersistPending = false;
     this.#options.log?.info("companion.session_refreshed", {
       device_id: deviceId,
     });
@@ -722,23 +730,30 @@ export class PairingManager {
     const existed = this.#devices.delete(deviceId);
     const session = this.#sessions.get(deviceId);
     this.#sessions.delete(deviceId);
-    if (!existed && !session) return false;
+    if (!existed && !session) {
+      // Retry any previously failed snapshot writes even when the device is
+      // already absent from memory so callers can repair disk after transient I/O errors.
+      if (this.#devicesPersistPending || this.#sessionsPersistPending) {
+        this.#flushPendingSnapshots();
+      }
+      return false;
+    }
+
+    if (existed) {
+      this.#devicesPersistPending = true;
+    }
+    if (session) {
+      this.#sessionsPersistPending = true;
+    }
 
     // Persist removal best-effort for both files, always run live teardown
     // so active connections fail closed immediately, then rethrow any I/O
-    // failure so callers never report durable revocation success on stale disk.
+    // failure while leaving pending flags set for retry or flush().
     let persistError: Error | undefined;
     try {
-      this.#touchDirty = false;
-      this.#persistDevices();
+      this.#flushPendingSnapshots();
     } catch (error) {
       persistError = error instanceof Error ? error : new Error(String(error));
-    }
-    try {
-      this.#persistSessions();
-    } catch (error) {
-      persistError ??=
-        error instanceof Error ? error : new Error(String(error));
     }
 
     this.#options.onDeviceRevoked?.(deviceId);
@@ -775,7 +790,9 @@ export class PairingManager {
   }
 
   revokeAllDevices(): number {
-    const ids = [...this.#devices.keys()];
+    const ids = [
+      ...new Set([...this.#devices.keys(), ...this.#sessions.keys()]),
+    ];
     let firstError: Error | undefined;
     let revokedCount = 0;
     for (const id of ids) {
@@ -789,6 +806,14 @@ export class PairingManager {
       }
     }
     this.#rotationGrace.clear();
+    if (this.#devicesPersistPending || this.#sessionsPersistPending) {
+      try {
+        this.#flushPendingSnapshots();
+      } catch (error) {
+        firstError ??=
+          error instanceof Error ? error : new Error(String(error));
+      }
+    }
     if (firstError !== undefined) {
       throw firstError;
     }
@@ -800,9 +825,31 @@ export class PairingManager {
       clearTimeout(this.#touchTimer);
       this.#touchTimer = undefined;
     }
-    if (this.#touchDirty) {
-      this.#touchDirty = false;
-      this.#persistDevices();
+    this.#flushPendingSnapshots();
+  }
+
+  #flushPendingSnapshots(): void {
+    let persistError: Error | undefined;
+    if (this.#devicesPersistPending) {
+      try {
+        this.#persistDevices();
+        this.#devicesPersistPending = false;
+      } catch (error) {
+        persistError =
+          error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    if (this.#sessionsPersistPending) {
+      try {
+        this.#persistSessions();
+        this.#sessionsPersistPending = false;
+      } catch (error) {
+        persistError ??=
+          error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    if (persistError !== undefined) {
+      throw persistError;
     }
   }
 
