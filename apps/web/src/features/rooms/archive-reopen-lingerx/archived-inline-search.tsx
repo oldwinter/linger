@@ -34,12 +34,14 @@ interface BackendSearchResultState {
   readonly query: string;
   readonly snippets: ReadonlyMap<string, string>;
   readonly status: "done" | "error" | "idle" | "searching";
+  readonly tenantId: string;
 }
 
 const EMPTY_BACKEND_STATE: BackendSearchResultState = {
   query: "",
   snippets: EMPTY_SNIPPETS,
   status: "idle",
+  tenantId: "",
 };
 
 function isAbortError(error: unknown): boolean {
@@ -106,6 +108,7 @@ export function useArchivedInlineSearch({
         query: trimmedQuery,
         snippets: EMPTY_SNIPPETS,
         status: "searching",
+        tenantId,
       });
       void teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/messages/search", {
@@ -132,6 +135,7 @@ export function useArchivedInlineSearch({
             query: trimmedQuery,
             snippets: intersected,
             status: "done",
+            tenantId,
           });
         })
         .catch((error: unknown) => {
@@ -146,6 +150,7 @@ export function useArchivedInlineSearch({
             query: trimmedQuery,
             snippets: EMPTY_SNIPPETS,
             status: "error",
+            tenantId,
           });
         });
     }, ARCHIVED_INLINE_SEARCH_DEBOUNCE_MS);
@@ -157,7 +162,9 @@ export function useArchivedInlineSearch({
   }, [canQueryBackend, client, tenantId, trimmedQuery]);
 
   const activeBackendState =
-    canQueryBackend && backendState.query === trimmedQuery
+    canQueryBackend &&
+    backendState.tenantId === tenantId &&
+    backendState.query === trimmedQuery
       ? backendState
       : EMPTY_BACKEND_STATE;
   const activeBackendSnippets = activeBackendState.snippets;

@@ -31,10 +31,17 @@ import { clearLocalQueuedPromptsStorage } from "../room-drafts";
 import { teamHubIdentityQueryKey } from "../room-queries";
 import { SideChatStrip } from "../side-chat/side-chat-strip";
 import {
+  filterArchivedRoomsLocally,
+  intersectArchivedMessageHits,
+  safeSnippetAround,
+  sliceSurrogateSafe,
+} from "./archived-inline-search-model";
+import {
   CLOSED_SIDE_CHAT_STORAGE_KEY,
   MAX_CLOSED_SIDE_CHATS_PER_ROOM,
   clearClosedSideChatStack,
   closedSideChatScopeKey,
+  getClosedSideChatAuthEpoch,
   getClosedSideChatStack,
   popClosedSideChat,
   pushClosedSideChat,
@@ -43,6 +50,7 @@ import {
 import {
   REOPEN_SIDE_CHAT_SHORTCUT_HINT,
   isReopenClosedSideChatShortcut,
+  reopenNextClosedSideChat,
 } from "./reopen-closed-side-chat-action";
 
 const ACCOUNT_A = "acct-alpha";
@@ -1095,6 +1103,477 @@ describe("N2 Pillar 2: LIFO Reopen Flow, Skip-Deleted Cascade, Overflow Menu, âŒ
     await waitFor(() =>
       expect(screen.getByTestId("current-location")).toHaveTextContent(
         `/t/${TENANT_1}/rooms/sc-b/chat`,
+      ),
+    );
+  });
+});
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+describe("N2 Gate Rework Regressions: Credential Redaction, UTF-16 Safety, Cross-Tenant & AuthEpoch", () => {
+  it("redacts secrets in both local summaries and backend snippets in O(n) and never splits non-BMP emoji surrogates", () => {
+    const localRoom = makeArchivedRoom({
+      id: "arch-sec-local",
+      latest_message: {
+        author: {
+          display_name: "Alice",
+          id: "actor-1",
+          kind: "human",
+          tenant_id: TENANT_1,
+        },
+        created_at: "2026-12-20T08:00:00Z",
+        id: "msg-sec-1",
+        raw_message:
+          "Deploy note AWS_SECRET_ACCESS_KEY=superSecretValue12345 Authorization: Bearer sk-liveSecretToken99999",
+        room_seq: 1,
+      },
+      name: "Ops Archive",
+    });
+
+    const localResult = filterArchivedRoomsLocally([localRoom], "deploy");
+    expect(localResult.matchedRoomIds.has("arch-sec-local")).toBe(true);
+    const localSnippet =
+      localResult.snippetByRoomId.get("arch-sec-local") ?? "";
+    expect(localSnippet).toContain("[redacted]");
+    expect(localSnippet).not.toContain("superSecretValue12345");
+    expect(localSnippet).not.toContain("sk-liveSecretToken99999");
+
+    // Backend hit redaction across PAT URL, query/fragment secrets, AKIA, JWT, and PEM blocks.
+    const jwt =
+      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890";
+    const backendSnippets = intersectArchivedMessageHits(
+      [
+        {
+          message: {
+            attachments: [],
+            author: {
+              display_name: "Bob",
+              id: "actor-2",
+              kind: "human",
+              tenant_id: TENANT_1,
+            },
+            created_at: "2026-12-20T09:00:00Z",
+            id: "msg-sec-2",
+            message_kind: "conversation",
+            raw_message: `Audit https://ghp_secretPat987654@github.com/org/repo?api_key=leakKey111#token=fragTok222 AKIAIOSFODNN7EXAMPLE ${jwt} -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==\n-----END PRIVATE KEY-----`,
+            room_id: "arch-sec-local",
+            segments: [],
+            tenant_id: TENANT_1,
+          },
+          room: {
+            archived_at: "2026-12-20T09:00:00Z",
+            id: "arch-sec-local",
+            kind: "room",
+            name: "Ops Archive",
+          },
+        },
+      ],
+      new Set(["arch-sec-local"]),
+      "audit",
+    );
+    const backendSnippet = backendSnippets.get("arch-sec-local") ?? "";
+    expect(backendSnippet).toContain("[redacted]");
+    expect(backendSnippet).not.toContain("ghp_secretPat987654");
+    expect(backendSnippet).not.toContain("leakKey111");
+    expect(backendSnippet).not.toContain("fragTok222");
+    expect(backendSnippet).not.toContain("AKIAIOSFODNN7EXAMPLE");
+    expect(backendSnippet).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(backendSnippet).not.toContain("MIIEvQIBADAN");
+
+    // 50k-char adversarial payload completes cleanly in linear O(n) time.
+    const huge = `${"a=".repeat(25_000)} token=secretTail99999`;
+    const startedAt = performance.now();
+    const hugeSnippet = safeSnippetAround(huge, "a=", 44, 12);
+    expect(performance.now() - startedAt).toBeLessThan(250);
+    expect(hugeSnippet).not.toContain("secretTail99999");
+
+    // Non-BMP emoji surrogate boundary safety across every offset.
+    const emojiChain = `${"\uD83D\uDE80\uD83C\uDF89\uD83E\uDDE0".repeat(8)} match ${"\uD83D\uDD25\uD83D\uDCA1".repeat(12)}`;
+    for (let cut = 0; cut <= emojiChain.length; cut += 1) {
+      const sliced = sliceSurrogateSafe(emojiChain, cut, cut + 13);
+      expect(hasLoneSurrogate(sliced)).toBe(false);
+      expect(sliced).not.toContain("\uFFFD");
+    }
+    const emojiSnippet = safeSnippetAround(emojiChain, "match", 11, 5);
+    expect(hasLoneSurrogate(emojiSnippet)).toBe(false);
+    expect(emojiSnippet).not.toContain("\uFFFD");
+    expect(emojiSnippet).toContain("match");
+  });
+
+  it("resets archived search input on tenant switch and drops stale debounced Tenant A backend responses", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveTenantASearch!: (payload: { items: unknown[] }) => void;
+    let searchCount = 0;
+
+    runtime.client.api.GET = vi.fn((path: string) => {
+      if (path !== "/v0/tenants/{tenantId}/messages/search") {
+        return Promise.resolve({ data: { items: [] } });
+      }
+      searchCount += 1;
+      return new Promise((resolve) => {
+        resolveTenantASearch = (payload) => resolve({ data: payload });
+      });
+    }) as typeof runtime.client.api.GET;
+
+    const tenantARooms = [
+      makeArchivedRoom({ id: "arch-a1", name: "Alpha One" }),
+      makeArchivedRoom({ id: "arch-a2", name: "Alpha Two" }),
+    ];
+    const tenantBRooms = [
+      makeArchivedRoom({
+        id: "arch-b1",
+        name: "Beta One",
+        tenant_id: TENANT_2,
+      }),
+      makeArchivedRoom({
+        id: "arch-b2",
+        name: "Beta Two",
+        tenant_id: TENANT_2,
+      }),
+    ];
+
+    const { rerender } = render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <ArchivedRoomsSection
+            canRestore={() => true}
+            onNavigate={vi.fn()}
+            onRestore={vi.fn()}
+            restoring={false}
+            rooms={tenantARooms}
+            tenantId={TENANT_1}
+          />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    const inputA = screen.getByTestId("archived-inline-search-input");
+    fireEvent.change(inputA, { target: { value: "invoice" } });
+    await waitFor(() => expect(searchCount).toBe(1));
+
+    // Switch to TENANT_2 while TENANT_1 request is still in flight.
+    rerender(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <ArchivedRoomsSection
+            canRestore={() => true}
+            onNavigate={vi.fn()}
+            onRestore={vi.fn()}
+            restoring={false}
+            rooms={tenantBRooms}
+            tenantId={TENANT_2}
+          />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>,
+    );
+
+    // Remounted cleanly by key={tenantId}: starts collapsed and input resets to "".
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    const inputB = screen.getByTestId("archived-inline-search-input");
+    expect(inputB).toHaveValue("");
+    expect(screen.getByRole("link", { name: "Beta One" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Beta Two" })).toBeVisible();
+
+    // Resolving stale TENANT_1 response never leaks snippets or errors into TENANT_2.
+    await act(async () => {
+      resolveTenantASearch({
+        items: [
+          {
+            message: {
+              attachments: [],
+              author: {
+                display_name: "Alice",
+                id: "actor-1",
+                kind: "human",
+                tenant_id: TENANT_1,
+              },
+              created_at: "2026-12-20T10:00:00Z",
+              id: "msg-a-stale",
+              message_kind: "conversation",
+              raw_message: "Tenant A invoice leak",
+              room_id: "arch-b1",
+              segments: [],
+              tenant_id: TENANT_1,
+            },
+            room: {
+              archived_at: "2026-12-20T09:00:00Z",
+              id: "arch-b1",
+              kind: "room",
+              name: "Beta One",
+            },
+          },
+        ],
+      });
+    });
+
+    expect(screen.queryByTestId("archived-search-snippet-arch-b1")).toBeNull();
+    expect(screen.queryByTestId("archived-inline-search-notice")).toBeNull();
+  });
+
+  it("blocks in-flight logout stack resurrection via authEpoch on both reopen rollback and close onSuccess", async () => {
+    const scope = {
+      accountId: ACCOUNT_A,
+      parentRoomId: PARENT_ROOM_1,
+      tenantId: TENANT_1,
+    };
+    pushClosedSideChat(scope, { sideChatId: "sc-a", title: "Side A" });
+
+    // (a) In-flight reopen transient failure + logout writes 0 entries back to stack/storage.
+    const runtime = createTestTeamHubRuntime();
+    let rejectPatch!: (err: Error) => void;
+    runtime.client.api.PATCH = vi.fn(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPatch = reject;
+        }),
+    ) as typeof runtime.client.api.PATCH;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const epochBeforeLogout = getClosedSideChatAuthEpoch();
+    const reopenPromise = reopenNextClosedSideChat({
+      client: runtime.client,
+      queryClient,
+      scope,
+      startEpoch: epochBeforeLogout,
+    });
+
+    // Logout occurs mid-flight.
+    clearLocalAuthenticatedStorage();
+    expect(getClosedSideChatAuthEpoch()).toBeGreaterThan(epochBeforeLogout);
+
+    // Transient network error settles AFTER logout -> MUST NOT resurrect sc-a!
+    rejectPatch(new Error("503 Service Unavailable"));
+    const outcome = await reopenPromise;
+    expect(outcome.status).toBe("stale");
+    expect(getClosedSideChatStack(scope)).toEqual([]);
+    expect(
+      window.sessionStorage.getItem(CLOSED_SIDE_CHAT_STORAGE_KEY),
+    ).toBeNull();
+
+    // (b) In-flight close in SideChatStrip + logout writes 0 entries back on onSuccess.
+    let resolveClose!: (sideChat: TeamHubSideChatSummary) => void;
+    const closeRuntime = createTestTeamHubRuntime();
+    closeRuntime.server.on("GET", "/v0/rooms/{roomId}/side-chats", () => ({
+      items: [makeSideChat({ id: "sc-close-race", title: "Race Tab" })],
+    }));
+    closeRuntime.client.api.PATCH = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveClose = (sideChat) => resolve({ data: sideChat });
+        }),
+    ) as typeof closeRuntime.client.api.PATCH;
+    const closeQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    closeQueryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: { email: "alice@example.com", id: ACCOUNT_A },
+    });
+
+    render(
+      <QueryClientProvider client={closeQueryClient}>
+        <TeamHubRuntimeProvider runtime={closeRuntime}>
+          <MemoryRouter
+            initialEntries={[`/t/${TENANT_1}/rooms/${PARENT_ROOM_1}/chat`]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <SideChatStrip
+                    canCreate
+                    creating={false}
+                    currentRoom={makeRoom()}
+                    directRoomId={PARENT_ROOM_1}
+                    mainChatLabel="Main Chat"
+                    onCreateSideChat={vi.fn()}
+                    runningRoomIds={[]}
+                    tenantId={TENANT_1}
+                  />
+                }
+                path="/t/:tenantId/rooms/:roomId/chat"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const closeBtn = await screen.findByTestId(
+      "side-chat-tab-close-sc-close-race",
+    );
+    fireEvent.click(closeBtn);
+    await waitFor(() =>
+      expect(closeRuntime.client.api.PATCH).toHaveBeenCalledTimes(1),
+    );
+
+    // Logout mid-close, then server responds 200.
+    clearLocalAuthenticatedStorage();
+    await act(async () => {
+      resolveClose(
+        makeSideChat({
+          archived_at: "2026-12-25T10:00:00Z",
+          id: "sc-close-race",
+          title: "Race Tab",
+        }),
+      );
+    });
+
+    expect(getClosedSideChatStack(scope)).toEqual([]);
+    expect(
+      window.sessionStorage.getItem(CLOSED_SIDE_CHAT_STORAGE_KEY),
+    ).toBeNull();
+  });
+
+  it("prevents stale room hijack navigation when switching parent room mid-reopen while still releasing inFlightRef", async () => {
+    const scopeRoom1 = {
+      accountId: ACCOUNT_A,
+      parentRoomId: PARENT_ROOM_1,
+      tenantId: TENANT_1,
+    };
+    const scopeRoom2 = {
+      accountId: ACCOUNT_A,
+      parentRoomId: PARENT_ROOM_2,
+      tenantId: TENANT_1,
+    };
+    pushClosedSideChat(scopeRoom1, { sideChatId: "sc-old-1", title: "Old 1" });
+    pushClosedSideChat(scopeRoom2, { sideChatId: "sc-new-2", title: "New 2" });
+
+    let resolveRoom1Reopen!: (sideChat: TeamHubSideChatSummary) => void;
+    let patchIndex = 0;
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/side-chats", ({ params }) => ({
+      items:
+        params.roomId === PARENT_ROOM_1
+          ? [
+              makeSideChat({
+                archived_at: "2026-12-25T10:00:00Z",
+                id: "sc-old-1",
+                side_chat_of_room_id: PARENT_ROOM_1,
+                title: "Old 1",
+              }),
+            ]
+          : [
+              makeSideChat({
+                archived_at: "2026-12-25T10:00:00Z",
+                id: "sc-new-2",
+                side_chat_of_room_id: PARENT_ROOM_2,
+                title: "New 2",
+              }),
+            ],
+    }));
+    runtime.client.api.PATCH = vi.fn(() => {
+      patchIndex += 1;
+      if (patchIndex === 1) {
+        return new Promise((resolve) => {
+          resolveRoom1Reopen = (sideChat) => resolve({ data: sideChat });
+        });
+      }
+      return Promise.resolve({
+        data: makeSideChat({
+          id: "sc-new-2",
+          side_chat_of_room_id: PARENT_ROOM_2,
+          title: "New 2",
+        }),
+      });
+    }) as typeof runtime.client.api.PATCH;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: { email: "alice@example.com", id: ACCOUNT_A },
+    });
+
+    const buildTree = (parentId: string) => (
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[`/t/${TENANT_1}/rooms/${PARENT_ROOM_1}/chat`]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <SideChatStrip
+                      canCreate
+                      creating={false}
+                      currentRoom={makeRoom({ id: parentId })}
+                      directRoomId={parentId}
+                      mainChatLabel={
+                        parentId === PARENT_ROOM_1 ? "Main Chat" : "Second Room"
+                      }
+                      onCreateSideChat={vi.fn()}
+                      runningRoomIds={[]}
+                      tenantId={TENANT_1}
+                    />
+                    <LocationProbe />
+                  </>
+                }
+                path="/t/:tenantId/rooms/:roomId/chat"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(buildTree(PARENT_ROOM_1));
+    await screen.findByTestId("side-chat-strip");
+
+    // Trigger Alt+Shift+T in PARENT_ROOM_1.
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyT",
+      key: "T",
+      shiftKey: true,
+    });
+    expect(patchIndex).toBe(1);
+
+    // User switches to PARENT_ROOM_2 on the same mounted strip BEFORE Room 1's PATCH resolves.
+    rerender(buildTree(PARENT_ROOM_2));
+
+    clearToasts();
+    // Stale Room 1 reopen resolves -> MUST NOT navigate to sc-old-1 or toast!
+    await act(async () => {
+      resolveRoom1Reopen(
+        makeSideChat({
+          id: "sc-old-1",
+          side_chat_of_room_id: PARENT_ROOM_1,
+          title: "Old 1",
+        }),
+      );
+    });
+
+    expect(screen.getByTestId("current-location")).not.toHaveTextContent(
+      "sc-old-1",
+    );
+    expect(getToastsSnapshot()).toEqual([]);
+
+    // inFlightRef was cleanly released in finally: Alt+Shift+T in PARENT_ROOM_2 works!
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyT",
+      key: "T",
+      shiftKey: true,
+    });
+    await waitFor(() => expect(patchIndex).toBe(2));
+    await waitFor(() =>
+      expect(screen.getByTestId("current-location")).toHaveTextContent(
+        `/t/${TENANT_1}/rooms/sc-new-2/chat`,
       ),
     );
   });

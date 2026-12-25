@@ -9,7 +9,7 @@
     "archivedSearchErrorNotice": "消息内容搜索暂不可用，已切换为本地匹配",
     "archivedSearchSearching": "正在搜索消息内容…",
     "reopenClosedSideChat": "恢复刚关闭的副对话",
-    "reopenClosedSideChatCommandDetail": "按后进先出顺序恢复刚关闭的副对话 · {shortcut}",
+    "reopenClosedSideChatCommandDetail": "恢复最近关闭的副对话 · {shortcut}",
     "reopenClosedSideChatTopHint": "最近关闭：{title}",
     "reopenClosedSideChatNoneHint": "暂无刚关闭的副对话",
     "reopenClosedSideChatSuccess": "已恢复副对话“{title}”",

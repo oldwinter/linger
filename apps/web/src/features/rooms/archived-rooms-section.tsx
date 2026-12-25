@@ -24,18 +24,7 @@ import { RoomAvatar } from "./members/room-avatar";
 import { spokenRoomFace } from "./members/room-spoken-face";
 import { roomListMessages } from "./room-list.messages";
 
-/** Collapsible sidebar section listing archived Rooms and archived Helpers. */
-export function ArchivedRoomsSection({
-  activeRoomId,
-  canRestore,
-  expandNonce = 0,
-  onNavigate,
-  onOpenArchivedHelpers,
-  onRestore,
-  restoring,
-  rooms,
-  tenantId,
-}: {
+interface ArchivedRoomsSectionProps {
   activeRoomId?: string;
   canRestore: (room: TeamHubRoomListItem) => boolean;
   expandNonce?: number;
@@ -45,7 +34,24 @@ export function ArchivedRoomsSection({
   restoring: boolean;
   rooms: TeamHubRoomListItem[];
   tenantId: string;
-}) {
+}
+
+/** Collapsible sidebar section listing archived Rooms and archived Helpers. */
+export function ArchivedRoomsSection(props: ArchivedRoomsSectionProps) {
+  return <ArchivedRoomsSectionBody key={props.tenantId} {...props} />;
+}
+
+function ArchivedRoomsSectionBody({
+  activeRoomId,
+  canRestore,
+  expandNonce = 0,
+  onNavigate,
+  onOpenArchivedHelpers,
+  onRestore,
+  restoring,
+  rooms,
+  tenantId,
+}: ArchivedRoomsSectionProps) {
   const t = useT();
   const [expandState, setExpandState] = useState({
     expanded: false,

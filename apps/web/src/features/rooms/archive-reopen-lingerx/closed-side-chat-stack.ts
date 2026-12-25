@@ -31,6 +31,16 @@ const memoryStacks = new Map<string, readonly ClosedSideChatEntry[]>();
 const scopeMetaByKey = new Map<string, ClosedSideChatScope>();
 const listeners = new Set<Listener>();
 let hydratedFromStorage = false;
+let authEpoch = 0;
+
+/**
+ * Monotonically increasing authentication epoch incremented on every logout
+ * wipe (`clearClosedSideChatStack`). In-flight async actions capture this
+ * before starting and abort write-backs if the epoch has advanced.
+ */
+export function getClosedSideChatAuthEpoch(): number {
+  return authEpoch;
+}
 
 function isSafeIdentifier(value: unknown): value is string {
   if (typeof value !== "string") return false;
@@ -339,6 +349,7 @@ export function latestClosedParentRoomId(
  * Invoked on logout via `local-authenticated-state.ts` AND `subscribeQueueAuth`.
  */
 export function clearClosedSideChatStack(): void {
+  authEpoch += 1;
   memoryStacks.clear();
   scopeMetaByKey.clear();
   hydratedFromStorage = true;

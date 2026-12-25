@@ -9,6 +9,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -32,6 +33,7 @@ import {
 } from "../side-chat/side-chat-queries";
 import { archiveReopenMessages as m } from "./archive-reopen-lingerx.messages";
 import {
+  getClosedSideChatAuthEpoch,
   latestClosedParentRoomId,
   popClosedSideChat,
   pushClosedSideChat,
@@ -120,6 +122,7 @@ export type ReopenClosedSideChatOutcome =
       readonly entry: ClosedSideChatEntry;
     }
   | { readonly status: "empty" }
+  | { readonly status: "stale" }
   | { readonly status: "failed"; readonly error: unknown };
 
 /**
@@ -127,18 +130,24 @@ export type ReopenClosedSideChatOutcome =
  * pops top-of-stack entries and calls `updateRoomSideChat(..., { archived: false })`.
  * If an entry returns 404 / 403 / 410 (deleted or inaccessible), skips it and
  * immediately cascades to the next stacked entry. Transient errors restore the
- * popped entry back onto the stack so nothing is lost.
+ * popped entry back onto the stack ONLY if `authEpoch` has not advanced (so
+ * logout never resurrects old-account side chats into storage or memory).
  */
 export async function reopenNextClosedSideChat({
   client,
   queryClient,
   scope,
+  startEpoch = getClosedSideChatAuthEpoch(),
 }: {
   readonly client: TeamHubClient;
   readonly queryClient: QueryClient;
   readonly scope: ClosedSideChatScope;
+  readonly startEpoch?: number;
 }): Promise<ReopenClosedSideChatOutcome> {
   while (true) {
+    if (getClosedSideChatAuthEpoch() !== startEpoch) {
+      return { status: "stale" };
+    }
     const candidate = popClosedSideChat(scope);
     if (!candidate) {
       return { status: "empty" };
@@ -150,6 +159,9 @@ export async function reopenNextClosedSideChat({
         candidate.sideChatId,
         { archived: false },
       );
+      if (getClosedSideChatAuthEpoch() !== startEpoch) {
+        return { status: "stale" };
+      }
       invalidateRoomSideChats(
         queryClient,
         scope.tenantId,
@@ -158,11 +170,14 @@ export async function reopenNextClosedSideChat({
       );
       return { entry: candidate, sideChat: updated, status: "reopened" };
     } catch (error) {
+      if (getClosedSideChatAuthEpoch() !== startEpoch) {
+        return { status: "stale" };
+      }
       if (isPermanentUnavailableError(error)) {
         // Permanently deleted or inaccessible: stay popped and cascade to next entry.
         continue;
       }
-      // Transient failure: restore entry to top of stack so user can retry.
+      // Transient failure while still in the same auth session: restore entry to top.
       pushClosedSideChat(scope, candidate);
       return { error, status: "failed" };
     }
@@ -278,7 +293,12 @@ export function useReopenClosedSideChat({
   const closedStack = useClosedSideChatStack(scope);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
+  const activeContextRef = useRef({ accountId, directRoomId, tenantId });
   const [reopenPending, setReopenPending] = useState(false);
+
+  useLayoutEffect(() => {
+    activeContextRef.current = { accountId, directRoomId, tenantId };
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -290,6 +310,10 @@ export function useReopenClosedSideChat({
   const reopenClosedSideChat = useCallback(async () => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
+    const startEpoch = getClosedSideChatAuthEpoch();
+    const startAccountId = accountId;
+    const startTenantId = tenantId;
+    const startDirectRoomId = directRoomId;
     if (mountedRef.current) {
       setReopenPending(true);
     }
@@ -298,11 +322,21 @@ export function useReopenClosedSideChat({
         client,
         queryClient,
         scope: {
-          accountId,
-          parentRoomId: directRoomId,
-          tenantId,
+          accountId: startAccountId,
+          parentRoomId: startDirectRoomId,
+          tenantId: startTenantId,
         },
+        startEpoch,
       });
+      const stillCurrent =
+        mountedRef.current &&
+        getClosedSideChatAuthEpoch() === startEpoch &&
+        activeContextRef.current.accountId === startAccountId &&
+        activeContextRef.current.tenantId === startTenantId &&
+        activeContextRef.current.directRoomId === startDirectRoomId;
+      if (!stillCurrent || outcome.status === "stale") {
+        return;
+      }
       if (outcome.status === "reopened") {
         const displayTitle =
           outcome.sideChat.title?.trim() ||
@@ -312,9 +346,7 @@ export function useReopenClosedSideChat({
           message: t(m.reopenClosedSideChatSuccess, { title: displayTitle }),
           tone: "success",
         });
-        if (mountedRef.current) {
-          void navigate(roomChatPath(tenantId, outcome.sideChat.id));
-        }
+        void navigate(roomChatPath(startTenantId, outcome.sideChat.id));
       } else if (outcome.status === "empty") {
         showToast({
           message: t(m.reopenClosedSideChatEmpty),

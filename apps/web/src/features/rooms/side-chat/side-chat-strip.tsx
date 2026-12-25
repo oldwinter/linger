@@ -55,6 +55,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  getClosedSideChatAuthEpoch,
   pushClosedSideChat,
   removeClosedSideChat,
 } from "../archive-reopen-lingerx/closed-side-chat-stack";
@@ -435,7 +436,7 @@ export function SideChatStrip({
   }, [archivedOpen]);
 
   const updateMutation = useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       sideChatId,
       title,
       archived,
@@ -443,34 +444,44 @@ export function SideChatStrip({
       sideChatId: string;
       title?: string;
       archived?: boolean;
-    }) =>
-      updateRoomSideChat(client, directRoomId, sideChatId, {
-        ...(title !== undefined ? { title } : {}),
-        ...(archived !== undefined ? { archived } : {}),
-      }),
-    onSuccess: (updated, variables) => {
+    }) => {
+      const startEpoch = getClosedSideChatAuthEpoch();
+      const updated = await updateRoomSideChat(
+        client,
+        directRoomId,
+        sideChatId,
+        {
+          ...(title !== undefined ? { title } : {}),
+          ...(archived !== undefined ? { archived } : {}),
+        },
+      );
+      return { startEpoch, updated };
+    },
+    onSuccess: ({ startEpoch, updated }, variables) => {
       invalidateRoomSideChats(queryClient, tenantId, directRoomId, updated.id);
       if (variables.title !== undefined) {
         dispatch({ kind: "cancel-rename" });
       }
       if (variables.archived === true) {
-        const closedItem = allItemsRef.current.find(
-          (candidate) => candidate.id === updated.id,
-        );
-        pushClosedSideChat(
-          {
-            accountId,
-            parentRoomId: directRoomId,
-            tenantId,
-          },
-          {
-            sideChatId: updated.id,
-            title:
-              updated.title?.trim() ||
-              closedItem?.title?.trim() ||
-              defaultTabTitle,
-          },
-        );
+        if (getClosedSideChatAuthEpoch() === startEpoch) {
+          const closedItem = allItemsRef.current.find(
+            (candidate) => candidate.id === updated.id,
+          );
+          pushClosedSideChat(
+            {
+              accountId,
+              parentRoomId: directRoomId,
+              tenantId,
+            },
+            {
+              sideChatId: updated.id,
+              title:
+                updated.title?.trim() ||
+                closedItem?.title?.trim() ||
+                defaultTabTitle,
+            },
+          );
+        }
         dispatch({
           kind: "clear-rename-if-archived",
           ids: new Set([updated.id]),
@@ -492,14 +503,16 @@ export function SideChatStrip({
           void navigate(roomChatHref(tenantId, nextRoomId));
         }
       } else if (variables.archived === false) {
-        removeClosedSideChat(
-          {
-            accountId,
-            parentRoomId: directRoomId,
-            tenantId,
-          },
-          updated.id,
-        );
+        if (getClosedSideChatAuthEpoch() === startEpoch) {
+          removeClosedSideChat(
+            {
+              accountId,
+              parentRoomId: directRoomId,
+              tenantId,
+            },
+            updated.id,
+          );
+        }
         showToast({
           message: t(sideChatMessages.restoredNotice),
           tone: "success",
@@ -518,27 +531,38 @@ export function SideChatStrip({
   });
 
   const batchArchiveMutation = useMutation({
-    mutationFn: (ids: readonly string[]) =>
-      archiveSideChats(client, queryClient, tenantId, directRoomId, ids),
-    onSuccess: (archivedIds) => {
+    mutationFn: async (ids: readonly string[]) => {
+      const startEpoch = getClosedSideChatAuthEpoch();
+      const archivedIds = await archiveSideChats(
+        client,
+        queryClient,
+        tenantId,
+        directRoomId,
+        ids,
+      );
+      return { archivedIds, startEpoch };
+    },
+    onSuccess: ({ archivedIds, startEpoch }) => {
       if (archivedIds.length > 0) {
         const archivedSet = new Set(archivedIds);
-        const itemsById = new Map(
-          allItemsRef.current.map((candidate) => [candidate.id, candidate]),
-        );
-        for (const closedId of archivedIds) {
-          const closedItem = itemsById.get(closedId);
-          pushClosedSideChat(
-            {
-              accountId,
-              parentRoomId: directRoomId,
-              tenantId,
-            },
-            {
-              sideChatId: closedId,
-              title: closedItem?.title?.trim() || defaultTabTitle,
-            },
+        if (getClosedSideChatAuthEpoch() === startEpoch) {
+          const itemsById = new Map(
+            allItemsRef.current.map((candidate) => [candidate.id, candidate]),
           );
+          for (const closedId of archivedIds) {
+            const closedItem = itemsById.get(closedId);
+            pushClosedSideChat(
+              {
+                accountId,
+                parentRoomId: directRoomId,
+                tenantId,
+              },
+              {
+                sideChatId: closedId,
+                title: closedItem?.title?.trim() || defaultTabTitle,
+              },
+            );
+          }
         }
         dispatch({ kind: "clear-rename-if-archived", ids: archivedSet });
         const liveRoomId = resolveLiveRoomId();
@@ -564,7 +588,7 @@ export function SideChatStrip({
   });
 
   const recapMutation = useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       archive,
       directRoomId: requestDirectRoomId,
       sideChatId,
@@ -575,12 +599,20 @@ export function SideChatStrip({
       openedRoomId: string;
       sideChatId: string;
       summary: string;
-    }) =>
-      recapRoomSideChat(client, requestDirectRoomId, sideChatId, {
-        ...(summary.trim() ? { summary: summary.trim() } : {}),
-        archive,
-      }),
-    onSuccess: (result, variables) => {
+    }) => {
+      const startEpoch = getClosedSideChatAuthEpoch();
+      const result = await recapRoomSideChat(
+        client,
+        requestDirectRoomId,
+        sideChatId,
+        {
+          ...(summary.trim() ? { summary: summary.trim() } : {}),
+          archive,
+        },
+      );
+      return { result, startEpoch };
+    },
+    onSuccess: ({ result, startEpoch }, variables) => {
       if (
         mountedRef.current &&
         variables.directRoomId === directRoomIdRef.current &&
@@ -601,7 +633,10 @@ export function SideChatStrip({
         message: t(sideChatMessages.recapSuccess),
         tone: "success",
       });
-      if (result.side_chat.archived_at) {
+      if (
+        result.side_chat.archived_at &&
+        getClosedSideChatAuthEpoch() === startEpoch
+      ) {
         pushClosedSideChat(
           {
             accountId,
