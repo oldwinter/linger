@@ -3,6 +3,8 @@ package native
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -114,6 +117,9 @@ type acpConn struct {
 	writer io.Writer
 	handle func(acpFrame)
 	label  string
+
+	// Authentication belongs to the ACP connection, including prewarmed sessions.
+	apiKeySelected atomic.Bool
 
 	writeMu      sync.Mutex
 	mu           sync.Mutex
@@ -395,17 +401,25 @@ var antigravityAPIKeyEnv = []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}
 
 // acpOpenSession runs open; when Antigravity reports that it needs
 // authentication and the environment carries a Gemini API key, it selects
-// the API-key method once and runs open again. A Google sign-in is used
-// as is, so a key in the environment never replaces it.
-func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, open func() (json.RawMessage, error)) (json.RawMessage, error) {
+// the API-key method once and runs open again. deferKey can retain the
+// original challenge for a file probe or a cooling key.
+func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, deferKey func() bool, open func() (json.RawMessage, error)) (json.RawMessage, error) {
 	raw, err := open()
-	if !acpNeedsAuth(err) || !antigravityHasAPIKey(env) {
-		return raw, err
+	if acpNeedsAuth(err) && (deferKey == nil || !deferKey()) && conn.selectAntigravityAPIKey(ctx, env) {
+		return open()
 	}
-	if _, authErr := conn.call(ctx, "authenticate", map[string]any{"methodId": "gemini-api-key"}); authErr != nil {
-		return nil, err
+	return raw, err
+}
+
+func (c *acpConn) selectAntigravityAPIKey(ctx context.Context, env map[string]string) bool {
+	if !antigravityHasAPIKey(env) {
+		return false
 	}
-	return open()
+	if _, err := c.call(ctx, "authenticate", map[string]any{"methodId": "gemini-api-key"}); err != nil {
+		return false
+	}
+	c.apiKeySelected.Store(true)
+	return true
 }
 
 func acpNeedsAuth(err error) bool {
@@ -781,12 +795,27 @@ func antigravitySessionOffersModel(offered, pairs []string, model string) bool {
 }
 
 func antigravityHasAPIKey(env map[string]string) bool {
+	return antigravityAPIKey(env) != ""
+}
+
+func antigravityAPIKey(env map[string]string) string {
 	for _, key := range antigravityAPIKeyEnv {
-		if strings.TrimSpace(localworkspace.EnvLookup(env, key)) != "" {
-			return true
+		if value := localworkspace.EnvLookup(env, key); value != "" {
+			return value
 		}
 	}
-	return false
+	return ""
+}
+
+// AntigravityAPIKeyScope is an opaque in-memory cooldown key. Never publish
+// it as a Google account identifier or include it in diagnostics.
+func AntigravityAPIKeyScope(env map[string]string) string {
+	key := antigravityAPIKey(env)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
 }
 
 // acpSession is the part of a session/new or session/load result the

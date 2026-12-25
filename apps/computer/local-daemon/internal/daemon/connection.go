@@ -760,6 +760,10 @@ func (d *Daemon) updateRuntimeInventory(
 		nextAccountKeyHash = ""
 	}
 	nextState := antigravityIdentityStateFromJSON(diagnostics, nextAccountKeyHash)
+	if nextState.status == "ready" {
+		// The wire payload deliberately omits the locally reconciled login.
+		nextState.login = d.antigravityState.login
+	}
 	nextState.cached = !freshAntigravityObservation
 	reconcileAction := d.reconcileAntigravityStateLocked(nextState, true)
 	d.runtimes = append([]string(nil), runtimes...)
@@ -811,7 +815,7 @@ func (d *Daemon) updateRuntimeInventory(
 // credentials change.
 func (d *Daemon) InvalidateAntigravityResidents(reason string) {
 	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
-		tracker.ClearRuntime("antigravity")
+		tracker.InvalidateAntigravityOAuth()
 	})
 }
 

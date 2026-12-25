@@ -421,6 +421,40 @@ func TestHandleAntigravityVaultListSameSourceAndInFlightCoalescing(t *testing.T)
 	}
 }
 
+func TestAntigravityVaultUsesDiscoveredLogin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snap := provider.AntigravityStatusSnapshot{CurrentAccount: provider.AntigravityCurrentAccountInfo{Present: true, Email: "other@example.com"}}
+	file := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", Version: "1", ExecutablePath: path,
+		AccountKeyHash: "same-account", AntigravityLoginSource: localworkspace.AntigravityStorageFileStore}
+	keychain := file
+	keychain.ExecutableOverride = "agy-forward"
+	keychain.AntigravityLoginSource = localworkspace.AntigravityStorageKeychain
+	tracker := provider.NewQuotaCooldownTracker(time.Now)
+	d := &Daemon{executor: provider.Executor{QuotaCooldown: tracker}, antigravityRefresh: func() {}}
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{file})
+	payload, err := json.Marshal([]provider.RuntimeDiagnostic{file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRuntimeInventoryWithAntigravityIdentity(t.Context(), []string{"antigravity"}, payload, nil, file.AccountKeyHash); err != nil {
+		t.Fatal(err)
+	}
+	if d.maybeRequestAntigravityRefreshFromSnapshot(snap) {
+		t.Error("a PATH file wrapper requested a host refresh")
+	}
+	before := tracker.Generation("antigravity")
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{keychain})
+	if tracker.Generation("antigravity") != before+1 {
+		t.Error("same-account store switch failed to invalidate the previous resident")
+	}
+	if !d.maybeRequestAntigravityRefreshFromSnapshot(snap) {
+		t.Error("explicit Keychain forwarder suppressed a host account refresh")
+	}
+}
+
 func TestReconcileAntigravityDiscoverySkipsInconclusiveEmptyIdentity(t *testing.T) {
 	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
 	tracker := provider.NewQuotaCooldownTracker(func() time.Time { return now })
@@ -682,5 +716,98 @@ func TestAntigravityVaultWireDoesNotConfirmInconclusiveNativeEmail(t *testing.T)
 	})
 	if snapshot.CurrentAccount.Present || snapshot.CurrentAccount.Email != "" || !snapshot.OrcaInstalled {
 		t.Fatal("unverified native identity escaped onto the wire")
+	}
+}
+
+func TestAntigravityStoreAcrossTransientFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		switchStore, inconclusive bool
+		want                      uint64
+	}{
+		{"same", false, false, 0}, {"switch", true, false, 1}, {"switch-with-unknown-account", true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := provider.NewQuotaCooldownTracker(time.Now)
+			d := &Daemon{executor: provider.Executor{QuotaCooldown: q}}
+			ready := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", Version: "1", AccountKeyHash: "same", AntigravityLoginSource: localworkspace.AntigravityStorageFileStore}
+			send := func(diag provider.RuntimeDiagnostic) {
+				d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{diag})
+			}
+			send(ready)
+			before := q.Generation("antigravity")
+			failure := provider.RuntimeDiagnostic{Type: "antigravity", Status: "error", Version: ready.Version}
+			send(failure)
+			send(failure)
+			if q.Generation("antigravity") != before {
+				t.Fatal("transient errors retired a healthy resident")
+			}
+			if tc.switchStore {
+				ready.AntigravityLoginSource = localworkspace.AntigravityStorageKeychain
+			}
+			if tc.inconclusive {
+				ready.AccountIdentityInconclusive, ready.AccountObservationCached = true, true
+				ready.AccountKeyHash = ""
+			}
+			send(ready)
+			send(ready)
+			if got := q.Generation("antigravity") - before; got != tc.want {
+				t.Fatalf("resident invalidations = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAntigravityStoreRecovery(t *testing.T) {
+	for _, status := range []string{"ready", "authentication_required"} {
+		t.Run(status, func(t *testing.T) {
+			calls := 0
+			d := &Daemon{now: time.Now, antigravityRefresh: func() { calls++ }}
+			diag := provider.RuntimeDiagnostic{Type: "antigravity", Status: "ready", Version: "1", ExecutableOverride: "~/.local/bin/forwarder", AntigravityLoginSource: localworkspace.AntigravityStorageKeychain, AccountIdentityInconclusive: true, AccountObservationCached: true}
+			d.antigravityState = normalizeAntigravityIdentityState(true, status, "1", "", "", diag.ExecutableOverride)
+			d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{diag})
+			if d.antigravityState.login.source != diag.AntigravityLoginSource || d.antigravityState.usesFileWrapper() {
+				t.Error("lost confirmed store")
+			}
+			snapshot := provider.AntigravityStatusSnapshot{CurrentAccount: provider.AntigravityCurrentAccountInfo{Present: true, Email: "recovered@example.com", Subject: "recovered"}}
+			first := d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
+			coalesced := d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
+			if !first || !coalesced || calls != 1 {
+				t.Errorf("refresh requests=%d, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestAntigravityFileRoutingChange(t *testing.T) {
+	invoker := &credentialScopedInvoker{fakeModelInvoker: newFakeModelInvoker()}
+	d := &Daemon{modelInvoker: invoker, executor: provider.Executor{QuotaCooldown: provider.NewQuotaCooldownTracker(time.Now)}}
+	script := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ready := provider.RuntimeDiagnostic{
+		Type: "antigravity", ExecutablePath: script, Status: "ready", Version: "1",
+		AccountKeyHash: "file", AccountIdentityKnown: true, AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+		AntigravityFileLogin: localworkspace.AntigravityFileLogin{Wrapper: true, FollowsHost: true, AccountKeyHash: "file"}}
+	send := func() { d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{ready}) }
+	send()
+	d.NotifyAntigravityCredentialSwitch("previous", "current")
+	if invoker.closed != "previous" {
+		t.Fatal("credential switch closed the wrong sessions")
+	}
+	generation := d.executor.QuotaCooldown.Generation("antigravity")
+	ready.AntigravityFileLogin.FollowsHost = false
+	send()
+	if d.executor.QuotaCooldown.Generation("antigravity") != generation {
+		t.Error("same credential invalidated twice")
+	}
+	if invoker.closed != "all" {
+		t.Error("changed file routing retained a background session on the new credential")
+	}
+	invoker.closed = ""
+	send()
+	if invoker.closed != "" {
+		t.Error("unchanged file routing retired the replacement")
 	}
 }

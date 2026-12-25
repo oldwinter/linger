@@ -41,10 +41,18 @@ type AntigravityCredentialStorageMode string
 const (
 	AntigravityStorageOrca          AntigravityCredentialStorageMode = "orca"
 	AntigravityStorageKeychain      AntigravityCredentialStorageMode = "keychain"
+	AntigravityStorageAPIKey        AntigravityCredentialStorageMode = "api_key"
 	AntigravityStorageSecretService AntigravityCredentialStorageMode = "secret_service"
 	AntigravityStorageFileStore     AntigravityCredentialStorageMode = "file_store"
 	AntigravityStorageIsolatedHome  AntigravityCredentialStorageMode = "isolated_home"
 )
+
+// UsesFileWrapper requires an authenticated file session. A failed retry
+// alone cannot authorize projecting a grant into a later invocation.
+func (source AntigravityCredentialStorageMode) UsesFileWrapper(path, override string) bool {
+	return source == AntigravityStorageFileStore &&
+		IsCustomAntigravityWrapperPath(path, override)
+}
 
 // AntigravityKeychainProbeStatus classifies the outcome of a zero-prompt macOS
 // Keychain metadata lookup.

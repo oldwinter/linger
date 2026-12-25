@@ -98,7 +98,7 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 		antigravityResidents.retire(proc)
 		return nil, fmt.Errorf("%w: Antigravity ACP server lacks session list or resume support", ErrProviderPrepareNotEligible)
 	}
-	_, err = acpOpenSession(ctx, proc.conn, r.profile.Env, func() (json.RawMessage, error) {
+	_, err = acpOpenSession(ctx, proc.conn, r.profile.Env, nil, func() (json.RawMessage, error) {
 		return proc.conn.call(ctx, "session/list", map[string]any{"cwd": spec.Dir})
 	})
 	if err != nil {

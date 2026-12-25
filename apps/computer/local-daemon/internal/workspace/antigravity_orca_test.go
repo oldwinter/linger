@@ -1293,7 +1293,7 @@ func TestAntigravityOrcaStaleGenerationCannotReturnOldAccountOrOverwriteFallback
 
 	// Explicitly attempt a stale-generation segment write and verify fallback stays B.
 	sourceDir := AntigravityUserAppDataDir(env)
-	storeAntigravityConfirmedKeychainSegment(sourceDir, 0, "stale-segment-a\n")
+	storeAntigravityConfirmedKeychainSegment(sourceDir, 0, "stale-segment-a\n", true)
 	InvalidateAntigravityOrcaIdentityCache()
 	// Next Orca call times out (inconclusive): fallback segment MUST still produce fpB!
 	fpFallback := AntigravityAccountIdentityFingerprint(env)
@@ -1336,6 +1336,9 @@ func TestIsCustomAntigravityWrapperPathDistinguishesOfficialBinaryFromWrapper(t 
 	}
 	if IsCustomAntigravityWrapperPath(officialAgy, officialAgy) {
 		t.Fatal("explicitly configured official native agy binary was misclassified as custom wrapper")
+	}
+	if !IsCustomAntigravityWrapperPath(scriptAgy, "") {
+		t.Fatal("PATH script was misclassified as a native binary")
 	}
 	if !IsCustomAntigravityWrapperPath(scriptAgy, scriptAgy) {
 		t.Fatal("shebang wrapper script named agy was not classified as custom wrapper")
@@ -1479,5 +1482,22 @@ func TestAntigravityCredentialProbeUsesOneParentBoundObservation(t *testing.T) {
 	AntigravityCredentialProbeContext(ctx, env)
 	if calls != 2 {
 		t.Fatal("already canceled context launched another probe")
+	}
+}
+
+func TestAntigravityKeychainRecoveryWithoutPublicIdentity(t *testing.T) {
+	status := AntigravityKeychainNotFound
+	withAntigravityKeychainHooks(t, "darwin", func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+		return AntigravityKeychainMetadata{CreatedAt: "20261215174214Z"}, status, nil
+	}, func() bool { return false })
+	withAntigravityOrcaHooks(t, func(string, map[string]string) string { return "test-orca" }, func(context.Context, string, map[string]string) ([]byte, error) { return nil, context.DeadlineExceeded }, time.Now)
+	env := map[string]string{"HOME": t.TempDir()}
+	file := AntigravityAccountIdentityFingerprint(env)
+	status = AntigravityKeychainFound
+	if _, state, active := ReadAntigravityHostActivePublicIdentityState(env); !active || state != AntigravityIdentityInconclusive {
+		t.Fatal("expected Keychain with unavailable metadata")
+	}
+	if AntigravityAccountIdentityFingerprint(env) == file {
+		t.Error("active Keychain borrowed the previous file fingerprint")
 	}
 }

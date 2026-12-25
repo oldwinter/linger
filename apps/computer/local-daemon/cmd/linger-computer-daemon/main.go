@@ -1079,18 +1079,13 @@ func run(args []string) (resultErr error) {
 			AntigravitySessions: antigravityModelSessions,
 			PiSessions:          piModelSessions,
 			RuntimeHomeRoot:     filepath.Join(computer.StateDirectory, "runtime-homes"),
-			Lookup: func(ctx context.Context, runtimeType string) (provider.ModelInvokeRuntime, bool, error) {
-				installed, ok, err := providerCatalog.Lookup(ctx, runtimeType)
-				return provider.ModelInvokeRuntime{
-					ExecutablePath: installed.ExecutablePath, Environment: installed.Environment, Version: installed.Version,
-					DefaultModel: installed.DefaultModel, Models: installed.Models,
-				}, ok, err
-			},
+			Lookup:              modelRuntimeLookup(providerCatalog),
 		},
 	})
 	if err != nil {
 		return err
 	}
+	localDaemon.ReconcileAntigravityDiscoveryBeforeCatalog(discovered.Diagnostics)
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
 	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
 		localMediaSvc.SetEngineTelemetryScraper(dynamicEngineScraper)
@@ -2203,6 +2198,24 @@ func runtimeObservations(computer computerconfig.Config, diagnostics []provider.
 	return result
 }
 
+func modelRuntimeLookup(providerCatalog *lingercontext.ProviderCatalog) func(context.Context, string) (provider.ModelInvokeRuntime, bool, error) {
+	return func(ctx context.Context, runtimeType string) (provider.ModelInvokeRuntime, bool, error) {
+		installed, ok, err := providerCatalog.Lookup(ctx, runtimeType)
+		var fileAccount string
+		if installed.AntigravityLoginSource == localworkspace.AntigravityStorageFileStore {
+			fileAccount = installed.AccountKeyHash
+		}
+		return provider.ModelInvokeRuntime{
+			AntigravityFileAccount: fileAccount,
+			AntigravityFileRetry:   installed.AntigravityFileRetry,
+			AntigravityFileLogin:   installed.AntigravityFileLogin,
+			ExecutablePath:         installed.ExecutablePath, Environment: installed.Environment, Version: installed.Version,
+			AntigravityFileWrapper: installed.AntigravityLoginSource.UsesFileWrapper(installed.ExecutablePath, installed.ExecutableOverride),
+			DefaultModel:           installed.DefaultModel, Models: installed.Models,
+		}, ok, err
+	}
+}
+
 func providerInstallations(discovered provider.DiscoveryResult, environment map[string]string, localModelsStateDir string) (map[string]lingercontext.ProviderInstallation, []string) {
 	providers := make(map[string]lingercontext.ProviderInstallation, len(discovered.Installations))
 	runtimes := make([]string, 0, len(discovered.Installations))
@@ -2226,7 +2239,10 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 		providers[runtimeType] = lingercontext.ProviderInstallation{
 			Type: runtimeType, ExecutablePath: diagnostic.ExecutablePath, EntryPath: diagnostic.EntryPath,
 			AccountEmail: diagnostic.AccountEmail, AccountKeyHash: diagnostic.AccountKeyHash, AccountIdentityKnown: diagnostic.AccountIdentityKnown,
-			ExecutableOverride: diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
+			AntigravityLoginSource: diagnostic.AntigravityLoginSource,
+			AntigravityFileRetry:   diagnostic.AntigravityFileRetry,
+			AntigravityFileLogin:   diagnostic.AntigravityFileLogin,
+			ExecutableOverride:     diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
 			Environment: runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,
 			APILink: gateway || slices.ContainsFunc(diagnostic.Models, provider.RuntimeModel.OnAPILink),

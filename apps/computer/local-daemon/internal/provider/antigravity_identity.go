@@ -25,13 +25,13 @@ func resolveAntigravityAdoptedAccountHash(tracker *QuotaCooldownTracker, spec Op
 	if pinned.adoptedIdentity {
 		return pinned.accountKeyHash
 	}
-	if tracker != nil {
+	if tracker != nil && spec.AntigravityLoginSource == "" {
 		if adopted := tracker.AdoptedAccountKeyHashForExecutable(spec.Provider, spec.ExecutablePath); adopted != "" {
 			return adopted
 		}
 	}
 	// Discovery may already have verified the wrapper before its first Run.
-	if spec.AccountIdentityKnown && ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+	if spec.AccountIdentityKnown && pinned.fileWrapper && spec.AntigravityLoginSource != ws.AntigravityStorageKeychain {
 		return spec.AccountKeyHash
 	}
 	return ""
@@ -42,13 +42,29 @@ func prepareAntigravityOperationHome(
 	runtimeHomeRoot string,
 	environment map[string]string,
 	spec OperationSpec,
-	expectedAccountKeyHash string,
+	pinned pinnedOperationIdentity,
 	adoptedAccountKeyHash string,
 	retire func(string) error,
 ) (*ws.RuntimeHome, error) {
-	expected := strings.TrimSpace(expectedAccountKeyHash)
+	expected := strings.TrimSpace(pinned.accountKeyHash)
 	if expected == "" {
 		expected = strings.TrimSpace(spec.AccountKeyHash)
+	}
+	if pinned.hostStoreUnknown && (spec.AntigravityLoginSource != ws.AntigravityStorageFileStore || spec.AntigravityFileLogin.Wrapper && !pinned.fileWrapper) {
+		return nil, ws.ErrAntigravityLoginUnavailable
+	}
+	options := ws.AntigravityRuntimeHomeOptions{
+		ExpectedAccountKeyHash: expected,
+		AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
+		UseHostKeychain:        pinned.hostKeychainActive && !pinned.fileWrapper,
+		PreserveLogin:          pinned.hostStoreUnknown,
+		IndependentWrapper:     pinned.independentWrapper,
+	}
+	login := spec.AntigravityFileLogin
+	if login.Independent && (login.HasSubject || spec.AccountEmail != "") && spec.AccountIdentityKnown &&
+		login.AccountKeyHash == expected && spec.AccountKeyHash == expected {
+		options.ConfirmedIndependent = &login
+		options.ConfirmedEmail = spec.AccountEmail
 	}
 	return ws.PrepareAntigravityRuntimeHomeWithOptions(
 		ctx,
@@ -62,10 +78,7 @@ func prepareAntigravityOperationHome(
 			ProviderType: spec.Provider,
 		},
 		retire,
-		ws.AntigravityRuntimeHomeOptions{
-			ExpectedAccountKeyHash: expected,
-			AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
-		},
+		options,
 	)
 }
 
@@ -113,28 +126,54 @@ type pinnedOperationIdentity struct {
 	hostActiveIdentity      ws.AntigravityPublicIdentity
 	hasHostActiveIdentity   bool
 	hostKeychainActive      bool
+	hostStoreUnknown        bool
+	checkProjectedLogin     bool
+	projectedAdoption       string
+	independentWrapper      bool
+	fileWrapper             bool
+	resumedKeychain         bool
 }
 
-func resolveRuntimeAccountIdentityState(
-	runtimeType, probedEmail, probedKeyHash string,
-	probedIdentityKnown bool,
-	environment map[string]string,
-) (accountEmail, accountKeyHash string, identityKnown bool, inconclusive bool) {
-	accountEmail = SanitizePublicAccountEmail(probedEmail)
-	accountKeyHash = strings.TrimSpace(probedKeyHash)
-	if accountEmail != "" || accountKeyHash != "" || probedIdentityKnown {
-		return accountEmail, accountKeyHash, true, false
+// PreserveInconclusiveIdentity carries a previous ready observation only
+// within the same login store. A confirmed store can lack a public account.
+func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnostic) {
+	if !d.AccountIdentityInconclusive || previous.Status != "ready" || d.ExecutablePath != previous.ExecutablePath ||
+		d.Version != "" && previous.Version != "" && d.Version != previous.Version {
+		return
 	}
-	if runtimeType == "antigravity" {
-		identity, state, _ := ws.ReadAntigravityHostActivePublicIdentityState(environment)
-		switch state {
-		case ws.AntigravityIdentityKnown:
-			return SanitizePublicAccountEmail(identity.Email), strings.TrimSpace(identity.AccountKeyHash), true, false
-		case ws.AntigravityIdentityInconclusive:
-			return "", "", false, true
-		}
+	if d.Status == "error" {
+		*d = previous
+		d.authProbeDegraded, d.AccountIdentityInconclusive, d.AccountObservationCached = true, true, true
+		return
 	}
-	return "", "", false, false
+	d.authProbeDegraded = true
+	if d.AntigravityLoginSource == "" {
+		d.AntigravityFileLogin = previous.AntigravityFileLogin
+		d.AntigravityLoginSource, d.AntigravityFileRetry = previous.AntigravityLoginSource, previous.AntigravityFileRetry
+	} else if d.AntigravityLoginSource != previous.AntigravityLoginSource {
+		return
+	}
+	if d.AccountEmail == "" && d.AccountKeyHash == "" && !d.AccountIdentityKnown {
+		d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = previous.AccountEmail, previous.AccountKeyHash, previous.AccountIdentityKnown
+	}
+}
+
+func (d *RuntimeDiagnostic) applyReadyIdentity(outcome runtimeProbeOutcome) {
+	d.AntigravityFileLogin = outcome.antigravityFileLogin
+	if isAntigravityCustomWrapperDiagnostic(*d) {
+		d.AntigravityFileLogin.Script = d.executable
+	}
+	d.AntigravityLoginSource, d.AntigravityFileRetry = outcome.antigravityLoginSource, outcome.antigravityFileRetry
+	d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = "", "", false
+	d.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
+	if d.AccountIdentityInconclusive {
+		return
+	}
+	// A probe's store and account are one observation. Looking up the
+	// host again could pair a Keychain session with a file identity.
+	d.AccountEmail = SanitizePublicAccountEmail(outcome.accountEmail)
+	d.AccountKeyHash = strings.TrimSpace(outcome.accountKeyHash)
+	d.AccountIdentityKnown = outcome.accountIdentityKnown || d.AccountEmail != "" || d.AccountKeyHash != ""
 }
 
 func resolveEffectiveOperationAccountEmail(spec OperationSpec, runtimeHomePath, cachedEmail string) string {
@@ -148,6 +187,9 @@ func resolveEffectiveOperationAccountIdentity(
 	cachedIdentityKnown bool,
 ) (accountEmail string, identityKnown bool) {
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
+		if spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey {
+			return "", true
+		}
 		if runtimeHomePath != "" {
 			if isolated, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
 				if email := SanitizePublicAccountEmail(isolated.Email); email != "" {
@@ -211,23 +253,82 @@ func resolveOperationFailureIdentity(
 	return accountEmail, identityKnown, overridePath, overrideSource
 }
 
+func (p pinnedOperationIdentity) usesFileWrapper(spec OperationSpec) bool {
+	// A native executable may have replaced the probed script in place.
+	if p.hostStoreUnknown {
+		return spec.AntigravityLoginSource == ws.AntigravityStorageFileStore &&
+			ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride)
+	}
+	if p.hostKeychainActive && spec.AntigravityLoginSource != "" {
+		return spec.AntigravityLoginSource.UsesFileWrapper(spec.ExecutablePath, spec.ExecutableOverride)
+	}
+	if !ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+		return false
+	}
+	if !p.hostKeychainActive {
+		return true
+	}
+	// Direct callers without a store can still pin the discovered file
+	// account, including a grant with the same subject as the Keychain.
+	return spec.AccountIdentityKnown && p.discoveryAccountKeyHash != "" &&
+		(p.discoveryAccountKeyHash != p.hostActiveIdentity.AccountKeyHash ||
+			p.discoveryAccountKeyHash == p.hostIdentity.AccountKeyHash)
+}
+
 func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationIdentity {
 	pinned := pinnedOperationIdentity{}
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
 		pinned.credFingerprint = strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment))
 		pinned.baseScope = quotaCooldownBaseScopeKey(spec, pinned.credFingerprint)
 		pinned.discoveryAccountKeyHash = strings.TrimSpace(spec.AccountKeyHash)
-		pinned.accountKeyHash, pinned.adoptedEmail, pinned.adoptedIdentityKnown, pinned.adoptedIdentity, pinned.quotaGeneration =
-			e.QuotaCooldown.resolveObservedIdentityForExecutable(spec.Provider, pinned.baseScope, spec.ExecutablePath, pinned.discoveryAccountKeyHash)
-		pinned.hostIdentity, pinned.hasHostIdentity = ws.ReadAntigravityLocalPublicIdentity(spec.Environment)
-		var hostActiveState ws.AntigravityIdentityLookupState
-		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
-		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
-		if !pinned.adoptedIdentity &&
-			pinned.hasHostActiveIdentity &&
-			!ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+		var state ws.AntigravityIdentityLookupState
+		pinned.hostActiveIdentity, state, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
+		pinned.hasHostActiveIdentity = state == ws.AntigravityIdentityKnown
+		live := ws.AntigravityHostLoginSource(state, pinned.hostKeychainActive)
+		pinned.hostStoreUnknown = live == ""
+		// A definite Keychain exit changes the candidate even while discovery
+		// still names that Keychain. Never infer this transition from a timeout.
+		fileCandidate := spec.AntigravityLoginSource != "" && (live == ws.AntigravityStorageFileStore || spec.AntigravityLoginSource != ws.AntigravityStorageKeychain)
+		pinned.hostIdentity, pinned.hasHostIdentity = ws.ReadAntigravityFileIdentity(spec.Environment, fileCandidate)
+		pinned.fileWrapper = pinned.usesFileWrapper(spec)
+		obs, adopted, generation := e.QuotaCooldown.resolveObservedIdentityForExecutable(spec.Provider, pinned.baseScope, spec.ExecutablePath, pinned.discoveryAccountKeyHash, pinned.fileWrapper)
+		pinned.accountKeyHash, pinned.adoptedEmail, pinned.adoptedIdentityKnown = obs.accountKeyHash, obs.accountEmail, obs.accountIdentityKnown
+		pinned.adoptedIdentity, pinned.quotaGeneration = adopted, generation
+		pinned.independentWrapper = pinned.fileWrapper && (spec.AntigravityFileLogin.Independent || adopted && obs.wrapper && obs.hasAdoptionLineage)
+		if !pinned.independentWrapper && spec.AntigravityFileLogin.UseKeychain(pinned.hostKeychainActive, pinned.fileWrapper) {
+			pinned.fileWrapper = false
+		}
+		useFile := fileCandidate && (pinned.fileWrapper || !pinned.hostKeychainActive)
+		pinned.checkProjectedLogin = e.RuntimeHomeRoot != "" && useFile
+		if !pinned.fileWrapper && obs.wrapper && spec.AntigravityLoginSource != "" {
+			pinned.accountKeyHash, pinned.adoptedEmail = "", ""
+			pinned.adoptedIdentity, pinned.adoptedIdentityKnown = false, true
+		}
+		if useFile && (pinned.hostStoreUnknown || pinned.independentWrapper) && pinned.accountKeyHash == "" {
+			pinned.accountKeyHash = spec.AntigravityFileLogin.AccountKeyHash
+		}
+		pinned.resumedKeychain = pinned.hostKeychainActive && !pinned.fileWrapper &&
+			(spec.AntigravityLoginSource == ws.AntigravityStorageFileStore || obs.wrapper ||
+				spec.AntigravityLoginSource == "" && pinned.hasHostIdentity && pinned.accountKeyHash == pinned.hostIdentity.AccountKeyHash)
+		if pinned.resumedKeychain && !pinned.hasHostActiveIdentity {
+			// Without public Keychain metadata for this connection,
+			// use its credential scope and suppress the old script's label.
+			pinned.accountKeyHash, pinned.adoptedEmail = "", ""
+			pinned.adoptedIdentity, pinned.adoptedIdentityKnown = false, true
+		}
+		// A refresh retires observations but keeps login limits. Check the
+		// projected grant even if discovery reported a key or no public ID.
+		if useFile && !pinned.hostStoreUnknown && !pinned.adoptedIdentity && !pinned.independentWrapper {
+			pinned.accountKeyHash = pinned.hostIdentity.AccountKeyHash
+			pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostIdentity.Email)
+			pinned.adoptedIdentityKnown = true
+		}
+		// A confirmed native Keychain login takes precedence over a script
+		// previously observed at this path, even before discovery catches up.
+		if pinned.hasHostActiveIdentity && !pinned.fileWrapper && (pinned.hostKeychainActive || !pinned.adoptedIdentity) {
 			activeHash := strings.TrimSpace(pinned.hostActiveIdentity.AccountKeyHash)
-			if activeHash != "" && (pinned.discoveryAccountKeyHash == "" || pinned.discoveryAccountKeyHash != activeHash) {
+			if activeHash != "" && pinned.accountKeyHash != activeHash {
+				pinned.adoptedIdentity = false
 				pinned.accountKeyHash = activeHash
 				pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostActiveIdentity.Email)
 				pinned.adoptedIdentityKnown = true
@@ -240,7 +341,6 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 }
 
 func runtimeHomeIdentityMatchesUntouchedHostSeed(
-	spec OperationSpec,
 	isolated ws.AntigravityPublicIdentity,
 	postState ws.AntigravityAppDataTokenState,
 	pinned pinnedOperationIdentity,
@@ -252,8 +352,7 @@ func runtimeHomeIdentityMatchesUntouchedHostSeed(
 		// treat it as authoritative.
 		return false
 	}
-	if pinned.hostKeychainActive &&
-		!ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) &&
+	if pinned.hostKeychainActive && !pinned.fileWrapper &&
 		pinned.hasHostIdentity &&
 		ws.AntigravitySameAccount(isolated, pinned.hostIdentity) {
 		return true
@@ -271,6 +370,37 @@ func runtimeHomeIdentityMatchesUntouchedHostSeed(
 	return ws.AntigravitySameAccount(isolated, pinned.hostIdentity)
 }
 
+// A fresh Context for a verified independent wrapper starts empty. It must
+// never inherit a different grant, even from another Context of that wrapper.
+func (p pinnedOperationIdentity) acceptsProjectedLogin(spec OperationSpec) bool {
+	hash := p.preRunRuntimeHomeHash
+	if p.independentWrapper {
+		return hash == "" || hash == p.projectedAdoption || hash == spec.AntigravityFileLogin.AccountKeyHash
+	}
+	if !p.hostStoreUnknown {
+		return true
+	}
+	return hash != "" && (hash == spec.AntigravityFileLogin.AccountKeyHash || hash == p.discoveryAccountKeyHash ||
+		p.fileWrapper && hash == p.projectedAdoption)
+}
+
+// Discovery describes a previous connection. Pin the OAuth candidate even if
+// that connection fell back to a key, then use ACP's selection for this turn.
+func (p pinnedOperationIdentity) connectionLogin(spec OperationSpec, apiKey bool) OperationSpec {
+	if apiKey {
+		spec.AntigravityLoginSource = ws.AntigravityStorageAPIKey
+	} else if p.resumedKeychain {
+		spec.AntigravityLoginSource = ws.AntigravityStorageKeychain
+		spec.AccountKeyHash, spec.AccountEmail, spec.AccountIdentityKnown = p.accountKeyHash, p.hostActiveIdentity.Email, true
+	} else if spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey || p.checkProjectedLogin {
+		spec.AntigravityLoginSource = ws.AntigravityStorageFileStore
+		if p.hostKeychainActive && !p.fileWrapper {
+			spec.AntigravityLoginSource = ws.AntigravityStorageKeychain
+		}
+	}
+	return spec
+}
+
 func pinOperationRuntimeHomeIdentity(
 	pinned *pinnedOperationIdentity,
 	spec OperationSpec,
@@ -282,13 +412,20 @@ func pinOperationRuntimeHomeIdentity(
 		pinned.preRunRuntimeHomeState = ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if preRun, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
 			pinned.preRunRuntimeHomeHash = strings.TrimSpace(preRun.AccountKeyHash)
-			if runtimeHomeIdentityMatchesUntouchedHostSeed(spec, preRun, pinned.preRunRuntimeHomeState, *pinned) {
+			// Reconciliation may have followed the new host grant or kept
+			// the wrapper's own grant across a host credential generation.
+			if pinned.checkProjectedLogin && pinned.preRunRuntimeHomeHash != "" &&
+				(pinned.preRunRuntimeHomeHash == pinned.projectedAdoption || pinned.preRunRuntimeHomeHash == pinned.hostIdentity.AccountKeyHash) {
+				pinned.accountKeyHash = pinned.preRunRuntimeHomeHash
+				pinned.adoptedEmail, pinned.adoptedIdentityKnown = SanitizePublicAccountEmail(preRun.Email), true
+			}
+			if runtimeHomeIdentityMatchesUntouchedHostSeed(preRun, pinned.preRunRuntimeHomeState, *pinned) {
 				effectiveHomePath = ""
 			}
 		}
 	}
 	pinned.accountEmail, pinned.accountIdentityKnown, pinned.overridePath, pinned.overrideSource =
-		resolveOperationFailureIdentity(spec, effectiveHomePath, pinned.adoptedEmail, pinned.adoptedIdentityKnown, environment)
+		resolveOperationFailureIdentity(pinned.connectionLogin(spec, false), effectiveHomePath, pinned.adoptedEmail, pinned.adoptedIdentityKnown, environment)
 }
 
 func resolveCompletedOperationFailureIdentity(
@@ -301,7 +438,7 @@ func resolveCompletedOperationFailureIdentity(
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
 		postState := ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
-			!runtimeHomeIdentityMatchesUntouchedHostSeed(spec, candidate, postState, pinned) {
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, postState, pinned) {
 			observed = candidate
 			hasObserved = true
 		}
@@ -344,12 +481,17 @@ func applyCompletedOperationIdentityAndCooldown(
 	result *Result,
 ) {
 	isAntigravity := strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity")
+	apiKey := isAntigravity && spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey
 	var observed ws.AntigravityPublicIdentity
 	hasObserved := false
-	if isAntigravity && runtimeHomePath != "" {
+	if apiKey {
+		// ACP may have rejected a previously discovered file grant. Never
+		// adopt that file or the host account on an API-key turn.
+		pinned.accountEmail, pinned.accountIdentityKnown = "", true
+	} else if isAntigravity && runtimeHomePath != "" {
 		postState := ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
-			!runtimeHomeIdentityMatchesUntouchedHostSeed(spec, candidate, postState, pinned) {
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, postState, pinned) {
 			observed = candidate
 			hasObserved = true
 		}
@@ -366,7 +508,7 @@ func applyCompletedOperationIdentityAndCooldown(
 		return
 	}
 	useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
-	credChanged := isAntigravity && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
+	credChanged := isAntigravity && !apiKey && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
 	effectiveAccountKeyHash := pinned.accountKeyHash
 	shouldAdoptObserved := false
 	if isAntigravity && hasObserved {
@@ -383,7 +525,7 @@ func applyCompletedOperationIdentityAndCooldown(
 		}
 	}
 	isWrapperObserved := isAntigravity && hasObserved &&
-		(ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) ||
+		(pinned.fileWrapper ||
 			(shouldAdoptObserved && (!pinned.hasHostIdentity || !ws.AntigravitySameAccount(observed, pinned.hostIdentity)) &&
 				(!pinned.hasHostActiveIdentity || !ws.AntigravitySameAccount(observed, pinned.hostActiveIdentity))))
 	if useSingleAccountCooldown && isWrapperObserved && !shouldAdoptObserved && !credChanged {
@@ -406,7 +548,13 @@ func applyCompletedOperationIdentityAndCooldown(
 				return
 			}
 			bucket := quotaCooldownBucketForSpec(spec)
-			e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket), spec.Provider, pinned.quotaGeneration)
+			scopeKey := quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket)
+			// A blocked login never starts a prompt. Any active deadline now
+			// belongs to a concurrent request and must expire on its own.
+			if antigravityLoginQuota(scopeKey) {
+				return
+			}
+			e.QuotaCooldown.ClearIfGeneration(scopeKey, spec.Provider, pinned.quotaGeneration)
 			if isAntigravity && bucket != AntigravityQuotaBucketAll {
 				e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, AntigravityQuotaBucketAll), spec.Provider, pinned.quotaGeneration)
 			}
@@ -439,14 +587,19 @@ func applyCompletedOperationIdentityAndCooldown(
 	if strings.TrimSpace(result.PublicDetail) == "" {
 		result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
 	}
-	if useSingleAccountCooldown && !credChanged {
+	if useSingleAccountCooldown {
 		scopeKey := quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket)
+		// A credential rotation can race an isolated wrapper's 429. Retain
+		// confirmed login limits, but never adopt a stale observation.
+		if credChanged && !antigravityLoginQuota(scopeKey) {
+			return
+		}
 		var (
 			entered bool
 			active  QuotaCooldown
 			applied bool
 		)
-		if shouldAdoptObserved {
+		if shouldAdoptObserved && !credChanged {
 			entered, active, applied = e.QuotaCooldown.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
 				spec.Provider,
 				pinned.baseScope,
@@ -479,9 +632,15 @@ func applyCompletedOperationIdentityAndCooldown(
 }
 
 func sameRuntimeDiagnosticIdentity(left, right RuntimeDiagnostic) bool {
+	if l, r := left.AntigravityFileLogin.Script, right.AntigravityFileLogin.Script; (l == nil) != (r == nil) || l != nil && fileInfoChanged(l, r) {
+		return false
+	}
 	return left.AccountEmail == right.AccountEmail &&
 		left.AccountKeyHash == right.AccountKeyHash &&
 		left.AccountIdentityKnown == right.AccountIdentityKnown &&
+		left.AntigravityLoginSource == right.AntigravityLoginSource &&
+		left.AntigravityFileRetry == right.AntigravityFileRetry &&
+		left.AntigravityFileLogin.Route() == right.AntigravityFileLogin.Route() &&
 		left.ExecutableOverride == right.ExecutableOverride &&
 		left.ExecutableOverrideSource == right.ExecutableOverrideSource
 }
@@ -739,6 +898,15 @@ func cooldownRetryAfterSeconds(resetsAt, now time.Time) int64 {
 }
 
 func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey string, active QuotaCooldown) *Execution {
+	resultCh := make(chan Result, 1)
+	execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
+	execution.markReady()
+	resultCh <- quotaCooldownBlockedResult(e, spec, scopeKey, active)
+	close(resultCh)
+	return execution
+}
+
+func quotaCooldownBlockedResult(e Executor, spec OperationSpec, scopeKey string, active QuotaCooldown) Result {
 	accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveOperationFailureIdentity(spec, "", active.AccountEmail, active.AccountIdentityKnown, spec.Environment)
 	if blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey); shouldLog {
 		logger := e.Logger
@@ -752,10 +920,7 @@ func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey
 		}, accountEmail, overridePath)...)
 	}
 	reason := FormatQuotaWaitReason(spec.Provider, active.ResetsAt)
-	resultCh := make(chan Result, 1)
-	execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
-	execution.markReady()
-	resultCh <- Result{
+	return Result{
 		Status: "failed", FailureCode: "rate_limited", Error: reason, PublicDetail: reason, CooldownBlocked: true,
 		AccountEmail: accountEmail, AccountIdentityKnown: accountIdentityKnown,
 		ExecutableOverride: overridePath, ExecutableOverrideSource: overrideSource,
@@ -765,8 +930,6 @@ func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey
 			RawMessage: reason, FallbackAvailable: false,
 		},
 	}
-	close(resultCh)
-	return execution
 }
 
 // RefreshAndReadAntigravityHostActiveIdentity invalidates the cached Orca

@@ -70,8 +70,11 @@ type OperationSpec struct {
 	Provider                                string
 	ExecutablePath                          string
 	AccountEmail                            string
-	AccountKeyHash                          string `json:"-"`
-	AccountIdentityKnown                    bool   `json:"-"`
+	AccountKeyHash                          string                                          `json:"-"`
+	AccountIdentityKnown                    bool                                            `json:"-"`
+	AntigravityLoginSource                  localworkspace.AntigravityCredentialStorageMode `json:"-"`
+	AntigravityFileRetry                    bool                                            `json:"-"`
+	AntigravityFileLogin                    localworkspace.AntigravityFileLogin             `json:"-"`
 	ExecutableOverride                      string
 	ExecutableOverrideSource                string
 	WorkingDirectory, CLIWorkspaceDirectory string
@@ -599,13 +602,24 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return execution, nil
 		}
 	}
+	if spec.Provider == "antigravity" {
+		login, err := recheckAntigravityLogin(ctx, e.TempBase, spec.ExecutablePath, spec.Environment, spec.AntigravityFileLogin, spec.AntigravityFileRetry)
+		if err != nil {
+			return nil, err
+		}
+		if login.LoginSource != "" {
+			spec.AntigravityLoginSource, spec.AntigravityFileLogin = login.LoginSource, login.FileLogin
+			spec.AccountEmail, spec.AccountKeyHash = SanitizePublicAccountEmail(login.AccountEmail), login.AccountKeyHash
+			spec.AccountIdentityKnown = login.AccountIdentityKnown || spec.AccountEmail != "" || spec.AccountKeyHash != ""
+		}
+	}
 	pinned := pinOperationIdentityStart(e, spec)
 	if spec.OnAntigravityCredentialPinned != nil {
 		spec.OnAntigravityCredentialPinned(pinned.credFingerprint)
 	}
-	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
-		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, spec, pinned.credFingerprint, pinned.accountKeyHash); cooling {
-			return buildQuotaCooldownBlockedExecution(e, spec, scopeKey, active), nil
+	if !pinned.checkProjectedLogin {
+		if blocked := e.checkQuotaCooldown(spec, pinned); blocked != nil {
+			return blocked, nil
 		}
 	}
 	exec, err := e.startSingle(ctx, spec, emit, pinned)
@@ -613,6 +627,19 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		started = true
 	}
 	return exec, err
+}
+
+func (e Executor) checkQuotaCooldown(spec OperationSpec, pinned pinnedOperationIdentity) *Execution {
+	// With a fallback key, either login could be active. Only the session
+	// handshake can resolve that ambiguity without sending a model prompt.
+	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) &&
+		(spec.Provider != "antigravity" || native.AntigravityAPIKeyScope(spec.Environment) == "") {
+		login := pinned.connectionLogin(spec, false)
+		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, login, pinned.credFingerprint, pinned.accountKeyHash); cooling {
+			return buildQuotaCooldownBlockedExecution(e, login, scopeKey, active)
+		}
+	}
+	return nil
 }
 
 func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc, pinned pinnedOperationIdentity) (*Execution, error) {
@@ -730,6 +757,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 
 	environment := cloneEnvironment(spec.Environment)
+	if spec.Provider == "antigravity" && spec.AntigravityFileRetry && spec.AntigravityLoginSource != localworkspace.AntigravityStorageAPIKey {
+		// A recovered OAuth connection must not reuse a parked key session.
+		removeAntigravityAPIKeys(environment)
+	}
 	hostHome := localworkspace.EnvLookup(environment, "HOME")
 	if hostHome == "" {
 		hostHome = localworkspace.EnvLookup(environment, "USERPROFILE")
@@ -880,7 +911,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
-		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned.accountKeyHash, resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned), native.StopParkedAntigravityResidentForHome)
+		pinned.projectedAdoption = resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned)
+		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned, pinned.projectedAdoption, native.StopParkedAntigravityResidentForHome)
 		if antigravityErr != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
@@ -1101,6 +1133,24 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		runtimeHomePathForProfile = runtimeHome.Path
 	}
 	pinOperationRuntimeHomeIdentity(&pinned, spec, runtimeHomePathForProfile, environment)
+	if pinned.checkProjectedLogin {
+		// Retaining a file through a lookup failure does not authorize
+		// sending a turn on an unrecognized account.
+		var blocked *Execution
+		var loginErr error
+		if !pinned.acceptsProjectedLogin(spec) {
+			loginErr = localworkspace.ErrAntigravityLoginUnavailable
+		} else {
+			blocked = e.checkQuotaCooldown(spec, pinned)
+		}
+		if loginErr != nil || blocked != nil {
+			_ = runtimeHome.Close()
+			if operationTemp != nil {
+				_ = operationTemp.Close()
+			}
+			return blocked, loginErr
+		}
+	}
 	var sandboxCleanupsMu sync.Mutex
 	var sandboxCleanups []func()
 	registerSandboxCleanup := func(fn func()) {
@@ -1159,6 +1209,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	backend, err := newBackend(spec.Provider, native.Profile{
 		AntigravityCredential:  pinned.credFingerprint,
+		AntigravityFileWrapper: pinned.fileWrapper,
 		RuntimeVersion:         spec.CodexVersion,
 		Program:                spec.ExecutablePath,
 		ManagedMCPExtension:    e.PiMCPExtension,
@@ -1335,6 +1386,18 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			ExposeTurnStarted:     spec.OperationKind == "run.start",
 			ClaudePolicy:          claudePolicy,
 			Readiness:             readiness,
+		}
+		var blockedByLogin *Result
+		if spec.Provider == "antigravity" && spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil {
+			runSpec.AntigravityKeyExpected = spec.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey
+			runSpec.AntigravityQuotaBlocked = func(apiKey bool) bool {
+				login := pinned.connectionLogin(spec, apiKey)
+				if scope, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, login, pinned.credFingerprint, pinned.accountKeyHash); cooling {
+					blocked := quotaCooldownBlockedResult(e, login, scope, active)
+					blockedByLogin = &blocked
+				}
+				return blockedByLogin != nil
+			}
 		}
 		prompt := spec.Prompt
 		if spec.PreviousSession != nil && spec.ResumeSessionID == "" && spec.OperationKind == "run.start" {
@@ -1680,7 +1743,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			TurnID:               providerResult.TurnID,
 			PreparedParked:       spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}
-		applyCompletedOperationIdentityAndCooldown(e, spec, runtimeHomePath, pinned, &result)
+		if blockedByLogin != nil {
+			blockedByLogin.CleanupConfirmed, blockedByLogin.CleanupUnconfirmed = cleanupConfirmed, providerResult.ExitUnconfirmed
+			finish(*blockedByLogin)
+			return
+		}
+		resultSpec := pinned.connectionLogin(spec, providerResult.AntigravityAPIKey)
+		applyCompletedOperationIdentityAndCooldown(e, resultSpec, runtimeHomePath, pinned, &result)
 		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
 		finish(result)
 	}()

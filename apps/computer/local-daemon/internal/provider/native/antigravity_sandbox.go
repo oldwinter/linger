@@ -135,7 +135,7 @@ func prepareAntigravityLaunchEnv(profile Profile, spec RunSpec, hookDir string, 
 	if err != nil {
 		return antigravityLaunchEnv{}, fmt.Errorf("prepare Antigravity read_only_sweep home: %w", err)
 	}
-	sweepAppData, err := stageAntigravitySweepHome(sweepHome, cleanHome, profile.Env)
+	sweepAppData, err := stageAntigravitySweepHome(sweepHome, cleanHome, profile)
 	if err != nil {
 		if cleanup != nil {
 			_ = cleanup()
@@ -321,7 +321,7 @@ func allocateAntigravitySweepHome(writablePaths []string, tempBase string, prote
 	return root, true, removeRoot, nil
 }
 
-func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, env map[string]string) (string, error) {
+func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, profile Profile) (string, error) {
 	geminiDir := daemonws.AntigravityGeminiDir(sweepHome)
 	sweepAppData := daemonws.AntigravityAppDataDir(sweepHome)
 	for _, dir := range []string{sweepHome, geminiDir, sweepAppData} {
@@ -330,7 +330,8 @@ func stageAntigravitySweepHome(sweepHome, realRuntimeHome string, env map[string
 		}
 	}
 	if realRuntimeHome == "" {
-		if err := daemonws.SeedAntigravityAppDataDir(sweepAppData, env); err != nil {
+		seed := antigravityBackgroundSeed(context.Background(), profile.Env, profile.AntigravityFileWrapper, false, daemonws.AntigravityFileLogin{})
+		if err := daemonws.SeedAntigravityAppDataDirWithOptions(sweepAppData, profile.Env, *seed); err != nil {
 			return "", err
 		}
 		return sweepAppData, nil

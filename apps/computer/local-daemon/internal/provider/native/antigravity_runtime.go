@@ -1023,6 +1023,7 @@ func (t *antigravityTurn) park(outcome Outcome) bool {
 
 func (t *antigravityTurn) drive(prompt string, servers []any) {
 	outcome := t.exchange(prompt, servers)
+	outcome.AntigravityAPIKey = t.proc.conn.apiKeySelected.Load()
 	if status := interruptedStatus(t.runCtx); status != "" && outcome.Status != statusCompleted {
 		outcome.Status, outcome.FailureCode, outcome.Diagnostics = status, "", RuntimeFailureDiagnostics{}
 		if outcome.Error == "" {
@@ -1057,6 +1058,12 @@ func (t *antigravityTurn) drive(prompt string, servers []any) {
 func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	started := time.Now()
 	conn, spec := t.proc.conn, t.spec
+	// Give a restored Google sign-in a chance before checking a previously
+	// selected key. On a challenge, avoid reauthenticating a cooling key.
+	var deferKey func() bool
+	if spec.AntigravityKeyExpected && spec.AntigravityQuotaBlocked != nil {
+		deferKey = func() bool { return spec.AntigravityQuotaBlocked(true) }
+	}
 	// Only a managed PreToolUse hook can resolve relative paths for agy.
 	if t.hookEP != nil {
 		if spec.SystemPrompt != "" {
@@ -1066,6 +1073,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	}
 	failed := func(code, message string) Outcome {
 		return Outcome{Status: statusFailed, FailureCode: code, Error: message, PublicDetail: message, ElapsedMs: time.Since(started).Milliseconds()}
+	}
+	quotaBlocked := func() bool {
+		return spec.AntigravityQuotaBlocked != nil && spec.AntigravityQuotaBlocked(conn.apiKeySelected.Load())
 	}
 	failedWithErr := func(fallbackPublic, internalMessage string, err error) Outcome {
 		code, diag := acpErrorFailure(err)
@@ -1092,7 +1102,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		return params
 	}
 	openNewSession := func(mcpServers []any, staleID, staleReason string) (acpSession, *Outcome) {
-		raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, func() (json.RawMessage, error) {
+		raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, deferKey, func() (json.RawMessage, error) {
 			return conn.call(t.runCtx, "session/new", buildSessionParams(mcpServers, ""))
 		})
 		if acpNeedsAuth(err) {
@@ -1159,7 +1169,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				method = "session/resume"
 			}
 			params := buildSessionParams(servers, spec.ResumeID)
-			raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, func() (json.RawMessage, error) {
+			raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, deferKey, func() (json.RawMessage, error) {
 				return conn.call(t.runCtx, method, params)
 			})
 			if acpNeedsAuth(err) {
@@ -1173,7 +1183,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				t.mu.Lock()
 				t.replayedPrompts = 0
 				t.mu.Unlock()
-				loadRaw, loadErr := acpOpenSession(t.runCtx, conn, t.profile.Env, func() (json.RawMessage, error) {
+				loadRaw, loadErr := acpOpenSession(t.runCtx, conn, t.profile.Env, deferKey, func() (json.RawMessage, error) {
 					return conn.call(t.runCtx, "session/load", buildSessionParams(servers, spec.ResumeID))
 				})
 				if acpNeedsAuth(loadErr) {
@@ -1228,6 +1238,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			}
 		}
 		sessionID = session.SessionID
+		if quotaBlocked() {
+			return failed("rate_limited", "Antigravity cooldown is active")
+		}
 		if t.adopted {
 			t.proc.shape = t.parkShape
 		}
@@ -1302,6 +1315,11 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		explicitEffortSet := t.proc.explicitEffortSet
 		t.proc.mu.Unlock()
 
+		// A parked key session already identified its login. Avoid a resume
+		// (or replacement session) for a key that cannot send a prompt.
+		if conn.apiKeySelected.Load() && quotaBlocked() {
+			return failed("rate_limited", "Antigravity cooldown is active")
+		}
 		wantPromptHash := antigravityPromptHash(spec.SystemPrompt)
 		if wantPromptHash != currentPromptHash {
 			// Passing an empty mcpServers list keeps the already-attached MCP
@@ -1316,7 +1334,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 					},
 				},
 			}
-			raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, func() (json.RawMessage, error) {
+			raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, deferKey, func() (json.RawMessage, error) {
 				return conn.call(t.runCtx, "session/resume", params)
 			})
 			if acpNeedsAuth(err) {
@@ -1384,6 +1402,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.sessionID = sessionID
 		t.mu.Unlock()
 
+		if quotaBlocked() {
+			return failed("rate_limited", "Antigravity cooldown is active")
+		}
 		modelRequested := spec.Model != "" && spec.Model != antigravityDefaultModel
 		targetModel := ""
 		if modelRequested {
@@ -1443,6 +1464,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 	}
 
+	// A concurrent turn may have reached quota while configuration was in flight.
+	if quotaBlocked() {
+		return failed("rate_limited", "Antigravity cooldown is active")
+	}
 	if t.hookEP != nil {
 		isolatedStoreRoot := ""
 		if t.proc.runtimeHome != "" {

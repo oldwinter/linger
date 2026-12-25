@@ -73,7 +73,8 @@ type Run struct {
 
 // Profile is resolved by trusted Computer composition, never from wire paths.
 type Profile struct {
-	AntigravityCredential string `json:"-"`
+	AntigravityCredential  string `json:"-"`
+	AntigravityFileWrapper bool   `json:"-"`
 	// DSHBridgeNonce holds the parent-side cryptographic handshake nonce embedded
 	// inside the declarative --patch for @lingerx/dsh-bridge. Kept exclusively in
 	// parent memory and never forwarded into subprocess environment variables.
@@ -145,6 +146,11 @@ type Profile struct {
 }
 
 type RunSpec struct {
+	// A stale discovery can be superseded in either direction. Check the
+	// connection's actual login before session/prompt, including on reuse.
+	AntigravityQuotaBlocked func(apiKey bool) bool `json:"-"`
+	AntigravityKeyExpected  bool                   `json:"-"`
+
 	CodexVersion  string
 	Communication *runcommunication.Client `json:"-"`
 	Dir           string
@@ -256,6 +262,9 @@ type TokenCount struct {
 }
 
 type Outcome struct {
+	// True only after ACP accepted the API-key method on this connection.
+	AntigravityAPIKey bool `json:"-"`
+
 	Parked bool
 	Status string
 	Output string
