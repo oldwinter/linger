@@ -3,6 +3,7 @@ import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import type { TeamHubRoomMember } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { firstUnicodeChar } from "@/lib/unicode-slice";
 
 import { documentPageMessages as m } from "./document-page.messages";
 
@@ -69,9 +70,11 @@ export function RoomDocumentPresence({
             clientId: 0,
             color: currentActor.color,
             initials: currentActor.displayName
-              .split(/\s+/)
+              .trim()
+              .split(/\s+/u)
+              .filter(Boolean)
               .slice(0, 2)
-              .map((part) => part[0]?.toUpperCase())
+              .map((part) => firstUnicodeChar(part).toUpperCase())
               .join(""),
             isCurrent: true,
             name: currentActor.displayName,

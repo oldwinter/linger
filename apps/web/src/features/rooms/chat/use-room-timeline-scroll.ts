@@ -1407,7 +1407,7 @@ function syncActiveNav(
   setUnread(unreadDividerIsInView(timeline, unreadDivider));
 }
 
-function findTimelineMessageElement(
+export function findTimelineMessageElement(
   timeline: HTMLElement,
   messageId: string,
 ): HTMLElement | null {

@@ -52,6 +52,7 @@ import {
   isDesktopLocalAccountSignedOut,
   resetDesktopLocalSignInStateForTest,
 } from "./desktop-local-account";
+import { showToast, getToastsSnapshot } from "@/components/ui/toast-store";
 import { LOGOUT_UNSAVED_DOCUMENT_MESSAGE, useLogout } from "./use-logout";
 
 // Document editors open in this tab, one per actor; logout must close exactly
@@ -531,6 +532,10 @@ describe("useLogout", () => {
     });
     expect(getBotFmState().enabled).toBe(true);
     expect(getBotFmState().lastEvent?.label).toBe("Private workspace activity");
+    showToast({
+      message: "Archived",
+      action: { label: "Undo", onClick: vi.fn() },
+    });
 
     const runtime = await testRuntime();
     runtime.server.on("POST", "/v0/auth/logout", () => {
@@ -545,6 +550,7 @@ describe("useLogout", () => {
     });
     expect(getBotFmState().lastEvent).toBeNull();
     expect(getBotFmState().lastDjDropText).toBeNull();
+    expect(getToastsSnapshot()).toHaveLength(0);
     expect(stop).toHaveBeenCalled();
   });
 });

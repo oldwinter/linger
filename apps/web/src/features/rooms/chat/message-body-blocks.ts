@@ -14,11 +14,26 @@ export type MessageBodyBlock =
   | { kind: "file"; segment: TeamHubMessageFileSegment }
   | { kind: "html_fragment"; segment: TeamHubMessageHtmlFragmentSegment }
   | { kind: "meeting_notes"; segment: TeamHubMessageMeetingNotesSegment }
-  | { kind: "text"; body: string; segments?: TeamHubMessageSegment[] };
+  | {
+      kind: "text";
+      body: string;
+      segments?: TeamHubMessageSegment[];
+      sourceStart?: number;
+      sourceEnd?: number;
+    };
 
 export function messageBodyBlocks(
   segments: TeamHubMessageSegment[],
+  raw?: string,
 ): MessageBodyBlock[] {
+  // TeamHub builds raw_message by concatenating segment.content, including
+  // cards. Never locate a repeated text run by searching for its contents.
+  const mapped =
+    raw !== undefined &&
+    Array.isArray(segments) &&
+    segments.map((s) => s.content).join("") === raw;
+  let cursor = 0;
+  let textStart = 0;
   const blocks: MessageBodyBlock[] = [];
   let text = "";
   let textSegments: TeamHubMessageSegment[] = [];
@@ -29,6 +44,9 @@ export function messageBodyBlocks(
       blocks.push({
         body,
         kind: "text",
+        ...(mapped
+          ? { sourceStart: textStart, sourceEnd: textStart + text.length }
+          : {}),
         ...(textSegments.some(
           (segment) =>
             segment.type === "reference" ||
@@ -44,6 +62,8 @@ export function messageBodyBlocks(
   };
 
   for (const segment of Array.isArray(segments) ? segments : []) {
+    const start = cursor;
+    cursor += segment.content?.length ?? 0;
     if (segment.type === "artifact_tree") {
       flushText();
       blocks.push({ kind: "artifact_tree", segment });
@@ -69,6 +89,7 @@ export function messageBodyBlocks(
       blocks.push({ kind: "meeting_notes", segment });
       continue;
     }
+    if (!text) textStart = start;
     text += segment.content ?? "";
     textSegments.push(segment);
   }

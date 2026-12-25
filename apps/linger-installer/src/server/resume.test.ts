@@ -53,6 +53,35 @@ const native = (run: ResumeEngine["run"], ready: boolean) => ({
   "source-native": { run, probe: async () => [{ ready }] },
 });
 
+test("explains a blocked resume without exposing the installation error or treating every failure as disk full", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "resume-space-"));
+  clean.push(() => rm(root, { recursive: true, force: true }));
+  const dir = path.join(root, "native", "processes");
+  await mkdir(dir, { recursive: true });
+  const marker = path.join(dir, "postgres.disk-full");
+  await writeFile(marker, "");
+  const failure = {
+    code: 1 as const,
+    state: "failed" as const,
+    message: "unable to open database file",
+    details: { code: "NATIVE_SOURCE_INSTALLATION_FAILED" },
+  };
+  const resume = () =>
+    resumeSourceInstance(options, {
+      load: async () => ({ ...instance, root }),
+      engines: native(async () => failure, false),
+    });
+  const result = await resume();
+  expect(result.details).toEqual({
+    code: "LOCAL_DISK_FULL",
+    causeCode: "ENOSPC",
+  });
+  expect(result.message).toContain("Free up some disk space");
+  expect(result.message).not.toContain(root);
+  await rm(marker);
+  expect(await resume()).toEqual(failure);
+});
+
 test("starts the saved instance again without new input", async () => {
   const run = vi.fn<typeof installNativeSource>(async () => ({
     code: 0,

@@ -7,6 +7,7 @@ import { WORK_ITEM_TITLE_LIMIT } from "@/features/work-items/work-item-create-dr
 import { commonMessages as c } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { formatDateTime } from "@/lib/date-format";
 import { commitmentMessages as m } from "./commitments.messages";
 import {
@@ -255,16 +256,31 @@ export function RecordCard({
         {active && !editing && (
           <>
             {row.lane === "mine" && !row.taskId && (
-              <Button size="compact" onClick={onTask}>
+              <Button
+                aria-label={t(a11y.createCommitmentTaskTarget, {
+                  action: row.action,
+                })}
+                size="compact"
+                onClick={onTask}
+              >
                 {t(m.task)}
               </Button>
             )}
             {row.lane === "waiting" && !row.evidence && (
-              <Button size="compact" onClick={onLink}>
+              <Button
+                aria-label={t(a11y.linkCommitmentEvidenceTarget, {
+                  action: row.action,
+                })}
+                size="compact"
+                onClick={onLink}
+              >
                 {t(m.link)}
               </Button>
             )}
             <Button
+              aria-label={t(a11y.settleCommitmentTarget, {
+                action: row.action,
+              })}
               size="compact"
               tone={row.evidence ? "primary" : "secondary"}
               onClick={() => update({ ...row, status: "done" })}
@@ -273,6 +289,9 @@ export function RecordCard({
             </Button>
             {row.evidence && (
               <Button
+                aria-label={t(a11y.unlinkCommitmentEvidenceTarget, {
+                  action: row.action,
+                })}
                 size="compact"
                 tone="ghost"
                 onClick={() => update({ ...row, evidence: undefined })}
@@ -281,6 +300,7 @@ export function RecordCard({
               </Button>
             )}
             <Button
+              aria-label={t(a11y.editCommitmentTarget, { action: row.action })}
               size="compact"
               tone="ghost"
               onClick={() => setEditing(true)}
@@ -295,6 +315,9 @@ export function RecordCard({
             <>
               <p>{t(m.confirmForget)}</p>
               <Button
+                aria-label={t(a11y.confirmForgetCommitmentTarget, {
+                  action: row.action,
+                })}
                 data-voice-risk="never"
                 size="compact"
                 tone="danger"
@@ -309,6 +332,9 @@ export function RecordCard({
           ) : (
             <>
               <Button
+                aria-label={t(a11y.restoreCommitmentTarget, {
+                  action: row.action,
+                })}
                 size="compact"
                 onClick={() =>
                   update({
@@ -320,6 +346,9 @@ export function RecordCard({
                 {t(m.restore)}
               </Button>
               <Button
+                aria-label={t(a11y.forgetCommitmentTarget, {
+                  action: row.action,
+                })}
                 size="compact"
                 tone="ghost"
                 onClick={() => setForget(true)}

@@ -21,6 +21,7 @@ import type {
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import { ActiveGuardrailsPill } from "./guardrails-lingerx/active-guardrails-pill";
 import {
@@ -293,7 +294,7 @@ export function HelperRoomWorkspace({
       if (item.state === "resolved" && item.title) {
         entries.push(
           item.description?.trim()
-            ? `${item.title} — ${item.description.trim().slice(0, 120)}`
+            ? `${item.title} — ${sliceUnicodeCodePoints(item.description.trim(), 120)}`
             : item.title,
         );
       }

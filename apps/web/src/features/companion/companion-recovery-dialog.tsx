@@ -254,6 +254,7 @@ export function CompanionRecoveryDialog({
           </Button>
           {mode === "generate" && !generated ? (
             <Button
+              data-voice-risk="never"
               loading={generateMutation.isPending}
               onClick={handleGenerate}
               tone="primary"
@@ -267,6 +268,7 @@ export function CompanionRecoveryDialog({
             </Button>
           ) : mode === "unlock" && !unlockSuccess ? (
             <Button
+              data-voice-risk="never"
               disabled={unlockWordCount !== 24}
               loading={unlockMutation.isPending}
               onClick={handleUnlock}
@@ -324,7 +326,7 @@ export function CompanionRecoveryDialog({
                   </span>
                 </CompanionMetaRow>
                 <Button
-                  data-voice-close
+                  data-voice-risk="never"
                   onClick={() => setWordsVisible((visible) => !visible)}
                   size="compact"
                   tone="ghost"

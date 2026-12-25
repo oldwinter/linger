@@ -558,7 +558,9 @@ describe("ActionCenterDrawer", () => {
 
     // Snooze preset button posts to snooze endpoint.
     fireEvent.click(
-      within(decisionCard).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", {
+        name: "Snooze Run shell command · Release Ops",
+      }),
     );
     fireEvent.click(
       within(decisionCard).getByRole("button", {
@@ -628,7 +630,9 @@ describe("ActionCenterDrawer", () => {
     });
     expect(within(snoozedRegion).getByText("Run build command")).toBeVisible();
     fireEvent.click(
-      within(snoozedRegion).getByRole("button", { name: "Unsnooze" }),
+      within(snoozedRegion).getByRole("button", {
+        name: "Unsnooze Run build command · Release Ops",
+      }),
     );
     await waitFor(() =>
       expect(unsnoozeCalls).toEqual([
@@ -973,7 +977,9 @@ describe("ActionCenterDrawer", () => {
 
     // 1. Open presets and dismiss via Cancel button; focus returns to trigger.
     fireEvent.click(
-      within(decisionCard).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", {
+        name: "Snooze Run shell command · Release Ops",
+      }),
     );
     expect(
       within(decisionCard).getByRole("button", {
@@ -984,12 +990,16 @@ describe("ActionCenterDrawer", () => {
       within(decisionCard).getByRole("button", { name: "Cancel" }),
     );
     expect(
-      within(decisionCard).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", {
+        name: "Snooze Run shell command · Release Ops",
+      }),
     ).toHaveFocus();
 
     // 2. Open presets and press Escape: closes ONLY the preset bar, NOT the drawer.
     fireEvent.click(
-      within(decisionCard).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", {
+        name: "Snooze Run shell command · Release Ops",
+      }),
     );
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
@@ -997,12 +1007,16 @@ describe("ActionCenterDrawer", () => {
       within(decisionCard).queryByRole("button", { name: "Cancel" }),
     ).not.toBeInTheDocument();
     expect(
-      within(decisionCard).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", {
+        name: "Snooze Run shell command · Release Ops",
+      }),
     ).toHaveFocus();
 
     // 3. Open presets and dismiss via outside pointerdown.
     fireEvent.click(
-      within(decisionCard).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", {
+        name: "Snooze Run shell command · Release Ops",
+      }),
     );
     fireEvent.pointerDown(document.body);
     expect(
@@ -1079,9 +1093,9 @@ describe("ActionCenterDrawer", () => {
     expect(within(needsYouRegion).queryByText("permission")).toBeNull();
 
     // Terminal row action controls use min-h-8 / coarse min-h-10 (never h-7).
-    const terminalSnooze = within(needsYouRegion).getAllByRole("button", {
-      name: "Snooze",
-    })[1]!;
+    const terminalSnooze = within(needsYouRegion).getByRole("button", {
+      name: "Snooze Codex migration",
+    });
     expect(terminalSnooze.className).toContain("min-h-8");
     expect(terminalSnooze.className).toContain(
       "[@media(pointer:coarse)]:min-h-10",

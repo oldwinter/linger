@@ -45,10 +45,12 @@ export function installVitePreloadRecovery({
   buildId,
   eventTarget = globalThis.window,
   reload = () => globalThis.location.reload(),
-  storage = globalThis.sessionStorage,
+  storage: providedStorage,
 }: VitePreloadRecoveryOptions) {
   const recover = (event: Event) => {
     try {
+      // A browser blocking site data can throw on the getter itself.
+      const storage = providedStorage ?? globalThis.sessionStorage;
       if (storage.getItem(recoveredBuildStorageKey) === buildId) {
         return;
       }

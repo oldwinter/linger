@@ -198,16 +198,7 @@ export function RoomDeleteDialog({
               loading={archiveRoom.isPending}
               onClick={() => {
                 if (closingLocked || actionLockRef.current) return;
-                actionLockRef.current = true;
-                archiveRoom.mutate(
-                  { archived: true, roomId: room.id, roomName: room.name },
-                  {
-                    onSuccess: () => onClose(),
-                    onSettled: () => {
-                      actionLockRef.current = false;
-                    },
-                  },
-                );
+                archiveRoom.request(room, onClose);
               }}
               tone="secondary"
             >
@@ -232,6 +223,7 @@ export function RoomDeleteDialog({
         </>
       }
     >
+      {archiveRoom.dialog}
       {canArchiveInstead ? (
         <p className="px-5 pt-3 text-xs leading-5 text-app-muted">
           {t(m.archiveInsteadHint)}

@@ -786,15 +786,13 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	case "host.updateRelay":
 		var p struct {
-			HostID         string `json:"host_id"`
-			RelayURL       string `json:"relay_url"`
-			HostPublicKey  string `json:"host_public_key"`
-			PreferredRoute string `json:"preferred_route"`
+			HostID string `json:"host_id"`
+			config.HostRelayUpdate
 		}
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		if err := r.store.UpdateSavedHostRelay(p.HostID, p.RelayURL, p.HostPublicKey, p.PreferredRoute); err != nil {
+		if err := r.store.UpdateSavedHostRelay(p.HostID, p.HostRelayUpdate); err != nil {
 			return nil, "", err
 		}
 		r.coalescer.MarkDirty("core", "hosts", "settings")

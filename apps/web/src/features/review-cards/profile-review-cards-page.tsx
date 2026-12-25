@@ -9,15 +9,24 @@ import {
   RefreshIcon,
   Undo02Icon,
 } from "@hugeicons/core-free-icons";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useNavigate, useParams } from "react-router";
 
+import { desktopPlatform } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 import { wikiDocumentPath } from "@/features/wiki/wiki-routes";
 
@@ -105,7 +114,7 @@ function ReviewCardEditor({
     >
       <div className="mb-5 flex items-start justify-between gap-3">
         <div>
-          <p className="text-xs font-medium uppercase tracking-[0.14em] text-primary">
+          <p className="text-xs font-medium text-muted-foreground">
             {initial ? t(m.editCard) : t(m.newCard)}
           </p>
           <h2 className="mt-1 text-lg font-semibold text-foreground">
@@ -283,7 +292,7 @@ function ReviewCardTile({
         </div>
       ) : null}
       <div>
-        <p className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+        <p className="text-xs font-medium text-muted-foreground">
           {t(m.prompt)}
         </p>
         <p className="mt-2 whitespace-pre-wrap text-base leading-7 text-foreground">
@@ -292,7 +301,7 @@ function ReviewCardTile({
       </div>
       {revealed ? (
         <div className="rounded-xl bg-muted/45 px-4 py-3">
-          <p className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+          <p className="text-xs font-medium text-muted-foreground">
             {t(m.answer)}
           </p>
           <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-foreground">
@@ -311,10 +320,10 @@ function ReviewCardTile({
       ) : null}
       {revealed && card.status === "active" ? (
         <div>
-          <p className="mb-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+          <p className="mb-2 text-xs font-medium text-muted-foreground">
             {t(m.ratingPrompt)}
           </p>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {RATING_ORDER.map((rating) => (
               <Button
                 key={rating}
@@ -362,6 +371,8 @@ function ProfileReviewCardsPageBody({ tenantId }: { tenantId: string }) {
     readReviewSelection(tenantId),
   );
   const [tab, setTab] = useState<ReviewTab>("due");
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const isMacDesktop = desktopPlatform() === "darwin";
   const [editor, setEditor] = useState<{ card?: ProfileReviewCard } | null>(
     selection ? {} : null,
   );
@@ -529,41 +540,73 @@ function ProfileReviewCardsPageBody({ tenantId }: { tenantId: string }) {
         />
       ) : null}
       <div className="flex flex-wrap items-center gap-2 border-b border-border pb-3">
-        {(
-          [
-            ["due", t(m.dueTab, { count: due.length })],
+        <div
+          aria-label={t(a11y.reviewCardTabsAria)}
+          className="flex flex-wrap items-center gap-2"
+          role={isMacDesktop ? "group" : "tablist"}
+        >
+          {(
             [
-              "all",
-              t(m.allTab, {
-                count: store.cards.filter((card) => card.status !== "hidden")
-                  .length,
-              }),
-            ],
-            [
-              "paused",
-              t(m.pausedTab, {
-                count: store.cards.filter((card) => card.status === "paused")
-                  .length,
-              }),
-            ],
-          ] as const
-        ).map(([value, label]) => (
-          <button
-            aria-selected={tab === value}
-            className={cn(
-              "rounded-lg px-3 py-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              tab === value
-                ? "bg-foreground text-background"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-            key={value}
-            onClick={() => setTab(value)}
-            role="tab"
-            type="button"
-          >
-            {label}
-          </button>
-        ))}
+              ["due", t(m.dueTab, { count: due.length })],
+              [
+                "all",
+                t(m.allTab, {
+                  count: store.cards.filter((card) => card.status !== "hidden")
+                    .length,
+                }),
+              ],
+              [
+                "paused",
+                t(m.pausedTab, {
+                  count: store.cards.filter((card) => card.status === "paused")
+                    .length,
+                }),
+              ],
+            ] as const
+          ).map(([value, label], index, allTabs) => {
+            const selected = tab === value;
+            return (
+              <button
+                aria-current={isMacDesktop && selected ? "page" : undefined}
+                aria-selected={isMacDesktop ? undefined : selected}
+                className={cn(
+                  "rounded-lg px-3 py-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  selected
+                    ? "bg-foreground text-background"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+                key={value}
+                onClick={() => setTab(value)}
+                onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
+                  let nextIndex: number | null = null;
+                  if (event.key === "ArrowRight") {
+                    nextIndex = (index + 1) % allTabs.length;
+                  } else if (event.key === "ArrowLeft") {
+                    nextIndex = (index - 1 + allTabs.length) % allTabs.length;
+                  } else if (event.key === "Home") {
+                    nextIndex = 0;
+                  } else if (event.key === "End") {
+                    nextIndex = allTabs.length - 1;
+                  }
+                  if (nextIndex === null) return;
+                  event.preventDefault();
+                  const nextTab = allTabs[nextIndex];
+                  if (!nextTab) return;
+                  setTab(nextTab[0]);
+                  tabRefs.current[nextIndex]?.focus();
+                }}
+                ref={(node) => {
+                  tabRefs.current[index] = node;
+                }}
+                role={isMacDesktop ? undefined : "tab"}
+                tabIndex={selected ? 0 : -1}
+                type="button"
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
         {store.lastRatingUndo ? (
           <Button
             className="ml-auto"

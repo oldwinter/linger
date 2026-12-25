@@ -329,7 +329,14 @@ function setup(
     initialGatewayMode?: () => boolean;
     localServerResumable?: (serverUrl: string) => Promise<boolean>;
     microphoneAccess?: MicrophoneAccessApi;
-    hideOnClose?: () => boolean | Promise<boolean>;
+    hideOnClose?: () =>
+      | boolean
+      | "hide"
+      | "quit"
+      | "keep-open"
+      | Promise<boolean | "hide" | "quit" | "keep-open">;
+    onBeforeShow?: () => void;
+    onHiddenOnClose?: () => void;
     requestQuit?: () => void | Promise<void>;
     openMobileCompanion?: () => void;
   } = {},
@@ -360,6 +367,10 @@ function setup(
       ? { initialGatewayMode: options.initialGatewayMode }
       : {}),
     ...(options.hideOnClose ? { hideOnClose: options.hideOnClose } : {}),
+    ...(options.onBeforeShow ? { onBeforeShow: options.onBeforeShow } : {}),
+    ...(options.onHiddenOnClose
+      ? { onHiddenOnClose: options.onHiddenOnClose }
+      : {}),
     ...(options.requestQuit ? { requestQuit: options.requestQuit } : {}),
     ...(options.openMobileCompanion
       ? { openMobileCompanion: options.openMobileCompanion }
@@ -2300,6 +2311,81 @@ describe("WindowManagerModule", () => {
     expect(trayClose.preventDefault).toHaveBeenCalledOnce();
     expect(requestQuit).toHaveBeenCalledTimes(1);
     expect(win.hide).toHaveBeenCalledTimes(1);
+    await host.stop("quit");
+  });
+
+  it("invokes onHiddenOnClose after hiding on close and onBeforeShow before showing again", async () => {
+    const order: string[] = [];
+    const onHiddenOnClose = vi.fn(() => {
+      order.push("hidden-on-close");
+    });
+    const onBeforeShow = vi.fn(() => {
+      order.push("before-show");
+    });
+    const { host, manager } = setup(
+      { serverUrl: "http://localhost:3000" },
+      {
+        hideOnClose: () => true,
+        onBeforeShow,
+        onHiddenOnClose,
+      },
+    );
+    await host.start();
+    const win = state.windows.at(-1)!;
+    win.show.mockImplementation(() => {
+      win.visible = true;
+      order.push("window-show");
+    });
+    order.length = 0;
+
+    // Closing the main window hides it and fires onHiddenOnClose.
+    win.emit("close", { preventDefault: vi.fn() });
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(onHiddenOnClose).toHaveBeenCalledTimes(1);
+
+    // Reopening calls onBeforeShow strictly before window.show().
+    manager.show();
+    expect(order).toEqual(["hidden-on-close", "before-show", "window-show"]);
+
+    // Quitting must not fire onHiddenOnClose.
+    manager.prepareQuit();
+    win.emit("close", { preventDefault: vi.fn() });
+    expect(onHiddenOnClose).toHaveBeenCalledTimes(1);
+
+    await host.stop("quit");
+  });
+
+  it("keeps the main window visible without hiding or quitting when hideOnClose returns keep-open", async () => {
+    let nextDecision: "keep-open" | "hide" = "keep-open";
+    const onHiddenOnClose = vi.fn();
+    const requestQuit = vi.fn();
+    const { host } = setup(
+      { serverUrl: "http://localhost:3000" },
+      {
+        hideOnClose: async () => nextDecision,
+        onHiddenOnClose,
+        requestQuit,
+      },
+    );
+    await host.start();
+    const win = state.windows.at(-1)!;
+
+    // Async "keep-open" keeps the window visible and resets close guard for retries.
+    const blockedClose = { preventDefault: vi.fn() };
+    win.emit("close", blockedClose);
+    expect(blockedClose.preventDefault).toHaveBeenCalledOnce();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(win.hide).not.toHaveBeenCalled();
+    expect(onHiddenOnClose).not.toHaveBeenCalled();
+    expect(requestQuit).not.toHaveBeenCalled();
+
+    // Once entry point recovers, a subsequent close returning "hide" hides cleanly.
+    nextDecision = "hide";
+    win.emit("close", { preventDefault: vi.fn() });
+    await vi.waitFor(() => expect(win.hide).toHaveBeenCalledTimes(1));
+    expect(onHiddenOnClose).toHaveBeenCalledTimes(1);
+    expect(requestQuit).not.toHaveBeenCalled();
+
     await host.stop("quit");
   });
 

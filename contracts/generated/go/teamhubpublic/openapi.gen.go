@@ -2138,6 +2138,312 @@ func (e CliActionRiskFlag) Valid() bool {
 	}
 }
 
+// Defines values for CliToolAction.
+const (
+	CliToolActionInstall   CliToolAction = "install"
+	CliToolActionUninstall CliToolAction = "uninstall"
+	CliToolActionUpgrade   CliToolAction = "upgrade"
+)
+
+// Valid indicates whether the value is a known member of the CliToolAction enum.
+func (e CliToolAction) Valid() bool {
+	switch e {
+	case CliToolActionInstall:
+		return true
+	case CliToolActionUninstall:
+		return true
+	case CliToolActionUpgrade:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntryAuthState.
+const (
+	CliToolEntryAuthStateAirgapSkipped CliToolEntryAuthState = "airgap_skipped"
+	CliToolEntryAuthStateLoggedIn      CliToolEntryAuthState = "logged_in"
+	CliToolEntryAuthStateLoggedOut     CliToolEntryAuthState = "logged_out"
+	CliToolEntryAuthStateNotApplicable CliToolEntryAuthState = "not_applicable"
+	CliToolEntryAuthStateUnknown       CliToolEntryAuthState = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntryAuthState enum.
+func (e CliToolEntryAuthState) Valid() bool {
+	switch e {
+	case CliToolEntryAuthStateAirgapSkipped:
+		return true
+	case CliToolEntryAuthStateLoggedIn:
+		return true
+	case CliToolEntryAuthStateLoggedOut:
+		return true
+	case CliToolEntryAuthStateNotApplicable:
+		return true
+	case CliToolEntryAuthStateUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntryCategory.
+const (
+	CliToolEntryCategoryCloud     CliToolEntryCategory = "cloud"
+	CliToolEntryCategoryCode      CliToolEntryCategory = "code"
+	CliToolEntryCategoryInfra     CliToolEntryCategory = "infra"
+	CliToolEntryCategoryKnowledge CliToolEntryCategory = "knowledge"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntryCategory enum.
+func (e CliToolEntryCategory) Valid() bool {
+	switch e {
+	case CliToolEntryCategoryCloud:
+		return true
+	case CliToolEntryCategoryCode:
+		return true
+	case CliToolEntryCategoryInfra:
+		return true
+	case CliToolEntryCategoryKnowledge:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntryContextSource.
+const (
+	CliToolEntryContextSourceAllCli CliToolEntryContextSource = "all_cli"
+	CliToolEntryContextSourceNative CliToolEntryContextSource = "native"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntryContextSource enum.
+func (e CliToolEntryContextSource) Valid() bool {
+	switch e {
+	case CliToolEntryContextSourceAllCli:
+		return true
+	case CliToolEntryContextSourceNative:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntryInstallBlockedReason.
+const (
+	CliToolEntryInstallBlockedReasonAirgap           CliToolEntryInstallBlockedReason = "airgap"
+	CliToolEntryInstallBlockedReasonMissingInstaller CliToolEntryInstallBlockedReason = "missing_installer"
+	CliToolEntryInstallBlockedReasonUnsupportedOs    CliToolEntryInstallBlockedReason = "unsupported_os"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntryInstallBlockedReason enum.
+func (e CliToolEntryInstallBlockedReason) Valid() bool {
+	switch e {
+	case CliToolEntryInstallBlockedReasonAirgap:
+		return true
+	case CliToolEntryInstallBlockedReasonMissingInstaller:
+		return true
+	case CliToolEntryInstallBlockedReasonUnsupportedOs:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolEntrySandboxReachability.
+const (
+	CliToolEntrySandboxReachabilityHostOnlyKeychain      CliToolEntrySandboxReachability = "host_only_keychain"
+	CliToolEntrySandboxReachabilityHostOnlySandboxDenied CliToolEntrySandboxReachability = "host_only_sandbox_denied"
+	CliToolEntrySandboxReachabilityNotInstalled          CliToolEntrySandboxReachability = "not_installed"
+	CliToolEntrySandboxReachabilityReadyForAgents        CliToolEntrySandboxReachability = "ready_for_agents"
+	CliToolEntrySandboxReachabilityUnknown               CliToolEntrySandboxReachability = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the CliToolEntrySandboxReachability enum.
+func (e CliToolEntrySandboxReachability) Valid() bool {
+	switch e {
+	case CliToolEntrySandboxReachabilityHostOnlyKeychain:
+		return true
+	case CliToolEntrySandboxReachabilityHostOnlySandboxDenied:
+		return true
+	case CliToolEntrySandboxReachabilityNotInstalled:
+		return true
+	case CliToolEntrySandboxReachabilityReadyForAgents:
+		return true
+	case CliToolEntrySandboxReachabilityUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolInstaller.
+const (
+	CliToolInstallerBrew CliToolInstaller = "brew"
+	CliToolInstallerNpm  CliToolInstaller = "npm"
+)
+
+// Valid indicates whether the value is a known member of the CliToolInstaller enum.
+func (e CliToolInstaller) Valid() bool {
+	switch e {
+	case CliToolInstallerBrew:
+		return true
+	case CliToolInstallerNpm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolJobStatus.
+const (
+	CliToolJobStatusCancelled CliToolJobStatus = "cancelled"
+	CliToolJobStatusFailed    CliToolJobStatus = "failed"
+	CliToolJobStatusRunning   CliToolJobStatus = "running"
+	CliToolJobStatusSucceeded CliToolJobStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the CliToolJobStatus enum.
+func (e CliToolJobStatus) Valid() bool {
+	switch e {
+	case CliToolJobStatusCancelled:
+		return true
+	case CliToolJobStatusFailed:
+		return true
+	case CliToolJobStatusRunning:
+		return true
+	case CliToolJobStatusSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolJobRequestInstaller.
+const (
+	CliToolJobRequestInstallerAuto CliToolJobRequestInstaller = "auto"
+	CliToolJobRequestInstallerBrew CliToolJobRequestInstaller = "brew"
+	CliToolJobRequestInstallerNpm  CliToolJobRequestInstaller = "npm"
+)
+
+// Valid indicates whether the value is a known member of the CliToolJobRequestInstaller enum.
+func (e CliToolJobRequestInstaller) Valid() bool {
+	switch e {
+	case CliToolJobRequestInstallerAuto:
+		return true
+	case CliToolJobRequestInstallerBrew:
+		return true
+	case CliToolJobRequestInstallerNpm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolJobRequestToolId.
+const (
+	CliToolJobRequestToolIdAllCli   CliToolJobRequestToolId = "all-cli"
+	CliToolJobRequestToolIdAws      CliToolJobRequestToolId = "aws"
+	CliToolJobRequestToolIdDocker   CliToolJobRequestToolId = "docker"
+	CliToolJobRequestToolIdFd       CliToolJobRequestToolId = "fd"
+	CliToolJobRequestToolIdGh       CliToolJobRequestToolId = "gh"
+	CliToolJobRequestToolIdGlab     CliToolJobRequestToolId = "glab"
+	CliToolJobRequestToolIdJust     CliToolJobRequestToolId = "just"
+	CliToolJobRequestToolIdKubectl  CliToolJobRequestToolId = "kubectl"
+	CliToolJobRequestToolIdLinear   CliToolJobRequestToolId = "linear"
+	CliToolJobRequestToolIdNetlify  CliToolJobRequestToolId = "netlify"
+	CliToolJobRequestToolIdObsidian CliToolJobRequestToolId = "obsidian"
+	CliToolJobRequestToolIdOpencli  CliToolJobRequestToolId = "opencli"
+	CliToolJobRequestToolIdRailway  CliToolJobRequestToolId = "railway"
+	CliToolJobRequestToolIdRclone   CliToolJobRequestToolId = "rclone"
+	CliToolJobRequestToolIdRg       CliToolJobRequestToolId = "rg"
+	CliToolJobRequestToolIdUv       CliToolJobRequestToolId = "uv"
+	CliToolJobRequestToolIdVercel   CliToolJobRequestToolId = "vercel"
+	CliToolJobRequestToolIdWrangler CliToolJobRequestToolId = "wrangler"
+	CliToolJobRequestToolIdYq       CliToolJobRequestToolId = "yq"
+)
+
+// Valid indicates whether the value is a known member of the CliToolJobRequestToolId enum.
+func (e CliToolJobRequestToolId) Valid() bool {
+	switch e {
+	case CliToolJobRequestToolIdAllCli:
+		return true
+	case CliToolJobRequestToolIdAws:
+		return true
+	case CliToolJobRequestToolIdDocker:
+		return true
+	case CliToolJobRequestToolIdFd:
+		return true
+	case CliToolJobRequestToolIdGh:
+		return true
+	case CliToolJobRequestToolIdGlab:
+		return true
+	case CliToolJobRequestToolIdJust:
+		return true
+	case CliToolJobRequestToolIdKubectl:
+		return true
+	case CliToolJobRequestToolIdLinear:
+		return true
+	case CliToolJobRequestToolIdNetlify:
+		return true
+	case CliToolJobRequestToolIdObsidian:
+		return true
+	case CliToolJobRequestToolIdOpencli:
+		return true
+	case CliToolJobRequestToolIdRailway:
+		return true
+	case CliToolJobRequestToolIdRclone:
+		return true
+	case CliToolJobRequestToolIdRg:
+		return true
+	case CliToolJobRequestToolIdUv:
+		return true
+	case CliToolJobRequestToolIdVercel:
+		return true
+	case CliToolJobRequestToolIdWrangler:
+		return true
+	case CliToolJobRequestToolIdYq:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolJobStartedStatus.
+const (
+	CliToolJobStartedStatusRunning CliToolJobStartedStatus = "running"
+)
+
+// Valid indicates whether the value is a known member of the CliToolJobStartedStatus enum.
+func (e CliToolJobStartedStatus) Valid() bool {
+	switch e {
+	case CliToolJobStartedStatusRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CliToolsStatusOs.
+const (
+	CliToolsStatusOsDarwin  CliToolsStatusOs = "darwin"
+	CliToolsStatusOsLinux   CliToolsStatusOs = "linux"
+	CliToolsStatusOsWindows CliToolsStatusOs = "windows"
+)
+
+// Valid indicates whether the value is a known member of the CliToolsStatusOs enum.
+func (e CliToolsStatusOs) Valid() bool {
+	switch e {
+	case CliToolsStatusOsDarwin:
+		return true
+	case CliToolsStatusOsLinux:
+		return true
+	case CliToolsStatusOsWindows:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for CompanionAuthRequestAction.
 const (
 	CompanionAuthActionLogin    CompanionAuthRequestAction = "login"
@@ -4625,6 +4931,24 @@ func (e EnterpriseSSOProtocol) Valid() bool {
 	}
 }
 
+// Defines values for EphemeralChatRequestMessagesRole.
+const (
+	EphemeralChatRequestMessagesRoleAssistant EphemeralChatRequestMessagesRole = "assistant"
+	EphemeralChatRequestMessagesRoleUser      EphemeralChatRequestMessagesRole = "user"
+)
+
+// Valid indicates whether the value is a known member of the EphemeralChatRequestMessagesRole enum.
+func (e EphemeralChatRequestMessagesRole) Valid() bool {
+	switch e {
+	case EphemeralChatRequestMessagesRoleAssistant:
+		return true
+	case EphemeralChatRequestMessagesRoleUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExecutableOverrideSource.
 const (
 	ExecutableOverrideSourceConfig ExecutableOverrideSource = "config"
@@ -5360,6 +5684,54 @@ func (e HerdrCoreTerminalState) Valid() bool {
 	case HerdrCoreTerminalStateFinished:
 		return true
 	case HerdrCoreTerminalStateLive:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreTerminalHealthKind.
+const (
+	HerdrCoreTerminalHealthKindDisconnected HerdrCoreTerminalHealthKind = "disconnected"
+	HerdrCoreTerminalHealthKindOk           HerdrCoreTerminalHealthKind = "ok"
+	HerdrCoreTerminalHealthKindUsageLimit   HerdrCoreTerminalHealthKind = "usage_limit"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreTerminalHealthKind enum.
+func (e HerdrCoreTerminalHealthKind) Valid() bool {
+	switch e {
+	case HerdrCoreTerminalHealthKindDisconnected:
+		return true
+	case HerdrCoreTerminalHealthKindOk:
+		return true
+	case HerdrCoreTerminalHealthKindUsageLimit:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreTerminalHealthWindowKind.
+const (
+	HerdrCoreTerminalHealthWindow5H      HerdrCoreTerminalHealthWindowKind = "5h"
+	HerdrCoreTerminalHealthWindowDaily   HerdrCoreTerminalHealthWindowKind = "daily"
+	HerdrCoreTerminalHealthWindowMonthly HerdrCoreTerminalHealthWindowKind = "monthly"
+	HerdrCoreTerminalHealthWindowSession HerdrCoreTerminalHealthWindowKind = "session"
+	HerdrCoreTerminalHealthWindowWeekly  HerdrCoreTerminalHealthWindowKind = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreTerminalHealthWindowKind enum.
+func (e HerdrCoreTerminalHealthWindowKind) Valid() bool {
+	switch e {
+	case HerdrCoreTerminalHealthWindow5H:
+		return true
+	case HerdrCoreTerminalHealthWindowDaily:
+		return true
+	case HerdrCoreTerminalHealthWindowMonthly:
+		return true
+	case HerdrCoreTerminalHealthWindowSession:
+		return true
+	case HerdrCoreTerminalHealthWindowWeekly:
 		return true
 	default:
 		return false
@@ -12257,6 +12629,90 @@ func (e RoomChannel) Valid() bool {
 	}
 }
 
+// Defines values for RoomContextCompactRequestAction.
+const (
+	RoomContextCompactRequestActionCompact   RoomContextCompactRequestAction = "compact"
+	RoomContextCompactRequestActionConfigure RoomContextCompactRequestAction = "configure"
+	RoomContextCompactRequestActionInspect   RoomContextCompactRequestAction = "inspect"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactRequestAction enum.
+func (e RoomContextCompactRequestAction) Valid() bool {
+	switch e {
+	case RoomContextCompactRequestActionCompact:
+		return true
+	case RoomContextCompactRequestActionConfigure:
+		return true
+	case RoomContextCompactRequestActionInspect:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomContextCompactRequestThresholdPercent.
+const (
+	N0  RoomContextCompactRequestThresholdPercent = 0
+	N60 RoomContextCompactRequestThresholdPercent = 60
+	N75 RoomContextCompactRequestThresholdPercent = 75
+	N85 RoomContextCompactRequestThresholdPercent = 85
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactRequestThresholdPercent enum.
+func (e RoomContextCompactRequestThresholdPercent) Valid() bool {
+	switch e {
+	case N0:
+		return true
+	case N60:
+		return true
+	case N75:
+		return true
+	case N85:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomContextCompactResultStatus.
+const (
+	RoomCompactBusy        RoomContextCompactResultStatus = "busy"
+	RoomCompactCompleted   RoomContextCompactResultStatus = "compacted"
+	RoomCompactConfigured  RoomContextCompactResultStatus = "configured"
+	RoomCompactEmpty       RoomContextCompactResultStatus = "nothing_to_compact"
+	RoomCompactInspected   RoomContextCompactResultStatus = "inspected"
+	RoomCompactInterrupted RoomContextCompactResultStatus = "input_arrived"
+	RoomCompactSuspended   RoomContextCompactResultStatus = "suspended"
+	RoomCompactUnavailable RoomContextCompactResultStatus = "unavailable"
+	RoomCompactUnsupported RoomContextCompactResultStatus = "unsupported"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactResultStatus enum.
+func (e RoomContextCompactResultStatus) Valid() bool {
+	switch e {
+	case RoomCompactBusy:
+		return true
+	case RoomCompactCompleted:
+		return true
+	case RoomCompactConfigured:
+		return true
+	case RoomCompactEmpty:
+		return true
+	case RoomCompactInspected:
+		return true
+	case RoomCompactInterrupted:
+		return true
+	case RoomCompactSuspended:
+		return true
+	case RoomCompactUnavailable:
+		return true
+	case RoomCompactUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomContextEstimatedBreakdownMethod.
 const (
 	RoomContextEstimatedBreakdownMethodCharEstimateV1 RoomContextEstimatedBreakdownMethod = "char_estimate_v1"
@@ -13612,16 +14068,16 @@ func (e SecureFormVaultKind) Valid() bool {
 
 // Defines values for SharedWikiGardenAskHistoryRole.
 const (
-	SharedWikiGardenAskHistoryRoleAssistant SharedWikiGardenAskHistoryRole = "assistant"
-	SharedWikiGardenAskHistoryRoleUser      SharedWikiGardenAskHistoryRole = "user"
+	Assistant SharedWikiGardenAskHistoryRole = "assistant"
+	User      SharedWikiGardenAskHistoryRole = "user"
 )
 
 // Valid indicates whether the value is a known member of the SharedWikiGardenAskHistoryRole enum.
 func (e SharedWikiGardenAskHistoryRole) Valid() bool {
 	switch e {
-	case SharedWikiGardenAskHistoryRoleAssistant:
+	case Assistant:
 		return true
-	case SharedWikiGardenAskHistoryRoleUser:
+	case User:
 		return true
 	default:
 		return false
@@ -16816,22 +17272,22 @@ func (e WorkItemKind) Valid() bool {
 
 // Defines values for WorkItemPriority.
 const (
-	WorkItemPriorityHigh   WorkItemPriority = "high"
-	WorkItemPriorityLow    WorkItemPriority = "low"
-	WorkItemPriorityMedium WorkItemPriority = "medium"
-	WorkItemPriorityUrgent WorkItemPriority = "urgent"
+	High   WorkItemPriority = "high"
+	Low    WorkItemPriority = "low"
+	Medium WorkItemPriority = "medium"
+	Urgent WorkItemPriority = "urgent"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemPriority enum.
 func (e WorkItemPriority) Valid() bool {
 	switch e {
-	case WorkItemPriorityHigh:
+	case High:
 		return true
-	case WorkItemPriorityLow:
+	case Low:
 		return true
-	case WorkItemPriorityMedium:
+	case Medium:
 		return true
-	case WorkItemPriorityUrgent:
+	case Urgent:
 		return true
 	default:
 		return false
@@ -17788,6 +18244,24 @@ type AgentArchiveSharedRoomImpact struct {
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoomId   Id     `json:"room_id"`
 	RoomName string `json:"room_name"`
+}
+
+// AgentBackgroundCard defines model for AgentBackgroundCard.
+type AgentBackgroundCard struct {
+	CanEdit bool   `json:"can_edit"`
+	Content string `json:"content"`
+
+	// SourceId Current card revision, empty when absent.
+	SourceId string `json:"source_id"`
+}
+
+// AgentBackgroundCardUpdate defines model for AgentBackgroundCardUpdate.
+type AgentBackgroundCardUpdate struct {
+	// Content Empty text removes the card.
+	Content string `json:"content"`
+
+	// ExpectedSourceId The last seen source ID, empty for creation.
+	ExpectedSourceId string `json:"expected_source_id"`
 }
 
 // AgentChangeConfirmationChange defines model for AgentChangeConfirmationChange.
@@ -20121,6 +20595,129 @@ type CliActionDiffItem struct {
 
 // CliActionRiskFlag Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
 type CliActionRiskFlag string
+
+// CliToolAction defines model for CliToolAction.
+type CliToolAction string
+
+// CliToolEntry defines model for CliToolEntry.
+type CliToolEntry struct {
+	ActiveJobId          *string                           `json:"active_job_id,omitempty"`
+	AuthState            CliToolEntryAuthState             `json:"auth_state"`
+	Binary               string                            `json:"binary"`
+	BinaryPath           *string                           `json:"binary_path,omitempty"`
+	CanInstall           bool                              `json:"can_install"`
+	Category             CliToolEntryCategory              `json:"category"`
+	ContextSource        *CliToolEntryContextSource        `json:"context_source,omitempty"`
+	CurrentContext       *map[string]string                `json:"current_context,omitempty"`
+	DisplayName          string                            `json:"display_name"`
+	Featured             bool                              `json:"featured"`
+	Id                   string                            `json:"id"`
+	InstallBlockedReason *CliToolEntryInstallBlockedReason `json:"install_blocked_reason,omitempty"`
+	Installed            bool                              `json:"installed"`
+	LoginCommand         *string                           `json:"login_command,omitempty"`
+	PreferredInstaller   *CliToolInstaller                 `json:"preferred_installer,omitempty"`
+	SandboxLoginCommand  *string                           `json:"sandbox_login_command,omitempty"`
+	SandboxReachability  CliToolEntrySandboxReachability   `json:"sandbox_reachability"`
+	SupportedInstallers  []CliToolInstaller                `json:"supported_installers"`
+	Version              *string                           `json:"version,omitempty"`
+}
+
+// CliToolEntryAuthState defines model for CliToolEntry.AuthState.
+type CliToolEntryAuthState string
+
+// CliToolEntryCategory defines model for CliToolEntry.Category.
+type CliToolEntryCategory string
+
+// CliToolEntryContextSource defines model for CliToolEntry.ContextSource.
+type CliToolEntryContextSource string
+
+// CliToolEntryInstallBlockedReason defines model for CliToolEntry.InstallBlockedReason.
+type CliToolEntryInstallBlockedReason string
+
+// CliToolEntrySandboxReachability defines model for CliToolEntry.SandboxReachability.
+type CliToolEntrySandboxReachability string
+
+// CliToolInstaller defines model for CliToolInstaller.
+type CliToolInstaller string
+
+// CliToolJob defines model for CliToolJob.
+type CliToolJob struct {
+	Action         CliToolAction    `json:"action"`
+	CommandPreview string           `json:"command_preview"`
+	ErrorCode      *string          `json:"error_code,omitempty"`
+	ErrorMessage   *string          `json:"error_message,omitempty"`
+	ExitCode       *int             `json:"exit_code,omitempty"`
+	FinishedAt     *time.Time       `json:"finished_at,omitempty"`
+	Installer      CliToolInstaller `json:"installer"`
+	JobId          string           `json:"job_id"`
+	LogLines       []string         `json:"log_lines"`
+	NextCursor     int              `json:"next_cursor"`
+	StartedAt      time.Time        `json:"started_at"`
+	Status         CliToolJobStatus `json:"status"`
+	ToolId         string           `json:"tool_id"`
+	Truncated      *bool            `json:"truncated,omitempty"`
+}
+
+// CliToolJobStatus defines model for CliToolJob.Status.
+type CliToolJobStatus string
+
+// CliToolJobRequest defines model for CliToolJobRequest.
+type CliToolJobRequest struct {
+	Action    CliToolAction               `json:"action"`
+	Installer *CliToolJobRequestInstaller `json:"installer,omitempty"`
+	ToolId    CliToolJobRequestToolId     `json:"tool_id"`
+}
+
+// CliToolJobRequestInstaller defines model for CliToolJobRequest.Installer.
+type CliToolJobRequestInstaller string
+
+// CliToolJobRequestToolId defines model for CliToolJobRequest.ToolId.
+type CliToolJobRequestToolId string
+
+// CliToolJobStarted defines model for CliToolJobStarted.
+type CliToolJobStarted struct {
+	Action         CliToolAction           `json:"action"`
+	CommandPreview string                  `json:"command_preview"`
+	Installer      CliToolInstaller        `json:"installer"`
+	JobId          string                  `json:"job_id"`
+	StartedAt      time.Time               `json:"started_at"`
+	Status         CliToolJobStartedStatus `json:"status"`
+	ToolId         string                  `json:"tool_id"`
+}
+
+// CliToolJobStartedStatus defines model for CliToolJobStarted.Status.
+type CliToolJobStartedStatus string
+
+// CliToolsStatus defines model for CliToolsStatus.
+type CliToolsStatus struct {
+	AirgapEnabled bool             `json:"airgap_enabled"`
+	CheckedAt     time.Time        `json:"checked_at"`
+	Os            CliToolsStatusOs `json:"os"`
+	Prerequisites struct {
+		AllCli struct {
+			Active        *bool   `json:"active,omitempty"`
+			Installed     bool    `json:"installed"`
+			Path          *string `json:"path,omitempty"`
+			SchemaVersion *string `json:"schema_version,omitempty"`
+			Version       *string `json:"version,omitempty"`
+		} `json:"all_cli"`
+		Brew struct {
+			Installed bool    `json:"installed"`
+			Path      *string `json:"path,omitempty"`
+			Version   *string `json:"version,omitempty"`
+		} `json:"brew"`
+		Npm struct {
+			GlobalBin *string `json:"global_bin,omitempty"`
+			Installed bool    `json:"installed"`
+			Path      *string `json:"path,omitempty"`
+			Version   *string `json:"version,omitempty"`
+		} `json:"npm"`
+	} `json:"prerequisites"`
+	Tools []CliToolEntry `json:"tools"`
+}
+
+// CliToolsStatusOs defines model for CliToolsStatus.Os.
+type CliToolsStatusOs string
 
 // CommitmentExcerpt defines model for CommitmentExcerpt.
 type CommitmentExcerpt struct {
@@ -23255,6 +23852,31 @@ type EnterpriseStatusResponse struct {
 	StrictAirgap   bool                      `json:"strict_airgap"`
 }
 
+// EphemeralChatCatalog defines model for EphemeralChatCatalog.
+type EphemeralChatCatalog struct {
+	Items []struct {
+		Id    string `json:"id"`
+		Label string `json:"label"`
+		Local bool   `json:"local"`
+	} `json:"items"`
+}
+
+// EphemeralChatRequest defines model for EphemeralChatRequest.
+type EphemeralChatRequest struct {
+	// LocalOnly Must match live catalog provenance. No fallback is permitted.
+	LocalOnly bool `json:"local_only"`
+
+	// Messages Alternating turns starting and ending with the user. No server-side history.
+	Messages []struct {
+		Content string                           `json:"content"`
+		Role    EphemeralChatRequestMessagesRole `json:"role"`
+	} `json:"messages"`
+	Model string `json:"model"`
+}
+
+// EphemeralChatRequestMessagesRole defines model for EphemeralChatRequest.Messages.Role.
+type EphemeralChatRequestMessagesRole string
+
 // Error defines model for Error.
 type Error struct {
 	Code    string         `json:"code"`
@@ -24500,6 +25122,13 @@ type HerdrCoreDocPutResponse struct {
 	Version int64 `json:"version"`
 }
 
+// HerdrCoreLoginSession macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
+type HerdrCoreLoginSession struct {
+	Gui               bool   `json:"gui"`
+	ManagerName       string `json:"manager_name"`
+	RetiredSshHolders int    `json:"retired_ssh_holders"`
+}
+
 // HerdrCoreMachine Summary of one local or remote machine known to herdr-core.
 type HerdrCoreMachine struct {
 	Host                 *string                `json:"host,omitempty"`
@@ -24514,6 +25143,13 @@ type HerdrCoreMachine struct {
 // HerdrCoreMachinesResponse defines model for HerdrCoreMachinesResponse.
 type HerdrCoreMachinesResponse struct {
 	Machines []HerdrCoreMachine `json:"machines"`
+}
+
+// HerdrCorePtyUsage Host PTY allocation telemetry and safety reserve margin.
+type HerdrCorePtyUsage struct {
+	Max     int `json:"max"`
+	Reserve int `json:"reserve"`
+	Used    int `json:"used"`
 }
 
 // HerdrCoreRuleCondition Optional My Rules filter matching herdr-core event attributes.
@@ -24531,19 +25167,40 @@ type HerdrCoreRuleCondition struct {
 	Machine *string `json:"machine,omitempty"`
 }
 
+// HerdrCoreSessionRepairResponse Result of an explicit owner-triggered macOS login session repair.
+type HerdrCoreSessionRepairResponse struct {
+	AlreadyHealthy   *bool `json:"already_healthy,omitempty"`
+	HandedOffHolders *int  `json:"handed_off_holders,omitempty"`
+
+	// LoginSession macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
+	LoginSession *HerdrCoreLoginSession `json:"login_session,omitempty"`
+	Message      *string                `json:"message,omitempty"`
+	Reason       *string                `json:"reason,omitempty"`
+	Repaired     bool                   `json:"repaired"`
+}
+
 // HerdrCoreStatusResponse defines model for HerdrCoreStatusResponse.
 type HerdrCoreStatusResponse struct {
-	Available     bool               `json:"available"`
-	BlockedCount  int                `json:"blocked_count"`
-	CoreId        string             `json:"core_id"`
-	CoreName      string             `json:"core_name"`
-	FinishedCount int                `json:"finished_count"`
-	LiveCount     int                `json:"live_count"`
-	Machines      []HerdrCoreMachine `json:"machines"`
-	Pid           int64              `json:"pid"`
-	UptimeMs      int64              `json:"uptime_ms"`
-	Version       string             `json:"version"`
-	WorkingCount  int                `json:"working_count"`
+	Available    bool   `json:"available"`
+	BlockedCount int    `json:"blocked_count"`
+	CoreId       string `json:"core_id"`
+	CoreName     string `json:"core_name"`
+
+	// Features Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1).
+	Features      *[]string `json:"features,omitempty"`
+	FinishedCount int       `json:"finished_count"`
+	LiveCount     int       `json:"live_count"`
+
+	// LoginSession macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
+	LoginSession *HerdrCoreLoginSession `json:"login_session,omitempty"`
+	Machines     []HerdrCoreMachine     `json:"machines"`
+	Pid          int64                  `json:"pid"`
+
+	// PtyUsage Host PTY allocation telemetry and safety reserve margin.
+	PtyUsage     *HerdrCorePtyUsage `json:"pty_usage,omitempty"`
+	UptimeMs     int64              `json:"uptime_ms"`
+	Version      string             `json:"version"`
+	WorkingCount int                `json:"working_count"`
 }
 
 // HerdrCoreTemplate Reusable terminal launch template declared in herdr-core.
@@ -24569,15 +25226,18 @@ type HerdrCoreTerminal struct {
 	Address string `json:"address"`
 
 	// CodingAssistant Whether this terminal reports a supported coding assistant, without forwarding process arguments.
-	CodingAssistant *bool             `json:"coding_assistant,omitempty"`
-	Cols            int               `json:"cols"`
-	CreatedMs       int64             `json:"created_ms"`
-	Cwd             string            `json:"cwd"`
-	ExitCode        *int              `json:"exit_code"`
-	FinishedMs      *int64            `json:"finished_ms"`
-	ForegroundCwd   string            `json:"foreground_cwd"`
-	Keep            bool              `json:"keep"`
-	Labels          map[string]string `json:"labels"`
+	CodingAssistant *bool  `json:"coding_assistant,omitempty"`
+	Cols            int    `json:"cols"`
+	CreatedMs       int64  `json:"created_ms"`
+	Cwd             string `json:"cwd"`
+	ExitCode        *int   `json:"exit_code"`
+	FinishedMs      *int64 `json:"finished_ms"`
+	ForegroundCwd   string `json:"foreground_cwd"`
+
+	// Health Dual-channel pane health evaluation (bounded transcript tail plus rate-limited screen inspection).
+	Health *HerdrCoreTerminalHealth `json:"health,omitempty"`
+	Keep   bool                     `json:"keep"`
+	Labels map[string]string        `json:"labels"`
 
 	// Machine Remote machine name, or empty string for the local machine.
 	Machine  string                   `json:"machine"`
@@ -24599,6 +25259,29 @@ type HerdrCoreTerminalState string
 type HerdrCoreTerminalDeleteResponse struct {
 	Removed bool `json:"removed"`
 }
+
+// HerdrCoreTerminalHealth Dual-channel pane health evaluation (bounded transcript tail plus rate-limited screen inspection).
+type HerdrCoreTerminalHealth struct {
+	Kind HerdrCoreTerminalHealthKind `json:"kind"`
+
+	// Message Human-readable health summary.
+	Message *string `json:"message,omitempty"`
+
+	// ResetAt Optional ISO-8601 or normalized reset timestamp when usage_limit is detected.
+	ResetAt *string `json:"reset_at,omitempty"`
+
+	// ResumeCmd Optional command to resume a disconnected or rate-limited session.
+	ResumeCmd *string `json:"resume_cmd,omitempty"`
+
+	// WindowKind Optional provider quota window classification.
+	WindowKind *HerdrCoreTerminalHealthWindowKind `json:"window_kind,omitempty"`
+}
+
+// HerdrCoreTerminalHealthKind defines model for HerdrCoreTerminalHealth.Kind.
+type HerdrCoreTerminalHealthKind string
+
+// HerdrCoreTerminalHealthWindowKind Optional provider quota window classification.
+type HerdrCoreTerminalHealthWindowKind string
 
 // HerdrCoreTerminalInterruptRequest defines model for HerdrCoreTerminalInterruptRequest.
 type HerdrCoreTerminalInterruptRequest struct {
@@ -29455,6 +30138,15 @@ type MessageCreateRequest struct {
 	// DeliveryMode How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
 	DeliveryMode *MessageDeliveryMode `json:"delivery_mode,omitempty"`
 
+	// ExpectedMembership Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED.
+	ExpectedMembership *[]struct {
+		// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+		ActorId Id `json:"actor_id"`
+
+		// JoinedAt UTC timestamp in RFC 3339 format with an explicit offset.
+		JoinedAt Timestamp `json:"joined_at"`
+	} `json:"expected_membership,omitempty"`
+
 	// MessageKind Human Message creation only accepts conversation. TeamHub uses conversation when omitted.
 	MessageKind *MessageKind     `json:"message_kind,omitempty"`
 	RawMessage  string           `json:"raw_message"`
@@ -31487,7 +32179,10 @@ type ProposeTrustFileTransferRequest struct {
 	GroupContextId *string `json:"group_context_id,omitempty"`
 	MediaType      string  `json:"media_type"`
 	Note           *string `json:"note,omitempty"`
-	PeerId         string  `json:"peer_id"`
+
+	// OriginRoomId Original chat for a private owner review. Never included in the peer envelope.
+	OriginRoomId *string `json:"origin_room_id,omitempty"`
+	PeerId       string  `json:"peer_id"`
 }
 
 // ProposeTrustScheduleRequest defines model for ProposeTrustScheduleRequest.
@@ -31496,9 +32191,12 @@ type ProposeTrustScheduleRequest struct {
 	DurationMinutes int                    `json:"duration_minutes"`
 	FreeSlots       []TrustFreeTimeSlot    `json:"free_slots"`
 	GroupContextId  *string                `json:"group_context_id,omitempty"`
-	PeerId          string                 `json:"peer_id"`
-	RequestId       *string                `json:"request_id,omitempty"`
-	Timezone        string                 `json:"timezone"`
+
+	// OriginRoomId Original chat for a private owner review. Never included in the peer envelope.
+	OriginRoomId *string `json:"origin_room_id,omitempty"`
+	PeerId       string  `json:"peer_id"`
+	RequestId    *string `json:"request_id,omitempty"`
+	Timezone     string  `json:"timezone"`
 }
 
 // ProposeTrustTaskSyncRequest defines model for ProposeTrustTaskSyncRequest.
@@ -31507,13 +32205,16 @@ type ProposeTrustTaskSyncRequest struct {
 	CollabItemId   string  `json:"collab_item_id"`
 
 	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
-	DueAt          *Timestamp          `json:"due_at,omitempty"`
-	GroupContextId *string             `json:"group_context_id,omitempty"`
-	OwnerSide      TrustTaskOwnerSide  `json:"owner_side"`
-	PeerId         string              `json:"peer_id"`
-	Revision       int64               `json:"revision"`
-	Status         TrustTaskSyncStatus `json:"status"`
-	Title          string              `json:"title"`
+	DueAt          *Timestamp `json:"due_at,omitempty"`
+	GroupContextId *string    `json:"group_context_id,omitempty"`
+
+	// OriginRoomId Original chat for a private owner review. Never included in the peer envelope.
+	OriginRoomId *string             `json:"origin_room_id,omitempty"`
+	OwnerSide    TrustTaskOwnerSide  `json:"owner_side"`
+	PeerId       string              `json:"peer_id"`
+	Revision     int64               `json:"revision"`
+	Status       TrustTaskSyncStatus `json:"status"`
+	Title        string              `json:"title"`
 }
 
 // ProviderKeyDecisionView The view of a provider_key decision: the deployment has no Composio API key, which every Connected App needs. app_key names the app the Agent wanted, when its command said. Saving a key answers it configured.
@@ -31967,6 +32668,12 @@ type Room struct {
 	// SnapshotRoomSeq Room event watermark captured before reading this projection. Events at or below this watermark are reflected in the response; newer events may also be reflected. Present on authorized Room detail/member reads. Older servers may omit it.
 	SnapshotRoomSeq *int64 `json:"snapshot_room_seq,omitempty"`
 
+	// SupportsChatSharing Room detail indicates that outbound contact sharing can be bound to this chat for owner review.
+	SupportsChatSharing *bool `json:"supports_chat_sharing,omitempty"`
+
+	// SupportsMembershipReview Room detail indicates that message creation validates expected_membership under the membership lock.
+	SupportsMembershipReview *bool `json:"supports_membership_review,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id `json:"tenant_id"`
 
@@ -31981,9 +32688,12 @@ type RoomAgentContextTelemetry struct {
 	AgentDisplayName *string `json:"agent_display_name,omitempty"`
 
 	// Availability Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
-	Availability    RoomContextTelemetryAvailability `json:"availability"`
-	CompactionCount int64                            `json:"compaction_count"`
-	CompactionState *RoomContextCompactionState      `json:"compaction_state,omitempty"`
+	Availability RoomContextTelemetryAvailability `json:"availability"`
+
+	// CanManageCompaction The current caller sponsors this active Agent and may request context maintenance in this Room. Absent means read-only.
+	CanManageCompaction *bool                       `json:"can_manage_compaction,omitempty"`
+	CompactionCount     int64                       `json:"compaction_count"`
+	CompactionState     *RoomContextCompactionState `json:"compaction_state,omitempty"`
 
 	// CompactionThresholdTokens Soft or reserve auto-compaction trigger threshold in tokens when lower than context_window.
 	CompactionThresholdTokens *int64 `json:"compaction_threshold_tokens,omitempty"`
@@ -32000,8 +32710,12 @@ type RoomAgentContextTelemetry struct {
 	LastUsage       *RoomContextLastUsage      `json:"last_usage,omitempty"`
 	Link            *string                    `json:"link,omitempty"`
 	Model           *string                    `json:"model,omitempty"`
-	RuntimeType     *LocalRuntimeType          `json:"runtime_type,omitempty"`
-	SessionUsage    *RoomContextSessionUsage   `json:"session_usage,omitempty"`
+
+	// PiThresholdControl The model threshold may be inspected on the owning Computer.
+	PiThresholdControl *bool                    `json:"pi_threshold_control,omitempty"`
+	RuntimeType        *LocalRuntimeType        `json:"runtime_type,omitempty"`
+	SessionUsage       *RoomContextSessionUsage `json:"session_usage,omitempty"`
+	ThresholdPercent   *int                     `json:"threshold_percent,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
@@ -32011,6 +32725,9 @@ type RoomAgentContextTelemetry struct {
 type RoomArchiveUpdateRequest struct {
 	// Archived true to archive the Room; false to restore it.
 	Archived bool `json:"archived"`
+
+	// KeepChildSideChats Defaults to false. When archiving a group Room, detach active non-ephemeral standard Side Chats as independent Rooms with their existing members. Ignored on restore.
+	KeepChildSideChats *bool `json:"keep_child_side_chats,omitempty"`
 }
 
 // RoomBackgroundTask defines model for RoomBackgroundTask.
@@ -32064,6 +32781,36 @@ type RoomBackgroundTaskStatus string
 
 // RoomChannel External messaging channel bridged to this Room.
 type RoomChannel string
+
+// RoomContextCompactRequest defines model for RoomContextCompactRequest.
+type RoomContextCompactRequest struct {
+	Action RoomContextCompactRequestAction `json:"action"`
+
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// Model Expected model when configuring a threshold.
+	Model *string `json:"model,omitempty"`
+
+	// ThresholdPercent Required only for configure. Zero restores the runtime default.
+	ThresholdPercent *RoomContextCompactRequestThresholdPercent `json:"threshold_percent,omitempty"`
+}
+
+// RoomContextCompactRequestAction defines model for RoomContextCompactRequest.Action.
+type RoomContextCompactRequestAction string
+
+// RoomContextCompactRequestThresholdPercent Required only for configure. Zero restores the runtime default.
+type RoomContextCompactRequestThresholdPercent int
+
+// RoomContextCompactResult defines model for RoomContextCompactResult.
+type RoomContextCompactResult struct {
+	CompactionThresholdTokens *int64                         `json:"compaction_threshold_tokens,omitempty"`
+	Status                    RoomContextCompactResultStatus `json:"status"`
+	ThresholdPercent          *int                           `json:"threshold_percent,omitempty"`
+}
+
+// RoomContextCompactResultStatus defines model for RoomContextCompactResult.Status.
+type RoomContextCompactResultStatus string
 
 // RoomContextCompactionState defines model for RoomContextCompactionState.
 type RoomContextCompactionState struct {
@@ -33893,6 +34640,12 @@ type SkillManifestContent struct {
 // SkillManifestContentAccessScope defines model for SkillManifestContent.AccessScope.
 type SkillManifestContentAccessScope string
 
+// SkillManifestFileContent defines model for SkillManifestFileContent.
+type SkillManifestFileContent struct {
+	// ContentBase64 Verified raw file bytes encoded as standard base64.
+	ContentBase64 string `json:"content_base64"`
+}
+
 // SkillManifestFileEntry defines model for SkillManifestFileEntry.
 type SkillManifestFileEntry struct {
 	MediaType string `json:"media_type"`
@@ -33969,6 +34722,19 @@ type SkillRehearsalTrialActions string
 
 // SkillRehearsalTrialStatus defines model for SkillRehearsalTrial.Status.
 type SkillRehearsalTrialStatus string
+
+// SkillRestoreRequest Supply both fields to update an existing owned Agent binding atomically, or neither to restore in the library only.
+type SkillRestoreRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId                *Id    `json:"agent_id,omitempty"`
+	ExpectedBindingVersion *int64 `json:"expected_binding_version,omitempty"`
+}
+
+// SkillRestoreResult defines model for SkillRestoreResult.
+type SkillRestoreResult struct {
+	Binding  *AgentSkillBinding `json:"binding,omitempty"`
+	Manifest SkillManifest      `json:"manifest"`
+}
 
 // SkillSegment defines model for SkillSegment.
 type SkillSegment struct {
@@ -35526,19 +36292,22 @@ type TrustExchangeRecord struct {
 	CreatedAt Timestamp `json:"created_at"`
 
 	// DecidedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	DecidedAt         *Timestamp              `json:"decided_at,omitempty"`
-	Direction         TrustExchangeDirection  `json:"direction"`
-	DisclosureSummary string                  `json:"disclosure_summary"`
-	FileName          *string                 `json:"file_name,omitempty"`
-	FileSha256        *string                 `json:"file_sha256,omitempty"`
-	FileSizeBytes     *int64                  `json:"file_size_bytes,omitempty"`
-	GroupContextId    *string                 `json:"group_context_id,omitempty"`
-	Id                string                  `json:"id"`
-	PayloadPreview    *map[string]interface{} `json:"payload_preview,omitempty"`
-	PayloadSha256     string                  `json:"payload_sha256"`
-	PeerId            string                  `json:"peer_id"`
-	Protocol          TrustProtocolKind       `json:"protocol"`
-	Status            TrustExchangeStatus     `json:"status"`
+	DecidedAt         *Timestamp             `json:"decided_at,omitempty"`
+	Direction         TrustExchangeDirection `json:"direction"`
+	DisclosureSummary string                 `json:"disclosure_summary"`
+	FileName          *string                `json:"file_name,omitempty"`
+	FileSha256        *string                `json:"file_sha256,omitempty"`
+	FileSizeBytes     *int64                 `json:"file_size_bytes,omitempty"`
+	GroupContextId    *string                `json:"group_context_id,omitempty"`
+	Id                string                 `json:"id"`
+
+	// OriginRoomId Original chat for a private owner review. Never included in the peer envelope.
+	OriginRoomId   *string                 `json:"origin_room_id,omitempty"`
+	PayloadPreview *map[string]interface{} `json:"payload_preview,omitempty"`
+	PayloadSha256  string                  `json:"payload_sha256"`
+	PeerId         string                  `json:"peer_id"`
+	Protocol       TrustProtocolKind       `json:"protocol"`
+	Status         TrustExchangeStatus     `json:"status"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt       Timestamp `json:"updated_at"`
@@ -38919,6 +39688,16 @@ type GetLocalAiCompanionHealthParams struct {
 	ComputerId *Id `form:"computer_id,omitempty" json:"computer_id,omitempty"`
 }
 
+// GetLocalComputerCliToolsParams defines parameters for GetLocalComputerCliTools.
+type GetLocalComputerCliToolsParams struct {
+	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
+}
+
+// GetLocalComputerCliToolJobParams defines parameters for GetLocalComputerCliToolJob.
+type GetLocalComputerCliToolJobParams struct {
+	Cursor *int `form:"cursor,omitempty" json:"cursor,omitempty"`
+}
+
 // GetLocalComputerLocalGatewayParams defines parameters for GetLocalComputerLocalGateway.
 type GetLocalComputerLocalGatewayParams struct {
 	// Force Bypass the negative backoff cache for an explicit owner-initiated refresh.
@@ -39169,6 +39948,17 @@ type PublishSkillManifestParams struct {
 	// SkillId Optional existing Skill identity to publish a new version for or fork privately.
 	SkillId *SkillIdentifier `form:"skill_id,omitempty" json:"skill_id,omitempty"`
 
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// GetSkillManifestFileParams defines parameters for GetSkillManifestFile.
+type GetSkillManifestFileParams struct {
+	Path string `form:"path" json:"path"`
+}
+
+// RestoreSkillManifestParams defines parameters for RestoreSkillManifest.
+type RestoreSkillManifestParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
@@ -39624,6 +40414,9 @@ type UpdateRoomArchiveJSONRequestBody = RoomArchiveUpdateRequest
 // ControlBrowserTakeoverJSONRequestBody defines body for ControlBrowserTakeover for application/json ContentType.
 type ControlBrowserTakeoverJSONRequestBody = BrowserTakeoverCommand
 
+// CompactRoomContextJSONRequestBody defines body for CompactRoomContext for application/json ContentType.
+type CompactRoomContextJSONRequestBody = RoomContextCompactRequest
+
 // CreateRoomDocumentJSONRequestBody defines body for CreateRoomDocument for application/json ContentType.
 type CreateRoomDocumentJSONRequestBody = ContextDocumentCreateRequest
 
@@ -39746,6 +40539,9 @@ type ArchiveTenantAgentJSONRequestBody = AgentArchiveRequest
 
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
+
+// PutAgentBackgroundCardJSONRequestBody defines body for PutAgentBackgroundCard for application/json ContentType.
+type PutAgentBackgroundCardJSONRequestBody = AgentBackgroundCardUpdate
 
 // RunBatchRowJSONRequestBody defines body for RunBatchRow for application/json ContentType.
 type RunBatchRowJSONRequestBody RunBatchRowJSONBody
@@ -39912,6 +40708,9 @@ type CreateEnterpriseSSOProviderJSONRequestBody = CreateEnterpriseSSOProviderReq
 // UpdateEnterpriseSSOProviderJSONRequestBody defines body for UpdateEnterpriseSSOProvider for application/json ContentType.
 type UpdateEnterpriseSSOProviderJSONRequestBody = UpdateEnterpriseSSOProviderRequest
 
+// StreamEphemeralChatJSONRequestBody defines body for StreamEphemeralChat for application/json ContentType.
+type StreamEphemeralChatJSONRequestBody = EphemeralChatRequest
+
 // CreateOrReuseHelperFromConversationJSONRequestBody defines body for CreateOrReuseHelperFromConversation for application/json ContentType.
 type CreateOrReuseHelperFromConversationJSONRequestBody = HelperFromConversationRequest
 
@@ -39962,6 +40761,9 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
+
+// StartLocalComputerCliToolJobJSONRequestBody defines body for StartLocalComputerCliToolJob for application/json ContentType.
+type StartLocalComputerCliToolJobJSONRequestBody = CliToolJobRequest
 
 // InstallLocalComputerDshExtensionJSONRequestBody defines body for InstallLocalComputerDshExtension for application/json ContentType.
 type InstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionInstallRequest
@@ -40238,6 +41040,9 @@ type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRe
 
 // PublishSkillManifestMultipartRequestBody defines body for PublishSkillManifest for multipart/form-data ContentType.
 type PublishSkillManifestMultipartRequestBody = AgentSkillPackageUploadRequest
+
+// RestoreSkillManifestJSONRequestBody defines body for RestoreSkillManifest for application/json ContentType.
+type RestoreSkillManifestJSONRequestBody = SkillRestoreRequest
 
 // PutPersonalStyleProfileJSONRequestBody defines body for PutPersonalStyleProfile for application/json ContentType.
 type PutPersonalStyleProfileJSONRequestBody = PersonalStyleProfilePutRequest

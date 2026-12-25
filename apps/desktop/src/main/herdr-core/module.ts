@@ -8,7 +8,10 @@ import {
 } from "../local-vaults.js";
 import type { Module, ModuleContext } from "../modules.js";
 import type { HerdrCoreDetectorDeps } from "./detector.js";
-import { HerdrCoreLocalBridge } from "./local-bridge.js";
+import {
+  HerdrCoreLocalBridge,
+  type HerdrCorePowerMonitor,
+} from "./local-bridge.js";
 import type {
   HerdrCoreActivitySummary,
   HerdrCoreBridgeConnectionInfo,
@@ -31,6 +34,7 @@ export interface HerdrCoreBridgeModuleOptions {
   readonly port?: number;
   readonly stateDir?: string;
   readonly detectorDeps?: HerdrCoreDetectorDeps;
+  readonly powerMonitor?: HerdrCorePowerMonitor;
   readonly daemonStateDirectory?: string;
   readonly openPath?: (directoryPath: string) => Promise<string>;
   readonly openWithXdg?: (directoryPath: string) => Promise<void>;
@@ -95,6 +99,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
       const bridge = new HerdrCoreLocalBridge({
         port: this.#options.port,
         detectorDeps: this.#options.detectorDeps,
+        powerMonitor: this.#options.powerMonitor,
         requestDaemon: this.#requestDaemon,
         worktreeService,
         getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
@@ -120,6 +125,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
       const bridge = new HerdrCoreLocalBridge({
         port: this.#options.port,
         detectorDeps: this.#options.detectorDeps,
+        powerMonitor: this.#options.powerMonitor,
         requestDaemon: this.#requestDaemon,
         worktreeService: this.#worktreeService,
         getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,

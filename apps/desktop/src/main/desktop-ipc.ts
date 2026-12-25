@@ -51,6 +51,10 @@ import {
   type DesktopDeveloperModeHost,
 } from "./desktop-ipc-developer-mode.js";
 import { registerPowerAwakeIpc } from "./desktop-ipc-power-awake.js";
+import {
+  type DockVisibilityLingerxModule,
+  registerDockVisibilityIpc,
+} from "./dock-visibility-lingerx.js";
 import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
@@ -615,6 +619,8 @@ export class DesktopIpcModule implements Module {
     const grants = ctx.get<WorkspaceGrantsModule>("WorkspaceGrants");
     const windows = ctx.get<WindowManagerModule>("WindowManager");
     const power = ctx.get<PowerGuardModule>("PowerGuard");
+    const dockVisibility =
+      optionalModule<DockVisibilityLingerxModule>("DockVisibility");
     const powerAwake =
       optionalModule<PowerAwakeLingerxModule>("PowerAwakeGuard");
     const localServer = optionalModule<LocalServerModule>("LocalServer");
@@ -1893,6 +1899,13 @@ export class DesktopIpcModule implements Module {
         sendToWindowAndGateway,
         rejectForbiddenKeys,
         getMainWebContents: () => windows.webContents(),
+      }),
+      registerDockVisibilityIpc({
+        ctx,
+        dockVisibility,
+        handleMainFrame,
+        sendToWindow,
+        rejectForbiddenKeys,
       }),
     );
   }

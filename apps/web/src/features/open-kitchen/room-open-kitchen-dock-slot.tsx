@@ -1,10 +1,15 @@
 import { lazy, Suspense } from "react";
 
 import { shouldShowHumanTakeoverBannerForRoom } from "@/features/rooms/chat/cua-takeover-lingerx/cua-human-takeover-model";
+import { roomMessageSender } from "@/features/rooms/chat/room-message-sender";
 import { isRunWorking } from "@/features/teamhub/run-status";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
 
 import {
+  isBorrowedCrossRoomSession,
   selectOpenKitchenSession,
   useOpenKitchenSnapshot,
 } from "./open-kitchen-store";
@@ -63,6 +68,7 @@ export function RoomOpenKitchenDockSlot({
 }) {
   const { cancelRoomRun, entries, onSendHandoffNote, roomId, standalone } =
     dock;
+  const runtime = useOptionalTeamHubRuntime();
   const { snapshot } = useOpenKitchenSnapshot();
   const activeRun = entries.find(isLiveEntry);
   const session = selectOpenKitchenSession(snapshot, {
@@ -70,6 +76,7 @@ export function RoomOpenKitchenDockSlot({
     roomId,
     runRef: activeRun?.runId,
   });
+  const borrowedCrossRoom = isBorrowedCrossRoomSession(session, roomId);
   // Never borrow an urgent session belonging to a different room as ownership
   // for this room's human-takeover banner.
   const hasStrictMatchedRoomSession = Boolean(
@@ -83,20 +90,40 @@ export function RoomOpenKitchenDockSlot({
 
   if (!session && !showHumanTakeoverBanner) return null;
 
-  const handleEmergencyStop =
-    activeRun?.runId && cancelRoomRun
+  const ownerRoomId = session?.roomId;
+  const ownerRunRef = session?.runRef;
+
+  const runMatchesCurrentRoom = Boolean(
+    !borrowedCrossRoom &&
+    activeRun?.runId &&
+    (!ownerRunRef || ownerRunRef === activeRun.runId),
+  );
+
+  const handleEmergencyStop = borrowedCrossRoom
+    ? runtime && ownerRoomId && ownerRunRef
+      ? async () => {
+          await teamHubData(
+            runtime.client.api.POST("/v0/rooms/{roomId}/runs/{runId}/cancel", {
+              body: { request_id: `open-kitchen-stop-${Date.now()}` },
+              params: { path: { roomId: ownerRoomId, runId: ownerRunRef } },
+            }),
+          );
+        }
+      : undefined
+    : runMatchesCurrentRoom && cancelRoomRun
       ? async () => {
           await cancelRoomRun(
-            activeRun.runId!,
+            activeRun!.runId!,
             `open-kitchen-stop-${Date.now()}`,
           );
         }
       : undefined;
 
-  const targetAgentEntry =
-    (session?.agentId
-      ? entries.find((entry) => entry.agent.id === session.agentId)
-      : undefined) ?? activeRun;
+  const targetAgentEntry = borrowedCrossRoom
+    ? undefined
+    : ((session?.agentId
+        ? entries.find((entry) => entry.agent.id === session.agentId)
+        : undefined) ?? activeRun);
   const targetAgent =
     targetAgentEntry?.agent.display_name !== undefined
       ? {
@@ -104,9 +131,24 @@ export function RoomOpenKitchenDockSlot({
           id: targetAgentEntry.agent.id,
         }
       : undefined;
-  const handleSendHandoffNote = onSendHandoffNote
-    ? (note: string) => onSendHandoffNote(note, targetAgent)
-    : undefined;
+  const handleSendHandoffNote = borrowedCrossRoom
+    ? runtime && ownerRoomId
+      ? async (note: string) => {
+          const trimmed = note.trim();
+          if (!trimmed) return;
+          await roomMessageSender(runtime.client).createMessage({
+            attachments: [],
+            body: trimmed,
+            deliveryMode: "steer",
+            idempotencyKey: createTeamHubIdempotencyKey(),
+            mentions: [],
+            roomId: ownerRoomId,
+          });
+        }
+      : undefined
+    : onSendHandoffNote
+      ? (note: string) => onSendHandoffNote(note, targetAgent)
+      : undefined;
 
   return (
     <div
@@ -120,11 +162,11 @@ export function RoomOpenKitchenDockSlot({
       ) : null}
       {session ? (
         <OpenKitchenInlineViewport
-          agentId={activeRun?.agent.id}
+          agentId={borrowedCrossRoom ? session.agentId : activeRun?.agent.id}
           onEmergencyStop={handleEmergencyStop}
           onSendHandoffNote={handleSendHandoffNote}
-          roomId={roomId}
-          runRef={activeRun?.runId}
+          roomId={borrowedCrossRoom ? ownerRoomId : roomId}
+          runRef={borrowedCrossRoom ? ownerRunRef : activeRun?.runId}
           variant="dock"
         />
       ) : null}

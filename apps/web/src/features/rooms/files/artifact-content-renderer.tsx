@@ -1,3 +1,4 @@
+import { PreviewZoom } from "./preview-zoom-lingerx";
 import { MinusSignIcon, PlusSignIcon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useEffect, useState } from "react";
@@ -47,20 +48,23 @@ export function ArtifactContentRenderer({
   if (kind === "html") {
     if (previewUrl) {
       return (
-        <iframe
-          className="block h-full min-h-0 w-full border-0 bg-app-surface"
-          key={`${previewUrl}:${previewRefreshKey ?? 0}`}
-          sandbox="allow-scripts"
-          src={previewUrl}
-          title={t(m.previewFile, { name: filename })}
-        />
+        <PreviewZoom key={`${previewUrl}:${previewRefreshKey ?? 0}`}>
+          <iframe
+            className="block h-full min-h-0 w-full border-0 bg-app-surface"
+            sandbox="allow-scripts"
+            src={previewUrl}
+            title={t(m.previewFile, { name: filename })}
+          />
+        </PreviewZoom>
       );
     }
     return (
-      <SandboxedFrame
-        filename={filename}
-        source={createSandboxDocument(textContent ?? "")}
-      />
+      <PreviewZoom>
+        <SandboxedFrame
+          filename={filename}
+          source={createSandboxDocument(textContent ?? "")}
+        />
+      </PreviewZoom>
     );
   }
 
@@ -248,7 +252,7 @@ function SandboxedFrame({
   const t = useT();
   return (
     <iframe
-      className="h-full min-h-[420px] w-full border-0 bg-app-surface"
+      className="block h-full w-full border-0 bg-app-surface"
       sandbox=""
       srcDoc={source}
       title={t(m.previewFile, { name: filename })}

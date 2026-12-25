@@ -32,6 +32,7 @@ import type {
   TeamHubRunStatus,
 } from "@/features/teamhub/teamhub-types";
 
+import { collectVoiceElements } from "../chat/voice-mode/voice-ui-bridge";
 import { roomRunStatusesQueryKey } from "../room-queries";
 import { openPanelTab, readPanelTabState } from "./panel-tab-store";
 import { panelTabKey, type PanelTab } from "./panel-tab-types";
@@ -147,6 +148,277 @@ describe("TaskSidebar", () => {
       within(tablist).getByRole("tab", { name: /Beta task/ }),
     ).toHaveAttribute("aria-selected", "true");
   });
+
+  it("keeps full button and voice names and guards unsaved edits in an icon-only macOS sidebar", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        return new DOMRect(
+          0,
+          0,
+          this.classList.contains("panel-tab-scroll") ? 120 : 300,
+          32,
+        );
+      },
+    );
+    const runtime = threadTestRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/recent-open",
+      () => new Response(null, { status: 204 }),
+    );
+    const title = "quarterly-release-alpha.md";
+    const file = await seedRoomUpload(runtime, "panel-alpha", {
+      file: new File(["# Alpha\n\n- [ ] Pack maps"], title, {
+        type: "text/markdown",
+      }),
+      representationFormat: "markdown",
+    });
+    const other = "quarterly-release-beta.md";
+    const second = await seedRoomUpload(runtime, "panel-beta", {
+      file: new File(["# Beta"], other, { type: "text/markdown" }),
+      representationFormat: "markdown",
+    });
+    renderMacSidebar(runtime, [
+      {
+        kind: "file",
+        documentId: second.id,
+        title: other,
+        previewCurrentVersion: true,
+      },
+      { kind: "file", documentId: file.id, title, previewCurrentVersion: true },
+      { kind: "file", title: "Files" },
+    ]);
+
+    const strip = await screen.findByRole("group", { name: "Panel tabs" });
+    expect(strip).toHaveAttribute("data-layout", "icon");
+    const group = within(strip);
+    const files = group.getByRole("button", { name: "Files", current: "page" });
+    const doc = group.getByRole("button", { name: title, current: false });
+    const beta = group.getByRole("button", { name: other, current: false });
+    expect(group.queryByRole("tab")).toBeNull();
+    for (const button of [doc, beta, files]) {
+      expect(button.tabIndex).toBe(0);
+      expect(button).not.toHaveAttribute("aria-selected");
+      expect(button).not.toHaveAttribute("aria-pressed");
+    }
+    act(() => doc.focus());
+    expect(doc).toHaveFocus();
+    expect(files).toHaveAttribute("aria-current", "page");
+    fireEvent.click(doc);
+    expect(doc).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([doc]);
+    const region = screen.getByRole("region", { name: title });
+    expect(doc).toHaveAttribute("aria-controls", region.id);
+    expect(region).toHaveAttribute("aria-labelledby", doc.id);
+    expect(region).toHaveAttribute("aria-label", title);
+    const task = await within(region).findByTestId("md-task-checkbox");
+    expect(collectVoiceElements()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          group: "Panel tabs",
+          name: title,
+          state: "current",
+        }),
+        expect.objectContaining({ group: "Panel tabs", name: other }),
+        expect.objectContaining({ name: "Pack maps", within: title }),
+      ]),
+    );
+    fireEvent.click(task);
+    expect(task).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(beta);
+    const betaRegion = screen.getByRole("region", { name: other });
+    expect(beta).toHaveAttribute("aria-controls", betaRegion.id);
+    expect(await within(betaRegion).findByText("Beta")).toBeVisible();
+    expect(region).not.toBeVisible();
+    fireEvent.click(doc);
+    fireEvent.click(group.getByRole("button", { name: `Close ${title}` }));
+    fireEvent.click(await screen.findByTestId("md-unsaved-continue"));
+    expect(task).toHaveAttribute("aria-checked", "true");
+    expect(region).toBeVisible();
+    fireEvent.keyDown(doc, { key: "End" });
+    expect(files).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([files]);
+    expect(region).not.toBeVisible();
+    expect(screen.getByRole("region", { name: "Files" })).toBeVisible();
+    fireEvent.click(group.getByRole("button", { name: "Close Files" }));
+    expect(doc).toHaveFocus();
+    expect(group.getByRole("button", { name: title, current: "page" })).toBe(
+      doc,
+    );
+    expect(region).toBeVisible();
+  });
+
+  it("guards a reordered macOS draft when closing other views and discarding the last file", async () => {
+    const runtime = threadTestRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/recent-open",
+      () => new Response(null, { status: 204 }),
+    );
+    const title = "Checklist.md";
+    const file = await seedRoomUpload(runtime, "panel-checklist", {
+      file: new File(["- [ ] Pack maps"], title, { type: "text/markdown" }),
+      representationFormat: "markdown",
+    });
+    renderMacSidebar(runtime, [
+      { kind: "agentTasks", title: "Tasks" },
+      { kind: "roomInfo", title: "Room info" },
+      { kind: "file", documentId: file.id, title, previewCurrentVersion: true },
+    ]);
+    const strip = await screen.findByRole("group", { name: "Panel tabs" });
+    const group = within(strip);
+    const doc = group.getByRole("button", { name: title, current: "page" });
+    const tasks = group.getByRole("button", { name: "Tasks" });
+    const info = group.getByRole("button", { name: "Room info" });
+    const task = await screen.findByTestId("md-task-checkbox");
+    fireEvent.click(task);
+    act(() => doc.focus());
+    fireEvent.keyDown(doc, { altKey: true, key: "ArrowLeft", shiftKey: true });
+    expect(doc).toHaveFocus();
+    expect([...strip.querySelectorAll("[aria-controls]")]).toEqual([
+      tasks,
+      doc,
+      info,
+    ]);
+    fireEvent.click(info);
+    expect(info).toHaveAttribute("aria-current", "page");
+    expect(task).not.toBeVisible();
+    fireEvent.contextMenu(info);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close other tabs" }));
+    fireEvent.click(await screen.findByTestId("md-unsaved-continue"));
+    expect(tasks).toBeVisible();
+    expect(info).toBeVisible();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([doc]);
+    expect(task).toBeVisible();
+    expect(task).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(doc, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close tab" }));
+    fireEvent.click(await screen.findByTestId("md-unsaved-discard"));
+    await waitFor(() => expect(info).toHaveFocus());
+    expect(doc).not.toBeInTheDocument();
+    expect(strip).toHaveAttribute("role", "group");
+    expect([...strip.querySelectorAll("[aria-controls]")]).toEqual([
+      tasks,
+      info,
+    ]);
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
+    const region = screen.getByRole("region", { name: "Room info" });
+    expect(region).toBeVisible();
+    expect(info).toHaveAttribute("aria-controls", region.id);
+    expect(region).toHaveAttribute("aria-labelledby", info.id);
+  });
+
+  it("keeps the empty macOS launcher free of current views", async () => {
+    renderMacSidebar(threadTestRuntime(), []);
+    expect(await screen.findByTestId("panel-launcher")).toBeVisible();
+    expect(screen.queryByRole("group", { name: "Panel tabs" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Panel tabs" })).toBeNull();
+    expect(screen.queryByRole("button", { current: "page" })).toBeNull();
+  });
+
+  it("switches between Terminals and Collaboration on macOS with no file open", async () => {
+    renderMacSidebar(threadTestRuntime(), [
+      { kind: "terminals", title: "Terminals" },
+      { kind: "collaboration", title: "Collaboration" },
+    ]);
+    const strip = await screen.findByRole("group", { name: "Panel tabs" });
+    const group = within(strip);
+    const terminal = group.getByRole("button", { name: "Terminals" });
+    const collab = group.getByRole("button", { name: "Collaboration" });
+    expect(group.queryByRole("tab")).toBeNull();
+    for (const button of [terminal, collab]) {
+      expect(button.tabIndex).toBe(0);
+      expect(button).not.toHaveAttribute("aria-selected");
+      expect(button).not.toHaveAttribute("aria-pressed");
+    }
+    act(() => terminal.focus());
+    expect(terminal).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([collab]);
+    fireEvent.click(terminal);
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([
+      terminal,
+    ]);
+    const region = screen.getByRole("region", { name: "Terminals" });
+    expect(terminal).toHaveAttribute("aria-controls", region.id);
+    expect(region).toHaveAttribute("aria-labelledby", terminal.id);
+    fireEvent.keyDown(terminal, { key: "ArrowRight" });
+    expect(collab).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([collab]);
+    expect(region).not.toBeVisible();
+    expect(screen.getByRole("region", { name: "Collaboration" })).toBeVisible();
+  });
+
+  it("keeps macOS focus and order when the first Files view opens and the last closes", async () => {
+    renderMacSidebar(threadTestRuntime(), [
+      { kind: "agentTasks", title: "Tasks" },
+      { kind: "roomInfo", title: "Room info" },
+    ]);
+    const strip = await screen.findByRole("group", { name: "Panel tabs" });
+    const group = within(strip);
+    const info = group.getByRole("button", {
+      name: "Room info",
+      current: "page",
+    });
+    const tasks = group.getByRole("button", { name: "Tasks", current: false });
+    const region = screen.getByRole("region", { name: "Room info" });
+    expect(info).toHaveAttribute("aria-controls", region.id);
+    fireEvent.click(screen.getByRole("button", { name: "Add panel view" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Files" }));
+    expect(screen.getByRole("group", { name: "Panel tabs" })).toBe(strip);
+    const files = group.getByRole("button", { name: "Files", current: "page" });
+    await waitFor(() => expect(files).toHaveFocus());
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([files]);
+    fireEvent.keyDown(files, { key: "ArrowLeft" });
+    expect(info).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
+    expect(group.getByRole("button", { name: "Tasks" })).toBe(tasks);
+    expect(screen.getByRole("region", { name: "Room info" })).toHaveAttribute(
+      "aria-labelledby",
+      info.id,
+    );
+    fireEvent.keyDown(info, {
+      altKey: true,
+      key: "ArrowRight",
+      shiftKey: true,
+    });
+    expect(info).toHaveFocus();
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
+    fireEvent.keyDown(info, { key: "Home" });
+    expect(tasks).toHaveFocus();
+    fireEvent.keyDown(tasks, { key: "ArrowRight" });
+    expect(files).toHaveFocus();
+    fireEvent.click(group.getByRole("button", { name: "Close Files" }));
+    await waitFor(() => expect(info).toHaveFocus());
+    expect(screen.getByRole("group", { name: "Panel tabs" })).toBe(strip);
+    expect(group.getAllByRole("button", { current: "page" })).toEqual([info]);
+    expect(screen.getByRole("region", { name: "Room info" })).toBe(region);
+    expect(region).toBeVisible();
+    expect(group.getByRole("button", { name: "Tasks", current: false })).toBe(
+      tasks,
+    );
+    expect(tasks.tabIndex).toBe(0);
+    expect(info).not.toHaveAttribute("aria-selected");
+  });
+
+  it.each(["win32", "linux", undefined])(
+    "retains Files tabs with platform %s",
+    (platform) => {
+      if (platform)
+        defineGlobalProperty(window, "lingerDesktop", { value: { platform } });
+      else expect("lingerDesktop" in window).toBe(false);
+      const tab: PanelTab = {
+        kind: "file",
+        id: "file:library",
+        title: "Files",
+        lastActivatedAt: 0,
+      };
+      renderSidebar({ activeTabId: tab.id, tabs: [tab] });
+      const list = within(screen.getByRole("tablist", { name: "Panel tabs" }));
+      const active = list.getByRole("tab", { name: tab.title, selected: true });
+      expect(active).not.toHaveAttribute("aria-current");
+      expect(screen.getByRole("tabpanel", { name: tab.title })).toBeVisible();
+    },
+  );
 
   it("keeps Thread body free of Room Files", () => {
     renderSidebar({
@@ -2126,6 +2398,33 @@ describe("TaskSidebar", () => {
     expect(document.body.contains(workbench)).toBe(true);
   });
 });
+
+function renderMacSidebar(
+  runtime: ReturnType<typeof threadTestRuntime>,
+  initialTabs: Parameters<typeof openPanelTab>[1][],
+) {
+  defineGlobalProperty(window, "lingerDesktop", {
+    value: { platform: "darwin" },
+  });
+  const scope = {
+    accountId: "account-jenny",
+    roomId: "room-all",
+    tenantId: "tenant-northstar",
+  };
+  for (const tab of initialTabs) openPanelTab(scope, tab);
+  render(
+    wrapSidebar(
+      <RoomTaskSidebarImpl
+        {...scope}
+        onCollapse={vi.fn()}
+        onOpenProfile={vi.fn()}
+        panelVisible
+        roomName="Product"
+      />,
+      runtime,
+    ),
+  );
+}
 
 function renderSidebar({
   activeTabId,

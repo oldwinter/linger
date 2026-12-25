@@ -52,7 +52,10 @@ describe("Agent export & migration entry points", () => {
     ).toBeVisible();
     expect(screen.getByRole("menuitem", { name: "Create Room" })).toBeVisible();
     expect(screen.getByRole("menuitem", { name: "New section" })).toBeVisible();
-    expect(menuItems).toHaveLength(4);
+    expect(
+      screen.getByRole("menuitem", { name: "Start a temporary chat" }),
+    ).toBeVisible();
+    expect(menuItems).toHaveLength(5);
     expect(
       menuItems.some((item) => item.textContent?.includes(".linger-agent.zip")),
     ).toBe(false);

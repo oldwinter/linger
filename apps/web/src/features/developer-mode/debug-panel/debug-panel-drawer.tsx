@@ -91,9 +91,38 @@ interface NetworkEventLike {
 
 const MAX_ROOM_RUNS_LISTED = 25;
 
+const DRAWER_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function getDrawerFocusables(root: HTMLElement): HTMLElement[] {
+  const candidates = root.querySelectorAll<HTMLElement>(
+    DRAWER_FOCUSABLE_SELECTOR,
+  );
+  const result: HTMLElement[] = [];
+  for (const element of candidates) {
+    if (
+      element.tabIndex < 0 ||
+      element.hasAttribute("disabled") ||
+      element.getAttribute("aria-disabled") === "true" ||
+      element.closest('[inert], [hidden], [aria-hidden="true"]')
+    ) {
+      continue;
+    }
+    result.push(element);
+  }
+  return result;
+}
+
 export function DebugPanelDrawer() {
   const t = useT();
   const titleId = useId();
+  const drawerRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const { tenantId = "", roomId: activeRoomId } = useParams();
@@ -121,30 +150,77 @@ export function DebugPanelDrawer() {
 
   const isDrawerVisible = state.enabled && debugPanelOpen;
 
-  // Focus management: focus drawer on open and restore focus to opener on close (P2-4).
+  // Focus management: capture opener before entering drawer, move focus into
+  // drawer, and safely restore focus via queueMicrotask on close/unmount.
   useEffect(() => {
     if (!isDrawerVisible) return;
+    const drawer = drawerRef.current;
+    const active = document.activeElement;
     openerRef.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      !drawer?.contains(active)
+        ? active
         : null;
-    closeButtonRef.current?.focus();
+    if (closeButtonRef.current) {
+      closeButtonRef.current.focus();
+    } else if (drawer) {
+      const first = getDrawerFocusables(drawer)[0];
+      (first ?? drawer).focus();
+    }
     return () => {
       const opener = openerRef.current;
       openerRef.current = null;
-      if (opener && opener.isConnected) {
-        opener.focus();
-      }
+      if (!opener) return;
+      queueMicrotask(() => {
+        if (drawer?.isConnected) return;
+        const currentActive = document.activeElement;
+        if (
+          currentActive !== null &&
+          currentActive !== document.body &&
+          currentActive !== document.documentElement
+        ) {
+          return;
+        }
+        if (opener.isConnected && !opener.closest("[inert]")) {
+          opener.focus();
+        }
+      });
     };
   }, [isDrawerVisible]);
 
-  // Close drawer on Escape while ignoring IME composition (P2-4).
+  // Trap Tab/Shift+Tab inside the modal drawer (including root-container
+  // Shift+Tab wrap) and close on unhandled, non-IME Escape.
   useEffect(() => {
     if (!isDrawerVisible) return;
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape" && !isImeComposition(event)) {
+      if (event.key === "Escape") {
+        if (event.defaultPrevented || isImeComposition(event)) return;
         event.preventDefault();
         closeDebugPanel();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const drawer = drawerRef.current;
+      if (!drawer) return;
+      const focusables = getDrawerFocusables(drawer);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        drawer.focus();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || active === drawer || !drawer.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !drawer.contains(active)) {
+        event.preventDefault();
+        first.focus();
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -755,11 +831,13 @@ export function DebugPanelDrawer() {
       aria-modal="true"
       className="fixed inset-0 z-50 flex justify-end"
       data-testid="developer-debug-panel"
+      ref={drawerRef}
       role="dialog"
+      tabIndex={-1}
     >
       <button
         aria-label={t(m.closeDrawer)}
-        className="fixed inset-0 cursor-default bg-black/35 backdrop-blur-[1px]"
+        className="fixed inset-0 cursor-default bg-(--app-overlay) backdrop-blur-[2px]"
         data-voice-close=""
         onClick={closeDebugPanel}
         tabIndex={-1}

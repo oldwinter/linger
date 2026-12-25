@@ -91,7 +91,7 @@ function formatTabTitleWithStatus(
 }
 
 function usePanelTabLayout(
-  stripRef: RefObject<HTMLDivElement | null>,
+  stripRef: RefObject<HTMLUListElement | null>,
   launcherOpen: boolean,
   multipleDocuments: boolean,
 ) {
@@ -131,6 +131,7 @@ function usePanelTabLayout(
 
 export function PanelTabStrip({
   activeTabId,
+  asButtons = false,
   launcherOpen,
   includeAgentInfo = false,
   isDirectRoom = includeAgentInfo,
@@ -146,6 +147,7 @@ export function PanelTabStrip({
   tabs,
 }: {
   activeTabId: string | null;
+  asButtons?: boolean;
   launcherOpen: boolean;
   includeAgentInfo?: boolean;
   isDirectRoom?: boolean;
@@ -321,13 +323,13 @@ export function PanelTabStrip({
             </div>
           ))}
         </div>
-        {/* eslint-disable-next-line jsx-a11y/interactive-supports-focus -- composite widget: focus is managed on its child items */}
-        <div
+        {/* A list keeps voice commands scoped to these controls in either role. */}
+        <ul
           aria-label={t(m.panelTabs)}
           className={`panel-tab-scroll flex min-w-0 flex-1 flex-wrap items-center ${layout === "icon" ? "gap-0" : "gap-1"}`}
           data-layout={layout}
           ref={scrollRef}
-          role="tablist"
+          role={asButtons ? "group" : "tablist"}
           onDragOver={onDragOver}
           onDrop={onDrop}
         >
@@ -349,6 +351,7 @@ export function PanelTabStrip({
                 }
                 index={index}
                 isGhost={preview?.source === index}
+                asButtons={asButtons}
                 key={tab.id}
                 label={label}
                 offsetX={dragOffsets?.[index]}
@@ -383,7 +386,7 @@ export function PanelTabStrip({
               />
             );
           })}
-        </div>
+        </ul>
         <ActionMenu
           buttonClassName="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           items={createItems}
@@ -449,6 +452,7 @@ function PanelTabStripItem({
   documentMark,
   index,
   isGhost,
+  asButtons,
   label,
   offsetX,
   onActivate,
@@ -474,6 +478,7 @@ function PanelTabStripItem({
   documentMark?: string;
   index: number;
   isGhost: boolean;
+  asButtons: boolean;
   label: string;
   offsetX: number | undefined;
   onActivate: (tabId: string) => void;
@@ -585,10 +590,11 @@ function PanelTabStripItem({
   };
 
   return (
-    <div
+    <li
       className={`group relative flex h-8 ${sizeClass} items-stretch rounded-full transition-colors motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "bg-app-hover outline outline-1 outline-dashed outline-app-focus [&>button]:opacity-25" : ""} ${wrapperPresentationClass}`}
       data-drag-placeholder={isGhost ? "true" : undefined}
       data-tab-presentation={presentation}
+      role="presentation"
       style={
         offsetX !== undefined
           ? { transform: `translateX(${offsetX}px)` }
@@ -597,9 +603,10 @@ function PanelTabStripItem({
     >
       <button
         aria-controls={`panel-view-${tab.id}`}
+        aria-current={asButtons && selected ? "page" : undefined}
         aria-describedby={showingTooltip ? tooltipId : undefined}
         aria-label={label}
-        aria-selected={selected}
+        aria-selected={asButtons ? undefined : selected}
         className={`${buttonPresentationClass} rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus`}
         data-active={selected ? "true" : undefined}
         draggable={canReorder}
@@ -648,8 +655,8 @@ function PanelTabStripItem({
           });
         }}
         onMouseLeave={() => onHideTooltip(tab.id)}
-        role="tab"
-        tabIndex={selected ? 0 : -1}
+        role={asButtons ? undefined : "tab"}
+        tabIndex={asButtons ? undefined : selected ? 0 : -1}
         title={showingTooltip ? undefined : titleText}
         type="button"
       >
@@ -694,7 +701,7 @@ function PanelTabStripItem({
           <Icon icon={Cancel01Icon} size={12} />
         </button>
       ) : null}
-    </div>
+    </li>
   );
 }
 
@@ -795,7 +802,7 @@ function usePanelTabDrag({
   onReorder?: (tabId: string, targetId: string) => void;
   tabs: PanelTab[];
 }) {
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLUListElement>(null);
   const draggedTab = useRef<string | null>(null);
   const [preview, setPreview] = useState<{
     geometry: PanelTabDragGeometry;
@@ -813,7 +820,7 @@ function usePanelTabDrag({
     dropIndex.current = null;
     setPreview(null);
   };
-  const onDragOver = (event: DragEvent<HTMLDivElement>) => {
+  const onDragOver = (event: DragEvent<HTMLUListElement>) => {
     if (!draggedTab.current || !dragGeometry.current) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
@@ -828,7 +835,7 @@ function usePanelTabDrag({
       current && current.target !== target ? { ...current, target } : current,
     );
   };
-  const onDrop = (event: DragEvent<HTMLDivElement>) => {
+  const onDrop = (event: DragEvent<HTMLUListElement>) => {
     if (!draggedTab.current) return;
     event.preventDefault();
     const target = tabs[dropIndex.current ?? -1];

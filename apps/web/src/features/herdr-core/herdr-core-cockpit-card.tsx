@@ -23,6 +23,7 @@ import {
   isHerdrCoreNotInstalledError,
   type HerdrCoreClient,
 } from "./api";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
   isMachineConnected,
@@ -36,6 +37,7 @@ import type {
   HerdrCoreTerminal,
 } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 
 export type HerdrCoreCockpitDensity = "compact" | "verbose";
 
@@ -99,6 +101,7 @@ export function HerdrCoreCockpitCard({
   onSelectTerminal,
 }: HerdrCoreCockpitCardProps) {
   const t = useT();
+  const simple = Boolean(useHerdrInterfaceMode()?.simple);
   const isCompact = density === "compact";
   const startCmdCopy = useHerdrClipboard();
   const copiedCmd = startCmdCopy.state.status === "copied";
@@ -214,7 +217,9 @@ export function HerdrCoreCockpitCard({
     (isHerdrCoreNotInstalledError(statusError) ||
       (isDesktopLocalComputer && directBridge?.detection.installed === false));
   const coreIdentity =
-    resolvedStatus && isAvailable ? formatCoreIdentity(resolvedStatus) : null;
+    !simple && resolvedStatus && isAvailable
+      ? formatCoreIdentity(resolvedStatus)
+      : null;
 
   const subtitleLabel = isAvailable
     ? t(m.cockpitMachinesOnline, {
@@ -224,10 +229,10 @@ export function HerdrCoreCockpitCard({
     : isChecking
       ? t(m.cockpitChecking)
       : isOffline
-        ? t(m.cockpitOffline)
+        ? t(simple ? ux.simpleCockpitOffline : m.cockpitOffline)
         : isNotInstalled
-          ? t(m.cockpitNotInstalled)
-          : t(m.cockpitUnavailable);
+          ? t(simple ? ux.simpleCockpitNotInstalled : m.cockpitNotInstalled)
+          : t(simple ? ux.simpleCockpitUnavailable : m.cockpitUnavailable);
 
   function copyStartCommand() {
     startCmdCopy.copy(START_COMMAND);
@@ -327,10 +332,16 @@ export function HerdrCoreCockpitCard({
             {isOffline
               ? t(m.cockpitOfflineHint)
               : isNotInstalled
-                ? directBridge?.detection.installHint || t(m.notInstalledBody)
-                : t(m.cockpitUnavailableHint)}
+                ? simple
+                  ? t(ux.simpleNotInstalledBody)
+                  : directBridge?.detection.installHint || t(m.notInstalledBody)
+                : t(
+                    simple
+                      ? ux.simpleCockpitUnavailableHint
+                      : m.cockpitUnavailableHint,
+                  )}
           </span>
-          {!isOffline && !isNotInstalled ? (
+          {!simple && !isOffline && !isNotInstalled ? (
             <div className="flex items-center gap-1.5">
               <code className="rounded bg-card px-2 py-0.5 font-mono text-[11px] text-foreground shadow-outline">
                 {START_COMMAND}

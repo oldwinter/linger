@@ -5,11 +5,18 @@ import {
   File01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
+import { memo, useMemo } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import type { OptimisticSentBubble } from "./alma-ux-lingerx/conversation-stability";
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
+import {
+  computeTurnSummaries,
+  TurnChangesSummaryFooter,
+} from "./alma-ux-lingerx/turn-changes-summary";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import type { HerdrCoreConversation } from "./types";
 
@@ -61,15 +68,29 @@ function toolLabel(name?: unknown) {
   }
 }
 
-export function TerminalConversation({
+export interface TerminalConversationProps {
+  readonly conversation: HerdrCoreConversation;
+  readonly optimisticBubbles?: readonly OptimisticSentBubble[];
+  readonly fallbackTimestampMs?: number | null;
+}
+
+function TerminalConversation({
   conversation,
-}: {
-  conversation: HerdrCoreConversation;
-}) {
+  optimisticBubbles,
+  fallbackTimestampMs,
+}: TerminalConversationProps) {
   const t = useT();
-  const entries = Array.isArray(conversation?.entries)
-    ? conversation.entries.filter(isConversationEntry)
-    : [];
+  const entries = useMemo(
+    () =>
+      Array.isArray(conversation?.entries)
+        ? conversation.entries.filter(isConversationEntry)
+        : [],
+    [conversation?.entries],
+  );
+  const turnSummaries = useMemo(
+    () => computeTurnSummaries(entries, fallbackTimestampMs),
+    [entries, fallbackTimestampMs],
+  );
   const assistantLabel = formatAgentName(
     conversation?.agent,
     t(m.conversationAssistant),
@@ -84,6 +105,10 @@ export function TerminalConversation({
           typeof entry.id === "string" && entry.id.length > 0
             ? entry.id
             : `entry-${index}`;
+        const turnSummary = turnSummaries.get(index);
+        const turnFooter = turnSummary ? (
+          <TurnChangesSummaryFooter summary={turnSummary} />
+        ) : null;
         const notice = entry.truncated ? (
           <span className="block text-xs text-muted-foreground">
             {t(m.conversationTruncated)}
@@ -127,6 +152,7 @@ export function TerminalConversation({
                     </pre>
                   </div>
                 </details>
+                {turnFooter}
               </li>
             );
           }
@@ -140,6 +166,7 @@ export function TerminalConversation({
                   name={entry.name}
                   text={entry.text}
                 />
+                {turnFooter}
               </li>
             );
           case "assistant":
@@ -168,6 +195,7 @@ export function TerminalConversation({
                   text={entry.text}
                   truncated={Boolean(entry.truncated)}
                 />
+                {turnFooter}
               </li>
             );
           default: {
@@ -213,14 +241,33 @@ export function TerminalConversation({
                     {safeResult}
                   </pre>
                 ) : null}
+                {turnFooter}
               </li>
             );
           }
         }
       })}
+      {optimisticBubbles?.map((bubble) => (
+        <li
+          className="flex max-w-[92%] flex-col gap-1 self-end rounded-2xl rounded-br-sm border border-border/70 bg-muted/80 px-3.5 py-2.5 opacity-90"
+          data-testid="herdr-optimistic-bubble"
+          key={bubble.id}
+        >
+          <span className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+            <span>{t(m.conversationYou)}</span>
+            <span className="rounded bg-card px-1.5 py-0.5 text-[10px]">
+              {t(ux.optimisticSentBadge)}
+            </span>
+          </span>
+          <p className="whitespace-pre-wrap">{bubble.text}</p>
+        </li>
+      ))}
     </ol>
   );
 }
+
+const MemoizedTerminalConversation = memo(TerminalConversation);
+export { MemoizedTerminalConversation as TerminalConversation };
 
 type MessageSegment =
   | { readonly kind: "text"; readonly text: string; readonly key: number }

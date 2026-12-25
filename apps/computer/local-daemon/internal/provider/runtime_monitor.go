@@ -768,7 +768,9 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 			continue
 		}
 		previous := findRuntimeDiagnostic(current.Diagnostics, diagnostics[index].Type)
-		if previous == nil {
+		// A verified wrapper's ready state, identity and catalog belong to
+		// that file, even when its replacement reports the same CLI version.
+		if previous == nil || (previous.AntigravityFileLogin.Script != nil && runtimeExecutableChanged(*previous)) {
 			delete(failures, diagnostics[index].Type)
 			continue
 		}
@@ -1167,11 +1169,18 @@ func filterDueDiscoveryRuntimes(
 		dueHealthyCount     int
 	)
 	for _, kind := range candidates {
+		diag := findRuntimeDiagnostic(current, kind)
+		// A failed discovery has executable metadata but no verified Script.
+		// Give a replacement wrapper its own budget, even after exhaustion.
+		if kind == "antigravity" && diag != nil && antigravityWrapperChanged(*diag) {
+			backoff.reset(kind)
+			due = append(due, kind)
+			continue
+		}
 		if !urgent[kind] && backoff.shouldSkip(kind, now) {
 			anySkipped = true
 			continue
 		}
-		diag := findRuntimeDiagnostic(current, kind)
 		if readyRefreshInterval > 0 && !urgent[kind] && isHealthyReadyRuntime(diag, transientFailures, backoff) {
 			verifiedAt, hasVerified := lastReadyVerifiedAt[kind]
 			if hasVerified && now.Sub(verifiedAt) < readyRefreshInterval {
@@ -1195,6 +1204,13 @@ func filterDueDiscoveryRuntimes(
 		}
 	}
 	return due, anySkipped
+}
+
+func antigravityWrapperChanged(diagnostic RuntimeDiagnostic) bool {
+	if diagnostic.AntigravityFileLogin.Script != nil {
+		return runtimeExecutableChanged(diagnostic)
+	}
+	return diagnostic.Status == "error" && runtimeExecutableChanged(diagnostic) && isAntigravityCustomWrapperDiagnostic(diagnostic)
 }
 
 func updateBackoffForDiagnostics(
@@ -1223,7 +1239,10 @@ func updateBackoffForDiagnostics(
 			}
 		case diagnostic.Status == "authentication_required":
 			backoff.recordAuthRequired(diagnostic.Type)
-		case diagnostic.Status == "error" && (diagnostic.authProbeTimedOut || diagnostic.authProbeFailed):
+
+		// A broken wrapper can fail on --version, before the auth probe runs.
+		case diagnostic.Status == "error" &&
+			(diagnostic.authProbeTimedOut || diagnostic.authProbeFailed || isAntigravityCustomWrapperDiagnostic(diagnostic)):
 			previous := findRuntimeDiagnostic(current.Diagnostics, diagnostic.Type)
 			retainedReady := false
 			if !envChanged && previous != nil && !runtimeExecutableChanged(*previous) &&

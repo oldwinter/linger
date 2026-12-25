@@ -24,7 +24,7 @@ import {
   translateWorldRadioRecent,
   type WorldRadioBridgeConfig,
 } from "@/features/teamhub/world-radio-client";
-import { getLanguage } from "@/i18n/language";
+import { getLanguage, translate } from "@/i18n/language";
 
 import {
   buildAiTuneChips,
@@ -72,6 +72,7 @@ import type {
   WorldRadioStation,
   WorldRadioTranslationResult,
 } from "./types";
+import { worldRadioMessages } from "./world-radio.messages";
 import {
   createWorldRadioAudioEngine,
   type WorldRadioAudioEngine,
@@ -183,6 +184,7 @@ let pendingTuneStarts = 0;
 let aiTuneGen = 0;
 let pendingAiTuneCount = 0;
 let aiTuneAbort: AbortController | null = null;
+let translationSeq = 0;
 let voiceDropGen = 0;
 let voiceDropAbort: AbortController | null = null;
 let focusYielded = false;
@@ -260,6 +262,7 @@ function invalidatePendingAudioWork(options: {
   tuneGen += 1;
   aiTuneGen += 1;
   voiceDropGen += 1;
+  translationSeq += 1;
   aiTuneAbort?.abort();
   aiTuneAbort = null;
   voiceDropAbort?.abort();
@@ -281,14 +284,15 @@ function ensureBotFmBridgeRegistered(): void {
         pendingTuneStarts > 0 ||
         pendingAiTuneCount > 0 ||
         state.whisperActive;
-      // Invalidate ALL async audio generations (tuning, AI tuning, and DJ
-      // whispers/voice drops) and mark focus yielded so no late bridge, AI
-      // tune, or DJ callback can resume AudioContext or reclaim focus.
+      // Invalidate ALL async audio generations (tuning, AI tuning, DJ
+      // whispers/voice drops, and 15s translations) and mark focus yielded so
+      // no late callback can resume AudioContext, reclaim focus, or strand busy state.
       invalidatePendingAudioWork({ yieldFocus: true });
-      if (state.aiTuneBusy || state.whisperActive) {
+      if (state.aiTuneBusy || state.whisperActive || state.translationBusy) {
         setState({
           ...(state.aiTuneBusy ? { aiTuneBusy: false } : {}),
           ...(state.whisperActive ? { whisperActive: false } : {}),
+          ...(state.translationBusy ? { translationBusy: false } : {}),
         });
       }
       if (!activeOrStarting) {
@@ -802,6 +806,7 @@ export async function tuneWorldRadioStation(
     const bridge = await resolveDaemonBridge();
     if (myGen !== tuneGen || focusYielded) return false;
     if (state.airGapped || isOfflineBrowser()) {
+      translationSeq += 1;
       clearStreamObservers();
       audioEngine?.suspendSync();
       setState({
@@ -809,6 +814,8 @@ export async function tuneWorldRadioStation(
         errorCode: "air_gapped",
         hasActiveSession: true,
         currentStation: station,
+        translationBusy: false,
+        lastTranslation: null,
       });
       persistPreferences();
       await enableBotFm();
@@ -838,6 +845,7 @@ export async function tuneWorldRadioStation(
       tried.add(candidate.id);
       clearStreamObservers();
 
+      translationSeq += 1;
       setState({
         sourceMode: "world-radio",
         currentStation: candidate,
@@ -847,6 +855,7 @@ export async function tuneWorldRadioStation(
         streamBytesDown: 0,
         errorCode: null,
         hasActiveSession: true,
+        translationBusy: false,
         lastTranslation: null,
       });
 
@@ -1022,6 +1031,7 @@ export async function tuneNearestStationToCoords(
 export function pauseWorldRadioSync(): void {
   tuneGen += 1;
   voiceDropGen += 1;
+  translationSeq += 1;
   voiceDropAbort?.abort();
   voiceDropAbort = null;
   clearStreamObservers();
@@ -1031,10 +1041,15 @@ export function pauseWorldRadioSync(): void {
   notifyWorldRadioPlaybackActive(false, {
     hasSession: state.hasActiveSession,
   });
-  if (state.playbackStatus !== "off" || state.whisperActive) {
+  if (
+    state.playbackStatus !== "off" ||
+    state.whisperActive ||
+    state.translationBusy
+  ) {
     setState({
       ...(state.playbackStatus !== "off" ? { playbackStatus: "paused" } : {}),
       ...(state.whisperActive ? { whisperActive: false } : {}),
+      ...(state.translationBusy ? { translationBusy: false } : {}),
     });
   }
   syncMediaSession();
@@ -1047,6 +1062,7 @@ export function pauseWorldRadio(): void {
 
 export function dismissWorldRadioMiniBar(): void {
   tuneGen += 1;
+  translationSeq += 1;
   clearStreamObservers();
   clearTimers();
   audioEngine?.suspendSync();
@@ -1054,6 +1070,7 @@ export function dismissWorldRadioMiniBar(): void {
     ...(state.playbackStatus !== "off" ? { playbackStatus: "paused" } : {}),
     hasActiveSession: false,
     popoverOpen: false,
+    translationBusy: false,
   });
   notifyWorldRadioPlaybackActive(false, { hasSession: false });
   syncMediaSession();
@@ -1406,11 +1423,32 @@ export async function translateWorldRadioRecent15s(
       }
     );
   }
+  const reqSeq = ++translationSeq;
+  const reqTuneGen = tuneGen;
+  const reqStationId = state.currentStation?.id ?? null;
+  const isStale = () =>
+    reqSeq !== translationSeq ||
+    reqTuneGen !== tuneGen ||
+    (state.currentStation?.id ?? null) !== reqStationId;
+
   const lang = (targetLanguage ?? getLanguage()).trim() || "zh-CN";
   setState({ translationBusy: true });
   const nowMs = Date.now();
+  const staleExit = (): WorldRadioTranslationResult => {
+    if (reqSeq === translationSeq && state.translationBusy) {
+      setState({ translationBusy: false });
+    }
+    return {
+      ok: false,
+      unavailableReason: "stale",
+      capturedAtMs: nowMs,
+    };
+  };
   try {
     const bridge = await resolveDaemonBridge();
+    if (isStale()) {
+      return staleExit();
+    }
     if (!bridge) {
       const result: WorldRadioTranslationResult = {
         ok: false,
@@ -1432,6 +1470,9 @@ export async function translateWorldRadioRecent15s(
       target_language: lang,
       ...(captured?.wavBase64 ? { audio_wav_base64: captured.wavBase64 } : {}),
     });
+    if (isStale()) {
+      return staleExit();
+    }
     if (!response || !response.ok) {
       const result: WorldRadioTranslationResult = {
         ok: false,
@@ -1454,6 +1495,9 @@ export async function translateWorldRadioRecent15s(
     setState({ translationBusy: false, lastTranslation: result });
     return result;
   } catch {
+    if (isStale()) {
+      return staleExit();
+    }
     const result: WorldRadioTranslationResult = {
       ok: false,
       unavailableReason: "asr_failed",
@@ -1465,7 +1509,8 @@ export async function translateWorldRadioRecent15s(
 }
 
 export function clearWorldRadioTranslation(): void {
-  setState({ lastTranslation: null });
+  translationSeq += 1;
+  setState({ lastTranslation: null, translationBusy: false });
 }
 
 export function startWorldRadioBreak(options: {
@@ -1547,9 +1592,7 @@ export async function triggerWorldRadioBreakRecall(
   });
   syncDesktopState();
   const locale = getLanguage();
-  const defaultTitle = locale.trim().toLowerCase().startsWith("zh")
-    ? "\u4f60\u7684 Agent \u5df2\u51c6\u5907\u597d"
-    : "Your Agent is ready";
+  const defaultTitle = translate(worldRadioMessages.recallBannerTitle);
   const defaultBody = formatDesktopRecallReason(reason, locale) ?? reason;
   notifyDesktopWorldRadioBreakRecall({
     title: notificationCopy?.title ?? defaultTitle,
@@ -1592,6 +1635,7 @@ export function readWorldRadioBufferFillRatio(): number {
 }
 
 export function resetWorldRadioSession(): void {
+  translationSeq += 1;
   invalidatePendingAudioWork({ yieldFocus: false });
   focusYielded = false;
   pendingTuneStarts = 0;

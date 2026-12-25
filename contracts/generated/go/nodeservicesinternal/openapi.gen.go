@@ -749,6 +749,24 @@ func (e EditNativeDocumentSemanticOperationCommand) Valid() bool {
 	}
 }
 
+// Defines values for EphemeralChatRequestMessagesRole.
+const (
+	EphemeralChatRequestMessagesRoleAssistant EphemeralChatRequestMessagesRole = "assistant"
+	EphemeralChatRequestMessagesRoleUser      EphemeralChatRequestMessagesRole = "user"
+)
+
+// Valid indicates whether the value is a known member of the EphemeralChatRequestMessagesRole enum.
+func (e EphemeralChatRequestMessagesRole) Valid() bool {
+	switch e {
+	case EphemeralChatRequestMessagesRoleAssistant:
+		return true
+	case EphemeralChatRequestMessagesRoleUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExportDocumentRequestFormat.
 const (
 	ExportDocumentRequestFormatBlocks    ExportDocumentRequestFormat = "blocks"
@@ -819,6 +837,7 @@ const (
 	Rm             HerdrCoreToolName = "rm"
 	Run            HerdrCoreToolName = "run"
 	Send           HerdrCoreToolName = "send"
+	SessionRepair  HerdrCoreToolName = "session_repair"
 	Status         HerdrCoreToolName = "status"
 	Templates      HerdrCoreToolName = "templates"
 	Wait           HerdrCoreToolName = "wait"
@@ -873,6 +892,8 @@ func (e HerdrCoreToolName) Valid() bool {
 	case Run:
 		return true
 	case Send:
+		return true
+	case SessionRepair:
 		return true
 	case Status:
 		return true
@@ -1093,6 +1114,10 @@ const (
 	AutoreviewStatus            LocalAiControlRequestAction = "autoreview_status"
 	AutoreviewUpdateConfig      LocalAiControlRequestAction = "autoreview_update_config"
 	AutoreviewUpsertRule        LocalAiControlRequestAction = "autoreview_upsert_rule"
+	CliToolsCancelJob           LocalAiControlRequestAction = "cli_tools_cancel_job"
+	CliToolsGetJob              LocalAiControlRequestAction = "cli_tools_get_job"
+	CliToolsStartJob            LocalAiControlRequestAction = "cli_tools_start_job"
+	CliToolsStatus              LocalAiControlRequestAction = "cli_tools_status"
 	DshExtensionsInstall        LocalAiControlRequestAction = "dsh_extensions_install"
 	DshExtensionsList           LocalAiControlRequestAction = "dsh_extensions_list"
 	DshExtensionsProbe          LocalAiControlRequestAction = "dsh_extensions_probe"
@@ -1137,6 +1162,7 @@ const (
 	LocalVaultUpdateAccess      LocalAiControlRequestAction = "local_vault_update_access"
 	MeshStatus                  LocalAiControlRequestAction = "mesh_status"
 	OrgPolicyStatus             LocalAiControlRequestAction = "org_policy_status"
+	PiCompactionThreshold       LocalAiControlRequestAction = "pi_compaction_threshold"
 	PrivacyCompare              LocalAiControlRequestAction = "privacy_compare"
 	PurgeVault                  LocalAiControlRequestAction = "purge_vault"
 	SetGameMode                 LocalAiControlRequestAction = "set_game_mode"
@@ -1166,6 +1192,14 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case AutoreviewUpdateConfig:
 		return true
 	case AutoreviewUpsertRule:
+		return true
+	case CliToolsCancelJob:
+		return true
+	case CliToolsGetJob:
+		return true
+	case CliToolsStartJob:
+		return true
+	case CliToolsStatus:
 		return true
 	case DshExtensionsInstall:
 		return true
@@ -1254,6 +1288,8 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case MeshStatus:
 		return true
 	case OrgPolicyStatus:
+		return true
+	case PiCompactionThreshold:
 		return true
 	case PrivacyCompare:
 		return true
@@ -2527,16 +2563,16 @@ func (e PersonalKnowledgeSearchEntryKind) Valid() bool {
 
 // Defines values for PersonalKnowledgeSessionFactFactType.
 const (
-	Assistant PersonalKnowledgeSessionFactFactType = "assistant"
-	World     PersonalKnowledgeSessionFactFactType = "world"
+	PersonalKnowledgeSessionFactFactTypeAssistant PersonalKnowledgeSessionFactFactType = "assistant"
+	PersonalKnowledgeSessionFactFactTypeWorld     PersonalKnowledgeSessionFactFactType = "world"
 )
 
 // Valid indicates whether the value is a known member of the PersonalKnowledgeSessionFactFactType enum.
 func (e PersonalKnowledgeSessionFactFactType) Valid() bool {
 	switch e {
-	case Assistant:
+	case PersonalKnowledgeSessionFactFactTypeAssistant:
 		return true
-	case World:
+	case PersonalKnowledgeSessionFactFactTypeWorld:
 		return true
 	default:
 		return false
@@ -2633,6 +2669,45 @@ func (e ProactiveMandateStrength) Valid() bool {
 	case Create:
 		return true
 	case CreateAndDelegate:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomContextCompactResultStatus.
+const (
+	RoomCompactBusy        RoomContextCompactResultStatus = "busy"
+	RoomCompactCompleted   RoomContextCompactResultStatus = "compacted"
+	RoomCompactConfigured  RoomContextCompactResultStatus = "configured"
+	RoomCompactEmpty       RoomContextCompactResultStatus = "nothing_to_compact"
+	RoomCompactInspected   RoomContextCompactResultStatus = "inspected"
+	RoomCompactInterrupted RoomContextCompactResultStatus = "input_arrived"
+	RoomCompactSuspended   RoomContextCompactResultStatus = "suspended"
+	RoomCompactUnavailable RoomContextCompactResultStatus = "unavailable"
+	RoomCompactUnsupported RoomContextCompactResultStatus = "unsupported"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextCompactResultStatus enum.
+func (e RoomContextCompactResultStatus) Valid() bool {
+	switch e {
+	case RoomCompactBusy:
+		return true
+	case RoomCompactCompleted:
+		return true
+	case RoomCompactConfigured:
+		return true
+	case RoomCompactEmpty:
+		return true
+	case RoomCompactInspected:
+		return true
+	case RoomCompactInterrupted:
+		return true
+	case RoomCompactSuspended:
+		return true
+	case RoomCompactUnavailable:
+		return true
+	case RoomCompactUnsupported:
 		return true
 	default:
 		return false
@@ -3188,6 +3263,30 @@ func (e GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage) Valid() bool {
 	case En:
 		return true
 	case ZhCN:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompactAgentContextJSONBodyThresholdPercent.
+const (
+	N0  CompactAgentContextJSONBodyThresholdPercent = 0
+	N60 CompactAgentContextJSONBodyThresholdPercent = 60
+	N75 CompactAgentContextJSONBodyThresholdPercent = 75
+	N85 CompactAgentContextJSONBodyThresholdPercent = 85
+)
+
+// Valid indicates whether the value is a known member of the CompactAgentContextJSONBodyThresholdPercent enum.
+func (e CompactAgentContextJSONBodyThresholdPercent) Valid() bool {
+	switch e {
+	case N0:
+		return true
+	case N60:
+		return true
+	case N75:
+		return true
+	case N85:
 		return true
 	default:
 		return false
@@ -3831,6 +3930,40 @@ type EditNativeDocumentSemanticOperation struct {
 
 // EditNativeDocumentSemanticOperationCommand defines model for EditNativeDocumentSemanticOperation.Command.
 type EditNativeDocumentSemanticOperationCommand string
+
+// EphemeralChatCatalog defines model for EphemeralChatCatalog.
+type EphemeralChatCatalog struct {
+	Items []struct {
+		Id    string `json:"id"`
+		Label string `json:"label"`
+		Local bool   `json:"local"`
+	} `json:"items"`
+}
+
+// EphemeralChatInvocation defines model for EphemeralChatInvocation.
+type EphemeralChatInvocation struct {
+	AgentId      string                `json:"agent_id"`
+	Chat         *EphemeralChatRequest `json:"chat,omitempty"`
+	ComputerId   string                `json:"computer_id"`
+	OwnerActorId string                `json:"owner_actor_id"`
+	TenantId     string                `json:"tenant_id"`
+}
+
+// EphemeralChatRequest defines model for EphemeralChatRequest.
+type EphemeralChatRequest struct {
+	// LocalOnly Must match live catalog provenance. No fallback is permitted.
+	LocalOnly bool `json:"local_only"`
+
+	// Messages Alternating turns starting and ending with the user. No server-side history.
+	Messages []struct {
+		Content string                           `json:"content"`
+		Role    EphemeralChatRequestMessagesRole `json:"role"`
+	} `json:"messages"`
+	Model string `json:"model"`
+}
+
+// EphemeralChatRequestMessagesRole defines model for EphemeralChatRequest.Messages.Role.
+type EphemeralChatRequestMessagesRole string
 
 // Error defines model for Error.
 type Error struct {
@@ -5420,6 +5553,16 @@ type RestoreDocumentChange struct {
 	TargetStateBytesSha256 Sha256             `json:"target_state_bytes_sha256"`
 }
 
+// RoomContextCompactResult defines model for RoomContextCompactResult.
+type RoomContextCompactResult struct {
+	CompactionThresholdTokens *int64                         `json:"compaction_threshold_tokens,omitempty"`
+	Status                    RoomContextCompactResultStatus `json:"status"`
+	ThresholdPercent          *int                           `json:"threshold_percent,omitempty"`
+}
+
+// RoomContextCompactResultStatus defines model for RoomContextCompactResult.Status.
+type RoomContextCompactResultStatus string
+
 // RuntimeSetupAction Action requested for a managed runtime setup flow on an owned Local Computer. install downloads and installs the pinned CLI when missing or incompatible, update installs the latest pinned CLI even when an older compatible version is already ready, login starts its browser or device OAuth flow and returns the authorization URL, submit_code delivers a manual authorization code to an awaiting sign-in process, and cancel stops an active install, update, or login job.
 type RuntimeSetupAction string
 
@@ -6263,6 +6406,17 @@ type NormalizeDocumentParams struct {
 	XSourceRepresentationFormat *string `json:"X-Source-Representation-Format,omitempty"`
 }
 
+// CompactAgentContextJSONBody defines parameters for CompactAgentContext.
+type CompactAgentContextJSONBody struct {
+	ContextWindow    *int                                         `json:"context_window,omitempty"`
+	RoomId           string                                       `json:"room_id"`
+	RuntimeType      string                                       `json:"runtime_type"`
+	ThresholdPercent *CompactAgentContextJSONBodyThresholdPercent `json:"threshold_percent,omitempty"`
+}
+
+// CompactAgentContextJSONBodyThresholdPercent defines parameters for CompactAgentContext.
+type CompactAgentContextJSONBodyThresholdPercent int
+
 // ExportDocumentJSONRequestBody defines body for ExportDocument for application/json ContentType.
 type ExportDocumentJSONRequestBody = ExportDocumentRequest
 
@@ -6274,6 +6428,9 @@ type ApplyDocumentChangeJSONRequestBody = ApplyDocumentChangeRequest
 
 // DisconnectDocumentConnectionsJSONRequestBody defines body for DisconnectDocumentConnections for application/json ContentType.
 type DisconnectDocumentConnectionsJSONRequestBody = DisconnectDocumentConnectionsRequest
+
+// InvokeEphemeralChatJSONRequestBody defines body for InvokeEphemeralChat for application/json ContentType.
+type InvokeEphemeralChatJSONRequestBody = EphemeralChatInvocation
 
 // RetryMemoryFailuresJSONRequestBody defines body for RetryMemoryFailures for application/json ContentType.
 type RetryMemoryFailuresJSONRequestBody = MemoryFailureRetryRequest
@@ -6331,6 +6488,9 @@ type ReadAgentDebugContextHistoryJSONRequestBody = AgentDebugHistoryRequest
 
 // CancelAgentRunJSONRequestBody defines body for CancelAgentRun for application/json ContentType.
 type CancelAgentRunJSONRequestBody = CancelAgentRunRequest
+
+// CompactAgentContextJSONRequestBody defines body for CompactAgentContext for application/json ContentType.
+type CompactAgentContextJSONRequestBody CompactAgentContextJSONBody
 
 // StartNodeIMChannelPairingJSONRequestBody defines body for StartNodeIMChannelPairing for application/json ContentType.
 type StartNodeIMChannelPairingJSONRequestBody = InternalIMChannelPairingStartRequest
@@ -7514,6 +7674,11 @@ type ClientInterface interface {
 
 	DisconnectDocumentConnections(ctx context.Context, documentId DocumentId, body DisconnectDocumentConnectionsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// InvokeEphemeralChatWithBody request with any body
+	InvokeEphemeralChatWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	InvokeEphemeralChat(ctx context.Context, body InvokeEphemeralChatJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetMemoryFailureSummary request
 	GetMemoryFailureSummary(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -7632,6 +7797,11 @@ type ClientInterface interface {
 	CancelAgentRunWithBody(ctx context.Context, runId RunId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	CancelAgentRun(ctx context.Context, runId RunId, body CancelAgentRunJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CompactAgentContextWithBody request with any body
+	CompactAgentContextWithBody(ctx context.Context, agentId ManagedAgentId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	CompactAgentContext(ctx context.Context, agentId ManagedAgentId, body CompactAgentContextJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// TidyAgentMemoryInternal request
 	TidyAgentMemoryInternal(ctx context.Context, agentId ManagedAgentId, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -7928,6 +8098,30 @@ func (c *Client) DisconnectDocumentConnectionsWithBody(ctx context.Context, docu
 
 func (c *Client) DisconnectDocumentConnections(ctx context.Context, documentId DocumentId, body DisconnectDocumentConnectionsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewDisconnectDocumentConnectionsRequest(c.Server, documentId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) InvokeEphemeralChatWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInvokeEphemeralChatRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) InvokeEphemeralChat(ctx context.Context, body InvokeEphemeralChatJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInvokeEphemeralChatRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -8480,6 +8674,30 @@ func (c *Client) CancelAgentRunWithBody(ctx context.Context, runId RunId, conten
 
 func (c *Client) CancelAgentRun(ctx context.Context, runId RunId, body CancelAgentRunJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewCancelAgentRunRequest(c.Server, runId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) CompactAgentContextWithBody(ctx context.Context, agentId ManagedAgentId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCompactAgentContextRequestWithBody(c.Server, agentId, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) CompactAgentContext(ctx context.Context, agentId ManagedAgentId, body CompactAgentContextJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCompactAgentContextRequest(c.Server, agentId, body)
 	if err != nil {
 		return nil, err
 	}
@@ -9572,6 +9790,46 @@ func NewDisconnectDocumentConnectionsRequestWithBody(server string, documentId D
 	}
 
 	operationPath := fmt.Sprintf("/internal/v1/documents/%s/disconnect", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewInvokeEphemeralChatRequest calls the generic InvokeEphemeralChat builder with application/json body
+func NewInvokeEphemeralChatRequest(server string, body InvokeEphemeralChatJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewInvokeEphemeralChatRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewInvokeEphemeralChatRequestWithBody generates requests for InvokeEphemeralChat with any type of body
+func NewInvokeEphemeralChatRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/ephemeral-chat")
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -10810,6 +11068,53 @@ func NewCancelAgentRunRequestWithBody(server string, runId RunId, contentType st
 	}
 
 	operationPath := fmt.Sprintf("/v1/agent-runs/%s/cancel", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewCompactAgentContextRequest calls the generic CompactAgentContext builder with application/json body
+func NewCompactAgentContextRequest(server string, agentId ManagedAgentId, body CompactAgentContextJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewCompactAgentContextRequestWithBody(server, agentId, "application/json", bodyReader)
+}
+
+// NewCompactAgentContextRequestWithBody generates requests for CompactAgentContext with any type of body
+func NewCompactAgentContextRequestWithBody(server string, agentId ManagedAgentId, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "agentId", agentId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/agents/%s/context-compact", pathParam0)
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -13221,6 +13526,11 @@ type ClientWithResponsesInterface interface {
 
 	DisconnectDocumentConnectionsWithResponse(ctx context.Context, documentId DocumentId, body DisconnectDocumentConnectionsJSONRequestBody, reqEditors ...RequestEditorFn) (*DisconnectDocumentConnectionsResponse, error)
 
+	// InvokeEphemeralChatWithBodyWithResponse request with any body
+	InvokeEphemeralChatWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InvokeEphemeralChatResponse, error)
+
+	InvokeEphemeralChatWithResponse(ctx context.Context, body InvokeEphemeralChatJSONRequestBody, reqEditors ...RequestEditorFn) (*InvokeEphemeralChatResponse, error)
+
 	// GetMemoryFailureSummaryWithResponse request
 	GetMemoryFailureSummaryWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetMemoryFailureSummaryResponse, error)
 
@@ -13339,6 +13649,11 @@ type ClientWithResponsesInterface interface {
 	CancelAgentRunWithBodyWithResponse(ctx context.Context, runId RunId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CancelAgentRunResponse, error)
 
 	CancelAgentRunWithResponse(ctx context.Context, runId RunId, body CancelAgentRunJSONRequestBody, reqEditors ...RequestEditorFn) (*CancelAgentRunResponse, error)
+
+	// CompactAgentContextWithBodyWithResponse request with any body
+	CompactAgentContextWithBodyWithResponse(ctx context.Context, agentId ManagedAgentId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CompactAgentContextResponse, error)
+
+	CompactAgentContextWithResponse(ctx context.Context, agentId ManagedAgentId, body CompactAgentContextJSONRequestBody, reqEditors ...RequestEditorFn) (*CompactAgentContextResponse, error)
 
 	// TidyAgentMemoryInternalWithResponse request
 	TidyAgentMemoryInternalWithResponse(ctx context.Context, agentId ManagedAgentId, reqEditors ...RequestEditorFn) (*TidyAgentMemoryInternalResponse, error)
@@ -13686,6 +14001,40 @@ func (r DisconnectDocumentConnectionsResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r DisconnectDocumentConnectionsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type InvokeEphemeralChatResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *EphemeralChatCatalog
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *Forbidden
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r InvokeEphemeralChatResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r InvokeEphemeralChatResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r InvokeEphemeralChatResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -14582,6 +14931,39 @@ func (r CancelAgentRunResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r CancelAgentRunResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type CompactAgentContextResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *RoomContextCompactResult
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r CompactAgentContextResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r CompactAgentContextResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r CompactAgentContextResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -16269,6 +16651,23 @@ func (c *ClientWithResponses) DisconnectDocumentConnectionsWithResponse(ctx cont
 	return ParseDisconnectDocumentConnectionsResponse(rsp)
 }
 
+// InvokeEphemeralChatWithBodyWithResponse request with arbitrary body returning *InvokeEphemeralChatResponse
+func (c *ClientWithResponses) InvokeEphemeralChatWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InvokeEphemeralChatResponse, error) {
+	rsp, err := c.InvokeEphemeralChatWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInvokeEphemeralChatResponse(rsp)
+}
+
+func (c *ClientWithResponses) InvokeEphemeralChatWithResponse(ctx context.Context, body InvokeEphemeralChatJSONRequestBody, reqEditors ...RequestEditorFn) (*InvokeEphemeralChatResponse, error) {
+	rsp, err := c.InvokeEphemeralChat(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInvokeEphemeralChatResponse(rsp)
+}
+
 // GetMemoryFailureSummaryWithResponse request returning *GetMemoryFailureSummaryResponse
 func (c *ClientWithResponses) GetMemoryFailureSummaryWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetMemoryFailureSummaryResponse, error) {
 	rsp, err := c.GetMemoryFailureSummary(ctx, reqEditors...)
@@ -16662,6 +17061,23 @@ func (c *ClientWithResponses) CancelAgentRunWithResponse(ctx context.Context, ru
 		return nil, err
 	}
 	return ParseCancelAgentRunResponse(rsp)
+}
+
+// CompactAgentContextWithBodyWithResponse request with arbitrary body returning *CompactAgentContextResponse
+func (c *ClientWithResponses) CompactAgentContextWithBodyWithResponse(ctx context.Context, agentId ManagedAgentId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CompactAgentContextResponse, error) {
+	rsp, err := c.CompactAgentContextWithBody(ctx, agentId, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCompactAgentContextResponse(rsp)
+}
+
+func (c *ClientWithResponses) CompactAgentContextWithResponse(ctx context.Context, agentId ManagedAgentId, body CompactAgentContextJSONRequestBody, reqEditors ...RequestEditorFn) (*CompactAgentContextResponse, error) {
+	rsp, err := c.CompactAgentContext(ctx, agentId, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCompactAgentContextResponse(rsp)
 }
 
 // TidyAgentMemoryInternalWithResponse request returning *TidyAgentMemoryInternalResponse
@@ -17457,6 +17873,63 @@ func ParseDisconnectDocumentConnectionsResponse(rsp *http.Response) (*Disconnect
 			return nil, err
 		}
 		response.JSONDefault = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseInvokeEphemeralChatResponse parses an HTTP response from a InvokeEphemeralChatWithResponse call
+func ParseInvokeEphemeralChatResponse(rsp *http.Response) (*InvokeEphemeralChatResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &InvokeEphemeralChatResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest EphemeralChatCatalog
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	case rsp.StatusCode == 200:
+		// Content-type (application/x-ndjson) unsupported
 
 	}
 
@@ -18727,6 +19200,53 @@ func ParseCancelAgentRunResponse(rsp *http.Response) (*CancelAgentRunResponse, e
 			return nil, err
 		}
 		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseCompactAgentContextResponse parses an HTTP response from a CompactAgentContextWithResponse call
+func ParseCompactAgentContextResponse(rsp *http.Response) (*CompactAgentContextResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &CompactAgentContextResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest RoomContextCompactResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
 		var dest ServiceUnavailable

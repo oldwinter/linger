@@ -35,6 +35,7 @@ import {
   FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
+  isCliToolsControlAction,
   isDshExtensionsControlAction,
   FIRST_MODEL_SOURCE_COMPUTER_VERSION,
   FIRST_RUNTIME_SETUP_COMPUTER_VERSION,
@@ -676,6 +677,16 @@ export class RunnerLocalCapabilities {
       connection.tenantOwners.get(command.tenantId) !== command.ownerActorId
     ) {
       throw new LocalComputerNotFoundError();
+    }
+    if (
+      isCliToolsControlAction(command.action) &&
+      !connection.cliToolsSupported
+    ) {
+      throw new LocalAiControlError(
+        "CLI_TOOLS_UNSUPPORTED_DAEMON",
+        "Update this Local Computer to manage CLI tools.",
+        false,
+      );
     }
     if (
       !isComputerVersionAtLeast(

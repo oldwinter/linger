@@ -312,6 +312,39 @@ describe("Voice Mode screen actions", () => {
     expect(after.name).toBe("Hide sidebar");
   });
 
+  it("detects a current-page switch without counting focus or a repeat click as a change", () => {
+    document.body.innerHTML = `
+      <div role="group" aria-label="Views">
+        <button aria-current="page">First</button>
+        <button>Second</button>
+        <button>Blocked</button>
+      </div>`;
+    const buttons = document.querySelectorAll("button");
+    for (const button of buttons) {
+      button.getBoundingClientRect = () => new DOMRect(0, 0, 80, 24);
+      button.onclick = () => {
+        if (button === buttons[2]) {
+          button.setAttribute("aria-current", "false");
+          return;
+        }
+        for (const other of buttons) other.removeAttribute("aria-current");
+        button.setAttribute("aria-current", "page");
+      };
+    }
+    const [first, second, blocked] = collectVoiceElements();
+    const changed = (id: string) => {
+      const before = voiceInPlaceState(id);
+      voiceClick(id);
+      const after = voiceInPlaceState(id);
+      expect(after.name).toBe(before.name);
+      return before.key !== after.key;
+    };
+    expect(changed(second!.id)).toBe(true);
+    expect(changed(second!.id)).toBe(false);
+    expect(changed(blocked!.id)).toBe(false);
+    expect(changed(first!.id)).toBe(true);
+  });
+
   it("scrolls sideways, and moves a horizontal slider with arrow keys", () => {
     const strip = pane("main", { scrollWidth: 1200 });
     expect(voiceScroll("right")).toBe(true);

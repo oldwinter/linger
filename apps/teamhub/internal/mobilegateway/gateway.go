@@ -74,7 +74,7 @@ type Relay struct {
 	// StaticPublicKey is the optional unpadded base64url 32-byte Ed25519
 	// static identity public key of this Relay node, verified on host
 	// control-link challenges before sending the host proof.
-	StaticPublicKey string `json:"-"`
+	StaticPublicKey string `json:"static_public_key,omitempty"`
 	// AuthToken is an optional bearer token sent on host /v1/host control
 	// upgrades so Companion Cloud binds the registered host_id to the
 	// authenticated account for owner-scoped revocation. Never serialized to phones.

@@ -690,6 +690,7 @@ const desktopCompanionEndpointField = z
   .refine(isValidCompanionEndpointUrl)
   .optional();
 const desktopCompanionAutoSyncField = z.boolean().optional();
+const desktopHideDockOnCloseField = z.boolean().default(false);
 
 const desktopConfigSharedStrictFields = {
   serverUrl: z.string().url().optional(),
@@ -764,6 +765,7 @@ export const strictDesktopConfig = z.object({
   companionAutoSync: desktopCompanionAutoSyncField,
   developerMode: developerModeConfigSchema.optional(),
   assistantWorkspaces: assistantWorkspacesConfig.optional(),
+  hideDockOnClose: desktopHideDockOnCloseField,
   powerAwake: powerAwakeConfigStrictField,
 });
 
@@ -864,6 +866,9 @@ export const desktopConfig = z.object({
   developerMode: developerModeConfigSchema.optional().catch(undefined),
   // LingerX Assistant visible working folder root and per-assistant overrides.
   assistantWorkspaces: assistantWorkspacesConfig.optional().catch(undefined),
+  // macOS-only preference: hide the Dock icon after closing the main window so
+  // LingerX stays in the menu bar only (never hides when the tray is unavailable).
+  hideDockOnClose: desktopHideDockOnCloseField.catch(false),
   // Smart Power Awake Guard preferences (on-demand sleep prevention while
   // assistants or local models are active, with low-battery auto-pause).
   powerAwake: powerAwakeConfigTolerantField,

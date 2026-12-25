@@ -194,8 +194,22 @@ function checkpointKindMessage(
 }
 
 export function GoalsPage() {
-  const { t } = useTranslation();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <GoalsPageContent key={tenantId} tenantId={tenantId} />;
+}
+
+function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
+  const { t } = useTranslation();
+  const activeScopeRef = useRef(tenantId);
+  const scopeSeqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = tenantId;
+    scopeSeqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      scopeSeqRef.current += 1;
+    };
+  }, [tenantId]);
   const [searchParams, setSearchParams] = useSearchParams();
   const [statusFilter, setStatusFilter] = useState<GoalStatusFilter>("active");
   const [createOpen, setCreateOpen] = useState(false);
@@ -309,17 +323,24 @@ export function GoalsPage() {
 
   async function handleConfirmDeleteGoal() {
     if (!deletingGoal) return;
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
+    const targetGoalId = deletingGoal.id;
     setDeleteError(null);
     try {
-      await deleteGoal.mutateAsync(deletingGoal.id);
+      await deleteGoal.mutateAsync(targetGoalId);
+      if (isScopeStale()) return;
       setDeletingGoal(null);
     } catch {
+      if (isScopeStale()) return;
       setDeleteError(t(m.goalDeleteFailed));
     }
   }
 
   return (
-    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
+    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-canvas">
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-6 sm:px-8 sm:py-8">
         <PersonalPulseNav active="goals" tenantId={tenantId} />
 
@@ -537,12 +558,17 @@ export function GoalsPage() {
               isSaving={updateGoal.isPending}
               isSpawning={spawnWorkItem.isPending}
               isSteering={sendToAnotherMe.isPending}
-              key={selectedGoal.id}
+              key={`${tenantId}\0${selectedGoal.id}`}
               onRequestDelete={() => {
                 setDeleteError(null);
                 setDeletingGoal(selectedGoal);
               }}
               onSpawnWorkItem={async (title, description, checkpointId) => {
+                const reqScope = tenantId;
+                const scopeSeq = scopeSeqRef.current;
+                const isScopeStale = () =>
+                  activeScopeRef.current !== reqScope ||
+                  scopeSeqRef.current !== scopeSeq;
                 setBanner(null);
                 try {
                   const res = await spawnWorkItem.mutateAsync({
@@ -552,16 +578,24 @@ export function GoalsPage() {
                     goalTitle: selectedGoal.title,
                     title,
                   });
+                  if (isScopeStale()) return;
                   setBanner({
                     linkLabel: t(m.checkpointOpenWorkItem),
-                    linkTo: `/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(res.workItem.id)}`,
+                    linkTo: `/t/${encodeURIComponent(reqScope)}/dashboard/${encodeURIComponent(res.workItem.id)}`,
                     text: t(m.goalSpawnSuccess),
                   });
                 } catch (err) {
+                  if (isScopeStale()) return;
                   handleGoalMutationError(err);
                 }
               }}
               onSteer={async (directive) => {
+                const reqScope = tenantId;
+                const scopeSeq = scopeSeqRef.current;
+                const isScopeStale = () =>
+                  activeScopeRef.current !== reqScope ||
+                  scopeSeqRef.current !== scopeSeq;
+                const targetGoalId = selectedGoal.id;
                 setBanner(null);
                 const prompt = [
                   t(m.goalSteerPromptHeader, {
@@ -601,27 +635,35 @@ export function GoalsPage() {
                 try {
                   ({ roomId } = await sendToAnotherMe.mutateAsync(prompt));
                 } catch {
+                  if (isScopeStale()) return false;
                   const message = t(m.anotherMeUnavailable);
                   setBanner({ isError: true, text: message });
                   showToast({ message, tone: "danger" });
                   return false;
                 }
+                if (isScopeStale()) return false;
                 try {
                   await updateGoal.mutateAsync({
                     body: { record_checkin: true },
-                    goalId: selectedGoal.id,
+                    goalId: targetGoalId,
                   });
                 } catch {
                   // Steering directive was already delivered to Another Me.
                 }
+                if (isScopeStale()) return false;
                 setBanner({
                   linkLabel: t(m.openAnotherMeChat),
-                  linkTo: `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
+                  linkTo: `/t/${encodeURIComponent(reqScope)}/rooms/${encodeURIComponent(roomId)}/chat`,
                   text: t(m.goalSteerSent),
                 });
                 return true;
               }}
               onUpdate={async (body) => {
+                const reqScope = tenantId;
+                const scopeSeq = scopeSeqRef.current;
+                const isScopeStale = () =>
+                  activeScopeRef.current !== reqScope ||
+                  scopeSeqRef.current !== scopeSeq;
                 setBanner(null);
                 const previousStatus = selectedGoal.status;
                 try {
@@ -629,6 +671,7 @@ export function GoalsPage() {
                     body,
                     goalId: selectedGoal.id,
                   });
+                  if (isScopeStale()) return false;
                   if (
                     previousStatus === "active" &&
                     updated.status === "achieved" &&
@@ -650,6 +693,7 @@ export function GoalsPage() {
                   }
                   return true;
                 } catch (err) {
+                  if (isScopeStale()) return false;
                   handleGoalMutationError(err);
                   return false;
                 }
@@ -765,26 +809,35 @@ export function GoalsPage() {
           initialRecommendation={initialRecommendation}
           initialTemplateIdx={initialTemplateIdx}
           isSubmitting={createGoal.isPending || promoteIdea.isPending}
+          key={`${tenantId}\0${initialRecommendation?.source_key ?? ""}\0${initialTemplateIdx ?? ""}`}
           onClose={() => {
             setCreateOpen(false);
             setInitialRecommendation(null);
           }}
           onSubmit={async (body) => {
+            const reqScope = tenantId;
+            const scopeSeq = scopeSeqRef.current;
+            const sourceIdeaId = initialRecommendation?.source_idea_id;
+            const isScopeStale = () =>
+              activeScopeRef.current !== reqScope ||
+              scopeSeqRef.current !== scopeSeq;
             setBanner(null);
             try {
-              const created = initialRecommendation?.source_idea_id
+              const created = sourceIdeaId
                 ? (
                     await promoteIdea.mutateAsync({
                       body,
-                      ideaId: initialRecommendation.source_idea_id,
+                      ideaId: sourceIdeaId,
                     })
                   ).goal
                 : await createGoal.mutateAsync(body);
+              if (isScopeStale()) return;
               setCreateOpen(false);
               setInitialRecommendation(null);
               setStatusFilter("active");
               selectGoal(created.id);
             } catch (err) {
+              if (isScopeStale()) return;
               handleGoalMutationError(err);
             }
           }}
@@ -844,6 +897,17 @@ function GoalInspectorPanel({
   readonly tenantId: string;
 }) {
   const { t } = useTranslation();
+  const goalScopeKey = `${tenantId}\0${goal.id}`;
+  const activeGoalScopeRef = useRef(goalScopeKey);
+  const goalSeqRef = useRef(0);
+  useEffect(() => {
+    activeGoalScopeRef.current = goalScopeKey;
+    goalSeqRef.current += 1;
+    return () => {
+      activeGoalScopeRef.current = "";
+      goalSeqRef.current += 1;
+    };
+  }, [goalScopeKey]);
   const [verifyingCpId, setVerifyingCpId] = useState<string | null>(null);
   const [evidenceInput, setEvidenceInput] = useState("");
   const [newCheckpointTitle, setNewCheckpointTitle] = useState("");
@@ -909,6 +973,8 @@ function GoalInspectorPanel({
     event.preventDefault();
     const cleanedTitle = editTitle.trim();
     if (!cleanedTitle || goal.contract_locked || isMutating) return;
+    const reqScope = goalScopeKey;
+    const reqSeq = ++goalSeqRef.current;
     const saved = await onUpdate({
       boundaries: {
         budget_cap: editBudgetCap.trim() || undefined,
@@ -922,7 +988,11 @@ function GoalInspectorPanel({
       target_date: editTargetDate.trim(),
       title: cleanedTitle,
     });
-    if (saved) {
+    if (
+      saved &&
+      activeGoalScopeRef.current === reqScope &&
+      goalSeqRef.current === reqSeq
+    ) {
       setEditingBrief(false);
     }
   }
@@ -952,6 +1022,8 @@ function GoalInspectorPanel({
     event.preventDefault();
     const cleaned = newCheckpointTitle.trim();
     if (!cleaned || goal.contract_locked || isMutating) return;
+    const reqScope = goalScopeKey;
+    const reqSeq = ++goalSeqRef.current;
     const saved = await onUpdate({
       checkpoints: [
         ...checkpoints.map((cp) => ({
@@ -966,7 +1038,11 @@ function GoalInspectorPanel({
       ],
       expected_contract_revision: goal.contract_revision,
     });
-    if (saved) {
+    if (
+      saved &&
+      activeGoalScopeRef.current === reqScope &&
+      goalSeqRef.current === reqSeq
+    ) {
       setNewCheckpointTitle("");
     }
   }
@@ -989,6 +1065,8 @@ function GoalInspectorPanel({
   }
 
   async function handleConfirmVerify(checkpointId: string) {
+    const reqScope = goalScopeKey;
+    const reqSeq = ++goalSeqRef.current;
     const saved = await onUpdate({
       checkpoint_verification: {
         checkpoint_id: checkpointId,
@@ -996,7 +1074,11 @@ function GoalInspectorPanel({
         verified: true,
       },
     });
-    if (saved) {
+    if (
+      saved &&
+      activeGoalScopeRef.current === reqScope &&
+      goalSeqRef.current === reqSeq
+    ) {
       setVerifyingCpId(null);
       setEvidenceInput("");
     }
@@ -1006,8 +1088,14 @@ function GoalInspectorPanel({
     event.preventDefault();
     const text = steerInput.trim();
     if (!text || isSteering || isDeleting) return;
+    const reqScope = goalScopeKey;
+    const reqSeq = ++goalSeqRef.current;
     const sent = await onSteer(text);
-    if (sent) {
+    if (
+      sent &&
+      activeGoalScopeRef.current === reqScope &&
+      goalSeqRef.current === reqSeq
+    ) {
       setSteerInput("");
     }
   }
@@ -1781,6 +1869,7 @@ function GoalInspectorPanel({
                       <button
                         aria-label={t(m.goalUnlinkWorkItem)}
                         className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                        data-voice-risk="never"
                         disabled={isMutating}
                         onClick={() =>
                           void onUpdate({ unlink_work_item_id: wi.id })
@@ -1814,6 +1903,7 @@ function GoalInspectorPanel({
                     <button
                       aria-label={t(m.goalUnlinkWorkItem)}
                       className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      data-voice-risk="never"
                       disabled={isMutating}
                       onClick={() =>
                         void onUpdate({ unlink_work_item_id: wiId })
@@ -1835,6 +1925,7 @@ function GoalInspectorPanel({
 
           <Button
             className="rounded-lg"
+            data-voice-risk="never"
             disabled={isDeleting}
             loading={isSpawning}
             onClick={() =>

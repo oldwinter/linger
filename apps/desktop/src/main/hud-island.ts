@@ -15,6 +15,7 @@ import { z } from "zod";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { attachAirgapSessionGuard } from "./airgap-guard.js";
+import { markTransientOverlayWindow } from "./dock-visibility-lingerx.js";
 import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import { supportsFramelessVoiceIsland } from "../shared/api.js";
 import {
@@ -902,6 +903,7 @@ export class HudIslandModule implements Module {
         nodeIntegration: false,
       },
     });
+    markTransientOverlayWindow(win);
 
     const contents = win.webContents;
     contents.on("will-navigate", (event) => event.preventDefault());

@@ -34,19 +34,20 @@ const (
 
 // Event is one structured herdr-core terminal transition emitted by Watch.
 type Event struct {
-	Kind     string
-	Address  string
-	Name     string
-	Template string
-	Parent   string
-	Agent    string
-	Cwd      string
-	Title    string
-	Status   *Status
-	Turn     uint64
-	StatusMS *uint64
-	Labels   map[string]string
-	Tail     string
+	Kind              string
+	Address           string
+	Name              string
+	Template          string
+	Parent            string
+	Agent             string
+	Cwd               string
+	Title             string
+	Status            *Status
+	Turn              uint64
+	StatusMS          *uint64
+	Labels            map[string]string
+	Tail              string
+	SuppressPhonePush bool
 }
 
 // WatchOptions tunes event filtering, coalescing, tail reads, and reconnect
@@ -64,6 +65,17 @@ type WatchOptions struct {
 	// lifecycle and metadata updates (created, finished, removed, labels, title,
 	// keep, and non-proactive status updates) without reading scrollback tails.
 	EmitTerminalChanges bool
+	// ResolveClient optionally resolves the latest herdr-core client before each
+	// subscribe/reconnect attempt so rediscovered sockets replace stale clients.
+	ResolveClient func() *Client
+	// OnSubscribeError is optionally invoked when subscribing or reading from
+	// client fails, allowing callers to evict a stale cached socket by identity
+	// so the next ResolveClient call can trigger rediscovery.
+	OnSubscribeError func(failed *Client, err error)
+	// OnSnapshot is invoked after an initial subscribe snapshot or missed resync.
+	OnSnapshot func(terminals []Terminal)
+	// OnRemoved is invoked when a terminal is removed from the watched set.
+	OnRemoved func(address string)
 }
 
 const (
@@ -220,9 +232,31 @@ func WatchWithOptions(ctx context.Context, client *Client, options WatchOptions,
 	}
 	delay := opts.RetryInitial
 	for {
+		if opts.ResolveClient != nil {
+			if fresh := opts.ResolveClient(); fresh != nil {
+				w.client = fresh
+			} else {
+				w.client = nil
+			}
+		}
+		if w.client == nil {
+			w.reset()
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			delay = min(delay*2, opts.RetryMax)
+			continue
+		}
 		connected, err := w.subscribeOnce(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if err != nil && opts.OnSubscribeError != nil {
+			opts.OnSubscribeError(w.client, err)
 		}
 		if connected {
 			delay = opts.RetryInitial
@@ -379,6 +413,9 @@ func (w *watcher) initSnapshot(seq uint64, terminals []Terminal) {
 		w.emitted[terminal.Address] = seedWatermark(terminal)
 	}
 	w.lastSeq = seq
+	if w.opts.OnSnapshot != nil {
+		w.opts.OnSnapshot(terminals)
+	}
 }
 
 func (w *watcher) handleMissed(ctx context.Context, missed *MissedNotification) error {
@@ -427,6 +464,9 @@ func (w *watcher) handleMissed(ctx context.Context, missed *MissedNotification) 
 		if _, ok := freshMap[address]; !ok {
 			delete(w.emitted, address)
 		}
+	}
+	if w.opts.OnSnapshot != nil {
+		w.opts.OnSnapshot(freshList)
 	}
 	return nil
 }
@@ -548,6 +588,9 @@ func (w *watcher) applyEvent(ev EventNotification) (string, bool, *Event) {
 			delete(w.current, address)
 			delete(w.baseline, address)
 			delete(w.emitted, address)
+			if w.opts.OnRemoved != nil {
+				w.opts.OnRemoved(address)
+			}
 			if w.opts.EmitTerminalChanges {
 				if !existed {
 					previous = Terminal{Address: address}
@@ -585,6 +628,9 @@ func (w *watcher) reconcileAddresses(ctx context.Context, addresses []string) {
 			delete(w.current, address)
 			delete(w.baseline, address)
 			delete(w.emitted, address)
+			if w.opts.OnRemoved != nil {
+				w.opts.OnRemoved(address)
+			}
 			continue
 		}
 

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -340,7 +341,8 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 	// A prepare never changes the View under a running Operation of its Context.
 	// A parked-only compose resolve is strictly read-only and never re-materializes
 	// or mutates the Context View on disk.
-	if !parkedOnly && !d.contextHasActiveOperation(command) {
+	canProject := !parkedOnly && !d.contextHasActiveOperation(command)
+	if canProject {
 		if err := d.ensureContextView(ctx, command, command.ContextViewRef); err != nil {
 			return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
 		}
@@ -380,6 +382,13 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 			if _, err := d.ensureModelGateway(ctx, spec.Provider, spec.Model, false); err != nil {
 				return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
 			}
+		}
+	}
+	// The sandbox seals existing paths at spawn. Reserve the same CLI directory
+	// run.start will populate, only for a Context with a locally bound CLI.
+	if canProject && spec.Environment["TEAMHUB_CONFIG"] != "" {
+		if err := lingercontext.PrepareCLIDirectory(spec.ContextWorkspaceDir()); err != nil {
+			return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
 		}
 	}
 	d.applyLocalModelPiProfile(&spec)

@@ -1,0 +1,30 @@
+{
+  "botFmUxLingerx": {
+    "fallbackRoomName": "Room",
+    "fallbackWorkspaceName": "工作空间"
+  },
+  "voiceCompanionUxLingerx": {
+    "audioPlaybackFailed": "当前章节音频加载或播放失败，请重试或跳到下一章节。",
+    "bargeInMessagePrefix": "【通勤播报 · {chapter}】{utterance}",
+    "briefingScriptOnlyNoticeSimple": "已连接电脑的本地语音尚未就绪，当前先展示文字播报文稿。前往语音设置下载本地朗读模型后即可播放语音。",
+    "captureModeMicAndSystem": "麦克风 + 系统音频",
+    "captureModeMicOnly": "仅麦克风",
+    "captureModeSystemOnly": "仅系统音频",
+    "copyMarkdownFailed": "无法复制到剪贴板，请检查浏览器权限后重试。",
+    "deleteProfileAria": "删除音色“{name}”",
+    "generatedByLocalSimple": "本机编稿",
+    "pinCardAria": "将“{title}”钉入随手记",
+    "qualityMetaSimple": "时长 {duration} 秒",
+    "retryAudioButton": "重试音频",
+    "skipChapterButton": "跳过本章节",
+    "unpinCardAria": "取消钉入“{title}”"
+  },
+  "worldRadioUxLingerx": {
+    "aiTuneClearChipAria": "清除筛选 {label}",
+    "postcardCopyFailed": "无法复制明信片图片，请改用“下载 PNG”保存。",
+    "postcardCopyUnsupported": "当前浏览器不支持直接复制图片，请使用“下载 PNG”。",
+    "recallReasonAgentCompleted": "你的 Agent 已完成任务",
+    "recallReasonBreakTimerComplete": "停靠计时已结束",
+    "recallReasonNeedsYou": "有 Agent 需要你处理"
+  }
+}

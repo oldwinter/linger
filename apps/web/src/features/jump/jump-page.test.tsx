@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
@@ -292,5 +292,91 @@ describe("JumpPage", () => {
     expect(titleSpan).toHaveClass("min-w-0", "flex-1", "truncate");
     expect(titleSpan).toHaveAttribute("title", longUnspacedTitle);
     expect(detailSpan).toHaveClass("shrink-0");
+  });
+
+  it("resets query and activeIndex when tenantId changes and renders on bg-app-canvas", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const owner = runtime.seed.identity.actors[0]!;
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/rooms", ({ params }) => ({
+        items: [
+          {
+            created_at: "2026-12-01T00:00:00Z",
+            created_by: owner,
+            id: `room-alpha-${params.tenantId}`,
+            kind: "room",
+            latest_room_seq: 1,
+            name:
+              params.tenantId === "tenant-southstar"
+                ? "Southstar Ops"
+                : "Northstar Ops",
+            read_through_room_seq: 1,
+            tenant_id: params.tenantId ?? "tenant-northstar",
+            unread_mention_count: 0,
+            unread_message_count: 0,
+            updated_at: "2026-12-12T10:00:00Z",
+          },
+          {
+            created_at: "2026-12-01T00:00:00Z",
+            created_by: owner,
+            id: `room-beta-${params.tenantId}`,
+            kind: "room",
+            latest_room_seq: 1,
+            name:
+              params.tenantId === "tenant-southstar"
+                ? "Southstar Design"
+                : "Northstar Design",
+            read_through_room_seq: 1,
+            tenant_id: params.tenantId ?? "tenant-northstar",
+            unread_mention_count: 0,
+            unread_message_count: 0,
+            updated_at: "2026-12-12T09:00:00Z",
+          },
+        ],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/memory", () => ({ items: [] }));
+
+    const router = createMemoryRouter(
+      [{ element: <JumpPage />, path: "/t/:tenantId/jump" }],
+      { initialEntries: ["/t/tenant-northstar/jump"] },
+    );
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByRole("main")).toHaveClass("bg-app-canvas");
+    expect(screen.getByRole("main")).not.toHaveClass("bg-app-surface");
+
+    const fieldA = await screen.findByRole("combobox", {
+      name: "Where do you want to go?",
+    });
+    const listA = await screen.findByRole("listbox", { name: "Places" });
+    await within(listA).findByRole("option", { name: /Northstar Ops/ });
+
+    // Enter a query and move activeIndex past 0 under Tenant A.
+    fireEvent.change(fieldA, { target: { value: "Northstar" } });
+    expect(fieldA).toHaveValue("Northstar");
+    fireEvent.keyDown(fieldA, { key: "ArrowDown" });
+    const optionsA = within(listA).getAllByRole("option");
+    expect(optionsA[1]).toHaveAttribute("aria-selected", "true");
+
+    // Switching to Tenant B must reset query to "" and activeIndex to 0.
+    await act(async () => {
+      await router.navigate("/t/tenant-southstar/jump");
+    });
+    const fieldB = await screen.findByRole("combobox", {
+      name: "Where do you want to go?",
+    });
+    expect(fieldB).toHaveValue("");
+    const listB = await screen.findByRole("listbox", { name: "Places" });
+    await within(listB).findByRole("option", { name: /Southstar Ops/ });
+    const optionsB = within(listB).getAllByRole("option");
+    expect(optionsB[0]).toHaveAttribute("aria-selected", "true");
+    expect(optionsB[1]).toHaveAttribute("aria-selected", "false");
   });
 });

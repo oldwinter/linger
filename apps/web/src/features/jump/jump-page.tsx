@@ -30,6 +30,11 @@ function hasInAppHistory(locationKey: string): boolean {
 
 /** One field that opens a room, a meeting, or a part of the library. */
 export function JumpPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <JumpPageContent key={tenantId} tenantId={tenantId} />;
+}
+
+function JumpPageContent({ tenantId }: { readonly tenantId: string }) {
   const { client } = useTeamHubRuntime();
   const location = useLocation();
   const navigate = useNavigate();
@@ -37,7 +42,6 @@ export function JumpPage() {
   const labs = useExperimentalFeaturesControl();
   const coreModules = useCoreModules();
   const locale = formatLocale(language);
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const anotherMe = useQuery(anotherMeQueryOptions(client, tenantId));
   const meetings = useMeetings(tenantId);
@@ -110,7 +114,7 @@ export function JumpPage() {
   }
 
   return (
-    <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7">
+    <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-canvas px-5 py-7">
       <div className="mx-auto flex w-full min-w-0 max-w-xl flex-col gap-6">
         <header className="flex flex-col gap-3">
           <div className="flex items-center">
@@ -129,7 +133,7 @@ export function JumpPage() {
               {t(m.title)}
             </h1>
             <p className="mt-1.5 text-sm text-app-muted">{t(m.subtitle)}</p>
-            <p className="mt-2.5 inline-flex items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-1.5 text-xs text-app-muted">
+            <p className="mt-2.5 inline-flex items-center gap-2 rounded-lg border border-app-border bg-card px-3 py-1.5 text-xs text-app-muted shadow-outline">
               <Icon className="shrink-0" icon={Search01Icon} size={14} />
               <span>{t(m.searchHint, { shortcut: searchShortcut })}</span>
             </p>

@@ -415,7 +415,7 @@ function HandoffBriefPanelBody({
 
         {brief ? (
           <div className="mt-3 flex flex-col gap-3">
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
               <span>
                 {t(m.generatedFrom, {
                   time: formatDateTime(new Date(brief.sinceMs).toISOString()),
@@ -499,7 +499,7 @@ function HandoffBriefPanelBody({
                   <h3 className="text-xs font-semibold text-foreground">
                     {t(m.goalsHeading)}
                   </h3>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-[11px] text-muted-foreground tabular-nums">
                     {brief.goals.length}
                   </span>
                 </div>
@@ -517,7 +517,7 @@ function HandoffBriefPanelBody({
                         <h4 className="min-w-0 truncate text-xs font-semibold text-foreground">
                           {goal.title}
                         </h4>
-                        <span className="shrink-0 text-[10px] text-muted-foreground">
+                        <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
                           {t(m.attempts, { count: goal.attempts.length })}
                         </span>
                       </div>

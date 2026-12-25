@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import { lifeAlchemyMessages as m } from "./life-alchemy.messages";
 import {
@@ -532,6 +533,9 @@ export function TicketStubCard({
         </span>
         <div className="flex items-center gap-2">
           <button
+            aria-label={t(a11y.saveTicketPngTarget, {
+              month: ticket.month_key,
+            })}
             className="life-alchemy-btn life-alchemy-btn--ghost"
             disabled={exporting}
             onClick={() => void handleExportPng()}
@@ -540,6 +544,12 @@ export function TicketStubCard({
             {exporting ? t(m.savingPng) : t(m.savePng)}
           </button>
           <button
+            aria-label={t(
+              flipped
+                ? a11y.flipTicketToFrontTarget
+                : a11y.flipTicketToBackTarget,
+              { month: ticket.month_key },
+            )}
             aria-pressed={flipped}
             className="life-alchemy-btn life-alchemy-btn--ghost"
             onClick={handleToggleFlip}

@@ -114,6 +114,13 @@ operations:
       - hc
       - status
     server_action: call_herdr_core
+  - method: POST
+    path: /api/v1/computers/{computerId}/herdr-core/session/repair
+    operation_id: repairHerdrCoreSession
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Explicit owner-triggered macOS Aqua login session repair from status diagnostics.
   - method: GET
     path: /api/v1/computers/{computerId}/herdr-core/templates
     operation_id: listHerdrCoreTemplates
@@ -1180,6 +1187,13 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Interactive paired-phone browser takeover control for human sign-in, verification, or CAPTCHA resolution.
+  - method: POST
+    path: /v0/rooms/{roomId}/context-compact
+    operation_id: compactRoomContext
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat composer context ring controls for idle compaction and automatic threshold selection.
   - method: GET
     path: /v0/rooms/{roomId}/context-telemetry
     operation_id: getRoomContextTelemetry
@@ -2812,6 +2826,34 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Interactive DeepSeek Harness host extension reuse toggle in Settings > Computers.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools
+    operation_id: getLocalComputerCliTools
+    domain: models
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Inspect the curated CLI tools on an owned Local Computer.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs
+    operation_id: startLocalComputerCliToolJob
+    domain: models
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Start a curated package operation on an owned Local Computer.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}
+    operation_id: getLocalComputerCliToolJob
+    domain: models
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Read job state and incremental redacted output.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel
+    operation_id: cancelLocalComputerCliToolJob
+    domain: models
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Cancel a CLI package operation and return its state.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions
     operation_id: getLocalComputerDshExtensions
     domain: models
@@ -4034,6 +4076,20 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Skills Library custom Skill archive/delete UI workflow endpoint.
   - method: GET
+    path: /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/file
+    operation_id: getSkillManifestFile
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Skill detail and history workflow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/restore
+    operation_id: restoreSkillManifest
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Skill detail and history workflow.
+  - method: GET
     path: /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content
     operation_id: getSkillManifestContent
     domain: skills
@@ -4901,6 +4957,20 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human goal completion workflow keeping the Helper identity active.
   - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/background-card
+    operation_id: getAgentBackgroundCard
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human direct chat background card workflow.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/agents/{agentId}/background-card
+    operation_id: putAgentBackgroundCard
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human direct chat background card workflow.
+  - method: GET
     path: /v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources
     operation_id: listHelperKnowledgeSources
     domain: agent
@@ -5299,6 +5369,20 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Human enterprise admin reporting of daily shared inference pool usage aggregates.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ephemeral-chat/models
+    operation_id: listEphemeralChatModels
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: The temporary chat picker shows the Human's bound Computer models and their privacy boundaries.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ephemeral-chat/stream
+    operation_id: streamEphemeralChat
+    domain: models
+    status: exempt
+    exemption_reason: sse_or_realtime_stream
+    notes: Stateless NDJSON stream for a Human's browser-only temporary conversation.
   - method: GET
     path: /v0/tenants/{tenantId}/companion/status
     operation_id: getCompanionStatus

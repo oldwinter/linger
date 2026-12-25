@@ -53,15 +53,12 @@ export function AwayFromWifiSection() {
         Boolean(node && typeof node === "object"),
       )
     : [];
-  const unavailable = Boolean(
-    nodes.data && (nodes.data.links_off || relayItems.length === 0),
-  );
-  const masterEnabled = nodes.data?.enabled ?? true;
+  // Companion is configured separately. Custom-node flags do not represent
+  // the deployment switch, and an empty list provides no connection evidence.
+  const unavailable = Boolean(nodes.data?.links_off);
+  const hasEnabledNode = relayItems.some((node) => node.enabled);
   const enabled = Boolean(
-    nodes.data &&
-    !unavailable &&
-    masterEnabled &&
-    relayItems.some((node) => node.enabled),
+    nodes.data && !unavailable && (nodes.data.enabled ?? hasEnabledNode),
   );
   const connected =
     enabled &&
@@ -75,7 +72,9 @@ export function AwayFromWifiSection() {
         ? m.relayPaused
         : connected
           ? m.relayConnected
-          : m.relayDisconnected;
+          : hasEnabledNode
+            ? m.relayDisconnected
+            : m.companionToggleOn;
 
   const switchDisabled = unavailable || toggle.isPending;
   const hasTailscaleField = nodes.data?.tailscale_addresses !== undefined;

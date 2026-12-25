@@ -20,6 +20,7 @@ import {
   type DesktopRuntimeHealthRecheckResult,
   type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
+  type DockVisibilityStateSnapshot,
   type IMessageStatus,
   type LingerDesktopApi,
   type OpenKitchenSnapshot,
@@ -218,6 +219,10 @@ const api: LingerDesktopApi = {
       return () => ipcRenderer.off(IPC.connectorOAuthReturn, listener);
     },
   },
+  previewLocalImage: (rawPath) =>
+    ipcRenderer.invoke(IPC.previewLocalImage, rawPath),
+  previewSetZoom: (id, factor) =>
+    ipcRenderer.invoke(IPC.previewSetZoom, id, factor),
   preview: {
     onFrameRefused: (callback) => {
       const listener = (_event: unknown, name: string, url: string): void =>
@@ -500,6 +505,21 @@ const api: LingerDesktopApi = {
           },
           set: (patch) => ipcRenderer.invoke(IPC.imessageSet, patch),
           act: (action) => ipcRenderer.invoke(IPC.imessageAct, action),
+        },
+        dockVisibility: {
+          getState: () => ipcRenderer.invoke(IPC.dockVisibilityGetState),
+          update: (patch) =>
+            ipcRenderer.invoke(IPC.dockVisibilityUpdate, patch),
+          onState: (callback) => {
+            const listener = (
+              _event: unknown,
+              state: DockVisibilityStateSnapshot,
+            ): void => callback(state);
+            ipcRenderer.on(IPC.dockVisibilityStateEvent, listener);
+            return () => {
+              ipcRenderer.off(IPC.dockVisibilityStateEvent, listener);
+            };
+          },
         },
       }
     : {}),

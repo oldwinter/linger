@@ -772,7 +772,7 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
         projectKey={projectKey}
       />,
     );
-    const detach = "Detach pane and keep process running";
+    const detach = /Detach pane and keep process running.*dogfood-slice05/i;
     expect(await screen.findByRole("button", { name: detach })).toBeVisible();
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
     act(() => {
@@ -793,8 +793,12 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     fireEvent.keyDown(workspace, { ctrlKey: true, code: "KeyB", key: "b" });
     fireEvent.keyDown(workspace, { key: "z" });
     expect(zoom).toHaveAccessibleName(/Zoom pane/);
-    fireEvent.click(screen.getByRole("button", { name: "Kill" }));
-    fireEvent.click(screen.getByRole("button", { name: "Confirm kill" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Kill — dogfood-slice05/i }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /Confirm kill — dogfood-slice05/i }),
+    );
     const transcript = await screen.findByTestId("herdr-light-view");
     expect(
       await within(transcript).findByText("Last line before exit"),
@@ -810,8 +814,13 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     }
     expect(screen.queryByRole("button", { name: detach })).toBeNull();
     expect(screen.getByRole("button", { name: /Zoom pane/ })).toBeDisabled();
-    const close = screen.getByRole("button", { name: "Close exited pane" });
-    expect(close).toHaveAttribute("title", "Close exited pane");
+    const close = screen.getByRole("button", {
+      name: /Close exited pane — dogfood-slice05/i,
+    });
+    expect(close).toHaveAttribute(
+      "title",
+      "Close exited pane — dogfood-slice05",
+    );
     fireEvent.click(close);
     expect(screen.queryByTestId("herdr-light-view")).toBeNull();
     expect(screen.queryByText("dogfood-slice05")).toBeNull();
@@ -985,7 +994,9 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     expect(scroller.firstElementChild).toContainElement(
       screen.getByTestId("project-terminal-onboarding"),
     );
-    expect(screen.getAllByRole("button", { name: "Attach" })).toHaveLength(5);
+    expect(screen.getAllByRole("button", { name: /^Attach /i })).toHaveLength(
+      5,
+    );
     expect(screen.queryByText("shell-6")).toBeNull();
     fireEvent.click(
       screen.getByRole("button", { name: "View all terminals (+2)" }),

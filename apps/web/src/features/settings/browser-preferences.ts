@@ -91,6 +91,10 @@ import {
   hasChatUxPreferences,
 } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-preferences";
 import {
+  clearCodeWrapPreference,
+  hasCodeWrapPreference,
+} from "@/features/rooms/chat/code-table-ux-lingerx/code-wrap-preference";
+import {
   clearReplyTelemetryVisibility,
   hasReplyTelemetryVisibility,
 } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
@@ -287,6 +291,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasChatUxPreferences,
     label: "Chat streaming scroll and input height",
     module: "features/rooms/chat/chat-ux-lingerx/chat-ux-preferences.ts",
+  },
+  {
+    clear: clearCodeWrapPreference,
+    hasAnything: hasCodeWrapPreference,
+    label: "Code block line wrapping",
+    module: "features/rooms/chat/code-table-ux-lingerx/code-wrap-preference.ts",
   },
   {
     clear: clearCommandPalettePins,

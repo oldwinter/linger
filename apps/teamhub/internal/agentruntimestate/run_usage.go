@@ -663,13 +663,22 @@ func (s *Service) RecordRunOperation(ctx context.Context, input RecordRunOperati
 // calls, failed invocations, or idle compactions) to add to agent_usage_totals
 // and daily agent_usage_buckets rollups.
 type RecordUsageTotalsInput struct {
-	RuntimeType  string
-	Usage        json.RawMessage
-	TenantID     string
-	AgentActorID string
-	RoomID       string
-	WorkloadKind string
-	CompactID    string
+	RuntimeType       string
+	Usage             json.RawMessage
+	TenantID          string
+	AgentActorID      string
+	RoomID            string
+	WorkloadKind      string
+	CompactID         string
+	CompactionTrigger string
+}
+
+func (input RecordUsageTotalsInput) noticeTrigger() string {
+	// Legacy standalone receipts only came from periodic maintenance.
+	if input.CompactionTrigger == "" {
+		return "periodic"
+	}
+	return input.CompactionTrigger
 }
 
 // RecordUsageTotals adds validated usage entries directly to agent_usage_totals
@@ -826,6 +835,6 @@ func maybePostStandaloneCompactionNoticeTx(ctx context.Context, queries *store.Q
 		model,
 		preTokens,
 		postTokens,
-		"periodic",
+		input.noticeTrigger(),
 	)
 }

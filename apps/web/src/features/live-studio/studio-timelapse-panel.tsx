@@ -446,8 +446,9 @@ export function StudioTimelapsePanel({
   };
 
   const runExport = async (kind: ExportKind) => {
-    if (!effectiveData || exportingKind) return;
-    exportAbortRef.current?.abort();
+    if (!effectiveData || exportingKind || exportAbortRef.current !== null) {
+      return;
+    }
     const controller = new AbortController();
     exportAbortRef.current = controller;
 
@@ -463,10 +464,16 @@ export function StudioTimelapsePanel({
         avatarImages: avatarImages.size > 0 ? avatarImages : undefined,
         data: effectiveData,
         labels: canvasLabels,
-        onProgress: (percent: number) => setExportPercent(percent),
+        onProgress: (percent: number) => {
+          if (exportAbortRef.current === controller) {
+            setExportPercent(percent);
+          }
+        },
         onStageProgress: (stage: TimelapseExportStage, percent: number) => {
-          setExportStage(stage);
-          setExportPercent(percent);
+          if (exportAbortRef.current === controller) {
+            setExportStage(stage);
+            setExportPercent(percent);
+          }
         },
         palette,
         redact,
@@ -475,14 +482,29 @@ export function StudioTimelapsePanel({
 
       if (kind === "gif") {
         const blob = await exporter.exportTimelapseGif(exportOptions);
+        if (
+          exportAbortRef.current !== controller ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         exporter.triggerBlobDownload(blob, "lingerx-overnight-timelapse.gif");
         setExportMessage({ text: t(m.exportSuccessGif), tone: "success" });
       } else {
         const blob = await exporter.exportTimelapseWebm(exportOptions);
+        if (
+          exportAbortRef.current !== controller ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         exporter.triggerBlobDownload(blob, "lingerx-overnight-timelapse.webm");
         setExportMessage({ text: t(m.exportSuccessVideo), tone: "success" });
       }
     } catch (error) {
+      if (exportAbortRef.current !== controller) {
+        return;
+      }
       if (error instanceof DOMException && error.name === "AbortError") {
         setExportMessage(null);
       } else if (
@@ -499,10 +521,10 @@ export function StudioTimelapsePanel({
     } finally {
       if (exportAbortRef.current === controller) {
         exportAbortRef.current = null;
+        setExportingKind(null);
+        setExportPercent(0);
+        setExportStage("frames");
       }
-      setExportingKind(null);
-      setExportPercent(0);
-      setExportStage("frames");
     }
   };
 
@@ -551,7 +573,6 @@ export function StudioTimelapsePanel({
                 : "text-app-muted hover:text-app-ink"
             }`}
             data-testid="aspect-ratio-16-9"
-            data-voice-risk="confirm"
             onClick={() => setAspectRatio("16:9")}
             type="button"
           >
@@ -565,7 +586,6 @@ export function StudioTimelapsePanel({
                 : "text-app-muted hover:text-app-ink"
             }`}
             data-testid="aspect-ratio-9-16"
-            data-voice-risk="confirm"
             onClick={() => setAspectRatio("9:16")}
             type="button"
           >
@@ -645,7 +665,6 @@ export function StudioTimelapsePanel({
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button
               className="rounded-lg bg-app-surface"
-              data-voice-risk="confirm"
               onClick={() => {
                 setPreviewSample(true);
                 const initial = reducedMotion ? 0.94 : 0.45;
@@ -693,7 +712,6 @@ export function StudioTimelapsePanel({
           {/* Playback transport, optional muted-by-default soundscape toggle, & scrubber */}
           <div className="flex flex-wrap items-center gap-2.5">
             <Button
-              data-voice-risk="confirm"
               disabled={reducedMotion}
               onClick={() => {
                 if (playing) {
@@ -716,12 +734,7 @@ export function StudioTimelapsePanel({
               <Icon icon={playing ? PauseIcon : PlayIcon} size={14} />
               <span>{playing ? t(m.timelapsePause) : t(m.timelapsePlay)}</span>
             </Button>
-            <Button
-              data-voice-risk="confirm"
-              onClick={startReplay}
-              size="compact"
-              tone="ghost"
-            >
+            <Button onClick={startReplay} size="compact" tone="ghost">
               <Icon icon={RefreshIcon} size={14} />
               <span>{t(m.timelapseReplay)}</span>
             </Button>

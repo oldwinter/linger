@@ -134,7 +134,8 @@ import {
 import { useIsMessageReadingAloud } from "../read-aloud-lingerx/read-aloud-store";
 import { MessageTruncationContinueSlot } from "./truncation-continue-lingerx/truncation-continue-slot";
 import { AdaptiveMessageBody } from "./adaptive-message-body";
-import { MessageMarkdown } from "./message-markdown";
+import { BlockQuoteSource, MessageMarkdown } from "./message-markdown";
+import type { RoomBlockQuote } from "../room-drafts";
 import { PointChatContextChip } from "./point-chat-context-chip";
 import {
   ReactionCheerBurst,
@@ -156,7 +157,11 @@ import { SettledCardNotice } from "./decision-answer-receipt-bubble";
 import { SettledCardReceipt } from "../cards/card-receipt";
 import type { PendingMessageFailure } from "./pending-message-failure";
 import { ReplyContext } from "./reply-context";
-import { quoteReplyFromMessage, type StagedQuoteReply } from "./quote-reply";
+import {
+  canQuoteBlocks,
+  quoteReplyFromMessage,
+  type StagedQuoteReply,
+} from "./quote-reply";
 import { RoomNoticeRow } from "./room-notice-row";
 import { ThreadReplyPreview } from "./thread-reply-preview";
 import { OWN_ENTRANCE_MS, ownSendStartedAt } from "./recent-own-sends";
@@ -255,6 +260,7 @@ interface MessageRowProps {
   onQuickFollowUp?: (prompt: string) => void;
   /** Stages the Message as a Markdown quote in the composer. */
   onReplyWithQuote?: (reply: StagedQuoteReply) => void;
+  onQuoteBlock?: (quote: RoomBlockQuote) => void;
   onToggleReaction?: (
     message: TeamHubMessage,
     reactionId: TeamHubMessageReactionId,
@@ -275,6 +281,33 @@ interface MessageRowProps {
   localModelMetricsTarget?: LocalModelMetricsTarget;
   focusNonce?: number | null;
   workspaceAgentIds: ReadonlySet<string>;
+}
+
+function MessageQuoteProvider({
+  message,
+  stage,
+  body,
+  sourceStart,
+  children,
+}: {
+  message: TeamHubMessage;
+  stage?: MessageRowProps["onQuoteBlock"];
+  body: string;
+  sourceStart?: number;
+  children: React.ReactNode;
+}) {
+  const value = useMemo(
+    () =>
+      stage && sourceStart !== undefined && canQuoteBlocks(message)
+        ? { message, stage, body, sourceStart }
+        : null,
+    [message, stage, body, sourceStart],
+  );
+  return (
+    <BlockQuoteSource.Provider value={value}>
+      {children}
+    </BlockQuoteSource.Provider>
+  );
 }
 
 export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
@@ -455,6 +488,7 @@ function ConversationMessageRow({
   onReply,
   onQuickFollowUp,
   onReplyWithQuote,
+  onQuoteBlock,
   onToggleReaction,
   onTogglePin,
   isPinned = false,
@@ -599,9 +633,9 @@ function ConversationMessageRow({
   const bodyBlocks = useMemo(
     () =>
       openingGreeting === undefined
-        ? messageBodyBlocks(safeSegments)
+        ? messageBodyBlocks(safeSegments, message.raw_message)
         : [{ kind: "text" as const, body: openingGreeting }],
-    [openingGreeting, safeSegments],
+    [openingGreeting, safeSegments, message.raw_message],
   );
   const firstProfileBlock = profileDelivery && bodyBlocks[0];
   const profileParts =
@@ -729,7 +763,12 @@ function ConversationMessageRow({
       onForwardMessage={onForwardMessage}
       onSaveToHelper={onSaveToHelper}
       onReply={onReply}
-      onReplyWithQuote={onReplyWithQuote}
+      onReplyWithQuote={
+        onReplyWithQuote && onQuoteBlock
+          ? (reply) =>
+              onReplyWithQuote({ ...reply, sourceMessageId: message.id })
+          : onReplyWithQuote
+      }
       readAloudText={readAloudText}
       restoreFocusTo={rowRef.current}
       tenantId={tenantId}
@@ -795,19 +834,26 @@ function ConversationMessageRow({
         key={`text:${index}`}
       >
         {context ? <PointChatContextChip context={context} /> : null}
-        <AdaptiveMessageBody
-          authorKind={message.author.kind}
+        <MessageQuoteProvider
+          stage={onQuoteBlock}
+          message={message}
           body={cleanBody}
-          documentTitles={documentTitles}
-          hasCard={Boolean(message.card || message.card_title)}
-          mentionEveryone={Boolean(message.mention_everyone)}
-          mentions={presentationMentions}
-          onOpenActor={onOpenProfile}
-          onOpenMessageFile={onOpenMessageFile}
-          onOpenUrl={onOpenUrl}
-          onQuickFollowUp={onQuickFollowUp}
-          segments={segments}
-        />
+          sourceStart={block.sourceStart}
+        >
+          <AdaptiveMessageBody
+            authorKind={message.author.kind}
+            body={cleanBody}
+            documentTitles={documentTitles}
+            hasCard={Boolean(message.card || message.card_title)}
+            mentionEveryone={Boolean(message.mention_everyone)}
+            mentions={presentationMentions}
+            onOpenActor={onOpenProfile}
+            onOpenMessageFile={onOpenMessageFile}
+            onOpenUrl={onOpenUrl}
+            onQuickFollowUp={onQuickFollowUp}
+            segments={segments}
+          />
+        </MessageQuoteProvider>
       </div>
     );
   };

@@ -20,9 +20,10 @@ import type {
   TeamHubRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
-import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import {
   summarizeHelperGoals,
@@ -61,7 +62,8 @@ export function parseHelperMaterialEntries({
     entries.push({
       id: `ks:${source.id}`,
       knowledgeSourceId: source.id,
-      preview: source.content?.trim().slice(0, 120) || undefined,
+      preview:
+        sliceUnicodeCodePoints(source.content?.trim() ?? "", 120) || undefined,
       provenance: source.provenance_label?.trim() || undefined,
       title: source.title,
     });
@@ -77,11 +79,13 @@ export function parseHelperMaterialEntries({
     const [firstLine, ...rest] = raw.split("\n");
     const heading = firstLine?.trim();
     if (!heading) continue;
-    const preview = rest
-      .map((line) => line.trim())
-      .filter((line) => line && !line.startsWith("Source:"))
-      .join(" ")
-      .slice(0, 120);
+    const preview = sliceUnicodeCodePoints(
+      rest
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("Source:"))
+        .join(" "),
+      120,
+    );
     entries.push({
       id: `mem:${index}:${heading}`,
       preview: preview || undefined,
@@ -358,7 +362,9 @@ export function HelperWorkspaceBar({
                     helper.canWriteMaterials &&
                     onDeleteKnowledgeSource ? (
                       <Button
-                        aria-label={t(commonMessages.remove)}
+                        aria-label={t(a11y.removeMaterialTarget, {
+                          title: entry.title,
+                        })}
                         data-voice-risk="never"
                         onClick={() =>
                           onDeleteKnowledgeSource(entry.knowledgeSourceId!)
@@ -497,6 +503,9 @@ export function HelperWorkspaceBar({
                     </button>
                     {onCompleteGoal ? (
                       <Button
+                        aria-label={t(a11y.completeGoalTarget, {
+                          title: item.title,
+                        })}
                         disabled={isRunning || isWaiting}
                         onClick={() => onCompleteGoal(item)}
                         size="compact"

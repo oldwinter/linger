@@ -41,6 +41,7 @@ import { resolveLocalModelMetricsTarget } from "./local-model-message-metrics";
 import { MessageTimelineEmptyState } from "./message-timeline-placeholders";
 import { roomAgreedMessage } from "./room-agreed";
 import { RoomAgreedLine } from "./room-agreed-line";
+import { directPeerCanCompose } from "./room-composer-dock";
 import { RoomUnreadJump, shouldShowRoomUnreadJump } from "./room-unread-jump";
 import { findUnreadDividerIndex } from "./unread-divider";
 import type { RoomChatData } from "./use-room-chat-data";
@@ -161,7 +162,7 @@ interface RoomChatTimelineSectionProps {
 
 /** The scrolling Room timeline, including a linked Message outside it. */
 export function RoomChatTimelineSection({
-  canStart,
+  canStart: startersAvailable,
   actions,
   data,
   showHelperIntro,
@@ -219,6 +220,14 @@ export function RoomChatTimelineSection({
     voiceLiveReplies,
   } = state;
   const isChannelRoom = Boolean(room.channel);
+  // Match the composer and its dock, even before the lazy composer mounts.
+  const canCompose =
+    !isChannelRoom &&
+    !room.archived_at &&
+    !room.direct_peer_archived &&
+    room.participation !== "left" &&
+    directPeerCanCompose(actions.directPeerState);
+  const canStart = canCompose && startersAvailable;
   const [asOf, setAsOf] = useState<string>();
   const [latestJumpNonce, setLatestJumpNonce] = useState(0);
   const [railSpotlight, setRailSpotlight] = useState<{
@@ -666,7 +675,7 @@ export function RoomChatTimelineSection({
           scopeKey={dock.scopeKey}
           terminalNotice={terminalNotice}
           waitingDecisionSince={dock.waitingDecisionSince}
-          mentionableActorIds={isChannelRoom ? undefined : mentionableActorIds}
+          mentionableActorIds={canCompose ? mentionableActorIds : undefined}
           memberActorIds={memberActorIds}
           onCancel={delivery.cancelMessage}
           onCardDecision={actions.timelineActions.onCardDecision}
@@ -681,9 +690,7 @@ export function RoomChatTimelineSection({
           onForkToSideChat={onForkToSideChat}
           onForwardMessage={setForwardMessage}
           onSaveToHelper={onSaveToHelper}
-          onMentionAuthor={
-            isChannelRoom ? undefined : interactions.mentionAuthor
-          }
+          onMentionAuthor={canCompose ? interactions.mentionAuthor : undefined}
           onOpenMessageFile={navigation.openMessageFile}
           onOpenArtifact={navigation.previewArtifact}
           onOpenProfile={actions.openActorProfile}
@@ -695,16 +702,21 @@ export function RoomChatTimelineSection({
           onOpenDirectChat={actions.openDirectChat}
           onOpenUrl={actions.timelineActions.onOpenUrl}
           onOpenThread={isChannelRoom ? undefined : navigation.openThread}
-          onReply={isChannelRoom ? undefined : interactions.replyToMessage}
-          onQuickFollowUp={isChannelRoom ? undefined : onQuickFollowUp}
+          onReply={canCompose ? interactions.replyToMessage : undefined}
+          onQuoteBlock={
+            canCompose && !room.side_chat_of_room_id
+              ? interactions.stageBlockQuote
+              : undefined
+          }
+          onQuickFollowUp={canCompose ? onQuickFollowUp : undefined}
           onReplyWithQuote={
             // A structured reply already stages the same Message as context, so
             // the quote action steps aside rather than stacking a second strip.
-            isChannelRoom || interactions.selectedContextMessages.length
+            !canCompose || interactions.selectedContextMessages.length
               ? undefined
               : interactions.stageQuoteReply
           }
-          onRestoreToDraft={onRestoreToDraft}
+          onRestoreToDraft={canCompose ? onRestoreToDraft : undefined}
           onRetry={delivery.retryMessage}
           pendingMessages={conversation.pendingMessages}
           presentations={actions.resolvedPresentations}

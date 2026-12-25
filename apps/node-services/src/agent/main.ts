@@ -160,8 +160,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
               host.hybridRouterBridge?.()?.recordModelInvokeUsage(report);
             },
             onSessionCompactUsage: (report) => {
-              teamHubSessionCompactUsage(report);
+              const recorded = teamHubSessionCompactUsage(report);
               host.hybridRouterBridge?.()?.recordSessionCompactUsage(report);
+              return recorded;
             },
             recordRunOperation: async (record) => {
               await runtimeStateClient.recordRunOperation({

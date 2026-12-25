@@ -244,6 +244,14 @@
   --app-activity-diff-del-surface: #fdf4f3;
   --app-activity-fab-shadow: 0 2px 10px rgba(24, 24, 22, 0.085);
   --app-activity-fab-shadow-hover: 0 4px 14px rgba(24, 24, 22, 0.12);
+  /* Calibrated Library & Wiki guide artwork framing across Light / Dark / OLED. */
+  --app-guide-art-bg: hsl(var(--town-muted));
+  --app-guide-art-filter: none;
+  --app-guide-art-scrim: linear-gradient(
+    180deg,
+    transparent 62%,
+    hsl(var(--town-card) / 0.12) 100%
+  );
 }
 
 /* Town Dark uses graphite layers. Keep the canvas, card, selected row and
@@ -421,6 +429,13 @@
   --app-activity-diff-del-surface: var(--app-status-danger-surface);
   --app-activity-fab-shadow: var(--town-shadow-sm);
   --app-activity-fab-shadow-hover: var(--town-shadow-md);
+  --app-guide-art-bg: hsl(225 11% 11%);
+  --app-guide-art-filter: brightness(0.68) contrast(1.06) saturate(0.84);
+  --app-guide-art-scrim: linear-gradient(
+    180deg,
+    hsl(var(--town-background) / 0.18) 0%,
+    hsl(var(--town-card) / 0.48) 100%
+  );
 }
 
 /* Pure Black (OLED) surface overrides layered on top of Town Dark. */
@@ -469,6 +484,13 @@
   --app-atmosphere-preview: none;
   --app-atmosphere-rim: transparent;
   --app-atmosphere-dot: transparent;
+  --app-guide-art-bg: hsl(0 0% 8%);
+  --app-guide-art-filter: brightness(0.58) contrast(1.08) saturate(0.8);
+  --app-guide-art-scrim: linear-gradient(
+    180deg,
+    hsl(0 0% 0% / 0.28) 0%,
+    hsl(var(--town-card) / 0.58) 100%
+  );
 }
 
 /* Subtle Raycast-grade Live Atmosphere micro-glow (100% offline solar phases). */

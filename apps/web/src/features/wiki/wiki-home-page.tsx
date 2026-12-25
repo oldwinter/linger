@@ -44,6 +44,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { useWikiDocuments } from "./knowledge-sidebar-trees";
 import { DreamCurationCard } from "./clarity-lingerx/dream-curation-card";
 import { extractSafeUnicodeInitials } from "./clarity-lingerx/dream-curation-model";
@@ -1172,7 +1173,9 @@ function DailyCard({
           />
         </Link>
       ) : null}
-      {entries.length || recall ? <WikiCardMore to={viewAll} /> : null}
+      {entries.length || recall ? (
+        <WikiCardMore section={t(m.dailyReport)} to={viewAll} />
+      ) : null}
     </section>
   );
 }
@@ -1251,7 +1254,7 @@ function EntryCard({
                   </WikiEntryLink>
                   <button
                     aria-label={t(m.refreshPage, { title: name })}
-                    className="absolute top-1/2 right-0 flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    className="absolute top-1/2 right-0 flex size-8 min-h-8 min-w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
                     data-voice-risk="never"
                     disabled={refreshDisabled}
                     onClick={() => onRefreshPage(entry)}
@@ -1282,7 +1285,7 @@ function EntryCard({
       ) : (
         empty
       )}
-      {entries.length ? <WikiCardMore to={to} /> : null}
+      {entries.length ? <WikiCardMore section={title} to={to} /> : null}
     </section>
   );
 }
@@ -1301,11 +1304,15 @@ function WikiCardPeek({ children }: { children: ReactNode }) {
 }
 
 /** A card's way to its whole section. */
-function WikiCardMore({ to }: { to: string }) {
+function WikiCardMore({ section, to }: { section: string; to: string }) {
   const t = useT();
   return (
     <div className="wiki-card-footer">
-      <Link className="wiki-card-more" to={to}>
+      <Link
+        aria-label={t(a11y.viewAllSectionTarget, { section })}
+        className="wiki-card-more focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        to={to}
+      >
         {t(m.viewAll)}
         <Icon icon={ArrowRight01Icon} size={14} />
       </Link>

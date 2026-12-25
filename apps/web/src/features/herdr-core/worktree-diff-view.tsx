@@ -24,7 +24,7 @@ import {
   SquareLock02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { desktopPlatform, type DesktopPlatform } from "@/app/desktop-shell";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
@@ -226,6 +226,24 @@ export function WorktreeDiffStepInView({
     null,
   );
   const [notice, setNotice] = useState<ActionNotice | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const sessionKeyRef = useRef(
+    `${terminal.address}:${terminal.created_ms ?? ""}`,
+  );
+
+  useEffect(() => {
+    const nextSessionKey = `${terminal.address}:${terminal.created_ms ?? ""}`;
+    if (sessionKeyRef.current === nextSessionKey) return;
+    sessionKeyRef.current = nextSessionKey;
+    setRemovedWorktreePath(null);
+    setAnnotation(null);
+    setCommentText("");
+    setDraftsByLineId({});
+    setConfirmingRemove(false);
+    setNotice(null);
+    setSelectedDiffPath("");
+    setPreviewFilePath(null);
+  }, [terminal.address, terminal.created_ms]);
 
   const statusQuery = useQuery({
     queryKey: [
@@ -234,6 +252,7 @@ export function WorktreeDiffStepInView({
       client.computerId,
       client.transportMode,
       terminal.address,
+      terminal.created_ms ?? null,
       worktreeLabelPath,
       selectedDiffPath,
       stagedOnly,
@@ -663,6 +682,85 @@ export function WorktreeDiffStepInView({
     });
   }
 
+  const escapeStateRef = useRef({
+    confirmingRemove,
+    annotation,
+    commentText,
+    previewFilePath,
+    persistCurrentDraftIfNonEmpty,
+  });
+  useEffect(() => {
+    escapeStateRef.current = {
+      confirmingRemove,
+      annotation,
+      commentText,
+      previewFilePath,
+      persistCurrentDraftIfNonEmpty,
+    };
+  });
+
+  useEffect(() => {
+    const rootEl = rootRef.current;
+    if (!rootEl) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== "Escape") return;
+      if (
+        event.target instanceof HTMLTextAreaElement ||
+        event.target instanceof HTMLInputElement
+      ) {
+        return;
+      }
+      const current = escapeStateRef.current;
+      if (current.confirmingRemove) {
+        event.preventDefault();
+        event.stopPropagation();
+        setConfirmingRemove(false);
+        return;
+      }
+      if (current.annotation) {
+        event.preventDefault();
+        event.stopPropagation();
+        const activeAnnotation = current.annotation;
+        const lineId = activeAnnotation.lineId;
+        const preserved = current.persistCurrentDraftIfNonEmpty(
+          activeAnnotation,
+          current.commentText,
+        );
+        setAnnotation(null);
+        setCommentText("");
+        if (preserved) {
+          setNotice({
+            resumeDraft: activeAnnotation,
+            text: t(m.annotateDraftSavedNotice, {
+              location: formatAnnotationLocation(activeAnnotation),
+            }),
+            tone: "warning",
+          });
+        }
+        window.requestAnimationFrame(() => {
+          const selector =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? `[data-testid="diff-line-annotate-${CSS.escape(lineId)}"]`
+              : `[data-testid="diff-line-annotate-${lineId.replace(/"/gu, '\\"')}"]`;
+          rootRef.current?.querySelector<HTMLButtonElement>(selector)?.focus();
+        });
+        return;
+      }
+      if (current.previewFilePath) {
+        event.preventDefault();
+        event.stopPropagation();
+        setPreviewFilePath(null);
+        return;
+      }
+      // Leave unhandled Escape bubbling so inner React 18 controls (ActionMenu,
+      // Select, etc.) can close cleanly; outer terminal modals stay protected
+      // by `isInsideProtectedTerminalSurface` in the cancel handler.
+    };
+    rootEl.addEventListener("keydown", onKeyDown);
+    return () => rootEl.removeEventListener("keydown", onKeyDown);
+  }, [t]);
+
   if (isRemoteTerminal) return <WorktreeDiffNotice reason="remote" />;
 
   const error = statusQuery.error;
@@ -698,6 +796,7 @@ export function WorktreeDiffStepInView({
     <div
       className="@container flex min-h-0 flex-1 flex-col gap-2"
       data-testid="worktree-diff-stepin"
+      ref={rootRef}
     >
       {/* Top Step-In action & metadata toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5">
@@ -1402,7 +1501,7 @@ export function WorktreeDiffStepInView({
                                             })
                                       }
                                       className={cn(
-                                        "flex size-6 items-center justify-center rounded transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                        "flex size-6 items-center justify-center rounded transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:opacity-100",
                                         isSelectedLine || hasSavedDraft
                                           ? "opacity-100"
                                           : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
@@ -1513,6 +1612,57 @@ export function WorktreeDiffStepInView({
                                         event.nativeEvent.isComposing ||
                                         event.keyCode === 229
                                       ) {
+                                        return;
+                                      }
+                                      if (event.key === "Escape") {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        const lineId = annotation.lineId;
+                                        const preserved =
+                                          persistCurrentDraftIfNonEmpty(
+                                            annotation,
+                                            commentText,
+                                          );
+                                        setAnnotation(null);
+                                        setCommentText("");
+                                        if (preserved) {
+                                          setNotice({
+                                            resumeDraft: annotation,
+                                            text: t(
+                                              m.annotateDraftSavedNotice,
+                                              {
+                                                location:
+                                                  formatAnnotationLocation(
+                                                    annotation,
+                                                  ),
+                                              },
+                                            ),
+                                            tone: "warning",
+                                          });
+                                        }
+                                        const restoreTarget = () => {
+                                          const selector =
+                                            typeof CSS !== "undefined" &&
+                                            typeof CSS.escape === "function"
+                                              ? `[data-testid="diff-line-annotate-${CSS.escape(lineId)}"]`
+                                              : `[data-testid="diff-line-annotate-${lineId.replace(/"/gu, '\\"')}"]`;
+                                          rootRef.current
+                                            ?.querySelector<HTMLButtonElement>(
+                                              selector,
+                                            )
+                                            ?.focus();
+                                        };
+                                        if (
+                                          typeof window !== "undefined" &&
+                                          typeof window.requestAnimationFrame ===
+                                            "function"
+                                        ) {
+                                          window.requestAnimationFrame(
+                                            restoreTarget,
+                                          );
+                                        } else {
+                                          restoreTarget();
+                                        }
                                         return;
                                       }
                                       if (

@@ -221,6 +221,24 @@ afterEach(async () => {
 });
 
 describe("AgentManager HTTP adapter", () => {
+  it("authenticates the independent temporary chat route before accepting any prompt", async () => {
+    const { address } = await startServer(new RecordingApi());
+    const url = `${address.url}/internal/v1/ephemeral-chat`;
+    const init = {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        chat: { messages: [{ role: "user", content: "private text" }] },
+      }),
+    };
+    const unauthorized = await fetch(url, init);
+    expect(unauthorized.status).toBe(401);
+    expect(await unauthorized.text()).not.toContain("private text");
+    const invalid = await authorizedFetch(url, init);
+    expect(invalid.status).toBe(400);
+    expect(await invalid.text()).not.toContain("private text");
+  });
+
   it("answers a model call as an object or as text", async () => {
     const modelCall: ModelCall = stubModelCall({
       call: vi.fn<ModelCall["call"]>(async () => ({
@@ -1300,3 +1318,37 @@ class AcceptingLocalComputerManagement implements LocalAgentRunnerManagement {
 
   async finalizeDeletedLocalAgentRunner(): Promise<void> {}
 }
+
+it("checks internal auth and validates the Room before forwarding manual maintenance", async () => {
+  const requestCompaction = vi.fn(async () => "busy" as const);
+  const { address } = await startServer(
+    Object.assign(new RecordingApi(), { requestCompaction }),
+  );
+  const url = address.url + "/v1/agents/agent-a/context-compact";
+  const post = (runtime_type: string, extra = {}) => ({
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ room_id: "room-a", runtime_type, ...extra }),
+  });
+  expect((await fetch(url, post("codex"))).status).toBe(401);
+  expect(
+    (
+      await authorizedFetch(
+        url,
+        post("codex", { threshold_percent: 62, context_window: 1000 }),
+      )
+    ).status,
+  ).toBe(400);
+  expect(await (await authorizedFetch(url, post("cursor"))).json()).toEqual({
+    status: "unsupported",
+  });
+  expect(requestCompaction).not.toHaveBeenCalled();
+  expect(await (await authorizedFetch(url, post("codex"))).json()).toEqual({
+    status: "busy",
+  });
+  expect(requestCompaction).toHaveBeenCalledWith(
+    { agentId: "agent-a", kind: "meta", roomId: "room-a" },
+    "codex",
+    undefined,
+  );
+});

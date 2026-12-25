@@ -8,7 +8,7 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -46,7 +46,17 @@ export interface LivePanelShareDialogProps {
   readonly widget: PinnedWidget;
 }
 
-export function LivePanelShareDialog({
+export function LivePanelShareDialog(props: LivePanelShareDialogProps) {
+  if (!props.open) return null;
+  return (
+    <LivePanelShareDialogContent
+      key={`${props.tenantId}\0${props.widget.id}`}
+      {...props}
+    />
+  );
+}
+
+function LivePanelShareDialogContent({
   onClose,
   open,
   tenantId,
@@ -59,6 +69,13 @@ export function LivePanelShareDialog({
   const airgap = useAirgap();
   const liveToggleId = useId();
   const companionToggleId = useId();
+
+  const scopeKey = `${tenantId}\0${widget.id}`;
+  const activeScopeRef = useRef(scopeKey);
+  const scopeSeqRef = useRef(0);
+  const publishSeqRef = useRef(0);
+  const revokeSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
 
   const [title, setTitle] = useState(widget.title);
   const [description, setDescription] = useState(
@@ -77,6 +94,21 @@ export function LivePanelShareDialog({
   const [secretBlocked, setSecretBlocked] =
     useState<CompanionSecretBlockedResponse | null>(null);
 
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    scopeSeqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      scopeSeqRef.current += 1;
+      publishPendingRef.current = false;
+      revokePendingRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, [scopeKey]);
+
   const sharesQuery = useQuery({
     ...livePanelSharesQueryOptions(client, tenantId, widget.id),
     enabled: open,
@@ -84,6 +116,15 @@ export function LivePanelShareDialog({
 
   async function handlePublish(localOnly: boolean) {
     if (publishPendingRef.current || busy) return;
+    const reqScope = scopeKey;
+    const reqScopeSeq = scopeSeqRef.current;
+    const reqPublishSeq = ++publishSeqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== reqScopeSeq ||
+      publishSeqRef.current !== reqPublishSeq;
+    const targetTenantId = tenantId;
+    const targetWidgetId = widget.id;
     publishPendingRef.current = true;
     setBusy(localOnly ? "bundle" : "create");
     setErrorMessage(null);
@@ -91,28 +132,37 @@ export function LivePanelShareDialog({
     setSecretBlocked(null);
 
     try {
-      const outcome = await createLivePanelShare(client, tenantId, widget.id, {
-        title: title.trim() || widget.title,
-        description: description.trim() || undefined,
-        allow_team_live_refresh: allowTeamLiveRefresh,
-        publish_to_companion:
-          localOnly || (publishToCompanion && !airgap.enabled),
-        local_only: localOnly,
-      });
+      const outcome = await createLivePanelShare(
+        client,
+        targetTenantId,
+        targetWidgetId,
+        {
+          title: title.trim() || widget.title,
+          description: description.trim() || undefined,
+          allow_team_live_refresh: allowTeamLiveRefresh,
+          publish_to_companion:
+            localOnly || (publishToCompanion && !airgap.enabled),
+          local_only: localOnly,
+        },
+      );
 
       if (outcome.blocked) {
+        if (isStale()) return;
         setSecretBlocked(outcome.response);
         return;
       }
 
-      setFreshShare(outcome.data.share);
       await queryClient.invalidateQueries({
-        queryKey: livePanelSharesQueryKey(tenantId, widget.id),
+        queryKey: livePanelSharesQueryKey(targetTenantId, targetWidgetId),
       });
+
+      if (isStale()) return;
+
+      setFreshShare(outcome.data.share);
 
       if (localOnly && outcome.data.companion_files?.length) {
         const downloaded = await downloadLocalGardenBundle({
-          slug: outcome.data.share.companion_slug || widget.id,
+          slug: outcome.data.share.companion_slug || targetWidgetId,
           title: outcome.data.share.title,
           local_only: true,
           public_url: outcome.data.share.companion_public_url || "",
@@ -123,6 +173,7 @@ export function LivePanelShareDialog({
           published_at: outcome.data.share.created_at,
           files: outcome.data.companion_files,
         });
+        if (isStale()) return;
         if (downloaded.fileCount > 0) {
           setStatusMessage(
             t(m.shareBundleDownloaded, { count: downloaded.fileCount }),
@@ -130,6 +181,7 @@ export function LivePanelShareDialog({
         }
       }
     } catch (error) {
+      if (isStale()) return;
       if (
         error instanceof TeamHubError &&
         error.code === "COMPANION_AIR_GAPPED"
@@ -139,38 +191,63 @@ export function LivePanelShareDialog({
         setErrorMessage(t(m.errorGeneric));
       }
     } finally {
-      publishPendingRef.current = false;
-      setBusy(null);
+      if (!isStale()) {
+        publishPendingRef.current = false;
+        setBusy(null);
+      }
     }
   }
 
   async function handleRevoke(shareId: string) {
     if (revokePendingRef.current || revokingId) return;
+    const reqScope = scopeKey;
+    const reqScopeSeq = scopeSeqRef.current;
+    const reqRevokeSeq = ++revokeSeqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== reqScopeSeq ||
+      revokeSeqRef.current !== reqRevokeSeq;
+    const targetTenantId = tenantId;
+    const targetWidgetId = widget.id;
     revokePendingRef.current = true;
     setRevokingId(shareId);
     setErrorMessage(null);
     try {
-      await revokeLivePanelShare(client, tenantId, widget.id, shareId);
-      if (freshShare?.id === shareId) {
-        setFreshShare(null);
-      }
+      await revokeLivePanelShare(
+        client,
+        targetTenantId,
+        targetWidgetId,
+        shareId,
+      );
       await queryClient.invalidateQueries({
-        queryKey: livePanelSharesQueryKey(tenantId, widget.id),
+        queryKey: livePanelSharesQueryKey(targetTenantId, targetWidgetId),
       });
+      if (isStale()) return;
+      setFreshShare((current) => (current?.id === shareId ? null : current));
     } catch {
+      if (isStale()) return;
       setErrorMessage(t(m.errorGeneric));
     } finally {
-      revokePendingRef.current = false;
-      setRevokingId(null);
+      if (!isStale()) {
+        revokePendingRef.current = false;
+        setRevokingId(null);
+      }
     }
   }
 
   async function copyUrl(id: string, url: string) {
     if (!url) return;
+    const reqScope = scopeKey;
     try {
       await navigator.clipboard?.writeText(url);
+      if (activeScopeRef.current !== reqScope) return;
       setCopiedId(id);
-      window.setTimeout(() => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (activeScopeRef.current !== reqScope) return;
         setCopiedId((current) => (current === id ? null : current));
       }, 2000);
     } catch {
@@ -205,6 +282,7 @@ export function LivePanelShareDialog({
             {t(commonMessages.close)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={busy !== null}
             onClick={() => void handlePublish(true)}
             size="compact"
@@ -215,6 +293,7 @@ export function LivePanelShareDialog({
           </Button>
           <Button
             data-testid="live-panel-share-submit"
+            data-voice-risk="never"
             disabled={busy !== null}
             onClick={() => void handlePublish(false)}
             size="compact"
@@ -445,7 +524,7 @@ export function LivePanelShareDialog({
                     </p>
                   </div>
                   <Button
-                    data-voice-risk="confirm"
+                    data-voice-risk="never"
                     disabled={revokingId === share.id}
                     onClick={() => void handleRevoke(share.id)}
                     size="compact"

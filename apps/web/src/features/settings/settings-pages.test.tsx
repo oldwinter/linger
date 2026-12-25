@@ -733,6 +733,7 @@ describe("Browser preferences", () => {
     "linger.read-aloud.rate.v1",
     "lingerx.chat-ux.streaming-scroll.v1",
     "lingerx.chat-ux.composer-height.v1",
+    "lingerx.chat-ux.code-wrap.v1",
   ];
 
   it("lists every registered preference and disables Clear when nothing is stored", async () => {
@@ -775,6 +776,7 @@ describe("Browser preferences", () => {
       "Reply inference stats display",
       "Read aloud playback speed",
       "Chat streaming scroll and input height",
+      "Code block line wrapping",
       "Pinned command palette actions",
       "Sidebar view mode and visible sections",
     ]);
@@ -1003,7 +1005,9 @@ describe("Browser preferences", () => {
       "min-w-0",
       "flex-1",
       "overflow-y-auto",
+      "bg-app-canvas",
     );
+    expect(viewport).not.toHaveClass("bg-app-surface");
     expect(viewport).not.toHaveClass("flex");
     expect(viewport).not.toHaveClass("flex-col");
   });

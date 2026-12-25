@@ -1,0 +1,345 @@
+components:
+  schemas:
+    CliToolsStatus:
+      type: object
+      required:
+        - checked_at
+        - os
+        - airgap_enabled
+        - prerequisites
+        - tools
+      properties:
+        checked_at:
+          type: string
+          format: date-time
+        os:
+          type: string
+          enum:
+            - darwin
+            - linux
+            - windows
+          x-enum-varnames:
+            - CliToolsStatusOsDarwin
+            - CliToolsStatusOsLinux
+            - CliToolsStatusOsWindows
+        airgap_enabled:
+          type: boolean
+        prerequisites:
+          type: object
+          required:
+            - brew
+            - npm
+            - all_cli
+          properties:
+            brew:
+              type: object
+              required:
+                - installed
+              properties:
+                installed:
+                  type: boolean
+                version:
+                  type: string
+                path:
+                  type: string
+            npm:
+              type: object
+              required:
+                - installed
+              properties:
+                installed:
+                  type: boolean
+                version:
+                  type: string
+                path:
+                  type: string
+                global_bin:
+                  type: string
+            all_cli:
+              type: object
+              required:
+                - installed
+              properties:
+                installed:
+                  type: boolean
+                version:
+                  type: string
+                path:
+                  type: string
+                schema_version:
+                  type: string
+                active:
+                  type: boolean
+        tools:
+          type: array
+          items:
+            $ref: "#/components/schemas/CliToolEntry"
+    CliToolEntry:
+      type: object
+      required:
+        - id
+        - display_name
+        - category
+        - featured
+        - binary
+        - installed
+        - auth_state
+        - sandbox_reachability
+        - supported_installers
+        - can_install
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        category:
+          type: string
+          enum:
+            - code
+            - knowledge
+            - cloud
+            - infra
+          x-enum-varnames:
+            - CliToolEntryCategoryCode
+            - CliToolEntryCategoryKnowledge
+            - CliToolEntryCategoryCloud
+            - CliToolEntryCategoryInfra
+        featured:
+          type: boolean
+        binary:
+          type: string
+        installed:
+          type: boolean
+        version:
+          type: string
+        binary_path:
+          type: string
+        auth_state:
+          type: string
+          enum:
+            - logged_in
+            - logged_out
+            - not_applicable
+            - airgap_skipped
+            - unknown
+          x-enum-varnames:
+            - CliToolEntryAuthStateLoggedIn
+            - CliToolEntryAuthStateLoggedOut
+            - CliToolEntryAuthStateNotApplicable
+            - CliToolEntryAuthStateAirgapSkipped
+            - CliToolEntryAuthStateUnknown
+        sandbox_reachability:
+          type: string
+          enum:
+            - ready_for_agents
+            - host_only_keychain
+            - host_only_sandbox_denied
+            - not_installed
+            - unknown
+          x-enum-varnames:
+            - CliToolEntrySandboxReachabilityReadyForAgents
+            - CliToolEntrySandboxReachabilityHostOnlyKeychain
+            - CliToolEntrySandboxReachabilityHostOnlySandboxDenied
+            - CliToolEntrySandboxReachabilityNotInstalled
+            - CliToolEntrySandboxReachabilityUnknown
+        current_context:
+          type: object
+          additionalProperties:
+            type: string
+        context_source:
+          type: string
+          enum:
+            - native
+            - all_cli
+          x-enum-varnames:
+            - CliToolEntryContextSourceNative
+            - CliToolEntryContextSourceAllCli
+        supported_installers:
+          type: array
+          items:
+            $ref: "#/components/schemas/CliToolInstaller"
+        preferred_installer:
+          $ref: "#/components/schemas/CliToolInstaller"
+        can_install:
+          type: boolean
+        install_blocked_reason:
+          type: string
+          enum:
+            - airgap
+            - missing_installer
+            - unsupported_os
+          x-enum-varnames:
+            - CliToolEntryInstallBlockedReasonAirgap
+            - CliToolEntryInstallBlockedReasonMissingInstaller
+            - CliToolEntryInstallBlockedReasonUnsupportedOs
+        login_command:
+          type: string
+        sandbox_login_command:
+          type: string
+        active_job_id:
+          type: string
+    CliToolInstaller:
+      type: string
+      enum:
+        - brew
+        - npm
+      x-enum-varnames:
+        - CliToolInstallerBrew
+        - CliToolInstallerNpm
+    CliToolAction:
+      type: string
+      enum:
+        - install
+        - upgrade
+        - uninstall
+      x-enum-varnames:
+        - CliToolActionInstall
+        - CliToolActionUpgrade
+        - CliToolActionUninstall
+    CliToolJobRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - tool_id
+        - action
+      properties:
+        tool_id:
+          type: string
+          enum:
+            - gh
+            - linear
+            - glab
+            - obsidian
+            - opencli
+            - rg
+            - fd
+            - yq
+            - uv
+            - just
+            - rclone
+            - all-cli
+            - vercel
+            - wrangler
+            - railway
+            - netlify
+            - aws
+            - docker
+            - kubectl
+          x-enum-varnames:
+            - CliToolJobRequestToolIdGh
+            - CliToolJobRequestToolIdLinear
+            - CliToolJobRequestToolIdGlab
+            - CliToolJobRequestToolIdObsidian
+            - CliToolJobRequestToolIdOpencli
+            - CliToolJobRequestToolIdRg
+            - CliToolJobRequestToolIdFd
+            - CliToolJobRequestToolIdYq
+            - CliToolJobRequestToolIdUv
+            - CliToolJobRequestToolIdJust
+            - CliToolJobRequestToolIdRclone
+            - CliToolJobRequestToolIdAllCli
+            - CliToolJobRequestToolIdVercel
+            - CliToolJobRequestToolIdWrangler
+            - CliToolJobRequestToolIdRailway
+            - CliToolJobRequestToolIdNetlify
+            - CliToolJobRequestToolIdAws
+            - CliToolJobRequestToolIdDocker
+            - CliToolJobRequestToolIdKubectl
+        action:
+          $ref: "#/components/schemas/CliToolAction"
+        installer:
+          type: string
+          enum:
+            - auto
+            - brew
+            - npm
+          x-enum-varnames:
+            - CliToolJobRequestInstallerAuto
+            - CliToolJobRequestInstallerBrew
+            - CliToolJobRequestInstallerNpm
+    CliToolJobStarted:
+      type: object
+      required:
+        - job_id
+        - tool_id
+        - action
+        - installer
+        - command_preview
+        - status
+        - started_at
+      properties:
+        job_id:
+          type: string
+        tool_id:
+          type: string
+        action:
+          $ref: "#/components/schemas/CliToolAction"
+        installer:
+          $ref: "#/components/schemas/CliToolInstaller"
+        command_preview:
+          type: string
+        status:
+          type: string
+          enum:
+            - running
+          x-enum-varnames:
+            - CliToolJobStartedStatusRunning
+        started_at:
+          type: string
+          format: date-time
+    CliToolJob:
+      type: object
+      required:
+        - job_id
+        - tool_id
+        - action
+        - installer
+        - status
+        - started_at
+        - command_preview
+        - log_lines
+        - next_cursor
+      properties:
+        job_id:
+          type: string
+        tool_id:
+          type: string
+        action:
+          $ref: "#/components/schemas/CliToolAction"
+        installer:
+          $ref: "#/components/schemas/CliToolInstaller"
+        status:
+          type: string
+          enum:
+            - running
+            - succeeded
+            - failed
+            - cancelled
+          x-enum-varnames:
+            - CliToolJobStatusRunning
+            - CliToolJobStatusSucceeded
+            - CliToolJobStatusFailed
+            - CliToolJobStatusCancelled
+        exit_code:
+          type: integer
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+        command_preview:
+          type: string
+        log_lines:
+          type: array
+          items:
+            type: string
+        next_cursor:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+        error_code:
+          type: string
+        error_message:
+          type: string

@@ -89,7 +89,7 @@ export function groupRunningTasksByRoom(
 export function useRoomActivity(
   tenantId: string,
   enabled: boolean,
-  options?: { intervalMs?: number },
+  options?: { intervalMs?: number; refreshOnMount?: boolean },
 ) {
   const { client } = useTeamHubRuntime();
   const intervalMs = options?.intervalMs ?? 5_000;
@@ -104,6 +104,7 @@ export function useRoomActivity(
       ),
     enabled,
     staleTime: 5_000,
+    refetchOnMount: options?.refreshOnMount ? "always" : true,
     refetchInterval: intervalMs,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: "always",
@@ -173,6 +174,9 @@ export function useRoomActivity(
     failedRoomIds,
     failedRooms,
     failedRoomsByRoomId,
+    ...(options?.refreshOnMount
+      ? { checking: !activity.isFetchedAfterMount && activity.isFetching }
+      : {}),
     isHealthy: healthy,
     runningRoomIds,
     runningTasks,

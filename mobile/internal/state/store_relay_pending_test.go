@@ -500,6 +500,11 @@ func TestRelayPendingSurfacesRejectionAndExpiryWithoutHanging(t *testing.T) {
 	if _, err := store.PairWithRelayURI(context.Background(), pairURI); err != nil {
 		t.Fatalf("PairWithRelayURI: %v", err)
 	}
+	ctx := store.ConnectionContext()
+	h, ok := cfgStore.ActiveHost()
+	if !ok {
+		t.Fatal("missing pending profile")
+	}
 	gw.rejectLive("PAIRING_EXPIRED")
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -513,6 +518,13 @@ func TestRelayPendingSurfacesRejectionAndExpiryWithoutHanging(t *testing.T) {
 	cur := store.Snapshot()
 	if cur.Phase != PhaseDisconnected || cur.RelayPendingCode != "" || cur.TransientError == "" {
 		t.Fatalf("expected clean failure after expiry, got phase=%q code=%q err=%q", cur.Phase, cur.RelayPendingCode, cur.TransientError)
+	}
+	empty := ""
+	if err := store.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	if snap := store.Snapshot(); ctx.Err() == nil || snap.ActiveEndpoint != "" || snap.RelayEncrypted || snap.RouteDiagnostics.ActiveTier != "" {
+		t.Fatal("expired pairing retained the old connection after clearing its key")
 	}
 }
 
@@ -883,4 +895,464 @@ func TestMergeRelayWelcomeFencedAgainstStaleGenerationAndHostSwitch(t *testing.T
 
 	// Sanity check api import stays used for compile clarity.
 	_ = api.ErrUnauthorized
+}
+
+// Use the loopback gateway without an SSE reader so the test controls
+// identity verification independently of the live Noise connection.
+func openEditableRelay(t *testing.T) (*AppStore, *api.Client, config.HostProfile) {
+	t.Helper()
+	return openEditableRelayWithHandler(t, testTeamHubMux(0))
+}
+
+func openEditableRelayWithHandler(t *testing.T, handler http.Handler) (*AppStore, *api.Client, config.HostProfile) {
+	t.Helper()
+	host, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phone, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := &pendingTestGateway{key: host, approved: true, apiHandler: handler}
+	url := "ws" + strings.TrimPrefix(gw.start(t).URL, "http")
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	h := config.HostProfile{
+		ID: "edit", Mode: config.HostModeRelay, AddedAt: time.Unix(1, 0),
+		HostPublicKey: relaytransport.EncodeKey(host.Public), RelayHostID: relaytransport.HostIDOf(host.Public),
+		PhoneID: "original", AccountEmail: "original@example.invalid",
+		ManualRelayURL: url, RelayURL: url, RelayListKnown: true,
+	}
+	if err := cfg.SavePairing(h, func() error { return cfg.SaveNoisePrivateKey(h.ID, phone.Private) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(h.ID); err != nil {
+		t.Fatal(err)
+	}
+	client, err := api.NewClient(api.ClientConfig{
+		Mode: api.AuthModeRelay, HostPublicKey: h.HostPublicKey, PhonePrivateKey: phone.Private, RelayURL: url,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	t.Cleanup(s.Close)
+	s.client, s.phase, s.identityHostID, s.profileAddedAt = client, PhaseConnected, h.ID, h.AddedAt
+	s.workspaceKey = config.BindCredentials("", phone.Private)
+	s.connGen = 1
+	if _, err := client.RelayTransport().EnsureConnected(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.syncClientRouteLocked(client)
+	if s.activeRouteTier != relaytransport.RouteRelay || client.RelayTransport().Session() == nil {
+		t.Fatal("no active Relay route")
+	}
+	return s, client, h
+}
+
+func TestRelayLiveEditWhileIdentityUnavailable(t *testing.T) {
+	for _, step := range []string{"unverified", "paused", "verified"} {
+		t.Run(step, func(t *testing.T) {
+			s, client, h := openEditableRelay(t)
+			if step != "unverified" {
+				me := &api.CurrentIdentity{Account: api.Account{ID: "original"}}
+				if err := s.bindWorkspace(t.Context(), client, s.connGen, 1, me, "team"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step == "paused" {
+				s.mu.Lock()
+				s.pauseWorkspaceLocked()
+				s.mu.Unlock()
+			}
+			route := "wss://replacement.invalid"
+			if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{RelayURL: &route, PreferredRoute: new(config.RoutePreferenceRelay)}); err != nil {
+				t.Fatal(err)
+			}
+			tr := client.RelayTransport()
+			if tr.Diagnostics().PreferredRoute != relaytransport.RouteRelay {
+				t.Fatal("route preference did not reach the transport")
+			}
+			if got := tr.Candidates(); len(got) != 1 || got[0].URL != route || tr.Session() != nil {
+				t.Fatal("withdrawn Relay connection or stale retry route retained")
+			}
+			snap := s.Snapshot()
+			if snap.ActiveEndpoint != "" || snap.ActiveRouteTier != "" || snap.RelayEncrypted || snap.RouteDiagnostics.ActiveTier != "" {
+				t.Fatal("withdrawn route still visible")
+			}
+			if step != "verified" && (snap.WorkspaceVerified || s.SessionFor(t.Context()).Client != nil) {
+				t.Fatal("route edit authorized content")
+			}
+		})
+	}
+}
+
+func TestRelayLiveKeyEditRetiresOldClient(t *testing.T) {
+	for _, edit := range []string{"replace", "clear"} {
+		t.Run(edit, func(t *testing.T) {
+			s, client, h := openEditableRelay(t)
+			gen, binding := s.connGen, s.workspaceKey
+			me := &api.CurrentIdentity{Account: api.Account{ID: "original"}}
+			if err := s.bindWorkspace(t.Context(), client, gen, 1, me, "team"); err != nil {
+				t.Fatal(err)
+			}
+			original, _ := s.cfg.ActiveHost()
+			if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &h.HostPublicKey}); err != nil {
+				t.Fatal(err)
+			}
+			if !s.cfg.CanResumeWorkspace(original, binding) || client.RelayTransport().Session() == nil {
+				t.Fatal("unchanged form retired a valid pairing")
+			}
+			key, wantID := "", ""
+			if edit == "replace" {
+				next, err := relaytransport.GenerateKeyPair()
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, wantID = relaytransport.EncodeKey(next.Public), relaytransport.HostIDOf(next.Public)
+			}
+			if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &key}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.bindWorkspace(t.Context(), client, gen, 2, me, "team"); err == nil {
+				t.Fatal("old connection authenticated a different computer")
+			}
+			s.mergeRelayWelcome(h.ID, gen, h.AddedAt, relaytransport.WelcomePayload{PhoneID: "late"})
+			after, _ := s.cfg.ActiveHost()
+			if after.HostPublicKey != key || after.RelayHostID != wantID || after.AddedAt.Equal(h.AddedAt) ||
+				after.PhoneID != "" || after.AccountID != "" || after.AccountEmail != "" || after.TenantID != "" ||
+				s.cfg.CanResumeWorkspace(original, binding) {
+				t.Fatal("old profile identity survived a computer key change")
+			}
+			if snap := s.Snapshot(); snap.WorkspaceVerified || snap.WorkspaceScope != "" || snap.RelayEncrypted || snap.ActiveEndpoint != "" || client.RelayTransport().Session() != nil || s.Client() != nil {
+				t.Fatal("retired client still active")
+			}
+		})
+	}
+}
+
+func TestRelayPendingPairingEdits(t *testing.T) {
+	for _, edit := range []string{"route", "replace", "clear", "revoked"} {
+		t.Run(edit, func(t *testing.T) {
+			key, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := &pendingTestGateway{key: key, code: "901234", apiHandler: testTeamHubMux(0)}
+			uri, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
+				Name: "Pending", Invite: "pending_edit", HostKey: relaytransport.EncodeKey(key.Public),
+				Relay: "ws" + strings.TrimPrefix(gw.start(t).URL, "http"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+			t.Cleanup(s.Close)
+			h, err := s.PairWithRelayURI(t.Context(), uri)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := s.ConnectionContext()
+			s.mu.RLock()
+			client, gen := s.client, s.connGen
+			s.mu.RUnlock()
+			if client == nil || s.Snapshot().RelayPendingCode != gw.code || s.Client() != nil {
+				t.Fatal("expected approval wait without workspace access")
+			}
+			tr := client.RelayTransport()
+			pending := tr.Session()
+			if pending == nil || !pending.Pending() {
+				t.Fatal("missing pending Noise session")
+			}
+			if edit == "route" {
+				// Explicit withdrawal removes the invite URL from the advertised
+				// fallbacks. A manual preference alone should leave fallbacks intact.
+				s.mergeRelayWelcome(h.ID, gen, h.AddedAt, relaytransport.WelcomePayload{Relays: []relaytransport.RelayEndpoint{}})
+				replacement := &pendingTestGateway{key: key, code: "901235", apiHandler: testTeamHubMux(0)}
+				route := "ws" + strings.TrimPrefix(replacement.start(t).URL, "http")
+				if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{RelayURL: &route, PreferredRoute: new(config.RoutePreferenceRelay)}); err != nil {
+					t.Fatal(err)
+				}
+				if tr.Session() == pending || tr.Diagnostics().PreferredRoute != relaytransport.RouteRelay {
+					t.Fatal("pending client kept withdrawn route or old preference")
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				for s.Snapshot().RelayPendingCode != replacement.code && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if snap := s.Snapshot(); snap.RelayPendingCode != replacement.code || snap.ActiveEndpoint != route || snap.WorkspaceVerified || s.Client() != nil {
+					t.Fatal("approval wait did not move to the new relay in isolation")
+				}
+				return
+			}
+			if edit == "revoked" {
+				s.handleRelayRevoked(h.ID, gen, &relaytransport.RefusedError{Code: "PHONE_REMOVED"})
+				if s.Snapshot().Phase != PhaseExpired {
+					t.Fatal("expected an expired pairing")
+				}
+			}
+			publicKey := ""
+			if edit == "replace" {
+				next, err := relaytransport.GenerateKeyPair()
+				if err != nil {
+					t.Fatal(err)
+				}
+				publicKey = relaytransport.EncodeKey(next.Public)
+			}
+			if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &publicKey}); err != nil {
+				t.Fatal(err)
+			}
+			if ctx.Err() == nil || tr.Session() != nil {
+				t.Fatal("retired computer still awaiting approval")
+			}
+			// Deliver an approval already read by the old waiter before cancellation.
+			s.activateApprovedRelayHost(ctx, gen, h, client)
+			if saved, ok := cfg.Host(h.ID); !ok || !saved.LastConnectedAt.Equal(h.LastConnectedAt) {
+				t.Fatal("late approval recorded a connection on the replacement profile")
+			}
+			if snap := s.Snapshot(); snap.Phase != PhaseDisconnected || snap.RelayPendingCode != "" || snap.WorkspaceVerified || s.Client() != nil {
+				t.Fatal("late approval activated the retired computer")
+			}
+		})
+	}
+}
+
+func TestRelayEditWithdrawsLegacyProbe(t *testing.T) {
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	h := config.HostProfile{ID: "legacy", Mode: config.HostModeCompanion, PrimaryURL: "https://legacy.invalid", AddedAt: time.Unix(1, 0), RelayURL: "wss://legacy.invalid"}
+	if err := cfg.UpsertHost(h); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(h.ID); err != nil {
+		t.Fatal(err)
+	}
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	t.Cleanup(s.Close)
+	probe, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.phase, s.identityHostID, s.profileAddedAt, s.connectCancel = PhaseConnecting, h.ID, h.AddedAt, cancel
+	s.connGen = 7
+	if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{RelayURL: &h.RelayURL}); err != nil || probe.Err() != nil {
+		t.Fatalf("unchanged legacy URL interrupted probe: %v", err)
+	}
+	empty := ""
+	if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{RelayURL: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	if after, ok := cfg.ActiveHost(); !ok || len(after.EffectiveRelayURLs()) != 0 || probe.Err() == nil || s.connGen == 7 {
+		t.Fatal("withdrawn legacy relay can still be installed by an in-flight probe")
+	}
+}
+
+func TestRelayLateRefreshCannotRecordReplacement(t *testing.T) {
+	s, client, h := openEditableRelay(t)
+	gen := s.connGen
+	if !s.recordRefreshedConnection(t.Context(), gen, h, client) {
+		t.Fatal("current connection rejected")
+	}
+	before, _ := s.cfg.Host(h.ID)
+	if before.LastConnectedAt.IsZero() {
+		t.Fatal("current connection was not recorded")
+	}
+	key, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := relaytransport.EncodeKey(key.Public)
+	if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &next}); err != nil {
+		t.Fatal(err)
+	}
+	if s.recordRefreshedConnection(t.Context(), gen, h, client) {
+		t.Fatal("late refresh accepted after key replacement")
+	}
+	after, _ := s.cfg.Host(h.ID)
+	if after.HostPublicKey != next || !before.LastConnectedAt.Equal(after.LastConnectedAt) {
+		t.Fatal("retired connection recorded on the replacement profile")
+	}
+}
+
+func TestRelayRePairFencesActivationBeforeReconnect(t *testing.T) {
+	s, client, h := openEditableRelay(t)
+	gen := s.connGen
+	// Stop between saving a fresh pairing and starting connectHost. Both
+	// references held by the old connection still agree with each other.
+	replacement := h
+	replacement.AddedAt = h.AddedAt.Add(time.Second)
+	replacement.PhoneID = "replacement"
+	if err := s.cfg.SavePairing(replacement, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if s.recordRefreshedConnection(t.Context(), gen, h, client) {
+		t.Error("old refresh stamped a newly paired profile")
+	}
+	s.mu.Lock()
+	s.phase = PhaseConnecting
+	s.mu.Unlock()
+	// A late approval may have re-read the new profile by host ID.
+	s.activateApprovedRelayHost(t.Context(), gen, replacement, client)
+	s.mu.RLock()
+	phase, stream := s.phase, s.stream
+	s.mu.RUnlock()
+	active, ok := s.cfg.ActiveHost()
+	if !ok || active.PhoneID != replacement.PhoneID || !active.LastConnectedAt.IsZero() ||
+		phase != PhaseConnecting || stream != nil {
+		t.Fatal("old approval activated a newly paired host")
+	}
+}
+
+func TestRelayRevokedBeforeRealtimeInstall(t *testing.T) {
+	s, client, _ := openEditableRelay(t)
+	gen := s.connGen
+	s.mu.Lock()
+	s.phase = PhaseExpired
+	s.mu.Unlock()
+	s.startRealtime(client, gen)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.stream != nil || s.streamCancel != nil {
+		t.Fatal("installed a stream after pairing revocation")
+	}
+}
+
+func TestRelayRevokedDuringInitialRefresh(t *testing.T) {
+	for _, mode := range []string{"finishRelayActivation", "connectHost", "afterPair"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			// Revoke after the request is sent, before the initial identity response arrives.
+			started := make(chan struct{}, 1)
+			proceed := make(chan struct{})
+			base := testTeamHubMux(0)
+			var once sync.Once
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v0/me" {
+					once.Do(func() {
+						started <- struct{}{}
+						select {
+						case <-proceed:
+						case <-ctx.Done():
+						}
+					})
+				}
+				base.ServeHTTP(w, r)
+			})
+			s, client, h := openEditableRelayWithHandler(t, handler)
+			done := make(chan error, 1)
+			go func() {
+				switch mode {
+				case "finishRelayActivation":
+					done <- s.finishRelayActivation(ctx, ctx, s.connGen, h, client)
+				case "connectHost":
+					done <- s.ConnectHost(ctx, h.ID)
+				default:
+					done <- s.connectHost(s.beginSelection(ctx), h.ID, true)
+				}
+			}()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("ended before identity request: %v", err)
+			case <-ctx.Done():
+				t.Fatal("identity request timeout")
+			}
+			s.mu.RLock()
+			gen := s.connGen
+			s.mu.RUnlock()
+			errRevoked := &relaytransport.RefusedError{Code: "PHONE_REMOVED"}
+			s.handleRelayRevoked(h.ID, gen, errRevoked)
+			close(proceed)
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("activation timeout")
+			}
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			if s.phase != PhaseExpired || s.sseState != realtime.StateExpired {
+				t.Errorf("lost expiry on refresh completion: phase=%s sse=%s", s.phase, s.sseState)
+			}
+			if s.stream != nil || s.streamCancel != nil {
+				t.Error("installed a new stream after revocation")
+			}
+			if s.transientError != api.PresentError(errRevoked) {
+				t.Error("late refresh replaced the revocation error")
+			}
+		})
+	}
+}
+
+func TestSavedHostAccountSwitchRecoversAfterTenantOutage(t *testing.T) {
+	// B has no actor to fall back to. Keep the stream handshake pending until
+	// we have checked that A cannot resume and B has no workspace yet.
+	recoverTenants := make(chan struct{})
+	base := testTeamHubMux(0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/me":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"account":{"id":"account_b"},"actors":[]}`))
+			return
+		case "/v0/tenants":
+			select {
+			case <-recoverTenants:
+			default:
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		case "/v0/events":
+			select {
+			case <-recoverTenants:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		base.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	h := config.HostProfile{
+		ID: "saved", Mode: config.HostModeCompanion, AddedAt: time.Unix(1, 0),
+		PrimaryURL: srv.URL, AllowPlainHTTP: true, AccountID: "account_a", TenantID: "ten_1",
+	}
+	const token = "test-credential"
+	if err := cfg.SavePairing(h, func() error { return cfg.SaveSecret(h.ID, token) }); err != nil {
+		t.Fatal(err)
+	}
+	key := config.BindCredentials(token, nil)
+	if err := cfg.RememberWorkspace(h, key); err != nil || !cfg.CanResumeWorkspace(h, key) {
+		t.Fatalf("could not seed original owner: %v", err)
+	}
+	changed := make(chan struct{}, 1)
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir(), OnNotify: func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}})
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	if err := s.ConnectHost(ctx, h.ID); err == nil || identityDenied(err) {
+		t.Fatalf("want transient tenant error, got %v", err)
+	}
+	snap := s.Snapshot()
+	if snap.Phase != PhaseReconnecting || snap.TransientError == "" {
+		t.Fatalf("expected a retryable tenant failure, got phase %v", snap.Phase)
+	}
+	if cfg.CanResumeWorkspace(h, key) || snap.WorkspaceVerified || snap.WorkspaceScope != "" || s.OutboxSession().Client != nil {
+		t.Fatal("workspace or replay authority survived an unconfirmed account switch")
+	}
+	close(recoverTenants)
+	for {
+		select {
+		case <-changed:
+			snap = s.Snapshot()
+			if snap.Phase == PhaseConnected && snap.WorkspaceVerified && snap.WorkspaceScope == config.WorkspaceScope(h, "account_b", h.TenantID) {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("stream did not recover the new account")
+		}
+	}
 }

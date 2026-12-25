@@ -46,6 +46,11 @@ const LazyConnectorsPanel = lazy(() =>
     default: mod.ToolConnectorsPanel,
   })),
 );
+const LazyCliToolsPanel = lazy(() =>
+  import("./panels/tool-cli-tools-panel").then((mod) => ({
+    default: mod.ToolCliToolsPanel,
+  })),
+);
 const LazyCredentialVaultPanel = lazy(() =>
   import("./panels/tool-credential-vault-panel").then((mod) => ({
     default: mod.ToolCredentialVaultPanel,
@@ -161,6 +166,8 @@ export function SettingsToolDetailPage() {
             return <LazyUiWidgetsPanel />;
           case "connectors":
             return <LazyConnectorsPanel />;
+          case "cli-tools":
+            return <LazyCliToolsPanel />;
           case "credential-vault":
             return <LazyCredentialVaultPanel />;
           case "deepseek-extensions":

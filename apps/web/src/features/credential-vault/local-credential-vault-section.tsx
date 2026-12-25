@@ -20,6 +20,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { CredentialVaultEntryDialog } from "./credential-vault-entry-dialog";
@@ -487,7 +488,7 @@ export function LocalCredentialVaultSection({
               />
               <input
                 aria-label={t(m.searchPlaceholder)}
-                className="h-9 w-full rounded-lg border border-border bg-background pr-3 pl-8 text-xs text-foreground focus:border-ring focus:outline-none"
+                className="h-9 w-full rounded-lg border border-border bg-background pr-3 pl-8 text-xs text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onChange={(event) => setSearchQuery(event.target.value)}
                 placeholder={t(m.searchPlaceholder)}
                 type="search"
@@ -507,7 +508,7 @@ export function LocalCredentialVaultSection({
                 <button
                   aria-pressed={kindFilter === filterKey}
                   className={cn(
-                    "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                    "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     kindFilter === filterKey
                       ? "bg-app-hover text-app-ink"
                       : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -571,10 +572,10 @@ export function LocalCredentialVaultSection({
                             icon={kindIcon(entry.kind)}
                             size={15}
                           />
-                          <span className="truncate text-sm font-medium text-foreground">
+                          <span className="min-w-0 truncate text-sm font-medium text-foreground">
                             {entry.title}
                           </span>
-                          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                          <code className="min-w-0 max-w-full rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
                             {entry.vault_ref}
                           </code>
                           <StatusPill tone="neutral">
@@ -607,7 +608,7 @@ export function LocalCredentialVaultSection({
                           <span className="sr-only">{t(m.domainsLabel)}:</span>
                           {entry.domains.map((domain) => (
                             <span
-                              className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                              className="min-w-0 max-w-full rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-foreground [overflow-wrap:anywhere]"
                               key={domain}
                             >
                               {domain}
@@ -615,7 +616,7 @@ export function LocalCredentialVaultSection({
                           ))}
                           {entry.tags?.map((tag) => (
                             <span
-                              className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] text-primary"
+                              className="min-w-0 max-w-full rounded-full bg-primary/10 px-2 py-0.5 text-[11px] text-primary [overflow-wrap:anywhere]"
                               key={tag}
                             >
                               #{tag}
@@ -626,6 +627,13 @@ export function LocalCredentialVaultSection({
 
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <Button
+                          aria-label={t(
+                            isRevealed
+                              ? a11y.hideCredentialTarget
+                              : a11y.revealCredentialTarget,
+                            { title: entry.title },
+                          )}
+                          aria-pressed={isRevealed}
                           data-voice-risk="never"
                           loading={revealingRef === entry.vault_ref}
                           onClick={() =>
@@ -642,6 +650,9 @@ export function LocalCredentialVaultSection({
                           {isRevealed ? t(m.hideAction) : t(m.revealAction)}
                         </Button>
                         <Button
+                          aria-label={t(a11y.editCredentialTarget, {
+                            title: entry.title,
+                          })}
                           data-voice-risk="never"
                           onClick={() => void handleOpenEdit(entry)}
                           size="compact"
@@ -654,6 +665,10 @@ export function LocalCredentialVaultSection({
                         {isConfirmingDelete ? (
                           <>
                             <Button
+                              aria-label={t(
+                                a11y.confirmDeleteCredentialTarget,
+                                { title: entry.title },
+                              )}
                               data-voice-risk="never"
                               loading={mutating}
                               onClick={() => void handleDelete(entry.vault_ref)}
@@ -676,7 +691,9 @@ export function LocalCredentialVaultSection({
                           </>
                         ) : (
                           <Button
-                            aria-label={`${t(m.deleteAction)} ${entry.title}`}
+                            aria-label={t(a11y.deleteCredentialTarget, {
+                              title: entry.title,
+                            })}
                             data-voice-risk="never"
                             onClick={() => setConfirmDeleteRef(entry.vault_ref)}
                             size="compact"
@@ -699,13 +716,13 @@ export function LocalCredentialVaultSection({
                           {t(m.revealedNotice)}
                         </p>
                         {secret.kind === "login" ? (
-                          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
                             {secret.username ? (
                               <>
                                 <dt className="text-muted-foreground">
                                   {t(m.fieldUsername)}
                                 </dt>
-                                <dd className="font-mono text-foreground select-all">
+                                <dd className="min-w-0 font-mono text-foreground select-all [overflow-wrap:anywhere]">
                                   {secret.username}
                                 </dd>
                               </>
@@ -715,7 +732,7 @@ export function LocalCredentialVaultSection({
                                 <dt className="text-muted-foreground">
                                   {t(m.fieldPassword)}
                                 </dt>
-                                <dd className="font-mono text-foreground select-all">
+                                <dd className="min-w-0 font-mono text-foreground select-all [overflow-wrap:anywhere]">
                                   {secret.password}
                                 </dd>
                               </>
@@ -723,17 +740,17 @@ export function LocalCredentialVaultSection({
                           </dl>
                         ) : null}
                         {secret.kind === "totp" ? (
-                          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
                             {secret.totp_code ? (
                               <>
                                 <dt className="text-muted-foreground">
                                   {t(m.fieldTotpCode)}
                                 </dt>
-                                <dd className="flex items-center gap-2 font-mono text-sm font-semibold tracking-wider text-foreground">
+                                <dd className="flex min-w-0 flex-wrap items-center gap-2 font-mono text-sm font-semibold tracking-wider text-foreground">
                                   <span>{secret.totp_code}</span>
                                   {typeof secret.totp_remaining_seconds ===
                                   "number" ? (
-                                    <span className="text-[11px] font-normal text-muted-foreground">
+                                    <span className="text-[11px] font-normal tabular-nums text-muted-foreground">
                                       {t(m.fieldTotpCountdown, {
                                         seconds: secret.totp_remaining_seconds,
                                       })}
@@ -747,7 +764,7 @@ export function LocalCredentialVaultSection({
                                 <dt className="text-muted-foreground">
                                   {t(m.fieldTotpSecret)}
                                 </dt>
-                                <dd className="break-all font-mono text-foreground select-all">
+                                <dd className="min-w-0 font-mono text-foreground select-all [overflow-wrap:anywhere]">
                                   {secret.totp_secret}
                                 </dd>
                               </>
@@ -757,14 +774,14 @@ export function LocalCredentialVaultSection({
                         {secret.kind === "contact" &&
                         secret.contact_fields &&
                         typeof secret.contact_fields === "object" ? (
-                          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
                             {Object.entries(secret.contact_fields).map(
                               ([k, v]) => (
                                 <div className="contents" key={k}>
                                   <dt className="text-muted-foreground">
                                     {contactFieldLabel(k, t)}
                                   </dt>
-                                  <dd className="text-foreground select-all">
+                                  <dd className="min-w-0 text-foreground select-all [overflow-wrap:anywhere]">
                                     {v}
                                   </dd>
                                 </div>
@@ -773,7 +790,7 @@ export function LocalCredentialVaultSection({
                           </dl>
                         ) : null}
                         {secret.notes ? (
-                          <p className="mt-1 border-t border-border/60 pt-1 text-[11px] text-muted-foreground">
+                          <p className="mt-1 min-w-0 border-t border-border/60 pt-1 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
                             {t(m.fieldNotes)}: {secret.notes}
                           </p>
                         ) : null}

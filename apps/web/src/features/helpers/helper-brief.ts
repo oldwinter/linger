@@ -1,3 +1,5 @@
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
+
 export type NeverRedlinePresetId =
   | "no_external_send"
   | "no_fabricate_data"
@@ -251,7 +253,7 @@ export function parseDictatedHelperBrief(raw: string): ParsedDictatedBrief {
         clause,
       );
     if (scopeMatch?.[1] && !deliverable) {
-      deliverable = scopeMatch[1].trim().slice(0, 140);
+      deliverable = sliceUnicodeCodePoints(scopeMatch[1].trim(), 140);
       continue;
     }
 
@@ -275,11 +277,16 @@ export function parseDictatedHelperBrief(raw: string): ParsedDictatedBrief {
     });
   }
 
-  const job = (jobSegments.join("; ") || normalized).trim().slice(0, 240);
+  const job = sliceUnicodeCodePoints(
+    (jobSegments.join("; ") || normalized).trim(),
+    240,
+  );
   return {
-    ...(name ? { name: name.slice(0, 40) } : {}),
+    ...(name ? { name: sliceUnicodeCodePoints(name, 40) } : {}),
     job,
-    ...(deliverable ? { deliverable: deliverable.slice(0, 140) } : {}),
+    ...(deliverable
+      ? { deliverable: sliceUnicodeCodePoints(deliverable, 140) }
+      : {}),
     neverRules: dedupeRuleLines(neverRules, MAX_NEVER_REDLINES),
   };
 }
@@ -288,7 +295,7 @@ function splitNeverItems(originalClause: string, tail: string): string[] {
   const keepsPrefix =
     /^(?:never|do\s+not|don't|must\s+not|\u7edd\u5bf9\u4e0d\u80fd|\u7edd\u5bf9\u4e0d\u8981|\u7edd\u4e0d|\u4e0d\u8981)/iu.test(
       originalClause,
-    ) && !/[:\uFF1A]/u.test(originalClause.slice(0, 16));
+    ) && !/[:\uFF1A]/u.test(sliceUnicodeCodePoints(originalClause, 16));
   const rawList = (keepsPrefix ? originalClause : tail)
     .split(/[\u3001,\uFF0C]+|\s+(?:and|or)\s+/iu)
     .map((item) => item.trim())

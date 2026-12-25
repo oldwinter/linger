@@ -1,6 +1,7 @@
 import {
   Camera01Icon,
   Copy01Icon,
+  PencilEdit02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -258,26 +259,42 @@ export function AccountProfileHero({
                 value={name}
               />
             ) : (
-              <h2 className="-ml-2 max-w-full text-xl text-foreground">
-                <button
-                  aria-describedby={editHintId}
-                  className={`text-left ${inlineNameButtonClassName}`}
+              <div className="flex min-w-0 items-center gap-1.5">
+                <h2 className="-ml-2 min-w-0 max-w-full text-xl text-foreground">
+                  <button
+                    aria-describedby={editHintId}
+                    className={`text-left ${inlineNameButtonClassName}`}
+                    disabled={busy}
+                    // A mouse opens the field on double-click so a stray click
+                    // never does; keyboard activation reports no click count.
+                    onClick={(event) => {
+                      if (event.detail === 0) startEditing();
+                    }}
+                    onDoubleClick={startEditing}
+                    title={accountName}
+                    type="button"
+                  >
+                    {accountName}
+                  </button>
+                  <span hidden id={editHintId}>
+                    {t(accountSettingsMessages.editName)}
+                  </span>
+                </h2>
+                <Button
+                  aria-label={t(accountSettingsMessages.editName)}
+                  className="min-h-8 min-w-8 shrink-0 text-muted-foreground hover:text-foreground"
+                  data-testid="account-profile-edit-name-button"
                   disabled={busy}
-                  // A mouse opens the field on double-click so a stray click
-                  // never does; keyboard activation reports no click count.
-                  onClick={(event) => {
-                    if (event.detail === 0) startEditing();
-                  }}
-                  onDoubleClick={startEditing}
-                  title={accountName}
+                  onClick={startEditing}
+                  size="compact"
+                  title={t(accountSettingsMessages.editName)}
+                  tone="ghost"
                   type="button"
                 >
-                  {accountName}
-                </button>
-                <span hidden id={editHintId}>
-                  {t(accountSettingsMessages.editName)}
-                </span>
-              </h2>
+                  <Icon icon={PencilEdit02Icon} size={14} />
+                  <span className="text-xs">{t(commonMessages.edit)}</span>
+                </Button>
+              </div>
             )}
           </div>
         </div>

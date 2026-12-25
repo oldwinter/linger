@@ -538,6 +538,29 @@ func (s *AppStore) effectivePreferences() config.AppPreferences {
 	return s.effectivePreferencesLocked()
 }
 
+// Project the same eligible routes into native host forms and diagnostics
+// as the dialer uses. Keep suppressed legacy entries in storage for rollback.
+func visibleHost(h config.HostProfile) config.HostProfile {
+	if !h.RelayListKnown {
+		for url := range h.RelaySPKIPins {
+			if url != h.ManualRelayURL && relaytransport.RetiredOrigin(url) {
+				delete(h.RelaySPKIPins, url)
+			}
+		}
+		for url := range h.RelayStaticPublicKeys {
+			if url != h.ManualRelayURL && relaytransport.RetiredOrigin(url) {
+				delete(h.RelayStaticPublicKeys, url)
+			}
+		}
+	}
+	h.RelayURLs = h.EffectiveRelayURLs()
+	h.RelayURL = ""
+	if len(h.RelayURLs) > 0 {
+		h.RelayURL = h.RelayURLs[0]
+	}
+	return h
+}
+
 // Snapshot returns a thread-safe point-in-time snapshot for UI rendering.
 func (s *AppStore) Snapshot() Snapshot {
 	s.mu.RLock()
@@ -552,10 +575,17 @@ func (s *AppStore) Snapshot() Snapshot {
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.client != clientRef {
+		liveDiag = nil
+	}
 	prefs := s.effectivePreferencesLocked()
 	hosts := s.cfg.Hosts()
+	for i := range hosts {
+		hosts[i] = visibleHost(hosts[i])
+	}
 	var activeHost *config.HostProfile
 	if h, ok := s.cfg.ActiveHost(); ok {
+		h = visibleHost(h)
 		activeHost = &h
 	}
 	session := s.outboxSessionLocked()
@@ -1187,12 +1217,14 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	connCtx, connCancel := context.WithCancel(ctx)
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s.mu.Lock()
-	if !s.selectionCurrentLocked(ctx) || !s.cfg.PairingComplete(hostID) {
+	current, exists := s.cfg.Host(hostID)
+	if !exists || !current.AddedAt.Equal(profile.AddedAt) || !s.selectionCurrentLocked(ctx) || !s.cfg.PairingComplete(hostID) {
 		s.mu.Unlock()
 		connCancel()
 		sessCancel()
 		return context.Canceled
 	}
+	profile = current
 	if err := s.cfg.SetActiveHost(hostID); err != nil {
 		s.mu.Unlock()
 		connCancel()
@@ -1265,8 +1297,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	client, err := api.NewClient(api.ClientConfig{
 		BaseURL:               profile.PrimaryURL,
 		FallbackURL:           profile.TailscaleURL,
-		RelayURL:              profile.RelayURL,
-		RelayURLs:             profile.RelayURLs,
+		RelayURL:              profile.ManualRelayURL,
+		RelayURLs:             profile.EffectiveRelayURLs(),
 		RelaySPKIPins:         profile.RelaySPKIPins,
 		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
 		LANNoiseURLs:          profile.LANNoiseURLs,
@@ -1403,14 +1435,13 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 
 	if asyncAfterPair {
 		profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-		_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
-
 		s.mu.Lock()
-		if s.connGen != myGen {
+		if !s.currentConnectionLocked(myGen, profile, client) {
 			s.mu.Unlock()
 			connCancel()
 			return context.Canceled
 		}
+		_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 		s.phase = PhaseConnected
 		s.offlineViewingCache = false
 		if !s.rttPinned {
@@ -1451,20 +1482,14 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 					s.notify()
 					return
 				}
-				s.mu.Lock()
-				if s.connGen == myGen {
-					s.phase = PhaseReconnecting
-					s.offlineViewingCache = len(s.rooms) > 0
-					s.transientError = api.PresentError(err)
+				if s.markInitialRefreshRetry(myGen, prof, client, err) {
+					s.notify()
 				}
-				s.mu.Unlock()
-				s.notify()
 				return
 			}
-			if isSuperseded() || bgCtx.Err() != nil {
+			if !s.recordRefreshedConnection(bgCtx, myGen, prof, client) {
 				return
 			}
-			_ = s.cfg.RecordHostConnection(prof.ID, int(client.LastRTT().Milliseconds()))
 			s.drainOutboxes(bgCtx)
 			if prof.PushEnabled {
 				_, _ = s.SyncPushGrant(bgCtx)
@@ -1519,13 +1544,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.notify()
 			return err
 		}
-		s.mu.Lock()
-		if s.connGen == myGen {
-			s.phase = PhaseReconnecting
-			s.offlineViewingCache = len(s.rooms) > 0
-			s.transientError = api.PresentError(err)
+		if !s.markInitialRefreshRetry(myGen, profile, client, err) {
+			return err
 		}
-		s.mu.Unlock()
 		// Start SSE realtime engine even after transient initial refresh failure
 		// so the store recovers automatically once the host comes back online.
 		s.startRealtime(client, myGen)
@@ -1539,14 +1560,13 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
-
 	s.mu.Lock()
-	if s.connGen != myGen {
+	if !s.currentConnectionLocked(myGen, profile, client) {
 		s.mu.Unlock()
 		connCancel()
 		return context.Canceled
 	}
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
 	if !s.rttPinned {
@@ -1575,6 +1595,43 @@ func (s *AppStore) Disconnect() {
 	s.mu.Lock()
 	s.selection++
 	s.disconnectLocked()
+}
+
+// A new pairing may already be saved under the same host ID while an
+// activation still holds the old profile, or has just re-read the new one.
+func (s *AppStore) currentConnectionLocked(gen uint64, profile config.HostProfile, client *api.Client) bool {
+	if s.connGen != gen || s.client != client || s.phase == PhaseExpired {
+		return false
+	}
+	active, ok := s.cfg.ActiveHost()
+	return ok && active.ID == profile.ID && active.AddedAt.Equal(profile.AddedAt) &&
+		s.profileAddedAt.Equal(active.AddedAt)
+}
+
+// A revoked pairing can cancel a refresh without replacing the client or
+// advancing connGen. Never turn its late error into a retryable connection.
+func (s *AppStore) markInitialRefreshRetry(gen uint64, profile config.HostProfile, client *api.Client, err error) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.currentConnectionLocked(gen, profile, client) {
+		return false
+	}
+	s.phase = PhaseReconnecting
+	s.offlineViewingCache = len(s.rooms) > 0
+	s.transientError = api.PresentError(err)
+	return true
+}
+
+// recordRefreshedConnection serializes both asynchronous activation paths with
+// profile edits. A late refresh must not record success for a replacement key.
+func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, profile config.HostProfile, client *api.Client) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || s.identityHostID != profile.ID || !s.currentConnectionLocked(gen, profile, client) {
+		return false
+	}
+	_ = s.cfg.RecordHostConnection(profile.ID, int(client.LastRTT().Milliseconds()))
+	return true
 }
 
 // disconnectLocked consumes the lock and closes detached resources outside it.
@@ -1865,7 +1922,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	}, realtime.StreamOptions{})
 
 	s.mu.Lock()
-	if s.connGen != gen {
+	if s.connGen != gen || s.client != client || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		cancel()
 		return

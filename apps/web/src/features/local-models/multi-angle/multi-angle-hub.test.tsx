@@ -665,7 +665,7 @@ describe("Local Models Multi-Angle Hub", () => {
     expect(screen.getByText("2 packages")).toBeVisible();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Install ONNX Runtime" }),
+      screen.getAllByRole("button", { name: "Install ONNX Runtime" })[0]!,
     );
     expect(onManageAction).toHaveBeenCalledWith({
       action: "install",

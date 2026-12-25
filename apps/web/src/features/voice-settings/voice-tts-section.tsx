@@ -11,6 +11,7 @@ import {
   SettingsCard,
   SettingsSection,
 } from "@/features/settings/settings-ui";
+import { useVoiceDownload } from "@/features/local-models/multi-angle/use-voice-download";
 import { localModelsVoiceEnginesMessages as ve } from "@/features/local-models/multi-angle/voice-engines.messages";
 import {
   formatPhase3TtsVoiceLabel,
@@ -434,6 +435,12 @@ export function VoiceTtsSection({
     settings,
     tenantId,
   });
+  const downloadHint = useVoiceDownload(
+    tenantId,
+    computerId,
+    computerOffline,
+    library.view,
+  );
 
   const localVoices = useMemo(
     () => sortLocalTtsVoices(library.selectedModel?.voices ?? []),
@@ -603,6 +610,7 @@ export function VoiceTtsSection({
               computerId={computerId}
               computerName={computerName}
               computerOffline={computerOffline}
+              downloadHint={downloadHint}
               getPendingAction={library.getPendingAction}
               isError={library.ttsQuery.isError}
               isLoading={library.ttsQuery.isLoading}

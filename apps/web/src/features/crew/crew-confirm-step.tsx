@@ -440,6 +440,7 @@ export function CrewConfirmStep({
         </Button>
         <Button
           data-testid="crew-confirm-apply-button"
+          data-voice-risk="never"
           disabled={
             applying ||
             selectedItems.length === 0 ||

@@ -62,6 +62,13 @@ type credentialSwitchLineage struct {
 }
 
 type quotaCooldownEntry struct {
+	version              uint64
+	limitedAt            time.Time
+	antigravitySubject   string
+	verifiedAt           time.Time
+	probeDone            chan struct{}
+	probeAfter           time.Time
+	probeBackoff         time.Duration
 	runtime              string
 	modelBucket          string
 	accountEmail         string
@@ -75,7 +82,7 @@ type quotaCooldownEntry struct {
 // QuotaCooldownTracker tracks in-memory account-level quota cooldowns for
 // subscription runtimes. Once a runtime exhausts quota, subsequent
 // run.start operations sharing the same credential scope stop before sending
-// a prompt until ResetsAt elapses or Clear is called. A fallback credential
+// a prompt until expiry, explicit clearing or verified quota recovery. A fallback credential
 // can require an ACP handshake to identify the scope.
 type QuotaCooldownTracker struct {
 	mu                   sync.Mutex
@@ -203,6 +210,9 @@ func (t *QuotaCooldownTracker) recordEntryLocked(key string, event QuotaLimitEve
 	existing, exists := t.entries[key]
 	if !exists || !existing.resetsAt.After(now) {
 		entry := &quotaCooldownEntry{
+			version:              1,
+			limitedAt:            now,
+			antigravitySubject:   event.antigravitySubject,
 			runtime:              runtime,
 			modelBucket:          modelBucket,
 			accountEmail:         accountEmail,
@@ -219,6 +229,15 @@ func (t *QuotaCooldownTracker) recordEntryLocked(key string, event QuotaLimitEve
 			ResetsAt:             entry.resetsAt,
 			ParsedResetTime:      entry.parsedResetTime,
 		}
+	}
+	// Every accepted 429 fences pending reads, even if the deadline stays put.
+	existing.version++
+	if now.After(existing.limitedAt) {
+		existing.limitedAt = now
+	}
+	if existing.antigravitySubject != event.antigravitySubject {
+		// A shared scope also hit by a wrapper or uncertain login must expire normally.
+		existing.antigravitySubject = ""
 	}
 	if resetsAt.After(existing.resetsAt) {
 		existing.resetsAt = resetsAt

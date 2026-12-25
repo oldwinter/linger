@@ -7,15 +7,24 @@ import {
   fingerprintRoomDocumentState,
   fingerprintRoomDocumentDeletes,
 } from "@linger/document-model";
-import { IDBFactory } from "fake-indexeddb";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  IDBDatabase,
+  IDBFactory,
+  IDBKeyRange,
+  IDBObjectStore,
+} from "fake-indexeddb";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { IndexeddbPersistence } from "y-indexeddb";
 import * as Y from "yjs";
 
 import { getMailCanvasPersistenceStatus } from "./canvas/canvas-mail-send";
 import { openRoomDocumentSession } from "./room-document-collaboration";
 import {
+  DocumentCopyError,
   getDocumentPersistenceSnapshot,
   hasUnsavedRoomDocumentChanges,
+  ROOM_DOCUMENT_LOCAL_ACK_KEY,
+  roomDocumentLocalCopyName,
 } from "./room-document-local-copies";
 
 const fakes = vi.hoisted(() => ({
@@ -37,42 +46,43 @@ const fakes = vi.hoisted(() => ({
 
 let copies: IDBFactory;
 
-vi.mock("y-indexeddb", () => ({
-  IndexeddbPersistence: class IndexeddbPersistenceFake {
-    db?: IDBDatabase;
-    readonly whenSynced: Promise<void>;
-
-    constructor(name: string, document: Y.Doc) {
-      fakes.persistenceInputs.push({ document, name });
-      this.whenSynced = new Promise((resolve, reject) => {
-        fakes.rejectPersistence = reject;
-        fakes.resolvePersistence = () => {
-          const request = copies.open(name);
-          request.onupgradeneeded = () =>
-            request.result.createObjectStore("custom");
-          request.onerror = () =>
-            reject(request.error ?? new Error("open failed"));
-          request.onsuccess = () => {
-            this.db = request.result;
+// Keep the existing manual hydration boundary. The production store now owns
+// every request, transaction, cancellation, and close behind it.
+vi.mock("./room-document-indexeddb", async (loadOriginal) => {
+  const actual =
+    await loadOriginal<typeof import("./room-document-indexeddb")>();
+  return {
+    ...actual,
+    RoomDocumentStore: class extends actual.RoomDocumentStore {
+      override async hydrate(signal: AbortSignal) {
+        fakes.persistenceInputs.push({
+          document: this.document,
+          name: this.name,
+        });
+        await new Promise<void>((resolve) => {
+          fakes.resolvePersistence = resolve;
+          fakes.rejectPersistence = (error) => {
+            vi.spyOn(copies, "open").mockImplementationOnce(() => {
+              throw error;
+            });
             resolve();
           };
-        };
-      });
-    }
+        });
+        return super.hydrate(signal);
+      }
 
-    async set(key: string, value: unknown) {
-      this.db
-        ?.transaction("custom", "readwrite")
-        .objectStore("custom")
-        .put(value, key);
-    }
+      override async destroy() {
+        await super.destroy();
+        await fakes.persistenceDestroy();
+      }
+    },
+  };
+});
 
-    destroy() {
-      this.db?.close();
-      return fakes.persistenceDestroy();
-    }
-  },
-}));
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 vi.mock("@hocuspocus/provider", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@hocuspocus/provider")>();
@@ -153,6 +163,8 @@ class BlackHoleWebSocket {
 describe("Room Document collaboration", () => {
   beforeEach(() => {
     copies = new IDBFactory();
+    vi.stubGlobal("indexedDB", copies);
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
     fakes.persistenceDestroy.mockClear();
     fakes.persistenceInputs.length = 0;
     fakes.providerConfigurations.length = 0;
@@ -377,6 +389,163 @@ describe("Room Document collaboration", () => {
     expect(fakes.persistenceDestroy).toHaveBeenCalledOnce();
     expect(fakes.providerAttach).not.toHaveBeenCalled();
   });
+
+  const storageInput = {
+    actorId: "storage-actor",
+    collaborationCredential: "credential",
+    documentId: "storage",
+    readOnly: false,
+    runtimeUrl: "wss://documents.example.test/collaboration",
+    schemaVersion: 1,
+    stateHashVersion: 1,
+    user: { actorId: "storage-actor", color: "#000000", name: "Editor" },
+  };
+  function openCopy(
+    overrides: Partial<Parameters<typeof openRoomDocumentSession>[0]> = {},
+  ) {
+    const opening = openRoomDocumentSession({ ...storageInput, ...overrides });
+    fakes.resolvePersistence?.();
+    return opening;
+  }
+
+  it("rejects a rolled-back initial write even after its request succeeds", async () => {
+    const add = IDBObjectStore.prototype.add;
+    vi.spyOn(IDBObjectStore.prototype, "add").mockImplementationOnce(function (
+      this: IDBObjectStore,
+      value,
+    ) {
+      const request = add.call(this, value);
+      request.onsuccess = () => this.transaction.abort();
+      return request;
+    });
+    await expect(openCopy()).rejects.toBeInstanceOf(DocumentCopyError);
+    expect(fakes.providerConfigurations).toHaveLength(0);
+    expect(fakes.websocketDestroy).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the original empty read error and releases the document even if asynchronous cleanup fails", async () => {
+    const original = new Error("");
+    vi.spyOn(IDBObjectStore.prototype, "getAll").mockImplementationOnce(() => {
+      throw original;
+    });
+    fakes.persistenceDestroy.mockRejectedValueOnce(new Error("cleanup"));
+    const opening = openCopy();
+    const destroyed = vi.fn();
+    fakes.persistenceInputs[0]!.document.on("destroy", destroyed);
+    await expect(opening).rejects.toMatchObject({ cause: original });
+    expect(destroyed).toHaveBeenCalledOnce();
+    expect(fakes.websocketDestroy).toHaveBeenCalledOnce();
+    expect(fakes.providerAttach).not.toHaveBeenCalled();
+  });
+
+  it("cancels a pending open and closes its late success without attaching", async () => {
+    const first = await openCopy();
+    await first.destroy();
+    const close = vi.spyOn(IDBDatabase.prototype, "close");
+    const controller = new AbortController();
+    const open = vi.spyOn(copies, "open");
+    const opening = openCopy({ signal: controller.signal });
+    await Promise.resolve();
+    expect(open).toHaveBeenCalledOnce();
+    controller.abort();
+    await expect(opening).rejects.toMatchObject({ name: "AbortError" });
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(fakes.providerAttach).toHaveBeenCalledOnce();
+    expect(fakes.websocketDestroy).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers an edit after quota failure without checkpointing a late ACK", async () => {
+    const onLocalCopyError = vi.fn();
+    const session = await openCopy({ onLocalCopyError });
+    const provider = providerCallbacks();
+    provider.onSynced({ state: true });
+    const quota = new DOMException("private path", "QuotaExceededError");
+    vi.spyOn(IDBObjectStore.prototype, "add").mockImplementationOnce(() => {
+      throw quota;
+    });
+    const put = vi.spyOn(IDBObjectStore.prototype, "put");
+    session.document.getText("draft").insert(0, "unwritten");
+    await vi.waitFor(() => expect(onLocalCopyError).toHaveBeenCalledOnce());
+    expect(onLocalCopyError.mock.calls[0]?.[0]).toMatchObject({ cause: quota });
+    provider.onStateless({
+      payload: JSON.stringify(
+        envelope(session.document, 2, storageInput.documentId),
+      ),
+    });
+    expect(session.getSaveSnapshot().canEdit).toBe(false);
+    expect(session.getSaveSnapshot().status).not.toBe("Saved");
+    await session.destroy();
+    expect(put).not.toHaveBeenCalled();
+    const recovered = await openCopy();
+    try {
+      expect(recovered.document.getText("draft").toJSON()).toBe("unwritten");
+    } finally {
+      await recovered.destroy();
+    }
+  });
+
+  it.each([false, true])(
+    "keeps peer rows, instance and checkpoint across compaction (abort=%s)",
+    async (abort) => {
+      const input = {
+        ...storageInput,
+        documentId: "compaction-" + String(abort),
+      };
+      const name = roomDocumentLocalCopyName(input);
+      const oldDoc = new Y.Doc();
+      const legacy = new IndexeddbPersistence(name, oldDoc);
+      await legacy.whenSynced;
+      oldDoc.getText("old").insert(0, "offline");
+      await legacy.set("linger:copy_id", "legacy-copy");
+      await legacy.set(ROOM_DOCUMENT_LOCAL_ACK_KEY, "prior");
+      const onLocalCopyError = vi.fn();
+      const current = await openCopy({ ...input, onLocalCopyError });
+      const remove = vi.spyOn(IDBObjectStore.prototype, "delete");
+      if (abort)
+        remove.mockImplementationOnce(() => {
+          throw new Error("trim failed");
+        });
+      try {
+        expect(current.document.getText("old").toJSON()).toBe("offline");
+        for (let i = 0; i < 500; i++) {
+          current.document.getText("new").insert(i, "x");
+          if (i === 250) oldDoc.getText("peer").insert(0, "concurrent");
+        }
+        await vi.waitFor(() => expect(remove).toHaveBeenCalled(), {
+          timeout: 8000,
+        });
+        if (abort)
+          await vi.waitFor(() =>
+            expect(onLocalCopyError).toHaveBeenCalledOnce(),
+          );
+        else
+          expect(current.document.getText("peer").toJSON()).toBe("concurrent");
+      } finally {
+        await current.destroy();
+        await legacy.destroy();
+        oldDoc.destroy();
+      }
+      const freshDoc = new Y.Doc();
+      const fresh = new IndexeddbPersistence(name, freshDoc);
+      try {
+        await fresh.whenSynced;
+        expect(await fresh.get("linger:copy_id")).toBe("legacy-copy");
+        expect(await fresh.get(ROOM_DOCUMENT_LOCAL_ACK_KEY)).toBe("prior");
+        expect(freshDoc.getText("peer").toJSON()).toBe("concurrent");
+        expect(freshDoc.getText("old").toJSON()).toBe("offline");
+        if (!abort) expect(freshDoc.getText("new").length).toBe(500);
+      } finally {
+        await fresh.destroy();
+        freshDoc.destroy();
+      }
+      const retry = await openCopy(input);
+      try {
+        expect(retry.document.getText("new").length).toBe(500);
+      } finally {
+        await retry.destroy();
+      }
+    },
+  );
 
   it("opens an incoming-only read session without IndexedDB", async () => {
     const session = await openRoomDocumentSession({
@@ -923,11 +1092,18 @@ describe("Room Document collaboration", () => {
     session.document.getText("draft").insert(0, "Original");
     const original = Y.encodeStateAsUpdate(session.document);
     const ack = JSON.stringify(envelope(session.document, 1, documentId));
+    const checkpoint = vi.spyOn(IDBObjectStore.prototype, "put");
     providerCallbacks().onSynced({ state: true });
     providerCallbacks().onStateless({ payload: ack });
     expect(session.getSaveSnapshot().status).toBe("Saved");
     await Promise.resolve();
     providerCallbacks().onClose();
+    // Keep this fixture's disk image at the last saved version even though
+    // the new store, unlike the old mock, really appends each update.
+    await vi.waitFor(() => expect(checkpoint).toHaveBeenCalled());
+    vi.spyOn(IDBObjectStore.prototype, "add").mockImplementationOnce(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
     session.document.getText("draft").insert(0, "Edited ");
     await session.destroy();
 

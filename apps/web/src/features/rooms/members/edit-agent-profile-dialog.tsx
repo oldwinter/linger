@@ -124,6 +124,7 @@ export function EditAgentProfileDialog({
           </Button>
           {canEdit ? (
             <Button
+              data-voice-risk="never"
               disabled={
                 avatarDisabled ||
                 !name.trim() ||

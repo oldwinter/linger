@@ -1,5 +1,6 @@
 import {
   AiBrain01Icon,
+  ArrowDown01Icon,
   Loading03Icon,
   Settings02Icon,
   Tick02Icon,
@@ -39,7 +40,10 @@ import {
   agentRuntimeUpdate,
   type LocalComputer,
 } from "../../members/agent-move-target";
-import { reasoningEffortLabel } from "../../members/use-agent-model-selection";
+import {
+  reasoningEffortLabel,
+  reasoningEffortShortLabel,
+} from "../../members/use-agent-model-selection";
 import {
   anotherMeQueryKey,
   tenantAgentAvailabilityQueryKey,
@@ -73,9 +77,10 @@ export interface ThinkingEffortPopoverProps {
   readonly roomId?: string;
   readonly tenantId: string;
   readonly updateInFlightRef: MutableRefObject<boolean>;
+  readonly variant?: "standalone" | "capsule-segment";
 }
 
-interface ResolvedEffortModel {
+export interface ResolvedEffortModel {
   readonly allowed: readonly TeamHubAgentReasoningEffort[];
   readonly computerId: string;
   readonly currentEffort: TeamHubAgentReasoningEffort;
@@ -189,7 +194,7 @@ function computePopoverCoords(triggerRect: DOMRect): PopoverCoords {
   };
 }
 
-function resolveEffortModel(
+export function resolveEffortModel(
   registration: TeamHubTenantAgent,
   computers: readonly LocalComputer[] | undefined,
 ): ResolvedEffortModel | null {
@@ -407,7 +412,7 @@ function ThinkingEffortMenu({
         {allowed.map((effort, index) => {
           const selected = effort === activeEffort;
           const isDefault = effort === defaultEffort;
-          const label = reasoningEffortLabel(effort, t);
+          const label = reasoningEffortShortLabel(effort, t);
           return (
             <button
               aria-checked={selected}
@@ -419,6 +424,7 @@ function ThinkingEffortMenu({
                 optionsDisabled && "cursor-not-allowed opacity-55",
               )}
               data-effort-option={effort}
+              data-voice-risk="never"
               disabled={optionsDisabled}
               key={effort}
               onClick={() => onChooseEffort(effort)}
@@ -651,6 +657,7 @@ export function ThinkingEffortPopover({
   roomId,
   tenantId,
   updateInFlightRef,
+  variant = "standalone",
 }: ThinkingEffortPopoverProps) {
   const t = useT();
   const menuId = useId();
@@ -755,7 +762,7 @@ export function ThinkingEffortPopover({
   const errorMessage =
     errorState?.revisionKey === revisionKey ? errorState.message : null;
   const activeEffort = optimisticEffort ?? resolved.currentEffort;
-  const activeEffortLabel = reasoningEffortLabel(activeEffort, t);
+  const activeEffortLabel = reasoningEffortShortLabel(activeEffort, t);
   const triggerAriaLabel = t(m.thinkingQuickTriggerAria, {
     effort: activeEffortLabel,
   });
@@ -763,6 +770,7 @@ export function ThinkingEffortPopover({
     effort: activeEffortLabel,
   });
   const workspaceGrantInvalid = resolved.workspaceGrantId === null;
+  const isCapsuleSegment = variant === "capsule-segment";
 
   async function handleChooseEffort(nextEffort: TeamHubAgentReasoningEffort) {
     if (
@@ -887,7 +895,10 @@ export function ThinkingEffortPopover({
 
   return (
     <div
-      className="relative inline-flex shrink-0 items-center"
+      className={cn(
+        "relative inline-flex shrink-0 items-center",
+        isCapsuleSegment && "h-full",
+      )}
       data-testid="thinking-effort-switcher"
       ref={containerRef}
     >
@@ -897,11 +908,19 @@ export function ThinkingEffortPopover({
         aria-expanded={isOpen}
         aria-haspopup="menu"
         aria-label={triggerAriaLabel}
-        className={cn(
-          "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[9px] bg-[var(--composer-action-surface)] px-2 text-[12px] font-medium leading-none text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-ink active:scale-[0.97] motion-reduce:transition-none",
-          isOpen && "bg-[var(--composer-action-hover)] text-app-ink",
-          (errorMessage || workspaceGrantInvalid) && "text-app-danger",
-        )}
+        className={
+          isCapsuleSegment
+            ? cn(
+                "inline-flex h-full shrink-0 cursor-pointer items-center gap-1 rounded-r-full py-0 pr-2 pl-1 text-[12px] font-medium leading-none text-app-muted transition-[background-color,color] duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-app-ink motion-reduce:transition-none",
+                isOpen && "bg-[var(--composer-action-hover)] text-app-ink",
+                (errorMessage || workspaceGrantInvalid) && "text-app-danger",
+              )
+            : cn(
+                "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[9px] bg-[var(--composer-action-surface)] px-2 text-[12px] font-medium leading-none text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-ink active:scale-[0.97] motion-reduce:transition-none",
+                isOpen && "bg-[var(--composer-action-hover)] text-app-ink",
+                (errorMessage || workspaceGrantInvalid) && "text-app-danger",
+              )
+        }
         data-effort={activeEffort}
         data-testid="thinking-effort-trigger"
         onClick={() => {
@@ -911,16 +930,35 @@ export function ThinkingEffortPopover({
         title={triggerTooltip}
         type="button"
       >
-        <Icon
-          aria-hidden="true"
-          className={cn(
-            "shrink-0 opacity-80",
-            isPending && "animate-spin motion-reduce:animate-none",
-          )}
-          icon={isPending ? Loading03Icon : AiBrain01Icon}
-          size={13}
-        />
-        <span className="whitespace-nowrap">{activeEffortLabel}</span>
+        {isCapsuleSegment ? (
+          <>
+            <span className="whitespace-nowrap text-[12px] font-medium">
+              {activeEffortLabel}
+            </span>
+            <Icon
+              aria-hidden="true"
+              className={cn(
+                "shrink-0 text-app-muted/80",
+                isPending && "animate-spin motion-reduce:animate-none",
+              )}
+              icon={isPending ? Loading03Icon : ArrowDown01Icon}
+              size={12}
+            />
+          </>
+        ) : (
+          <>
+            <Icon
+              aria-hidden="true"
+              className={cn(
+                "shrink-0 opacity-80",
+                isPending && "animate-spin motion-reduce:animate-none",
+              )}
+              icon={isPending ? Loading03Icon : AiBrain01Icon}
+              size={13}
+            />
+            <span className="whitespace-nowrap">{activeEffortLabel}</span>
+          </>
+        )}
       </button>
 
       {isOpen && coords ? (

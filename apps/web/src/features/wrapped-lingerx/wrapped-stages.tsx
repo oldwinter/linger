@@ -2,6 +2,7 @@ import { ArrowUpRight01Icon, SparklesIcon } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { firstUnicodeChar } from "@/lib/unicode-slice";
 import {
   formatInstalledDate,
   formatPeakHourDisplay,
@@ -879,7 +880,7 @@ export function Act2CrewStage({
                         ][idx % 5],
                       }}
                     >
-                      {privacy ? "•" : agentInitials(ag.name).slice(0, 1)}
+                      {privacy ? "•" : firstUnicodeChar(agentInitials(ag.name))}
                     </span>
                     <span className="lxw-rank-name lxw-sensitive">
                       {privacy ? `${t(m.redactedAgent)} #${idx + 1}` : ag.name}

@@ -3,6 +3,7 @@ import { type Translate, translate } from "@/i18n/language";
 
 import { meetingCompanionMessages as m } from "./meeting-companion.messages";
 import type { CoachCard } from "./types";
+import { voiceCompanionUxMessages as ux } from "./voice-companion-ux.messages";
 
 export interface MeetingTranscriptLine {
   readonly id: string;
@@ -185,12 +186,19 @@ export function buildMeetingCompanionMinutes(input: {
   const title = input.title?.trim() || t(m.livePageTitleWithStamp, { stamp });
   const durationLabel = formatMeetingDuration(durationMs);
 
+  const localizedCaptureMode =
+    input.audioSourceMode === "mic-and-system"
+      ? t(ux.captureModeMicAndSystem)
+      : input.audioSourceMode === "system-only"
+        ? t(ux.captureModeSystemOnly)
+        : t(ux.captureModeMicOnly);
+
   const mdLines: string[] = [
     `# ${title}`,
     "",
     `- **${t(m.livePageDateLabel)}**: ${stamp}`,
     `- **${t(m.livePageDurationLabel)}**: ${durationLabel}`,
-    `- **${t(m.livePageCaptureLabel)}**: ${t(m.livePageCaptureDetail, { mode: input.audioSourceMode })}`,
+    `- **${t(m.livePageCaptureLabel)}**: ${t(m.livePageCaptureDetail, { mode: localizedCaptureMode })}`,
     ...(participants.length > 0
       ? [`- **${t(m.livePageParticipantsLabel)}**: ${participants.join(", ")}`]
       : []),

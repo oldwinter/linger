@@ -4375,6 +4375,7 @@ type RunnerHeartbeat struct {
 	HostRamTotalBytes        *uint64                   `json:"host_ram_total_bytes,omitempty"`
 	HostRamAvailableBytes    *uint64                   `json:"host_ram_available_bytes,omitempty"`
 	HostMemoryPressurePolicy *HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+	CLIToolsSupported        *bool                     `json:"cli_tools_supported,omitempty"`
 	DshExtensionsSupported   *bool                     `json:"dsh_extensions_supported,omitempty"`
 }
 
@@ -4399,6 +4400,7 @@ type RunnerRuntimeDiagnostics struct {
 	WindowsGitBash         *bool               `json:"windows_git_bash,omitempty"`
 	ActiveOperations       []ActiveOperation   `json:"active_operations,omitempty"`
 	AgentRunners           []json.RawMessage   `json:"agent_runners,omitempty"`
+	CLIToolsSupported      *bool               `json:"cli_tools_supported,omitempty"`
 	DshExtensionsSupported *bool               `json:"dsh_extensions_supported,omitempty"`
 	ByokDisplayName        *bool               `json:"byok_display_name,omitempty"`
 }
@@ -4470,19 +4472,20 @@ func (HerdrCoreTerminalStatus) RequiredFields() []string { return []string{"stat
 
 // HerdrCoreEvent mirrors the HerdrCoreEvent schema shape.
 type HerdrCoreEvent struct {
-	Kind     string                   `json:"kind"`
-	Address  string                   `json:"address"`
-	Machine  string                   `json:"machine,omitempty"`
-	Turn     uint64                   `json:"turn"`
-	StatusMs uint64                   `json:"status_ms"`
-	Status   *HerdrCoreTerminalStatus `json:"status,omitempty"`
-	Name     string                   `json:"name,omitempty"`
-	Cwd      string                   `json:"cwd,omitempty"`
-	Title    string                   `json:"title,omitempty"`
-	Template string                   `json:"template,omitempty"`
-	Parent   string                   `json:"parent,omitempty"`
-	Labels   json.RawMessage          `json:"labels,omitempty"`
-	Tail     string                   `json:"tail,omitempty"`
+	Kind              string                   `json:"kind"`
+	Address           string                   `json:"address"`
+	Machine           string                   `json:"machine,omitempty"`
+	Turn              uint64                   `json:"turn"`
+	StatusMs          uint64                   `json:"status_ms"`
+	Status            *HerdrCoreTerminalStatus `json:"status,omitempty"`
+	Name              string                   `json:"name,omitempty"`
+	Cwd               string                   `json:"cwd,omitempty"`
+	Title             string                   `json:"title,omitempty"`
+	Template          string                   `json:"template,omitempty"`
+	Parent            string                   `json:"parent,omitempty"`
+	Labels            json.RawMessage          `json:"labels,omitempty"`
+	Tail              string                   `json:"tail,omitempty"`
+	SuppressPhonePush *bool                    `json:"suppress_phone_push,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a HerdrCoreEvent.

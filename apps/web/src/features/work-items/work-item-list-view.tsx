@@ -45,6 +45,18 @@ import type { useWorkItemSelection } from "./use-work-item-selection";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
+const MOBILE_LIST_MEDIA_QUERY = "(max-width: 639.98px)";
+
+function matchesMobileListViewport(): boolean {
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return false;
+  }
+  return window.matchMedia(MOBILE_LIST_MEDIA_QUERY).matches;
+}
+
 /**
  * Display priority for Grouped Focus List sections: Waiting items surface first
  * so approval-blocked and externally waiting work is immediately visible.
@@ -174,11 +186,31 @@ export function WorkItemListView({
     ReadonlySet<DashboardColumnId>
   >(() => new Set());
   const [recentCompletedOpen, setRecentCompletedOpen] = useState(true);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    matchesMobileListViewport(),
+  );
   const groupRowRefs = useRef<Map<DashboardColumnId, HTMLTableRowElement>>(
+    new Map(),
+  );
+  const mobileGroupRefs = useRef<Map<DashboardColumnId, HTMLElement>>(
     new Map(),
   );
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [hasRightOverflow, setHasRightOverflow] = useState(false);
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mediaQuery = window.matchMedia(MOBILE_LIST_MEDIA_QUERY);
+    const syncViewport = () => setIsMobileViewport(mediaQuery.matches);
+    syncViewport();
+    mediaQuery.addEventListener?.("change", syncViewport);
+    return () => mediaQuery.removeEventListener?.("change", syncViewport);
+  }, []);
 
   const updateRightOverflow = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -219,7 +251,13 @@ export function WorkItemListView({
         handleToggleGroup(groupId);
       }
     }
-    groupRowRefs.current.get(groupId)?.scrollIntoView?.({
+    const desktopNode = groupRowRefs.current.get(groupId);
+    const mobileNode = mobileGroupRefs.current.get(groupId);
+    const target =
+      desktopNode && desktopNode.offsetParent !== null
+        ? desktopNode
+        : (mobileNode ?? desktopNode);
+    target?.scrollIntoView?.({
       behavior: "smooth",
       block: "nearest",
     });
@@ -337,240 +375,174 @@ export function WorkItemListView({
         </div>
       ) : null}
 
-      <div className="relative overflow-hidden rounded-xl border border-app-border bg-card shadow-xs">
+      {isMobileViewport ? (
         <div
-          className="overflow-x-auto"
-          data-testid="work-items-list-scroll"
-          onScroll={updateRightOverflow}
-          ref={scrollContainerRef}
+          className="space-y-3 sm:hidden"
+          data-testid="work-items-mobile-cards"
         >
-          <table
-            aria-label={t(vm.workItemsList)}
-            className={cn(
-              "w-full border-collapse text-left text-sm",
-              !compactForDrawer && "lg:min-w-[960px]",
-            )}
-          >
-            <thead>
-              <tr className="border-b border-app-border bg-muted/40 text-xs font-medium text-muted-foreground">
-                <th className="w-9 px-2 py-2.5 sm:w-10 sm:px-3">
-                  <input
-                    aria-label={t(vm.selectAllItems)}
-                    checked={items.length > 0 && selection.allSelected}
-                    className="size-4 cursor-pointer accent-primary"
-                    disabled={selection.pending || items.length === 0}
-                    onChange={() =>
-                      selection.allSelected
-                        ? selection.deselectAll()
-                        : selection.selectAll()
-                    }
-                    type="checkbox"
-                  />
-                </th>
-                <th className={idColumnClass}>{t(vm.columnId)}</th>
-                <th
+          {groups.map((group) => {
+            const isCollapsed = collapsedGroups.has(group.id);
+            const groupLabel = statusGroupLabel(group.id, t);
+            return (
+              <section
+                className="space-y-2"
+                data-mobile-status-group={group.id}
+                key={group.id}
+                ref={(node) => {
+                  if (node) mobileGroupRefs.current.set(group.id, node);
+                  else mobileGroupRefs.current.delete(group.id);
+                }}
+              >
+                <div
                   className={cn(
-                    "min-w-0 px-2 py-2.5 sm:px-3",
-                    !compactForDrawer && "md:min-w-[14rem]",
+                    "flex items-center justify-between rounded-xl border border-app-border px-3 py-2",
+                    group.id === "waiting"
+                      ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface)/60"
+                      : "bg-muted/35",
                   )}
                 >
-                  {t(vm.columnTitle)}
-                </th>
-                <th className="whitespace-nowrap px-2 py-2.5 sm:px-3">
-                  {t(vm.columnStatus)}
-                </th>
-                <th className="hidden whitespace-nowrap px-2 py-2.5 min-[380px]:table-cell sm:px-3">
-                  {t(vm.columnPriority)}
-                </th>
-                <th className={assigneesColumnClass}>
-                  {t(vm.columnAssignees)}
-                </th>
-                <th className={originRoomColumnClass}>
-                  {t(vm.columnOriginRoom)}
-                </th>
-                <th className={executionColumnClass}>
-                  {t(vm.columnExecution)}
-                </th>
-                <th className={updatedColumnClass}>{t(vm.columnUpdated)}</th>
-                <th className="whitespace-nowrap px-2 py-2.5 text-right sm:px-3">
-                  {t(vm.columnActions)}
-                </th>
-              </tr>
-            </thead>
-            {groups.map((group) => {
-              const isCollapsed = collapsedGroups.has(group.id);
-              const groupLabel = statusGroupLabel(group.id, t);
-              return (
-                <tbody
-                  className="divide-y divide-app-border"
-                  data-status-group={group.id}
-                  key={group.id}
-                >
-                  <tr
-                    className={cn(
-                      "border-t border-app-border",
-                      group.id === "waiting"
-                        ? "border-t-2 border-t-(--app-status-warning-border) bg-(--app-status-warning-surface)/50"
-                        : "bg-muted/25",
-                    )}
-                    ref={(node) => {
-                      if (node) groupRowRefs.current.set(group.id, node);
-                      else groupRowRefs.current.delete(group.id);
-                    }}
+                  <button
+                    aria-expanded={!isCollapsed}
+                    aria-label={t(vm.toggleGroup, { group: groupLabel })}
+                    className="inline-flex min-h-8 items-center gap-2 rounded-md text-xs font-semibold text-app-ink hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                    onClick={() => handleToggleGroup(group.id)}
+                    type="button"
                   >
-                    <td className="px-2 py-1.5 sm:px-3" colSpan={10}>
-                      <button
-                        aria-expanded={!isCollapsed}
-                        aria-label={t(vm.toggleGroup, { group: groupLabel })}
-                        className="inline-flex items-center gap-2 rounded-md py-0.5 text-xs font-semibold text-app-ink hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-                        onClick={() => handleToggleGroup(group.id)}
-                        type="button"
-                      >
-                        <Icon
-                          icon={
-                            isCollapsed ? ArrowRight01Icon : ArrowDown01Icon
+                    <Icon
+                      icon={isCollapsed ? ArrowRight01Icon : ArrowDown01Icon}
+                      size={14}
+                    />
+                    <ListStatusBadge status={group.id} />
+                    <span className="tabular-nums text-muted-foreground">
+                      {group.items.length}
+                    </span>
+                  </button>
+                </div>
+                {!isCollapsed ? (
+                  <ul className="space-y-2">
+                    {group.items.map((item) => {
+                      const status = dashboardDisplayColumnFor(item);
+                      const originRoom = item.origin_room_id
+                        ? roomsById.get(item.origin_room_id)
+                        : undefined;
+                      const selected = selection.isSelected(item.id);
+                      const isFocused = item.id === focusedWorkItemId;
+                      const isKeyboardFocused = item.id === keyboardFocusId;
+                      const assignees = Array.isArray(item.assignees)
+                        ? item.assignees
+                        : [];
+                      return (
+                        <li
+                          className={cn(
+                            "rounded-xl border border-app-border bg-card p-3 shadow-xs transition-colors",
+                            selected && "bg-app-selected/40",
+                            isFocused && "bg-app-selected/60",
+                          )}
+                          data-keyboard-focused={
+                            isKeyboardFocused ? "true" : undefined
                           }
-                          size={14}
-                        />
-                        <ListStatusBadge status={group.id} />
-                        <span className="tabular-nums text-muted-foreground">
-                          {group.items.length}
-                        </span>
-                      </button>
-                    </td>
-                  </tr>
-                  {!isCollapsed
-                    ? group.items.map((item) => {
-                        const status = dashboardDisplayColumnFor(item);
-                        const originRoom = item.origin_room_id
-                          ? roomsById.get(item.origin_room_id)
-                          : undefined;
-                        const selected = selection.isSelected(item.id);
-                        const isFocused = item.id === focusedWorkItemId;
-                        const isKeyboardFocused = item.id === keyboardFocusId;
-                        const assignees = Array.isArray(item.assignees)
-                          ? item.assignees
-                          : [];
-                        return (
-                          <tr
-                            className={cn(
-                              "work-item-list-row transition-colors hover:bg-app-hover/60",
-                              selected && "bg-app-selected/40",
-                              isFocused && "bg-app-selected/60",
-                            )}
-                            data-keyboard-focused={
-                              isKeyboardFocused ? "true" : undefined
-                            }
-                            key={item.id}
-                          >
-                            <td className="px-2 py-2.5 align-middle sm:px-3">
-                              <input
-                                aria-label={t(vm.selectItem, {
-                                  title: item.title,
-                                })}
-                                checked={selected}
-                                className="size-4 cursor-pointer accent-primary"
-                                onChange={() => selection.toggle(item.id)}
-                                type="checkbox"
-                              />
-                            </td>
-                            <td
-                              className={cn(
-                                idColumnClass,
-                                "align-middle text-xs font-medium tabular-nums text-muted-foreground",
-                              )}
-                            >
+                          data-mobile-work-item-card={item.id}
+                          key={item.id}
+                        >
+                          <div className="flex items-center gap-2">
+                            <input
+                              aria-label={t(vm.selectItem, {
+                                title: item.title,
+                              })}
+                              checked={selected}
+                              className="size-4 shrink-0 cursor-pointer accent-primary"
+                              onChange={() => selection.toggle(item.id)}
+                              type="checkbox"
+                            />
+                            <span className="text-xs font-medium tabular-nums text-muted-foreground">
                               #{item.number}
-                            </td>
-                            <td
+                            </span>
+                            <ListStatusBadge status={status} />
+                            <span
                               className={cn(
-                                "min-w-0 max-w-[11.5rem] px-2 py-2.5 align-middle sm:max-w-sm sm:px-3",
-                                !compactForDrawer && "md:min-w-[14rem]",
+                                "inline-flex border px-1.5 py-0.5 text-xs font-medium leading-4 [border-radius:var(--app-pill-radius)]",
+                                workItemPriorityBadgeClassName(item.priority),
                               )}
+                              data-priority={item.priority}
                             >
+                              {workItemPriorityLabel(item.priority, t)}
+                            </span>
+                            <div className="ml-auto shrink-0">
+                              <WorkItemCardMenu
+                                item={item}
+                                onDuplicate={onDuplicate}
+                                onResolve={onResolve}
+                                tenantId={tenantId}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="mt-2 min-w-0">
+                            <Link
+                              aria-current={isFocused ? "location" : undefined}
+                              className="block rounded-sm text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere] hover:underline focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              data-keyboard-focus={
+                                isKeyboardFocused ? "true" : undefined
+                              }
+                              data-mobile-work-item-link={item.id}
+                              data-work-item-id={item.id}
+                              onClick={(event) => {
+                                if (
+                                  event.button !== 0 ||
+                                  event.metaKey ||
+                                  event.ctrlKey ||
+                                  event.shiftKey ||
+                                  event.altKey
+                                ) {
+                                  return;
+                                }
+                                event.preventDefault();
+                                onPeek(item, event.currentTarget);
+                              }}
+                              ref={isFocused ? focusedCardRef : undefined}
+                              to={{
+                                pathname: dashboardWorkItemPath(
+                                  tenantId,
+                                  item.id,
+                                ),
+                                search,
+                              }}
+                            >
+                              {item.title}
+                            </Link>
+                            <WorkItemSpecialistBadge
+                              className="mt-1 max-w-full"
+                              item={item}
+                            />
+                            {item.goal_id ? (
                               <Link
-                                aria-current={
-                                  isFocused ? "location" : undefined
-                                }
-                                className="block rounded-sm font-medium text-foreground [overflow-wrap:anywhere] hover:underline focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                data-keyboard-focus={
-                                  isKeyboardFocused ? "true" : undefined
-                                }
-                                data-work-item-id={item.id}
-                                onClick={(event) => {
-                                  if (
-                                    event.button !== 0 ||
-                                    event.metaKey ||
-                                    event.ctrlKey ||
-                                    event.shiftKey ||
-                                    event.altKey
-                                  ) {
-                                    return;
-                                  }
-                                  event.preventDefault();
-                                  onPeek(item, event.currentTarget);
-                                }}
-                                ref={isFocused ? focusedCardRef : undefined}
-                                to={{
-                                  pathname: dashboardWorkItemPath(
-                                    tenantId,
-                                    item.id,
-                                  ),
-                                  search,
-                                }}
+                                className="mt-1.5 inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
                               >
-                                {item.title}
-                              </Link>
-                              <WorkItemSpecialistBadge
-                                className="mt-1 max-w-[10.5rem] sm:max-w-full"
-                                item={item}
-                              />
-                              {item.goal_id ? (
-                                <Link
-                                  className="mt-1 inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                  to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
-                                >
-                                  <Icon
-                                    className="shrink-0"
-                                    icon={Flag01Icon}
-                                    size={11}
-                                  />
-                                  <span className="truncate">
-                                    {item.goal_title || t(m.openGoal)}
-                                  </span>
-                                </Link>
-                              ) : null}
-                              <WorkItemWaitingInlineBasis
-                                item={item}
-                                locale={locale}
-                              />
-                              {item.mandate ? (
-                                <WorkItemMandateNote
-                                  className="mt-0.5"
-                                  mandate={item.mandate}
+                                <Icon
+                                  className="shrink-0"
+                                  icon={Flag01Icon}
+                                  size={11}
                                 />
-                              ) : null}
-                            </td>
-                            <td className="whitespace-nowrap px-2 py-2.5 align-middle sm:px-3">
-                              <ListStatusBadge status={status} />
-                            </td>
-                            <td className="hidden whitespace-nowrap px-2 py-2.5 align-middle min-[380px]:table-cell sm:px-3">
-                              <span
-                                className={cn(
-                                  "inline-flex border px-1.5 py-0.5 text-xs font-medium leading-4 [border-radius:var(--app-pill-radius)]",
-                                  workItemPriorityBadgeClassName(item.priority),
-                                )}
-                                data-priority={item.priority}
-                              >
-                                {workItemPriorityLabel(item.priority, t)}
-                              </span>
-                            </td>
-                            <td
-                              className={cn(
-                                assigneesColumnClass,
-                                "align-middle",
-                              )}
-                            >
+                                <span className="truncate">
+                                  {item.goal_title || t(m.openGoal)}
+                                </span>
+                              </Link>
+                            ) : null}
+                            <WorkItemWaitingInlineBasis
+                              item={item}
+                              locale={locale}
+                            />
+                            {item.mandate ? (
+                              <WorkItemMandateNote
+                                className="mt-1"
+                                mandate={item.mandate}
+                              />
+                            ) : null}
+                          </div>
+
+                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-app-border/60 pt-2 text-xs text-muted-foreground">
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
                               {assignees.length ? (
                                 <span
                                   aria-label={t(m.assignedTo, {
@@ -597,92 +569,393 @@ export function WorkItemListView({
                                   ))}
                                 </span>
                               ) : (
-                                <span className="text-xs text-muted-foreground">
-                                  {t(m.unassigned)}
-                                </span>
+                                <span>{t(m.unassigned)}</span>
                               )}
-                            </td>
-                            <td
-                              className={cn(
-                                originRoomColumnClass,
-                                "max-w-36 truncate align-middle text-xs",
-                              )}
-                            >
                               {originRoom ? (
                                 <Link
-                                  className="font-medium text-app-link hover:underline"
+                                  className="max-w-36 truncate font-medium text-app-link hover:underline"
                                   to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(originRoom.id)}/chat`}
                                 >
                                   {originRoomLabel(item)}
                                 </Link>
                               ) : (
-                                <span className="text-muted-foreground">
+                                <span className="max-w-36 truncate">
                                   {originRoomLabel(item)}
                                 </span>
                               )}
-                            </td>
-                            <td
-                              className={cn(
-                                executionColumnClass,
-                                "align-middle",
-                              )}
-                            >
                               {item.task_execution ? (
                                 <WorkItemExecutionBadge
                                   execution={item.task_execution}
                                   t={t}
                                 />
-                              ) : (
-                                <span className="text-xs text-muted-foreground">
-                                  —
-                                </span>
-                              )}
-                            </td>
-                            <td
-                              className={cn(
-                                updatedColumnClass,
-                                "align-middle text-xs tabular-nums text-muted-foreground",
-                              )}
+                              ) : null}
+                            </div>
+                            <time
+                              className="shrink-0 tabular-nums"
+                              dateTime={item.updated_at}
                             >
-                              <time dateTime={item.updated_at}>
-                                {formatWorkItemDate(item.updated_at, locale)}
-                              </time>
-                            </td>
-                            <td className="whitespace-nowrap px-2 py-2.5 align-middle text-right sm:px-3">
-                              <div className="inline-flex items-center justify-end gap-2">
-                                {!compactForDrawer ? (
+                              {formatWorkItemDate(item.updated_at, locale)}
+                            </time>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+              </section>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="relative hidden overflow-hidden rounded-xl border border-app-border bg-card shadow-xs sm:block">
+          <div
+            className="overflow-x-auto"
+            data-testid="work-items-list-scroll"
+            onScroll={updateRightOverflow}
+            ref={scrollContainerRef}
+          >
+            <table
+              aria-label={t(vm.workItemsList)}
+              className={cn(
+                "w-full border-collapse text-left text-sm",
+                !compactForDrawer && "lg:min-w-[960px]",
+              )}
+            >
+              <thead>
+                <tr className="border-b border-app-border bg-muted/40 text-xs font-medium text-muted-foreground">
+                  <th className="w-9 px-2 py-2.5 sm:w-10 sm:px-3">
+                    <input
+                      aria-label={t(vm.selectAllItems)}
+                      checked={items.length > 0 && selection.allSelected}
+                      className="size-4 cursor-pointer accent-primary"
+                      disabled={selection.pending || items.length === 0}
+                      onChange={() =>
+                        selection.allSelected
+                          ? selection.deselectAll()
+                          : selection.selectAll()
+                      }
+                      type="checkbox"
+                    />
+                  </th>
+                  <th className={idColumnClass}>{t(vm.columnId)}</th>
+                  <th
+                    className={cn(
+                      "min-w-0 px-2 py-2.5 sm:px-3",
+                      !compactForDrawer && "md:min-w-[14rem]",
+                    )}
+                  >
+                    {t(vm.columnTitle)}
+                  </th>
+                  <th className="whitespace-nowrap px-2 py-2.5 sm:px-3">
+                    {t(vm.columnStatus)}
+                  </th>
+                  <th className="hidden whitespace-nowrap px-2 py-2.5 min-[380px]:table-cell sm:px-3">
+                    {t(vm.columnPriority)}
+                  </th>
+                  <th className={assigneesColumnClass}>
+                    {t(vm.columnAssignees)}
+                  </th>
+                  <th className={originRoomColumnClass}>
+                    {t(vm.columnOriginRoom)}
+                  </th>
+                  <th className={executionColumnClass}>
+                    {t(vm.columnExecution)}
+                  </th>
+                  <th className={updatedColumnClass}>{t(vm.columnUpdated)}</th>
+                  <th className="whitespace-nowrap px-2 py-2.5 text-right sm:px-3">
+                    {t(vm.columnActions)}
+                  </th>
+                </tr>
+              </thead>
+              {groups.map((group) => {
+                const isCollapsed = collapsedGroups.has(group.id);
+                const groupLabel = statusGroupLabel(group.id, t);
+                return (
+                  <tbody
+                    className="divide-y divide-app-border"
+                    data-status-group={group.id}
+                    key={group.id}
+                  >
+                    <tr
+                      className={cn(
+                        "border-t border-app-border",
+                        group.id === "waiting"
+                          ? "border-t-2 border-t-(--app-status-warning-border) bg-(--app-status-warning-surface)/50"
+                          : "bg-muted/25",
+                      )}
+                      ref={(node) => {
+                        if (node) groupRowRefs.current.set(group.id, node);
+                        else groupRowRefs.current.delete(group.id);
+                      }}
+                    >
+                      <td className="px-2 py-1.5 sm:px-3" colSpan={10}>
+                        <button
+                          aria-expanded={!isCollapsed}
+                          aria-label={t(vm.toggleGroup, { group: groupLabel })}
+                          className="inline-flex items-center gap-2 rounded-md py-0.5 text-xs font-semibold text-app-ink hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                          onClick={() => handleToggleGroup(group.id)}
+                          type="button"
+                        >
+                          <Icon
+                            icon={
+                              isCollapsed ? ArrowRight01Icon : ArrowDown01Icon
+                            }
+                            size={14}
+                          />
+                          <ListStatusBadge status={group.id} />
+                          <span className="tabular-nums text-muted-foreground">
+                            {group.items.length}
+                          </span>
+                        </button>
+                      </td>
+                    </tr>
+                    {!isCollapsed
+                      ? group.items.map((item) => {
+                          const status = dashboardDisplayColumnFor(item);
+                          const originRoom = item.origin_room_id
+                            ? roomsById.get(item.origin_room_id)
+                            : undefined;
+                          const selected = selection.isSelected(item.id);
+                          const isFocused = item.id === focusedWorkItemId;
+                          const isKeyboardFocused = item.id === keyboardFocusId;
+                          const assignees = Array.isArray(item.assignees)
+                            ? item.assignees
+                            : [];
+                          return (
+                            <tr
+                              className={cn(
+                                "work-item-list-row transition-colors hover:bg-app-hover/60",
+                                selected && "bg-app-selected/40",
+                                isFocused && "bg-app-selected/60",
+                              )}
+                              data-keyboard-focused={
+                                isKeyboardFocused ? "true" : undefined
+                              }
+                              key={item.id}
+                            >
+                              <td className="px-2 py-2.5 align-middle sm:px-3">
+                                <input
+                                  aria-label={t(vm.selectItem, {
+                                    title: item.title,
+                                  })}
+                                  checked={selected}
+                                  className="size-4 cursor-pointer accent-primary"
+                                  onChange={() => selection.toggle(item.id)}
+                                  type="checkbox"
+                                />
+                              </td>
+                              <td
+                                className={cn(
+                                  idColumnClass,
+                                  "align-middle text-xs font-medium tabular-nums text-muted-foreground",
+                                )}
+                              >
+                                #{item.number}
+                              </td>
+                              <td
+                                className={cn(
+                                  "min-w-0 max-w-[11.5rem] px-2 py-2.5 align-middle sm:max-w-sm sm:px-3",
+                                  !compactForDrawer && "md:min-w-[14rem]",
+                                )}
+                              >
+                                <Link
+                                  aria-current={
+                                    isFocused ? "location" : undefined
+                                  }
+                                  className="block rounded-sm font-medium text-foreground [overflow-wrap:anywhere] hover:underline focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  data-keyboard-focus={
+                                    isKeyboardFocused ? "true" : undefined
+                                  }
+                                  data-work-item-id={item.id}
+                                  onClick={(event) => {
+                                    if (
+                                      event.button !== 0 ||
+                                      event.metaKey ||
+                                      event.ctrlKey ||
+                                      event.shiftKey ||
+                                      event.altKey
+                                    ) {
+                                      return;
+                                    }
+                                    event.preventDefault();
+                                    onPeek(item, event.currentTarget);
+                                  }}
+                                  ref={isFocused ? focusedCardRef : undefined}
+                                  to={{
+                                    pathname: dashboardWorkItemPath(
+                                      tenantId,
+                                      item.id,
+                                    ),
+                                    search,
+                                  }}
+                                >
+                                  {item.title}
+                                </Link>
+                                <WorkItemSpecialistBadge
+                                  className="mt-1 max-w-[10.5rem] sm:max-w-full"
+                                  item={item}
+                                />
+                                {item.goal_id ? (
                                   <Link
-                                    className="hidden rounded-sm text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:inline"
-                                    to={workItemStoryPath(tenantId, item.id)}
+                                    className="mt-1 inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                    to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
                                   >
-                                    {t(m.whatHappened)}
+                                    <Icon
+                                      className="shrink-0"
+                                      icon={Flag01Icon}
+                                      size={11}
+                                    />
+                                    <span className="truncate">
+                                      {item.goal_title || t(m.openGoal)}
+                                    </span>
                                   </Link>
                                 ) : null}
-                                <WorkItemCardMenu
+                                <WorkItemWaitingInlineBasis
                                   item={item}
-                                  onDuplicate={onDuplicate}
-                                  onResolve={onResolve}
-                                  tenantId={tenantId}
+                                  locale={locale}
                                 />
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    : null}
-                </tbody>
-              );
-            })}
-          </table>
+                                {item.mandate ? (
+                                  <WorkItemMandateNote
+                                    className="mt-0.5"
+                                    mandate={item.mandate}
+                                  />
+                                ) : null}
+                              </td>
+                              <td className="whitespace-nowrap px-2 py-2.5 align-middle sm:px-3">
+                                <ListStatusBadge status={status} />
+                              </td>
+                              <td className="hidden whitespace-nowrap px-2 py-2.5 align-middle min-[380px]:table-cell sm:px-3">
+                                <span
+                                  className={cn(
+                                    "inline-flex border px-1.5 py-0.5 text-xs font-medium leading-4 [border-radius:var(--app-pill-radius)]",
+                                    workItemPriorityBadgeClassName(
+                                      item.priority,
+                                    ),
+                                  )}
+                                  data-priority={item.priority}
+                                >
+                                  {workItemPriorityLabel(item.priority, t)}
+                                </span>
+                              </td>
+                              <td
+                                className={cn(
+                                  assigneesColumnClass,
+                                  "align-middle",
+                                )}
+                              >
+                                {assignees.length ? (
+                                  <span
+                                    aria-label={t(m.assignedTo, {
+                                      names: assignees
+                                        .map(({ actor }) => actor.display_name)
+                                        .join(", "),
+                                    })}
+                                    className="flex items-center -space-x-1"
+                                    role="group"
+                                  >
+                                    {assignees.slice(0, 4).map(({ actor }) => (
+                                      <span
+                                        className="rounded-full ring-2 ring-card"
+                                        key={actor.id}
+                                        title={actor.display_name}
+                                      >
+                                        <ActorAvatar
+                                          actorId={actor.id}
+                                          kind={actor.kind}
+                                          name={actor.display_name}
+                                          size="micro"
+                                        />
+                                      </span>
+                                    ))}
+                                  </span>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">
+                                    {t(m.unassigned)}
+                                  </span>
+                                )}
+                              </td>
+                              <td
+                                className={cn(
+                                  originRoomColumnClass,
+                                  "max-w-36 truncate align-middle text-xs",
+                                )}
+                              >
+                                {originRoom ? (
+                                  <Link
+                                    className="font-medium text-app-link hover:underline"
+                                    to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(originRoom.id)}/chat`}
+                                  >
+                                    {originRoomLabel(item)}
+                                  </Link>
+                                ) : (
+                                  <span className="text-muted-foreground">
+                                    {originRoomLabel(item)}
+                                  </span>
+                                )}
+                              </td>
+                              <td
+                                className={cn(
+                                  executionColumnClass,
+                                  "align-middle",
+                                )}
+                              >
+                                {item.task_execution ? (
+                                  <WorkItemExecutionBadge
+                                    execution={item.task_execution}
+                                    t={t}
+                                  />
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">
+                                    —
+                                  </span>
+                                )}
+                              </td>
+                              <td
+                                className={cn(
+                                  updatedColumnClass,
+                                  "align-middle text-xs tabular-nums text-muted-foreground",
+                                )}
+                              >
+                                <time dateTime={item.updated_at}>
+                                  {formatWorkItemDate(item.updated_at, locale)}
+                                </time>
+                              </td>
+                              <td className="whitespace-nowrap px-2 py-2.5 align-middle text-right sm:px-3">
+                                <div className="inline-flex items-center justify-end gap-2">
+                                  {!compactForDrawer ? (
+                                    <Link
+                                      className="hidden rounded-sm text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:inline"
+                                      to={workItemStoryPath(tenantId, item.id)}
+                                    >
+                                      {t(m.whatHappened)}
+                                    </Link>
+                                  ) : null}
+                                  <WorkItemCardMenu
+                                    item={item}
+                                    onDuplicate={onDuplicate}
+                                    onResolve={onResolve}
+                                    tenantId={tenantId}
+                                  />
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      : null}
+                  </tbody>
+                );
+              })}
+            </table>
+          </div>
+          {hasRightOverflow ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-card via-card/70 to-transparent"
+              data-testid="work-items-list-scroll-fade"
+            />
+          ) : null}
         </div>
-        {hasRightOverflow ? (
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-card via-card/70 to-transparent"
-            data-testid="work-items-list-scroll-fade"
-          />
-        ) : null}
-      </div>
+      )}
 
       {remainingCount > 0 && onLoadMore ? (
         <div className="mt-3 flex justify-center">

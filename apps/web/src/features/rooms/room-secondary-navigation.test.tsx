@@ -377,7 +377,7 @@ describe("RoomSecondaryNavigation attention", () => {
     expect(screen.queryByText("/t/tenant-a/agents/new?type=local")).toBeNull();
   });
 
-  it("keeps the top-level Create menu focused on Agent and Room creation without package import clutter", async () => {
+  it("offers temporary chat beside Agent and Room creation without package import clutter", async () => {
     const queryClient = new QueryClient();
     const onCloseMobile = vi.fn();
     render(
@@ -407,7 +407,10 @@ describe("RoomSecondaryNavigation attention", () => {
     ).toBeVisible();
     expect(screen.getByRole("menuitem", { name: "Create Room" })).toBeVisible();
     expect(screen.getByRole("menuitem", { name: "New section" })).toBeVisible();
-    expect(items).toHaveLength(4);
+    expect(
+      screen.getByRole("menuitem", { name: "Start a temporary chat" }),
+    ).toBeVisible();
+    expect(items).toHaveLength(5);
     expect(
       items.some((item) => item.textContent?.includes(".linger-agent.zip")),
     ).toBe(false);

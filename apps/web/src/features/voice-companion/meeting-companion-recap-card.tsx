@@ -6,7 +6,7 @@ import {
   Shield01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -32,6 +32,7 @@ import {
   dismissMeetingCompanionRecap,
   toggleMeetingRecapActionItem,
 } from "./meeting-companion-recap-store";
+import { voiceCompanionUxMessages as ux } from "./voice-companion-ux.messages";
 
 export interface MeetingCompanionRecapCardProps {
   readonly recap: MeetingCompanionRecapRecord;
@@ -70,10 +71,30 @@ export function MeetingCompanionRecapCard({
   const inRouter = useInRouterContext();
   const runtime = useOptionalTeamHubRuntime();
   const [expanded, setExpanded] = useState(true);
-  const [copied, setCopied] = useState(false);
+  const [copiedRecapId, setCopiedRecapId] = useState<string | null>(null);
   const [creatingPage, setCreatingPage] = useState(false);
-  const [pageError, setPageError] = useState<string | null>(null);
+  const [scopedPageError, setScopedPageError] = useState<{
+    readonly recapId: string;
+    readonly message: string | null;
+  }>({ recapId: recap.recapId, message: null });
   const creatingPageRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  const copied = copiedRecapId === recap.recapId;
+  const pageError =
+    scopedPageError.recapId === recap.recapId ? scopedPageError.message : null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const participants = Array.isArray(recap.participants)
     ? recap.participants.filter(
@@ -116,13 +137,36 @@ export function MeetingCompanionRecapCard({
   const duration = formatMeetingDuration(safeRecap.durationMs);
 
   async function handleCopyMarkdown() {
-    await writeClipboardText(safeRecap.markdown);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2_000);
+    const activeRecapId = safeRecap.recapId;
+    setScopedPageError({ recapId: activeRecapId, message: null });
+    try {
+      await writeClipboardText(safeRecap.markdown);
+      if (!mountedRef.current) return;
+      setCopiedRecapId(activeRecapId);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopiedRecapId((current) =>
+            current === activeRecapId ? null : current,
+          );
+        }
+      }, 2_000);
+    } catch {
+      if (!mountedRef.current) return;
+      setCopiedRecapId(null);
+      setScopedPageError({
+        recapId: activeRecapId,
+        message: t(ux.copyMarkdownFailed),
+      });
+    }
   }
 
   async function handleCreateLivePage() {
     if (creatingPageRef.current || creatingPage) return;
+    const activeRecapId = safeRecap.recapId;
     const html = buildMeetingMinutesLivePageHtml(safeRecap, t);
     if (!runtime) {
       downloadLivePageHtml(safeRecap.title, html);
@@ -130,7 +174,7 @@ export function MeetingCompanionRecapCard({
     }
     creatingPageRef.current = true;
     setCreatingPage(true);
-    setPageError(null);
+    setScopedPageError({ recapId: activeRecapId, message: null });
     try {
       const stamp =
         typeof safeRecap.endedAt === "string"
@@ -148,12 +192,19 @@ export function MeetingCompanionRecapCard({
           html,
         },
       );
-      attachMeetingRecapLivePage(safeRecap.recapId, doc.id);
+      attachMeetingRecapLivePage(activeRecapId, doc.id);
     } catch (cause) {
-      setPageError(cause instanceof Error ? cause.message : String(cause));
+      if (mountedRef.current) {
+        setScopedPageError({
+          recapId: activeRecapId,
+          message: cause instanceof Error ? cause.message : String(cause),
+        });
+      }
     } finally {
       creatingPageRef.current = false;
-      setCreatingPage(false);
+      if (mountedRef.current) {
+        setCreatingPage(false);
+      }
     }
   }
 
@@ -318,7 +369,6 @@ export function MeetingCompanionRecapCard({
         ) : null}
 
         <Button
-          data-voice-risk="never"
           onClick={() => void handleCopyMarkdown()}
           size="compact"
           tone="ghost"
@@ -329,11 +379,10 @@ export function MeetingCompanionRecapCard({
 
         <Button
           aria-label={t(m.recapDownloadLivePage)}
-          data-voice-risk="never"
           onClick={() =>
             downloadLivePageHtml(
               safeRecap.title,
-              buildMeetingMinutesLivePageHtml(safeRecap),
+              buildMeetingMinutesLivePageHtml(safeRecap, t),
             )
           }
           size="compact"

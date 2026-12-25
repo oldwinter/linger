@@ -963,42 +963,50 @@ function approvalWords(
   if (card.external_access_request)
     return {
       approve: cardsMessages.grantAccess,
-      approveRisk: "confirm",
+      approveRisk: "never",
       approved: cardsMessages.granted,
       deny: cardsMessages.decline,
-      denyRisk: "confirm",
+      denyRisk: "never",
       denied: cardsMessages.declined,
       running: cardsMessages.grantingAccess,
     };
   if (card.room_creation)
     return {
       approve: cardsMessages.createRoom,
+      approveRisk: "never",
       approved: cardsMessages.created,
       deny: cardsMessages.dontCreate,
+      denyRisk: "never",
       denied: cardsMessages.notCreated,
       running: cardsMessages.creating,
     };
   if (card.agent_change?.action === "create")
     return {
       approve: cardsMessages.create,
+      approveRisk: "never",
       approved: cardsMessages.created,
       deny: cardsMessages.dontCreate,
+      denyRisk: "never",
       denied: cardsMessages.notCreated,
       running: cardsMessages.creating,
     };
   if (card.agent_change)
     return {
       approve: cardsMessages.apply,
+      approveRisk: "never",
       approved: cardsMessages.applied,
       deny: cardsMessages.dontApply,
+      denyRisk: "never",
       denied: cardsMessages.notApplied,
       running: cardsMessages.applying,
     };
   if (card.runtime_permission?.computer_app)
     return {
       approve: cardsMessages.allowForThisTask,
+      approveRisk: "never",
       approved: cardsMessages.allowedForThisTask,
       deny: cardsMessages.dontAllow,
+      denyRisk: "never",
       denied: cardsMessages.notAllowed,
       running: cardsMessages.running,
     };
@@ -1007,10 +1015,12 @@ function approvalWords(
       approve: card.runtime_permission.autonomy
         ? graduatedAutonomyMessages.allowOnceAction
         : cardsMessages.allowOnce,
+      approveRisk: "never",
       approved: cardsMessages.allowedOnce,
       deny: card.runtime_permission.autonomy
         ? graduatedAutonomyMessages.denyAction
         : cardsMessages.dontAllow,
+      denyRisk: "never",
       denied: cardsMessages.notAllowed,
       running: cardsMessages.running,
     };
@@ -1026,10 +1036,10 @@ function approvalWords(
     };
   return {
     approve: cardsMessages.approve,
-    approveRisk: "confirm",
+    approveRisk: "never",
     approved: cardsMessages.done,
     deny: cardsMessages.deny,
-    denyRisk: "confirm",
+    denyRisk: "never",
     denied: cardsMessages.denied,
     running: cardsMessages.running,
   };

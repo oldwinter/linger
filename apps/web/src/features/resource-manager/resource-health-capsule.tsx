@@ -164,6 +164,7 @@ function ResourceCapsulePopover({
 }) {
   const t = useT();
   const navigate = useNavigate();
+  const titleId = useId();
   const [snapshot, setSnapshot] = useState<ResourceSnapshot | null>(null);
   const [relieving, setRelieving] = useState(false);
   const [reliefFeedback, setReliefFeedback] = useState<ResourceFeedback | null>(
@@ -235,6 +236,7 @@ function ResourceCapsulePopover({
 
   const content = (
     <div
+      aria-labelledby={titleId}
       className="fixed z-50 w-[332px] max-w-[calc(100vw-24px)] rounded-xl border border-border/90 bg-app-surface p-3.5 text-foreground shadow-xl"
       data-desktop-no-drag=""
       data-testid="resource-health-popover"
@@ -250,7 +252,10 @@ function ResourceCapsulePopover({
             icon={CpuIcon}
             size={15}
           />
-          <span className="truncate text-xs font-semibold text-foreground">
+          <span
+            className="truncate text-xs font-semibold text-foreground"
+            id={titleId}
+          >
             {t(m.popoverTitle)}
           </span>
           {isElevated ? (

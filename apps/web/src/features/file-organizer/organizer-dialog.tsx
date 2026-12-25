@@ -13,6 +13,7 @@ import { Field } from "@/components/ui/field";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation, useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { formatDateTime } from "@/lib/date-format";
 import { organizerMessages as m } from "./file-organizer.messages";
 
@@ -54,6 +55,11 @@ function Batch({
   act: (action: "resume" | "undo") => void;
 }) {
   const { language, t } = useTranslation();
+  const createdLabel = formatDateTime(
+    batch.created,
+    undefined,
+    formatLocale(language),
+  );
   const moved = batch.items.filter((it) => it.state === "moved").length;
   const restored = batch.items.filter((it) => it.state === "restored").length;
   const pending = batch.items.length - moved - restored;
@@ -62,9 +68,7 @@ function Batch({
     <section className="space-y-2 border-t border-border py-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="space-y-1">
-          <h4 className="text-sm font-medium">
-            {formatDateTime(batch.created, undefined, formatLocale(language))}
-          </h4>
+          <h4 className="text-sm font-medium">{createdLabel}</h4>
           <p className="text-xs text-muted-foreground">
             {t(m.progress, { moved, restored, pending })}
           </p>
@@ -74,6 +78,7 @@ function Batch({
             !batch.stale &&
             batch.items.some((it) => it.state === "pending") && (
               <Button
+                aria-label={t(a11y.resumeBatchTarget, { time: createdLabel })}
                 size="compact"
                 data-voice-risk="never"
                 disabled={disabled}
@@ -84,6 +89,12 @@ function Batch({
             )}
           {moved > 0 && (
             <Button
+              aria-label={t(
+                batch.undoing
+                  ? a11y.retryUndoBatchTarget
+                  : a11y.undoBatchTarget,
+                { time: createdLabel },
+              )}
               size="compact"
               data-voice-risk="never"
               disabled={disabled}

@@ -1,0 +1,19 @@
+{
+  "editRecoveryLingerx": {
+    "tier1NoticeRegionAria": "已退出编辑并保留到草稿",
+    "tier2NoticeRegionAria": "已恢复未保存的编辑",
+    "tier1NoticeRemoved": "原消息已移除，已退出编辑并将新内容保留到草稿",
+    "tier1NoticeOutbound": "外发草稿已不可编辑，已退出编辑并将新内容保留到草稿",
+    "tier2HeadingExistingDraftRemoved": "原消息已移除，已保留未保存的修改且未覆盖现有草稿",
+    "tier2HeadingExistingDraftOutbound": "外发草稿已不可编辑，已保留未保存的修改且未覆盖现有草稿",
+    "tier2HeadingReadOnlyRemoved": "当前 Room 为只读，已退出编辑并在此保留未保存的修改",
+    "tier2HeadingReadOnlyOutbound": "当前 Room 为只读，已退出草稿编辑并在此保留未保存的修改",
+    "sourceQueuedLabel": "排队消息",
+    "sourceOutboundLabel": "外发草稿",
+    "appendToDraftAction": "追加到草稿",
+    "copyAction": "复制",
+    "copiedAction": "已复制",
+    "discardAction": "丢弃",
+    "dismissNoticeAria": "关闭草稿恢复提示"
+  }
+}

@@ -7,7 +7,7 @@ import {
   StopIcon,
   ViewIcon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -16,12 +16,12 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { openKitchenHandoffMessages as hm } from "./handoff-lingerx/open-kitchen-handoff.messages";
-import { resolveWaitingAnchorIso } from "./handoff-lingerx/takeover-elapsed";
 import {
   OpenKitchenErrorRecoveryCard,
   TakeoverElapsedPill,
   TakeoverHandoffBar,
   TakeoverResumingBanner,
+  useStableWaitingAnchorIso,
 } from "./handoff-lingerx/takeover-handoff-controls";
 import { openKitchenMessages as m } from "./open-kitchen.messages";
 import {
@@ -125,9 +125,34 @@ export function OpenKitchenViewportCard({
   const [installSize, setInstallSize] = useState<number | null>(null);
   const [installingPack, setInstallingPack] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [prevSessionId, setPrevSessionId] = useState(session.sessionId);
   const stoppingRef = useRef(false);
   const takeoverPendingRef = useRef(false);
   const installingPackRef = useRef(false);
+  const activeSessionIdRef = useRef(session.sessionId);
+  const mountedRef = useRef(true);
+  const waitingAnchorIso = useStableWaitingAnchorIso(session);
+
+  if (prevSessionId !== session.sessionId) {
+    setPrevSessionId(session.sessionId);
+    setStopping(false);
+    setTakeoverPending(false);
+    setInstallSize(null);
+    setErrorText(null);
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeSessionIdRef.current = session.sessionId;
+    stoppingRef.current = false;
+    takeoverPendingRef.current = false;
+  }, [session.sessionId]);
 
   const isActive =
     session.state === "browsing" ||
@@ -148,40 +173,60 @@ export function OpenKitchenViewportCard({
 
   async function handleStop() {
     if (stoppingRef.current || stopping) return;
+    const requestSessionId = session.sessionId;
     stoppingRef.current = true;
     setStopping(true);
     setErrorText(null);
     try {
-      const res = await stopOpenKitchenSession(session.sessionId);
+      const res = await stopOpenKitchenSession(requestSessionId);
       try {
         await onEmergencyStop?.();
       } catch {
         // Room cancellation is best-effort.
       }
-      if (!res.ok) {
+      if (
+        !res.ok &&
+        mountedRef.current &&
+        activeSessionIdRef.current === requestSessionId
+      ) {
         setErrorText(t(m.actionErrorGeneric));
       }
     } finally {
-      stoppingRef.current = false;
-      setStopping(false);
+      if (activeSessionIdRef.current === requestSessionId) {
+        stoppingRef.current = false;
+        if (mountedRef.current) {
+          setStopping(false);
+        }
+      }
     }
   }
 
   async function handleStartTakeover() {
     if (takeoverPendingRef.current || takeoverPending) return;
+    const requestSessionId = session.sessionId;
     takeoverPendingRef.current = true;
     setTakeoverPending(true);
     setErrorText(null);
     try {
-      const res = await startOpenKitchenTakeover(session.sessionId);
+      const res = await startOpenKitchenTakeover(requestSessionId);
+      if (
+        !mountedRef.current ||
+        activeSessionIdRef.current !== requestSessionId
+      ) {
+        return;
+      }
       if (res.ok) {
         setExpanded(true);
       } else {
         setErrorText(t(m.actionErrorGeneric));
       }
     } finally {
-      takeoverPendingRef.current = false;
-      setTakeoverPending(false);
+      if (activeSessionIdRef.current === requestSessionId) {
+        takeoverPendingRef.current = false;
+        if (mountedRef.current) {
+          setTakeoverPending(false);
+        }
+      }
     }
   }
 
@@ -260,6 +305,7 @@ export function OpenKitchenViewportCard({
                 ) : (
                   <>
                     <Button
+                      data-voice-risk="never"
                       disabled={installingPack}
                       onClick={() => void handleInstallPack()}
                       size="compact"
@@ -274,6 +320,7 @@ export function OpenKitchenViewportCard({
                       </span>
                     </Button>
                     <Button
+                      data-voice-close=""
                       disabled={installingPack}
                       onClick={() => setInstallSize(null)}
                       size="compact"
@@ -343,7 +390,6 @@ export function OpenKitchenViewportCard({
 
   const displayTitle = session.pageTitle || t(m.defaultPageTitle);
   const displayDomain = session.domain || session.displayUrl || "";
-  const waitingAnchorIso = resolveWaitingAnchorIso(session);
   const takeoverCount =
     !simple &&
     typeof session.takeoverCount === "number" &&
@@ -420,6 +466,7 @@ export function OpenKitchenViewportCard({
                 aria-label={t(m.emergencyStopAria)}
                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-destructive px-2 text-2xs font-semibold text-destructive-foreground shadow-xs transition-colors hover:bg-destructive/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-60 motion-reduce:transition-none"
                 data-testid="open-kitchen-emergency-stop"
+                data-voice-risk="never"
                 disabled={stopping}
                 onClick={() => void handleStop()}
                 type="button"
@@ -451,7 +498,6 @@ export function OpenKitchenViewportCard({
                 : "aspect-video w-full",
             )}
             data-testid="open-kitchen-pip-expand"
-            data-voice-risk="never"
             onClick={() => setExpanded(true)}
             type="button"
           >
@@ -533,7 +579,6 @@ export function OpenKitchenViewportCard({
                       : t(m.takeoverAction)}
                   </Button>
                   <Button
-                    data-voice-risk="never"
                     onClick={() => setExpanded(true)}
                     size="compact"
                     tone="ghost"
@@ -566,7 +611,6 @@ export function OpenKitchenViewportCard({
                 <TakeoverHandoffBar
                   extraAction={
                     <Button
-                      data-voice-risk="never"
                       onClick={() => setExpanded(true)}
                       size="compact"
                       tone="subtle"
@@ -590,7 +634,6 @@ export function OpenKitchenViewportCard({
             ) : (
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
-                  data-voice-risk="never"
                   onClick={() => setExpanded(true)}
                   size="compact"
                   tone="subtle"
@@ -626,10 +669,12 @@ export function OpenKitchenViewportCard({
         <Suspense fallback={null}>
           <LazyOpenKitchenExpandedModal
             airgapEnabled={airgapEnabled}
+            key={session.sessionId}
             onClose={() => setExpanded(false)}
             onEmergencyStop={onEmergencyStop}
             onSendHandoffNote={onSendHandoffNote}
             session={session}
+            takeoverEnteredAtIso={isTakingOver ? waitingAnchorIso : undefined}
           />
         </Suspense>
       ) : null}

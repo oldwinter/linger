@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,14 +119,15 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		Mode:                  config.HostModeRelay,
 		RelayURL:              primaryRelay,
 		RelayURLs:             relays,
+		RelayListKnown:        true,
 		RelaySPKIPins:         payload.RelaySPKIPins(),
 		RelayStaticPublicKeys: payload.RelayStaticPublicKeys(),
 		LANNoiseURLs:          payload.LAN,
 		HostPublicKey:         payload.HostKey,
 		RelayHostID:           hostID,
 		PreferredRoute:        config.RoutePreferenceAuto,
-		PushServiceURL:        derivePushServiceURL(primaryRelay),
-		AddedAt:               time.Now().UTC(),
+		// A Relay advertisement never authorizes a push token recipient.
+		AddedAt: time.Now().UTC(),
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
@@ -187,8 +188,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.notify()
 
 	client, err := api.NewClient(api.ClientConfig{
-		RelayURL:              profile.RelayURL,
-		RelayURLs:             profile.RelayURLs,
+		RelayURL:              profile.ManualRelayURL,
+		RelayURLs:             profile.EffectiveRelayURLs(),
 		RelaySPKIPins:         profile.RelaySPKIPins,
 		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
 		LANNoiseURLs:          profile.LANNoiseURLs,
@@ -244,11 +245,10 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	if len(welcome.LAN) > 0 {
 		profile.LANNoiseURLs = append([]string(nil), welcome.LAN...)
 	}
-	if len(welcome.Relays) > 0 {
-		urls := make([]string, 0, len(welcome.Relays))
-		for _, r := range welcome.Relays {
+	profile.SetAdvertisedRelays(welcome.RelayURLs())
+	if nodes := relaytransport.AdvertisedRelays(welcome.Relays, welcome.Relay); len(nodes) > 0 {
+		for _, r := range nodes {
 			if strings.TrimSpace(r.URL) != "" {
-				urls = append(urls, r.URL)
 				if len(r.SPKIPins) > 0 {
 					if key := relaytransport.NormalizeRelayEndpointKey(r.URL); key != "" {
 						if profile.RelaySPKIPins == nil {
@@ -259,13 +259,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 				}
 			}
 		}
-		profile.RelayStaticPublicKeys = relaytransport.MergeRelayStaticPublicKeys(profile.RelayStaticPublicKeys, welcome.Relays)
-		if len(urls) > 0 {
-			profile.RelayURLs = urls
-			if profile.RelayURL == "" {
-				profile.RelayURL = urls[0]
-			}
-		}
+		profile.RelayStaticPublicKeys = relaytransport.MergeRelayStaticPublicKeys(profile.RelayStaticPublicKeys, nodes)
 	}
 
 	s.mu.Lock()
@@ -340,7 +334,11 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 				s.streamCancel = nil
 				s.stream = nil
 			} else {
-				s.phase = PhaseDisconnected
+				// A local approval timeout can leave the Noise transport open.
+				s.transientError = api.PresentError(err)
+				s.statusMessage = ""
+				s.disconnectLocked()
+				return
 			}
 			s.transientError = api.PresentError(err)
 			s.statusMessage = ""
@@ -467,13 +465,13 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 
 func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint64, profile config.HostProfile, client *api.Client) {
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 
 	s.mu.Lock()
-	if s.connGen != myGen || s.client != client {
+	if !s.currentConnectionLocked(myGen, profile, client) {
 		s.mu.Unlock()
 		return
 	}
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 	s.identityHostID = profile.ID
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
@@ -496,42 +494,19 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	// transition on an intermediate RefreshActiveHost notification.
 	go func(bgCtx context.Context, prof config.HostProfile) {
 		if err := s.RefreshActiveHost(bgCtx); err != nil {
-			s.mu.RLock()
-			stale := s.connGen != myGen || s.client != client
-			s.mu.RUnlock()
-			if stale || bgCtx.Err() != nil {
+			if bgCtx.Err() != nil {
 				return
 			}
 			if identityDenied(err) {
-				var streamCancel context.CancelFunc
-				s.mu.Lock()
-				if s.connGen == myGen {
-					streamCancel = s.setRelayRefreshFailureLocked(err)
-				}
-				s.mu.Unlock()
-				if streamCancel != nil {
-					streamCancel()
-				}
+				s.handleRelayRefreshDenial(myGen, client, err)
+			} else if s.markInitialRefreshRetry(myGen, prof, client, err) {
 				s.notify()
-				return
 			}
-			s.mu.Lock()
-			if s.connGen == myGen {
-				s.phase = PhaseReconnecting
-				s.offlineViewingCache = len(s.rooms) > 0
-				s.transientError = api.PresentError(err)
-			}
-			s.mu.Unlock()
-			s.notify()
 			return
 		}
-		s.mu.RLock()
-		stale := s.connGen != myGen || s.client != client
-		s.mu.RUnlock()
-		if stale || bgCtx.Err() != nil {
+		if !s.recordRefreshedConnection(bgCtx, myGen, prof, client) {
 			return
 		}
-		_ = s.cfg.RecordHostConnection(prof.ID, int(client.LastRTT().Milliseconds()))
 		s.drainOutboxes(bgCtx)
 		if prof.PushEnabled {
 			_, _ = s.SyncPushGrant(bgCtx)
@@ -543,50 +518,43 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 
 func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen uint64, profile config.HostProfile, client *api.Client) error {
 	s.mu.Lock()
-	if s.connGen != myGen || s.client != client {
+	if !s.currentConnectionLocked(myGen, profile, client) {
 		s.mu.Unlock()
 		return context.Canceled
 	}
 	s.identityHostID = profile.ID
 	s.mu.Unlock()
 	if err := s.RefreshActiveHost(reqCtx); err != nil {
-		denied := identityDenied(err)
-		var streamCancel context.CancelFunc
-		s.mu.Lock()
-		if s.connGen == myGen {
-			streamCancel = s.setRelayRefreshFailureLocked(err)
-		}
-		s.mu.Unlock()
-		if streamCancel != nil {
-			streamCancel()
-		}
-		if !denied {
+		if identityDenied(err) {
+			s.handleRelayRefreshDenial(myGen, client, err)
+		} else if s.markInitialRefreshRetry(myGen, profile, client, err) {
 			s.startRealtime(client, myGen)
+			s.notify()
 		}
-		s.notify()
 		return err
 	}
-	s.startRealtime(client, myGen)
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
-
 	s.mu.Lock()
-	if s.connGen == myGen {
-		s.phase = PhaseConnected
-		s.offlineViewingCache = false
-		s.relayPendingCode = ""
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		s.activeEndpoint = client.ActiveEndpoint()
-		s.relayEncrypted = client.IsRelayEncrypted()
-		s.routeDiag = client.RouteDiagnostics()
-		if !s.rttPinned {
-			s.rttMs = profile.LastRTTMs
-		}
-		s.transientError = ""
-		s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
+	if !s.currentConnectionLocked(myGen, profile, client) {
+		s.mu.Unlock()
+		return context.Canceled
 	}
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
+	s.phase = PhaseConnected
+	s.offlineViewingCache = false
+	s.relayPendingCode = ""
+	s.activeVia = client.ActiveVia()
+	s.activeRouteTier = client.ActiveRouteTier()
+	s.activeEndpoint = client.ActiveEndpoint()
+	s.relayEncrypted = client.IsRelayEncrypted()
+	s.routeDiag = client.RouteDiagnostics()
+	if !s.rttPinned {
+		s.rttMs = profile.LastRTTMs
+	}
+	s.transientError = ""
+	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
 	s.mu.Unlock()
+	s.startRealtime(client, myGen)
 	go s.drainOutboxes(sessCtx)
 	if profile.PushEnabled {
 		go func() {
@@ -597,20 +565,31 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	return nil
 }
 
-// setRelayRefreshFailureLocked preserves the access error while selecting a
-// terminal phase and clearing workspace proof for identity denial. Callers hold s.mu.
-func (s *AppStore) setRelayRefreshFailureLocked(err error) context.CancelFunc {
-	var streamCancel context.CancelFunc
-	if identityDenied(err) {
-		s.invalidateRefreshLocked()
-		s.expireWorkspaceLocked()
-		s.sseState = realtime.StateExpired
-		streamCancel = s.streamCancel
-		s.streamCancel = nil
-		s.stream = nil
-	} else {
-		s.phase = PhaseReconnecting
+// RefreshActiveHost can mark the workspace expired before returning the
+// denial. Still deliver its error for the same client, without enabling retry.
+func (s *AppStore) handleRelayRefreshDenial(gen uint64, client *api.Client, err error) {
+	s.mu.Lock()
+	if s.connGen != gen || s.client != client {
+		s.mu.Unlock()
+		return
 	}
+	streamCancel := s.setRelayRefreshFailureLocked(err)
+	s.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel()
+	}
+	s.notify()
+}
+
+// setRelayRefreshFailureLocked handles an authoritative access denial.
+// Transient failures use markInitialRefreshRetry with the original pairing.
+func (s *AppStore) setRelayRefreshFailureLocked(err error) context.CancelFunc {
+	s.invalidateRefreshLocked()
+	s.expireWorkspaceLocked()
+	s.sseState = realtime.StateExpired
+	streamCancel := s.streamCancel
+	s.streamCancel = nil
+	s.stream = nil
 	s.transientError = api.PresentError(err)
 	return streamCancel
 }
@@ -709,11 +688,10 @@ func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
 }
 
 func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time.Time, w relaytransport.WelcomePayload) {
-	var relayURLs []string
+	nodes := relaytransport.AdvertisedRelays(w.Relays, w.Relay)
 	var relayPins map[string][]string
-	for _, r := range w.Relays {
+	for _, r := range nodes {
 		if strings.TrimSpace(r.URL) != "" {
-			relayURLs = append(relayURLs, r.URL)
 			key := relaytransport.NormalizeRelayEndpointKey(r.URL)
 			if len(r.SPKIPins) > 0 && key != "" {
 				if relayPins == nil {
@@ -723,10 +701,7 @@ func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time
 			}
 		}
 	}
-	relayStaticKeys := relaytransport.MergeRelayStaticPublicKeys(nil, w.Relays)
-	if strings.TrimSpace(w.Relay) != "" {
-		relayURLs = append(relayURLs, w.Relay)
-	}
+	relayStaticKeys := relaytransport.MergeRelayStaticPublicKeys(nil, nodes)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -750,7 +725,7 @@ func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time
 	if !s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(prof.AddedAt) {
 		return
 	}
-	updated, _ := s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, relayURLs, w.PhoneID, "")
+	updated, _ := s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, w.RelayURLs(), w.PhoneID, "")
 	if len(relayPins) > 0 {
 		_, _ = s.cfg.UpdateHostRelaySPKIPins(hostID, relayPins)
 	}
@@ -764,50 +739,73 @@ func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time
 	}
 }
 
-// UpdateSavedHostRelay updates a saved host's E2EE Relay URL, pinned computer
-// static public key, and preferred 3-tier route, ensuring a Noise phone keypair
-// exists in keychain when relay credentials are configured.
-func (s *AppStore) UpdateSavedHostRelay(hostID, relayURL, hostPublicKey, preferredRoute string) error {
-	prof, ok := s.cfg.Host(hostID)
-	if !ok {
-		return errors.New(i18n.T("state.err.host_not_found"))
-	}
-	relayURL = strings.TrimRight(strings.TrimSpace(relayURL), "/")
-	if relayURL != "" {
-		if err := discovery.ValidateRelayURL(relayURL); err != nil {
-			s.SetTransientError(api.PresentError(err))
-			return err
-		}
-	}
-	hostPublicKey = strings.TrimSpace(hostPublicKey)
-	relayHostID := prof.RelayHostID
-	if hostPublicKey != "" {
-		pub, err := relaytransport.ParseKey(hostPublicKey)
-		if err != nil {
-			s.SetTransientError(api.PresentError(err))
-			return err
-		}
-		hostPublicKey = relaytransport.EncodeKey(pub)
-		relayHostID = relaytransport.HostIDOf(pub)
-		if _, err := s.cfg.LoadNoisePrivateKey(hostID); err != nil {
-			if kp, genErr := relaytransport.GenerateKeyPair(); genErr == nil {
-				_ = s.cfg.SaveNoisePrivateKey(hostID, kp.Private)
+// UpdateSavedHostRelay applies a partial native form and ensures a Noise
+// phone keypair exists when a computer public key is supplied.
+func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUpdate) error {
+	if update.RelayURL != nil {
+		if url := strings.TrimRight(strings.TrimSpace(*update.RelayURL), "/"); url != "" {
+			if err := discovery.ValidateRelayURL(url); err != nil {
+				s.SetTransientError(api.PresentError(err))
+				return err
 			}
 		}
 	}
-	pref := config.NormalizeRoutePreference(preferredRoute)
-	if _, err := s.cfg.UpdateHostRelayConfig(hostID, relayURL, hostPublicKey, pref); err != nil {
+	// Route configuration belongs to the connection, even when /me is
+	// pending. Do not give the caller a workspace session for this operation.
+	s.mu.Lock()
+	before, exists := s.cfg.Host(hostID)
+	if !exists {
+		s.mu.Unlock()
+		return errors.New(i18n.T("state.err.host_not_found"))
+	}
+	ok, err := s.cfg.UpdateHostRelayConfig(hostID, update)
+	if err != nil || !ok {
+		s.mu.Unlock()
+		if err == nil {
+			return errors.New(i18n.T("state.err.host_not_found"))
+		}
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	if relayHostID != "" {
-		_, _ = s.cfg.UpdateHostRelayDiscovery(hostID, nil, nil, "", relayHostID)
+	s.transientError = ""
+	s.statusMessage = i18n.T("state.toast.host_updated")
+	h, active := s.cfg.ActiveHost()
+	// A pending pairing can expire before identityHostID is set. Its
+	// connection still belongs to this version of the active profile.
+	pending := s.identityHostID == "" && (s.client != nil || s.connectCancel != nil)
+	if !active || h.ID != hostID || !s.profileAddedAt.Equal(before.AddedAt) || (!pending && s.identityHostID != hostID) {
+		s.mu.Unlock()
+		s.notify()
+		return nil
 	}
-	if session, ah, hasActive := s.sessionWithHostFor(context.Background()); hasActive && ah.ID == hostID && session.Client != nil {
-		session.Client.SetPreferredRoute(pref)
+	client, gen := s.client, s.connGen
+	routingChanged := before.ManualRelayURL != h.ManualRelayURL ||
+		!slices.Equal(before.EffectiveRelayURLs(), h.EffectiveRelayURLs()) ||
+		before.EffectivePreferredRoute() != h.EffectivePreferredRoute()
+	if before.HostPublicKey != h.HostPublicKey || (client == nil && routingChanged) {
+		// Never let an old client verify a different computer, or a pending
+		// probe install a client for a withdrawn route.
+		s.selection++
+		s.disconnectLocked() // consumes s.mu, cancels even a pending connect
+		return nil
 	}
-	s.ClearTransientError()
-	s.SetStatusMessage(i18n.T("state.toast.host_updated"))
+	s.mu.Unlock()
+	if client != nil {
+		if update.PreferredRoute != nil {
+			client.SetPreferredRoute(h.EffectivePreferredRoute())
+		}
+		if update.RelayURL != nil && client.SetRelayRoutes(h.ManualRelayURL, h.EffectiveRelayURLs()) {
+			// Closing a Noise session can pause the workspace synchronously.
+			// Only a replacement connection or route supersedes this reset.
+			s.mu.Lock()
+			if s.connGen == gen && s.client == client && client.RelayTransport().Session() == nil {
+				s.activeVia, s.activeEndpoint, s.activeRouteTier = "", "", ""
+				s.relayEncrypted = false
+				s.routeDiag = relaytransport.RouteDiagnostics{}
+			}
+			s.mu.Unlock()
+		}
+	}
 	s.notify()
 	return nil
 }
@@ -815,12 +813,12 @@ func (s *AppStore) UpdateSavedHostRelay(hostID, relayURL, hostPublicKey, preferr
 // SetHostPreferredRoute changes the 3-tier route preference ("auto", "lan",
 // "tailscale", or "relay") for hostID and re-probes if it is the active host.
 func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route string) error {
-	prof, ok := s.cfg.Host(hostID)
+	_, ok := s.cfg.Host(hostID)
 	if !ok {
 		return errors.New(i18n.T("state.err.host_not_found"))
 	}
 	pref := config.NormalizeRoutePreference(route)
-	if _, err := s.cfg.UpdateHostRelayConfig(hostID, prof.RelayURL, prof.HostPublicKey, pref); err != nil {
+	if _, err := s.cfg.UpdateHostRoutePreference(hostID, pref); err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
@@ -1294,23 +1292,6 @@ func (s *AppStore) syncPushGrantForSession(ctx context.Context, session OutboxSe
 	s.mu.Unlock()
 	s.notify()
 	return st, err
-}
-
-func derivePushServiceURL(relayURL string) string {
-	trimmed := strings.TrimSpace(relayURL)
-	if trimmed == "" {
-		return api.DefaultPushServiceURL
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Host == "" {
-		return api.DefaultPushServiceURL
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "wss", "https":
-		return fmt.Sprintf("https://%s", u.Host)
-	default:
-		return api.DefaultPushServiceURL
-	}
 }
 
 func snapshotClientRouteDiagnostics(clientRef *api.Client) *relaytransport.RouteDiagnostics {

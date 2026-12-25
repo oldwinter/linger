@@ -48,7 +48,9 @@ func (a *App) createDocumentPreviewSession(c *gin.Context) {
 func (a *App) serveDocumentPreview(c *gin.Context) {
 	file, err := a.documentPreviews.Resolve(c.Request.Context(), c.Param("token"), c.Param("previewPath"))
 	if err != nil {
-		c.Status(http.StatusNotFound)
+		if !a.writeDatabaseFailure(c, "resolve Document preview", err) {
+			c.Status(http.StatusNotFound)
+		}
 		return
 	}
 	a.writeImmutableObjectContentWithHeaders(c, immutableObjectContent{
@@ -60,7 +62,9 @@ func (a *App) serveDocumentPreview(c *gin.Context) {
 func (a *App) headDocumentPreview(c *gin.Context) {
 	file, err := a.documentPreviews.Resolve(c.Request.Context(), c.Param("token"), c.Param("previewPath"))
 	if err != nil {
-		c.Status(http.StatusNotFound)
+		if !a.writeDatabaseFailure(c, "resolve Document preview", err) {
+			c.Status(http.StatusNotFound)
+		}
 		return
 	}
 	writeDocumentPreviewHeaders(c, immutableObjectContent{

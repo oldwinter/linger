@@ -261,7 +261,7 @@ export function DayReviewPage() {
           {null}
         </ModalDialog>
       ) : null}
-      <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface">
+      <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-canvas">
         <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-6 sm:py-8">
           <div className="flex flex-col gap-3 border-b border-border/60 pb-5">
             <SubpageHeader
@@ -347,7 +347,7 @@ export function DayReviewPage() {
                 today={today}
               />
             ) : pastText ? (
-              <p className="whitespace-pre-wrap rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
+              <p className="whitespace-pre-wrap rounded-xl border border-border/60 bg-app-surface-soft/50 px-4 py-3 text-sm leading-6 text-foreground">
                 {pastText}
               </p>
             ) : (

@@ -218,6 +218,10 @@ func (a *App) createMessage(c *gin.Context) {
 		return
 	}
 	result, err := a.collaboration.CreateMessage(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"), request, content, key)
+	if errors.Is(err, collaboration.ErrRoomMembersChanged) {
+		a.writeError(c, http.StatusConflict, "ROOM_MEMBERS_CHANGED", "The group changed. Check who will see this message before sending again.")
+		return
+	}
 	if errors.Is(err, collaboration.ErrRoomParticipationLeft) {
 		a.writeError(c, http.StatusForbidden, "ROOM_LEFT", "Rejoin this Room before sending messages.")
 		return

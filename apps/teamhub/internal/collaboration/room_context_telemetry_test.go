@@ -55,6 +55,18 @@ func (r structFieldRow) Scan(dest ...any) error {
 
 func (db *roomContextTelemetryFakeDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	db.queryCount++
+	if strings.Contains(sql, "-- name: GetEffectiveRoomArchivedAt ") {
+		room := db.rooms[args[0].(string)]
+		archived := room.ArchivedAt
+		if !archived.Valid {
+			parent := room.ParentRoomID
+			if room.SideChatOfRoomID.Valid {
+				parent = room.SideChatOfRoomID
+			}
+			archived = db.rooms[parent.String].ArchivedAt
+		}
+		return fakeRow{values: []any{archived}}
+	}
 	if strings.Contains(sql, "-- name: GetRoomForAccount ") {
 		roomID, _ := args[0].(string)
 		room, ok := db.rooms[roomID]
@@ -139,6 +151,7 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 					pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
 					[]byte(`{}`),
 					pgtype.Timestamptz{Time: now, Valid: true},
+					true,
 				},
 				{
 					"actor_byor",
@@ -152,6 +165,7 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 					pgtype.Timestamptz{},
 					[]byte(`{}`),
 					pgtype.Timestamptz{},
+					false,
 				},
 			},
 			"room_sc_ok": {
@@ -167,6 +181,7 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 					pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
 					[]byte(`{}`),
 					pgtype.Timestamptz{Time: now, Valid: true},
+					true,
 				},
 			},
 		},
@@ -235,6 +250,9 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 		if len(got.Items) != 2 {
 			t.Fatalf("len(Items) = %d, want 2", len(got.Items))
 		}
+		if got.Items[0].CanManageCompaction == nil || !*got.Items[0].CanManageCompaction || got.Items[1].CanManageCompaction == nil || *got.Items[1].CanManageCompaction {
+			t.Fatal("each agent must preserve the caller's own sponsorship flag")
+		}
 		if got.Items[0].Availability != httpapi.RoomContextTelemetryAvailabilityExact {
 			t.Fatalf("claude availability = %q, want exact", got.Items[0].Availability)
 		}
@@ -291,6 +309,7 @@ func TestRoomContextTelemetryPairsUsageUpdatedToSelectedRunWhenNewRunHasEmptyOpA
 					pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
 					[]byte(`{}`),
 					pgtype.Timestamptz{Time: now, Valid: true},
+					true,
 				},
 			},
 		},
@@ -364,6 +383,7 @@ func TestRoomContextTelemetryReturnsErrorWhenUsageUpdatedQueryFails(t *testing.T
 					pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
 					[]byte(`{}`),
 					pgtype.Timestamptz{Time: now, Valid: true},
+					true,
 				},
 			},
 		},
@@ -517,5 +537,26 @@ func TestTenantUsageSummaryUsesRollupBucketsFor90dWindow(t *testing.T) {
 	}
 	if len(got.ByModel) != 2 || len(got.ByFailureCode) != 1 || got.ByFailureCode[0].Code != "rate_limited" {
 		t.Fatalf("unexpected ByModel=%+v ByFailureCode=%+v", got.ByModel, got.ByFailureCode)
+	}
+}
+
+func TestRoomCompactionTargetRejectsEffectiveArchive(t *testing.T) {
+	t.Parallel()
+	parent := pgtype.Text{String: "parent", Valid: true}
+	db := &roomContextTelemetryFakeDB{rooms: map[string]store.Room{
+		"parent": {ID: "parent", ArchivedAt: pgtype.Timestamptz{Valid: true}},
+		"side":   {ID: "side", SideChatOfRoomID: parent},
+		"thread": {ID: "thread", ParentRoomID: parent},
+	}}
+	svc := &Service{queries: store.New(db)}
+	for id, target := range map[string]string{"parent": "parent", "side": "side", "thread": "parent"} {
+		before := db.queryCount
+		_, err := svc.RoomCompactionTarget(t.Context(), "sponsor", id, "agent")
+		if !errors.Is(err, ErrRoomArchived) || db.queryCount-before != 2 {
+			t.Fatalf("%s: must stop after room access and archive check, got %v", id, err)
+		}
+		if got := compactionRoomID(db.rooms[id]); got != target {
+			t.Fatalf("%s resolves to %q, want %q", id, got, target)
+		}
 	}
 }

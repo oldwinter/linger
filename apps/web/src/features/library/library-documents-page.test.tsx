@@ -3567,10 +3567,9 @@ describe("Library Documents", () => {
     expect(await within(drawer).findByText("Archived Report")).toBeVisible();
     expect(within(drawer).getByText("Old Export")).toBeVisible();
 
-    const restoreButtons = within(drawer).getAllByRole("button", {
-      name: "Restore",
-    });
-    fireEvent.click(restoreButtons[0]!);
+    fireEvent.click(
+      within(drawer).getByRole("button", { name: "Restore Archived Report" }),
+    );
     await waitFor(() => expect(restoreSpy).toHaveBeenCalledTimes(1));
 
     const emptyButton = await within(drawer).findByRole("button", {
@@ -4166,7 +4165,9 @@ describe("Library Documents", () => {
       .getByText("Unchanged Sibling")
       .closest("li")!;
     fireEvent.click(
-      within(siblingRow).getByRole("button", { name: "Restore" }),
+      within(siblingRow).getByRole("button", {
+        name: "Restore Unchanged Sibling",
+      }),
     );
 
     await waitFor(() => expect(genCheckbox).not.toBeChecked());

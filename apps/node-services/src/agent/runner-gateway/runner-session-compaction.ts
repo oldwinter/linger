@@ -30,7 +30,13 @@ import {
  */
 const SESSION_COMPACT_REPLY_GRACE_MS = 30_000;
 
+interface CompactReceipt {
+  readonly envelope: SessionCompacted;
+  readonly reported?: Promise<void>;
+}
+
 interface InFlightCompaction {
+  readonly trigger?: RunnerSessionCompactOptions["trigger"];
   readonly runnerId: string;
   readonly connectionEpoch: number;
   readonly tenantId?: string;
@@ -42,7 +48,7 @@ interface InFlightCompaction {
   waiter?: {
     readonly signal: AbortSignal;
     readonly onAbort: () => void;
-    resolve(outcome: SessionCompacted): void;
+    resolve(receipt: CompactReceipt): void;
     reject(error: unknown): void;
   };
 }
@@ -100,6 +106,7 @@ export class RunnerSessionCompaction {
       throw error;
     }
     let leaseOutcome = "lost";
+    let receipt: CompactReceipt;
     try {
       if (!this.#available(target, options)) {
         leaseOutcome = "not_sent";
@@ -109,12 +116,18 @@ export class RunnerSessionCompaction {
         leaseOutcome = "not_sent";
         options.signal.throwIfAborted();
       }
-      const outcome = await this.#compact(target, options);
-      leaseOutcome = outcome.outcome;
-      return outcome;
+      receipt = await this.#compact(target, options);
+      leaseOutcome = receipt.envelope.outcome;
     } finally {
       lease.release({ outcome: leaseOutcome });
     }
+    // The receipt is already consumed and its model slot released. Wait for
+    // the notice before the control request refreshes Room history, without
+    // blocking the connection, duplicate receipts, or new interactive work.
+    if (receipt.envelope.outcome === "compacted" && receipt.reported) {
+      await waitForNotice(receipt.reported, options.signal);
+    }
+    return receipt.envelope;
   }
 
   #available(
@@ -134,7 +147,7 @@ export class RunnerSessionCompaction {
   async #compact(
     target: RunnerSessionCompactTarget,
     options: RunnerSessionCompactOptions,
-  ): Promise<SessionCompacted> {
+  ): Promise<CompactReceipt> {
     const connections = this.owners.connections();
     const connection = connections.getConnection(target.runnerId)!;
     const command = parseAgentToDaemonEnvelope({
@@ -179,6 +192,7 @@ export class RunnerSessionCompaction {
       });
       return;
     }
+    let reported: Promise<void> | undefined;
     if (
       envelope.outcome === "compacted" ||
       envelope.usage !== undefined ||
@@ -188,7 +202,8 @@ export class RunnerSessionCompaction {
         const model = envelope.model?.trim() || entry.fallbackModel?.trim();
         const compacted = envelope.outcome === "compacted";
         const roomId = parseMetaRoomId(entry.executionContextKey);
-        this.context.options.onSessionCompactUsage?.({
+        const pending = this.context.options.onSessionCompactUsage?.({
+          ...(compacted && entry.trigger ? { trigger: entry.trigger } : {}),
           runtimeType: entry.runtimeType,
           outcome: envelope.outcome,
           ...(compacted ? { compactId: envelope.compact_id } : {}),
@@ -212,11 +227,15 @@ export class RunnerSessionCompaction {
             ? { usageEntries: envelope.usage_entries }
             : {}),
         });
+        if (pending) reported = pending.catch(() => undefined);
       } catch {
-        // Usage reporting is fire-and-forget and never alters compaction outcomes.
+        // Reporting cannot change a native outcome, even for late receipts.
       }
     }
-    this.#finish(envelope.compact_id, { outcome: envelope });
+    this.#finish(envelope.compact_id, {
+      envelope,
+      ...(reported ? { reported } : {}),
+    });
   }
 
   rejectWaitersForConnection(
@@ -236,8 +255,8 @@ export class RunnerSessionCompaction {
     command: SessionCompact,
     target: RunnerSessionCompactTarget,
     options: RunnerSessionCompactOptions,
-  ): Promise<SessionCompacted> {
-    return new Promise<SessionCompacted>((resolve, reject) => {
+  ): Promise<CompactReceipt> {
+    return new Promise<CompactReceipt>((resolve, reject) => {
       const onAbort = () => {
         const entry = this.#inFlight.get(command.compact_id);
         if (!entry?.waiter) return;
@@ -264,6 +283,7 @@ export class RunnerSessionCompaction {
         ...(target.tenantId ? { tenantId: target.tenantId } : {}),
         ...(target.agentActorId ? { agentActorId: target.agentActorId } : {}),
         runtimeType: command.runtime_type,
+        ...(options.trigger ? { trigger: options.trigger } : {}),
         executionContextKey: command.execution_context_key,
         ...(options.fallbackModel !== undefined
           ? { fallbackModel: options.fallbackModel }
@@ -277,9 +297,7 @@ export class RunnerSessionCompaction {
 
   #finish(
     compactId: string,
-    result:
-      | { readonly outcome: SessionCompacted }
-      | { readonly error: unknown },
+    result: CompactReceipt | { readonly error: unknown },
   ): void {
     const entry = this.#inFlight.get(compactId);
     if (!entry) return;
@@ -289,9 +307,27 @@ export class RunnerSessionCompaction {
     if (!waiter) return;
     entry.waiter = undefined;
     waiter.signal.removeEventListener("abort", waiter.onAbort);
-    if ("outcome" in result) waiter.resolve(result.outcome);
+    if ("envelope" in result) waiter.resolve(result);
     else waiter.reject(result.error);
   }
+}
+
+async function waitForNotice(
+  reported: Promise<void>,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(done, 5_000);
+    timer.unref();
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+    void reported.then(done, done);
+  });
 }
 
 function parseMetaRoomId(executionContextKey: string): string | undefined {

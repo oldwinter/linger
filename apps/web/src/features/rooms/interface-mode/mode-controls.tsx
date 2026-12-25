@@ -13,6 +13,7 @@ import {
   PlusSignIcon,
   Search01Icon,
   Settings01Icon,
+  Shield01Icon,
   SidebarLeftIcon,
   SparklesIcon,
   Tick02Icon,
@@ -49,6 +50,7 @@ import {
   useRoomTeachTask,
 } from "@/features/teach-task/entry";
 import { useInterfaceMode } from "./workspace-context";
+import { temporaryChatMessages as temporary } from "@/features/rooms/ephemeral-chat-lingerx/ephemeral-chat-lingerx.messages";
 import { modeMessages as m } from "./mode.messages";
 import type { RoomTool } from "./discovery";
 
@@ -120,6 +122,13 @@ export function RecentChats({
           },
         ]
       : []),
+    {
+      id: "action:temporary-chat",
+      label: t(temporary.start),
+      icon: <Icon icon={Shield01Icon} size={14} />,
+      onSelect: () =>
+        void navigate(`/t/${encodeURIComponent(tenantId)}/temporary-chat`),
+    },
     {
       id: "action:search",
       label: t(m.search),

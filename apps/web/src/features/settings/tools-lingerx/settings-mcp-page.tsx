@@ -849,6 +849,7 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
                     </Button>
                     <Button
                       data-testid="mcp-shared-submit-btn"
+                      data-voice-risk="never"
                       loading={createSharedMutation.isPending}
                       size="compact"
                       tone="primary"

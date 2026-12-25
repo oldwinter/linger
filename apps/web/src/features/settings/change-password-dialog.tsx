@@ -96,6 +96,7 @@ export function ChangePasswordDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={!canSubmit}
             form={formId}
             loading={mutation.isPending}

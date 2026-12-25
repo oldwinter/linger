@@ -1,5 +1,6 @@
 import type { TeamHubRoomMember } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
+import { firstUnicodeChar } from "@/lib/unicode-slice";
 
 import { documentPageMessages as m } from "./document-page.messages";
 import type { RoomDocumentCollaborationSession } from "./room-document-collaboration";
@@ -237,11 +238,13 @@ function createInitials(name: string): string {
     .split(/[\s_-]+/u)
     .filter(Boolean);
   if (words.length === 0) return "?";
-  return words
-    .slice(0, 2)
-    .map((word) => Array.from(word)[0])
-    .join("")
-    .toLocaleUpperCase();
+  return (
+    words
+      .slice(0, 2)
+      .map((word) => firstUnicodeChar(word))
+      .join("")
+      .toLocaleUpperCase() || "?"
+  );
 }
 
 export function readableTextColor(color: string): "#1a1a16" | "#ffffff" {

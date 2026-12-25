@@ -441,6 +441,7 @@ export function CompanionSyncSection({
             </span>
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={!canRunSync}
             loading={syncMutation.isPending}
             onClick={() => {
@@ -520,6 +521,7 @@ export function CompanionSyncSection({
                       {t(commonMessages.cancel)}
                     </Button>
                     <Button
+                      data-voice-risk="never"
                       loading={clearDesktopKeyMutation.isPending}
                       onClick={() => {
                         if (clearDesktopKeyInFlightRef.current) return;
@@ -534,6 +536,7 @@ export function CompanionSyncSection({
                   </div>
                 ) : (
                   <Button
+                    data-voice-risk="never"
                     onClick={() => setConfirmClearKey(true)}
                     size="compact"
                     tone="ghost"
@@ -608,6 +611,7 @@ export function CompanionSyncSection({
             ) : null}
             <div className="flex justify-end">
               <Button
+                data-voice-risk="never"
                 disabled={
                   authEmail.trim().length < 3 || authPassword.length < 8
                 }
@@ -804,6 +808,7 @@ export function CompanionSyncSection({
                     </p>
                   </div>
                   <Button
+                    data-voice-risk="never"
                     disabled={
                       snapshot.source === "cloud" &&
                       (status.air_gapped || !status.vault_unlocked)

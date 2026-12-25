@@ -41,6 +41,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/ephemeral-chat": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List explicit Pi targets or stream one tool-free, unlogged turn on the owner's Computer */
+    post: operations["invokeEphemeralChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/model-calls": {
     parameters: {
       query?: never;
@@ -630,6 +647,25 @@ export interface paths {
      * @description TeamHub already committed the change; this call is a best-effort wake-up. Agent Service reads the registration again. An active Agent drops loaded Contexts on a superseded configuration and is placed on its current Computer at its next Run. A removed Agent stops its Contexts and records Runner removal, which reaches an offline Computer when it reconnects. Repeating the call is harmless.
      */
     post: operations["notifyAgentRegistrationChanged"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/agents/{agentId}/context-compact": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: components["parameters"]["ManagedAgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request idle maintenance on an existing Room context */
+    post: operations["compactAgentContext"];
     delete?: never;
     options?: never;
     head?: never;
@@ -2329,6 +2365,31 @@ export interface components {
       text: string;
       mandate: components["schemas"]["ProactiveMandateStrength"];
     };
+    EphemeralChatRequest: {
+      model: string;
+      /** @description Must match live catalog provenance. No fallback is permitted. */
+      local_only: boolean;
+      /** @description Alternating turns starting and ending with the user. No server-side history. */
+      messages: {
+        /** @enum {string} */
+        role: "user" | "assistant";
+        content: string;
+      }[];
+    };
+    EphemeralChatInvocation: {
+      tenant_id: string;
+      owner_actor_id: string;
+      agent_id: string;
+      computer_id: string;
+      chat?: components["schemas"]["EphemeralChatRequest"];
+    };
+    EphemeralChatCatalog: {
+      items: {
+        id: string;
+        label: string;
+        local: boolean;
+      }[];
+    };
     LocalSkillScanCommandRequest: {
       request_id: components["schemas"]["Id"];
       scan_id: components["schemas"]["Id"];
@@ -3567,6 +3628,7 @@ export interface components {
       | "doc_get"
       | "doc_set"
       | "answer"
+      | "session_repair"
       | "worktree_create"
       | "worktree_list"
       | "worktree_status"
@@ -3651,6 +3713,22 @@ export interface components {
       accepts_code?: boolean;
       progress?: components["schemas"]["RuntimeSetupProgress"];
       error?: components["schemas"]["RuntimeSetupError"];
+    };
+    RoomContextCompactResult: {
+      /** @enum {string} */
+      status:
+        | "compacted"
+        | "configured"
+        | "inspected"
+        | "busy"
+        | "unavailable"
+        | "suspended"
+        | "unsupported"
+        | "nothing_to_compact"
+        | "input_arrived";
+      threshold_percent?: number;
+      /** Format: int64 */
+      compaction_threshold_tokens?: number;
     };
     /**
      * @description Client-generated key scoped to the authenticated principal and operation.
@@ -4098,6 +4176,10 @@ export interface components {
         | "hardware_accel_set"
         | "dsh_settings_get"
         | "dsh_settings_set"
+        | "cli_tools_status"
+        | "cli_tools_start_job"
+        | "cli_tools_get_job"
+        | "cli_tools_cancel_job"
         | "dsh_extensions_list"
         | "dsh_extensions_set_enabled"
         | "dsh_extensions_install"
@@ -4114,6 +4196,7 @@ export interface components {
         | "local_health_run_checkup"
         | "local_health_prepare_apply"
         | "local_health_apply_daemon"
+        | "pi_compaction_threshold"
         | "local_health_finalize_snapshot"
         | "local_health_rollback_daemon"
         | "local_health_dismiss"
@@ -4371,6 +4454,15 @@ export interface components {
         "application/json": components["schemas"]["ErrorResponse"];
       };
     };
+    /** @description The authenticated principal cannot perform this action in the Tenant or Run. */
+    Forbidden: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["ErrorResponse"];
+      };
+    };
     /** @description The request conflicts with current state or a prior idempotent request. */
     Conflict: {
       headers: {
@@ -4391,15 +4483,6 @@ export interface components {
     };
     /** @description A configured upstream rejected the request or returned an invalid response. */
     BadGateway: {
-      headers: {
-        [name: string]: unknown;
-      };
-      content: {
-        "application/json": components["schemas"]["ErrorResponse"];
-      };
-    };
-    /** @description The authenticated principal cannot perform this action in the Tenant or Run. */
-    Forbidden: {
       headers: {
         [name: string]: unknown;
       };
@@ -4483,6 +4566,35 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  invokeEphemeralChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["EphemeralChatInvocation"];
+      };
+    };
+    responses: {
+      /** @description Returns the catalog when chat is omitted, otherwise a stream of JSON lines. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EphemeralChatCatalog"];
+          "application/x-ndjson": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };
@@ -5592,6 +5704,41 @@ export interface operations {
         };
         content?: never;
       };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  compactAgentContext: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: components["parameters"]["ManagedAgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          room_id: string;
+          runtime_type: string;
+          /** @enum {integer} */
+          threshold_percent?: 0 | 60 | 75 | 85;
+          context_window?: number;
+        };
+      };
+    };
+    responses: {
+      /** @description Native maintenance outcome */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomContextCompactResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       503: components["responses"]["ServiceUnavailable"];
     };

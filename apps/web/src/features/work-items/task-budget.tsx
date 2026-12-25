@@ -76,10 +76,7 @@ export function TaskBudget({ taskId, tenantId }: Props) {
       className="min-w-0 rounded-lg border border-border/80 bg-card text-xs leading-5 text-foreground"
       onToggle={(event) => setExpanded(event.currentTarget.open)}
     >
-      <summary
-        data-voice-risk="confirm"
-        className="cursor-pointer rounded-lg px-3 py-2 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-      >
+      <summary className="cursor-pointer rounded-lg px-3 py-2 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring">
         <span className="font-medium">{t(m.title)}</span>
         {view.state === "ended" ? (
           <span className="ms-2">{t(m.ended)}</span>

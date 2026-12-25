@@ -2999,6 +2999,27 @@ func (e ProactiveWindowMessageAuthor) Valid() bool {
 	}
 }
 
+// Defines values for RecordAgentRuntimeUsageTotalsRequestCompactionTrigger.
+const (
+	UsageCompactionAuto     RecordAgentRuntimeUsageTotalsRequestCompactionTrigger = "auto"
+	UsageCompactionManual   RecordAgentRuntimeUsageTotalsRequestCompactionTrigger = "manual"
+	UsageCompactionPeriodic RecordAgentRuntimeUsageTotalsRequestCompactionTrigger = "periodic"
+)
+
+// Valid indicates whether the value is a known member of the RecordAgentRuntimeUsageTotalsRequestCompactionTrigger enum.
+func (e RecordAgentRuntimeUsageTotalsRequestCompactionTrigger) Valid() bool {
+	switch e {
+	case UsageCompactionAuto:
+		return true
+	case UsageCompactionManual:
+		return true
+	case UsageCompactionPeriodic:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RecordAnotherMeBackgroundCallRequestOutcome.
 const (
 	RecordAnotherMeBackgroundCallRequestOutcomeCompleted RecordAnotherMeBackgroundCallRequestOutcome = "completed"
@@ -4722,7 +4743,10 @@ type AgentRuntimeCompactionState struct {
 	NoticeMessageId   *string `json:"notice_message_id,omitempty"`
 	NoticePending     bool    `json:"notice_pending"`
 	PeriodStartedAtMs *int64  `json:"period_started_at_ms,omitempty"`
+	PostTokens        *int    `json:"post_tokens,omitempty"`
 	SucceededRuns     int     `json:"succeeded_runs"`
+	ThresholdPercent  *int    `json:"threshold_percent,omitempty"`
+	ThresholdWindow   *int    `json:"threshold_window,omitempty"`
 }
 
 // AgentRuntimeComputerDaemonId defines model for AgentRuntimeComputerDaemonId.
@@ -5850,6 +5874,9 @@ type HerdrCoreEventReport struct {
 	Parent     *string                  `json:"parent,omitempty"`
 	Status     *HerdrCoreTerminalStatus `json:"status,omitempty"`
 	StatusMs   int64                    `json:"status_ms"`
+
+	// SuppressPhonePush Set by the Local Computer PhoneAlertGate to suppress mobile push delivery while preserving TeamHub state sync and Needs-You Inbox updates.
+	SuppressPhonePush *bool `json:"suppress_phone_push,omitempty"`
 
 	// Tail Last lines of the terminal with obvious secrets redacted on the Computer.
 	Tail     *string `json:"tail,omitempty"`
@@ -7459,6 +7486,9 @@ type RecordAgentRuntimeUsageTotalsRequest struct {
 	// CompactId Optional compaction receipt identifier used to deduplicate context_compacted Room notices.
 	CompactId *string `json:"compact_id,omitempty"`
 
+	// CompactionTrigger Source of a standalone compaction receipt. Older senders omit this for periodic maintenance.
+	CompactionTrigger *RecordAgentRuntimeUsageTotalsRequestCompactionTrigger `json:"compaction_trigger,omitempty"`
+
 	// RoomId Optional Room scope for daily agent_usage_buckets rollup.
 	RoomId      *string          `json:"room_id,omitempty"`
 	RuntimeType LocalRuntimeType `json:"runtime_type"`
@@ -7472,6 +7502,9 @@ type RecordAgentRuntimeUsageTotalsRequest struct {
 	// WorkloadKind Optional workload classification (for example wiki, memory, compaction, or standalone).
 	WorkloadKind *string `json:"workload_kind,omitempty"`
 }
+
+// RecordAgentRuntimeUsageTotalsRequestCompactionTrigger Source of a standalone compaction receipt. Older senders omit this for periodic maintenance.
+type RecordAgentRuntimeUsageTotalsRequestCompactionTrigger string
 
 // RecordAnotherMeBackgroundCallRequest defines model for RecordAnotherMeBackgroundCallRequest.
 type RecordAnotherMeBackgroundCallRequest struct {

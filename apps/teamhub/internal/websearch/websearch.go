@@ -26,6 +26,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // Backend names one web search backend; the values are the contract's.
@@ -373,6 +374,9 @@ func (s *Service) HasRustXNG() bool { return s != nil && s.rustxng != nil }
 func (s *Service) RunRustXNG(ctx context.Context, request Request) (Outcome, bool, error) {
 	if s == nil || s.rustxng == nil || request.Command != CommandSearch {
 		return Outcome{}, false, nil
+	}
+	if airgap.Enabled() {
+		return Outcome{}, false, airgap.ErrBlocked
 	}
 	guardTarget := outboundguard.WebSearchTargetPrefix + string(RustXNG)
 	guardTenantID := strings.TrimSpace(request.TenantID)

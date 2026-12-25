@@ -8,6 +8,7 @@ import (
 // Repository persists Trusted Person A2A identities, invites, peers, exchanges,
 // and strictly isolated ephemeral group assistant contexts.
 type Repository interface {
+	CanReviewRoom(ctx context.Context, tenantID, accountID, roomID string) (bool, error)
 	GetIdentity(ctx context.Context, tenantID, accountID string) (LocalIdentity, bool, error)
 	SaveIdentity(ctx context.Context, id LocalIdentity) error
 
@@ -49,6 +50,7 @@ type Repository interface {
 
 // ExchangeTransitionInput describes one atomic exchange status transition.
 type ExchangeTransitionInput struct {
+	Reviewed        *ExchangeRecord
 	TenantID        string
 	AccountID       string
 	ExchangeID      string

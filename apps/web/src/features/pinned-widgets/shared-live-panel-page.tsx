@@ -66,7 +66,7 @@ function SharedLivePanelSurface({ token }: { readonly token: string }) {
   const isDark = theme.resolved === "dark";
 
   return (
-    <div className="min-h-dvh bg-app-surface text-app-body">
+    <div className="min-h-dvh bg-app-canvas text-app-body">
       <div
         aria-label={t(isLiveMode ? m.sharedBadgeLive : m.sharedBadgeSnapshot)}
         className="border-b border-app-border bg-app-surface-soft px-4 py-2.5 sm:px-6"

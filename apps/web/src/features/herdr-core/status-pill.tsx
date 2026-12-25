@@ -2,9 +2,11 @@ import { useId } from "react";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { terminalStatusWord } from "./tree";
 import type { HerdrCoreTerminal } from "./types";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 
 interface StatusPillProps {
   readonly terminal: HerdrCoreTerminal;
@@ -19,6 +21,8 @@ function trimOptionalString(value: unknown): string | undefined {
 
 export function KeepBadge() {
   const t = useT();
+  const simple = Boolean(useHerdrInterfaceMode()?.simple);
+  const hint = t(simple ? ux.simpleKeepRecoveryHint : m.keepRecoveryHint);
   const id = useId();
   return (
     <>
@@ -27,7 +31,7 @@ export function KeepBadge() {
         className="shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground hover:bg-accent"
         popoverTarget={id}
         aria-describedby={id}
-        title={t(m.keepRecoveryHint)}
+        title={hint}
       >
         {t(m.keepRecovery)}
       </button>
@@ -36,7 +40,7 @@ export function KeepBadge() {
         popover="auto"
         className="app-popover-card m-auto max-w-xs p-3 text-xs"
       >
-        {t(m.keepRecoveryHint)}
+        {hint}
       </div>
     </>
   );
@@ -137,15 +141,14 @@ function resolvePresentation(
         label: t(m.statusBlocked),
         badgeClass:
           "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]",
-        dotClass:
-          "bg-[var(--app-status-warning-text)] motion-safe:animate-pulse",
+        dotClass: "bg-[var(--app-status-warning-text)]",
       };
     case "working":
       return {
         label: t(m.statusWorking),
         badgeClass:
           "border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] text-[var(--app-card-info-text)]",
-        dotClass: "bg-[var(--app-card-info-text)] motion-safe:animate-pulse",
+        dotClass: "bg-[var(--app-card-info-text)]",
       };
     case "done":
       return {

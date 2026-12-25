@@ -101,6 +101,7 @@ import { radioControls } from "./world-radio-controls.messages";
 import { countryFilterMessages } from "./world-radio-filter.messages";
 import { radioTelemetry } from "./world-radio-telemetry";
 import { worldRadioMessages as m } from "./world-radio.messages";
+import { worldRadioUxMessages as wrUx } from "./world-radio-ux.messages";
 import { WorldRadioFftBars } from "./world-radio-fft-bars";
 import { WorldRadioGlobe } from "./world-radio-globe";
 import {
@@ -786,9 +787,29 @@ export function WorldRadioPage({
   function handleVernierPointerUp(event: React.PointerEvent<HTMLDivElement>) {
     if (!scrubbingRef.current) return;
     scrubbingRef.current = false;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture?.(event.pointerId);
+      }
+    } catch {
+      // Pointer capture may already have been released.
+    }
     const lat = station?.lat ?? 20;
     void tuneNearestStationToCoords(lat, dialLon);
+  }
+
+  function handleVernierPointerCancel(
+    event: React.PointerEvent<HTMLDivElement>,
+  ) {
+    if (!scrubbingRef.current) return;
+    scrubbingRef.current = false;
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture?.(event.pointerId);
+      }
+    } catch {
+      // Pointer capture may already have been released.
+    }
   }
 
   function handleByoSubmit() {
@@ -919,7 +940,6 @@ export function WorldRadioPage({
               atmosphere.preferences.syncWorldRadio
             }
             data-testid="world-radio-atmosphere-sync-toggle"
-            data-voice-risk="never"
             onClick={() => {
               if (!atmosphere.preferences.enabled) {
                 atmosphere.setEnabled(true);
@@ -1027,51 +1047,59 @@ export function WorldRadioPage({
 
       {/* Center Hero Orthographic Globe */}
       <section className="wr-stage-hero">
-        {radio.breakState.recalled ? (
+        {radio.breakState.recalled ||
+        (favoritesOnly && radio.favorites.length === 0) ? (
           <div
-            className="wr-recall-banner"
-            data-testid="world-radio-recall-banner"
-            role="status"
+            className="wr-stage-banner-stack"
+            data-testid="world-radio-banner-stack"
           >
-            <Icon icon={AlarmClockIcon} size={16} />
-            <span style={{ fontSize: 13, fontWeight: 580 }}>
-              {radio.breakState.recallReason === "break_timer_complete"
-                ? t(m.recallBannerTimerTitle)
-                : t(m.recallBannerTitle)}
-            </span>
-            <Link
-              className="wr-hud-btn"
-              data-active="true"
-              to={recallTargetHref}
-            >
-              <span>{t(m.recallBannerReturn)}</span>
-              <Icon icon={ArrowUpRight01Icon} size={12} />
-            </Link>
-            <button
-              className="wr-chip"
-              onClick={stopWorldRadioBreak}
-              type="button"
-            >
-              {t(m.recallBannerStay)}
-            </button>
-          </div>
-        ) : null}
+            {radio.breakState.recalled ? (
+              <div
+                className="wr-recall-banner"
+                data-testid="world-radio-recall-banner"
+                role="status"
+              >
+                <Icon icon={AlarmClockIcon} size={16} />
+                <span style={{ fontSize: 13, fontWeight: 580 }}>
+                  {radio.breakState.recallReason === "break_timer_complete"
+                    ? t(m.recallBannerTimerTitle)
+                    : t(m.recallBannerTitle)}
+                </span>
+                <Link
+                  className="wr-hud-btn"
+                  data-active="true"
+                  to={recallTargetHref}
+                >
+                  <span>{t(m.recallBannerReturn)}</span>
+                  <Icon icon={ArrowUpRight01Icon} size={12} />
+                </Link>
+                <button
+                  className="wr-chip"
+                  onClick={stopWorldRadioBreak}
+                  type="button"
+                >
+                  {t(m.recallBannerStay)}
+                </button>
+              </div>
+            ) : null}
 
-        {favoritesOnly && radio.favorites.length === 0 ? (
-          <div
-            className="wr-recall-banner"
-            data-testid="world-radio-favorites-empty"
-            role="status"
-          >
-            <Icon icon={FavouriteIcon} size={14} />
-            <span className="text-xs">{t(m.favoritesEmptyNotice)}</span>
-            <button
-              className="wr-chip"
-              onClick={() => setFavoritesOnly(false)}
-              type="button"
-            >
-              {t(m.favoritesShowAllAction)}
-            </button>
+            {favoritesOnly && radio.favorites.length === 0 ? (
+              <div
+                className="wr-recall-banner"
+                data-testid="world-radio-favorites-empty"
+                role="status"
+              >
+                <Icon icon={FavouriteIcon} size={14} />
+                <span className="text-xs">{t(m.favoritesEmptyNotice)}</span>
+                <button
+                  className="wr-chip"
+                  onClick={() => setFavoritesOnly(false)}
+                  type="button"
+                >
+                  {t(m.favoritesShowAllAction)}
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -1233,10 +1261,11 @@ export function WorldRadioPage({
                   const chipLabel = formatAiTuneChipLabel(chip, language);
                   return (
                     <button
-                      aria-label={t(m.aiTuneRemoveChip, { label: chipLabel })}
+                      aria-label={t(wrUx.aiTuneClearChipAria, {
+                        label: chipLabel,
+                      })}
                       className="wr-chip"
                       data-active="true"
-                      data-voice-risk="never"
                       key={chip.id}
                       onClick={() => removeWorldRadioAiChip(chip)}
                       type="button"
@@ -1271,6 +1300,8 @@ export function WorldRadioPage({
                 void tuneNearestStationToCoords(station?.lat ?? 20, dialLon);
               }
             }}
+            onLostPointerCapture={handleVernierPointerCancel}
+            onPointerCancel={handleVernierPointerCancel}
             onPointerDown={handleVernierPointerDown}
             onPointerMove={handleVernierPointerMove}
             onPointerUp={handleVernierPointerUp}
@@ -1450,7 +1481,6 @@ export function WorldRadioPage({
                   aria-pressed={isFavorite}
                   className="wr-hud-btn wr-dock-icon-btn"
                   data-active={isFavorite}
-                  data-voice-risk={isFavorite ? "never" : undefined}
                   onClick={() => toggleWorldRadioFavorite(station)}
                   title={isFavorite ? t(m.favoriteRemove) : t(m.favoriteAdd)}
                   type="button"

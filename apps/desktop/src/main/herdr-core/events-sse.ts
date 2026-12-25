@@ -1,4 +1,3 @@
-import { StringDecoder } from "node:string_decoder";
 import type {
   IncomingMessage,
   OutgoingHttpHeaders,
@@ -12,11 +11,28 @@ import {
   type HerdrCoreDialTarget,
   type HerdrCoreFrame,
 } from "./protocol.js";
-import type { HerdrCoreTerminal } from "./types.js";
+import {
+  applyPaneHealthToTerminal,
+  evaluateTerminalsBounded,
+  type PaneHealthEvaluator,
+  type PaneScreenReader,
+} from "./pane-health.js";
+import {
+  formatPtyExhaustedMessage,
+  isPtyExhaustedError,
+  PTY_EXHAUSTED_CODE,
+} from "./session-pty.js";
+import type {
+  HerdrCorePtyUsage,
+  HerdrCoreStatusRecord,
+  HerdrCoreTerminal,
+} from "./types.js";
 
 const MAX_ACTIVE_SSE_STREAMS = 16;
 const MAX_PENDING_EVENT_FRAMES = 512;
 const MAX_SSE_LINE_BUFFER_BYTES = 4 * 1024 * 1024;
+const SSE_SNAPSHOT_HEALTH_BUDGET_MS = 2_000;
+const SSE_HEALTH_CONCURRENCY = 4;
 
 interface EventsSubscribeRpcResult {
   readonly channel?: number | null;
@@ -31,6 +47,11 @@ export interface HandleHerdrCoreEventsSseOptions {
   readonly query: URLSearchParams;
   readonly extraHeaders: OutgoingHttpHeaders;
   readonly activeSessions: Set<{ close: () => void }>;
+  readonly sseStreams?: Set<{ close: () => void }>;
+  readonly paneHealth?: PaneHealthEvaluator;
+  readonly readScreen?: PaneScreenReader;
+  readonly getTerminal?: (address: string) => Promise<HerdrCoreTerminal | null>;
+  readonly snapshotHealthBudgetMs?: number;
   readonly validateIdentifier: (raw: unknown) => string | null;
   readonly writeError: (
     res: ServerResponse,
@@ -41,11 +62,26 @@ export interface HandleHerdrCoreEventsSseOptions {
   ) => void;
 }
 
-export function mapRpcError(error: unknown): {
+export interface MapRpcErrorOptions {
+  readonly allowPtyExhausted?: boolean;
+  readonly ptyUsage?: HerdrCorePtyUsage | null;
+}
+
+export function mapRpcError(
+  error: unknown,
+  options?: MapRpcErrorOptions,
+): {
   readonly status: number;
   readonly code: string;
   readonly message: string;
 } {
+  if (options?.allowPtyExhausted && isPtyExhaustedError(error)) {
+    return {
+      status: 503,
+      code: PTY_EXHAUSTED_CODE,
+      message: formatPtyExhaustedMessage(options.ptyUsage ?? null),
+    };
+  }
   if (error instanceof HerdrCoreRpcError) {
     switch (error.kind) {
       case "not_found":
@@ -100,6 +136,13 @@ function getActiveSseStreams(
   return set;
 }
 
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
 export async function handleHerdrCoreEventsSse({
   req,
   res,
@@ -107,6 +150,11 @@ export async function handleHerdrCoreEventsSse({
   query,
   extraHeaders,
   activeSessions,
+  sseStreams,
+  paneHealth,
+  readScreen,
+  getTerminal,
+  snapshotHealthBudgetMs = SSE_SNAPSHOT_HEALTH_BUDGET_MS,
   validateIdentifier,
   writeError,
 }: HandleHerdrCoreEventsSseOptions): Promise<void> {
@@ -153,50 +201,245 @@ export async function handleHerdrCoreEventsSse({
     }
     params.children_of = valid;
   }
+  const isUnfiltered = !params.terminal && !params.children_of;
 
   req.setTimeout(0);
   res.setTimeout(0);
   req.socket?.setTimeout(0);
 
+  const connectAbort = new AbortController();
   let eventChannel: number | null = null;
   let headersSent = false;
-  let closed = false;
-  let lineBuffer = "";
+  let snapshotReady = false;
+  let remoteClosedBeforeSnapshot = false;
+  // aborted = hard teardown (client disconnect, OS resume, error, explicit close).
+  // channelClosing = graceful remote FrameKind.CLOSE; drain already-queued events first.
+  let aborted = false;
+  let channelClosing = false;
+  let rawLineBuf: Buffer = Buffer.alloc(0);
   let framedSession: HerdrCoreFramedSession | null = null;
-  const decoder = new StringDecoder("utf8");
   let pendingBytes = 0;
+  let queuedCreditBytes = 0;
   let heldCredit = 0;
   let backpressured = false;
   const preChannelFrames: HerdrCoreFrame[] = [];
 
-  const writeSse = (chunk: string): void => {
-    if (closed || !headersSent || res.writableEnded || res.destroyed) return;
+  const sendOrHoldCredit = (bytes: number): void => {
+    if (bytes <= 0 || aborted || channelClosing) return;
+    if (!framedSession || eventChannel === null) return;
+    if (backpressured) {
+      heldCredit += bytes;
+      if (heldCredit > MAX_SSE_LINE_BUFFER_BYTES) {
+        teardown(true, false);
+      }
+    } else {
+      framedSession.sendCredit(eventChannel, bytes);
+    }
+  };
+
+  const writeSse = (chunk: string): boolean => {
+    if (aborted || !headersSent || res.writableEnded || res.destroyed) {
+      return false;
+    }
     try {
       if (
         res.writableLength + Buffer.byteLength(chunk) >
         MAX_SSE_LINE_BUFFER_BYTES
       ) {
-        teardown();
-        return;
+        teardown(true, false);
+        return false;
       }
       if (!res.write(chunk)) backpressured = true;
+      return true;
     } catch {
-      teardown();
+      teardown(true, false);
+      return false;
     }
   };
 
   const drain = () => {
     backpressured = false;
-    if (closed || !framedSession || eventChannel === null || !heldCredit)
+    if (
+      aborted ||
+      channelClosing ||
+      !framedSession ||
+      eventChannel === null ||
+      !heldCredit
+    ) {
       return;
+    }
     const bytes = heldCredit;
     heldCredit = 0;
     framedSession.sendCredit(eventChannel, bytes);
   };
 
-  const emitRpcLine = (rawLine: string): void => {
+  let trackedTerminals = new Map<string, HerdrCoreTerminal>();
+
+  const updateTrackedTerminalFromEvent = (
+    evType: string,
+    evTerminal: string,
+    rawData: Record<string, unknown> | undefined,
+  ): HerdrCoreTerminal | undefined => {
+    if (!evTerminal) return undefined;
+    if (evType === "removed") {
+      trackedTerminals.delete(evTerminal);
+      paneHealth?.remove(evTerminal);
+      return undefined;
+    }
+    if (evType === "finished") {
+      const existing = trackedTerminals.get(evTerminal);
+      if (existing) {
+        trackedTerminals.set(evTerminal, {
+          ...existing,
+          state: "finished",
+          status: null,
+        });
+      }
+      paneHealth?.remove(evTerminal);
+      return trackedTerminals.get(evTerminal);
+    }
+    if (evType === "created" && rawData) {
+      const created = rawData as unknown as HerdrCoreTerminal;
+      const addr =
+        typeof created.address === "string" && created.address
+          ? created.address
+          : evTerminal;
+      const normalized: HerdrCoreTerminal = {
+        ...created,
+        address: addr,
+        state: typeof created.state === "string" ? created.state : "live",
+      };
+      trackedTerminals.set(addr, normalized);
+      return normalized;
+    }
+    const existing = trackedTerminals.get(evTerminal);
+    if (!existing) return undefined;
+    if (evType === "status" && rawData) {
+      const nextStatus =
+        rawData.status === null
+          ? null
+          : (asObject(rawData.status) as HerdrCoreStatusRecord | undefined);
+      const nextStatusMs =
+        typeof rawData.status_ms === "number"
+          ? rawData.status_ms
+          : existing.status_ms;
+      const updated: HerdrCoreTerminal = {
+        ...existing,
+        ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+        status_ms: nextStatusMs,
+      };
+      trackedTerminals.set(evTerminal, updated);
+      return updated;
+    }
+    if (evType === "turn" && rawData) {
+      const nextTurn =
+        typeof rawData.turn === "number" ? rawData.turn : existing.turn;
+      const nextState =
+        typeof rawData.state === "string" ? rawData.state : undefined;
+      const updatedStatus: HerdrCoreStatusRecord | null | undefined = nextState
+        ? { ...(existing.status ?? {}), state: nextState }
+        : existing.status;
+      const updated: HerdrCoreTerminal = {
+        ...existing,
+        turn: nextTurn,
+        status: updatedStatus,
+      };
+      trackedTerminals.set(evTerminal, updated);
+      return updated;
+    }
+    if (evType === "foreground" && rawData) {
+      const updated: HerdrCoreTerminal = {
+        ...existing,
+        foreground: rawData,
+      };
+      trackedTerminals.set(evTerminal, updated);
+      return updated;
+    }
+    return existing;
+  };
+
+  let eventQueue: Promise<void> = Promise.resolve();
+  let pendingAsyncTasks = 0;
+
+  const enqueueEmit = (task: () => Promise<void>): void => {
+    pendingAsyncTasks += 1;
+    eventQueue = eventQueue
+      .then(task)
+      .catch(() => undefined)
+      .finally(() => {
+        pendingAsyncTasks = Math.max(0, pendingAsyncTasks - 1);
+      });
+  };
+
+  const effectiveReadScreen: PaneScreenReader | undefined =
+    readScreen ??
+    (paneHealth
+      ? async (address: string, lines: number): Promise<string | null> => {
+          if (aborted || !framedSession) return null;
+          const readRes = await framedSession
+            .call<{
+              readonly text?: string;
+            }>("terminal.read", { terminal: address, lines }, 1_500)
+            .catch(() => null);
+          return typeof readRes?.text === "string" ? readRes.text : null;
+        }
+      : undefined);
+
+  const effectiveGetTerminal =
+    getTerminal ??
+    (paneHealth
+      ? async (address: string): Promise<HerdrCoreTerminal | null> => {
+          if (aborted || !framedSession) return null;
+          return framedSession
+            .call<HerdrCoreTerminal>(
+              "terminal.get",
+              { terminal: address },
+              1_500,
+            )
+            .catch(() => null);
+        }
+      : undefined);
+
+  const enrichTerminalsWithSession = async (
+    terminals: readonly HerdrCoreTerminal[],
+  ): Promise<HerdrCoreTerminal[]> => {
+    trackedTerminals = new Map(terminals.map((term) => [term.address, term]));
+    if (!paneHealth) return [...terminals];
+    if (isUnfiltered) {
+      const live = new Set<string>();
+      for (const term of terminals) {
+        if (term.state === "live") live.add(term.address);
+      }
+      paneHealth.prune(live);
+    }
+    return evaluateTerminalsBounded({
+      terminals,
+      paneHealth,
+      readScreen: effectiveReadScreen,
+      totalBudgetMs: snapshotHealthBudgetMs,
+      maxConcurrency: SSE_HEALTH_CONCURRENCY,
+    });
+  };
+
+  const releaseSyncOrQueuedCredit = (creditBytes: number): void => {
+    if (creditBytes <= 0) return;
+    if (pendingAsyncTasks === 0) {
+      sendOrHoldCredit(creditBytes);
+    } else {
+      queuedCreditBytes += creditBytes;
+      enqueueEmit(async () => {
+        queuedCreditBytes = Math.max(0, queuedCreditBytes - creditBytes);
+        sendOrHoldCredit(creditBytes);
+      });
+    }
+  };
+
+  const emitRpcLine = (rawLine: string, creditBytes: number): void => {
     const trimmed = rawLine.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      releaseSyncOrQueuedCredit(creditBytes);
+      return;
+    }
     let parsed: {
       readonly method?: unknown;
       readonly params?: Record<string, unknown>;
@@ -207,135 +450,300 @@ export async function handleHerdrCoreEventsSse({
         readonly params?: Record<string, unknown>;
       };
     } catch {
+      releaseSyncOrQueuedCredit(creditBytes);
       return;
     }
     if (parsed.method === "heartbeat") {
-      writeSse("event: heartbeat\ndata: {}\n\n");
+      if (pendingAsyncTasks === 0) {
+        if (!aborted && writeSse("event: heartbeat\ndata: {}\n\n")) {
+          sendOrHoldCredit(creditBytes);
+        }
+      } else {
+        queuedCreditBytes += creditBytes;
+        enqueueEmit(async () => {
+          queuedCreditBytes = Math.max(0, queuedCreditBytes - creditBytes);
+          if (aborted) return;
+          if (writeSse("event: heartbeat\ndata: {}\n\n")) {
+            sendOrHoldCredit(creditBytes);
+          }
+        });
+      }
       return;
     }
     if (parsed.method === "event" && parsed.params) {
-      const seq = parsed.params.seq;
+      const paramsObj = parsed.params;
+      const seq = paramsObj.seq;
       const idLine =
         typeof seq === "number" && Number.isFinite(seq) ? `id: ${seq}\n` : "";
-      writeSse(
-        `event: event\n${idLine}data: ${JSON.stringify(parsed.params)}\n\n`,
-      );
+      const evType = typeof paramsObj.type === "string" ? paramsObj.type : "";
+      const evTerminal =
+        typeof paramsObj.terminal === "string" ? paramsObj.terminal : "";
+      const needsAsyncHealth =
+        Boolean(paneHealth) &&
+        Boolean(evTerminal) &&
+        (evType === "status" || evType === "turn" || evType === "created");
+
+      if (!needsAsyncHealth && pendingAsyncTasks === 0) {
+        if (!aborted) {
+          const rawData = asObject(paramsObj.data);
+          updateTrackedTerminalFromEvent(evType, evTerminal, rawData);
+          if (
+            writeSse(
+              `event: event\n${idLine}data: ${JSON.stringify(paramsObj)}\n\n`,
+            )
+          ) {
+            sendOrHoldCredit(creditBytes);
+          }
+        }
+        return;
+      }
+
+      queuedCreditBytes += creditBytes;
+      enqueueEmit(async () => {
+        queuedCreditBytes = Math.max(0, queuedCreditBytes - creditBytes);
+        if (aborted) return;
+        let outgoing = paramsObj;
+        const rawData = asObject(paramsObj.data);
+        let term = updateTrackedTerminalFromEvent(evType, evTerminal, rawData);
+
+        if (needsAsyncHealth && paneHealth) {
+          if (!term && effectiveGetTerminal) {
+            const fetched = await effectiveGetTerminal(evTerminal).catch(
+              () => null,
+            );
+            if (fetched) {
+              trackedTerminals.set(evTerminal, fetched);
+              term = fetched;
+            }
+          }
+          if (term && term.state === "live" && !aborted) {
+            const evaluation = await paneHealth.evaluate(
+              term,
+              effectiveReadScreen,
+            );
+            const applied = applyPaneHealthToTerminal(term, evaluation);
+            trackedTerminals.set(evTerminal, applied);
+            if (rawData) {
+              const nextData: Record<string, unknown> = {
+                ...rawData,
+                health: evaluation.health,
+              };
+              if (evaluation.clearedBlocked && applied.status) {
+                nextData.status = applied.status;
+              }
+              outgoing = {
+                ...paramsObj,
+                data: nextData,
+              };
+            }
+          }
+        }
+        if (
+          writeSse(
+            `event: event\n${idLine}data: ${JSON.stringify(outgoing)}\n\n`,
+          )
+        ) {
+          sendOrHoldCredit(creditBytes);
+        }
+      });
       return;
     }
     if (parsed.method === "missed" && parsed.params) {
-      const seq = parsed.params.seq;
+      const paramsObj = parsed.params;
+      const seq = paramsObj.seq;
       const idLine =
         typeof seq === "number" && Number.isFinite(seq) ? `id: ${seq}\n` : "";
-      writeSse(
-        `event: missed\n${idLine}data: ${JSON.stringify(parsed.params)}\n\n`,
-      );
+      if (!paneHealth && pendingAsyncTasks === 0) {
+        if (
+          !aborted &&
+          writeSse(
+            `event: missed\n${idLine}data: ${JSON.stringify(paramsObj)}\n\n`,
+          )
+        ) {
+          sendOrHoldCredit(creditBytes);
+        }
+        return;
+      }
+      queuedCreditBytes += creditBytes;
+      enqueueEmit(async () => {
+        queuedCreditBytes = Math.max(0, queuedCreditBytes - creditBytes);
+        if (aborted) return;
+        let outgoing = paramsObj;
+        if (paneHealth && Array.isArray(paramsObj.terminals)) {
+          const enriched = await enrichTerminalsWithSession(
+            paramsObj.terminals as readonly HerdrCoreTerminal[],
+          );
+          if (aborted) return;
+          outgoing = { ...paramsObj, terminals: enriched };
+        }
+        if (
+          writeSse(
+            `event: missed\n${idLine}data: ${JSON.stringify(outgoing)}\n\n`,
+          )
+        ) {
+          sendOrHoldCredit(creditBytes);
+        }
+      });
+      return;
+    }
+    releaseSyncOrQueuedCredit(creditBytes);
+  };
+
+  const finishGracefulClose = (): void => {
+    if (aborted || channelClosing) return;
+    channelClosing = true;
+    if (rawLineBuf.length > 0) {
+      const trailing = rawLineBuf.toString("utf8");
+      rawLineBuf = Buffer.alloc(0);
+      if (trailing.trim()) {
+        emitRpcLine(trailing, 0);
+      }
+    }
+    if (pendingAsyncTasks === 0) {
+      teardown(false, false);
+    } else {
+      enqueueEmit(async () => {
+        teardown(false, false);
+      });
     }
   };
 
   const handleChannelFrame = (
-    session: HerdrCoreFramedSession,
+    _session: HerdrCoreFramedSession,
     frame: HerdrCoreFrame,
   ): void => {
-    if (closed || frame.channel !== eventChannel) return;
+    if (aborted || channelClosing || frame.channel !== eventChannel) return;
     if (frame.kind === FrameKind.CLOSE) {
-      teardown();
+      finishGracefulClose();
       return;
     }
     if (frame.kind !== FrameKind.DATA) return;
-    if (frame.payload.length > 0) {
-      lineBuffer += decoder.write(frame.payload);
-      if (Buffer.byteLength(lineBuffer, "utf8") > MAX_SSE_LINE_BUFFER_BYTES) {
-        teardown();
+    const frameBytes = frame.payload.length;
+    if (frameBytes > 0) {
+      rawLineBuf =
+        rawLineBuf.length === 0
+          ? frame.payload
+          : Buffer.concat([rawLineBuf, frame.payload]);
+      if (rawLineBuf.length + queuedCreditBytes > MAX_SSE_LINE_BUFFER_BYTES) {
+        teardown(true, false);
         return;
       }
-      let nl = lineBuffer.indexOf("\n");
+      // Credit is released ONLY for complete newline-delimited events after
+      // they have been written to the SSE response; partial buffered fragments
+      // remain uncredited until their completing newline arrives.
+      let nl = rawLineBuf.indexOf(0x0a);
       while (nl !== -1) {
-        const line = lineBuffer.slice(0, nl);
-        lineBuffer = lineBuffer.slice(nl + 1);
-        emitRpcLine(line);
-        if (closed) return;
-        nl = lineBuffer.indexOf("\n");
-      }
-      if (backpressured) {
-        heldCredit += frame.payload.length;
-        if (heldCredit > MAX_SSE_LINE_BUFFER_BYTES) teardown();
-      } else {
-        session.sendCredit(frame.channel, frame.payload.length);
+        const lineByteLen = nl + 1;
+        const line = rawLineBuf.subarray(0, nl).toString("utf8");
+        rawLineBuf = rawLineBuf.subarray(lineByteLen);
+        emitRpcLine(line, lineByteLen);
+        if (aborted) return;
+        nl = rawLineBuf.indexOf(0x0a);
       }
     }
   };
 
   const sseHandle = {
-    close: () => teardown(),
+    close: () => teardown(true, true),
   };
 
-  const teardown = (): void => {
-    if (closed) return;
-    closed = true;
+  const teardown = (isAbort: boolean, emitReconnectError: boolean): void => {
+    if (aborted) return;
+    aborted = true;
+    connectAbort.abort();
     preChannelFrames.length = 0;
-    lineBuffer = "";
+    rawLineBuf = Buffer.alloc(0);
     res.off("drain", drain);
     activeSseStreams.delete(sseHandle);
+    sseStreams?.delete(sseHandle);
     activeSessions.delete(sseHandle);
     if (framedSession) {
-      if (eventChannel !== null) {
+      if (eventChannel !== null && isAbort) {
         framedSession.sendCloseChannel(eventChannel);
       }
       framedSession.close();
       framedSession = null;
     }
-    if (headersSent && !res.writableEnded && !res.destroyed) {
-      try {
-        res.end();
-      } catch {
-        // Ignore teardown write errors.
+    if (!res.writableEnded && !res.destroyed) {
+      if (headersSent) {
+        try {
+          res.end();
+        } catch {
+          // Ignore teardown write errors.
+        }
+      } else if (emitReconnectError) {
+        // Never leave an in-flight HTTP subscriber hanging when OS resume or
+        // bridge shutdown aborts before response headers were sent.
+        try {
+          writeError(
+            res,
+            503,
+            "HERDR_CORE_RECONNECTING",
+            "herdr-core event stream closed for reconnect.",
+            extraHeaders,
+          );
+        } catch {
+          res.destroy();
+        }
       }
     }
   };
 
   activeSseStreams.add(sseHandle);
+  sseStreams?.add(sseHandle);
   activeSessions.add(sseHandle);
 
   // Node 16+ emits req "close" as soon as a bodyless GET finishes reading;
   // detect client disconnects via res "close" and req "aborted" instead.
-  req.once("aborted", teardown);
-  res.once("close", teardown);
+  req.once("aborted", () => teardown(true, false));
+  res.once("close", () => teardown(true, false));
   res.on("drain", drain);
 
   try {
-    const connected = await HerdrCoreFramedSession.connect(target, {
-      onFrame: (frame) => {
-        if (closed) return;
-        if (eventChannel === null || !headersSent) {
-          pendingBytes += frame.payload.length;
-          if (
-            preChannelFrames.length >= MAX_PENDING_EVENT_FRAMES ||
-            pendingBytes > MAX_SSE_LINE_BUFFER_BYTES
-          ) {
-            teardown();
-            if (!res.headersSent && !res.destroyed)
-              writeError(
-                res,
-                502,
-                "HERDR_CORE_ERROR",
-                "Event backlog exceeded limit.",
-                extraHeaders,
-              );
+    const connected = await HerdrCoreFramedSession.connect(
+      target,
+      {
+        onFrame: (frame) => {
+          if (aborted || channelClosing) return;
+          if (eventChannel === null || !snapshotReady) {
+            pendingBytes += frame.payload.length;
+            if (
+              preChannelFrames.length >= MAX_PENDING_EVENT_FRAMES ||
+              pendingBytes > MAX_SSE_LINE_BUFFER_BYTES
+            ) {
+              teardown(true, false);
+              if (!res.headersSent && !res.destroyed) {
+                writeError(
+                  res,
+                  502,
+                  "HERDR_CORE_ERROR",
+                  "Event backlog exceeded limit.",
+                  extraHeaders,
+                );
+              }
+              return;
+            }
+            preChannelFrames.push(frame);
             return;
           }
-          preChannelFrames.push(frame);
-          return;
-        }
-        if (framedSession) {
-          handleChannelFrame(framedSession, frame);
-        }
+          if (framedSession) {
+            handleChannelFrame(framedSession, frame);
+          }
+        },
+        onClose: () => {
+          if (aborted || channelClosing) return;
+          if (!snapshotReady) {
+            remoteClosedBeforeSnapshot = true;
+            return;
+          }
+          finishGracefulClose();
+        },
       },
-      onClose: () => {
-        teardown();
-      },
-    });
+      10_000,
+      connectAbort.signal,
+    );
     framedSession = connected.session;
-    if (closed) {
+    if (aborted) {
       framedSession.close();
       return;
     }
@@ -344,13 +752,13 @@ export async function handleHerdrCoreEventsSse({
       "events.subscribe",
       params,
     );
-    if (closed) return;
+    if (aborted) return;
     if (
       typeof sub.channel !== "number" ||
       !Number.isSafeInteger(sub.seq) ||
       !Array.isArray(sub.terminals)
     ) {
-      teardown();
+      teardown(true, false);
       if (!res.headersSent) {
         writeError(
           res,
@@ -375,19 +783,25 @@ export async function handleHerdrCoreEventsSse({
     res.flushHeaders?.();
     headersSent = true;
 
-    const { seq, terminals } = sub;
+    const { seq } = sub;
+    const terminals = await enrichTerminalsWithSession(sub.terminals);
+    if (aborted) return;
     const snapshotPayload = { seq, terminals };
     writeSse(
       `event: snapshot\nid: ${seq}\ndata: ${JSON.stringify(snapshotPayload)}\n\n`,
     );
+    snapshotReady = true;
 
     for (const frame of preChannelFrames.splice(0)) {
-      if (closed) return;
+      if (aborted) return;
       handleChannelFrame(connected.session, frame);
+    }
+    if (remoteClosedBeforeSnapshot && !aborted && !channelClosing) {
+      finishGracefulClose();
     }
     // Only hc heartbeats prove liveness. Do not synthesize relay keepalives.
   } catch (error) {
-    teardown();
+    teardown(true, false);
     if (!res.headersSent && !res.destroyed) {
       const mapped = mapRpcError(error);
       writeError(res, mapped.status, mapped.code, mapped.message, extraHeaders);

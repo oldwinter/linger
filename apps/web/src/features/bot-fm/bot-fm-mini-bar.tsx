@@ -261,6 +261,7 @@ function BotFmMiniBarActive({
           <Suspense fallback={null}>
             <LazyWorldRadioMiniBarEnhancement
               accountId={labs.accountId}
+              hideStageLink
               tenantId={tenantId}
             />
           </Suspense>
@@ -298,7 +299,7 @@ function BotFmMiniBarActive({
         </div>
       )}
 
-      {radioBar || !isOnBriefingPage ? (
+      {(!isOnRadioStage && radioBar) || (!radioBar && !isOnBriefingPage) ? (
         <Link
           aria-label={t(m.openFullView)}
           className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none sm:px-2 md:min-h-8"

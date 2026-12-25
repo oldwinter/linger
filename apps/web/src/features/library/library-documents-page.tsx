@@ -12,6 +12,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -136,10 +137,28 @@ const UnifiedDocumentTimelineDialog = lazy(() =>
 const RECENT_CARD_LIMIT = 12;
 
 export function LibraryDocumentsPage() {
-  const { client } = useTeamHubRuntime();
-  const t = useT();
   const params = useParams();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+  return <LibraryDocumentsPageContent key={tenantId} tenantId={tenantId} />;
+}
+
+function LibraryDocumentsPageContent({
+  tenantId,
+}: {
+  readonly tenantId: string;
+}) {
+  const { client } = useTeamHubRuntime();
+  const t = useT();
+  const activeScopeRef = useRef(tenantId);
+  const scopeSeqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = tenantId;
+    scopeSeqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      scopeSeqRef.current += 1;
+    };
+  }, [tenantId]);
   const workspaceTree = useWorkspaceTree();
   const [searchParams, setSearchParams] = useSearchParams();
   const rename = useDocumentRename(tenantId);
@@ -405,7 +424,17 @@ export function LibraryDocumentsPage() {
     canDuplicate: Boolean(document.capabilities?.duplicate),
     canExport: Boolean(document.capabilities?.export),
     busy: treeModel.trashPending,
-    onCopyLink: () => void copyDocumentLink(document, tenantId),
+    onCopyLink: () => {
+      const reqScope = tenantId;
+      const scopeSeq = scopeSeqRef.current;
+      void copyDocumentLink(
+        document,
+        tenantId,
+        () =>
+          activeScopeRef.current !== reqScope ||
+          scopeSeqRef.current !== scopeSeq,
+      );
+    },
     onRename: () => rename.beginRename(document),
     onDelete: () => treeModel.onTrashDocument(document),
     onDuplicate: () => treeModel.onDuplicateDocument(document),
@@ -475,7 +504,15 @@ export function LibraryDocumentsPage() {
           defaultName={nextFolderName(treeItems, ownedFolderId, t)}
           onCancel={() => setCreatingFolder(false)}
           onCreate={async (name) => {
+            const reqScope = tenantId;
+            const scopeSeq = scopeSeqRef.current;
             await treeModel.onCreateNamedFolder(name, ownedFolderId);
+            if (
+              activeScopeRef.current !== reqScope ||
+              scopeSeqRef.current !== scopeSeq
+            ) {
+              return;
+            }
             setCreatingFolder(false);
             if (tab !== "owned") chooseTab("owned");
           }}
@@ -701,7 +738,7 @@ export function LibraryDocumentsPage() {
         })}
       >
         <main
-          className="workspace-content-viewport workspace-scrollbar min-w-0 flex-1 overflow-y-auto bg-app-surface [scrollbar-gutter:stable]"
+          className="workspace-content-viewport workspace-scrollbar min-w-0 flex-1 overflow-y-auto bg-app-canvas [scrollbar-gutter:stable]"
           data-testid="library-document-scroll"
         >
           <div
@@ -1022,6 +1059,7 @@ function DocumentHistoryDialog({
 function copyDocumentLink(
   document: TeamHubDocumentTreeSummary,
   tenantId: string,
+  isStale?: () => boolean,
 ) {
   const url = new URL(
     documentDetailPath({ documentId: document.id, tenantId }),
@@ -1034,12 +1072,14 @@ function copyDocumentLink(
     url,
   })
     .then(() => {
+      if (isStale?.()) return;
       showToast({
         message: translate(m.linkCopied),
         tone: "success",
       });
     })
     .catch(() => {
+      if (isStale?.()) return;
       showToast({
         message: translate(m.copyFailed),
         tone: "danger",

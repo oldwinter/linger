@@ -1,4 +1,9 @@
 import {
+  InviteStatus,
+  useInlineInvite,
+  type InviteState,
+} from "../privacy-hold-lingerx/inline-invite";
+import {
   useMutation,
   useQuery,
   useQueryClient,
@@ -82,7 +87,10 @@ export function RoomMembersSection({
   const t = useT();
   const queryClient = useQueryClient();
   const [addOpen, setAddOpen] = useState(false);
-  const [addedCount, setAddedCount] = useState(0);
+  const invite = useInlineInvite(client.api);
+  const [added, setAdded] = useState<
+    Map<string, { actor: TeamHubActor; status: InviteState }>
+  >(new Map());
   const [lastAddedName, setLastAddedName] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<TeamHubActorRef | null>(
     null,
@@ -172,8 +180,15 @@ export function RoomMembersSection({
       roomMemberIds: memberIds,
       sponsorActorId: currentActorId,
     });
-    return [...availableHumans, ...availableAgents];
+    const choices = [...availableHumans, ...availableAgents];
+    return [
+      ...choices,
+      ...Array.from(added.values(), (entry) => entry.actor).filter(
+        (actor) => !choices.some((choice) => choice.id === actor.id),
+      ),
+    ];
   }, [
+    added,
     actors.items,
     agentDirectory.data?.items,
     currentActorId,
@@ -181,7 +196,7 @@ export function RoomMembersSection({
   ]);
   const refreshMembers = () =>
     queryClient.invalidateQueries({ queryKey: membersQuery.queryKey });
-  const putMemberInFlightRef = useRef<Set<string>>(new Set());
+
   const removeMemberInFlightRef = useRef<Set<string>>(new Set());
   const putMember = useMutation({
     mutationFn: (actorId: string) =>
@@ -192,9 +207,7 @@ export function RoomMembersSection({
         }),
       ),
     onSuccess: refreshMembers,
-    onSettled: (_data, _error, actorId) => {
-      putMemberInFlightRef.current.delete(actorId);
-    },
+    networkMode: "always",
   });
   const removeMember = useMutation({
     mutationFn: (actorId: string) =>
@@ -219,7 +232,8 @@ export function RoomMembersSection({
           <SettingsGroupAction
             onClick={() => {
               putMember.reset();
-              setAddedCount(0);
+              setAdded(new Map());
+              invite.reset();
               setLastAddedName(null);
               setAddOpen(true);
             }}
@@ -414,28 +428,35 @@ export function RoomMembersSection({
 
       {addOpen ? (
         <AddMemberDialog
-          addedCount={addedCount}
+          added={added}
           agentComputerByActorId={agentComputerByActorId}
           agentDirectoryError={agentDirectory.isError}
           agentDirectoryLoading={agentDirectory.isPending}
           actors={availableActors}
           availabilityByActorId={availabilityByActorId}
-          error={putMember.error?.message}
-          isPending={putMember.isPending}
+          error={invite.error}
+          pendingId={invite.busy}
           lastAddedName={lastAddedName}
           onAdd={(actor) => {
-            if (putMemberInFlightRef.current.has(actor.id)) return;
-            putMemberInFlightRef.current.add(actor.id);
-            putMember.mutate(actor.id, {
-              onSuccess: () => {
-                setLastAddedName(actorDisplayName(actor, t));
-                setAddedCount((count) => count + 1);
+            if (added.has(actor.id)) return;
+            void invite.submit(
+              actor.id,
+              async () => {
+                const member = await putMember.mutateAsync(actor.id);
+                if (member.actor.id !== actor.id) throw new Error();
+                return "joined";
               },
-            });
+              (status) => {
+                setLastAddedName(actorDisplayName(actor, t));
+                setAdded((prev) =>
+                  new Map(prev).set(actor.id, { actor, status }),
+                );
+              },
+            );
           }}
           onClose={() => {
             putMember.reset();
-            setAddedCount(0);
+            setAdded(new Map());
             setLastAddedName(null);
             setAddOpen(false);
           }}
@@ -517,33 +538,34 @@ function RemoveMemberDialog({
 }
 
 function AddMemberDialog({
-  addedCount,
+  added,
   agentComputerByActorId,
   agentDirectoryError,
   agentDirectoryLoading,
   actors,
   availabilityByActorId,
   error,
-  isPending,
+  pendingId,
   lastAddedName,
   onAdd,
   onClose,
   onRetryAgentDirectory,
 }: {
-  addedCount: number;
+  added: Map<string, { actor: TeamHubActor; status: InviteState }>;
   agentComputerByActorId: ReadonlyMap<string, AgentComputerIdentity>;
   agentDirectoryError: boolean;
   agentDirectoryLoading: boolean;
   actors: TeamHubActor[];
   availabilityByActorId: ReadonlyMap<string, AgentAvailability>;
   error?: string;
-  isPending: boolean;
+  pendingId?: string;
   lastAddedName: string | null;
   onAdd: (actor: TeamHubActor) => void;
   onClose: () => void;
   onRetryAgentDirectory: () => void;
 }) {
   const t = useT();
+  const addedCount = added.size;
   const [searchQuery, setSearchQuery] = useState("");
   const needle = searchQuery.trim().toLowerCase();
   const filteredActors = useMemo(
@@ -665,7 +687,8 @@ function AddMemberDialog({
             return (
               <button
                 className="flex min-h-13 w-full items-center gap-3 rounded-lg px-2 text-left transition-colors duration-300 hover:bg-muted/70 focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-50"
-                disabled={isPending}
+                data-voice-risk="never"
+                disabled={Boolean(pendingId) || added.has(actor.id)}
                 key={actor.id}
                 onClick={() => onAdd(actor)}
                 type="button"
@@ -707,10 +730,9 @@ function AddMemberDialog({
                     ) : null}
                   </span>
                 </span>
-                <Icon
-                  className="text-muted-foreground"
-                  icon={PlusSignIcon}
-                  size={16}
+                <InviteStatus
+                  busy={pendingId === actor.id}
+                  status={added.get(actor.id)?.status}
                 />
               </button>
             );

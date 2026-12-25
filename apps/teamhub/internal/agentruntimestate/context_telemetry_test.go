@@ -901,3 +901,20 @@ func TestBuildRoomAgentContextTelemetryRejectsOverWindowAndLegacyACPCumulative(t
 		}
 	})
 }
+
+func TestRoomContextAfterManualCompaction(t *testing.T) {
+	input := RoomAgentContextTelemetryInput{
+		AgentActorID: "actor-a", RuntimeType: "codex", RuntimeModel: "test-model", HasContext: true, HasSession: true,
+		RuntimeDiagnostics: []byte(`[{"type":"codex","status":"ready","models":[{"id":"test-model","context_window":10000}]}]`),
+		CompactionState:    []byte(`{"succeeded_runs":0,"notice_pending":true,"post_tokens":2400,"threshold_percent":75,"threshold_window":10000}`),
+	}
+	got := BuildRoomAgentContextTelemetry(input)
+	if got.CompactionThresholdTokens == nil || *got.CompactionThresholdTokens != 7500 || got.LastUsage == nil || got.LastUsage.ContextUsedTokens != 2400 || got.LastUsage.OccupancyPct == nil || *got.LastUsage.OccupancyPct != 24 {
+		t.Fatalf("post-compaction telemetry: %+v", got)
+	}
+	input.CompactionState = []byte(`{"succeeded_runs":0,"notice_pending":true}`)
+	got = BuildRoomAgentContextTelemetry(input)
+	if got.LastUsage != nil || got.Availability == "exact" {
+		t.Fatalf("missing post tokens: %+v", got)
+	}
+}

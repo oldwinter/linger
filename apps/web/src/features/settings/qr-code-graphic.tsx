@@ -49,7 +49,9 @@ export function QrCodeGraphic({
     <svg
       aria-label={label}
       className={cn(
-        sizePx === undefined ? "size-52 rounded-xl bg-white p-2" : "rounded-lg",
+        sizePx === undefined
+          ? "size-52 max-w-full h-auto rounded-xl bg-white p-2"
+          : "max-w-full h-auto rounded-lg",
         className,
       )}
       height={sizePx}

@@ -44,6 +44,44 @@ export function terminalStatusWord(
     : null;
 }
 
+export type HerdrCoreTerminalHealthKind = "ok" | "disconnected" | "usage_limit";
+
+export type HerdrCoreTerminalHealthWindowKind =
+  | "session"
+  | "5h"
+  | "daily"
+  | "weekly"
+  | "monthly";
+
+export interface HerdrCoreTerminalHealth {
+  readonly kind: HerdrCoreTerminalHealthKind;
+  readonly reset_at?: string;
+  readonly window_kind?: HerdrCoreTerminalHealthWindowKind;
+  readonly resume_cmd?: string;
+  readonly message?: string;
+}
+
+export interface HerdrCoreLoginSession {
+  readonly gui: boolean;
+  readonly manager_name: string;
+  readonly retired_ssh_holders: number;
+}
+
+export interface HerdrCorePtyUsage {
+  readonly used: number;
+  readonly max: number;
+  readonly reserve: number;
+}
+
+export interface HerdrCoreSessionRepairResult {
+  readonly repaired: boolean;
+  readonly already_healthy?: boolean;
+  readonly handed_off_holders?: number;
+  readonly reason?: string;
+  readonly message?: string;
+  readonly login_session?: HerdrCoreLoginSession;
+}
+
 export interface HerdrCoreTerminal {
   readonly address: string;
   readonly name?: string | null;
@@ -66,6 +104,7 @@ export interface HerdrCoreTerminal {
   readonly turn?: number;
   readonly status?: HerdrCoreStatusRecord | null;
   readonly status_ms?: number | null;
+  readonly health?: HerdrCoreTerminalHealth;
   readonly foreground?: {
     readonly pid?: number | null;
     readonly name?: string | null;
@@ -114,6 +153,9 @@ export interface HerdrCoreStatusPayload {
   readonly shared_core: boolean;
   readonly socket_path: string | null;
   readonly binary_path: string | null;
+  readonly features?: readonly string[];
+  readonly login_session?: HerdrCoreLoginSession;
+  readonly pty_usage?: HerdrCorePtyUsage;
 }
 
 export interface HerdrCoreActivityTerminal {

@@ -9,6 +9,7 @@ import {
 } from "../constants.js";
 import type { PendingPairingSummary } from "../native-bridge.js";
 import type { StoredGrant } from "../storage.js";
+import { assistantGroupTitle } from "../tab-group-manager.js";
 
 interface PopupStateReply {
   readonly ok: boolean;
@@ -92,6 +93,18 @@ export async function renderPopup(): Promise<void> {
   const stopAllBtn = byId<HTMLButtonElement>("stop-all-btn");
   const manageBtn = byId<HTMLButtonElement>("manage-btn");
   const fileAccessBtn = byId<HTMLButtonElement>("file-access-btn");
+
+  const chinese = /^zh(?:-|$)/iu.test(navigator.language);
+  const groupInfo = byId<HTMLElement>("group-info");
+  groupInfo.lang = chinese ? "zh-CN" : "en";
+  byId("group-title").textContent = assistantGroupTitle();
+  byId("group-privacy").textContent = chinese
+    ? "\u6807\u7b7e\u5206\u7ec4\u53ea\u6574\u7406\u9875\u9762\uff0c\u4e0d\u4f1a\u9694\u79bb\u767b\u5f55\u8d26\u53f7\u3001Cookie \u6216\u7f51\u7ad9\u6743\u9650\u3002\u60f3\u5206\u5f00\u4f7f\u7528\uff1f\u5728 LingerX \u7684\u6d4f\u89c8\u5668\u8fde\u63a5\u8bbe\u7f6e\u4e2d\u9009\u62e9\u201c\u6539\u7528\u5185\u7f6e\u9694\u79bb\u6d4f\u89c8\u5668\u201d\u3002"
+    : "Tab groups only organize pages. They share your sign-ins, cookies and site permissions. For a separate session, choose “Use the built-in isolated browser” in LingerX browser settings.";
+  if (chinese) {
+    manageBtn.textContent = "\u7ba1\u7406\u8fde\u63a5";
+    fileAccessBtn.textContent = "\u5141\u8bb8\u4e0a\u4f20\u6587\u4ef6\u2026";
+  }
 
   const showActionError = (error: unknown, fallback: string): void => {
     statusDot.className = "popup-dot warn";
@@ -178,7 +191,9 @@ export async function renderPopup(): Promise<void> {
     statusSub.textContent = grants.length > 0 ? "Idle" : "Not paired";
   } else {
     statusDot.className = "popup-dot warn";
-    statusText.textContent = "Linger Offline";
+    statusText.textContent = chinese
+      ? "LingerX \u672a\u8fde\u63a5"
+      : "LingerX Offline";
     statusSub.className = "popup-sub";
     statusSub.textContent = "";
   }

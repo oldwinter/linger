@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import { open, rm } from "node:fs/promises";
 import path from "node:path";
+import { renameRetrying } from "./fs-retry.ts";
+import { POSTGRES_DISK_FULL } from "./postgres-space.ts";
 import {
   openRotatingNativeLog,
   validNativeLogRotation,
@@ -37,19 +39,22 @@ const validRestart = (policy) =>
  * before signalling it. Windows links descendants only through their
  * parent, so there the exited service's are already out of reach.
  */
-async function endLeftovers(lease) {
+async function endLeftovers(lease, shouldStop) {
   if (process.platform === "win32") return;
   const deadline = Date.now() + 7_000;
   for (let signal = "SIGTERM"; ; ) {
+    if (shouldStop?.()) return;
     const owned = await nativeLeaseProcesses(lease).catch(() => []);
     if (!owned.length || Date.now() >= deadline) return;
-    for (const { pid, birth } of owned)
+    for (const { pid, birth } of owned) {
+      if (shouldStop?.()) return;
       if ((await nativeProcessIdentity(pid, lease, false)) === birth)
         try {
           process.kill(pid, signal);
         } catch {
           // Already gone.
         }
+    }
     await new Promise((resolve) => setTimeout(resolve, 200));
     if (Date.now() >= deadline - 2_000) signal = "SIGKILL";
   }
@@ -124,8 +129,15 @@ try {
     .filter((value) => typeof value === "string" && value.length)
     .sort((a, b) => b.length - a.length);
   const append = (line) => output.append(line);
-  const streams = [0, 1].map(() =>
+  let diskFullAt;
+  const streams = [0, 1].map((index) =>
     lineRedactor((line) => {
+      if (
+        job.name === "postgres" &&
+        index === 1 &&
+        line.startsWith("[linger-pg:53100] ")
+      )
+        diskFullAt = Date.now();
       for (const secret of secrets)
         line = line.replaceAll(secret, "[REDACTED]");
       append(line);
@@ -138,6 +150,23 @@ try {
   // (stopNativeProcess), so an exit it caused is never restarted.
   const stopRequest = file.replace(/\.job$/, ".stop");
   const jobDir = path.dirname(file);
+  // Reserve an empty directory entry while there is space. Publishing the
+  // cause must not depend on appending to postgres.log or allocating data.
+  const marker = path.join(jobDir, POSTGRES_DISK_FULL);
+  // Keep the two names the same byte length even on a completely full volume.
+  const reserve = path.join(jobDir, "postgres.disk-okay");
+  const resetSpaceMarker = async () => {
+    try {
+      await renameRetrying(marker, reserve, { timeoutMs: 100 });
+    } catch {
+      try {
+        const handle = await open(reserve, "wx", 0o600);
+        await handle.close();
+      } catch {
+        // Already reserved or storage is unavailable. Never block a launch.
+      }
+    }
+  };
   const logDir = path.dirname(job.log);
   const stopRequested = () => existsSync(stopRequest);
   const shouldShutdownOnTerm = () =>
@@ -197,7 +226,7 @@ try {
   });
   const restricted = job.withoutAdministrators && process.platform === "win32";
   const WINDOWS_TASKKILL_WAIT_MS = 2_000;
-  const WINDOWS_STDIO_DRAIN_AFTER_EXIT_MS = 1_000;
+  const STDIO_DRAIN_AFTER_EXIT_MS = 1_000;
   const WINDOWS_STOP_RETRY_MS = 1_000;
   let stopObserved = false;
   const launch = () => {
@@ -240,19 +269,13 @@ try {
       drainTimer = undefined;
       resolveExited(result);
     };
-    // On Windows a surviving grandchild holding inherited stdout/stderr pipes
-    // prevents Node's `close` event from firing even after `child` has exited.
-    // Once a stop has been requested, bound post-exit stdio drain so the
-    // supervisor flushes, records the exit, and releases its lease instead of
-    // hanging indefinitely.
+    // A surviving grandchild holding inherited stdout/stderr pipes prevents
+    // Node's `close` event from firing even after `child` has exited. Bound
+    // post-exit stdio drain on every platform so the supervisor flushes,
+    // records the exit, cleans up leased descendants, and restarts or exits
+    // instead of hanging indefinitely.
     const scheduleDrainAfterExit = () => {
-      if (
-        process.platform !== "win32" ||
-        exitedSettled ||
-        exitResult === null ||
-        drainTimer !== undefined ||
-        !(stopObserved || stopRequested())
-      )
+      if (exitedSettled || exitResult === null || drainTimer !== undefined)
         return;
       drainTimer = setTimeout(() => {
         if (exitedSettled) return;
@@ -260,7 +283,7 @@ try {
         child.stdout?.destroy();
         child.stderr?.destroy();
         finishExited(exitResult);
-      }, WINDOWS_STDIO_DRAIN_AFTER_EXIT_MS);
+      }, STDIO_DRAIN_AFTER_EXIT_MS);
     };
     const run = {
       child,
@@ -273,12 +296,20 @@ try {
       }),
       exited: new Promise((resolve) => {
         resolveExited = resolve;
-        child.once("error", () => finishExited({ code: null, signal: null }));
+        child.once("error", () =>
+          finishExited({ code: null, signal: null, exitedAt: Date.now() }),
+        );
         child.once("exit", (code, signal) => {
-          exitResult = { code, signal };
+          exitResult = { code, signal, exitedAt: Date.now() };
           scheduleDrainAfterExit();
         });
-        child.once("close", (code, signal) => finishExited({ code, signal }));
+        child.once("close", (code, signal) =>
+          finishExited({
+            code,
+            signal,
+            exitedAt: exitResult?.exitedAt ?? Date.now(),
+          }),
+        );
       }),
     };
     if (restricted) {
@@ -293,6 +324,7 @@ try {
     child.stderr.on("data", (chunk) => streams[1].write(chunk));
     return run;
   };
+  if (job.name === "postgres") await resetSpaceMarker();
   let run = launch();
   activeRun = run;
   await run.spawned;
@@ -301,6 +333,7 @@ try {
   const policy = job.restart;
   const exits = [];
   let armed = false;
+  let spaceBlocked = false;
   let stopDone;
   let stopReason;
   const killDirectChild = (child) => {
@@ -393,23 +426,56 @@ try {
       }, 250);
       stopPoll.unref();
     }
-    const { code, signal } = await run.exited;
+    // A short-lived retry may fail for a secondary reason. Keep the original
+    // marker visible until a replacement survives the startup window.
+    let resetTimer;
+    let resetting;
+    if (spaceBlocked && policy) {
+      resetTimer = setTimeout(() => {
+        if (!run.hasExited() && diskFullAt === undefined) {
+          spaceBlocked = false;
+          resetting = resetSpaceMarker();
+        }
+      }, policy.armAfterMs);
+      resetTimer.unref();
+    }
+    const { code, signal, exitedAt } = await run.exited;
+    clearTimeout(resetTimer);
+    if (resetting) await resetting;
     if (stopPoll) clearInterval(stopPoll);
     if (stopDone) await stopDone;
     for (const stream of streams) stream.flush();
-    const now = Date.now();
-    const exit = `exited code=${code} signal=${signal} uptime_ms=${now - run.startedAt}`;
+    // Anchor uptime, first-run arming, and crash-window timestamps to the
+    // child's actual exit time rather than post-exit stdio drain completion.
+    const exitTime = exitedAt ?? Date.now();
+    // A disk-full query hours ago must not explain an unrelated exit.
+    const diskFull =
+      code !== 0 &&
+      !termRequested &&
+      !stopObserved &&
+      !stopRequested() &&
+      diskFullAt !== undefined &&
+      exitTime - diskFullAt <= (policy?.windowMs ?? 60_000);
+    if (diskFull) {
+      spaceBlocked = true;
+      await renameRetrying(reserve, marker, { timeoutMs: 100 }).catch(() => {});
+    } else if (code === 0 && spaceBlocked) {
+      spaceBlocked = false;
+      await resetSpaceMarker();
+    }
+    const uptimeMs = Math.max(0, exitTime - run.startedAt);
+    const exit = `exited code=${code} signal=${signal} uptime_ms=${uptimeMs}${diskFull ? " cause=ENOSPC" : ""}`;
     // A service that never came up is a startup failure the installer
     // reports; restarts begin once it has run for a while.
-    armed ||= !!policy && now - run.startedAt >= policy.armAfterMs;
+    armed ||= !!policy && uptimeMs >= policy.armAfterMs;
     let reason;
     if (termRequested) reason = "stop_requested";
     else if (!policy) reason = "not_supervised";
     else if (stopObserved || stopRequested()) reason = "stop_requested";
     else if (!armed) reason = "startup";
     else {
-      exits.push(now);
-      while (exits[0] <= now - policy.windowMs) exits.shift();
+      exits.push(exitTime);
+      while (exits[0] <= exitTime - policy.windowMs) exits.shift();
       if (exits.length >= policy.limit) reason = "crash_loop";
     }
     if (reason) {
@@ -424,9 +490,20 @@ try {
     const wait =
       policy.delaysMs[Math.min(exits.length, policy.delaysMs.length) - 1];
     note(`${exit} restarting_in_ms=${wait}`);
-    // Poll briefly for `.stop` during the restart delay so an intended stop
-    // cancels and exits cleanly without waiting for the full backoff window.
     const waitUntil = Date.now() + wait;
+    // End what the exited service left running immediately so stale
+    // descendants cannot keep holding ports or serving broken state during
+    // restart backoff.
+    await endLeftovers(lease, () => termRequested || stopRequested());
+    diskFullAt = undefined;
+    if (termRequested || stopRequested()) {
+      stopReason = "stop_requested";
+      note("restart cancelled reason=stop_requested");
+      break;
+    }
+    // Poll briefly for `.stop` during the remaining restart delay so an
+    // intended stop cancels and exits cleanly without waiting for the full
+    // backoff window.
     while (!termRequested && !stopRequested()) {
       const remaining = waitUntil - Date.now();
       if (remaining <= 0) break;
@@ -450,8 +527,8 @@ try {
       note("restart cancelled reason=stop_requested");
       break;
     }
-    // What the exited service started would hold its port and files.
-    await endLeftovers(lease);
+    // Re-check leased leftovers once more right before relaunch.
+    await endLeftovers(lease, () => termRequested || stopRequested());
     if (termRequested || stopRequested()) {
       stopReason = "stop_requested";
       note("restart cancelled reason=stop_requested");
@@ -465,6 +542,11 @@ try {
     } catch (error) {
       note(`restart failed error=${error?.code ?? "unknown"}`);
     }
+  }
+  if (stopReason === "startup" || stopReason === "crash_loop") {
+    // A supervised service that failed startup or exhausted its restart limit
+    // must not leave orphaned leased descendants alive behind a dead wrapper.
+    await endLeftovers(lease, () => termRequested || stopRequested());
   }
   if (termRequested) {
     await terminateTreeAndExit();

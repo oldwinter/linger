@@ -1,0 +1,24 @@
+{
+  "uxMobile390": {
+    "addedQuote": "新增引用",
+    "criterionScore": "{metric}评分",
+    "criterionScoreForOption": "{option} 的{metric}评分",
+    "defaultMetricBenefit": "收益",
+    "defaultMetricCost": "成本",
+    "defaultQuestion": "我们应该如何选择？",
+    "defaultSourceLabel": "Room 讨论",
+    "directionForMetric": "{metric}的评分方向",
+    "evidenceKindForCell": "{option} 的{metric}{kind}",
+    "newMetric": "新指标",
+    "openSource": "打开来源 {index}",
+    "optionWithLetter": "方案 {letter}",
+    "removeMetric": "移除指标 {metric}",
+    "removeOption": "移除{option}",
+    "sourceIdForCell": "{option} 的{metric}{source}",
+    "verdictNonePassing": "目前尚无方案满足全部门槛",
+    "verdictNoOptions": "请至少添加一个方案以进行对比",
+    "verdictRecommended": "推荐 · {option}",
+    "verdictTie": "平局 · 请查看待确认项",
+    "verdictWeightsMissing": "请添加大于 0 的权重以对比方案"
+  }
+}

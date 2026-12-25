@@ -14,7 +14,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -230,6 +230,7 @@ export function LocalSkillsPanel({
   const [selectedHarness, setSelectedHarness] = useState<
     "all" | TeamHubLocalRuntimeType
   >(fixedRuntimeType ?? "all");
+  const harnessFilterRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [internalSearchQuery, setInternalSearchQuery] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [importingRowKey, setImportingRowKey] = useState<string | null>(null);
@@ -582,33 +583,54 @@ export function LocalSkillsPanel({
               role="group"
               aria-label={t(m.allHarnessesFilter)}
             >
-              <button
-                aria-pressed={selectedHarness === "all"}
-                className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
-                  selectedHarness === "all"
-                    ? "bg-accent text-foreground"
-                    : "text-app-muted hover:bg-muted/60 hover:text-app-ink"
-                }`}
-                onClick={() => setSelectedHarness("all")}
-                type="button"
-              >
-                {t(m.allHarnessesFilter)}
-              </button>
-              {availableRuntimes.map((runtimeType) => (
-                <button
-                  aria-pressed={selectedHarness === runtimeType}
-                  className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
-                    selectedHarness === runtimeType
-                      ? "bg-accent text-foreground"
-                      : "text-app-muted hover:bg-muted/60 hover:text-app-ink"
-                  }`}
-                  key={runtimeType}
-                  onClick={() => setSelectedHarness(runtimeType)}
-                  type="button"
-                >
-                  {formatLocalSkillRuntimeLabel(runtimeType)}
-                </button>
-              ))}
+              {(["all", ...availableRuntimes] as const).map(
+                (harnessOption, index, allOptions) => {
+                  const selected = selectedHarness === harnessOption;
+                  const activeTabStop = allOptions.includes(selectedHarness)
+                    ? selectedHarness
+                    : "all";
+                  return (
+                    <button
+                      aria-pressed={selected}
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                        selected
+                          ? "bg-accent text-foreground"
+                          : "text-app-muted hover:bg-muted/60 hover:text-app-ink"
+                      }`}
+                      key={harnessOption}
+                      onClick={() => setSelectedHarness(harnessOption)}
+                      onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
+                        let nextIndex: number | null = null;
+                        if (event.key === "ArrowRight") {
+                          nextIndex = (index + 1) % allOptions.length;
+                        } else if (event.key === "ArrowLeft") {
+                          nextIndex =
+                            (index - 1 + allOptions.length) % allOptions.length;
+                        } else if (event.key === "Home") {
+                          nextIndex = 0;
+                        } else if (event.key === "End") {
+                          nextIndex = allOptions.length - 1;
+                        }
+                        if (nextIndex === null) return;
+                        event.preventDefault();
+                        const nextOpt = allOptions[nextIndex];
+                        if (!nextOpt) return;
+                        setSelectedHarness(nextOpt);
+                        harnessFilterRefs.current[nextIndex]?.focus();
+                      }}
+                      ref={(node) => {
+                        harnessFilterRefs.current[index] = node;
+                      }}
+                      tabIndex={harnessOption === activeTabStop ? 0 : -1}
+                      type="button"
+                    >
+                      {harnessOption === "all"
+                        ? t(m.allHarnessesFilter)
+                        : formatLocalSkillRuntimeLabel(harnessOption)}
+                    </button>
+                  );
+                },
+              )}
             </div>
           ) : null}
 
@@ -955,6 +977,7 @@ export function LocalSkillsPanel({
                           ) : null}
                           {candidate.manifest_excerpt ? (
                             <button
+                              aria-expanded={isExpanded}
                               className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               data-voice-close={isExpanded ? "true" : undefined}
                               onClick={() =>

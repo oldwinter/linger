@@ -71,6 +71,7 @@ export function DisconnectAccountDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             loading={disconnect.isPending}
             onClick={handleDisconnect}
             size="compact"

@@ -1,0 +1,63 @@
+components:
+  schemas:
+    EphemeralChatInvocation:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, owner_actor_id, agent_id, computer_id]
+      properties:
+        tenant_id:
+          type: string
+        owner_actor_id:
+          type: string
+        agent_id:
+          type: string
+        computer_id:
+          type: string
+        chat:
+          $ref: "#/components/schemas/EphemeralChatRequest"
+    EphemeralChatCatalog:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, label, local]
+            properties:
+              id:
+                type: string
+              label:
+                type: string
+              local:
+                type: boolean
+    EphemeralChatRequest:
+      type: object
+      additionalProperties: false
+      required: [model, local_only, messages]
+      properties:
+        model:
+          type: string
+          maxLength: 512
+        local_only:
+          type: boolean
+          description: Must match live catalog provenance. No fallback is permitted.
+        messages:
+          type: array
+          minItems: 1
+          maxItems: 63
+          description: Alternating turns starting and ending with the user. No server-side history.
+          items:
+            type: object
+            additionalProperties: false
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [user, assistant]
+              content:
+                type: string
+                minLength: 1
+                maxLength: 65536

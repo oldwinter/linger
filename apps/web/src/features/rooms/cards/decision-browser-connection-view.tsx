@@ -118,6 +118,10 @@ export function BrowserConnectionDecision(
           <BrowserConnectionDialog
             computerId={card.browser_connection?.computer_id ?? ""}
             onClose={() => setOpen(false)}
+            onUseIsolated={async () => {
+              await submit({ decision: "skipped" });
+              setOpen(false);
+            }}
             tenantId={tenantId}
           />
         </Suspense>

@@ -47,6 +47,7 @@ import {
 } from "react-router";
 
 import type { ActionMenuItem } from "@/components/ui/action-menu";
+import { BackgroundCardSlot } from "@/features/helpers/background-card-lingerx/background-card-slot";
 import type { HelperPurpose } from "@/features/helpers/profile";
 import {
   buildAgentIdentityMenuSections,
@@ -994,6 +995,13 @@ function RoomSurfaceContent({
                 />
               ) : null}
 
+              <BackgroundCardSlot
+                accountId={identity.account.id}
+                currentActorId={currentActorId}
+                directAgent={directAgent}
+                room={presentationRoom}
+                tenantId={tenantId}
+              />
               <RoomHelperWorkspaceSlot
                 accountId={identity.account.id}
                 currentActorId={currentActorId}
@@ -1634,12 +1642,7 @@ function RoomHeader({
               ? roomSurfaceMessages.restoreRoom
               : roomSurfaceMessages.archiveThisRoom,
           ),
-          onSelect: () =>
-            archiveRoom.mutate({
-              archived: !isArchived,
-              roomId,
-              roomName: room.name,
-            }),
+          onSelect: () => archiveRoom.request(room),
           voiceRisk: "never",
         },
         {
@@ -1678,6 +1681,7 @@ function RoomHeader({
         compact ? "gap-1.5 px-2.5" : "gap-2 pl-3 pr-4",
       )}
     >
+      {archiveRoom.dialog}
       <div className="flex min-w-0 items-center">
         {simple ? (
           <RecentChats

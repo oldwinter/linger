@@ -293,13 +293,31 @@ func parseRunContextMetadata(payload, runContent json.RawMessage) runContextMeta
 	}
 }
 
-// cliDirectoryExists reports whether .teamhub/cli exists. A symbolic link or a
-// non-directory on the path is an error, so writes never leave the workspace.
-func cliDirectoryExists(root *os.Root) (bool, error) {
+// PrepareCLIDirectory reserves the read-only sandbox root for a cold provider
+// without issuing a token or changing any per-Run files.
+func PrepareCLIDirectory(workspace string) error {
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	_, err = checkCLIDirectory(root, true)
+	return err
+}
+
+// checkCLIDirectory rejects links and non-directories at either component,
+// including when another writer wins a concurrent mkdir.
+func checkCLIDirectory(root *os.Root, create bool) (bool, error) {
 	for _, directory := range []string{".teamhub", cliDirectory} {
 		info, err := root.Lstat(directory)
 		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
+			if !create {
+				return false, nil
+			}
+			if err := root.Mkdir(directory, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+				return false, err
+			}
+			info, err = root.Lstat(directory)
 		}
 		if err != nil {
 			return false, err
@@ -312,7 +330,7 @@ func cliDirectoryExists(root *os.Root) (bool, error) {
 }
 
 func removeCLIRunFiles(root *os.Root) error {
-	exists, err := cliDirectoryExists(root)
+	exists, err := checkCLIDirectory(root, false)
 	if err != nil || !exists {
 		return err
 	}
@@ -326,16 +344,8 @@ func removeCLIRunFiles(root *os.Root) error {
 
 // writeCLIFile atomically publishes an owner-only file under .teamhub/cli.
 func writeCLIFile(ctx context.Context, root *os.Root, relative string, content []byte) error {
-	exists, err := cliDirectoryExists(root)
-	if err != nil {
+	if _, err := checkCLIDirectory(root, true); err != nil {
 		return err
-	}
-	if !exists {
-		for _, directory := range []string{".teamhub", cliDirectory} {
-			if err := root.Mkdir(directory, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-				return err
-			}
-		}
 	}
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {

@@ -147,7 +147,6 @@ function RoomSettingsContent({
   const [sharing, setSharing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const archiveLockRef = useRef(false);
   const leaveLockRef = useRef(false);
   const leave = useRoomParticipation(room);
   const archive = useRoomArchive(room.tenant_id);
@@ -170,6 +169,7 @@ function RoomSettingsContent({
       className={`agent-settings-column workspace-scrollbar flex h-full min-h-0 flex-col gap-5 overflow-y-auto bg-sidebar/50 [scrollbar-gutter:stable_both-edges] ${hasFooterActions ? "" : "pb-6"}`}
       data-testid="panel-room-settings"
     >
+      {archive.dialog}
       <RoomHeader
         members={members}
         canRename={owner && groupRoom}
@@ -228,20 +228,7 @@ function RoomSettingsContent({
                 disabled={archive.isPending}
                 loading={archive.isPending}
                 onClick={() => {
-                  if (archiveLockRef.current || archive.isPending) return;
-                  archiveLockRef.current = true;
-                  archive.mutate(
-                    {
-                      archived: !isArchived,
-                      roomId: room.id,
-                      roomName: roomDisplayName,
-                    },
-                    {
-                      onSettled: () => {
-                        archiveLockRef.current = false;
-                      },
-                    },
-                  );
+                  archive.request({ ...room, name: roomDisplayName });
                 }}
                 size="compact"
                 tone={isArchived ? "primary" : "secondary"}

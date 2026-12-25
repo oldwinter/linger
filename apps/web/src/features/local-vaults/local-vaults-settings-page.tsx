@@ -13,6 +13,7 @@ import { Icon } from "@/components/ui/icon";
 import { SourceImpact } from "@/features/local-vaults/impact/entry";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { localVaultComputersQuery } from "./api";
@@ -155,6 +156,11 @@ export function LocalVaultsSettingsPage() {
                 {cliStatus.shellSnippet}
               </code>
               <Button
+                aria-label={t(
+                  copiedCmd === cliStatus.shellSnippet
+                    ? a11y.copiedCliPathCommand
+                    : a11y.copyCliPathCommand,
+                )}
                 className="h-7 shrink-0 px-2"
                 onClick={() => {
                   void writeClipboardText(cliStatus.shellSnippet).then(() => {
@@ -163,6 +169,11 @@ export function LocalVaultsSettingsPage() {
                   });
                 }}
                 size="compact"
+                title={t(
+                  copiedCmd === cliStatus.shellSnippet
+                    ? a11y.copiedCliPathCommand
+                    : a11y.copyCliPathCommand,
+                )}
                 tone="ghost"
                 type="button"
               >
@@ -193,7 +204,7 @@ export function LocalVaultsSettingsPage() {
                   {cmd}
                 </code>
                 <Button
-                  aria-label={cmd}
+                  aria-label={t(a11y.copyCliExampleCommand, { command: cmd })}
                   className="h-6 shrink-0 px-1.5"
                   onClick={() => {
                     void writeClipboardText(cmd).then(() => {

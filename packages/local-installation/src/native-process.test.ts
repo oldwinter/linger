@@ -41,6 +41,7 @@ import { test as base, vi, type TestContext } from "vitest";
 import {
   NATIVE_PROCESS_IDENTITY_UNVERIFIED,
   NATIVE_PROCESS_REPLACED,
+  SERVICE_RESTART_POLICY,
   foldersInUse,
   nativeConfigurationChanged,
   nativeSupervisorsStale,
@@ -49,6 +50,7 @@ import {
   reclaimNativeOrphans,
   stopNativeProcess,
 } from "./native-process.js";
+import { postgresSpaceBlocked } from "./postgres-space.js";
 
 // Every test owns a separate process tree. Run Windows trees in sequence
 // because each inspection reads the same system-wide process inventory.
@@ -872,6 +874,125 @@ const fastRestart = {
   limit: 3,
   armAfterMs: 300,
 };
+test("preserves PostgreSQL disk exhaustion across the crash limit until one manual restart", async (context) => {
+  const { expect } = context;
+  const root = await fixture(context);
+  const options = {
+    root,
+    name: "postgres" as const,
+    cwd: root,
+    executable: process.execPath,
+    args: [
+      "-e",
+      `const fs = require("node:fs");
+       if (fs.existsSync("free")) {
+         setInterval(() => {}, 1000);
+       } else {
+         const first = !fs.existsSync("attempts");
+         fs.appendFileSync("attempts", "x");
+         console.error("[linger-pg:53100] " + (first ? "PANIC checkpoint" : "FATAL postmaster.pid"));
+         setTimeout(() => process.exit(1), 300);
+       }`,
+    ],
+    env: process.env,
+    restartOnExit: {
+      ...SERVICE_RESTART_POLICY,
+      delaysMs: [50, 100],
+      armAfterMs: 0,
+    },
+  };
+  await startNativeProcess(options);
+  const log = () =>
+    readFile(path.join(root, "native/logs/postgres.log"), "utf8");
+  await expect.poll(log).toContain("restart=no reason=crash_loop");
+  await expect
+    .poll(async () => (await inspectNativeProcess(root, "postgres")).running)
+    .toBe(false);
+  expect((await log()).match(/cause=ENOSPC/g)).toHaveLength(5);
+  expect(await readFile(path.join(root, "attempts"), "utf8")).toBe("xxxxx");
+  expect(await postgresSpaceBlocked(root)).toBe(true);
+  await writeFile(path.join(root, "free"), "");
+  const service = await startNativeProcess(options);
+  expect((await startNativeProcess(options)).pid).toBe(service.pid);
+  expect(await postgresSpaceBlocked(root)).toBe(false);
+});
+
+test.for(["crash", "survive", "clean"])(
+  "keeps the original PostgreSQL cause during short retries (%s)",
+  async (mode, context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    await startNativeProcess({
+      root,
+      name: "postgres",
+      cwd: root,
+      executable: process.execPath,
+      args: [
+        "-e",
+        `const fs = require("node:fs");
+         const dir = "native/processes/";
+         if (!fs.existsSync("first")) {
+           fs.writeFileSync("first", String(fs.existsSync(dir + "postgres.disk-okay")));
+           setTimeout(() => {
+             console.error("[linger-pg:53100] PANIC checkpoint");
+             process.exitCode = 1;
+           }, 1200);
+         } else {
+           fs.appendFileSync("retries", fs.existsSync(dir + "postgres.disk-full") ? "y" : "n");
+           if ("${mode}" === "survive") setInterval(() => {}, 1000);
+           if ("${mode}" === "crash") {
+             console.error("[linger-pg:58030] secondary failure");
+             process.exitCode = 1;
+           }
+         }`,
+      ],
+      env: process.env,
+      restartOnExit: {
+        ...SERVICE_RESTART_POLICY,
+        armAfterMs: 1000,
+        delaysMs: [50],
+        limit: 3,
+      },
+    });
+    const attempts = () =>
+      readFile(path.join(root, "retries"), "utf8").catch(() => "");
+    await expect.poll(attempts).toHaveLength(mode === "survive" ? 1 : 2);
+    expect(await attempts()).toBe(
+      mode === "crash" ? "yy" : mode === "clean" ? "yn" : "y",
+    );
+    expect(await readFile(path.join(root, "first"), "utf8")).toBe("true");
+    if (mode !== "survive") {
+      await expect
+        .poll(
+          async () => (await inspectNativeProcess(root, "postgres")).running,
+        )
+        .toBe(false);
+    }
+    await expect.poll(() => postgresSpaceBlocked(root)).toBe(mode === "crash");
+  },
+);
+
+test("ignores PostgreSQL prose and stdout when attributing an unrelated exit", async (context) => {
+  const { expect } = context;
+  const root = await fixture(context);
+  await startNativeProcess({
+    root,
+    name: "postgres",
+    executable: process.execPath,
+    cwd: root,
+    env: process.env,
+    args: [
+      "-e",
+      `console.log("[linger-pg:53100]");console.error("[linger-pg:00000] No space left on device");setTimeout(()=>process.exit(1),400)`,
+    ],
+    restartOnExit: { ...fastRestart, armAfterMs: 10000 },
+  });
+  await expect
+    .poll(async () => (await inspectNativeProcess(root, "postgres")).running)
+    .toBe(false);
+  expect(await postgresSpaceBlocked(root)).toBe(false);
+});
+
 const webLog = (root: string) =>
   readFile(path.join(root, "native/logs/web.log"), "utf8").catch(() => "");
 const supervisorLines = async (root: string) =>
@@ -1654,5 +1775,159 @@ posix(
     const logText = await readFile(logFile, "utf8");
     expect(logText).toContain("child-final-line");
     expect(logText).toContain("reason=stop_requested");
+  },
+);
+
+posix(
+  "recovers and cleans up leased grandchild holding inherited stdio pipes open after unexpected child exit",
+  async (context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    const parentPidFile = path.join(root, "parent.pid");
+    const grandchildPidFile = path.join(root, "grandchild.pid");
+    const startsFile = path.join(root, "starts.log");
+    const logFile = path.join(root, "native/logs/web.log");
+
+    const childScript = `
+      const fs = require("node:fs");
+      const { spawn } = require("node:child_process");
+      fs.appendFileSync(${JSON.stringify(startsFile)}, process.pid + "\\n");
+      fs.writeFileSync(${JSON.stringify(parentPidFile)}, String(process.pid));
+      const starts = fs.readFileSync(${JSON.stringify(startsFile)}, "utf8").trim().split("\\n").length;
+      if (starts === 1) {
+        const grandchild = spawn(
+          process.execPath,
+          [
+            "-e",
+            "require('node:fs').writeFileSync(" + ${JSON.stringify(JSON.stringify(grandchildPidFile))} + ", String(process.pid)); setInterval(() => {}, 1000);",
+          ],
+          { stdio: "inherit", env: process.env }
+        );
+        grandchild.unref();
+      }
+      setInterval(() => {}, 1000);
+    `;
+
+    await startNativeProcess({
+      root,
+      name: "web",
+      executable: process.execPath,
+      args: ["-e", childScript],
+      cwd: root,
+      env: process.env,
+      restartOnExit: fastRestart,
+    });
+
+    const readPid = async (file: string): Promise<number> => {
+      try {
+        return Number((await readFile(file, "utf8")).trim());
+      } catch {
+        return 0;
+      }
+    };
+    await expect.poll(() => readPid(parentPidFile)).toBeGreaterThan(0);
+    await expect.poll(() => readPid(grandchildPidFile)).toBeGreaterThan(0);
+    const firstParentPid = await readPid(parentPidFile);
+    const leakedGrandchildPid = await readPid(grandchildPidFile);
+
+    // Wait past fastRestart.armAfterMs (300ms), then abruptly SIGKILL only the direct child.
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    process.kill(firstParentPid, "SIGKILL");
+
+    await expect
+      .poll(() => exited(leakedGrandchildPid), { timeout: 10_000 })
+      .toBe(true);
+    await expect
+      .poll(
+        async () => {
+          const text = await readFile(startsFile, "utf8").catch(() => "");
+          return text.trim().split("\n").filter(Boolean).length;
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(2);
+
+    const logText = await readFile(logFile, "utf8");
+    expect(logText).toContain("stdio drain timeout after exit pid=");
+    expect(logText).toMatch(
+      /\[linger-supervisor\] web restarted pid=\d+ attempt=1/,
+    );
+    await stopNativeProcess(root, "web", 300);
+  },
+);
+
+posix(
+  "does not let post-exit stdio drain inflate uptime past the startup arming threshold",
+  async (context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    const grandchildPidFile = path.join(root, "grandchild-prearm.pid");
+    const logFile = path.join(root, "native/logs/web.log");
+    const armAfterMs = 900;
+
+    // Direct child spawns a persistent leased grandchild holding inherited
+    // stdout/stderr and exits at ~300ms (well below armAfterMs=900). The 1000ms
+    // post-exit stdio drain timeout pushes wall-clock past ~1300ms > armAfterMs,
+    // yet actual child exit time must keep restart unarmed (reason=startup).
+    const childScript = `
+      const fs = require("node:fs");
+      const { spawn } = require("node:child_process");
+      const grandchild = spawn(
+        process.execPath,
+        [
+          "-e",
+          "require('node:fs').writeFileSync(" + ${JSON.stringify(JSON.stringify(grandchildPidFile))} + ", String(process.pid)); setInterval(() => {}, 1000);",
+        ],
+        { stdio: "inherit", env: process.env }
+      );
+      grandchild.unref();
+      setTimeout(() => process.exit(1), 300);
+    `;
+
+    await startNativeProcess({
+      root,
+      name: "web",
+      executable: process.execPath,
+      args: ["-e", childScript],
+      cwd: root,
+      env: process.env,
+      restartOnExit: {
+        delaysMs: [100],
+        windowMs: 10_000,
+        limit: 3,
+        armAfterMs,
+      },
+    });
+
+    await expect
+      .poll(async () => {
+        const raw = await readFile(grandchildPidFile, "utf8").catch(() => "");
+        const pid = Number.parseInt(raw.trim(), 10);
+        return Number.isSafeInteger(pid) && pid > 0 ? pid : 0;
+      })
+      .toBeGreaterThan(0);
+    const grandchildPid = Number.parseInt(
+      (await readFile(grandchildPidFile, "utf8")).trim(),
+      10,
+    );
+
+    await expect
+      .poll(() => exited(grandchildPid), { timeout: 10_000 })
+      .toBe(true);
+    await expect
+      .poll(async () => (await inspectNativeProcess(root, "web")).running, {
+        timeout: 10_000,
+      })
+      .toBe(false);
+
+    const logText = await readFile(logFile, "utf8");
+    expect(logText).toContain("stdio drain timeout after exit pid=");
+    const match =
+      /\[linger-supervisor\] web exited code=1 signal=null uptime_ms=(\d+) restart=no reason=startup/.exec(
+        logText,
+      );
+    expect(match, logText).not.toBeNull();
+    expect(Number(match![1])).toBeLessThan(armAfterMs);
+    expect(logText).not.toContain("restarted pid=");
   },
 );

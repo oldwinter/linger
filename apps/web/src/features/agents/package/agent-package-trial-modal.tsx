@@ -324,8 +324,7 @@ export function AgentPackageTrialModal({
               </Button>
             ) : null}
             <Button
-              data-voice-close
-              data-voice-risk="never"
+              data-voice-close=""
               onClick={onClose}
               size="compact"
               tone="secondary"

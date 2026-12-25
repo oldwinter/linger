@@ -14,7 +14,7 @@ import {
   RefreshIcon,
   SentIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -150,11 +150,26 @@ function originLabel(kind: PersonalIdeaOriginKind | undefined) {
 }
 
 export function IdeasPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  return <IdeasPageContent key={tenantId} tenantId={tenantId} />;
+}
+
+function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   const { language, t } = useTranslation();
   const lifeAlchemyEnabled = useExperimentalFeature("life-alchemy");
   const locale = formatLocale(language);
   const navigate = useNavigate();
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const activeScopeRef = useRef(tenantId);
+  const scopeSeqRef = useRef(0);
+  const distillSeqRef = useRef(0);
+  useEffect(() => {
+    activeScopeRef.current = tenantId;
+    scopeSeqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      scopeSeqRef.current += 1;
+    };
+  }, [tenantId]);
 
   const [statusFilter, setStatusFilter] = useState<IdeaStatusFilter>("fresh");
   const [originFilter, setOriginFilter] = useState<
@@ -264,6 +279,10 @@ export function IdeasPage() {
     event.preventDefault();
     const title = captureTitle.trim();
     if (!title) return;
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setBanner(null);
     const parsedTags = captureTags
       .split(",")
@@ -279,6 +298,7 @@ export function IdeasPage() {
         title,
         why_now: captureWhyNow.trim() || undefined,
       });
+      if (isScopeStale()) return;
       setCaptureTitle("");
       setCaptureSummary("");
       setCaptureWhyNow("");
@@ -289,6 +309,7 @@ export function IdeasPage() {
         setStatusFilter("fresh");
       }
     } catch {
+      if (isScopeStale()) return;
       setBanner({ isError: true, text: t(m.captureFailed) });
     }
   }
@@ -307,6 +328,10 @@ export function IdeasPage() {
     event.preventDefault();
     const cleanedTitle = editTitle.trim();
     if (!cleanedTitle) return;
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setBanner(null);
     const parsedTags = editTags
       .split(",")
@@ -324,20 +349,30 @@ export function IdeasPage() {
         },
         ideaId,
       });
+      if (isScopeStale()) return;
       setEditingIdeaId(null);
       setBanner({ text: t(m.ideaSaveSuccess) });
     } catch {
+      if (isScopeStale()) return;
       setBanner({ isError: true, text: t(m.ideaUpdateFailed) });
     }
   }
 
   async function handleDistill() {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const reqSeq = ++distillSeqRef.current;
+    const isStale = () =>
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== scopeSeq ||
+      distillSeqRef.current !== reqSeq;
     setBanner(null);
     try {
       const res = await distillIdeas.mutateAsync({
         forceRefresh: true,
         locale: language,
       });
+      if (isStale()) return;
       const scannedSources = Array.isArray(res?.scanned_sources)
         ? res.scanned_sources
         : [];
@@ -370,6 +405,7 @@ export function IdeasPage() {
         setStatusFilter("fresh");
       }
     } catch {
+      if (isStale()) return;
       setBanner({ isError: true, text: t(m.distillFailed) });
     }
   }
@@ -382,6 +418,10 @@ export function IdeasPage() {
     readonly title: string;
     readonly whyNow: string;
   }) {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setBanner(null);
     try {
       await createIdea.mutateAsync({
@@ -393,11 +433,16 @@ export function IdeasPage() {
         why_now: tpl.whyNow,
       });
     } catch {
+      if (isScopeStale()) return;
       setBanner({ isError: true, text: t(m.captureFailed) });
     }
   }
 
   async function handleRunWithAnotherMe(idea: PersonalIdea) {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setBanner(null);
     setRunningIdeaIds((current) => {
       const next = new Set(current);
@@ -419,11 +464,13 @@ export function IdeasPage() {
           promptLines.join("\n"),
         ));
       } catch {
+        if (isScopeStale()) return;
         const message = t(m.anotherMeUnavailable);
         setBanner({ isError: true, text: message });
         showToast({ message, tone: "danger" });
         return;
       }
+      if (isScopeStale()) return;
       try {
         await updateIdea.mutateAsync({
           body: { last_run_room_id: roomId },
@@ -432,13 +479,16 @@ export function IdeasPage() {
       } catch {
         // Prompt was already delivered to Another Me; keep link visible.
       }
+      if (isScopeStale()) return;
       setBanner({ roomId, text: t(m.sentToAnotherMe) });
     } finally {
-      setRunningIdeaIds((current) => {
-        const next = new Set(current);
-        next.delete(idea.id);
-        return next;
-      });
+      if (!isScopeStale()) {
+        setRunningIdeaIds((current) => {
+          const next = new Set(current);
+          next.delete(idea.id);
+          return next;
+        });
+      }
     }
   }
 
@@ -446,6 +496,10 @@ export function IdeasPage() {
     idea: PersonalIdea,
     status: PersonalIdeaStatus,
   ) {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setBanner(null);
     setUpdatingIdeaIds((current) => {
       const next = new Set(current);
@@ -458,25 +512,35 @@ export function IdeasPage() {
         ideaId: idea.id,
       });
     } catch {
+      if (isScopeStale()) return;
       const message = t(m.ideaUpdateFailed);
       setBanner({ isError: true, text: message });
       showToast({ message, tone: "danger" });
     } finally {
-      setUpdatingIdeaIds((current) => {
-        const next = new Set(current);
-        next.delete(idea.id);
-        return next;
-      });
+      if (!isScopeStale()) {
+        setUpdatingIdeaIds((current) => {
+          const next = new Set(current);
+          next.delete(idea.id);
+          return next;
+        });
+      }
     }
   }
 
   async function handleConfirmDeleteIdea() {
     if (!deletingIdea) return;
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
+    const targetIdeaId = deletingIdea.id;
     setDeleteError(null);
     try {
-      await deleteIdea.mutateAsync(deletingIdea.id);
+      await deleteIdea.mutateAsync(targetIdeaId);
+      if (isScopeStale()) return;
       setDeletingIdea(null);
     } catch {
+      if (isScopeStale()) return;
       setDeleteError(t(m.ideaDeleteFailed));
     }
   }
@@ -497,7 +561,7 @@ export function IdeasPage() {
       aria-label={t(m.ideasTitle)}
       className={cn(
         "workspace-scrollbar flex min-h-0 flex-1 flex-col",
-        "overflow-x-hidden overflow-y-auto bg-app-surface",
+        "overflow-x-hidden overflow-y-auto bg-app-canvas",
       )}
     >
       <div
@@ -1041,6 +1105,7 @@ export function IdeasPage() {
                           </Button>
                           <Button
                             className="rounded-lg"
+                            data-voice-risk="never"
                             disabled={isUpdating || isDeleting}
                             loading={isRunning}
                             onClick={() => void handleRunWithAnotherMe(idea)}
@@ -1210,20 +1275,29 @@ export function IdeasPage() {
         <PromoteIdeaModal
           idea={promotingIdea}
           isSubmitting={promoteIdea.isPending}
+          key={`${tenantId}\0${promotingIdea.id}`}
           onClose={() => setPromotingIdea(null)}
           onConfirm={async (payload) => {
+            const reqScope = tenantId;
+            const scopeSeq = scopeSeqRef.current;
+            const targetIdeaId = promotingIdea.id;
+            const isScopeStale = () =>
+              activeScopeRef.current !== reqScope ||
+              scopeSeqRef.current !== scopeSeq;
             try {
               const res = await promoteIdea.mutateAsync({
                 body: payload,
-                ideaId: promotingIdea.id,
+                ideaId: targetIdeaId,
               });
+              if (isScopeStale()) return;
               setPromotingIdea(null);
               if (res?.goal?.id) {
                 void navigate(
-                  `/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(res.goal.id)}`,
+                  `/t/${encodeURIComponent(reqScope)}/goals?goal=${encodeURIComponent(res.goal.id)}`,
                 );
               }
             } catch {
+              if (isScopeStale()) return;
               const message = t(m.promoteFailed);
               setBanner({ isError: true, text: message });
               showToast({ message, tone: "danger" });

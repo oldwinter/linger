@@ -351,7 +351,11 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
     ).toBeNull();
 
     // 3. Open SnoozePresetBar on GitHub decision card -> Escape dismisses ONLY the bar, NOT the drawer.
-    fireEvent.click(within(githubRow).getByRole("button", { name: "Snooze" }));
+    fireEvent.click(
+      within(githubRow).getByRole("button", {
+        name: "Snooze Allow Mallory to ask CodeBot from GitHub? · CodeBot DM",
+      }),
+    );
     expect(
       within(githubRow).getByRole("button", { name: "Snooze until 1 hour" }),
     ).toHaveFocus();
@@ -361,7 +365,9 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
       within(githubRow).queryByRole("button", { name: "Cancel" }),
     ).not.toBeInTheDocument();
     expect(
-      within(githubRow).getByRole("button", { name: "Snooze" }),
+      within(githubRow).getByRole("button", {
+        name: "Snooze Allow Mallory to ask CodeBot from GitHub? · CodeBot DM",
+      }),
     ).toHaveFocus();
 
     // 4. Sponsor grants Slack external access and declines GitHub external access.

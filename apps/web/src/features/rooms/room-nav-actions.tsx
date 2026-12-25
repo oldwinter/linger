@@ -1,3 +1,4 @@
+import { cleanupMessages } from "./safe-cleanup-lingerx/safe-cleanup.messages";
 import {
   type QueryClient,
   type QueryKey,
@@ -77,6 +78,7 @@ import {
   roomMembersQueryOptions,
   roomQueriesKey,
   roomQueryKey,
+  withRoomCapabilities,
   teamHubIdentityQueryOptions,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
@@ -311,7 +313,10 @@ export function useRoomRename(tenantId: string) {
         roomQueryKey(tenantId, updated.id),
         (current) =>
           current
-            ? { ...updated, participation: current.participation }
+            ? {
+                ...withRoomCapabilities(updated, current),
+                participation: current.participation,
+              }
             : current,
       );
       queryClient.setQueryData<TeamHubRoomPage>(
@@ -701,8 +706,22 @@ const frostedMenuClass = "room-nav-action-menu fixed z-[100]";
 const frostedMenuItemClass = "room-nav-action-item min-h-9";
 const frostedMenuSepClass = "room-nav-action-sep";
 
+function cleanupAction(label: string, onSelect?: () => void): ActionMenuItem[] {
+  return onSelect
+    ? [
+        {
+          icon: <Icon icon={Archive02Icon} size={14} />,
+          id: "cleanup-idle",
+          label,
+          onSelect,
+          voiceRisk: "never",
+        },
+      ]
+    : [];
+}
+
 /**
- * Collaboration Room row menu (Wave 3A): 3 clean sections (6–7 top-level items)
+ * Collaboration Room row menu (Wave 3A): 3 clean sections (up to 8 top-level items)
  * with Mark as read / Pin / Copy link, Notifications & Do not disturb submenu,
  * Rename & organize submenu, and bottom Lifecycle danger section.
  */
@@ -712,6 +731,7 @@ export function RoomRowMenu({
   markReadThrough,
   muted = false,
   onArchive,
+  onCleanupSideChats,
   onOpenChange,
   onRequestDelete,
   onStartRename,
@@ -729,6 +749,7 @@ export function RoomRowMenu({
   markReadThrough?: number;
   muted?: boolean;
   onArchive?: () => void;
+  onCleanupSideChats?: () => void;
   onCreateSideChat?: () => void;
   onOpenChange?: (open: boolean) => void;
   onRequestDelete: () => void;
@@ -791,6 +812,7 @@ export function RoomRowMenu({
   ];
 
   const organizeAndNotifyItems: ActionMenuItem[] = [
+    ...cleanupAction(t(cleanupMessages.cleanup), onCleanupSideChats),
     {
       children: buildRoomQuietSubmenuItems({
         accountId,
@@ -889,6 +911,7 @@ export function AgentRowMenu({
   name,
   onAdjustHelper,
   onArchive,
+  onCleanupSideChats,
   onArchiveHelper,
   onOpenChange,
   onStartRename,
@@ -909,6 +932,7 @@ export function AgentRowMenu({
   name: string;
   onAdjustHelper?: (registration: TeamHubTenantAgent) => void;
   onArchive?: () => void;
+  onCleanupSideChats?: () => void;
   onArchiveHelper?: (registration: TeamHubTenantAgent) => void;
   onCreateSideChat?: () => void;
   onOpenChange?: (open: boolean) => void;
@@ -1050,6 +1074,7 @@ export function AgentRowMenu({
   );
 
   const assistantSubItems: ActionMenuItem[] = [
+    ...cleanupAction(t(cleanupMessages.cleanup), onCleanupSideChats),
     ...(!organization && renameItem ? [renameItem] : []),
     ...(assistantSection?.items ?? []),
   ];

@@ -196,14 +196,23 @@ func (a *App) recordAgentRuntimeUsageTotals(c *gin.Context) {
 		a.writeAgentRuntimeStateError(c, "decode Runtime usage totals", agentruntimestate.ErrInvalid)
 		return
 	}
+	var trigger string
+	if request.CompactionTrigger != nil {
+		if !request.CompactionTrigger.Valid() {
+			a.writeAgentRuntimeStateError(c, "record Runtime usage totals", agentruntimestate.ErrInvalid)
+			return
+		}
+		trigger = string(*request.CompactionTrigger)
+	}
 	err = a.agentRuntimeState.RecordUsageTotals(c.Request.Context(), agentruntimestate.RecordUsageTotalsInput{
-		RuntimeType:  string(request.RuntimeType),
-		Usage:        usage,
-		TenantID:     optionalString(request.TenantId),
-		AgentActorID: optionalString(request.AgentActorId),
-		RoomID:       optionalString(request.RoomId),
-		WorkloadKind: optionalString(request.WorkloadKind),
-		CompactID:    optionalString(request.CompactId),
+		RuntimeType:       string(request.RuntimeType),
+		Usage:             usage,
+		TenantID:          optionalString(request.TenantId),
+		AgentActorID:      optionalString(request.AgentActorId),
+		RoomID:            optionalString(request.RoomId),
+		WorkloadKind:      optionalString(request.WorkloadKind),
+		CompactID:         optionalString(request.CompactId),
+		CompactionTrigger: trigger,
 	})
 	if a.writeAgentRuntimeStateError(c, "record Runtime usage totals", err) {
 		return

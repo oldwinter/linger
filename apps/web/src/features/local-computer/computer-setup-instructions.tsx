@@ -155,9 +155,15 @@ function StepNumber({ children }: { children: ReactNode }) {
 }
 
 export function CopyValueButton({
+  copiedLabel,
+  copyLabel,
+  selectedLabel,
   selectionTargetRef,
   value,
 }: {
+  copiedLabel?: string;
+  copyLabel?: string;
+  selectedLabel?: string;
   selectionTargetRef: RefObject<HTMLElement | null>;
   value: string;
 }) {
@@ -168,6 +174,11 @@ export function CopyValueButton({
   const resetTimer = useRef<number | undefined>(undefined);
   const copied = copyState === "copied";
   const selected = copyState === "selected";
+  const resolvedCopyLabel = copyLabel ?? t(computerSetupMessages.copyCommand);
+  const resolvedCopiedLabel =
+    copiedLabel ?? t(computerSetupMessages.commandCopied);
+  const resolvedSelectedLabel =
+    selectedLabel ?? t(computerSetupMessages.commandSelected);
 
   useEffect(
     () => () => {
@@ -179,13 +190,13 @@ export function CopyValueButton({
   return (
     <>
       <button
-        aria-label={t(
+        aria-label={
           copied
-            ? computerSetupMessages.commandCopied
+            ? resolvedCopiedLabel
             : selected
-              ? computerSetupMessages.commandSelected
-              : computerSetupMessages.copyCommand,
-        )}
+              ? resolvedSelectedLabel
+              : resolvedCopyLabel
+        }
         className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={() => {
           void (async () => {
@@ -211,13 +222,13 @@ export function CopyValueButton({
             );
           })();
         }}
-        title={t(
+        title={
           copied
-            ? computerSetupMessages.copied
+            ? (copiedLabel ?? t(computerSetupMessages.copied))
             : selected
-              ? computerSetupMessages.commandSelected
-              : computerSetupMessages.copyCommand,
-        )}
+              ? resolvedSelectedLabel
+              : resolvedCopyLabel
+        }
         type="button"
       >
         {copied ? (

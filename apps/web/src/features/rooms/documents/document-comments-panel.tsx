@@ -212,6 +212,7 @@ export function DocumentCommentsPanel({
           onSubmit={createThread}
           placeholder={t(m.addCommentPlaceholder)}
           selectionQuote={selectionQuote}
+          voiceRisk="never"
         />
       ) : null}
     </aside>,

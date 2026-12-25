@@ -1511,6 +1511,10 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 			return nil, errors.New("invalid dsh_settings_set payload")
 		}
 		return c.dshSettingsSet(*req.AllowHostPlugins)
+	case "cli_tools_status", "cli_tools_get_job":
+		return c.cliToolsAction(ctx, action, rawPayload)
+	case "cli_tools_start_job", "cli_tools_cancel_job":
+		return c.cliToolsAction(ctx, action, rawPayload)
 	case "dsh_extensions_list":
 		return c.dshExtensionsList(ctx)
 	case "dsh_extensions_set_enabled":
@@ -2125,7 +2129,12 @@ func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transpo
 	d.bindEnterpriseControlContext(request.Action, request.TenantID, request.OwnerActorID)
 	execCtx, cancelExec := context.WithDeadline(ctx, expiresAt)
 	defer cancelExec()
-	result, err := d.localAiControl.ExecuteContext(execCtx, request.Action, request.Payload)
+	var result map[string]any
+	if request.Action == "pi_compaction_threshold" {
+		result, err = d.piCompactionThreshold(request.Payload)
+	} else {
+		result, err = d.localAiControl.ExecuteContext(execCtx, request.Action, request.Payload)
+	}
 	if err != nil {
 		code, message, retryable := classifyLocalAiControlErrorWithEnterprise(err)
 		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", code, "error", err)

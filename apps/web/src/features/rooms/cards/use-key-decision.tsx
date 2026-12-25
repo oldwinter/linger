@@ -132,6 +132,7 @@ export function useKeyDecision(props: RoomMessageCardProps) {
           <CardActions>
             {checkSuccess && (
               <CardButton
+                data-voice-risk="never"
                 disabled={decision.submitting}
                 onClick={() => void decision.submit({ decision: "deny" })}
                 tone="subtle"

@@ -310,7 +310,6 @@ export function RecordingMeetingCoach({
           aria-expanded={transcriptOpen}
           className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-testid="meeting-companion-transcript-toggle"
-          data-voice-risk="never"
           onClick={() => setTranscriptOpen((prev) => !prev)}
           type="button"
         >

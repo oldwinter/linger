@@ -415,7 +415,6 @@ export function MinimalResourceView({
         <button
           aria-expanded={coreExpanded}
           className="flex h-9 w-full cursor-pointer items-center justify-between gap-2 px-4 text-left text-[13px] transition-colors hover:bg-app-hover/70"
-          data-voice-close=""
           onClick={() => setCoreExpanded((prev) => !prev)}
           type="button"
         >

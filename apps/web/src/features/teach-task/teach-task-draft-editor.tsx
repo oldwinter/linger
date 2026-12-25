@@ -9,7 +9,7 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -52,6 +52,7 @@ export function TeachTaskDraftEditor({
   readonly saving: boolean;
 }) {
   const t = useT();
+  const previewId = useId();
   const [showMarkdownPreview, setShowMarkdownPreview] = useState(false);
   const [newSuccessItem, setNewSuccessItem] = useState("");
   const [newFallbackItem, setNewFallbackItem] = useState("");
@@ -200,7 +201,7 @@ export function TeachTaskDraftEditor({
               {t(m.draftTitleLabel)}
             </span>
             <input
-              className="h-9 rounded-lg border border-border bg-background px-3 text-sm font-medium text-foreground outline-none focus:border-ring"
+              className="h-9 rounded-lg border border-border bg-background px-3 text-sm font-medium text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="teach-task-draft-title"
               onChange={(event) => {
                 const nextTitle = event.target.value;
@@ -239,7 +240,7 @@ export function TeachTaskDraftEditor({
             {t(m.draftSummaryLabel)}
           </span>
           <input
-            className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground outline-none focus:border-ring"
+            className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-testid="teach-task-draft-summary"
             onChange={(event) => patchDraft({ summary: event.target.value })}
             value={draft.summary}
@@ -265,6 +266,8 @@ export function TeachTaskDraftEditor({
               </Button>
             ) : null}
             <Button
+              aria-controls={previewId}
+              aria-expanded={showMarkdownPreview}
               data-voice-close
               onClick={() => setShowMarkdownPreview((prev) => !prev)}
               size="compact"
@@ -333,6 +336,7 @@ export function TeachTaskDraftEditor({
           <pre
             className="max-h-56 overflow-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-foreground"
             data-testid="teach-task-markdown-preview"
+            id={previewId}
           >
             {previewMarkdown}
           </pre>
@@ -348,7 +352,7 @@ export function TeachTaskDraftEditor({
           {t(m.section1Title)}
         </h3>
         <textarea
-          className="min-h-18 w-full resize-y rounded-lg border border-border bg-background p-2.5 text-xs leading-5 text-foreground outline-none focus:border-ring"
+          className="min-h-18 w-full resize-y rounded-lg border border-border bg-background p-2.5 text-xs leading-5 text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onChange={(event) =>
             patchDraft({ scenarioAndTriggers: event.target.value })
           }
@@ -412,7 +416,7 @@ export function TeachTaskDraftEditor({
                 </code>
                 <button
                   aria-label={t(m.removeItemAria)}
-                  className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-voice-risk="never"
                   onClick={() =>
                     patchDraft({
@@ -493,7 +497,7 @@ export function TeachTaskDraftEditor({
                         </div>
                       ) : (
                         <button
-                          className="w-full text-left"
+                          className="w-full rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           onClick={() => setEditingStepId(step.id)}
                           type="button"
                         >
@@ -536,7 +540,7 @@ export function TeachTaskDraftEditor({
                   <div className="flex shrink-0 items-center gap-1">
                     <button
                       aria-label={t(m.section3MoveUp)}
-                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                       disabled={index === 0}
                       onClick={() => moveStep(index, -1)}
                       type="button"
@@ -545,7 +549,7 @@ export function TeachTaskDraftEditor({
                     </button>
                     <button
                       aria-label={t(m.section3MoveDown)}
-                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                       disabled={index === draft.steps.length - 1}
                       onClick={() => moveStep(index, 1)}
                       type="button"
@@ -554,7 +558,7 @@ export function TeachTaskDraftEditor({
                     </button>
                     <button
                       aria-label={t(m.section3DeleteStep)}
-                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive"
+                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       data-voice-risk="never"
                       onClick={() => removeStep(index)}
                       type="button"
@@ -795,7 +799,7 @@ export function TeachTaskDraftEditor({
                 <span>{rule}</span>
                 <button
                   aria-label={t(m.removeItemAria)}
-                  className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-voice-risk="never"
                   onClick={() => {
                     setCustomRedlineRowKeys((prev) =>

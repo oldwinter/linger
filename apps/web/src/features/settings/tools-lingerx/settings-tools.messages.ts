@@ -40,6 +40,9 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
   toolConnectors: "Connectors & Webhooks",
   toolConnectorsDescription:
     "Manage third-party OAuth integrations, Direct Google OAuth, provider keys, and inbound webhooks.",
+  toolCliTools: "Shared CLI Tools",
+  toolCliToolsDescription:
+    "Install once on this computer\u2014every assistant can use them without per-assistant setup.",
   toolCredentialVault: "Credential Vault",
   toolCredentialVaultDescription:
     "Store encrypted login credentials in your local keychain for safe tool sign-ins.",
@@ -277,6 +280,11 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
     "Turn on External Connectors to manage third-party OAuth integrations, Direct Google OAuth, API keys, and inbound webhooks.",
   connectorsModuleEnableAction: "Enable External Connectors",
   connectorsModuleManageAction: "Open Core Modules",
+  connectorsCliToolsCrossLinkTitle:
+    "Want every assistant to use GitHub or Linear native commands?",
+  connectorsCliToolsCrossLinkDescription:
+    "Install shared command-line tools once on this computer so all assistants can call them directly.",
+  connectorsCliToolsCrossLinkAction: "Shared CLI Tools",
 
   // Tool -> Credential Vault
   credentialVaultWebNoteTitle: "Desktop-only local keychain",

@@ -189,7 +189,6 @@ export function VoiceCallSummaryCard({
             aria-expanded={showTranscript}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             data-testid="voice-call-transcript-toggle"
-            data-voice-risk="never"
             onClick={() => setShowTranscript((prev) => !prev)}
             type="button"
           >
@@ -209,7 +208,6 @@ export function VoiceCallSummaryCard({
           </button>
           <button
             className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            data-voice-risk="never"
             onClick={() => void handleCopyTranscript()}
             type="button"
           >
@@ -247,7 +245,6 @@ export function VoiceCallSummaryCard({
         {onFollowUp ? (
           <Button
             data-testid="voice-call-followup-all"
-            data-voice-risk="never"
             onClick={handleFollowUpAll}
             size="compact"
             tone="primary"

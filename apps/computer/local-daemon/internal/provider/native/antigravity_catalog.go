@@ -645,20 +645,6 @@ func parseAntigravityContextWindow(raw json.RawMessage) (int, bool) {
 	return size, true
 }
 
-func antigravityModelConfigOption(session acpSession) *acpConfigOption {
-	for i := range session.ConfigOptions {
-		if session.ConfigOptions[i].Category == "model" {
-			return &session.ConfigOptions[i]
-		}
-	}
-	for i := range session.ConfigOptions {
-		if session.ConfigOptions[i].ID == "model" {
-			return &session.ConfigOptions[i]
-		}
-	}
-	return nil
-}
-
 type antigravityWindowProber struct {
 	conn         *acpConn
 	env          map[string]string
@@ -687,7 +673,7 @@ func probeAntigravityContextWindows(
 	if !gotNew || initialSize <= 0 {
 		return nil
 	}
-	families := antigravityModelConfigOption(session)
+	families := antigravityConfigOption(session.ConfigOptions, "model")
 	if families == nil {
 		return map[string]int{}
 	}
@@ -914,9 +900,9 @@ func (p *antigravityWindowProber) resolveDeferred(
 // antigravityCatalog turns a session's model selector into the catalog.
 // Antigravity selects a model family and a thinking level separately, and
 // names each family-and-level pair "<family>-<level>" in availableModels;
-// the levels a family offers are the suffixes of its pairs.
+// a family's explicit pairs take precedence over the session selector.
 func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
-	families := antigravityModelConfigOption(session)
+	families := antigravityConfigOption(session.ConfigOptions, "model")
 	var catalog catalogModels
 	if families == nil {
 		return catalog.list()
@@ -929,20 +915,39 @@ func antigravityCatalog(session acpSession, windows map[string]int) ModelList {
 		}
 		current = session.Models.CurrentModelID
 	}
-	for _, family := range families.Options {
+	var fallback effortCatalog
+	fallbackDefault := ""
+	if thought := antigravityConfigOption(session.ConfigOptions, "thought_level"); thought != nil {
+		if strings.TrimSpace(thought.ID) != "" {
+			for _, choice := range thought.flattenedChoices() {
+				level := strings.TrimSpace(choice.Value)
+				if ValidEffortToken(level) {
+					fallback.add(level, strings.TrimSpace(choice.Description))
+				}
+			}
+			fallbackDefault = strings.TrimSpace(thought.CurrentValue)
+		}
+	}
+	for _, family := range families.flattenedChoices() {
 		var efforts effortCatalog
 		for _, level := range antigravityLevels {
 			if slices.Contains(pairs, family.Value+"-"+level) {
 				efforts.add(level, "")
 			}
 		}
+		isCurrent := family.Value == families.CurrentValue
 		defaultEffort := ""
-		if family.Value == families.CurrentValue {
+		if len(efforts.options) == 0 {
+			if isCurrent {
+				efforts = fallback
+				defaultEffort = fallbackDefault
+			}
+		} else if isCurrent {
 			defaultEffort, _ = strings.CutPrefix(current, family.Value+"-")
 		}
 		catalog.add(ModelOption{
 			ID: family.Value, Label: family.Name, Provider: "antigravity",
-			Default: family.Value == families.CurrentValue, Effort: efforts.support(defaultEffort),
+			Default: isCurrent, Effort: efforts.support(defaultEffort),
 			ContextWindow: windows[family.Value],
 		})
 	}

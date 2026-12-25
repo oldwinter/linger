@@ -122,9 +122,11 @@ describe("AgentLookAroundSection synchronous concurrency locks (#1283)", () => {
     );
 
     const promoteBtn = await screen.findByRole("button", {
-      name: /^create work item$/i,
+      name: /^Promote suggestion:/i,
     });
-    const snoozeBtn = screen.getByRole("button", { name: /^snooze 24h$/i });
+    const snoozeBtn = screen.getByRole("button", {
+      name: /^Snooze suggestion:/i,
+    });
     const runNowBtn = screen.getByRole("button", { name: /^run sweep now$/i });
 
     // Rapid same-frame double-click on Run Now -> single POST.

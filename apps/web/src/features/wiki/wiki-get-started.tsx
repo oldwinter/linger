@@ -173,11 +173,13 @@ export function WikiCollectionIntro({
   const intro = intros[kind];
   return (
     <section className="flex flex-col items-center pt-10 pb-16 text-center">
-      <img
-        alt=""
-        className="h-[140px] w-[280px] rounded-xl"
-        src={intro.cover}
-      />
+      <div className="library-guide-artwork-frame h-[140px] w-[280px] rounded-xl shadow-outline">
+        <img
+          alt=""
+          className="library-guide-artwork block size-full object-cover"
+          src={intro.cover}
+        />
+      </div>
       <h2 className="mt-6 font-(family-name:--app-font-slab) text-xl font-medium text-app-ink">
         {t(intro.title)}
       </h2>
@@ -326,11 +328,13 @@ export function WikiProfileIntro({
   ];
   return (
     <section>
-      <img
-        alt=""
-        className="block h-[150px] w-full rounded-xl object-cover"
-        src={profileCover}
-      />
+      <div className="library-guide-artwork-frame h-[150px] w-full rounded-xl shadow-outline">
+        <img
+          alt=""
+          className="library-guide-artwork block size-full object-cover"
+          src={profileCover}
+        />
+      </div>
       <h2 className="mt-6 font-(family-name:--app-font-slab) text-xl font-medium text-app-ink">
         {t(m.profileIntroTitle)}
       </h2>

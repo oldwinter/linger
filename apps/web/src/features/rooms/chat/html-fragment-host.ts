@@ -1,3 +1,7 @@
+import {
+  fragmentZoomScript,
+  zoomMessage,
+} from "../files/preview-zoom-lingerx/gestures";
 export const htmlFragmentSizeMessageType = "linger-html-fragment-size";
 export const htmlFragmentThemeMessageType = "linger-html-fragment-theme";
 export const htmlFragmentFramePrefix = "linger-html-fragment:";
@@ -266,6 +270,10 @@ export function cageHtmlFragmentDocument(
         }
         if (event.source !== frame.contentWindow) return;
         const data = event.data;
+        if (data?.type === "${zoomMessage}") {
+          parent.postMessage({type:"${zoomMessage}", key:data.key, delta:data.delta, ratio:data.ratio}, "*");
+          return;
+        }
         if (!data || data.type !== "${htmlFragmentSizeMessageType}") return;
         parent.postMessage(
           {
@@ -286,6 +294,7 @@ export function cageHtmlFragmentDocument(
 function fragmentSizeReporterScript() {
   return `<script>
     (() => {
+      ${fragmentZoomScript}
       let layoutFrame = 0;
       const post = () => {
         const vis = document.getElementById("vis-container");

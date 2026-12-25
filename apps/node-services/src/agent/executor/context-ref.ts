@@ -239,6 +239,9 @@ export type SharedTaskScope =
     };
 
 export interface ContextCompactionState {
+  readonly thresholdPercent?: number;
+  readonly thresholdWindow?: number;
+  readonly postTokens?: number;
   readonly succeededRuns: number;
   readonly periodStartedAtMs?: number;
   readonly lastRunAtMs?: number;

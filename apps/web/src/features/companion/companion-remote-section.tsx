@@ -364,27 +364,29 @@ export function CompanionRemoteSection({
           label={t(m.remoteTrafficLabel)}
           leading={<Icon icon={Wifi01Icon} size={18} />}
         >
-          {expert ? (
-            <Button
-              disabled={status.air_gapped || status.mode === "local_only"}
-              loading={refreshRelayMutation.isPending}
-              onClick={() => {
-                if (
-                  refreshRelayInFlightRef.current ||
-                  refreshRelayMutation.isPending
-                ) {
-                  return;
-                }
-                refreshRelayInFlightRef.current = true;
-                refreshRelayMutation.mutate();
-              }}
-              size="compact"
-              tone="ghost"
-            >
-              <Icon icon={RefreshIcon} size={14} />
-              <span>{t(m.remoteRelayRefreshAction)}</span>
-            </Button>
-          ) : null}
+          <Button
+            disabled={
+              status.air_gapped ||
+              status.mode === "local_only" ||
+              !status.endpoint_url
+            }
+            loading={refreshRelayMutation.isPending}
+            onClick={() => {
+              if (
+                refreshRelayInFlightRef.current ||
+                refreshRelayMutation.isPending
+              ) {
+                return;
+              }
+              refreshRelayInFlightRef.current = true;
+              refreshRelayMutation.mutate();
+            }}
+            size="compact"
+            tone="ghost"
+          >
+            <Icon icon={RefreshIcon} size={14} />
+            <span>{t(m.remoteRelayRefreshAction)}</span>
+          </Button>
         </CompanionRow>
       </CompanionCard>
 

@@ -35,6 +35,7 @@ import messagesHtml from "../shell/messages.html";
 import quickNoteHtml from "../shell/quick-note.html";
 import { quickNoteMessages } from "../shell/quick-note.messages.js";
 import type { LanguageModule } from "./language.js";
+import { markTransientOverlayWindow } from "./dock-visibility-lingerx.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
   BLUR_DISMISS_GRACE_MS,
@@ -437,6 +438,7 @@ export class QuickNoteModule implements Module {
         spellcheck: true,
       },
     });
+    markTransientOverlayWindow(window);
     if (this.#platform === "darwin") {
       window.setVisibleOnAllWorkspaces?.(true, {
         visibleOnFullScreen: true,

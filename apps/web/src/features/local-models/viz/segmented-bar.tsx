@@ -82,6 +82,16 @@ export function SegmentedBar({
   }));
   const sum = safeSegments.reduce((acc, seg) => acc + seg.safeValue, 0);
   const denominator = safeNonNegative(total) || sum;
+  const hasInteractiveSegments = Boolean(
+    onSelect &&
+    denominator > 0 &&
+    safeSegments.some(
+      (segment) =>
+        segment.interactive !== false &&
+        segment.safeValue > 0 &&
+        (segment.safeValue / denominator) * 100 >= 0.2,
+    ),
+  );
 
   function handleSegmentKeyDown(
     event: KeyboardEvent<HTMLButtonElement>,
@@ -97,18 +107,36 @@ export function SegmentedBar({
   return (
     <div className={cn("w-full", className)} data-segmented-bar="">
       <div className="relative">
+        {hasInteractiveSegments ? (
+          <div
+            aria-label={ariaLabel}
+            aria-valuemax={role === "progressbar" ? 100 : undefined}
+            aria-valuemin={role === "progressbar" ? 0 : undefined}
+            aria-valuenow={
+              role === "progressbar" ? Math.round(valueNow ?? 0) : undefined
+            }
+            className="sr-only"
+            role={role}
+          />
+        ) : null}
         <div
           aria-label={ariaLabel}
-          aria-valuemax={role === "progressbar" ? 100 : undefined}
-          aria-valuemin={role === "progressbar" ? 0 : undefined}
+          aria-valuemax={
+            !hasInteractiveSegments && role === "progressbar" ? 100 : undefined
+          }
+          aria-valuemin={
+            !hasInteractiveSegments && role === "progressbar" ? 0 : undefined
+          }
           aria-valuenow={
-            role === "progressbar" ? Math.round(valueNow ?? 0) : undefined
+            !hasInteractiveSegments && role === "progressbar"
+              ? Math.round(valueNow ?? 0)
+              : undefined
           }
           className={cn(
             "relative flex w-full overflow-hidden border border-border/60 bg-muted",
             HEIGHT_CLASS[size],
           )}
-          role={role}
+          role={hasInteractiveSegments ? "group" : role}
         >
           {safeSegments.map((segment) => {
             if (segment.safeValue <= 0 || denominator <= 0) return null;

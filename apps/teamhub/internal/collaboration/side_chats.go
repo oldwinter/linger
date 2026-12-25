@@ -572,10 +572,11 @@ func (s *Service) ListTenantSideChats(ctx context.Context, accountID, tenantID s
 	return httpapi.SideChatList{Items: items}, nil
 }
 
-// CreateSideChat creates a lightweight parallel Side Chat (Direct Rooms only)
-// or a stealth, owner-isolated /btw Side Cabin (Direct Rooms and Group Rooms)
-// with zero approval cards and an independent Meta Execution Context.
-func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, request httpapi.SideChatCreateRequest) (httpapi.SideChatSummary, error) {
+func (s *Service) createSideChat(ctx context.Context, accountID, roomID string, request httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error) {
+	opToken := strings.TrimSpace(operationID)
+	if len(opToken) > 128 {
+		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+	}
 	sideChatKind := string(httpapi.Standard)
 	if request.Kind != nil {
 		rawKind := strings.TrimSpace(string(*request.Kind))
@@ -631,7 +632,6 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 	}
 	branch := request.BranchRequestId != nil
 	var key idempotency.Key
-	var hash []byte
 	if branch {
 		token := strings.TrimSpace(*request.BranchRequestId)
 		if token == "" || len(token) > 128 || isBtw || ephemeral || boundWorkItemID != "" ||
@@ -639,6 +639,10 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
 		}
 		key = idempotency.AccountKey(accountID, "createChatBranch", token)
+	}
+	opKey := idempotency.AccountKey(accountID, "createSideChat", opToken)
+	var hash []byte
+	if branch || opToken != "" {
 		hash = idempotency.HashRequest(struct {
 			RoomID  string
 			Request httpapi.SideChatCreateRequest
@@ -659,6 +663,11 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 	}
 	defer tx.Rollback(ctx)
 	queries := s.queries.WithTx(tx)
+	if replayed, found, replayErr := lookupSideChatCreateOperationReplay(ctx, tx, opKey, hash); replayErr != nil {
+		return httpapi.SideChatSummary{}, replayErr
+	} else if found {
+		return replayed, nil
+	}
 
 	var (
 		parent         store.Room
@@ -789,7 +798,16 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 			if err != nil {
 				return httpapi.SideChatSummary{}, err
 			}
-			return sideChatSummaryFromGetRow(row), nil
+			summary := sideChatSummaryFromGetRow(row)
+			if err := saveSideChatCreateOperationReplay(ctx, tx, opKey, hash, summary); err != nil {
+				return httpapi.SideChatSummary{}, err
+			}
+			if opToken != "" {
+				if err := tx.Commit(ctx); err != nil {
+					return httpapi.SideChatSummary{}, internal("commit Side Chat branch replay", err)
+				}
+			}
+			return summary, nil
 		}
 	}
 
@@ -935,17 +953,21 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 	if err != nil {
 		return httpapi.SideChatSummary{}, internal("load created Side Chat summary", err)
 	}
+	summary := sideChatSummaryFromGetRow(summaryRow)
 	if branch {
 		if err := idempotency.Save(ctx, tx, key, hash, idempotency.Record{
-			ResourceID: created.Room.ID, Status: 201, Body: []byte("{}"),
+			ResourceID: created.Room.ID, Status: http.StatusCreated, Body: []byte("{}"),
 		}); err != nil {
 			return httpapi.SideChatSummary{}, err
 		}
 	}
+	if err := saveSideChatCreateOperationReplay(ctx, tx, opKey, hash, summary); err != nil {
+		return httpapi.SideChatSummary{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return httpapi.SideChatSummary{}, internal("commit Side Chat creation", err)
 	}
-	return sideChatSummaryFromGetRow(summaryRow), nil
+	return summary, nil
 }
 
 func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest, operationID string) (httpapi.SideChatSummary, error) {

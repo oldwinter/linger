@@ -564,6 +564,44 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/ephemeral-chat/models": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List eligible one-shot models on the signed-in Human's Computer. */
+    get: operations["listEphemeralChatModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ephemeral-chat/stream": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Answer a temporary conversation without creating a Room, Context or saved transcript. */
+    post: operations["streamEphemeralChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/another-me": {
     parameters: {
       query?: never;
@@ -961,6 +999,27 @@ export interface paths {
      * @description Runs the Work Item Close Guard to transition the goal Work Item to resolved (completed). Completing a goal never archives or deletes the Helper and never cleans up isolated execution workspaces. Returns active on_demand_qa Helpers as optional handoff suggestions.
      */
     post: operations["completeHelperGoal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/background-card": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** Read just the shared background note as its Sponsor or a direct chat participant. */
+    get: operations["getAgentBackgroundCard"];
+    /** Replace the shared background note as the active Agent sponsor. */
+    put: operations["putAgentBackgroundCard"];
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -1471,6 +1530,88 @@ export interface paths {
      */
     put: operations["setLocalComputerDshSettings"];
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Inspect the curated CLI tools on an owned Local Computer. */
+    get: operations["getLocalComputerCliTools"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Start a curated package operation on an owned Local Computer. */
+    post: operations["startLocalComputerCliToolJob"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        jobId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read job state and incremental redacted output. */
+    get: operations["getLocalComputerCliToolJob"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        jobId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Cancel a CLI package operation and return its state. */
+    post: operations["cancelLocalComputerCliToolJob"];
     delete?: never;
     options?: never;
     head?: never;
@@ -2883,6 +3024,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/context-compact": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Compact a sponsored Agent's idle Room context or configure its threshold */
+    post: operations["compactRoomContext"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/context-telemetry": {
     parameters: {
       query?: never;
@@ -3511,7 +3669,7 @@ export interface paths {
     get?: never;
     /**
      * Archive or restore a Room as a current owner.
-     * @description Archiving marks a Room read-only, suppresses its unread attention counts, pauses its scheduled Routines and listeners, and keeps full history, files, documents, and search access intact without revoking memberships. Restoring clears the archive timestamp and safely advances past-due recurring Routines to their next future window (closing expired one-shot Routines without backfilling). Idempotent: repeating archive keeps the original archived_at, and restoring an active Room returns 200 without emitting another event. Threads, Work Rooms, and active Direct Rooms cannot be archived.
+     * @description Archiving marks a Room read-only, suppresses its unread attention counts, pauses its scheduled Routines and listeners, and keeps full history, files, documents, and search access intact without revoking memberships. Restoring clears the archive timestamp and safely advances past-due recurring Routines to their next future window (closing expired one-shot Routines without backfilling). Idempotent: repeating archive keeps the original archived_at, and restoring an active Room returns 200 without emitting another event. Threads, Work Rooms, and active Direct Rooms cannot be archived. By default children inherit the archive. With keep_child_side_chats, active non-ephemeral standard Side Chats of a group Room become independent Rooms. The caller must already belong to each one. Restoring the parent does not reattach them. Threads, private cabins and ephemeral Quick Asks stay attached.
      */
     put: operations["updateRoomArchive"];
     post?: never;
@@ -4887,6 +5045,48 @@ export interface paths {
      * @description Soft-deletes active Agent bindings referencing this custom Skill and marks all of its immutable Manifest versions as revoked so it no longer appears in the Library, Agent bindings, or slash selectors. Built-in and platform Skills cannot be deleted.
      */
     delete: operations["deleteSkillManifest"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/file": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    /** Read one verified file from a visible sealed Skill version. */
+    get: operations["getSkillManifestFile"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Restore a personal Skill version by publishing a new immutable copy. */
+    post: operations["restoreSkillManifest"];
+    delete?: never;
     options?: never;
     head?: never;
     patch?: never;
@@ -7660,6 +7860,28 @@ export interface paths {
     get: operations["getHerdrCoreStatus"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/session/repair": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Explicitly repair a macOS Background herdr-core login session into Aqua and hand off retired SSH holders.
+     * @description Owner-triggered repair for macOS hosts where herdr-core was started inside a non-GUI Background session. Refuses safely when the host itself is not running inside an Aqua GUI login session and enforces singleflight plus a 60-second cooldown.
+     */
+    post: operations["repairHerdrCoreSession"];
     delete?: never;
     options?: never;
     head?: never;
@@ -12760,6 +12982,24 @@ export interface components {
       items: components["schemas"]["TenantAgentAvailabilitySnapshot"][];
       page: components["schemas"]["PageMeta"];
     };
+    EphemeralChatCatalog: {
+      items: {
+        id: string;
+        label: string;
+        local: boolean;
+      }[];
+    };
+    EphemeralChatRequest: {
+      model: string;
+      /** @description Must match live catalog provenance. No fallback is permitted. */
+      local_only: boolean;
+      /** @description Alternating turns starting and ending with the user. No server-side history. */
+      messages: {
+        /** @enum {string} */
+        role: "user" | "assistant";
+        content: string;
+      }[];
+    };
     /**
      * @description Why the latest background model call failed: the Runtime is incompatible or its model is not available to the account, the Runtime needs sign-in, the Runtime is unavailable, or a cause the Human cannot act on. Clients show an unknown value as unknown.
      * @enum {string}
@@ -12940,6 +13180,10 @@ export interface components {
     SideChatKind: "standard" | "btw";
     /** @description A member-scoped collaboration space. Current Room members can read the complete Room history, including data committed before they joined. Non-members and callers from another Tenant receive the same not-found response even if they know the Room ID. */
     Room: {
+      /** @description Room detail indicates that message creation validates expected_membership under the membership lock. */
+      supports_membership_review?: boolean;
+      /** @description Room detail indicates that outbound contact sharing can be bound to this chat for owner review. */
+      supports_chat_sharing?: boolean;
       /**
        * Format: int64
        * @description Room event watermark captured before reading this projection. Events at or below this watermark are reflected in the response; newer events may also be reflected. Present on authorized Room detail/member reads. Older servers may omit it.
@@ -13811,6 +14055,18 @@ export interface components {
       work_item: components["schemas"]["WorkItem"];
       agent: components["schemas"]["TenantAgent"];
       suggested_handoff_targets: components["schemas"]["HelperReference"][];
+    };
+    AgentBackgroundCard: {
+      /** @description Current card revision, empty when absent. */
+      source_id: string;
+      content: string;
+      can_edit: boolean;
+    };
+    AgentBackgroundCardUpdate: {
+      /** @description The last seen source ID, empty for creation. */
+      expected_source_id: string;
+      /** @description Empty text removes the card. */
+      content: string;
     };
     HelperKnowledgeSourceListResponse: {
       items: components["schemas"]["HelperKnowledgeSource"][];
@@ -14756,6 +15012,135 @@ export interface components {
     /** @description Request body to toggle host DeepSeek Harness extension reuse on a Local Computer. */
     LocalDshSettingsUpdateRequest: {
       allow_host_plugins: boolean;
+    };
+    /** @enum {string} */
+    CliToolInstaller: "brew" | "npm";
+    CliToolEntry: {
+      id: string;
+      display_name: string;
+      /** @enum {string} */
+      category: "code" | "knowledge" | "cloud" | "infra";
+      featured: boolean;
+      binary: string;
+      installed: boolean;
+      version?: string;
+      binary_path?: string;
+      /** @enum {string} */
+      auth_state:
+        | "logged_in"
+        | "logged_out"
+        | "not_applicable"
+        | "airgap_skipped"
+        | "unknown";
+      /** @enum {string} */
+      sandbox_reachability:
+        | "ready_for_agents"
+        | "host_only_keychain"
+        | "host_only_sandbox_denied"
+        | "not_installed"
+        | "unknown";
+      current_context?: {
+        [key: string]: string;
+      };
+      /** @enum {string} */
+      context_source?: "native" | "all_cli";
+      supported_installers: components["schemas"]["CliToolInstaller"][];
+      preferred_installer?: components["schemas"]["CliToolInstaller"];
+      can_install: boolean;
+      /** @enum {string} */
+      install_blocked_reason?:
+        | "airgap"
+        | "missing_installer"
+        | "unsupported_os";
+      login_command?: string;
+      sandbox_login_command?: string;
+      active_job_id?: string;
+    };
+    CliToolsStatus: {
+      /** Format: date-time */
+      checked_at: string;
+      /** @enum {string} */
+      os: "darwin" | "linux" | "windows";
+      airgap_enabled: boolean;
+      prerequisites: {
+        brew: {
+          installed: boolean;
+          version?: string;
+          path?: string;
+        };
+        npm: {
+          installed: boolean;
+          version?: string;
+          path?: string;
+          global_bin?: string;
+        };
+        all_cli: {
+          installed: boolean;
+          version?: string;
+          path?: string;
+          schema_version?: string;
+          active?: boolean;
+        };
+      };
+      tools: components["schemas"]["CliToolEntry"][];
+    };
+    /** @enum {string} */
+    CliToolAction: "install" | "upgrade" | "uninstall";
+    CliToolJobRequest: {
+      /** @enum {string} */
+      tool_id:
+        | "gh"
+        | "linear"
+        | "glab"
+        | "obsidian"
+        | "opencli"
+        | "rg"
+        | "fd"
+        | "yq"
+        | "uv"
+        | "just"
+        | "rclone"
+        | "all-cli"
+        | "vercel"
+        | "wrangler"
+        | "railway"
+        | "netlify"
+        | "aws"
+        | "docker"
+        | "kubectl";
+      action: components["schemas"]["CliToolAction"];
+      /** @enum {string} */
+      installer?: "auto" | "brew" | "npm";
+    };
+    CliToolJobStarted: {
+      job_id: string;
+      tool_id: string;
+      action: components["schemas"]["CliToolAction"];
+      installer: components["schemas"]["CliToolInstaller"];
+      command_preview: string;
+      /** @enum {string} */
+      status: "running";
+      /** Format: date-time */
+      started_at: string;
+    };
+    CliToolJob: {
+      job_id: string;
+      tool_id: string;
+      action: components["schemas"]["CliToolAction"];
+      installer: components["schemas"]["CliToolInstaller"];
+      /** @enum {string} */
+      status: "running" | "succeeded" | "failed" | "cancelled";
+      exit_code?: number;
+      /** Format: date-time */
+      started_at: string;
+      /** Format: date-time */
+      finished_at?: string;
+      command_preview: string;
+      log_lines: string[];
+      next_cursor: number;
+      truncated?: boolean;
+      error_code?: string;
+      error_message?: string;
     };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
@@ -19514,6 +19899,34 @@ export interface components {
       status: "canceled" | "already_claimed" | "not_queued";
       canceled_count: number;
     };
+    RoomContextCompactRequest: {
+      agent_actor_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      action: "compact" | "configure" | "inspect";
+      /**
+       * @description Required only for configure. Zero restores the runtime default.
+       * @enum {integer}
+       */
+      threshold_percent?: 0 | 60 | 75 | 85;
+      /** @description Expected model when configuring a threshold. */
+      model?: string;
+    };
+    RoomContextCompactResult: {
+      /** @enum {string} */
+      status:
+        | "compacted"
+        | "configured"
+        | "inspected"
+        | "busy"
+        | "unavailable"
+        | "suspended"
+        | "unsupported"
+        | "nothing_to_compact"
+        | "input_arrived";
+      threshold_percent?: number;
+      /** Format: int64 */
+      compaction_threshold_tokens?: number;
+    };
     /**
      * @description Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
      * @enum {string}
@@ -19621,6 +20034,11 @@ export interface components {
        * @description Resolved effective context window size in tokens; omitted when unknown.
        */
       context_window?: number;
+      /** @description The current caller sponsors this active Agent and may request context maintenance in this Room. Absent means read-only. */
+      can_manage_compaction?: boolean;
+      /** @description The model threshold may be inspected on the owning Computer. */
+      pi_threshold_control?: boolean;
+      threshold_percent?: number;
       /**
        * Format: int64
        * @description Soft or reserve auto-compaction trigger threshold in tokens when lower than context_window.
@@ -19986,6 +20404,11 @@ export interface components {
     };
     /** @description context_message_ids are optional context and never satisfy the Message content requirement by themselves. raw_message and segments may be empty only when attachment_upload_ids or context_document_version_ids is non-empty. */
     MessageCreateRequest: {
+      /** @description Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED. */
+      expected_membership?: {
+        actor_id: components["schemas"]["Id"];
+        joined_at: components["schemas"]["Timestamp"];
+      }[];
       /** @description Human Message creation only accepts conversation. TeamHub uses conversation when omitted. */
       message_kind?: components["schemas"]["MessageKind"];
       delivery_mode?: components["schemas"]["MessageDeliveryMode"];
@@ -20020,6 +20443,8 @@ export interface components {
     RoomArchiveUpdateRequest: {
       /** @description true to archive the Room; false to restore it. */
       archived: boolean;
+      /** @description Defaults to false. When archiving a group Room, detach active non-ephemeral standard Side Chats as independent Rooms with their existing members. Ignored on restore. */
+      keep_child_side_chats?: boolean;
     };
     MessageActivityInstructionBlock: {
       record_ordinal: number;
@@ -21929,6 +22354,20 @@ export interface components {
     SkillManifestPage: {
       items: components["schemas"]["SkillManifest"][];
       page: components["schemas"]["PageMeta"];
+    };
+    SkillManifestFileContent: {
+      /** @description Verified raw file bytes encoded as standard base64. */
+      content_base64: string;
+    };
+    /** @description Supply both fields to update an existing owned Agent binding atomically, or neither to restore in the library only. */
+    SkillRestoreRequest: {
+      agent_id?: components["schemas"]["Id"];
+      /** Format: int64 */
+      expected_binding_version?: number;
+    };
+    SkillRestoreResult: {
+      manifest: components["schemas"]["SkillManifest"];
+      binding?: components["schemas"]["AgentSkillBinding"];
     };
     SkillManifestFileEntry: {
       path: string;
@@ -24320,6 +24759,18 @@ export interface components {
     } & {
       [key: string]: unknown;
     };
+    /** @description macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count. */
+    HerdrCoreLoginSession: {
+      gui: boolean;
+      manager_name: string;
+      retired_ssh_holders: number;
+    };
+    /** @description Host PTY allocation telemetry and safety reserve margin. */
+    HerdrCorePtyUsage: {
+      used: number;
+      max: number;
+      reserve: number;
+    };
     HerdrCoreStatusResponse: {
       available: boolean;
       version: string;
@@ -24334,6 +24785,20 @@ export interface components {
       blocked_count: number;
       working_count: number;
       machines: components["schemas"]["HerdrCoreMachine"][];
+      /** @description Advertised herdr-core capability flags (for example herdr_core_v1, herdr_core_viewer_v1, herdr_core_pane_health_v1). */
+      features?: string[];
+      login_session?: components["schemas"]["HerdrCoreLoginSession"];
+      pty_usage?: components["schemas"]["HerdrCorePtyUsage"];
+    };
+    /** @description Result of an explicit owner-triggered macOS login session repair. */
+    HerdrCoreSessionRepairResponse: {
+      repaired: boolean;
+      already_healthy?: boolean;
+      handed_off_holders?: number;
+      reason?: string;
+      message?: string;
+      /** @description Present when herdr-core confirmed its macOS login session state; omitted when session verification could not be confirmed. */
+      login_session?: components["schemas"]["HerdrCoreLoginSession"];
     };
     /**
      * @description OSC 7501 agent status state reported by a herdr-core terminal.
@@ -24355,6 +24820,22 @@ export interface components {
       msg?: string;
       progress?: number | null;
       title?: string;
+    };
+    /** @description Dual-channel pane health evaluation (bounded transcript tail plus rate-limited screen inspection). */
+    HerdrCoreTerminalHealth: {
+      /** @enum {string} */
+      kind: "ok" | "disconnected" | "usage_limit";
+      /** @description Optional ISO-8601 or normalized reset timestamp when usage_limit is detected. */
+      reset_at?: string;
+      /**
+       * @description Optional provider quota window classification.
+       * @enum {string}
+       */
+      window_kind?: "session" | "5h" | "daily" | "weekly" | "monthly";
+      /** @description Optional command to resume a disconnected or rate-limited session. */
+      resume_cmd?: string;
+      /** @description Human-readable health summary. */
+      message?: string;
     };
     /** @description Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab. */
     HerdrCoreTerminal: {
@@ -24388,6 +24869,7 @@ export interface components {
       /** Format: int64 */
       finished_ms: number | null;
       exit_code: number | null;
+      health?: components["schemas"]["HerdrCoreTerminalHealth"];
     };
     HerdrCoreTerminalsResponse: {
       terminals: components["schemas"]["HerdrCoreTerminal"][];
@@ -29311,6 +29793,8 @@ export interface components {
     TrustExchangeRecord: {
       id: string;
       peer_id: string;
+      /** @description Original chat for a private owner review. Never included in the peer envelope. */
+      origin_room_id?: string;
       group_context_id?: string;
       direction: components["schemas"]["TrustExchangeDirection"];
       protocol: components["schemas"]["TrustProtocolKind"];
@@ -29344,6 +29828,8 @@ export interface components {
     };
     ProposeTrustScheduleRequest: {
       peer_id: string;
+      /** @description Original chat for a private owner review. Never included in the peer envelope. */
+      origin_room_id?: string;
       group_context_id?: string;
       request_id?: string;
       timezone: string;
@@ -29353,6 +29839,8 @@ export interface components {
     };
     ProposeTrustFileTransferRequest: {
       peer_id: string;
+      /** @description Original chat for a private owner review. Never included in the peer envelope. */
+      origin_room_id?: string;
       group_context_id?: string;
       file_name: string;
       media_type: string;
@@ -29371,6 +29859,8 @@ export interface components {
     TrustTaskOwnerSide: "local" | "peer" | "shared";
     ProposeTrustTaskSyncRequest: {
       peer_id: string;
+      /** @description Original chat for a private owner review. Never included in the peer envelope. */
+      origin_room_id?: string;
       group_context_id?: string;
       collab_item_id: string;
       title: string;
@@ -30823,6 +31313,62 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  listEphemeralChatModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Explicitly addressable models and their processing boundary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EphemeralChatCatalog"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  streamEphemeralChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["EphemeralChatRequest"];
+      };
+    };
+    responses: {
+      /** @description UTF-8 JSON lines. Each delta holds incremental text. A final done holds the authoritative answer, or error is true. EOF without done means interruption. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/x-ndjson": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getAnotherMe: {
     parameters: {
       query?: never;
@@ -31461,6 +32007,65 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["HelperGoalCompleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getAgentBackgroundCard: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Read just the shared background note as its Sponsor or a direct chat participant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBackgroundCard"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putAgentBackgroundCard: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentBackgroundCardUpdate"];
+      };
+    };
+    responses: {
+      /** @description Replace the shared background note as the active Agent sponsor. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentBackgroundCard"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -32445,6 +33050,172 @@ export interface operations {
       409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerCliTools: {
+    parameters: {
+      query?: {
+        refresh?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Inspect the curated CLI tools on an owned Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CliToolsStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  startLocalComputerCliToolJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CliToolJobRequest"];
+      };
+    };
+    responses: {
+      /** @description Start a curated package operation on an owned Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CliToolJobStarted"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getLocalComputerCliToolJob: {
+    parameters: {
+      query?: {
+        cursor?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        jobId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Read job state and incremental redacted output. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CliToolJob"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  cancelLocalComputerCliToolJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        jobId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancel a CLI package operation and return its state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CliToolJob"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   getLocalComputerDshExtensions: {
@@ -34886,6 +35657,38 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  compactRoomContext: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoomContextCompactRequest"];
+      };
+    };
+    responses: {
+      /** @description Only compacted indicates a completed native compaction. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomContextCompactResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getRoomContextTelemetry: {
@@ -38190,6 +38993,72 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getSkillManifestFile: {
+    parameters: {
+      query: {
+        path: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Read one verified file from a visible sealed Skill version. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillManifestFileContent"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  restoreSkillManifest: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SkillRestoreRequest"];
+      };
+    };
+    responses: {
+      /** @description Restore a personal Skill version by publishing a new immutable copy. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillRestoreResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getSkillManifestContent: {
@@ -43205,6 +44074,62 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  repairHerdrCoreSession: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Repair outcome and refreshed login session status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreSessionRepairResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      /** @description Session repair cooldown is active. */
+      429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      /** @description Session repair is only supported on macOS hosts. */
+      501: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
       /** @description The Computer did not answer within the request deadline. */

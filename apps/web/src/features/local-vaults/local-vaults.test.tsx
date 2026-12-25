@@ -16,6 +16,7 @@ import { OnboardingLxContext } from "@/features/onboarding-lx/bridge";
 import { MessageMarkdown } from "@/features/rooms/chat/message-markdown";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { DeepLinkAskBanner } from "./deep-link-ask-banner";
@@ -272,7 +273,12 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     };
     renderWithProviders(<LocalVaultsPanel tenantId="ten_1" />);
     fireEvent.click(
-      await screen.findByRole("button", { name: m.accessPolicyTitle }),
+      await screen.findByRole("button", {
+        name: uxA11yW1ZhCN.uxA11yW1.editVaultAccessTarget.replace(
+          "{name}",
+          "Research Vault",
+        ),
+      }),
     );
     fireEvent.click(
       screen.getByRole("radio", { name: m.accessAppendInboxOption }),
@@ -320,11 +326,15 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
       screen.getByRole("button", { name: "Mount Obsidian Vault / Folder" }),
     );
     expect(await screen.findByText("Disk is full.")).toBeVisible();
-    fireEvent.click(await screen.findByRole("button", { name: "Reindex" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Re-index Research Vault" }),
+    );
     expect(
       await screen.findByText(/does not pass through a symbolic link/),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Unmount vault" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Unmount Research Vault" }),
+    );
     const dialog = screen.getByRole("dialog");
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Unmount vault" }),
@@ -450,7 +460,11 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
       for (const count of ["3,042 notes", "615 wikilinks", "48 tags"]) {
         expect(card.getByText(count, { exact: true })).toBeVisible();
       }
-      for (const action of ["Reindex", "Access policy", "Unmount vault"]) {
+      for (const action of [
+        `Re-index ${name}`,
+        `Configure access policy for ${name}`,
+        `Unmount ${name}`,
+      ]) {
         expect(card.getByRole("button", { name: action })).toBeEnabled();
       }
     }
@@ -515,7 +529,11 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     });
     expect(screen.getByText("1 hit in 3 ms")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Open in Obsidian" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Open Privacy Architecture in Obsidian",
+      }),
+    );
     expect(openInObsidian).toHaveBeenCalledWith({
       vaultId: "lvlt_obsidian_demo_01",
       relativePath: "Architecture/Privacy.md",
@@ -523,7 +541,9 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     });
 
     fireEvent.click(
-      screen.getByRole("button", { name: /Reveal in (Finder|Folder)/i }),
+      screen.getByRole("button", {
+        name: /Reveal Privacy Architecture in (Finder|folder)/i,
+      }),
     );
     expect(revealFile).toHaveBeenCalledWith({
       vaultId: "lvlt_obsidian_demo_01",

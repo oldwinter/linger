@@ -230,6 +230,27 @@ function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
   }
 }
 
+function sanitizeLogPath(rawUrl: string | undefined): string {
+  if (!rawUrl) return "/";
+  const stripped = rawUrl.split(/[?#]/u, 1)[0] ?? "";
+  if (!stripped) return "/";
+  return stripped.length > 160 ? `${stripped.slice(0, 160)}...` : stripped;
+}
+
+function safeErrorCode(error: unknown): string {
+  if (error && typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(code)) {
+      return code;
+    }
+    const name = (error as { name?: unknown }).name;
+    if (typeof name === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(name)) {
+      return name;
+    }
+  }
+  return "UNKNOWN_ERROR";
+}
+
 interface NormalizedUrlResult {
   readonly ok: true;
   readonly pathname: string;
@@ -811,7 +832,8 @@ export class CompanionGateway {
     const onRequest = (req: IncomingMessage, res: ServerResponse): void => {
       void this.#handleHttpRequest(req, res).catch((error: unknown) => {
         this.#options.log?.warn("companion.request_error", {
-          error: String(error),
+          path: sanitizeLogPath(req.url),
+          error_code: safeErrorCode(error),
         });
         writeError(res, 500, "INTERNAL_ERROR", "Internal gateway error.");
       });
@@ -982,6 +1004,8 @@ export class CompanionGateway {
     res: ServerResponse,
   ): ReturnType<PairingManager["authenticateToken"]> {
     const token = parseBearerToken(req);
+    // Strict active-token auth by default; rotation grace is explicitly opted
+    // in only for read-only /v0/* GET/HEAD data-plane proxy requests.
     const device = token
       ? this.#options.pairing.authenticateToken(token)
       : undefined;
@@ -1383,8 +1407,11 @@ export class CompanionGateway {
         writeError(res, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
         return;
       }
-      this.#options.pairing.revokeDevice(device.device_id);
-      this.revokeDeviceConnections(device.device_id);
+      try {
+        this.#options.pairing.revokeDevice(device.device_id);
+      } finally {
+        this.revokeDeviceConnections(device.device_id);
+      }
       writeJson(res, 200, { unpaired: true });
       return;
     }
@@ -1485,7 +1512,13 @@ export class CompanionGateway {
         writeError(res, 400, "INVALID_REQUEST", "Invalid device identifier.");
         return;
       }
-      const revoked = this.#options.pairing.revokeDevice(targetDeviceId);
+      let revoked: boolean;
+      try {
+        revoked = this.#options.pairing.revokeDevice(targetDeviceId);
+      } catch (error) {
+        this.revokeDeviceConnections(targetDeviceId);
+        throw error;
+      }
       if (!revoked) {
         writeError(res, 404, "NOT_FOUND", "Paired device not found.");
         return;
@@ -1535,7 +1568,51 @@ export class CompanionGateway {
         return;
       }
       const subPath = pathname.slice("/companion/v1/herdr-core".length) || "/";
-      await bridge.handleDelegatedHttpRequest(req, res, subPath, search);
+      const isHerdrSse =
+        method === "GET" &&
+        (subPath === "/events" ||
+          String(req.headers.accept ?? "")
+            .toLowerCase()
+            .includes("text/event-stream"));
+      let cleanedUp = false;
+      let connId = 0;
+      const cleanup = (): void => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        res.off("finish", cleanup);
+        res.off("close", cleanup);
+        res.off("error", cleanup);
+        req.off("aborted", cleanup);
+        if (connId !== 0) {
+          this.#untrackConnection(connId);
+        }
+      };
+      connId = this.#trackConnection({
+        deviceId: device.device_id,
+        kind: isHerdrSse ? "sse" : "http",
+        destroy: () => {
+          cleanup();
+          if (!res.destroyed) res.destroy();
+          if (req.socket && !req.socket.destroyed) req.socket.destroy();
+        },
+      });
+      res.once("finish", cleanup);
+      res.once("close", cleanup);
+      res.once("error", cleanup);
+      req.once("aborted", cleanup);
+      if (res.destroyed || req.socket?.destroyed) {
+        cleanup();
+        return;
+      }
+      try {
+        await bridge.handleDelegatedHttpRequest(req, res, subPath, search);
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+      if (res.writableEnded || res.destroyed) {
+        cleanup();
+      }
       return;
     }
 
@@ -1569,9 +1646,15 @@ export class CompanionGateway {
         return;
       }
 
+      // Narrowly opt into the bounded rotation grace window ONLY for safe
+      // read-only /v0/* requests (GET/HEAD, including /v0/events SSE reconnects
+      // and /v0/me or /v0/tenants reads). All mutations, /v1/* routes,
+      // control-plane endpoints, Herdr, LiveKit, and WS upgrades require the
+      // current active token.
+      const allowGrace = isV0Path && (method === "GET" || method === "HEAD");
       const token = parseBearerToken(req);
       const device = token
-        ? this.#options.pairing.authenticateToken(token)
+        ? this.#options.pairing.authenticateToken(token, { allowGrace })
         : undefined;
       if (!device) {
         writeError(
@@ -1889,8 +1972,8 @@ export class CompanionGateway {
         res.destroy();
       }
       this.#options.log?.warn("companion.proxy_error", {
-        path: pathname,
-        error: String(error),
+        path: sanitizeLogPath(pathname),
+        error_code: safeErrorCode(error),
       });
     });
 
@@ -1917,8 +2000,8 @@ export class CompanionGateway {
     } catch (error) {
       rejectUpgrade(socket, 400, "Bad Request");
       this.#options.log?.warn("companion.ws_upgrade_error", {
-        path: req.url ?? "",
-        error: String(error),
+        path: sanitizeLogPath(req.url),
+        error_code: safeErrorCode(error),
       });
     }
   }
@@ -2151,8 +2234,8 @@ export class CompanionGateway {
       cleanup();
       rejectUpgrade(socket, 502, "Bad Gateway");
       this.#options.log?.warn("companion.ws_proxy_error", {
-        path: pathname,
-        error: String(error),
+        path: sanitizeLogPath(pathname),
+        error_code: safeErrorCode(error),
       });
     });
 

@@ -400,11 +400,11 @@ func SyncPiCompactionModelOverrides(agentDir string, modelContextWindows map[str
 	}
 	sort.Strings(keys)
 	for _, modelID := range keys {
-		reserveTokens, keepRecentTokens := effectivePiCompactionThresholds(modelID, updates[modelID])
 		entry, err := piEnsureNestedObject(overrides, modelID)
 		if err != nil {
 			return err
 		}
+		reserveTokens, keepRecentTokens := effectivePiCompactionThresholds(modelID, updates[modelID], entry)
 		if !piJSONIntEquals(entry["reserveTokens"], reserveTokens) {
 			entry["reserveTokens"] = reserveTokens
 			changed = true
@@ -449,11 +449,11 @@ func piSettingsOverridesUpToDate(settingsPath string, updates map[string]int) bo
 		return false
 	}
 	for modelID, contextWindow := range updates {
-		reserveTokens, keepRecentTokens := effectivePiCompactionThresholds(modelID, contextWindow)
 		entry, ok := overrides[modelID].(map[string]any)
 		if !ok {
 			return false
 		}
+		reserveTokens, keepRecentTokens := effectivePiCompactionThresholds(modelID, contextWindow, entry)
 		if !piJSONIntEquals(entry["reserveTokens"], reserveTokens) || !piJSONIntEquals(entry["keepRecentTokens"], keepRecentTokens) {
 			return false
 		}

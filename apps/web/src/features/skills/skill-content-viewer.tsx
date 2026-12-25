@@ -24,6 +24,15 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { AssetsPanel } from "./assets-rollback-lingerx/assets-panel";
+import { assetMessages } from "./assets-rollback-lingerx/assets.messages";
+import {
+  packageFiles,
+  packSkill,
+  rememberVersion,
+  SkillArchiveTooLargeError,
+  type Files,
+} from "./assets-rollback-lingerx/package-files";
 import type { Target } from "./rehearsal/cases";
 import { rehearsalMessages as r } from "./rehearsal/rehearsal.messages";
 import {
@@ -88,6 +97,8 @@ export function SkillContentViewer({
   const [viewMode, setViewMode] = useState<ContentViewMode>("preview");
   const [rehearsing, setRehearsing] = useState(initialRehearsing);
   const [appliedVersion, setAppliedVersion] = useState("");
+  const [managing, setManaging] = useState(false);
+  const [restored, setRestored] = useState("");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [copied, setCopied] = useState(false);
@@ -142,7 +153,13 @@ export function SkillContentViewer({
   }, [contentQuery.data, editRequestNonce, loadedCanEdit, loadedSkillMd]);
 
   const publishMutation = useMutation({
-    mutationFn: async (nextMarkdown: string) => {
+    mutationFn: async ({
+      nextMarkdown,
+      assets,
+    }: {
+      nextMarkdown: string;
+      assets?: Files;
+    }) => {
       if (!editableAgentId && !allowStandalonePublish) {
         throw new Error(t(m.readOnlyAgentHint));
       }
@@ -154,9 +171,31 @@ export function SkillContentViewer({
       if (expectedName && preview.name !== expectedName) {
         throw new Error(t(m.editNameMismatch, { expected: expectedName }));
       }
-      const file = new File([nextMarkdown], "SKILL.md", {
-        type: "text/markdown",
-      });
+      const source = contentQuery.data;
+      if (!source) throw new Error(t(assetMessages.unavailable));
+      const needsPackage =
+        Boolean(assets) ||
+        !source.files?.length ||
+        source.files.some((file) => file?.path !== "SKILL.md");
+      let file: File;
+      if (needsPackage) {
+        try {
+          const original = await queryClient.fetchQuery(
+            packageFiles(client, tenantId, source),
+          );
+          rememberVersion(queryClient, tenantId, source, original);
+          file = await packSkill(nextMarkdown, assets ?? original);
+        } catch (error) {
+          const message =
+            error instanceof SkillArchiveTooLargeError
+              ? assetMessages.archiveTooLarge
+              : assetMessages.unavailable;
+          throw new Error(t(message), { cause: error });
+        }
+      } else {
+        rememberVersion(queryClient, tenantId, source, new Map());
+        file = new File([nextMarkdown], "SKILL.md", { type: "text/markdown" });
+      }
       if (editableAgentId) {
         const binding = await uploadAgentSkillPackage(
           client,
@@ -184,6 +223,8 @@ export function SkillContentViewer({
     onSuccess: ({ binding, manifest, version }) => {
       setEditing(false);
       setEditError(null);
+      setManaging(false);
+      setRestored("");
       setPublishedVersion(version);
       if (binding) onPublished?.(binding);
       if (manifest) onManifestPublished?.(manifest);
@@ -331,7 +372,7 @@ export function SkillContentViewer({
           ) : null}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {target ? (
+          {managing ? null : target ? (
             <Button
               size="compact"
               tone="secondary"
@@ -341,7 +382,7 @@ export function SkillContentViewer({
               {t(r.open)}
             </Button>
           ) : null}
-          {!editing ? (
+          {managing ? null : !editing ? (
             <>
               <Button
                 onClick={() => void handleCopy()}
@@ -412,7 +453,7 @@ export function SkillContentViewer({
                 disabled={publishMutation.isPending}
                 onClick={() => {
                   setEditError(null);
-                  publishMutation.mutate(draft);
+                  publishMutation.mutate({ nextMarkdown: draft });
                 }}
                 size="compact"
                 tone="primary"
@@ -509,7 +550,42 @@ export function SkillContentViewer({
         </pre>
       )}
 
-      {files.length > 0 ? (
+      {restored === manifestVersion && (
+        <p role="status" className="text-xs text-app-ink">
+          {t(assetMessages.restored, { version: restored })}
+        </p>
+      )}
+      {!editing &&
+        (!content.is_default ||
+          files.some((file) => file.path.startsWith("assets/"))) && (
+          <AssetsPanel
+            key={`${skillId}@${manifestVersion}`}
+            content={content}
+            tenantId={tenantId}
+            agentId={editableAgentId}
+            editable={canEdit}
+            pending={publishMutation.isPending}
+            managing={managing}
+            setManaging={(value) => {
+              setManaging(value);
+              setEditError(null);
+              setPublishedVersion(null);
+              setRestored("");
+            }}
+            save={(assets) =>
+              publishMutation.mutate({ nextMarkdown: skillMd, assets })
+            }
+            error={editError}
+            restored={(manifest, binding) => {
+              setPublishedVersion(null);
+              setRestored(manifest.manifest_version);
+              if (binding) onPublished?.(binding);
+              else onManifestPublished?.(manifest);
+            }}
+          />
+        )}
+
+      {!managing && files.length > 0 ? (
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center gap-1.5">
             <h4 className="text-xs font-medium text-app-muted">

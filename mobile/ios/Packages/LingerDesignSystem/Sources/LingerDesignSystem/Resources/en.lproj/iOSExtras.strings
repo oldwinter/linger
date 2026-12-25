@@ -470,7 +470,7 @@
 "ios_w9_settings_probe_all_btn" = "Check all computers";
 "ios_w9_settings_probe_all_toast" = "Checked %1$lld saved computer(s)";
 "ios_w9_settings_relay_url_label" = "Relay server URL";
-"ios_w9_settings_relay_url_ph" = "https://relay.heylinger.com";
+"ios_w9_settings_relay_url_ph" = "wss://relay.example.invalid";
 "ios_w9_settings_relay_saved_toast" = "Relay endpoint updated";
 "ios_w9_settings_dnd_title" = "Quiet hours (Do Not Disturb)";
 "ios_w9_settings_dnd_sub" = "Silence foreground alerts and push reminders during your quiet window";

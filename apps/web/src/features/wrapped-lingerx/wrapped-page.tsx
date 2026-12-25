@@ -904,6 +904,7 @@ export function WrappedLingerxPage() {
                 aria-label={t(m.popoverPrivacyLabel)}
                 className="lxw-switch-pill"
                 data-testid="wrapped-toggle-privacy"
+                data-voice-risk="never"
                 onClick={() => setPrivacyBlur((prev) => !prev)}
                 role="switch"
                 type="button"
@@ -1021,6 +1022,7 @@ export function WrappedLingerxPage() {
                   <button
                     className="lxw-ctrl-btn is-primary"
                     data-testid="wrapped-set-wallpaper"
+                    data-voice-risk="never"
                     disabled={!isReady || settingWallpaper}
                     onClick={() => void handleSetDesktopWallpaper()}
                     type="button"
@@ -1049,6 +1051,7 @@ export function WrappedLingerxPage() {
                 <button
                   className="lxw-ctrl-btn"
                   data-testid="wrapped-save-wallpaper"
+                  data-voice-risk="never"
                   disabled={!isReady}
                   onClick={handleSaveWallpaper}
                   type="button"
@@ -1072,6 +1075,7 @@ export function WrappedLingerxPage() {
                 <button
                   className="lxw-ctrl-btn is-primary"
                   data-testid="wrapped-copy-image"
+                  data-voice-risk="never"
                   disabled={!isReady || copyingImage}
                   onClick={() => void handleCopySummaryImage()}
                   type="button"

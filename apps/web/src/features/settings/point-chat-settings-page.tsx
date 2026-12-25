@@ -32,6 +32,7 @@ import {
   type DesktopPermissionOverview,
   type DesktopPermissionOverviewEntry,
 } from "@/features/local-computer/desktop-computer";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import {
   useOptionalTeamHubRuntime,
@@ -496,9 +497,11 @@ export function PointChatSettingsPage({
         title={t(m.title)}
       >
         <SettingsCard
-          className="h-44 motion-safe:animate-pulse"
+          className="flex h-44 items-center justify-center bg-app-surface-soft/60"
           divided={false}
-        />
+        >
+          <CalmStatusDot size="sm" tone="queued" />
+        </SettingsCard>
       </SettingsPage>
     );
   }

@@ -15,6 +15,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { relativeTime } from "@/features/local-computer/computer-relative-time";
 import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import {
@@ -486,7 +487,7 @@ export function DesktopMobileCompanionSection({
       {state ? (
         <>
           {/* Gateway Status & Connection Info */}
-          <section className="rounded-2xl border border-border bg-background p-5">
+          <section className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <span className="flex size-9 items-center justify-center rounded-xl bg-muted text-foreground">
@@ -638,7 +639,7 @@ export function DesktopMobileCompanionSection({
           </section>
 
           {/* Pair Mobile Device */}
-          <section className="rounded-2xl border border-border bg-background p-5">
+          <section className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-sm font-semibold text-foreground">
@@ -814,7 +815,7 @@ export function DesktopMobileCompanionSection({
           </section>
 
           {/* Paired Devices */}
-          <section className="rounded-2xl border border-border bg-background p-5">
+          <section className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-foreground">
@@ -901,7 +902,7 @@ export function DesktopMobileCompanionSection({
           </section>
 
           {/* Gateway Settings */}
-          <section className="rounded-2xl border border-border bg-background p-5">
+          <section className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-foreground">
@@ -1039,6 +1040,9 @@ function CompanionDeviceRow({
         </div>
         {!confirming ? (
           <Button
+            aria-label={t(a11y.revokeDeviceTarget, {
+              device: device.deviceName,
+            })}
             data-voice-risk="confirm"
             disabled={busy}
             onClick={onRequestRevoke}
@@ -1065,6 +1069,9 @@ function CompanionDeviceRow({
               {t(commonMessages.cancel)}
             </Button>
             <Button
+              aria-label={t(a11y.confirmRevokeDeviceTarget, {
+                device: device.deviceName,
+              })}
               data-voice-risk="confirm"
               disabled={busy}
               onClick={onConfirmRevoke}

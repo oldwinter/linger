@@ -165,10 +165,11 @@ func TestUpdateSavedHostRelaySetsLocalizedStatusMessage(t *testing.T) {
 	for _, lang := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
 		i18n.SetPreference(lang)
 		if err := store.UpdateSavedHostRelay(
-			"host_relay_toast",
-			"wss://relay.heylinger.com",
-			relaytransport.EncodeKey(kp.Public),
-			config.RoutePreferenceAuto,
+			"host_relay_toast", config.HostRelayUpdate{
+				RelayURL:       new("wss://relay.heylinger.com"),
+				HostPublicKey:  new(relaytransport.EncodeKey(kp.Public)),
+				PreferredRoute: new(config.RoutePreferenceAuto),
+			},
 		); err != nil {
 			t.Fatalf("locale %s: UpdateSavedHostRelay: %v", lang, err)
 		}
@@ -435,5 +436,54 @@ func TestUnpairInactiveCompanionHostNotifiesRemote(t *testing.T) {
 	}
 	if got := unpairAHits.Load(); got != 1 {
 		t.Fatalf("expected 1 POST /companion/v1/unpair to inactive host A, got %d", got)
+	}
+}
+
+func TestRelayUpgradeSnapshotAndFormSave(t *testing.T) {
+	for _, retired := range []string{"ws://120.26.232.218:7787", "wss://120.26.232.218:7787", "wss://relay.heylinger.com"} {
+		key, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		host := config.HostProfile{
+			ID: "legacy", Mode: config.HostModeRelay, HostPublicKey: relaytransport.EncodeKey(key.Public), PhoneID: "phone",
+			RelayURL: retired, RelayURLs: []string{retired}, LANNoiseURLs: []string{"ws://100.64.0.1:7787"},
+			RelaySPKIPins: map[string][]string{retired: {"pin"}}, RelayStaticPublicKeys: map[string]string{retired: "key"},
+			PreferredRoute: config.RoutePreferenceTailscale,
+		}
+		if err := cfg.UpsertHost(host); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.SetActiveHost(host.ID); err != nil {
+			t.Fatal(err)
+		}
+		app := state.NewAppStore(state.Options{ConfigStore: cfg, DataDir: t.TempDir()})
+		defer app.Disconnect()
+		snap := app.Snapshot()
+		if snap.ActiveHost == nil || len(snap.Hosts) != 1 {
+			t.Fatal("missing paired host")
+		}
+		if snap.ActiveHost.RelayURL != "" || len(snap.ActiveHost.RelayURLs) != 0 || snap.Hosts[0].RelayURL != "" || len(snap.Hosts[0].RelayURLs) != 0 || strings.Contains(app.DiagnosticsText(), retired) {
+			t.Errorf("retired route exposed to form or diagnostics: %s", retired)
+		}
+		if len(snap.ActiveHost.RelaySPKIPins) != 0 || len(snap.Hosts[0].RelayStaticPublicKeys) != 0 {
+			t.Fatal("legacy URL leaked through trust metadata")
+		}
+		if raw, _ := cfg.Host(host.ID); raw.RelayURL != retired || len(raw.RelaySPKIPins) != 1 || len(raw.RelayStaticPublicKeys) != 1 {
+			t.Fatal("snapshot mutated storage")
+		}
+		form := snap.Hosts[0]
+		if err := app.UpdateSavedHostRelay(host.ID, config.HostRelayUpdate{
+			RelayURL:       &form.RelayURL,
+			HostPublicKey:  &form.HostPublicKey,
+			PreferredRoute: &form.PreferredRoute,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := cfg.Host(host.ID)
+		if raw.ManualRelayURL != "" || len(raw.EffectiveRelayURLs()) != 0 || raw.PhoneID != "phone" || raw.PreferredRoute != config.RoutePreferenceTailscale {
+			t.Errorf("saving projected form promoted %s or lost pairing", retired)
+		}
 	}
 }

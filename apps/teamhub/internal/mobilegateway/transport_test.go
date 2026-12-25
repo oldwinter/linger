@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -712,4 +713,15 @@ func TestGatewayRunDisconnectsActiveRelayOnAirgapEnable(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestRelayAdvertisementContainsOnlyPublicTrustMaterial(t *testing.T) {
+	r := Relay{ID: "relay_companion", URL: "wss://companion.example", StaticPublicKey: "public", SPKIPins: []string{"pin"}, AuthToken: "synthetic-session", PublicOnly: true}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"static_public_key":"public"`) || !strings.Contains(string(raw), `"spki_pins":["pin"]`) || strings.Contains(string(raw), "synthetic-session") || strings.Contains(string(raw), "PublicOnly") {
+		t.Fatal("unexpected pairing trust material or credential exposure")
+	}
 }

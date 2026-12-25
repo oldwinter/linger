@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { Component, type ReactNode, useRef, useState } from "react";
+import { Component, type ReactNode, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -193,6 +193,9 @@ interface DecideVariables {
   decision: "accept" | "reject";
   decisionNote?: string;
   proposal: TeamHubWikiProposal;
+  reqScope: string;
+  reqSeq: number;
+  targetTenantId: string;
 }
 
 function WikiProposalsPanelContent({
@@ -218,6 +221,19 @@ function WikiProposalsPanelContent({
   );
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const inFlightRef = useRef<Set<string>>(new Set());
+  const activeScopeRef = useRef(tenantId);
+  const scopeSeqRef = useRef(0);
+
+  useEffect(() => {
+    const inFlight = inFlightRef.current;
+    activeScopeRef.current = tenantId;
+    scopeSeqRef.current += 1;
+    return () => {
+      activeScopeRef.current = "";
+      scopeSeqRef.current += 1;
+      inFlight.clear();
+    };
+  }, [tenantId]);
 
   const pendingQuery = useQuery(
     wikiProposalsQueryOptions(client, tenantId, "pending"),
@@ -234,7 +250,7 @@ function WikiProposalsPanelContent({
     Error,
     DecideVariables
   >({
-    mutationFn: ({ decision, decisionNote, proposal }) =>
+    mutationFn: ({ decision, decisionNote, proposal, targetTenantId }) =>
       teamHubData(
         client.api.POST(
           "/v0/tenants/{tenantId}/personal-wiki/proposals/{proposalId}/decision",
@@ -242,11 +258,28 @@ function WikiProposalsPanelContent({
             body: decisionNote
               ? { decision, decision_note: decisionNote }
               : { decision },
-            params: { path: { proposalId: proposal.id, tenantId } },
+            params: {
+              path: { proposalId: proposal.id, tenantId: targetTenantId },
+            },
           },
         ),
       ),
-    onError: (error) => {
+    onError: (error, { reqScope, reqSeq, targetTenantId }) => {
+      if (
+        error instanceof TeamHubError &&
+        error.status === 409 &&
+        error.code !== "ANNOTATION_LIMIT_REACHED"
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: ["teamhub", targetTenantId, "personal-wiki", "proposals"],
+        });
+      }
+      if (
+        activeScopeRef.current !== reqScope ||
+        scopeSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
       setNotice(null);
       if (error instanceof TeamHubError && error.status === 409) {
         if (error.code === "ANNOTATION_LIMIT_REACHED") {
@@ -254,14 +287,17 @@ function WikiProposalsPanelContent({
           return;
         }
         setErrorMessage(t(m.proposalsConflictError));
-        void queryClient.invalidateQueries({
-          queryKey: ["teamhub", tenantId, "personal-wiki", "proposals"],
-        });
         return;
       }
       setErrorMessage(t(m.proposalsDecisionFailed));
     },
-    onMutate: ({ decision, proposal }) => {
+    onMutate: ({ decision, proposal, reqScope, reqSeq }) => {
+      if (
+        activeScopeRef.current !== reqScope ||
+        scopeSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
       setErrorMessage(null);
       setNotice(null);
       setPendingDecisions((current) => ({
@@ -269,7 +305,13 @@ function WikiProposalsPanelContent({
         [proposal.id]: decision,
       }));
     },
-    onSettled: (_data, _error, { proposal }) => {
+    onSettled: (_data, _error, { proposal, reqScope, reqSeq }) => {
+      if (
+        activeScopeRef.current !== reqScope ||
+        scopeSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
       inFlightRef.current.delete(proposal.id);
       setPendingDecisions((current) => {
         if (!(proposal.id in current)) return current;
@@ -278,7 +320,27 @@ function WikiProposalsPanelContent({
         return next;
       });
     },
-    onSuccess: async (result, { decision, proposal }) => {
+    onSuccess: async (
+      result,
+      { decision, proposal, reqScope, reqSeq, targetTenantId },
+    ) => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", targetTenantId, "personal-wiki", "proposals"],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", targetTenantId, "personal-wiki", "annotations"],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", targetTenantId, "personal-wiki"],
+        }),
+      ]);
+      if (
+        activeScopeRef.current !== reqScope ||
+        scopeSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
       setErrorMessage(null);
       setNoteDrafts((current) => {
         if (!(proposal.id in current)) return current;
@@ -305,17 +367,6 @@ function WikiProposalsPanelContent({
       } else {
         setNotice(t(m.proposalsRejectedNotice, { title }));
       }
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: ["teamhub", tenantId, "personal-wiki", "proposals"],
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ["teamhub", tenantId, "personal-wiki", "annotations"],
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ["teamhub", tenantId, "personal-wiki"],
-        }),
-      ]);
     },
   });
 
@@ -330,6 +381,9 @@ function WikiProposalsPanelContent({
       decision,
       decisionNote: trimmedNote || undefined,
       proposal,
+      reqScope: tenantId,
+      reqSeq: scopeSeqRef.current,
+      targetTenantId: tenantId,
     });
   }
 
@@ -579,7 +633,6 @@ function WikiProposalsPanelContent({
                       <div className="pt-0.5">
                         <button
                           className="text-[11px] text-app-muted underline-offset-2 hover:text-app-ink hover:underline"
-                          data-voice-close={noteOpen ? "" : undefined}
                           disabled={busy}
                           onClick={() =>
                             setExpandedNotes((current) => ({
@@ -684,8 +737,8 @@ export function WikiProposalsPanel(props: {
   tenantId: string;
 }) {
   return (
-    <WikiProposalsErrorBoundary>
-      <WikiProposalsPanelContent {...props} />
+    <WikiProposalsErrorBoundary key={props.tenantId}>
+      <WikiProposalsPanelContent key={props.tenantId} {...props} />
     </WikiProposalsErrorBoundary>
   );
 }

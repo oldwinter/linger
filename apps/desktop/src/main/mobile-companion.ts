@@ -95,6 +95,7 @@ export interface MobileCompanionOptions {
     options: CompanionGatewayOptions,
   ) => CompanionGateway;
   readonly mdnsFactory?: (log?: Logger) => MdnsResponder;
+  readonly onBeforeShow?: () => void;
   readonly discoverAddresses?: () => DiscoveredAddresses;
   readonly stopTimeoutMs?: number;
 }
@@ -345,6 +346,7 @@ export class MobileCompanionModule implements Module {
       this.#pendingShow = true;
       return;
     }
+    this.#options.onBeforeShow?.();
     if (this.#window && !this.#window.isDestroyed()) {
       this.#window.show();
       this.#window.focus();
@@ -391,6 +393,7 @@ export class MobileCompanionModule implements Module {
     contents.setWindowOpenHandler(() => ({ action: "deny" }));
     contents.on("will-attach-webview", (event) => event.preventDefault());
     window.once("ready-to-show", () => {
+      this.#options.onBeforeShow?.();
       window.show();
       window.focus();
     });

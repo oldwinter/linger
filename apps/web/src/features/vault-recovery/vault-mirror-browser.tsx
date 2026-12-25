@@ -8,7 +8,7 @@ import {
   Search01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -99,7 +99,16 @@ function hasPendingDiskChange(status: VaultMirrorFileSyncStatus): boolean {
   );
 }
 
-export function VaultMirrorBrowser({
+export function VaultMirrorBrowser(props: VaultMirrorBrowserProps) {
+  return (
+    <VaultMirrorBrowserContent
+      key={`${props.tenantId}\0${props.localMirrorPath ?? ""}`}
+      {...props}
+    />
+  );
+}
+
+function VaultMirrorBrowserContent({
   applyPending,
   blockedSecrets,
   canRevealOnDesktop,
@@ -107,6 +116,7 @@ export function VaultMirrorBrowser({
   discardPending,
   entries,
   isExpert,
+  localMirrorPath,
   onApply,
   onDiscard,
   onRevealFile,
@@ -120,35 +130,51 @@ export function VaultMirrorBrowser({
   const t = useT();
   const [search, setSearch] = useState("");
   const [showAdvancedInSimple, setShowAdvancedInSimple] = useState(false);
-  const [autoSyncDraft, setAutoSyncDraft] = useState(policy.auto_sync);
-  const [debounceDraft, setDebounceDraft] = useState(
-    String(policy.debounce_ms),
-  );
-  const [retentionDraft, setRetentionDraft] = useState(
-    String(policy.retention_days),
-  );
-  const [maxSnapshotsDraft, setMaxSnapshotsDraft] = useState(
-    String(policy.max_snapshots),
-  );
-  const [maxMiBDraft, setMaxMiBDraft] = useState(
-    String(Math.round(policy.max_total_bytes / (1024 * 1024))),
-  );
 
-  // Sync policy form state when refreshed from server or switched across tenants.
+  const policySignature = `${policy.auto_sync}|${policy.debounce_ms}|${policy.retention_days}|${policy.max_snapshots}|${policy.max_total_bytes}`;
+  const buildPolicyDraft = () => ({
+    autoSync: policy.auto_sync,
+    debounce: String(policy.debounce_ms),
+    maxMiB: String(Math.round(policy.max_total_bytes / (1024 * 1024))),
+    maxSnapshots: String(policy.max_snapshots),
+    retention: String(policy.retention_days),
+    signature: policySignature,
+  });
+  const [policyDraftState, setPolicyDraftState] = useState(buildPolicyDraft);
+  const activePolicyDraft =
+    policyDraftState.signature === policySignature
+      ? policyDraftState
+      : buildPolicyDraft();
+  const autoSyncDraft = activePolicyDraft.autoSync;
+  const debounceDraft = activePolicyDraft.debounce;
+  const retentionDraft = activePolicyDraft.retention;
+  const maxSnapshotsDraft = activePolicyDraft.maxSnapshots;
+  const maxMiBDraft = activePolicyDraft.maxMiB;
+
+  const updatePolicyDraft = (
+    patch: Partial<Omit<typeof activePolicyDraft, "signature">>,
+  ) => {
+    setPolicyDraftState({
+      ...activePolicyDraft,
+      ...patch,
+      signature: policySignature,
+    });
+  };
+
+  const vaultScopeKey = `${tenantId}\0${localMirrorPath ?? ""}`;
+  const activeScopeRef = useRef(vaultScopeKey);
+  const seqRef = useRef(0);
+  const actionPendingRef = useRef(false);
   useEffect(() => {
-    setAutoSyncDraft(policy.auto_sync);
-    setDebounceDraft(String(policy.debounce_ms));
-    setRetentionDraft(String(policy.retention_days));
-    setMaxSnapshotsDraft(String(policy.max_snapshots));
-    setMaxMiBDraft(String(Math.round(policy.max_total_bytes / (1024 * 1024))));
-  }, [
-    tenantId,
-    policy.auto_sync,
-    policy.debounce_ms,
-    policy.retention_days,
-    policy.max_snapshots,
-    policy.max_total_bytes,
-  ]);
+    activeScopeRef.current = vaultScopeKey;
+    seqRef.current += 1;
+    actionPendingRef.current = false;
+    return () => {
+      activeScopeRef.current = "";
+      seqRef.current += 1;
+      actionPendingRef.current = false;
+    };
+  }, [vaultScopeKey]);
 
   const safeEntries = useMemo<readonly VaultMirrorTreeEntry[]>(
     () => (Array.isArray(entries) ? entries : []),
@@ -206,7 +232,13 @@ export function VaultMirrorBrowser({
           ?.relative_path ?? visibleEntries[0]?.relative_path);
 
   const fileQuery = useVaultMirrorFile(client, tenantId, effectivePath);
-  const detail = fileQuery.data;
+  const detail =
+    fileQuery.data &&
+    (!effectivePath ||
+      !fileQuery.data.entry?.relative_path ||
+      fileQuery.data.entry.relative_path === effectivePath)
+      ? fileQuery.data
+      : undefined;
   const detailRedactions = Array.isArray(detail?.redactions)
     ? detail.redactions
     : [];
@@ -214,23 +246,41 @@ export function VaultMirrorBrowser({
     ? detail.diff_hunks
     : [];
 
+  async function runScopedVaultAction(action: () => Promise<void>) {
+    if (actionPendingRef.current) return;
+    const reqScope = vaultScopeKey;
+    const reqSeq = ++seqRef.current;
+    actionPendingRef.current = true;
+    try {
+      await action();
+    } finally {
+      if (activeScopeRef.current === reqScope && seqRef.current === reqSeq) {
+        actionPendingRef.current = false;
+      }
+    }
+  }
+
   async function handlePolicySubmit(event: React.FormEvent) {
     event.preventDefault();
     const debounceMs = Number.parseInt(debounceDraft, 10);
     const retentionDays = Number.parseInt(retentionDraft, 10);
     const maxSnapshots = Number.parseInt(maxSnapshotsDraft, 10);
     const maxMiB = Number.parseInt(maxMiBDraft, 10);
-    await onSavePolicy({
-      auto_sync: autoSyncDraft,
-      ...(Number.isFinite(debounceMs) ? { debounce_ms: debounceMs } : {}),
-      ...(Number.isFinite(retentionDays)
-        ? { retention_days: retentionDays }
-        : {}),
-      ...(Number.isFinite(maxSnapshots) ? { max_snapshots: maxSnapshots } : {}),
-      ...(Number.isFinite(maxMiB)
-        ? { max_total_bytes: maxMiB * 1024 * 1024 }
-        : {}),
-    });
+    await runScopedVaultAction(() =>
+      onSavePolicy({
+        auto_sync: autoSyncDraft,
+        ...(Number.isFinite(debounceMs) ? { debounce_ms: debounceMs } : {}),
+        ...(Number.isFinite(retentionDays)
+          ? { retention_days: retentionDays }
+          : {}),
+        ...(Number.isFinite(maxSnapshots)
+          ? { max_snapshots: maxSnapshots }
+          : {}),
+        ...(Number.isFinite(maxMiB)
+          ? { max_total_bytes: maxMiB * 1024 * 1024 }
+          : {}),
+      }),
+    );
   }
 
   return (
@@ -334,7 +384,6 @@ export function VaultMirrorBrowser({
                     <div className="border-t border-app-border pt-2">
                       <button
                         className="w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
-                        data-voice-close={showAdvancedInSimple ? "" : undefined}
                         onClick={() => setShowAdvancedInSimple((prev) => !prev)}
                         type="button"
                       >
@@ -545,11 +594,14 @@ export function VaultMirrorBrowser({
                         !detail.entry.apply_back_blocked &&
                         detail.entry.sync_status !== "orphaned_local_edit" ? (
                           <Button
+                            data-voice-risk="never"
                             loading={applyPending}
                             onClick={() =>
-                              void onApply(
-                                detail.entry.relative_path,
-                                detail.entry.sync_status === "conflict",
+                              void runScopedVaultAction(() =>
+                                onApply(
+                                  detail.entry.relative_path,
+                                  detail.entry.sync_status === "conflict",
+                                ),
                               )
                             }
                             size="compact"
@@ -565,7 +617,9 @@ export function VaultMirrorBrowser({
                           data-voice-risk="never"
                           loading={discardPending}
                           onClick={() =>
-                            void onDiscard(detail.entry.relative_path)
+                            void runScopedVaultAction(() =>
+                              onDiscard(detail.entry.relative_path),
+                            )
                           }
                           size="compact"
                           tone="secondary"
@@ -620,7 +674,9 @@ export function VaultMirrorBrowser({
             <label className="flex items-center gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-app-ink">
               <input
                 checked={autoSyncDraft}
-                onChange={(e) => setAutoSyncDraft(e.target.checked)}
+                onChange={(e) =>
+                  updatePolicyDraft({ autoSync: e.target.checked })
+                }
                 type="checkbox"
               />
               <span>{t(m.expertAutoSync)}</span>
@@ -632,7 +688,9 @@ export function VaultMirrorBrowser({
                 className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
                 max={15000}
                 min={250}
-                onChange={(e) => setDebounceDraft(e.target.value)}
+                onChange={(e) =>
+                  updatePolicyDraft({ debounce: e.target.value })
+                }
                 type="number"
                 value={debounceDraft}
               />
@@ -644,7 +702,9 @@ export function VaultMirrorBrowser({
                 className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
                 max={365}
                 min={7}
-                onChange={(e) => setRetentionDraft(e.target.value)}
+                onChange={(e) =>
+                  updatePolicyDraft({ retention: e.target.value })
+                }
                 type="number"
                 value={retentionDraft}
               />
@@ -656,7 +716,9 @@ export function VaultMirrorBrowser({
                 className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
                 max={2000}
                 min={20}
-                onChange={(e) => setMaxSnapshotsDraft(e.target.value)}
+                onChange={(e) =>
+                  updatePolicyDraft({ maxSnapshots: e.target.value })
+                }
                 type="number"
                 value={maxSnapshotsDraft}
               />
@@ -668,13 +730,14 @@ export function VaultMirrorBrowser({
                 className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
                 max={1024}
                 min={10}
-                onChange={(e) => setMaxMiBDraft(e.target.value)}
+                onChange={(e) => updatePolicyDraft({ maxMiB: e.target.value })}
                 type="number"
                 value={maxMiBDraft}
               />
             </label>
             <Button
               className="self-end justify-self-end"
+              data-voice-risk="never"
               loading={policySaving}
               size="compact"
               tone="secondary"
