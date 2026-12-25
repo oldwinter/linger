@@ -39,19 +39,22 @@ const validRestart = (policy) =>
  * before signalling it. Windows links descendants only through their
  * parent, so there the exited service's are already out of reach.
  */
-async function endLeftovers(lease) {
+async function endLeftovers(lease, shouldStop) {
   if (process.platform === "win32") return;
   const deadline = Date.now() + 7_000;
   for (let signal = "SIGTERM"; ; ) {
+    if (shouldStop?.()) return;
     const owned = await nativeLeaseProcesses(lease).catch(() => []);
     if (!owned.length || Date.now() >= deadline) return;
-    for (const { pid, birth } of owned)
+    for (const { pid, birth } of owned) {
+      if (shouldStop?.()) return;
       if ((await nativeProcessIdentity(pid, lease, false)) === birth)
         try {
           process.kill(pid, signal);
         } catch {
           // Already gone.
         }
+    }
     await new Promise((resolve) => setTimeout(resolve, 200));
     if (Date.now() >= deadline - 2_000) signal = "SIGKILL";
   }
@@ -223,7 +226,7 @@ try {
   });
   const restricted = job.withoutAdministrators && process.platform === "win32";
   const WINDOWS_TASKKILL_WAIT_MS = 2_000;
-  const WINDOWS_STDIO_DRAIN_AFTER_EXIT_MS = 1_000;
+  const STDIO_DRAIN_AFTER_EXIT_MS = 1_000;
   const WINDOWS_STOP_RETRY_MS = 1_000;
   let stopObserved = false;
   const launch = () => {
@@ -266,19 +269,13 @@ try {
       drainTimer = undefined;
       resolveExited(result);
     };
-    // On Windows a surviving grandchild holding inherited stdout/stderr pipes
-    // prevents Node's `close` event from firing even after `child` has exited.
-    // Once a stop has been requested, bound post-exit stdio drain so the
-    // supervisor flushes, records the exit, and releases its lease instead of
-    // hanging indefinitely.
+    // A surviving grandchild holding inherited stdout/stderr pipes prevents
+    // Node's `close` event from firing even after `child` has exited. Bound
+    // post-exit stdio drain on every platform so the supervisor flushes,
+    // records the exit, cleans up leased descendants, and restarts or exits
+    // instead of hanging indefinitely.
     const scheduleDrainAfterExit = () => {
-      if (
-        process.platform !== "win32" ||
-        exitedSettled ||
-        exitResult === null ||
-        drainTimer !== undefined ||
-        !(stopObserved || stopRequested())
-      )
+      if (exitedSettled || exitResult === null || drainTimer !== undefined)
         return;
       drainTimer = setTimeout(() => {
         if (exitedSettled) return;
@@ -286,7 +283,7 @@ try {
         child.stdout?.destroy();
         child.stderr?.destroy();
         finishExited(exitResult);
-      }, WINDOWS_STDIO_DRAIN_AFTER_EXIT_MS);
+      }, STDIO_DRAIN_AFTER_EXIT_MS);
     };
     const run = {
       child,
@@ -482,9 +479,20 @@ try {
     const wait =
       policy.delaysMs[Math.min(exits.length, policy.delaysMs.length) - 1];
     note(`${exit} restarting_in_ms=${wait}`);
-    // Poll briefly for `.stop` during the restart delay so an intended stop
-    // cancels and exits cleanly without waiting for the full backoff window.
     const waitUntil = Date.now() + wait;
+    // End what the exited service left running immediately so stale
+    // descendants cannot keep holding ports or serving broken state during
+    // restart backoff.
+    await endLeftovers(lease, () => termRequested || stopRequested());
+    diskFullAt = undefined;
+    if (termRequested || stopRequested()) {
+      stopReason = "stop_requested";
+      note("restart cancelled reason=stop_requested");
+      break;
+    }
+    // Poll briefly for `.stop` during the remaining restart delay so an
+    // intended stop cancels and exits cleanly without waiting for the full
+    // backoff window.
     while (!termRequested && !stopRequested()) {
       const remaining = waitUntil - Date.now();
       if (remaining <= 0) break;
@@ -508,9 +516,8 @@ try {
       note("restart cancelled reason=stop_requested");
       break;
     }
-    // What the exited service started would hold its port and files.
-    await endLeftovers(lease);
-    diskFullAt = undefined;
+    // Re-check leased leftovers once more right before relaunch.
+    await endLeftovers(lease, () => termRequested || stopRequested());
     if (termRequested || stopRequested()) {
       stopReason = "stop_requested";
       note("restart cancelled reason=stop_requested");
@@ -524,6 +531,11 @@ try {
     } catch (error) {
       note(`restart failed error=${error?.code ?? "unknown"}`);
     }
+  }
+  if (stopReason === "startup" || stopReason === "crash_loop") {
+    // A supervised service that failed startup or exhausted its restart limit
+    // must not leave orphaned leased descendants alive behind a dead wrapper.
+    await endLeftovers(lease, () => termRequested || stopRequested());
   }
   if (termRequested) {
     await terminateTreeAndExit();

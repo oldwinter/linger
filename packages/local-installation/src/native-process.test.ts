@@ -1777,3 +1777,81 @@ posix(
     expect(logText).toContain("reason=stop_requested");
   },
 );
+
+posix(
+  "recovers and cleans up leased grandchild holding inherited stdio pipes open after unexpected child exit",
+  async (context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    const parentPidFile = path.join(root, "parent.pid");
+    const grandchildPidFile = path.join(root, "grandchild.pid");
+    const startsFile = path.join(root, "starts.log");
+    const logFile = path.join(root, "native/logs/web.log");
+
+    const childScript = `
+      const fs = require("node:fs");
+      const { spawn } = require("node:child_process");
+      fs.appendFileSync(${JSON.stringify(startsFile)}, process.pid + "\\n");
+      fs.writeFileSync(${JSON.stringify(parentPidFile)}, String(process.pid));
+      const starts = fs.readFileSync(${JSON.stringify(startsFile)}, "utf8").trim().split("\\n").length;
+      if (starts === 1) {
+        const grandchild = spawn(
+          process.execPath,
+          [
+            "-e",
+            "require('node:fs').writeFileSync(" + ${JSON.stringify(JSON.stringify(grandchildPidFile))} + ", String(process.pid)); setInterval(() => {}, 1000);",
+          ],
+          { stdio: "inherit", env: process.env }
+        );
+        grandchild.unref();
+      }
+      setInterval(() => {}, 1000);
+    `;
+
+    await startNativeProcess({
+      root,
+      name: "web",
+      executable: process.execPath,
+      args: ["-e", childScript],
+      cwd: root,
+      env: process.env,
+      restartOnExit: fastRestart,
+    });
+
+    const readPid = async (file: string): Promise<number> => {
+      try {
+        return Number((await readFile(file, "utf8")).trim());
+      } catch {
+        return 0;
+      }
+    };
+    await expect.poll(() => readPid(parentPidFile)).toBeGreaterThan(0);
+    await expect.poll(() => readPid(grandchildPidFile)).toBeGreaterThan(0);
+    const firstParentPid = await readPid(parentPidFile);
+    const leakedGrandchildPid = await readPid(grandchildPidFile);
+
+    // Wait past fastRestart.armAfterMs (300ms), then abruptly SIGKILL only the direct child.
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    process.kill(firstParentPid, "SIGKILL");
+
+    await expect
+      .poll(() => exited(leakedGrandchildPid), { timeout: 10_000 })
+      .toBe(true);
+    await expect
+      .poll(
+        async () => {
+          const text = await readFile(startsFile, "utf8").catch(() => "");
+          return text.trim().split("\n").filter(Boolean).length;
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(2);
+
+    const logText = await readFile(logFile, "utf8");
+    expect(logText).toContain("stdio drain timeout after exit pid=");
+    expect(logText).toMatch(
+      /\[linger-supervisor\] web restarted pid=\d+ attempt=1/,
+    );
+    await stopNativeProcess(root, "web", 300);
+  },
+);

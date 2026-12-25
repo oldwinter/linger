@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import http from "node:http";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,16 +15,18 @@ import {
   inspectNativeProcess,
   SERVICE_RESTART_POLICY,
   startNativeProcess,
+  type NativeRestartPolicy,
 } from "./native-process.js";
 import {
   childProcessProxyEnv,
   mergeCaseInsensitiveEnv,
 } from "./service-proxy.js";
 import {
-  buildRustXNGTunProxyWrapperSource,
+  RUSTXNG_PROXY_REALM,
   hasConfiguredHttpProxy,
   resolveAirgapStatePath,
-  rustXNGTunProxyWrapperDigest,
+  resolveRustXNGTunProxyWorkerPath,
+  rustXNGTunProxyWorkerDigest,
 } from "./rustxng-tun-proxy-lingerx.js";
 
 // The RustXNG server Native web search runs beside the services, as
@@ -32,6 +37,8 @@ export interface RustXNGSettings {
 }
 
 const settingsFile = (root: string) => path.join(root, "rustxng.env");
+export const rustXNGProxyStateFile = (root: string) =>
+  path.join(root, "native", "rustxng-tun-proxy.state.json");
 
 function parseSettings(text: string): RustXNGSettings | undefined {
   const values = parseEnv(text);
@@ -88,16 +95,118 @@ export function rustXNGEnvironment(settings: RustXNGSettings) {
   };
 }
 
+interface RustXNGProxyState {
+  readonly version: 1;
+  readonly wrapperPid: number;
+  readonly childPid: number;
+  readonly proxyPort: number;
+}
+
+function parseRustXNGProxyState(text: string): RustXNGProxyState | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return undefined;
+  }
+  const candidate = parsed as Record<string, unknown>;
+  const version = candidate.version;
+  const wrapperPid = candidate.wrapperPid;
+  const childPid = candidate.childPid;
+  const proxyPort = candidate.proxyPort;
+  if (
+    version !== 1 ||
+    typeof wrapperPid !== "number" ||
+    !Number.isSafeInteger(wrapperPid) ||
+    wrapperPid < 1 ||
+    typeof childPid !== "number" ||
+    !Number.isSafeInteger(childPid) ||
+    childPid < 1 ||
+    typeof proxyPort !== "number" ||
+    !Number.isSafeInteger(proxyPort) ||
+    proxyPort < 1 ||
+    proxyPort > 65535
+  ) {
+    return undefined;
+  }
+  return { version: 1, wrapperPid, childPid, proxyPort };
+}
+
+function probeLoopbackTunProxy(
+  proxyPort: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(ok);
+    };
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: proxyPort,
+        method: "GET",
+        path: "/",
+        agent: false,
+      },
+      (res) => {
+        const authHeader = res.headers["proxy-authenticate"];
+        const headerText = Array.isArray(authHeader)
+          ? authHeader.join(", ")
+          : (authHeader ?? "");
+        const ok =
+          res.statusCode === 407 &&
+          headerText.includes(`Basic realm="${RUSTXNG_PROXY_REALM}"`);
+        res.resume();
+        finish(ok);
+      },
+    );
+    const onAbort = () => {
+      req.destroy();
+      finish(false);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.setTimeout(1_500, () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on("error", () => finish(false));
+    req.end();
+  });
+}
+
 async function probeRustXNG(
   root: string,
   settings: RustXNGSettings,
   signal?: AbortSignal,
+  options?: { readonly requireTunProxy?: boolean },
 ): Promise<{ ready: boolean; running: boolean }> {
   const [state] = await inspectNativeListeners(root, [
     { name: "rustxng", port: settings.httpPort },
   ]);
   if (!state?.running) return { ready: false, running: false };
   if (state.foreign !== undefined) return { ready: false, running: true };
+
+  const stateText = await readPrivate(rustXNGProxyStateFile(root));
+  if (stateText !== undefined) {
+    const proxyState = parseRustXNGProxyState(stateText);
+    if (
+      !proxyState ||
+      !(await probeLoopbackTunProxy(proxyState.proxyPort, signal))
+    ) {
+      return { ready: false, running: true };
+    }
+  } else if (options?.requireTunProxy) {
+    return { ready: false, running: true };
+  }
+
   try {
     const response = await fetch(
       `http://127.0.0.1:${settings.httpPort}/config`,
@@ -152,6 +261,7 @@ export interface NativeRustXNGLaunchPlan {
   readonly env: Record<string, string>;
   readonly settings: string;
   readonly wrapperPath?: string;
+  readonly wrapperStatePath?: string;
 }
 
 /**
@@ -167,6 +277,7 @@ export function planNativeRustXNGLaunch(options: {
   readonly settings: RustXNGSettings;
   readonly proxyEnvSource?: Readonly<NodeJS.ProcessEnv>;
   readonly nodeExecutable?: string;
+  readonly wrapperPath?: string;
 }): NativeRustXNGLaunchPlan {
   const { settings } = options;
   const proxyEnv = rustXNGProxyEnv(options.proxyEnvSource);
@@ -210,7 +321,8 @@ export function planNativeRustXNGLaunch(options: {
     };
   }
 
-  const wrapperPath = path.join(cwd, "rustxng-tun-proxy.mjs");
+  const wrapperPath = options.wrapperPath ?? resolveRustXNGTunProxyWorkerPath();
+  const wrapperStatePath = rustXNGProxyStateFile(options.root);
   const airgapStatePath = resolveAirgapStatePath(
     options.root,
     options.proxyEnvSource,
@@ -222,6 +334,8 @@ export function planNativeRustXNGLaunch(options: {
       wrapperPath,
       "--airgap-state",
       airgapStatePath,
+      "--state-file",
+      wrapperStatePath,
       "--exec",
       options.executable,
       "--",
@@ -234,11 +348,13 @@ export function planNativeRustXNGLaunch(options: {
       settingsPath: options.settingsPath,
       proxy: proxyEnv,
       tunProxy: {
-        digest: rustXNGTunProxyWrapperDigest(),
+        digest: rustXNGTunProxyWorkerDigest(wrapperPath),
         airgapStatePath,
+        stateFile: wrapperStatePath,
       },
     }),
     wrapperPath,
+    wrapperStatePath,
   };
 }
 
@@ -252,12 +368,28 @@ export async function startNativeRustXNG(options: {
   signal: AbortSignal;
   timeoutMs?: number;
   onStarted?: () => void;
+  wrapperPath?: string;
+  restartOnExit?: NativeRestartPolicy;
 }) {
   const { settings } = options;
   const plan = planNativeRustXNGLaunch(options);
+  const statePath = rustXNGProxyStateFile(options.root);
   if (plan.wrapperPath) {
+    if (!existsSync(plan.wrapperPath)) {
+      throw new Error(
+        "RustXNG TUN proxy wrapper is missing from this installation.",
+      );
+    }
     await privateDirectory(plan.cwd);
-    await atomicPrivate(plan.wrapperPath, buildRustXNGTunProxyWrapperSource());
+    // Clean up any legacy generated wrapper script from earlier builds.
+    await rm(path.join(plan.cwd, "rustxng-tun-proxy.mjs"), {
+      force: true,
+    }).catch(() => {});
+    if (!(await inspectNativeProcess(options.root, "rustxng")).running) {
+      await rm(statePath, { force: true }).catch(() => {});
+    }
+  } else {
+    await rm(statePath, { force: true }).catch(() => {});
   }
   await startNativeProcess({
     root: options.root,
@@ -268,13 +400,16 @@ export async function startNativeRustXNG(options: {
     env: plan.env,
     settings: plan.settings,
     signal: options.signal,
-    restartOnExit: SERVICE_RESTART_POLICY,
+    restartOnExit: options.restartOnExit ?? SERVICE_RESTART_POLICY,
     restartOnConfigurationChange: true,
     ...(options.onStarted ? { onStarted: options.onStarted } : {}),
   });
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+  const requireTunProxy = Boolean(plan.wrapperPath);
   for (;;) {
-    const probe = await probeRustXNG(options.root, settings, options.signal);
+    const probe = await probeRustXNG(options.root, settings, options.signal, {
+      requireTunProxy,
+    });
     if (probe.ready) return;
     if (!probe.running)
       throw new Error(

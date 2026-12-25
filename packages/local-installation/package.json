@@ -11,7 +11,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then(({cpSync})=>{for(const f of ['rustxng-tun-proxy-core-lingerx.mjs','rustxng-tun-proxy-core-lingerx.d.mts','rustxng-tun-proxy-worker-lingerx.mjs'])cpSync('src/'+f,'dist/'+f);})\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --maxWorkers=2",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
