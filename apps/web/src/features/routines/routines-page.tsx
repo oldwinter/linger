@@ -50,6 +50,7 @@ import {
   type RoutineDialogPrefill,
 } from "@/features/rooms/task-sidebar/routine-dialog";
 import { deleteRoomRoutine } from "@/features/rooms/task-sidebar/routine-mutations";
+import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -83,6 +84,7 @@ import {
   safeTargetName,
 } from "./automation-targets";
 import { automationTargetMessages } from "./automation-targets.messages";
+import { automationsA11yLabelsMessages as a11y } from "./automations-a11y-labels.messages";
 import { BrowserSelectionWatchPanel } from "./browser-selection-watch-panel";
 import { RoutineListRow } from "./routine-list-row";
 import { RoutineRunsDrawer } from "./routine-runs-drawer";
@@ -140,6 +142,16 @@ function isTypingTarget(target: EventTarget | null): boolean {
     tag === "SELECT" ||
     target.isContentEditable
   );
+}
+
+function localizedAvatarRoom(
+  room: TeamHubRoomListItem | undefined,
+  label: string,
+): TeamHubRoomListItem | undefined {
+  if (!room) return undefined;
+  return room.kind === "direct" && room.direct_peer
+    ? { ...room, direct_peer: { ...room.direct_peer, display_name: label } }
+    : room;
 }
 
 function acquireRowLock(
@@ -341,12 +353,12 @@ export function RoutinesPage() {
             agentsByActorId,
           );
           const roomName = safeTargetName(
-            roomLabelFor(room, ""),
+            roomLabelFor(room, "", t),
             routine.room_id,
             room?.direct_peer?.id,
           );
           const agentName = safeTargetName(
-            wakeTargetName,
+            wakeTargetName ? agentDisplayName(wakeTargetName, t) : undefined,
             routine.mention_actor_id,
           );
           return {
@@ -397,10 +409,10 @@ export function RoutinesPage() {
       .map(([roomId, count]) => ({
         count,
         id: roomId,
-        label: roomLabelFor(roomsById.get(roomId), roomId),
+        label: roomLabelFor(roomsById.get(roomId), roomId, t),
       }))
       .sort((a, b) => a.label.localeCompare(b.label));
-  }, [roomsById, routines]);
+  }, [roomsById, routines, t]);
 
   const effectiveRoomFilter =
     roomFilter === "all" ||
@@ -433,8 +445,12 @@ export function RoutinesPage() {
   );
 
   const groupedRoutines = useMemo(
-    () => groupRoutinesByRoom(filteredRoutines, roomsById, nowMs),
-    [filteredRoutines, nowMs, roomsById],
+    () =>
+      groupRoutinesByRoom(filteredRoutines, roomsById, nowMs).map((group) => ({
+        ...group,
+        roomName: roomLabelFor(group.room, group.roomId, t),
+      })),
+    [filteredRoutines, nowMs, roomsById, t],
   );
 
   const upcomingRoutines = useMemo(
@@ -693,11 +709,18 @@ export function RoutinesPage() {
   );
 
   const renderRow = (routine: TeamHubRoutine, showRoomBadge: boolean) => {
-    const context = resolveRoutineRoomContext(
+    const rawContext = resolveRoutineRoomContext(
       routine,
       roomsById,
       agentsByActorId,
     );
+    const context = {
+      ...rawContext,
+      roomName: roomLabelFor(rawContext.room, rawContext.roomId, t),
+      wakeTargetName: rawContext.wakeTargetName
+        ? agentDisplayName(rawContext.wakeTargetName, t)
+        : undefined,
+    };
     return (
       <RoutineListRow
         actionTarget={targets.get(routine.id)}
@@ -845,7 +868,7 @@ export function RoutinesPage() {
             {/* Command-palette-style filter bar */}
             {!routinesQuery.isError ? (
               <section
-                aria-label={t(m.filterStatusLabel)}
+                aria-label={t(a11y.filterToolbarLabel)}
                 className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-card p-3 shadow-town-sm"
               >
                 <div className="flex min-w-0 flex-col gap-2.5 lg:flex-row lg:items-center">
@@ -1221,27 +1244,35 @@ export function RoutinesPage() {
             );
             setDialogState(null);
           }}
-          roomContext={
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <RoutineRoomAvatar room={dialogState.room} />
-                <span className="truncate text-xs font-medium text-foreground">
-                  {t(m.creatingInTarget, {
-                    name: roomLabelFor(dialogState.room, dialogState.room.id),
-                  })}
-                </span>
+          roomContext={(() => {
+            const label = roomLabelFor(
+              dialogState.room,
+              dialogState.room.id,
+              t,
+            );
+            const avatarRoom = localizedAvatarRoom(dialogState.room, label);
+            return (
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  {avatarRoom ? <RoutineRoomAvatar room={avatarRoom} /> : null}
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {t(m.creatingInTarget, {
+                      name: label,
+                    })}
+                  </span>
+                </div>
+                {creationRooms.length > 1 ? (
+                  <button
+                    className="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => setDialogState({ kind: "pick-target" })}
+                    type="button"
+                  >
+                    {t(m.changeTarget)}
+                  </button>
+                ) : null}
               </div>
-              {creationRooms.length > 1 ? (
-                <button
-                  className="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={() => setDialogState({ kind: "pick-target" })}
-                  type="button"
-                >
-                  {t(m.changeTarget)}
-                </button>
-              ) : null}
-            </div>
-          }
+            );
+          })()}
           roomId={dialogState.room.id}
           tenantId={tenantId}
         />
@@ -1263,10 +1294,15 @@ export function RoutinesPage() {
           }}
           roomContext={(() => {
             const targetRoom = roomsById.get(dialogState.routine.room_id);
-            const label = roomLabelFor(targetRoom, dialogState.routine.room_id);
+            const label = roomLabelFor(
+              targetRoom,
+              dialogState.routine.room_id,
+              t,
+            );
+            const avatarRoom = localizedAvatarRoom(targetRoom, label);
             return (
               <div className="flex items-center gap-2">
-                {targetRoom ? <RoutineRoomAvatar room={targetRoom} /> : null}
+                {avatarRoom ? <RoutineRoomAvatar room={avatarRoom} /> : null}
                 <span className="truncate text-xs font-medium text-foreground">
                   {t(m.creatingInTarget, { name: label })}
                 </span>
@@ -1307,6 +1343,8 @@ function RoutineRoomGroupSection({
 }) {
   const t = useT();
   const roomHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(group.roomId)}/chat`;
+  const safeGroupName = group.roomName.trim();
+  const avatarRoom = localizedAvatarRoom(group.room, group.roomName);
 
   return (
     <section
@@ -1316,7 +1354,7 @@ function RoutineRoomGroupSection({
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-1">
         <div className="flex min-w-0 max-w-full flex-1 items-center gap-2.5">
-          {group.room ? <RoutineRoomAvatar room={group.room} /> : null}
+          {avatarRoom ? <RoutineRoomAvatar room={avatarRoom} /> : null}
           <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5">
             <h2
               className="min-w-0 max-w-full truncate text-sm font-medium text-foreground"
@@ -1346,6 +1384,11 @@ function RoutineRoomGroupSection({
             </button>
           ) : null}
           <Link
+            aria-label={
+              safeGroupName
+                ? t(a11y.groupOpenRoomInTarget, { target: safeGroupName })
+                : undefined
+            }
             className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             to={roomHref}
           >

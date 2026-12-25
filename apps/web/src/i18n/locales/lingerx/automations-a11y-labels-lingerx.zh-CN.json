@@ -1,0 +1,9 @@
+{
+  "automationsA11yLabels": {
+    "filterToolbarLabel": "自动化筛选工具栏",
+    "groupOpenRoomInTarget": "进入 {target} 对话",
+    "hideSourceDetailsForTarget": "收起技术详情：{target}",
+    "reconnectSourceForTarget": "重连 / 排查：{target}",
+    "showSourceDetailsForTarget": "查看技术详情：{target}"
+  }
+}
