@@ -12,6 +12,8 @@ import type {
 } from "./soul-growth-client";
 import { soulGrowthMessages } from "./soul-growth.messages";
 
+const DEFAULT_TENANT_ID = "tenant-1";
+
 function setDesktopBridge(bridge: DesktopSoulGrowthBridge | undefined): void {
   const win = window as {
     lingerDesktop?: { soulGrowth?: DesktopSoulGrowthBridge };
@@ -27,6 +29,7 @@ function makeStatus(
   overrides: Partial<SoulGrowthStatusResponse> = {},
 ): SoulGrowthStatusResponse {
   return {
+    tenantId: DEFAULT_TENANT_ID,
     agentId: "anotherme",
     config: { enabled: true, everyDays: 3 },
     traits: [],
@@ -38,6 +41,7 @@ function makeStatus(
 
 function renderCard(
   props: {
+    readonly tenantId?: string;
     readonly agentId?: string;
     readonly context?: "anotherme" | "helper";
     readonly compact?: boolean;
@@ -52,6 +56,7 @@ function renderCard(
         agentId={props.agentId ?? "anotherme"}
         compact={props.compact}
         context={props.context ?? "anotherme"}
+        tenantId={props.tenantId ?? DEFAULT_TENANT_ID}
       />
     </QueryClientProvider>,
   );
@@ -71,9 +76,10 @@ describe("SoulGrowthCard", () => {
     expect(screen.getByTestId("soul-growth-browser-fallback")).toBeVisible();
   });
 
-  it("renders empty state, triggers Reflect now, and handles added, unchanged, and airgap feedback", async () => {
-    const initial = makeStatus({ agentId: "helper-1" });
+  it("renders empty state, forwards tenantId on bridge calls, triggers Reflect now, and handles added, unchanged, and airgap feedback", async () => {
+    const initial = makeStatus({ tenantId: "tenant-x", agentId: "helper-1" });
     const addedStatus = makeStatus({
+      tenantId: "tenant-x",
       agentId: "helper-1",
       traits: [
         {
@@ -91,6 +97,7 @@ describe("SoulGrowthCard", () => {
       },
     });
 
+    const getStatus = vi.fn(async () => initial);
     const runNow = vi
       .fn<DesktopSoulGrowthBridge["runNow"]>()
       .mockResolvedValueOnce({
@@ -111,7 +118,7 @@ describe("SoulGrowthCard", () => {
       });
 
     const bridge: DesktopSoulGrowthBridge = {
-      getStatus: vi.fn(async () => initial),
+      getStatus,
       updateConfig: vi.fn(async (patch) => ({
         enabled: patch.enabled ?? true,
         everyDays: patch.everyDays ?? 3,
@@ -130,15 +137,27 @@ describe("SoulGrowthCard", () => {
     };
     setDesktopBridge(bridge);
 
-    renderCard({ agentId: "helper-1", context: "helper" });
+    renderCard({
+      tenantId: "tenant-x",
+      agentId: "helper-1",
+      context: "helper",
+    });
     expect(await screen.findByTestId("soul-growth-empty")).toBeVisible();
     expect(screen.queryByTestId("soul-growth-boundary-note")).toBeNull();
+    expect(getStatus).toHaveBeenCalledWith({
+      tenantId: "tenant-x",
+      agentId: "helper-1",
+    });
 
     // 1. Reflect now -> added + new trait badge.
     fireEvent.click(screen.getByTestId("soul-growth-reflect-now"));
     expect(await screen.findByTestId("soul-growth-feedback")).toHaveTextContent(
       "Added 1 new habit.",
     );
+    expect(runNow).toHaveBeenCalledWith({
+      tenantId: "tenant-x",
+      agentId: "helper-1",
+    });
     expect(screen.getByTestId("soul-growth-new-badge")).toBeVisible();
     expect(
       screen.getByText("Leads with a one-sentence conclusion before details"),

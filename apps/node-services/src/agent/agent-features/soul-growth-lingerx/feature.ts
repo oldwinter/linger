@@ -15,6 +15,7 @@ import { defineFeature, type FeatureDeclaration } from "../contracts.js";
 import type { SoulGrowthService } from "./service.js";
 import {
   isValidSoulGrowthAgentId,
+  isValidSoulGrowthTenantId,
   type EvolvedTraitEntry,
 } from "./traits-md.js";
 
@@ -44,9 +45,9 @@ interface ContextInjectionState {
 }
 
 /**
- * Normalizes an Agent's soul-growth sidecar key: AnotherMe always shares the
- * canonical `"anotherme"` key so Web `My Rules` and Runtime agree seamlessly,
- * while ordinary Helpers keep their own `agentId`.
+ * Normalizes an Agent's per-tenant sidecar key: AnotherMe uses `"anotherme"`
+ * within its own `tenantId` scope so Web `My Rules` and Runtime agree without
+ * ever colliding across tenants, while ordinary Helpers keep their own `agentId`.
  */
 export function canonicalSoulGrowthAgentId(
   agentId: string,
@@ -131,22 +132,26 @@ export function createSoulGrowthFeature(
       },
       create: (bound) => {
         const contextKey = encodeExecutionContextRef(bound.ref);
+        const tenantId = bound.tenantId;
         const canonicalId = canonicalSoulGrowthAgentId(
           bound.ref.agentId,
           bound.identity.agentType,
         );
+        const hasValidScope =
+          isValidSoulGrowthTenantId(tenantId) &&
+          isValidSoulGrowthAgentId(canonicalId);
         const state: ContextInjectionState = { due: false };
         states.set(contextKey, state);
 
-        if (isValidSoulGrowthAgentId(canonicalId)) {
+        if (hasValidScope) {
           const placement = readPlacementInfo(bound.runtime);
           deps.service.registerAgent({
+            tenantId,
             agentId: canonicalId,
             rawAgentId: bound.ref.agentId,
             agentName: bound.agent.name || bound.agentName,
             agentInstructions: bound.agent.instructions,
             agentType: bound.identity.agentType,
-            tenantId: bound.tenantId,
             ownerActorId:
               bound.identity.representedHuman?.actorId ??
               bound.identity.sponsor?.actorId,
@@ -159,6 +164,7 @@ export function createSoulGrowthFeature(
           const tracked = task
             .catch((error: unknown) => {
               deps.logger?.log("warn", event, {
+                tenant_id: tenantId,
                 agent_id: canonicalId,
                 error,
               });
@@ -186,9 +192,9 @@ export function createSoulGrowthFeature(
               state.due = true;
               state.carrier = undefined;
             }
-            if (isValidSoulGrowthAgentId(canonicalId)) {
+            if (hasValidScope) {
               trackOp(
-                deps.service.refreshCache(canonicalId),
+                deps.service.refreshCache(tenantId, canonicalId),
                 "soul_growth.cache_refresh_failed",
               );
             }
@@ -205,7 +211,7 @@ export function createSoulGrowthFeature(
               context.ref.kind !== "meta" ||
               context.roomKind !== "direct" ||
               context.sideChatOfRoomId !== undefined ||
-              !isValidSoulGrowthAgentId(canonicalId) ||
+              !hasValidScope ||
               !fact.messages?.length
             ) {
               return;
@@ -216,7 +222,7 @@ export function createSoulGrowthFeature(
               const text = extractPlainUserText(incoming.segments);
               if (!text) continue;
               trackOp(
-                deps.service.recordDirectUserMessage(canonicalId, {
+                deps.service.recordDirectUserMessage(tenantId, canonicalId, {
                   id: incoming.messageId,
                   text,
                   at: nowIso,
@@ -236,11 +242,14 @@ export function createSoulGrowthFeature(
             if (state.carrier?.messageId === message.messageId) {
               return { text: state.carrier.text };
             }
-            if (!state.due || !isValidSoulGrowthAgentId(canonicalId)) {
+            if (!state.due || !hasValidScope) {
               return null;
             }
             state.due = false;
-            const snapshot = deps.service.getCachedInjectionTraits(canonicalId);
+            const snapshot = deps.service.getCachedInjectionTraits(
+              tenantId,
+              canonicalId,
+            );
             if (!snapshot.enabled || snapshot.traits.length === 0) {
               state.carrier = undefined;
               return null;
@@ -277,8 +286,13 @@ export function createSoulGrowthFeature(
             view.agentId,
             view.agentType,
           );
-          if (isValidSoulGrowthAgentId(canonicalId)) {
-            await deps.service.refreshCache(canonicalId).catch(() => undefined);
+          if (
+            isValidSoulGrowthTenantId(view.tenantId) &&
+            isValidSoulGrowthAgentId(canonicalId)
+          ) {
+            await deps.service
+              .refreshCache(view.tenantId, canonicalId)
+              .catch(() => undefined);
           }
           const state = states.get(encodeExecutionContextRef(view.ref));
           if (state && input.newSession) {

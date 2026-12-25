@@ -28,6 +28,7 @@ export interface SoulGrowthConfigState {
 }
 
 export interface SoulGrowthConfigPatchInput {
+  readonly tenantId: string;
   readonly enabled?: boolean;
   readonly everyDays?: number;
 }
@@ -45,6 +46,7 @@ export interface SoulGrowthAgentRunState {
 }
 
 export interface SoulGrowthStatusResponse {
+  readonly tenantId: string;
   readonly agentId: string;
   readonly config: SoulGrowthConfigState;
   readonly traits: readonly SoulGrowthTraitItem[];
@@ -76,23 +78,32 @@ export interface SoulGrowthRestoreReplacedResponse {
   readonly status: SoulGrowthStatusResponse;
 }
 
+export interface SoulGrowthAgentScopeInput {
+  readonly tenantId: string;
+  readonly agentId: string;
+}
+
 export interface DesktopSoulGrowthBridge {
-  getStatus(agentId: string): Promise<SoulGrowthStatusResponse>;
+  getStatus(
+    input: SoulGrowthAgentScopeInput,
+  ): Promise<SoulGrowthStatusResponse>;
   updateConfig(
     patch: SoulGrowthConfigPatchInput,
   ): Promise<SoulGrowthConfigState>;
-  runNow(agentId: string): Promise<SoulGrowthRunNowResponse>;
+  runNow(input: SoulGrowthAgentScopeInput): Promise<SoulGrowthRunNowResponse>;
   deleteTrait(input: {
+    readonly tenantId: string;
     readonly agentId: string;
     readonly traitId: string;
   }): Promise<SoulGrowthDeleteTraitResponse>;
   toggleLockTrait(input: {
+    readonly tenantId: string;
     readonly agentId: string;
     readonly traitId: string;
   }): Promise<SoulGrowthToggleLockResponse>;
-  restoreReplacedTrait(input: {
-    readonly agentId: string;
-  }): Promise<SoulGrowthRestoreReplacedResponse>;
+  restoreReplacedTrait(
+    input: SoulGrowthAgentScopeInput,
+  ): Promise<SoulGrowthRestoreReplacedResponse>;
 }
 
 /**
@@ -127,8 +138,8 @@ export function isSoulGrowthDesktopAvailable(): boolean {
   return getDesktopSoulGrowthBridge() !== undefined;
 }
 
-export function soulGrowthQueryKey(agentId: string) {
-  return ["soul-growth-lingerx", agentId] as const;
+export function soulGrowthQueryKey(tenantId: string, agentId: string) {
+  return ["soul-growth-lingerx", tenantId, agentId] as const;
 }
 
 export const SOUL_GROWTH_CADENCE_OPTIONS = [3, 7, 14, 30] as const;

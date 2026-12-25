@@ -43,6 +43,7 @@ import {
 import { soulGrowthMessages as m } from "./soul-growth.messages";
 
 export interface SoulGrowthCardProps {
+  readonly tenantId: string;
   readonly agentId: string;
   /** `"anotherme"` displays the explicit separation note from hard rules on My Rules. */
   readonly context?: "anotherme" | "helper";
@@ -121,6 +122,7 @@ export function SoulGrowthCard({
   agentId,
   compact = false,
   context = "helper",
+  tenantId,
 }: SoulGrowthCardProps) {
   const t = useT();
   const headingId = useId();
@@ -134,19 +136,19 @@ export function SoulGrowthCard({
   const actionInFlightRef = useRef(false);
 
   const statusQuery = useQuery({
-    queryKey: soulGrowthQueryKey(agentId),
-    queryFn: () => bridge!.getStatus(agentId),
-    enabled: Boolean(bridge && agentId),
+    queryKey: soulGrowthQueryKey(tenantId, agentId),
+    queryFn: () => bridge!.getStatus({ tenantId, agentId }),
+    enabled: Boolean(bridge && tenantId && agentId),
     retry: false,
     staleTime: 15_000,
   });
 
   const updateConfigMutation = useMutation({
-    mutationFn: (patch: SoulGrowthConfigPatchInput) =>
-      bridge!.updateConfig(patch),
+    mutationFn: (patch: Omit<SoulGrowthConfigPatchInput, "tenantId">) =>
+      bridge!.updateConfig({ tenantId, ...patch }),
     onSuccess: (nextConfig) => {
       queryClient.setQueryData<SoulGrowthStatusResponse>(
-        soulGrowthQueryKey(agentId),
+        soulGrowthQueryKey(tenantId, agentId),
         (prev) => (prev ? { ...prev, config: nextConfig } : prev),
       );
       setFeedback(null);
@@ -160,9 +162,12 @@ export function SoulGrowthCard({
   });
 
   const runNowMutation = useMutation({
-    mutationFn: () => bridge!.runNow(agentId),
+    mutationFn: () => bridge!.runNow({ tenantId, agentId }),
     onSuccess: (result) => {
-      queryClient.setQueryData(soulGrowthQueryKey(agentId), result.status);
+      queryClient.setQueryData(
+        soulGrowthQueryKey(tenantId, agentId),
+        result.status,
+      );
       setFeedback(mapRunNowFeedback(result.outcome, t));
     },
     onError: () => {
@@ -174,9 +179,13 @@ export function SoulGrowthCard({
   });
 
   const deleteTraitMutation = useMutation({
-    mutationFn: (traitId: string) => bridge!.deleteTrait({ agentId, traitId }),
+    mutationFn: (traitId: string) =>
+      bridge!.deleteTrait({ tenantId, agentId, traitId }),
     onSuccess: (result) => {
-      queryClient.setQueryData(soulGrowthQueryKey(agentId), result.status);
+      queryClient.setQueryData(
+        soulGrowthQueryKey(tenantId, agentId),
+        result.status,
+      );
       setFeedback(null);
     },
     onError: () => {
@@ -190,9 +199,12 @@ export function SoulGrowthCard({
 
   const toggleLockMutation = useMutation({
     mutationFn: (traitId: string) =>
-      bridge!.toggleLockTrait({ agentId, traitId }),
+      bridge!.toggleLockTrait({ tenantId, agentId, traitId }),
     onSuccess: (result) => {
-      queryClient.setQueryData(soulGrowthQueryKey(agentId), result.status);
+      queryClient.setQueryData(
+        soulGrowthQueryKey(tenantId, agentId),
+        result.status,
+      );
       setFeedback(null);
     },
     onError: () => {
@@ -205,9 +217,12 @@ export function SoulGrowthCard({
   });
 
   const restoreReplacedMutation = useMutation({
-    mutationFn: () => bridge!.restoreReplacedTrait({ agentId }),
+    mutationFn: () => bridge!.restoreReplacedTrait({ tenantId, agentId }),
     onSuccess: (result) => {
-      queryClient.setQueryData(soulGrowthQueryKey(agentId), result.status);
+      queryClient.setQueryData(
+        soulGrowthQueryKey(tenantId, agentId),
+        result.status,
+      );
       if (result.restored) {
         setReplacedOpen(false);
         setFeedback({ tone: "success", text: t(m.feedbackRestored) });

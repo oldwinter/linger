@@ -1,12 +1,12 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
 
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { constants as fsConstants, readFileSync } from "node:fs";
 import {
   chmod,
   lstat,
   mkdir,
-  readFile,
+  open,
   realpath,
   rename,
   unlink,
@@ -21,7 +21,6 @@ import { z } from "zod";
 import {
   SOUL_GROWTH_IPC,
   type SoulGrowthAgentRunState,
-  type SoulGrowthConfigPatchInput,
   type SoulGrowthConfigState,
   type SoulGrowthDeleteTraitResponse,
   type SoulGrowthOutcome,
@@ -43,10 +42,13 @@ const MAX_EVERY_DAYS = 60;
 const MAX_TRAITS = 15;
 const MAX_TRAIT_RUNES = 200;
 const EVOLVED_TRAITS_HEADING = "## Evolved Traits";
+const TENANTS_DIRNAME = "tenants";
 const LOOPBACK_TIMEOUT_MS = 15_000;
+const NOFOLLOW_FLAG =
+  typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
 
-const FORBIDDEN_AGENT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const SAFE_AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const SAFE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const SAFE_TRAIT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const WINDOWS_RESERVED_PATTERN =
   /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/iu;
@@ -72,6 +74,7 @@ function hasControlOrBidiChar(value: string): boolean {
   }
   return false;
 }
+
 const VALID_OUTCOMES = new Set<SoulGrowthOutcome>([
   "added",
   "replaced",
@@ -80,26 +83,32 @@ const VALID_OUTCOMES = new Set<SoulGrowthOutcome>([
   "failed",
 ]);
 
-function isSafeAgentId(value: string): boolean {
+function isSafeId(value: string): boolean {
   return (
     value.length >= 1 &&
     value.length <= 128 &&
     value === value.trim() &&
-    !FORBIDDEN_AGENT_KEYS.has(value) &&
+    !FORBIDDEN_KEYS.has(value) &&
     !value.includes("..") &&
     !value.includes("/") &&
     !value.includes("\\") &&
     !value.includes("\0") &&
-    SAFE_AGENT_ID_PATTERN.test(value) &&
+    SAFE_ID_PATTERN.test(value) &&
     !WINDOWS_RESERVED_PATTERN.test(value)
   );
 }
+
+const tenantIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine(isSafeId, "Invalid tenantId");
 
 const agentIdSchema = z
   .string()
   .min(1)
   .max(128)
-  .refine(isSafeAgentId, "Invalid agentId");
+  .refine(isSafeId, "Invalid agentId");
 
 const traitIdSchema = z
   .string()
@@ -108,7 +117,7 @@ const traitIdSchema = z
   .refine(
     (value) =>
       value === value.trim() &&
-      !FORBIDDEN_AGENT_KEYS.has(value) &&
+      !FORBIDDEN_KEYS.has(value) &&
       !value.includes("..") &&
       SAFE_TRAIT_ID_PATTERN.test(value),
     "Invalid traitId",
@@ -116,21 +125,24 @@ const traitIdSchema = z
 
 const updateConfigSchema = z
   .object({
+    tenantId: tenantIdSchema.optional(),
     enabled: z.boolean().optional(),
     everyDays: z.number().finite().optional(),
   })
   .strict();
 
-const traitMutationSchema = z
+const agentScopeSchema = z
   .object({
+    tenantId: tenantIdSchema.optional(),
     agentId: agentIdSchema,
-    traitId: traitIdSchema,
   })
   .strict();
 
-const agentOnlySchema = z
+const traitMutationSchema = z
   .object({
+    tenantId: tenantIdSchema.optional(),
     agentId: agentIdSchema,
+    traitId: traitIdSchema,
   })
   .strict();
 
@@ -421,7 +433,7 @@ function parseStateFile(raw: string): StoredStateFile {
   };
   if (isPlainRecord(parsed.agents)) {
     for (const [key, value] of Object.entries(parsed.agents)) {
-      if (!isSafeAgentId(key)) continue;
+      if (!isSafeId(key)) continue;
       agents[key] = parseAgentState(value);
     }
   }
@@ -433,6 +445,25 @@ function formatTodayUtc(nowMs: number): string {
   return `${String(date.getUTCFullYear()).padStart(4, "0")}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
 }
 
+function isEnoent(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+}
+
+function isSymlinkOpenError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ELOOP" || code === "EMLINK";
+}
+
+class SoulGrowthProxyHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "SoulGrowthProxyHttpError";
+    this.status = status;
+  }
+}
+
 export interface SoulGrowthNodeServicesEndpoint {
   readonly baseUrl: string;
   readonly token: string;
@@ -441,6 +472,12 @@ export interface SoulGrowthNodeServicesEndpoint {
 export interface DesktopSoulGrowthControllerOptions {
   /** Base sidecar directory (defaults to `<userData>/soul-growth`). */
   readonly storageDir: string;
+  /**
+   * Authenticated active Desktop tenant resolver (`ctx.config.get().tenantId`).
+   * When present, cross-tenant IPC requests are rejected fail-closed and omitted
+   * `tenantId` may safely default ONLY to this single authenticated tenant.
+   */
+  readonly getActiveTenantId?: () => string | undefined;
   /** Optional loopback Node Services bridge resolver (single source of truth when running). */
   readonly resolveNodeServicesEndpoint?: () =>
     | SoulGrowthNodeServicesEndpoint
@@ -451,6 +488,7 @@ export interface DesktopSoulGrowthControllerOptions {
   readonly hasReadyLocalModel?: () => boolean;
   /** Optional custom reflection runner for standalone tests / local hooks. */
   readonly runLocalReflection?: (
+    tenantId: string,
     agentId: string,
   ) => Promise<SoulGrowthRunNowResponse>;
   /** Optional fetch implementation for loopback Node Services calls. */
@@ -461,20 +499,24 @@ export interface DesktopSoulGrowthControllerOptions {
 /**
  * Local Desktop Main controller for Soul Growth.
  *
- * When a local `node-services` instance is reachable on loopback with valid
- * `node-services-internal` auth, delegates to `/internal/v1/soul-growth/*` so
- * live scheduler state, message buffers, and `ModelCall` stay authoritative.
- * Otherwise operates directly on `<userData>/soul-growth/` with `0o700`/`0o600`
- * atomic file writes.
+ * Strictly tenant-scoped (`<storageDir>/tenants/<tenantId>/`):
+ * - Rejects missing/invalid `tenantId` fail-closed (never uses a global unscoped bucket).
+ * - When Desktop Main holds an authenticated active `tenantId`, rejects mismatched
+ *   cross-tenant requests fail-closed.
+ * - When a local `node-services` instance is reachable on loopback with valid
+ *   `node-services-internal` auth, delegates to `/internal/v1/soul-growth/tenants/:tenantId/*`
+ *   and fails closed on any HTTP 4xx/5xx authorization or validation response.
  */
 export class DesktopSoulGrowthController {
   readonly #storageDir: string;
+  readonly #getActiveTenantId?: () => string | undefined;
   readonly #resolveNodeServicesEndpoint?: () =>
     | SoulGrowthNodeServicesEndpoint
     | undefined;
   readonly #isAirgapEnabled: () => boolean;
   readonly #hasReadyLocalModel: () => boolean;
   readonly #runLocalReflection?: (
+    tenantId: string,
     agentId: string,
   ) => Promise<SoulGrowthRunNowResponse>;
   readonly #fetch: typeof fetch;
@@ -483,12 +525,34 @@ export class DesktopSoulGrowthController {
 
   constructor(options: DesktopSoulGrowthControllerOptions) {
     this.#storageDir = path.resolve(options.storageDir);
+    this.#getActiveTenantId = options.getActiveTenantId;
     this.#resolveNodeServicesEndpoint = options.resolveNodeServicesEndpoint;
     this.#isAirgapEnabled = options.isAirgapEnabled ?? isDesktopAirgapEnabled;
     this.#hasReadyLocalModel = options.hasReadyLocalModel ?? (() => false);
     this.#runLocalReflection = options.runLocalReflection;
     this.#fetch = options.fetchImpl ?? fetch;
     this.#now = options.now ?? Date.now;
+  }
+
+  #resolveAuthorizedTenantId(requestedTenantId?: string): string {
+    const rawActive = this.#getActiveTenantId?.();
+    const activeTenantId =
+      typeof rawActive === "string" && isSafeId(rawActive)
+        ? rawActive
+        : undefined;
+
+    if (requestedTenantId !== undefined) {
+      if (activeTenantId && requestedTenantId !== activeTenantId) {
+        throw new Error("Cross-tenant soul-growth access denied");
+      }
+      return requestedTenantId;
+    }
+
+    if (activeTenantId) {
+      return activeTenantId;
+    }
+
+    throw new RangeError("tenantId is required for soul-growth operations");
   }
 
   #serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -516,8 +580,9 @@ export class DesktopSoulGrowthController {
     if (!isAirgapPermittedUrl(url)) {
       return undefined;
     }
+    let response: Response;
     try {
-      const response = await this.#fetch(url, {
+      response = await this.#fetch(url, {
         method,
         redirect: "error",
         signal: AbortSignal.timeout(LOOPBACK_TIMEOUT_MS),
@@ -527,55 +592,162 @@ export class DesktopSoulGrowthController {
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });
-      if (!response.ok) return undefined;
-      return (await response.json()) as T;
     } catch {
+      // Loopback node-services unreachable; allow standalone offline local fallback.
       return undefined;
+    }
+
+    if (!response.ok) {
+      // Fail closed on any explicit server rejection (400/401/403/404/5xx).
+      let detail = `Soul-growth request rejected (${String(response.status)})`;
+      try {
+        const parsed = (await response.json()) as {
+          readonly error?: { readonly message?: unknown };
+        };
+        if (typeof parsed?.error?.message === "string") {
+          detail = parsed.error.message;
+        }
+      } catch {
+        // Keep generic status detail.
+      }
+      throw new SoulGrowthProxyHttpError(response.status, detail);
+    }
+
+    return (await response.json()) as T;
+  }
+
+  async #assertNonSymlinkDir(dirPath: string): Promise<void> {
+    const info = await lstat(dirPath);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error("Refusing to traverse symlink in soul-growth dir");
     }
   }
 
-  async #ensureDir(): Promise<string> {
-    await mkdir(this.#storageDir, { recursive: true, mode: 0o700 });
-    await chmod(this.#storageDir, 0o700).catch(() => undefined);
-    return realpath(this.#storageDir);
+  async #ensureSafeDir(dirPath: string): Promise<void> {
+    try {
+      await this.#assertNonSymlinkDir(dirPath);
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+      await mkdir(dirPath, { recursive: true, mode: 0o700 });
+      await this.#assertNonSymlinkDir(dirPath);
+    }
+    await chmod(dirPath, 0o700).catch(() => undefined);
   }
 
-  async #readTextIfExists(filename: string): Promise<string | undefined> {
-    const target = path.resolve(this.#storageDir, filename);
-    const rel = path.relative(this.#storageDir, target);
+  async #ensureTenantDir(tenantId: string): Promise<string> {
+    await this.#ensureSafeDir(this.#storageDir);
+    const realRoot = await realpath(this.#storageDir);
+    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
+    await this.#ensureSafeDir(tenantsDir);
+    const tenantDir = path.resolve(tenantsDir, tenantId);
+    const rel = path.relative(tenantsDir, tenantDir);
     if (
       !rel ||
       rel.startsWith("..") ||
       path.isAbsolute(rel) ||
       rel.includes(path.sep)
     ) {
-      throw new RangeError("Soul-growth path escaped storage root");
+      throw new RangeError("Soul-growth tenant path escaped storage root");
+    }
+    await this.#ensureSafeDir(tenantDir);
+    return tenantDir;
+  }
+
+  async #resolveExistingTenantDir(
+    tenantId: string,
+  ): Promise<string | undefined> {
+    try {
+      await this.#assertNonSymlinkDir(this.#storageDir);
+    } catch (error) {
+      if (isEnoent(error)) return undefined;
+      throw error;
+    }
+    const realRoot = await realpath(this.#storageDir);
+    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
+    try {
+      await this.#assertNonSymlinkDir(tenantsDir);
+    } catch (error) {
+      if (isEnoent(error)) return undefined;
+      throw error;
+    }
+    const tenantDir = path.resolve(tenantsDir, tenantId);
+    const rel = path.relative(tenantsDir, tenantDir);
+    if (
+      !rel ||
+      rel.startsWith("..") ||
+      path.isAbsolute(rel) ||
+      rel.includes(path.sep)
+    ) {
+      throw new RangeError("Soul-growth tenant path escaped storage root");
+    }
+    try {
+      await this.#assertNonSymlinkDir(tenantDir);
+    } catch (error) {
+      if (isEnoent(error)) return undefined;
+      throw error;
+    }
+    return tenantDir;
+  }
+
+  async #readTextIfExists(
+    tenantId: string,
+    filename: string,
+  ): Promise<string | undefined> {
+    const tenantDir = await this.#resolveExistingTenantDir(tenantId);
+    if (!tenantDir) return undefined;
+    const target = path.resolve(tenantDir, filename);
+    const rel = path.relative(tenantDir, target);
+    if (
+      !rel ||
+      rel.startsWith("..") ||
+      path.isAbsolute(rel) ||
+      rel.includes(path.sep)
+    ) {
+      throw new RangeError("Soul-growth path escaped tenant directory");
     }
     try {
       const info = await lstat(target);
       if (info.isSymbolicLink() || !info.isFile()) {
         throw new Error("Refusing to read non-regular file in soul-growth dir");
       }
-      return await readFile(target, "utf8");
+      const handle = await open(target, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
+      try {
+        const fdInfo = await handle.stat();
+        if (!fdInfo.isFile()) {
+          throw new Error(
+            "Refusing to read non-regular file in soul-growth dir",
+          );
+        }
+        return await handle.readFile({ encoding: "utf8" });
+      } finally {
+        await handle.close();
+      }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-        return undefined;
+      if (isEnoent(error)) return undefined;
+      if (isSymlinkOpenError(error)) {
+        throw new Error("Refusing to follow symlink in soul-growth dir", {
+          cause: error,
+        });
       }
       throw error;
     }
   }
 
-  async #writeAtomic(filename: string, content: string): Promise<void> {
-    const realRoot = await this.#ensureDir();
-    const target = path.resolve(realRoot, filename);
-    const rel = path.relative(realRoot, target);
+  async #writeAtomic(
+    tenantId: string,
+    filename: string,
+    content: string,
+  ): Promise<void> {
+    const tenantDir = await this.#ensureTenantDir(tenantId);
+    const target = path.resolve(tenantDir, filename);
+    const rel = path.relative(tenantDir, target);
     if (
       !rel ||
       rel.startsWith("..") ||
       path.isAbsolute(rel) ||
       rel.includes(path.sep)
     ) {
-      throw new RangeError("Soul-growth path escaped storage root");
+      throw new RangeError("Soul-growth path escaped tenant directory");
     }
     try {
       const info = await lstat(target);
@@ -585,10 +757,10 @@ export class DesktopSoulGrowthController {
         );
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+      if (!isEnoent(error)) throw error;
     }
     const tempPath = path.join(
-      realRoot,
+      tenantDir,
       `.${filename}.${process.pid}.${randomUUID()}.tmp`,
     );
     let renamed = false;
@@ -604,16 +776,20 @@ export class DesktopSoulGrowthController {
     }
   }
 
-  async #readLocalState(): Promise<StoredStateFile> {
-    const raw = await this.#readTextIfExists("state.json");
+  async #readLocalState(tenantId: string): Promise<StoredStateFile> {
+    const raw = await this.#readTextIfExists(tenantId, "state.json");
     return raw === undefined ? parseStateFile("") : parseStateFile(raw);
   }
 
   async #readPendingMessageCount(
+    tenantId: string,
     agentId: string,
     readUpTo?: string,
   ): Promise<number> {
-    const raw = await this.#readTextIfExists(`${agentId}.messages.json`);
+    const raw = await this.#readTextIfExists(
+      tenantId,
+      `${agentId}.messages.json`,
+    );
     if (!raw) return 0;
     try {
       const parsed = JSON.parse(raw) as unknown;
@@ -631,18 +807,23 @@ export class DesktopSoulGrowthController {
     }
   }
 
-  async #getLocalStatus(agentId: string): Promise<SoulGrowthStatusResponse> {
+  async #getLocalStatus(
+    tenantId: string,
+    agentId: string,
+  ): Promise<SoulGrowthStatusResponse> {
     const [stateFile, rawMd] = await Promise.all([
-      this.#readLocalState(),
-      this.#readTextIfExists(`${agentId}.md`),
+      this.#readLocalState(tenantId),
+      this.#readTextIfExists(tenantId, `${agentId}.md`),
     ]);
     const agentState = stateFile.agents[agentId] ?? {};
     const doc = parseTraitsFile(rawMd ?? "");
     const pendingDirectMessages = await this.#readPendingMessageCount(
+      tenantId,
       agentId,
       agentState.readUpTo,
     );
     return {
+      tenantId,
       agentId,
       config: stateFile.config,
       traits: doc.traits,
@@ -651,27 +832,40 @@ export class DesktopSoulGrowthController {
     };
   }
 
-  async getStatus(rawAgentId: unknown): Promise<SoulGrowthStatusResponse> {
-    const agentId = agentIdSchema.parse(rawAgentId);
+  async getStatus(rawInput: unknown): Promise<SoulGrowthStatusResponse> {
+    const parsed = agentScopeSchema.parse(rejectForbiddenKeys(rawInput));
+    const tenantId = this.#resolveAuthorizedTenantId(parsed.tenantId);
+    const { agentId } = parsed;
     const proxied = await this.#tryProxy<SoulGrowthStatusResponse>(
       "GET",
-      `/internal/v1/soul-growth/agents/${encodeURIComponent(agentId)}`,
+      `/internal/v1/soul-growth/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}`,
     );
     if (proxied) return proxied;
-    return this.#getLocalStatus(agentId);
+    return this.#getLocalStatus(tenantId, agentId);
   }
 
   async updateConfig(rawPatch: unknown): Promise<SoulGrowthConfigState> {
-    const parsed = updateConfigSchema.parse(
-      rejectForbiddenKeys(rawPatch),
-    ) as SoulGrowthConfigPatchInput;
+    const parsed = updateConfigSchema.parse(rejectForbiddenKeys(rawPatch));
+    const tenantId = this.#resolveAuthorizedTenantId(parsed.tenantId);
+    const patchBody: { enabled?: boolean; everyDays?: number } = {
+      ...(typeof parsed.enabled === "boolean"
+        ? { enabled: parsed.enabled }
+        : {}),
+      ...(parsed.everyDays !== undefined
+        ? { everyDays: parsed.everyDays }
+        : {}),
+    };
     const proxied = await this.#tryProxy<{
       readonly config: SoulGrowthConfigState;
-    }>("PATCH", "/internal/v1/soul-growth/config", parsed);
+    }>(
+      "PATCH",
+      `/internal/v1/soul-growth/tenants/${encodeURIComponent(tenantId)}/config`,
+      patchBody,
+    );
     if (proxied?.config) return proxied.config;
 
     return this.#serialize(async () => {
-      const current = await this.#readLocalState();
+      const current = await this.#readLocalState(tenantId);
       const nextConfig: SoulGrowthConfigState = {
         enabled:
           typeof parsed.enabled === "boolean"
@@ -683,6 +877,7 @@ export class DesktopSoulGrowthController {
             : current.config.everyDays,
       };
       await this.#writeAtomic(
+        tenantId,
         "state.json",
         `${JSON.stringify({ version: 1, config: nextConfig, agents: current.agents }, null, 2)}\n`,
       );
@@ -690,18 +885,20 @@ export class DesktopSoulGrowthController {
     });
   }
 
-  async runNow(rawAgentId: unknown): Promise<SoulGrowthRunNowResponse> {
-    const agentId = agentIdSchema.parse(rawAgentId);
+  async runNow(rawInput: unknown): Promise<SoulGrowthRunNowResponse> {
+    const parsed = agentScopeSchema.parse(rejectForbiddenKeys(rawInput));
+    const tenantId = this.#resolveAuthorizedTenantId(parsed.tenantId);
+    const { agentId } = parsed;
     const proxied = await this.#tryProxy<SoulGrowthRunNowResponse>(
       "POST",
-      `/internal/v1/soul-growth/agents/${encodeURIComponent(agentId)}/run`,
+      `/internal/v1/soul-growth/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/run`,
     );
     if (proxied) return proxied;
 
     if (this.#isAirgapEnabled() && !this.#hasReadyLocalModel()) {
       const nowIso = new Date(this.#now()).toISOString();
       await this.#serialize(async () => {
-        const current = await this.#readLocalState();
+        const current = await this.#readLocalState(tenantId);
         const nextAgents = Object.create(null) as Record<
           string,
           SoulGrowthAgentRunState
@@ -715,21 +912,22 @@ export class DesktopSoulGrowthController {
           outcome: "skipped_airgap",
         };
         await this.#writeAtomic(
+          tenantId,
           "state.json",
           `${JSON.stringify({ version: 1, config: current.config, agents: nextAgents }, null, 2)}\n`,
         );
       });
       return {
         outcome: "airgap_no_local_model",
-        status: await this.#getLocalStatus(agentId),
+        status: await this.#getLocalStatus(tenantId, agentId),
       };
     }
 
     if (this.#runLocalReflection) {
-      return this.#runLocalReflection(agentId);
+      return this.#runLocalReflection(tenantId, agentId);
     }
 
-    const status = await this.#getLocalStatus(agentId);
+    const status = await this.#getLocalStatus(tenantId, agentId);
     if (status.pendingDirectMessages < 12) {
       return {
         outcome: "insufficient_messages",
@@ -745,24 +943,25 @@ export class DesktopSoulGrowthController {
   }
 
   async deleteTrait(rawInput: unknown): Promise<SoulGrowthDeleteTraitResponse> {
-    const { agentId, traitId } = traitMutationSchema.parse(
-      rejectForbiddenKeys(rawInput),
-    );
+    const parsed = traitMutationSchema.parse(rejectForbiddenKeys(rawInput));
+    const tenantId = this.#resolveAuthorizedTenantId(parsed.tenantId);
+    const { agentId, traitId } = parsed;
     const proxied = await this.#tryProxy<SoulGrowthDeleteTraitResponse>(
       "DELETE",
-      `/internal/v1/soul-growth/agents/${encodeURIComponent(agentId)}/traits/${encodeURIComponent(traitId)}`,
+      `/internal/v1/soul-growth/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/traits/${encodeURIComponent(traitId)}`,
     );
     if (proxied) return proxied;
 
     const removed = await this.#serialize(async () => {
       const doc = parseTraitsFile(
-        (await this.#readTextIfExists(`${agentId}.md`)) ?? "",
+        (await this.#readTextIfExists(tenantId, `${agentId}.md`)) ?? "",
       );
       const index = doc.traits.findIndex((entry) => entry.id === traitId);
       if (index === -1) return false;
       const nextTraits = doc.traits.slice();
       nextTraits.splice(index, 1);
       await this.#writeAtomic(
+        tenantId,
         `${agentId}.md`,
         renderTraitsFile({
           ...doc,
@@ -774,25 +973,25 @@ export class DesktopSoulGrowthController {
     });
     return {
       removed,
-      status: await this.#getLocalStatus(agentId),
+      status: await this.#getLocalStatus(tenantId, agentId),
     };
   }
 
   async toggleLockTrait(
     rawInput: unknown,
   ): Promise<SoulGrowthToggleLockResponse> {
-    const { agentId, traitId } = traitMutationSchema.parse(
-      rejectForbiddenKeys(rawInput),
-    );
+    const parsed = traitMutationSchema.parse(rejectForbiddenKeys(rawInput));
+    const tenantId = this.#resolveAuthorizedTenantId(parsed.tenantId);
+    const { agentId, traitId } = parsed;
     const proxied = await this.#tryProxy<SoulGrowthToggleLockResponse>(
       "POST",
-      `/internal/v1/soul-growth/agents/${encodeURIComponent(agentId)}/traits/${encodeURIComponent(traitId)}/lock`,
+      `/internal/v1/soul-growth/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/traits/${encodeURIComponent(traitId)}/lock`,
     );
     if (proxied) return proxied;
 
     const locked = await this.#serialize(async () => {
       const doc = parseTraitsFile(
-        (await this.#readTextIfExists(`${agentId}.md`)) ?? "",
+        (await this.#readTextIfExists(tenantId, `${agentId}.md`)) ?? "",
       );
       const index = doc.traits.findIndex((entry) => entry.id === traitId);
       if (index === -1) return undefined;
@@ -801,6 +1000,7 @@ export class DesktopSoulGrowthController {
       const nextLocked = !target.locked;
       nextTraits[index] = { ...target, locked: nextLocked };
       await this.#writeAtomic(
+        tenantId,
         `${agentId}.md`,
         renderTraitsFile({
           ...doc,
@@ -812,22 +1012,24 @@ export class DesktopSoulGrowthController {
     });
     return {
       ...(locked !== undefined ? { locked } : {}),
-      status: await this.#getLocalStatus(agentId),
+      status: await this.#getLocalStatus(tenantId, agentId),
     };
   }
 
   async restoreReplacedTrait(
     rawInput: unknown,
   ): Promise<SoulGrowthRestoreReplacedResponse> {
-    const { agentId } = agentOnlySchema.parse(rejectForbiddenKeys(rawInput));
+    const parsed = agentScopeSchema.parse(rejectForbiddenKeys(rawInput));
+    const tenantId = this.#resolveAuthorizedTenantId(parsed.tenantId);
+    const { agentId } = parsed;
     const proxied = await this.#tryProxy<SoulGrowthRestoreReplacedResponse>(
       "POST",
-      `/internal/v1/soul-growth/agents/${encodeURIComponent(agentId)}/restore-replaced`,
+      `/internal/v1/soul-growth/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/restore-replaced`,
     );
     if (proxied) return proxied;
 
     const outcome = await this.#serialize(async () => {
-      const stateFile = await this.#readLocalState();
+      const stateFile = await this.#readLocalState(tenantId);
       const agentState = stateFile.agents[agentId];
       if (!agentState?.replacedTrait) {
         return { restored: false, reason: "nothing_to_restore" as const };
@@ -837,7 +1039,7 @@ export class DesktopSoulGrowthController {
         return { restored: false, reason: "unchanged" as const };
       }
       const doc = parseTraitsFile(
-        (await this.#readTextIfExists(`${agentId}.md`)) ?? "",
+        (await this.#readTextIfExists(tenantId, `${agentId}.md`)) ?? "",
       );
       if (doc.traits.some((entry) => sameTrait(entry.text, cleaned))) {
         return { restored: false, reason: "unchanged" as const };
@@ -874,6 +1076,7 @@ export class DesktopSoulGrowthController {
       }
 
       await this.#writeAtomic(
+        tenantId,
         `${agentId}.md`,
         renderTraitsFile({
           ...doc,
@@ -898,6 +1101,7 @@ export class DesktopSoulGrowthController {
       delete updated.replacedAt;
       nextAgents[agentId] = parseAgentState(updated);
       await this.#writeAtomic(
+        tenantId,
         "state.json",
         `${JSON.stringify({ version: 1, config: stateFile.config, agents: nextAgents }, null, 2)}\n`,
       );
@@ -909,7 +1113,7 @@ export class DesktopSoulGrowthController {
       ...("reason" in outcome && outcome.reason
         ? { reason: outcome.reason }
         : {}),
-      status: await this.#getLocalStatus(agentId),
+      status: await this.#getLocalStatus(tenantId, agentId),
     };
   }
 }
@@ -993,6 +1197,7 @@ export function registerSoulGrowthIpc(
         : path.join(getUserDataDir(), "soul-growth");
       lazyController = new DesktopSoulGrowthController({
         storageDir,
+        getActiveTenantId: () => ctx?.config.get().tenantId,
         resolveNodeServicesEndpoint: () =>
           resolveLoopbackNodeServicesEndpoint(),
         isAirgapEnabled: () => {
@@ -1010,14 +1215,14 @@ export function registerSoulGrowthIpc(
     return lazyController;
   };
 
-  handleMainFrame(SOUL_GROWTH_IPC.getStatus, (agentId) =>
-    getController().getStatus(agentId),
+  handleMainFrame(SOUL_GROWTH_IPC.getStatus, (input) =>
+    getController().getStatus(input),
   );
   handleMainFrame(SOUL_GROWTH_IPC.updateConfig, (patch) =>
     getController().updateConfig(patch),
   );
-  handleMainFrame(SOUL_GROWTH_IPC.runNow, (agentId) =>
-    getController().runNow(agentId),
+  handleMainFrame(SOUL_GROWTH_IPC.runNow, (input) =>
+    getController().runNow(input),
   );
   handleMainFrame(SOUL_GROWTH_IPC.deleteTrait, (input) =>
     getController().deleteTrait(input),

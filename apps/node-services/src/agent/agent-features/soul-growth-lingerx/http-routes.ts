@@ -7,11 +7,15 @@ import { hasBearerToken, type JsonLogger } from "@linger/service-kit/node";
 
 import { readBodyWithLimit, type HttpHost } from "../../../http-host.js";
 import type { SoulGrowthService } from "./service.js";
-import { isValidSoulGrowthAgentId } from "./traits-md.js";
+import {
+  isValidSoulGrowthAgentId,
+  isValidSoulGrowthTenantId,
+} from "./traits-md.js";
 
 export const SOUL_GROWTH_HTTP_PREFIX = "/internal/v1/soul-growth";
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const SAFE_TRAIT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const textDecoder = new TextDecoder();
 
 export interface MountSoulGrowthRoutesOptions {
@@ -61,10 +65,23 @@ function decodeSegment(raw: string): string | null {
   }
 }
 
+function isValidTraitId(value: string | null): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 1 &&
+    value.length <= 64 &&
+    value === value.trim() &&
+    !FORBIDDEN_KEYS.has(value) &&
+    !value.includes("..") &&
+    SAFE_TRAIT_ID_PATTERN.test(value)
+  );
+}
+
 /**
- * Mounts `/internal/v1/soul-growth/*` on Node Services' shared `HttpHost`,
- * authenticated by the `node-services-internal` bearer token, keeping
- * `agent-manager-http-server.ts` untouched.
+ * Mounts tenant-scoped `/internal/v1/soul-growth/tenants/:tenantId/*` routes on
+ * Node Services' shared `HttpHost`, authenticated by the `node-services-internal`
+ * bearer token and authorized fail-closed against registered tenant ownership,
+ * keeping `agent-manager-http-server.ts` untouched.
  */
 export function mountSoulGrowthRoutes(
   options: MountSoulGrowthRoutesOptions,
@@ -87,12 +104,37 @@ export function mountSoulGrowthRoutes(
     const segments = suffix.split("/").filter(Boolean);
 
     try {
-      // PATCH /internal/v1/soul-growth/config
+      // Every route MUST be explicitly tenant-scoped; never fall back to an unscoped global bucket.
+      if (segments[0] !== "tenants" || segments.length < 3) {
+        return errorResponse(
+          400,
+          "missing_tenant_id",
+          "Tenant scope (/tenants/:tenantId/...) is required",
+        );
+      }
+
+      const tenantId = decodeSegment(segments[1]!);
+      if (!tenantId || !isValidSoulGrowthTenantId(tenantId)) {
+        return errorResponse(400, "invalid_tenant_id", "Invalid tenantId");
+      }
+
+      const tail = segments.slice(2);
+
+      // PATCH /internal/v1/soul-growth/tenants/:tenantId/config
       if (
-        segments.length === 1 &&
-        segments[0] === "config" &&
+        tail.length === 1 &&
+        tail[0] === "config" &&
         request.method === "PATCH"
       ) {
+        const tenantAuth = service.authorizeTenant(tenantId);
+        if (!tenantAuth.authorized) {
+          return errorResponse(
+            tenantAuth.status,
+            tenantAuth.code,
+            tenantAuth.message,
+          );
+        }
+
         const bytes = await readBodyWithLimit(request, MAX_JSON_BODY_BYTES);
         if (!bytes) {
           return errorResponse(
@@ -141,7 +183,7 @@ export function mountSoulGrowthRoutes(
             "everyDays must be a finite number",
           );
         }
-        const config = await service.updateConfig({
+        const config = await service.updateConfig(tenantId, {
           ...(typeof body.enabled === "boolean"
             ? { enabled: body.enabled }
             : {}),
@@ -152,61 +194,72 @@ export function mountSoulGrowthRoutes(
         return Response.json({ config });
       }
 
-      // Routes under /agents/:agentId/...
-      if (segments[0] === "agents" && segments.length >= 2) {
-        const agentId = decodeSegment(segments[1]!);
+      // Routes under /tenants/:tenantId/agents/:agentId/...
+      if (tail[0] === "agents" && tail.length >= 2) {
+        const agentId = decodeSegment(tail[1]!);
         if (!agentId || !isValidSoulGrowthAgentId(agentId)) {
           return errorResponse(400, "invalid_agent_id", "Invalid agentId");
         }
 
-        // GET /agents/:agentId
-        if (segments.length === 2 && request.method === "GET") {
-          return Response.json(await service.getStatus(agentId));
+        const auth = service.authorizeTenantAgent(tenantId, agentId);
+        if (!auth.authorized) {
+          return errorResponse(auth.status, auth.code, auth.message);
         }
 
-        // POST /agents/:agentId/run
+        // GET /tenants/:tenantId/agents/:agentId
+        if (tail.length === 2 && request.method === "GET") {
+          return Response.json(await service.getStatus(tenantId, agentId));
+        }
+
+        // POST /tenants/:tenantId/agents/:agentId/run
         if (
-          segments.length === 3 &&
-          segments[2] === "run" &&
+          tail.length === 3 &&
+          tail[2] === "run" &&
           request.method === "POST"
         ) {
-          return Response.json(await service.runNow(agentId));
+          return Response.json(await service.runNow(tenantId, agentId));
         }
 
-        // POST /agents/:agentId/restore-replaced
+        // POST /tenants/:tenantId/agents/:agentId/restore-replaced
         if (
-          segments.length === 3 &&
-          segments[2] === "restore-replaced" &&
+          tail.length === 3 &&
+          tail[2] === "restore-replaced" &&
           request.method === "POST"
         ) {
-          return Response.json(await service.restoreReplacedTrait(agentId));
+          return Response.json(
+            await service.restoreReplacedTrait(tenantId, agentId),
+          );
         }
 
-        // DELETE /agents/:agentId/traits/:traitId
+        // DELETE /tenants/:tenantId/agents/:agentId/traits/:traitId
         if (
-          segments.length === 4 &&
-          segments[2] === "traits" &&
+          tail.length === 4 &&
+          tail[2] === "traits" &&
           request.method === "DELETE"
         ) {
-          const traitId = decodeSegment(segments[3]!);
-          if (!traitId || traitId.length > 64) {
+          const traitId = decodeSegment(tail[3]!);
+          if (!isValidTraitId(traitId)) {
             return errorResponse(400, "invalid_trait_id", "Invalid traitId");
           }
-          return Response.json(await service.deleteTrait(agentId, traitId));
+          return Response.json(
+            await service.deleteTrait(tenantId, agentId, traitId),
+          );
         }
 
-        // POST /agents/:agentId/traits/:traitId/lock
+        // POST /tenants/:tenantId/agents/:agentId/traits/:traitId/lock
         if (
-          segments.length === 5 &&
-          segments[2] === "traits" &&
-          segments[4] === "lock" &&
+          tail.length === 5 &&
+          tail[2] === "traits" &&
+          tail[4] === "lock" &&
           request.method === "POST"
         ) {
-          const traitId = decodeSegment(segments[3]!);
-          if (!traitId || traitId.length > 64) {
+          const traitId = decodeSegment(tail[3]!);
+          if (!isValidTraitId(traitId)) {
             return errorResponse(400, "invalid_trait_id", "Invalid traitId");
           }
-          return Response.json(await service.toggleLockTrait(agentId, traitId));
+          return Response.json(
+            await service.toggleLockTrait(tenantId, agentId, traitId),
+          );
         }
       }
 

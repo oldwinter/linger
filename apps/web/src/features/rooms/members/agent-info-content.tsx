@@ -457,6 +457,7 @@ export function AgentInfoContent({
             agentId={soulGrowthAgentId ?? actor.id}
             compact
             context={soulGrowthAgentId === "anotherme" ? "anotherme" : "helper"}
+            tenantId={tenantId}
           />
         </Suspense>
         <div className={detailsActions ? "pb-3" : undefined}>

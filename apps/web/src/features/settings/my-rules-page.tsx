@@ -158,7 +158,11 @@ export function MyRulesPage() {
         />
       )}
       <Suspense fallback={null}>
-        <SoulGrowthCard agentId="anotherme" context="anotherme" />
+        <SoulGrowthCard
+          agentId="anotherme"
+          context="anotherme"
+          tenantId={tenantId}
+        />
       </Suspense>
     </div>
   );

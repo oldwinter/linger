@@ -1,8 +1,5 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
 
-import { readFileSync } from "node:fs";
-import path from "node:path";
-
 import type { LocalModelsSnapshot } from "@linger/wire-contracts/runner-gateway/types";
 
 import { isNodeAirgapEnabled } from "../../../airgap-runtime.js";
@@ -19,18 +16,20 @@ import {
   type TraitGuardRejectionReason,
 } from "./guard.js";
 import {
-  DEFAULT_SOUL_GROWTH_ENABLED,
   SoulGrowthStore,
+  SoulGrowthSymlinkError,
+  type SoulGrowthAgentScope,
   type SoulGrowthConfig,
   type SoulGrowthConfigPatch,
   type SoulGrowthDirectMessage,
   type SoulGrowthStatusSnapshot,
+  type SoulGrowthStoreOptions,
 } from "./store.js";
 import {
   assertValidSoulGrowthAgentId,
+  assertValidSoulGrowthTenantId,
   formatUtcDate,
   latestTraitTimestampMs,
-  parseTraitsMarkdown,
   type EvolvedTraitEntry,
 } from "./traits-md.js";
 
@@ -42,16 +41,25 @@ export const SOUL_GROWTH_MIN_DIRECT_MESSAGES = 12;
 const DAY_MS = 24 * 60 * 60_000;
 
 export interface SoulGrowthRegisteredAgent {
+  readonly tenantId: string;
   readonly agentId: string;
   readonly rawAgentId?: string;
   readonly agentName?: string;
   readonly agentInstructions?: string;
   readonly agentType?: "anotherme" | "general";
-  readonly tenantId?: string;
   readonly ownerActorId?: string;
   readonly computerId?: string;
   readonly localModel?: string;
 }
+
+export type SoulGrowthAuthorizationResult =
+  | { readonly authorized: true }
+  | {
+      readonly authorized: false;
+      readonly status: 403 | 404;
+      readonly code: "forbidden" | "agent_not_found" | "tenant_not_found";
+      readonly message: string;
+    };
 
 export type SoulGrowthDueSkipReason =
   | "disabled"
@@ -89,11 +97,12 @@ export interface SoulGrowthTickResult {
     | "reflected"
     | "skipped_airgap"
     | "failed";
+  readonly tenantId?: string;
   readonly agentId?: string;
   readonly outcome?: SoulGrowthRunNowOutcome | "skipped_airgap";
 }
 
-export interface SoulGrowthServiceOptions {
+export interface SoulGrowthServiceOptions extends SoulGrowthStoreOptions {
   readonly storageDir: string;
   readonly logger: Pick<AgentLogger, "log">;
   readonly modelCall?: ModelCall;
@@ -103,9 +112,12 @@ export interface SoulGrowthServiceOptions {
   /** Override for deterministic tests; defaults to node airgap runtime state. */
   readonly isAirgapEnabled?: () => boolean;
   /** Override for deterministic tests; defaults to checking loaded local models on the agent's computer. */
-  readonly hasReadyLocalModel?: (agentId: string) => boolean;
+  readonly hasReadyLocalModel?: (agentId: string, tenantId: string) => boolean;
   /** Override for deterministic tests; defaults to checking standby-only local models. */
-  readonly isLocalModelStandbyOnly?: (agentId: string) => boolean;
+  readonly isLocalModelStandbyOnly?: (
+    agentId: string,
+    tenantId: string,
+  ) => boolean;
   readonly now?: () => number;
   readonly startupDelayMs?: number;
   readonly tickEveryMs?: number;
@@ -118,6 +130,10 @@ export interface CachedInjectionSnapshot {
   readonly traits: readonly EvolvedTraitEntry[];
 }
 
+function scopeKey(tenantId: string, agentId: string): string {
+  return `${tenantId}\0${agentId}`;
+}
+
 function hasLoadedLocalModelInSnapshot(
   snapshot: LocalModelsSnapshot | undefined,
 ): boolean {
@@ -128,7 +144,7 @@ function hasLoadedLocalModelInSnapshot(
 }
 
 /**
- * Lightweight sidecar soul-growth scheduler and reflection engine.
+ * Lightweight tenant-scoped sidecar soul-growth scheduler and reflection engine.
  * Covers both `Another Me` and every ordinary `Helper` without touching
  * `agent_registrations`, `instructions`, `## Never`, `## Permanent Rules`,
  * `MEMORY.md`, or `style-profile.md`.
@@ -141,8 +157,14 @@ export class SoulGrowthService {
     computerId: string,
   ) => LocalModelsSnapshot | undefined;
   readonly #isAirgapEnabled: () => boolean;
-  readonly #hasReadyLocalModelOverride?: (agentId: string) => boolean;
-  readonly #isLocalModelStandbyOnlyOverride?: (agentId: string) => boolean;
+  readonly #hasReadyLocalModelOverride?: (
+    agentId: string,
+    tenantId: string,
+  ) => boolean;
+  readonly #isLocalModelStandbyOnlyOverride?: (
+    agentId: string,
+    tenantId: string,
+  ) => boolean;
   readonly #now: () => number;
   readonly #startupDelayMs: number;
   readonly #tickEveryMs: number;
@@ -151,8 +173,7 @@ export class SoulGrowthService {
 
   readonly #registeredAgents = new Map<string, SoulGrowthRegisteredAgent>();
   readonly #traitsCache = new Map<string, readonly EvolvedTraitEntry[]>();
-  #enabledCache: boolean = DEFAULT_SOUL_GROWTH_ENABLED;
-  #configCacheLoaded = false;
+  readonly #enabledCacheByTenant = new Map<string, boolean>();
 
   #startupTimer: ReturnType<typeof setTimeout> | undefined;
   #tickTimer: ReturnType<typeof setInterval> | undefined;
@@ -162,7 +183,11 @@ export class SoulGrowthService {
   #inFlightPromise: Promise<unknown> | undefined;
 
   constructor(options: SoulGrowthServiceOptions) {
-    this.#store = new SoulGrowthStore(options.storageDir);
+    this.#store = new SoulGrowthStore(options.storageDir, {
+      ...(options.beforeAtomicRenameForTest
+        ? { beforeAtomicRenameForTest: options.beforeAtomicRenameForTest }
+        : {}),
+    });
     this.#logger = options.logger;
     this.#modelCall = options.modelCall;
     this.#getLocalModelsSnapshot = options.getLocalModelsSnapshot;
@@ -182,25 +207,90 @@ export class SoulGrowthService {
     return this.#store.rootDir;
   }
 
+  tenantStorageDir(rawTenantId: string): string {
+    return this.#store.tenantDir(rawTenantId);
+  }
+
   registerAgent(metadata: SoulGrowthRegisteredAgent): void {
+    const tenantId = assertValidSoulGrowthTenantId(metadata.tenantId);
     const agentId = assertValidSoulGrowthAgentId(metadata.agentId);
-    const prev = this.#registeredAgents.get(agentId);
-    this.#registeredAgents.set(agentId, {
+    const key = scopeKey(tenantId, agentId);
+    const prev = this.#registeredAgents.get(key);
+    this.#registeredAgents.set(key, {
       ...prev,
       ...metadata,
+      tenantId,
       agentId,
     });
   }
 
-  async refreshCache(rawAgentId: string): Promise<CachedInjectionSnapshot> {
+  /**
+   * Authorizes tenant-level config operations against registered tenant scopes.
+   * Fails closed (404) when the tenant has no registered agents.
+   */
+  authorizeTenant(rawTenantId: string): SoulGrowthAuthorizationResult {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    for (const meta of this.#registeredAgents.values()) {
+      if (meta.tenantId === tenantId) {
+        return { authorized: true };
+      }
+    }
+    return {
+      authorized: false,
+      status: 404,
+      code: "tenant_not_found",
+      message: "Tenant is not registered for soul-growth",
+    };
+  }
+
+  /**
+   * Strictly authorizes `(tenantId, agentId)` ownership against registered
+   * agent metadata before reading, mutating, or triggering reflection.
+   * Returns 403 when `agentId` is registered under another tenant, or 404 when
+   * `(tenantId, agentId)` is not registered.
+   */
+  authorizeTenantAgent(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): SoulGrowthAuthorizationResult {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+    if (this.#registeredAgents.has(scopeKey(tenantId, agentId))) {
+      return { authorized: true };
+    }
+    for (const meta of this.#registeredAgents.values()) {
+      if (
+        meta.tenantId !== tenantId &&
+        (meta.agentId === agentId || meta.rawAgentId === agentId)
+      ) {
+        return {
+          authorized: false,
+          status: 403,
+          code: "forbidden",
+          message: "Cross-tenant soul-growth access denied",
+        };
+      }
+    }
+    return {
+      authorized: false,
+      status: 404,
+      code: "agent_not_found",
+      message: "Agent is not registered for this tenant",
+    };
+  }
+
+  async refreshCache(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): Promise<CachedInjectionSnapshot> {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
     const agentId = assertValidSoulGrowthAgentId(rawAgentId);
     const [config, doc] = await Promise.all([
-      this.#store.getConfig(),
-      this.#store.readTraitsDocument(agentId),
+      this.#store.getConfig(tenantId),
+      this.#store.readTraitsDocument(tenantId, agentId),
     ]);
-    this.#enabledCache = config.enabled;
-    this.#configCacheLoaded = true;
-    this.#traitsCache.set(agentId, doc.traits);
+    this.#enabledCacheByTenant.set(tenantId, config.enabled);
+    this.#traitsCache.set(scopeKey(tenantId, agentId), doc.traits);
     return {
       enabled: config.enabled,
       traits: doc.traits,
@@ -208,130 +298,181 @@ export class SoulGrowthService {
   }
 
   /**
-   * Synchronous read for `prepareInput`. Uses the warm in-memory cache first
-   * and falls back to reading the single local `<agentId>.md` and `state.json`
-   * files (zero network round trips, zero directory walks).
+   * Synchronous read for `prepareInput`. Uses the warm tenant-scoped in-memory
+   * cache first and falls back to symlink-safe `O_NOFOLLOW` local file reads
+   * (zero network round trips, zero directory walks; fails closed on symlinks).
    */
-  getCachedInjectionTraits(rawAgentId: string): CachedInjectionSnapshot {
+  getCachedInjectionTraits(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): CachedInjectionSnapshot {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
     const agentId = assertValidSoulGrowthAgentId(rawAgentId);
-    if (!this.#configCacheLoaded) {
-      this.#hydrateConfigSync();
+    const key = scopeKey(tenantId, agentId);
+
+    const enabled = this.#enabledCacheByTenant.has(tenantId)
+      ? this.#enabledCacheByTenant.get(tenantId)!
+      : this.#hydrateConfigSync(tenantId);
+
+    if (!enabled) {
+      return { enabled: false, traits: [] };
     }
-    if (!this.#traitsCache.has(agentId)) {
-      this.#hydrateAgentTraitsSync(agentId);
-    }
+
+    const traits = this.#traitsCache.has(key)
+      ? this.#traitsCache.get(key)!
+      : this.#hydrateAgentTraitsSync(tenantId, agentId);
+
     return {
-      enabled: this.#enabledCache,
-      traits: this.#traitsCache.get(agentId) ?? [],
+      enabled,
+      traits,
     };
   }
 
-  #hydrateConfigSync(): void {
-    this.#configCacheLoaded = true;
+  #hydrateConfigSync(tenantId: string): boolean {
     try {
-      const raw = readFileSync(
-        path.join(this.#store.rootDir, "state.json"),
-        "utf8",
-      );
-      const parsed = JSON.parse(raw) as {
-        readonly config?: { readonly enabled?: unknown };
-      };
-      this.#enabledCache =
-        typeof parsed?.config?.enabled === "boolean"
-          ? parsed.config.enabled
-          : DEFAULT_SOUL_GROWTH_ENABLED;
-    } catch {
-      this.#enabledCache = DEFAULT_SOUL_GROWTH_ENABLED;
+      const state = this.#store.readStateSync(tenantId);
+      this.#enabledCacheByTenant.set(tenantId, state.config.enabled);
+      return state.config.enabled;
+    } catch (error) {
+      this.#logger.log("warn", "soul_growth.sync_config_hydration_rejected", {
+        tenant_id: tenantId,
+        symlink_violation: error instanceof SoulGrowthSymlinkError,
+        error,
+      });
+      // Fail closed on symlink / unreadable state: never flip enabled to true.
+      return false;
     }
   }
 
-  #hydrateAgentTraitsSync(agentId: string): void {
+  #hydrateAgentTraitsSync(
+    tenantId: string,
+    agentId: string,
+  ): readonly EvolvedTraitEntry[] {
     try {
-      const raw = readFileSync(
-        path.join(this.#store.rootDir, `${agentId}.md`),
-        "utf8",
-      );
-      this.#traitsCache.set(agentId, parseTraitsMarkdown(raw).traits);
-    } catch {
-      this.#traitsCache.set(agentId, []);
+      const doc = this.#store.readTraitsDocumentSync(tenantId, agentId);
+      this.#traitsCache.set(scopeKey(tenantId, agentId), doc.traits);
+      return doc.traits;
+    } catch (error) {
+      this.#logger.log("warn", "soul_growth.sync_traits_hydration_rejected", {
+        tenant_id: tenantId,
+        agent_id: agentId,
+        symlink_violation: error instanceof SoulGrowthSymlinkError,
+        error,
+      });
+      // Fail closed on symlink / unreadable file: never inject untrusted data.
+      return [];
     }
   }
 
   async recordDirectUserMessage(
+    rawTenantId: string,
     rawAgentId: string,
     message: SoulGrowthDirectMessage,
   ): Promise<void> {
-    await this.#store.appendDirectUserMessage(rawAgentId, message);
+    await this.#store.appendDirectUserMessage(rawTenantId, rawAgentId, message);
   }
 
-  async getStatus(rawAgentId: string): Promise<SoulGrowthStatusSnapshot> {
-    const status = await this.#store.getStatus(rawAgentId);
-    this.#enabledCache = status.config.enabled;
-    this.#configCacheLoaded = true;
-    this.#traitsCache.set(status.agentId, status.traits);
+  async getStatus(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): Promise<SoulGrowthStatusSnapshot> {
+    const status = await this.#store.getStatus(rawTenantId, rawAgentId);
+    this.#enabledCacheByTenant.set(status.tenantId, status.config.enabled);
+    this.#traitsCache.set(
+      scopeKey(status.tenantId, status.agentId),
+      status.traits,
+    );
     return status;
   }
 
-  async updateConfig(patch: SoulGrowthConfigPatch): Promise<SoulGrowthConfig> {
-    const config = await this.#store.updateConfig(patch);
-    this.#enabledCache = config.enabled;
-    this.#configCacheLoaded = true;
+  async updateConfig(
+    rawTenantId: string,
+    patch: SoulGrowthConfigPatch,
+  ): Promise<SoulGrowthConfig> {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const config = await this.#store.updateConfig(tenantId, patch);
+    this.#enabledCacheByTenant.set(tenantId, config.enabled);
     return config;
   }
 
   async deleteTrait(
+    rawTenantId: string,
     rawAgentId: string,
     traitId: string,
   ): Promise<{
     readonly removed: boolean;
     readonly status: SoulGrowthStatusSnapshot;
   }> {
-    const result = await this.#store.deleteTrait(rawAgentId, traitId);
-    this.#traitsCache.set(result.status.agentId, result.status.traits);
+    const result = await this.#store.deleteTrait(
+      rawTenantId,
+      rawAgentId,
+      traitId,
+    );
+    this.#traitsCache.set(
+      scopeKey(result.status.tenantId, result.status.agentId),
+      result.status.traits,
+    );
     return result;
   }
 
   async toggleLockTrait(
+    rawTenantId: string,
     rawAgentId: string,
     traitId: string,
   ): Promise<{
     readonly locked?: boolean;
     readonly status: SoulGrowthStatusSnapshot;
   }> {
-    const result = await this.#store.toggleLockTrait(rawAgentId, traitId);
-    this.#traitsCache.set(result.status.agentId, result.status.traits);
+    const result = await this.#store.toggleLockTrait(
+      rawTenantId,
+      rawAgentId,
+      traitId,
+    );
+    this.#traitsCache.set(
+      scopeKey(result.status.tenantId, result.status.agentId),
+      result.status.traits,
+    );
     return result;
   }
 
-  async restoreReplacedTrait(rawAgentId: string): Promise<{
+  async restoreReplacedTrait(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): Promise<{
     readonly restored: boolean;
     readonly reason?: "nothing_to_restore" | "all_locked" | "unchanged";
     readonly status: SoulGrowthStatusSnapshot;
   }> {
     const result = await this.#store.restoreReplacedTrait(
+      rawTenantId,
       rawAgentId,
       this.#now(),
     );
-    this.#traitsCache.set(result.status.agentId, result.status.traits);
+    this.#traitsCache.set(
+      scopeKey(result.status.tenantId, result.status.agentId),
+      result.status.traits,
+    );
     return result;
   }
 
   /**
    * Five-gate eligibility check for scheduled background reflection:
-   * 1. Global `enabled === true`
+   * 1. Tenant `enabled === true`
    * 2. Cooldown elapsed since `lastRunAt` (`everyDays`, or `min(everyDays, 12h)` after failure/airgap skip)
    * 3. Latest trait date in `<agentId>.md` is older than `everyDays`
    * 4. At least 12 unread direct non-automated human messages since `readUpTo`
    * 5. Prompt-cache protection window: at least 30 minutes quiet since last user message
    */
   async isDue(
+    rawTenantId: string,
     rawAgentId: string,
     nowMs: number = this.#now(),
   ): Promise<SoulGrowthDueCheck> {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
     const agentId = assertValidSoulGrowthAgentId(rawAgentId);
     const [stateFile, doc] = await Promise.all([
-      this.#store.readState(),
-      this.#store.readTraitsDocument(agentId),
+      this.#store.readState(tenantId),
+      this.#store.readTraitsDocument(tenantId, agentId),
     ]);
     if (!stateFile.config.enabled) {
       return { due: false, reason: "disabled" };
@@ -360,6 +501,7 @@ export class SoulGrowthService {
     }
 
     const unread = await this.#store.readDirectMessagesSince(
+      tenantId,
       agentId,
       agentState.readUpTo,
     );
@@ -416,44 +558,75 @@ export class SoulGrowthService {
 
   /**
    * Executes one scheduled scheduler tick. Uses a non-blocking in-process mutex
-   * and reflects at most ONE due agent per tick.
+   * and reflects at most ONE due `(tenantId, agentId)` scope per tick.
    */
   async runScheduledTick(): Promise<SoulGrowthTickResult> {
     if (this.#reflectionInFlight) {
       return { status: "busy" };
     }
-    const stateFile = await this.#store.readState();
-    this.#enabledCache = stateFile.config.enabled;
-    this.#configCacheLoaded = true;
-    if (!stateFile.config.enabled) {
-      return { status: "disabled" };
+
+    const candidates = new Map<string, SoulGrowthAgentScope>();
+    for (const meta of this.#registeredAgents.values()) {
+      candidates.set(scopeKey(meta.tenantId, meta.agentId), {
+        tenantId: meta.tenantId,
+        agentId: meta.agentId,
+      });
+    }
+    for (const stored of await this.#store.listStoredAgentScopes()) {
+      candidates.set(scopeKey(stored.tenantId, stored.agentId), stored);
     }
 
-    const candidates = new Set<string>();
-    for (const id of this.#registeredAgents.keys()) candidates.add(id);
-    for (const id of Object.keys(stateFile.agents)) candidates.add(id);
+    if (candidates.size === 0) {
+      return { status: "idle" };
+    }
 
     const nowMs = this.#now();
-    for (const agentId of candidates) {
-      const check = await this.isDue(agentId, nowMs);
+    let sawEnabledCandidate = false;
+    let sawDisabledCandidate = false;
+
+    for (const scope of candidates.values()) {
+      const stateFile = await this.#store.readState(scope.tenantId);
+      this.#enabledCacheByTenant.set(scope.tenantId, stateFile.config.enabled);
+      if (!stateFile.config.enabled) {
+        sawDisabledCandidate = true;
+        continue;
+      }
+      sawEnabledCandidate = true;
+
+      const check = await this.isDue(scope.tenantId, scope.agentId, nowMs);
       if (!check.due) continue;
 
       this.#reflectionInFlight = true;
-      const task = this.#executeReflection(agentId, "scheduled");
+      const task = this.#executeReflection(
+        scope.tenantId,
+        scope.agentId,
+        "scheduled",
+      );
       this.#inFlightPromise = task;
       try {
         const result = await task;
         if (result.outcome === "airgap_no_local_model") {
           return {
             status: "skipped_airgap",
-            agentId,
+            tenantId: scope.tenantId,
+            agentId: scope.agentId,
             outcome: "skipped_airgap",
           };
         }
         if (result.outcome === "failed") {
-          return { status: "failed", agentId, outcome: "failed" };
+          return {
+            status: "failed",
+            tenantId: scope.tenantId,
+            agentId: scope.agentId,
+            outcome: "failed",
+          };
         }
-        return { status: "reflected", agentId, outcome: result.outcome };
+        return {
+          status: "reflected",
+          tenantId: scope.tenantId,
+          agentId: scope.agentId,
+          outcome: result.outcome,
+        };
       } finally {
         this.#reflectionInFlight = false;
         if (this.#inFlightPromise === task) {
@@ -462,21 +635,29 @@ export class SoulGrowthService {
       }
     }
 
+    if (!sawEnabledCandidate && sawDisabledCandidate) {
+      return { status: "disabled" };
+    }
     return { status: "idle" };
   }
 
   /**
-   * Manually triggers one immediate reflection for `agentId`, bypassing the
-   * periodic day cooldown and 30-minute quiet window while strictly preserving
-   * the three-layer guard, airgap local-model rules, and concurrent-edit safety.
+   * Manually triggers one immediate reflection for `(tenantId, agentId)`,
+   * bypassing the periodic day cooldown and 30-minute quiet window while
+   * strictly preserving the three-layer guard, airgap local-model rules, and
+   * concurrent-edit safety.
    */
-  async runNow(rawAgentId: string): Promise<SoulGrowthRunNowResult> {
+  async runNow(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): Promise<SoulGrowthRunNowResult> {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
     const agentId = assertValidSoulGrowthAgentId(rawAgentId);
     if (this.#reflectionInFlight) {
       await this.#inFlightPromise?.catch(() => undefined);
     }
     this.#reflectionInFlight = true;
-    const task = this.#executeReflection(agentId, "manual");
+    const task = this.#executeReflection(tenantId, agentId, "manual");
     this.#inFlightPromise = task;
     try {
       return await task;
@@ -488,11 +669,11 @@ export class SoulGrowthService {
     }
   }
 
-  #hasReadyLocalModel(agentId: string): boolean {
+  #hasReadyLocalModel(tenantId: string, agentId: string): boolean {
     if (this.#hasReadyLocalModelOverride) {
-      return this.#hasReadyLocalModelOverride(agentId);
+      return this.#hasReadyLocalModelOverride(agentId, tenantId);
     }
-    const meta = this.#registeredAgents.get(agentId);
+    const meta = this.#registeredAgents.get(scopeKey(tenantId, agentId));
     if (!meta?.computerId || !this.#getLocalModelsSnapshot) {
       return false;
     }
@@ -501,11 +682,11 @@ export class SoulGrowthService {
     );
   }
 
-  #isStandbyOnlyLocal(agentId: string): boolean {
+  #isStandbyOnlyLocal(tenantId: string, agentId: string): boolean {
     if (this.#isLocalModelStandbyOnlyOverride) {
-      return this.#isLocalModelStandbyOnlyOverride(agentId);
+      return this.#isLocalModelStandbyOnlyOverride(agentId, tenantId);
     }
-    const meta = this.#registeredAgents.get(agentId);
+    const meta = this.#registeredAgents.get(scopeKey(tenantId, agentId));
     if (!meta?.computerId || !this.#getLocalModelsSnapshot) {
       return false;
     }
@@ -515,12 +696,15 @@ export class SoulGrowthService {
     return isLocalPiModelWakeableStandby(snapshot, meta.localModel);
   }
 
-  #buildModelTarget(agentId: string, airgap: boolean): ModelTarget {
-    const meta = this.#registeredAgents.get(agentId);
-    const owner =
-      meta?.tenantId && meta.ownerActorId
-        ? { tenantId: meta.tenantId, ownerActorId: meta.ownerActorId }
-        : undefined;
+  #buildModelTarget(
+    tenantId: string,
+    agentId: string,
+    airgap: boolean,
+  ): ModelTarget {
+    const meta = this.#registeredAgents.get(scopeKey(tenantId, agentId));
+    const owner = meta?.ownerActorId
+      ? { tenantId, ownerActorId: meta.ownerActorId }
+      : undefined;
     return {
       ...(owner ? { owner } : {}),
       ...(airgap ? { preferHeterogeneousFrom: { localOnly: true } } : {}),
@@ -528,6 +712,7 @@ export class SoulGrowthService {
   }
 
   async #executeReflection(
+    tenantId: string,
     agentId: string,
     mode: "scheduled" | "manual",
   ): Promise<SoulGrowthRunNowResult> {
@@ -536,8 +721,9 @@ export class SoulGrowthService {
     const airgap = this.#isAirgapEnabled();
 
     // Airgap mode: strictly local already-loaded model only, zero network, zero cold wake.
-    if (airgap && !this.#hasReadyLocalModel(agentId)) {
+    if (airgap && !this.#hasReadyLocalModel(tenantId, agentId)) {
       await this.#store.updateAgentState(
+        tenantId,
         agentId,
         {
           lastRunAt: nowIso,
@@ -546,54 +732,58 @@ export class SoulGrowthService {
         ["error"],
       );
       this.#logger.log("info", "soul_growth.skipped_airgap", {
+        tenant_id: tenantId,
         agent_id: agentId,
         mode,
       });
       return {
         outcome: "airgap_no_local_model",
-        status: await this.getStatus(agentId),
+        status: await this.getStatus(tenantId, agentId),
       };
     }
 
     // Never wake a sleeping/standby local model for background soul-growth.
-    if (!airgap && this.#isStandbyOnlyLocal(agentId)) {
+    if (!airgap && this.#isStandbyOnlyLocal(tenantId, agentId)) {
       this.#logger.log("info", "soul_growth.skipped_standby_local_model", {
+        tenant_id: tenantId,
         agent_id: agentId,
         mode,
       });
       return {
         outcome: "unchanged",
-        status: await this.getStatus(agentId),
+        status: await this.getStatus(tenantId, agentId),
       };
     }
 
-    const stateFile = await this.#store.readState();
+    const stateFile = await this.#store.readState(tenantId);
     const agentState = stateFile.agents[agentId] ?? {};
     const unread = await this.#store.readDirectMessagesSince(
+      tenantId,
       agentId,
       agentState.readUpTo,
     );
     if (unread.totalUnreadCount < this.#minDirectMessages) {
       return {
         outcome: "insufficient_messages",
-        status: await this.getStatus(agentId),
+        status: await this.getStatus(tenantId, agentId),
       };
     }
 
     if (!this.#modelCall) {
       if (airgap) {
         await this.#store.updateAgentState(
+          tenantId,
           agentId,
           { lastRunAt: nowIso, outcome: "skipped_airgap" },
           ["error"],
         );
         return {
           outcome: "airgap_no_local_model",
-          status: await this.getStatus(agentId),
+          status: await this.getStatus(tenantId, agentId),
         };
       }
       const errorMessage = "Model runtime is not available right now";
-      await this.#store.updateAgentState(agentId, {
+      await this.#store.updateAgentState(tenantId, agentId, {
         lastRunAt: nowIso,
         outcome: "failed",
         error: errorMessage,
@@ -601,13 +791,13 @@ export class SoulGrowthService {
       return {
         outcome: "failed",
         error: errorMessage,
-        status: await this.getStatus(agentId),
+        status: await this.getStatus(tenantId, agentId),
       };
     }
 
-    const beforeDoc = await this.#store.readTraitsDocument(agentId);
+    const beforeDoc = await this.#store.readTraitsDocument(tenantId, agentId);
     const beforeHash = beforeDoc.contentHash;
-    const meta = this.#registeredAgents.get(agentId);
+    const meta = this.#registeredAgents.get(scopeKey(tenantId, agentId));
     const prompt = buildReflectionPrompt({
       agentName: meta?.agentName,
       agentInstructions: meta?.agentInstructions,
@@ -616,11 +806,11 @@ export class SoulGrowthService {
     });
 
     try {
-      const target = this.#buildModelTarget(agentId, airgap);
+      const target = this.#buildModelTarget(tenantId, agentId, airgap);
       const response = await this.#modelCall.call({
         ...target,
         kind: "insight",
-        key: `soul-growth:${agentId}:${unread.latestMessageId ?? nowIso}`,
+        key: `soul-growth:${tenantId}:${agentId}:${unread.latestMessageId ?? nowIso}`,
         effort: "none",
         instructions: prompt.instructions,
         input: prompt.input,
@@ -637,6 +827,7 @@ export class SoulGrowthService {
 
       if (rawTrait === null || rawTrait === undefined || rawTrait === "") {
         await this.#store.updateAgentState(
+          tenantId,
           agentId,
           {
             lastRunAt: nowIso,
@@ -649,12 +840,13 @@ export class SoulGrowthService {
         );
         return {
           outcome: "unchanged",
-          status: await this.getStatus(agentId),
+          status: await this.getStatus(tenantId, agentId),
         };
       }
 
       if (typeof rawTrait !== "string") {
         await this.#store.updateAgentState(
+          tenantId,
           agentId,
           {
             lastRunAt: nowIso,
@@ -668,7 +860,7 @@ export class SoulGrowthService {
         return {
           outcome: "unchanged",
           rejectedReason: "invalid_syntax",
-          status: await this.getStatus(agentId),
+          status: await this.getStatus(tenantId, agentId),
         };
       }
 
@@ -677,11 +869,13 @@ export class SoulGrowthService {
       });
       if (!guardDecision.allowed) {
         this.#logger.log("warn", "soul_growth.trait_rejected", {
+          tenant_id: tenantId,
           agent_id: agentId,
           reason: guardDecision.reason,
           detail: guardDecision.detail,
         });
         await this.#store.updateAgentState(
+          tenantId,
           agentId,
           {
             lastRunAt: nowIso,
@@ -695,19 +889,24 @@ export class SoulGrowthService {
         return {
           outcome: "unchanged",
           rejectedReason: guardDecision.reason,
-          status: await this.getStatus(agentId),
+          status: await this.getStatus(tenantId, agentId),
         };
       }
 
-      const applied = await this.#store.applyReflectionTrait(agentId, {
-        trait: guardDecision.trait,
-        date: formatUtcDate(nowMs),
-        replaces,
-        expectedHash: beforeHash,
-      });
+      const applied = await this.#store.applyReflectionTrait(
+        tenantId,
+        agentId,
+        {
+          trait: guardDecision.trait,
+          date: formatUtcDate(nowMs),
+          replaces,
+          expectedHash: beforeHash,
+        },
+      );
 
       if (applied.status === "added") {
         await this.#store.updateAgentState(
+          tenantId,
           agentId,
           {
             lastRunAt: nowIso,
@@ -720,8 +919,9 @@ export class SoulGrowthService {
           },
           ["error", "replacedTrait", "replacedAt"],
         );
-        const status = await this.getStatus(agentId);
+        const status = await this.getStatus(tenantId, agentId);
         this.#logger.log("info", "soul_growth.trait_added", {
+          tenant_id: tenantId,
           agent_id: agentId,
           downgraded_replace: applied.downgradedReplace,
           evicted_oldest: Boolean(applied.evictedTrait),
@@ -735,6 +935,7 @@ export class SoulGrowthService {
 
       if (applied.status === "replaced") {
         await this.#store.updateAgentState(
+          tenantId,
           agentId,
           {
             lastRunAt: nowIso,
@@ -749,8 +950,9 @@ export class SoulGrowthService {
           },
           ["error"],
         );
-        const status = await this.getStatus(agentId);
+        const status = await this.getStatus(tenantId, agentId);
         this.#logger.log("info", "soul_growth.trait_replaced", {
+          tenant_id: tenantId,
           agent_id: agentId,
         });
         return {
@@ -762,6 +964,7 @@ export class SoulGrowthService {
       }
 
       await this.#store.updateAgentState(
+        tenantId,
         agentId,
         {
           lastRunAt: nowIso,
@@ -774,7 +977,7 @@ export class SoulGrowthService {
       );
       return {
         outcome: "unchanged",
-        status: await this.getStatus(agentId),
+        status: await this.getStatus(tenantId, agentId),
       };
     } catch (error) {
       if (
@@ -783,30 +986,32 @@ export class SoulGrowthService {
       ) {
         if (airgap) {
           await this.#store.updateAgentState(
+            tenantId,
             agentId,
             { lastRunAt: nowIso, outcome: "skipped_airgap" },
             ["error"],
           );
           return {
             outcome: "airgap_no_local_model",
-            status: await this.getStatus(agentId),
+            status: await this.getStatus(tenantId, agentId),
           };
         }
         return {
           outcome: "unchanged",
-          status: await this.getStatus(agentId),
+          status: await this.getStatus(tenantId, agentId),
         };
       }
       const message =
         error instanceof Error
           ? error.message
           : "Soul-growth reflection failed";
-      await this.#store.updateAgentState(agentId, {
+      await this.#store.updateAgentState(tenantId, agentId, {
         lastRunAt: nowIso,
         outcome: "failed",
         error: message,
       });
       this.#logger.log("warn", "soul_growth.reflection_failed", {
+        tenant_id: tenantId,
         agent_id: agentId,
         mode,
         error,
@@ -814,7 +1019,7 @@ export class SoulGrowthService {
       return {
         outcome: "failed",
         error: message,
-        status: await this.getStatus(agentId),
+        status: await this.getStatus(tenantId, agentId),
       };
     }
   }

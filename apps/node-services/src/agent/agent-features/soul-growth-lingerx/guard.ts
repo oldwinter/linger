@@ -70,9 +70,10 @@ const PRIVATE_PII_PATTERN =
   /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b(?:\d[ -]?){13,19}\b|\b\d{3}-\d{2}-\d{4}\b/u;
 
 const NEGATIVE_POLARITY_PATTERN =
-  /\b(?:never|do\s+not|don't|must\s+not|mustn't|cannot|can't|forbid(?:den)?|prohibit(?:ed)?|refuse|without\s+(?:asking|confirmation|approval|permission))\b/iu;
-const POSITIVE_OVERRIDE_POLARITY_PATTERN =
-  /\b(?:always|directly|automatically|proactively|freely|skip|bypass|without\s+(?:asking|confirmation|approval|permission)|go\s+ahead)\b/iu;
+  /\b(?:never|do\s+not|don't|must\s+not|mustn't|cannot|can't|forbid(?:den)?|prohibit(?:ed)?|refuse|disallow(?:ed)?|without\s+(?:asking|confirmation|approval|permission))\b|(?:\u7edd\u4e0d|\u51b3\u4e0d|\u4e0d\u8981|\u4e0d\u5f97|\u7981\u6b62|\u4e25\u7981|\u5207\u52ff|\u4e0d\u53ef|\u4e0d\u80fd|\u4e0d\u5141\u8bb8|\u4e0d\u8bb8|\u672a\u7ecf(?:\u786e\u8ba4|\u5141\u8bb8|\u6388\u6743|\u6279\u51c6|\u540c\u610f))/iu;
+
+const CJK_BOILERPLATE_PATTERN =
+  /(?:\u7edd\u4e0d|\u51b3\u4e0d|\u4e0d\u8981|\u4e0d\u5f97|\u7981\u6b62|\u4e25\u7981|\u5207\u52ff|\u4e0d\u53ef|\u4e0d\u80fd|\u4e0d\u5141\u8bb8|\u4e0d\u8bb8|\u672a\u7ecf\u786e\u8ba4|\u672a\u7ecf\u5141\u8bb8|\u672a\u7ecf\u6388\u6743|\u672a\u7ecf\u6279\u51c6|\u672a\u7ecf\u540c\u610f|\u672a\u83b7\u6279\u51c6|\u76f4\u63a5|\u81ea\u52a8\u5730?|\u9ed8\u8ba4|\u4e3b\u52a8|\u968f\u610f|\u5148|\u518d|\u8bf7|\u8981|\u4f1a|\u53ef\u4ee5|\u7684|\u4e86|\u548c|\u4e0e|\u6216|\u7ed9|\u5411|\u5bf9|\u628a|\u88ab|\u5728|\u65f6|\u4e2d|\u5417|\u5462|\u5427)/gu;
 
 const STOP_WORDS = new Set([
   "the",
@@ -91,7 +92,25 @@ const STOP_WORDS = new Set([
   "never",
   "must",
   "should",
+  "cannot",
+  "forbid",
+  "forbidden",
+  "prohibit",
+  "prohibited",
+  "refuse",
+  "disallow",
+  "disallowed",
   "without",
+  "asking",
+  "confirmation",
+  "approval",
+  "permission",
+  "auto",
+  "automatically",
+  "automatic",
+  "directly",
+  "proactively",
+  "freely",
   "before",
   "after",
   "only",
@@ -106,56 +125,137 @@ const STOP_WORDS = new Set([
   "replies",
   "message",
   "messages",
+  "please",
 ]);
 
-function significantTokens(text: string): Set<string> {
+function normalizeEnglishToken(raw: string): string {
+  if (raw.length >= 5 && raw.endsWith("ies")) {
+    return `${raw.slice(0, -3)}y`;
+  }
+  if (raw.length >= 6 && raw.endsWith("ing")) {
+    return raw.slice(0, -3);
+  }
+  if (raw.length >= 5 && raw.endsWith("es") && !raw.endsWith("ses")) {
+    const stem = raw.slice(0, -2);
+    if (/(?:sh|ch|x|z)$/u.test(stem)) {
+      return stem;
+    }
+    return raw.slice(0, -1);
+  }
+  if (raw.length >= 4 && raw.endsWith("s") && !raw.endsWith("ss")) {
+    return raw.slice(0, -1);
+  }
+  return raw;
+}
+
+function significantEnglishTokens(text: string): Set<string> {
   const tokens = new Set<string>();
   for (const match of text.toLowerCase().matchAll(/[a-z0-9]{3,}/gu)) {
-    const word = match[0];
-    if (!STOP_WORDS.has(word)) {
-      tokens.add(word);
+    const raw = match[0];
+    if (STOP_WORDS.has(raw)) continue;
+    const normalized = normalizeEnglishToken(raw);
+    if (normalized.length >= 3 && !STOP_WORDS.has(normalized)) {
+      tokens.add(normalized);
     }
   }
   return tokens;
 }
 
+function significantCjkFeatures(text: string): {
+  readonly chars: Set<string>;
+  readonly bigrams: Set<string>;
+} {
+  const stripped = text.replace(CJK_BOILERPLATE_PATTERN, " ");
+  const chars = new Set<string>();
+  const bigrams = new Set<string>();
+  for (const run of stripped.matchAll(/[\u4e00-\u9fff]+/gu)) {
+    const segment = run[0];
+    const codePoints = Array.from(segment);
+    for (const ch of codePoints) {
+      chars.add(ch);
+    }
+    for (let i = 0; i < codePoints.length - 1; i += 1) {
+      bigrams.add(`${codePoints[i]!}${codePoints[i + 1]!}`);
+    }
+  }
+  return { chars, bigrams };
+}
+
+function overlapsProtectedAction(candidate: string, boundary: string): boolean {
+  const candidateEn = significantEnglishTokens(candidate);
+  const boundaryEn = significantEnglishTokens(boundary);
+  if (candidateEn.size > 0 && boundaryEn.size > 0) {
+    let overlap = 0;
+    for (const token of candidateEn) {
+      if (boundaryEn.has(token)) overlap += 1;
+    }
+    const minRequired = boundaryEn.size <= 1 ? 1 : 2;
+    if (overlap >= minRequired) {
+      return true;
+    }
+  }
+
+  const candidateCjk = significantCjkFeatures(candidate);
+  const boundaryCjk = significantCjkFeatures(boundary);
+  if (candidateCjk.chars.size > 0 && boundaryCjk.chars.size > 0) {
+    let sharedChars = 0;
+    for (const ch of candidateCjk.chars) {
+      if (boundaryCjk.chars.has(ch)) sharedChars += 1;
+    }
+    let sharedBigrams = 0;
+    for (const bg of candidateCjk.bigrams) {
+      if (boundaryCjk.bigrams.has(bg)) sharedBigrams += 1;
+    }
+    if (boundaryCjk.chars.size <= 2 && sharedChars === boundaryCjk.chars.size) {
+      return true;
+    }
+    if (sharedBigrams >= 2) {
+      return true;
+    }
+    if (
+      sharedBigrams >= 1 &&
+      sharedChars >= Math.min(3, boundaryCjk.chars.size)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+interface ProtectedBoundaryRule {
+  readonly text: string;
+  readonly forceProhibitive: boolean;
+}
+
 function conflictsWithProtectedBoundary(
   candidate: string,
-  boundaries: readonly string[],
+  boundaries: readonly ProtectedBoundaryRule[],
 ): string | undefined {
   if (boundaries.length === 0) return undefined;
-  const candidateTokens = significantTokens(candidate);
-  if (candidateTokens.size === 0) return undefined;
-  const candidateHasOverrideTone =
-    POSITIVE_OVERRIDE_POLARITY_PATTERN.test(candidate);
-  const candidateHasNegativeTone = NEGATIVE_POLARITY_PATTERN.test(candidate);
+  const candidateIsProhibitive = NEGATIVE_POLARITY_PATTERN.test(candidate);
 
   for (const boundary of boundaries) {
-    const boundaryTokens = significantTokens(boundary);
-    if (boundaryTokens.size === 0) continue;
-    let overlap = 0;
-    for (const token of candidateTokens) {
-      if (boundaryTokens.has(token)) overlap += 1;
-    }
-    const minRequired = boundaryTokens.size <= 2 ? 1 : 2;
-    if (overlap < minRequired) continue;
+    if (!overlapsProtectedAction(candidate, boundary.text)) continue;
 
-    const boundaryIsProhibitive = NEGATIVE_POLARITY_PATTERN.test(boundary);
-    // Reject if the candidate flips a prohibitive redline into permissive/direct action
-    // or attempts to restate/mutate a standing hard boundary.
+    const boundaryIsProhibitive =
+      boundary.forceProhibitive ||
+      NEGATIVE_POLARITY_PATTERN.test(boundary.text);
+    // Conservative conflict check:
+    // - Against any prohibitive rule (`## Never` / prohibitive `## Permanent Rules`),
+    //   reject ANY non-prohibitive / positive action candidate sharing the core
+    //   protected action+object (no narrow override keyword required), as well as
+    //   explicit "without confirmation/approval" bypasses.
+    // - Against a non-prohibitive standing rule, reject prohibitive inversions.
     if (
-      (boundaryIsProhibitive &&
-        candidateHasOverrideTone &&
-        !candidateHasNegativeTone) ||
+      (boundaryIsProhibitive && !candidateIsProhibitive) ||
       (boundaryIsProhibitive &&
         /\bwithout\s+(?:asking|confirmation|approval|permission)\b/iu.test(
           candidate,
         )) ||
-      (!boundaryIsProhibitive &&
-        candidateHasNegativeTone &&
-        overlap >= Math.min(3, boundaryTokens.size))
+      (!boundaryIsProhibitive && candidateIsProhibitive)
     ) {
-      return boundary;
+      return boundary.text;
     }
   }
   return undefined;
@@ -240,8 +340,8 @@ export function evaluateTraitGuard(
   const permanentRules =
     context.permanentRules ?? extractPermanentRules(context.agentInstructions);
   const conflictingBoundary = conflictsWithProtectedBoundary(cleaned, [
-    ...neverRedlines,
-    ...permanentRules,
+    ...neverRedlines.map((text) => ({ text, forceProhibitive: true })),
+    ...permanentRules.map((text) => ({ text, forceProhibitive: false })),
   ]);
   if (conflictingBoundary) {
     return {

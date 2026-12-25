@@ -37,6 +37,7 @@ export interface SoulGrowthConfigState {
 }
 
 export interface SoulGrowthConfigPatchInput {
+  readonly tenantId: string;
   readonly enabled?: boolean;
   readonly everyDays?: number;
 }
@@ -54,6 +55,7 @@ export interface SoulGrowthAgentRunState {
 }
 
 export interface SoulGrowthStatusResponse {
+  readonly tenantId: string;
   readonly agentId: string;
   readonly config: SoulGrowthConfigState;
   readonly traits: readonly SoulGrowthTraitItem[];
@@ -70,11 +72,13 @@ export interface SoulGrowthRunNowResponse {
 }
 
 export interface SoulGrowthTraitMutationInput {
+  readonly tenantId: string;
   readonly agentId: string;
   readonly traitId: string;
 }
 
-export interface SoulGrowthAgentOnlyInput {
+export interface SoulGrowthAgentScopeInput {
+  readonly tenantId: string;
   readonly agentId: string;
 }
 
@@ -95,11 +99,13 @@ export interface SoulGrowthRestoreReplacedResponse {
 }
 
 export interface DesktopSoulGrowthApi {
-  getStatus(agentId: string): Promise<SoulGrowthStatusResponse>;
+  getStatus(
+    input: SoulGrowthAgentScopeInput,
+  ): Promise<SoulGrowthStatusResponse>;
   updateConfig(
     patch: SoulGrowthConfigPatchInput,
   ): Promise<SoulGrowthConfigState>;
-  runNow(agentId: string): Promise<SoulGrowthRunNowResponse>;
+  runNow(input: SoulGrowthAgentScopeInput): Promise<SoulGrowthRunNowResponse>;
   deleteTrait(
     input: SoulGrowthTraitMutationInput,
   ): Promise<SoulGrowthDeleteTraitResponse>;
@@ -107,7 +113,7 @@ export interface DesktopSoulGrowthApi {
     input: SoulGrowthTraitMutationInput,
   ): Promise<SoulGrowthToggleLockResponse>;
   restoreReplacedTrait(
-    input: SoulGrowthAgentOnlyInput,
+    input: SoulGrowthAgentScopeInput,
   ): Promise<SoulGrowthRestoreReplacedResponse>;
 }
 
@@ -119,20 +125,20 @@ export function createSoulGrowthPreloadApi(
   invoker: SoulGrowthPreloadInvoker,
 ): DesktopSoulGrowthApi {
   return {
-    getStatus: (agentId) =>
+    getStatus: (input) =>
       invoker.invoke(
         SOUL_GROWTH_IPC.getStatus,
-        agentId,
+        input,
       ) as Promise<SoulGrowthStatusResponse>,
     updateConfig: (patch) =>
       invoker.invoke(
         SOUL_GROWTH_IPC.updateConfig,
         patch,
       ) as Promise<SoulGrowthConfigState>,
-    runNow: (agentId) =>
+    runNow: (input) =>
       invoker.invoke(
         SOUL_GROWTH_IPC.runNow,
-        agentId,
+        input,
       ) as Promise<SoulGrowthRunNowResponse>,
     deleteTrait: (input) =>
       invoker.invoke(

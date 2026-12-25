@@ -161,6 +161,44 @@ export function isValidSoulGrowthAgentId(
   }
 }
 
+/**
+ * Validates and normalizes a `tenantId` for safe use as a tenant directory and
+ * authorization scope key, blocking path traversal, null bytes, Windows device
+ * names, and prototype pollution keys.
+ */
+export function assertValidSoulGrowthTenantId(rawTenantId: string): string {
+  if (typeof rawTenantId !== "string") {
+    throw new TypeError("Invalid soul-growth tenantId");
+  }
+  const trimmed = rawTenantId.trim();
+  if (
+    !trimmed ||
+    trimmed !== rawTenantId ||
+    FORBIDDEN_AGENT_KEYS.has(trimmed) ||
+    trimmed.includes("..") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0") ||
+    !SAFE_AGENT_ID_PATTERN.test(trimmed) ||
+    WINDOWS_RESERVED_BASENAME_PATTERN.test(trimmed)
+  ) {
+    throw new RangeError("Invalid soul-growth tenantId");
+  }
+  return trimmed;
+}
+
+export function isValidSoulGrowthTenantId(
+  rawTenantId: unknown,
+): rawTenantId is string {
+  if (typeof rawTenantId !== "string") return false;
+  try {
+    assertValidSoulGrowthTenantId(rawTenantId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function formatUtcDate(nowMs: number = Date.now()): string {
   const date = new Date(nowMs);
   const year = String(date.getUTCFullYear()).padStart(4, "0");
