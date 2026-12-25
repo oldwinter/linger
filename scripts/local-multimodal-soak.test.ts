@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -10,9 +11,12 @@ import {
   buildMinimalPngBuffer,
   buildMinimalWavBuffer,
   computeCER,
+  computeProcessTreeMetrics,
   computeWER,
   evaluateHardwareFitFeedback,
+  loadLabeledCorpus,
   parseArgs,
+  runMultimodalSoak,
   sanitizeLedgerText,
   validateLoopbackGatewayUrl,
 } from "./local-multimodal-soak.mjs";
@@ -22,6 +26,117 @@ const scriptPath = path.resolve(
   import.meta.dirname,
   "local-multimodal-soak.mjs",
 );
+
+async function startStubLiveGateway({
+  ocrText = "",
+  asrText = "",
+  includeState = false,
+  chatStates = null,
+} = {}) {
+  let modelsCalls = 0;
+  const srv = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    if (req.url === "/v1/models" && req.method === "GET") {
+      const chatState =
+        Array.isArray(chatStates) && chatStates.length > 0
+          ? chatStates[Math.min(modelsCalls, chatStates.length - 1)]
+          : includeState
+            ? "loaded"
+            : undefined;
+      modelsCalls += 1;
+      const mkLinger = (kind, cap, overrideState) => ({
+        kind,
+        ...(overrideState
+          ? { state: overrideState }
+          : includeState
+            ? { state: "loaded" }
+            : {}),
+        capabilities: { [cap]: true },
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "list",
+          data: [
+            { id: "qwen3.5-9b-oq4e", object: "model", linger: mkLinger("llm", "chat", chatState) },
+            { id: "qwen3-embedding-0.6b", object: "model", linger: mkLinger("embedding", "embedding") },
+            { id: "funasr-nano", object: "model", linger: mkLinger("audio_transcription", "audio_transcription") },
+            { id: "kokoro-v1.0-int8", object: "model", linger: mkLinger("audio_speech", "audio_speech") },
+            { id: "pp-ocrv6-medium", object: "model", linger: mkLinger("ocr", "ocr") },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v1/chat/completions" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(
+        'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n',
+      );
+      res.write(
+        'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+    if (req.url === "/v1/embeddings" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "list",
+          data: [{ object: "embedding", index: 0, embedding: [0.1, 0.2] }],
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith("/v1/audio/transcriptions") && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          task: "transcribe",
+          language: "en",
+          text: asrText,
+          segments: asrText ? [{ id: 0, start: 0, end: 1, text: asrText }] : [],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v1/audio/speech" && req.method === "POST") {
+      const wav = Buffer.alloc(48);
+      wav.write("RIFF", 0, "ascii");
+      wav.write("WAVE", 8, "ascii");
+      res.writeHead(200, { "Content-Type": "audio/wav" });
+      res.end(wav);
+      return;
+    }
+    if (req.url?.startsWith("/v1/ocr") && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "ocr",
+          model: "pp-ocrv6-medium",
+          text: ocrText,
+          lines: ocrText
+            ? [{ text: ocrText, confidence: 0.99, box: [[0, 0], [10, 0], [10, 10], [0, 10]] }]
+            : [],
+          latency_ms: 5,
+          provider: "CoreMLExecutionProvider",
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const addr = srv.address();
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise((resolve) => srv.close(resolve)),
+  };
+}
 
 describe("scripts/local-multimodal-soak.mjs", () => {
   it("parses CLI flags and enforces strict loopback-only Air-Gap URL validation", () => {
@@ -33,6 +148,15 @@ describe("scripts/local-multimodal-soak.mjs", () => {
     expect(() =>
       parseArgs(["--mode", "live", "--gateway-url", "http://192.168.1.20:18789"]),
     ).toThrow(/non-loopback/i);
+    expect(() =>
+      parseArgs(["--mode", "live", "--gateway-url", "http://user:pass@127.0.0.1:18789"]),
+    ).toThrow(/credentials/i);
+    expect(() =>
+      parseArgs(["--mode", "live", "--gateway-url", "http://127.0.0.1:18789", "--sigkill-count", "3"]),
+    ).toThrow(/only supported in --mode mock/i);
+    expect(() =>
+      parseArgs(["--mock", "--target-pid", "1234"]),
+    ).toThrow(/only supported in --mode live/i);
     expect(() =>
       parseArgs(["--mock", "--duration-sec", "0"]),
     ).toThrow(/--duration-sec/);
@@ -50,12 +174,15 @@ describe("scripts/local-multimodal-soak.mjs", () => {
     const liveOpts = parseArgs([
       "--gateway-url",
       "http://127.0.0.1:18789/v1",
+      "--target-pid",
+      "100,200",
       "--format",
       "json",
     ]);
     expect(liveOpts.mode).toBe("live");
     expect(liveOpts.durationSec).toBe(14_400);
-    expect(liveOpts.sigkillCount).toBe(3);
+    expect(liveOpts.sigkillCount).toBe(0);
+    expect(liveOpts.targetPids).toEqual([100, 200]);
   });
 
   it("computes accurate OCR CER, CJK-aware ASR WER, and scrubs secrets/paths", () => {
@@ -71,11 +198,86 @@ describe("scripts/local-multimodal-soak.mjs", () => {
     expect(computeWER(zhRef, zhHyp)).toBe(0.1);
 
     const scrubbed = sanitizeLedgerText(
-      "Authorization: Bearer sk-lx-secretvalue1234567890 path=/Users/alice/private/key.pem",
+      "Authorization: Bearer sk-lx-secretvalue1234567890 path=/Users/alice/private/key.pem win=C:\\Users\\Bob\\notes.txt",
     );
     expect(scrubbed).not.toContain("sk-lx-secretvalue1234567890");
     expect(scrubbed).not.toContain("/Users/alice");
     expect(scrubbed).toContain("/Users/<redacted>");
+    expect(scrubbed).not.toContain("Bob");
+    expect(scrubbed).toContain("C:\\Users\\<redacted>");
+  });
+
+  it("aggregates multi-level process-tree RSS and detects defunct descendants", () => {
+    const psSample = [
+      "  100     1 102400 Ss",
+      "  200   100 512000 S",
+      "  201   200 204800 S",
+      "  202   100      0 Z",
+      "  999     1 999999 S",
+    ].join("\n");
+    const tree = computeProcessTreeMetrics(psSample, [100, 777]);
+    expect(tree.aliveRootPids).toEqual([100]);
+    expect(tree.missingRootPids).toEqual([777]);
+    expect(tree.treePids.sort((a, b) => a - b)).toEqual([100, 200, 201, 202]);
+    expect(tree.descendantPids.sort((a, b) => a - b)).toEqual([200, 201, 202]);
+    expect(tree.defunctPids).toEqual([202]);
+    expect(tree.totalRssBytes).toBe((102400 + 512000 + 204800) * 1024);
+  });
+
+  it("loads labeled corpus securely and blocks path traversal / symlink escapes", async () => {
+    const baseDir = await mkdtemp(path.join(os.tmpdir(), "linger-corpus-"));
+    try {
+      const outsideFile = path.join(baseDir, "outside.png");
+      await writeFile(outsideFile, buildMinimalPngBuffer(8, 8, 1));
+      const corpusDir = path.join(baseDir, "corpus");
+      const escapedLink = path.join(corpusDir, "escape.png");
+      await writeFile(
+        path.join(baseDir, "placeholder.txt"),
+        "ok",
+      );
+      await import("node:fs/promises").then((fs) => fs.mkdir(corpusDir));
+      await writeFile(
+        path.join(corpusDir, "ok.png"),
+        buildMinimalPngBuffer(16, 16, 2),
+      );
+      await writeFile(
+        path.join(corpusDir, "ok.wav"),
+        buildMinimalWavBuffer(0.1, 440, 16_000),
+      );
+      await writeFile(
+        path.join(corpusDir, "manifest.json"),
+        JSON.stringify({
+          ocr: [{ id: "o1", file: "ok.png", expectedText: "Hello OCR" }],
+          asr: [{ id: "a1", file: "ok.wav", expectedText: "hello asr" }],
+        }),
+      );
+
+      const loaded = await loadLabeledCorpus(corpusDir);
+      expect(loaded.ocr).toHaveLength(1);
+      expect(loaded.ocr[0].mimeType).toBe("image/png");
+      expect(loaded.asr).toHaveLength(1);
+
+      // Symlink escape must fail closed.
+      await symlink(outsideFile, escapedLink);
+      await writeFile(
+        path.join(corpusDir, "manifest.json"),
+        JSON.stringify({
+          ocr: [{ file: "escape.png", expectedText: "nope" }],
+        }),
+      );
+      await expect(loadLabeledCorpus(corpusDir)).rejects.toThrow(/escapes corpus root/i);
+
+      // Path traversal must fail closed.
+      await writeFile(
+        path.join(corpusDir, "manifest.json"),
+        JSON.stringify({
+          ocr: [{ file: "../outside.png", expectedText: "nope" }],
+        }),
+      );
+      await expect(loadLabeledCorpus(corpusDir)).rejects.toThrow(/traverse upward/i);
+    } finally {
+      await rm(baseDir, { recursive: true, force: true });
+    }
   });
 
   it("synthesizes valid PNG and RIFF/WAVE binary fixtures", () => {
@@ -89,7 +291,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
     expect(wav.length).toBeGreaterThan(44);
   });
 
-  it("emits #1995 exclusive_only demotion when cold start > 30s or LLM eviction spikes on <=24 GiB", () => {
+  it("emits #1995 exclusive_only demotion and marks unmeasured eviction honestly", () => {
     const healthy = evaluateHardwareFitFeedback({
       hostMemoryGiB: 24,
       modalityStats: {
@@ -100,7 +302,22 @@ describe("scripts/local-multimodal-soak.mjs", () => {
       llmEvictionRate: 0.05,
     });
     expect(healthy.constrained24GB).toBe(true);
+    expect(healthy.llmEvictionMeasured).toBe(true);
     expect(healthy.anyDemoted).toBe(false);
+
+    const unmeasuredEviction = evaluateHardwareFitFeedback({
+      hostMemoryGiB: 24,
+      modalityStats: {
+        chat: { coldStartMs: 2500 },
+        ocr: { coldStartMs: 1200 },
+      },
+      llmEvictionRate: null,
+    });
+    expect(unmeasuredEviction.llmEvictionMeasured).toBe(false);
+    expect(unmeasuredEviction.llmEvictionRate).toBeNull();
+    const ocrUnverified = unmeasuredEviction.recommendations.find((r) => r.modality === "ocr");
+    expect(ocrUnverified?.tier24GiB).toBe("unverified");
+    expect(ocrUnverified?.reasons).toContain("llm_eviction_unmeasured");
 
     const slow = evaluateHardwareFitFeedback({
       hostMemoryGiB: 24,
@@ -118,6 +335,193 @@ describe("scripts/local-multimodal-soak.mjs", () => {
     expect(asrRec?.demoteFromDefaultResident).toBe(true);
     expect(ocrRec?.tier24GiB).toBe("exclusive_only");
   });
+
+  it(
+    "never produces false-green gates in --mode live without --target-pid / --corpus-dir and tolerates empty synthetic OCR/ASR text",
+    async () => {
+      const stub = await startStubLiveGateway({
+        ocrText: "",
+        asrText: "",
+        includeState: false,
+      });
+      try {
+        const opts = parseArgs([
+          "--mode",
+          "live",
+          "--gateway-url",
+          stub.baseUrl,
+          "--duration-sec",
+          "0.2",
+          "--format",
+          "json",
+        ]);
+        const { report, markdown } = await runMultimodalSoak(opts);
+
+        expect(report.mode).toBe("live");
+        expect(report.verdict).toBe("INCOMPLETE_UNMEASURED");
+        expect(report.passed).toBe(false);
+        expect(report.smokePassed).toBe(true);
+        // Connectivity probes passed even though blank synthetic PNG/WAV returned "".
+        expect(report.gates.chat).toBe("pass");
+        expect(report.gates.embeddings).toBe("pass");
+        expect(report.gates.tts).toBe("pass");
+        expect(report.metrics.ocr.connectivityPassed).toBe(true);
+        expect(report.metrics.ocr.meanCer).toBeNull();
+        expect(report.metrics.asr.connectivityPassed).toBe(true);
+        expect(report.metrics.asr.meanWer).toBeNull();
+        // Unmeasured gates must explicitly say "unmeasured", never fake PASS / 0.0000 / 3/0.
+        expect(report.gates.ocr).toBe("unmeasured");
+        expect(report.gates.asr).toBe("unmeasured");
+        expect(report.gates.memory).toBe("unmeasured");
+        expect(report.gates.crashRecovery).toBe("unmeasured");
+        expect(report.gates.orphans).toBe("unmeasured");
+        expect(report.metrics.memory.peakRssGiB).toBeNull();
+        expect(report.metrics.crashRecovery.injected).toBe(0);
+        expect(report.metrics.crashRecovery.recovered).toBe(0);
+        expect(report.metrics.orphans.count).toBeNull();
+        expect(report.hardwareFitFeedback.llmEvictionMeasured).toBe(false);
+
+        expect(markdown).toContain("INCOMPLETE_UNMEASURED");
+        expect(markdown).toContain("UNMEASURED");
+        expect(markdown).not.toContain("3/0 recovered");
+        expect(markdown).not.toContain("CER 0 ");
+        expect(markdown).not.toContain("WER 0 ");
+      } finally {
+        await stub.close();
+      }
+    },
+    15_000,
+  );
+
+  it(
+    "measures real CER/WER and process-tree RSS in --mode live when --corpus-dir and --target-pid are provided",
+    async () => {
+      const workDir = await mkdtemp(path.join(os.tmpdir(), "linger-live-corpus-"));
+      const stub = await startStubLiveGateway({
+        ocrText: "Invoice 42",
+        asrText: "local audio ok",
+        includeState: true,
+      });
+      try {
+        await writeFile(
+          path.join(workDir, "sample.png"),
+          buildMinimalPngBuffer(16, 16, 9),
+        );
+        await writeFile(
+          path.join(workDir, "sample.wav"),
+          buildMinimalWavBuffer(0.1, 440, 16_000),
+        );
+        await writeFile(
+          path.join(workDir, "manifest.json"),
+          JSON.stringify({
+            ocr: [{ id: "o1", file: "sample.png", expectedText: "Invoice 42" }],
+            asr: [{ id: "a1", file: "sample.wav", expectedText: "local audio ok" }],
+          }),
+        );
+
+        const opts = parseArgs([
+          "--mode",
+          "live",
+          "--gateway-url",
+          stub.baseUrl,
+          "--corpus-dir",
+          workDir,
+          "--target-pid",
+          "4242",
+          "--duration-sec",
+          "0.2",
+          "--format",
+          "json",
+        ]);
+        // Simulate a 24 GiB daemon + oMLX + ONNX worker tree totaling ~11.25 GiB.
+        const fakePs = [
+          " 4242     1 262144 Ss",
+          " 4243  4242 9437184 S",
+          " 4244  4242 2097152 S",
+        ].join("\n");
+        const { report } = await runMultimodalSoak(opts, {
+          sampleProcessTree: (pids) => computeProcessTreeMetrics(fakePs, pids),
+        });
+
+        expect(report.gates.ocr).toBe("pass");
+        expect(report.gates.asr).toBe("pass");
+        expect(report.gates.memory).toBe("pass");
+        expect(report.metrics.ocr.meanCer).toBe(0);
+        expect(report.metrics.asr.meanWer).toBe(0);
+        expect(report.metrics.memory.scope).toBe("target_process_tree");
+        expect(report.metrics.memory.peakRssGiB).toBeGreaterThan(10);
+        expect(report.metrics.memory.peakRssGiB).toBeLessThanOrEqual(
+          C9_2_SOAK_THRESHOLDS.maxPeakRssGiB,
+        );
+        // Live mode still honestly leaves crashRecovery and post-exit orphans unmeasured.
+        expect(report.gates.crashRecovery).toBe("unmeasured");
+        expect(report.gates.orphans).toBe("unmeasured");
+        expect(report.verdict).toBe("INCOMPLETE_UNMEASURED");
+
+        // Exceeding 15.5 GiB ceiling on target process tree must fail memory gate.
+        const overBudgetPs = [
+          " 4242     1 1048576 Ss",
+          " 4243  4242 16777216 S",
+        ].join("\n");
+        const { report: failReport } = await runMultimodalSoak(opts, {
+          sampleProcessTree: (pids) => computeProcessTreeMetrics(overBudgetPs, pids),
+        });
+        expect(failReport.gates.memory).toBe("fail");
+        expect(failReport.verdict).toBe("FAIL");
+        expect(failReport.passed).toBe(false);
+        expect(failReport.smokePassed).toBe(false);
+      } finally {
+        await stub.close();
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it(
+    "returns exit code 2 (INCOMPLETE_UNMEASURED) for live CLI smoke run and detects real LLM evictions",
+    async () => {
+      const stub = await startStubLiveGateway({
+        ocrText: "",
+        asrText: "",
+        chatStates: ["loaded", "loaded", "idle", "loaded", "idle"],
+      });
+      try {
+        let exitCode = 0;
+        let stdoutText = "";
+        try {
+          const res = await execFileAsync(
+            process.execPath,
+            [
+              scriptPath,
+              "--mode",
+              "live",
+              "--gateway-url",
+              stub.baseUrl,
+              "--duration-sec",
+              "0.15",
+              "--format",
+              "json",
+            ],
+            { timeout: 10_000 },
+          );
+          stdoutText = res.stdout;
+        } catch (err) {
+          exitCode = Number(err?.code ?? 1);
+          stdoutText = String(err?.stdout ?? "");
+        }
+        expect(exitCode).toBe(2);
+        const report = JSON.parse(stdoutText);
+        expect(report.verdict).toBe("INCOMPLETE_UNMEASURED");
+        expect(report.passed).toBe(false);
+        expect(report.hardwareFitFeedback.llmEvictionMeasured).toBe(true);
+        expect(report.hardwareFitFeedback.llmEvictionRate).toBeGreaterThan(0);
+      } finally {
+        await stub.close();
+      }
+    },
+    15_000,
+  );
 
   it(
     "runs --mode mock end-to-end with 3 real SIGKILLs, epoch fencing, all 5 routes, and 0 orphans",
@@ -149,16 +553,19 @@ describe("scripts/local-multimodal-soak.mjs", () => {
 
         const report = JSON.parse(stdout);
         expect(report.mode).toBe("mock");
+        expect(report.verdict).toBe("PASS");
         expect(report.passed).toBe(true);
+        expect(report.smokePassed).toBe(true);
+        expect(report.unmeasuredGates).toEqual([]);
         expect(report.gates).toEqual({
-          chat: true,
-          embeddings: true,
-          asr: true,
-          tts: true,
-          ocr: true,
-          memory: true,
-          crashRecovery: true,
-          orphans: true,
+          chat: "pass",
+          embeddings: "pass",
+          asr: "pass",
+          tts: "pass",
+          ocr: "pass",
+          memory: "pass",
+          crashRecovery: "pass",
+          orphans: "pass",
         });
         expect(report.metrics.chat.ok).toBeGreaterThanOrEqual(1);
         expect(report.metrics.chat.cancelled).toBeGreaterThanOrEqual(1);
@@ -178,9 +585,10 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         expect(report.metrics.crashRecovery.staleEpochRejections).toBeGreaterThanOrEqual(3);
         expect(report.metrics.orphans.count).toBe(0);
         expect(report.metrics.memory.oomEvents).toBe(0);
+        expect(report.hardwareFitFeedback.llmEvictionMeasured).toBe(true);
 
         const savedJson = JSON.parse(await readFile(jsonPath, "utf8"));
-        expect(savedJson.passed).toBe(true);
+        expect(savedJson.verdict).toBe("PASS");
         const savedMd = await readFile(mdPath, "utf8");
         expect(savedMd).toContain("Hard Metric Gates (C9-2)");
         expect(savedMd).toContain("#1995 Hardware Fit Calibration Feedback");

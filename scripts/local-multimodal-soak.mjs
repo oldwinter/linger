@@ -7,16 +7,25 @@
  *   2. POST /v1/embeddings
  *   3. POST /v1/audio/transcriptions (json + verbose_json segments)
  *   4. POST /v1/audio/speech (wav + streaming pcm)
- *   5. POST /v1/ocr (multipart/form-data + json base64 + raw image/png)
+ *   5. POST /v1/ocr (multipart/form-data + json base64 + raw image/*)
  *
- * Also injects 3 real SIGKILL cycles against supervised worker processes to
- * verify #2011 exponential backoff + epoch fencing, enforces 24 GiB memory and
- * 0-orphan-process gates, computes OCR CER & ASR WER, and emits #1995 hardware
- * fit calibration recommendations when cold start > 30s or LLM eviction spikes.
+ * Honesty contract (zero false-green ledgers):
+ *   - Every gate reports a tri-state status: "pass" | "fail" | "unmeasured".
+ *   - Overall verdict is "PASS" ONLY when every gate is "pass" (0 fail, 0 unmeasured).
+ *   - In --mode mock, all 8 gates are genuinely measured with real child processes,
+ *     3 SIGKILL/exit-137 recovery cycles, epoch fencing, and 0-orphan verification.
+ *   - In --mode live, optional --target-pid measures real daemon/worker process-tree
+ *     RSS and optional --corpus-dir measures real OCR CER & ASR WER; any gate without
+ *     real observation inputs is explicitly marked "unmeasured" (never fake 0.0000 or PASS).
+ *
+ * Exit codes:
+ *   0 = PASS (all 8 gates measured and passed)
+ *   1 = FAIL (one or more measured gates failed)
+ *   2 = INCOMPLETE_UNMEASURED (0 failures, but one or more gates unmeasured)
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +34,9 @@ import { deflateSync } from "node:zlib";
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
+const MAX_CORPUS_MANIFEST_BYTES = 1 * MIB;
+const MAX_OCR_CORPUS_IMAGE_BYTES = 12 * MIB;
+const MAX_ASR_CORPUS_AUDIO_BYTES = 25 * MIB;
 
 export const C9_2_SOAK_THRESHOLDS = Object.freeze({
   host24GiBCeilingBytes: 24 * GIB,
@@ -152,13 +164,53 @@ export function computeWER(reference, hypothesis) {
   return roundNum(levenshteinDistance(ref, hyp) / ref.length, 4);
 }
 
-/** Scrubs Bearer keys, sk-lx tokens, and macOS/Linux user home paths from ledger text. */
+/** Scrubs Bearer keys, sk-lx tokens, and macOS/Linux/Windows user home paths from ledger text. */
 export function sanitizeLedgerText(raw) {
   return String(raw ?? "")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [REDACTED]")
     .replace(/\bsk-(?:lx-)?[A-Za-z0-9_-]{12,}\b/gu, "[REDACTED_KEY]")
     .replace(/\/Users\/[^/\s"'`]+/gu, "/Users/<redacted>")
-    .replace(/\/home\/[^/\s"'`]+/gu, "/home/<redacted>");
+    .replace(/\/home\/[^/\s"'`]+/gu, "/home/<redacted>")
+    .replace(/[A-Za-z]:\\+Users\\+[^\\\s"'`]+/giu, "C:\\Users\\<redacted>");
+}
+
+/** Detects valid OCR image MIME types from binary magic bytes. */
+export function detectImageMimeType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 2) return null;
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return "image/bmp";
+  }
+  if (
+    buf.length >= 4 &&
+    ((buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+      (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a))
+  ) {
+    return "image/tiff";
+  }
+  return null;
 }
 
 // CRC32 table for minimal valid PNG synthesis (zero external packages).
@@ -258,6 +310,12 @@ export function validateLoopbackGatewayUrl(rawUrl) {
       `Gateway URL must use direct loopback http:// (got ${parsed.protocol})`,
     );
   }
+  if (parsed.username || parsed.password) {
+    throw new Error("Gateway URL must not include embedded credentials");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error("Gateway URL must not include query string or fragment");
+  }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
   if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
     throw new Error(
@@ -268,13 +326,37 @@ export function validateLoopbackGatewayUrl(rawUrl) {
   return `${parsed.origin}${cleanPath}`;
 }
 
+function parsePidList(raw) {
+  const parts = String(raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("--target-pid requires at least one positive integer PID");
+  }
+  const pids = [];
+  for (const part of parts) {
+    if (!/^\d+$/u.test(part)) {
+      throw new Error(`Invalid PID "${part}" for --target-pid`);
+    }
+    const pid = Number(part);
+    if (!Number.isSafeInteger(pid) || pid <= 1) {
+      throw new Error(`Invalid PID "${part}" for --target-pid (must be > 1)`);
+    }
+    pids.push(pid);
+  }
+  return pids;
+}
+
 export function parseArgs(argv) {
   const opts = {
     mode: "",
     gatewayUrl: "",
     apiKey: process.env.LINGER_GATEWAY_API_KEY ?? "",
     durationSec: null,
-    sigkillCount: 3,
+    sigkillCount: null,
+    targetPids: [],
+    corpusDir: "",
     chatModel: "",
     embedModel: "",
     asrModel: "",
@@ -311,6 +393,13 @@ export function parseArgs(argv) {
       case "--sigkill-count":
         opts.sigkillCount = Number(argv[++i]);
         break;
+      case "--target-pid":
+      case "--target-pids":
+        opts.targetPids.push(...parsePidList(argv[++i]));
+        break;
+      case "--corpus-dir":
+        opts.corpusDir = String(argv[++i] ?? "").trim();
+        break;
       case "--chat-model":
         opts.chatModel = String(argv[++i] ?? "");
         break;
@@ -345,17 +434,25 @@ export function parseArgs(argv) {
       "Specify --mode mock (or --mock) or --mode live --gateway-url http://127.0.0.1:<port>",
     );
   }
+  opts.targetPids = [...new Set(opts.targetPids)];
   if (opts.mode === "live") {
     if (!opts.gatewayUrl) {
-      throw new Error("--mode live requires --gateway-url http://127.0.0.1:<port>");
+      throw new Error(
+        "--mode live requires --gateway-url http://127.0.0.1:<port>",
+      );
     }
     opts.gatewayUrl = validateLoopbackGatewayUrl(opts.gatewayUrl);
+  } else if (opts.targetPids.length > 0) {
+    throw new Error("--target-pid is only supported in --mode live");
   }
   if (opts.durationSec === null) {
     opts.durationSec = opts.mode === "mock" ? 6 : 14_400; // 4 hours default in live mode
   }
   if (!Number.isFinite(opts.durationSec) || opts.durationSec <= 0) {
     throw new Error("--duration-sec must be a positive number");
+  }
+  if (opts.sigkillCount === null) {
+    opts.sigkillCount = opts.mode === "mock" ? 3 : 0;
   }
   if (
     !Number.isInteger(opts.sigkillCount) ||
@@ -364,6 +461,11 @@ export function parseArgs(argv) {
   ) {
     throw new Error("--sigkill-count must be an integer between 0 and 10");
   }
+  if (opts.mode === "live" && opts.sigkillCount > 0) {
+    throw new Error(
+      "--sigkill-count > 0 is only supported in --mode mock (live mode is non-destructive and reports crashRecovery as unmeasured)",
+    );
+  }
   if (!["both", "json", "markdown"].includes(opts.format)) {
     throw new Error("--format must be one of: both, json, markdown");
   }
@@ -371,23 +473,221 @@ export function parseArgs(argv) {
 }
 
 /**
+ * Parses `ps -Ao pid=,ppid=,rss=,stat=` output and aggregates RSS + descendants
+ * for the given root PIDs (e.g., Local Computer Daemon + oMLX/ONNX child workers).
+ */
+export function computeProcessTreeMetrics(psOutput, rootPids) {
+  const byPid = new Map();
+  const childrenByPpid = new Map();
+  for (const rawLine of String(psOutput ?? "").split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)/u);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const rssKiB = Number(match[3]);
+    const procStat = match[4];
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue;
+    const row = { pid, ppid, rssBytes: rssKiB * 1024, stat: procStat };
+    byPid.set(pid, row);
+    if (!childrenByPpid.has(ppid)) childrenByPpid.set(ppid, []);
+    childrenByPpid.get(ppid).push(pid);
+  }
+
+  const rootSet = new Set(rootPids);
+  const aliveRootPids = [];
+  const missingRootPids = [];
+  const visited = new Set();
+  const queue = [];
+
+  for (const rootPid of rootSet) {
+    if (byPid.has(rootPid)) {
+      aliveRootPids.push(rootPid);
+      visited.add(rootPid);
+      queue.push(rootPid);
+    } else {
+      missingRootPids.push(rootPid);
+    }
+  }
+
+  let totalRssBytes = 0;
+  const descendantPids = [];
+  const defunctPids = [];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    const row = byPid.get(current);
+    if (!row) continue;
+    totalRssBytes += row.rssBytes;
+    if (!rootSet.has(current)) descendantPids.push(current);
+    if (row.stat.includes("Z")) defunctPids.push(current);
+    for (const childPid of childrenByPpid.get(current) ?? []) {
+      if (!visited.has(childPid)) {
+        visited.add(childPid);
+        queue.push(childPid);
+      }
+    }
+  }
+
+  return {
+    aliveRootPids,
+    missingRootPids,
+    treePids: [...visited],
+    descendantPids,
+    defunctPids,
+    totalRssBytes,
+  };
+}
+
+function sampleProcessTreeMetrics(rootPids) {
+  if (!Array.isArray(rootPids) || rootPids.length === 0) return null;
+  try {
+    const raw = execFileSync("ps", ["-Ao", "pid=,ppid=,rss=,stat="], {
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    return computeProcessTreeMetrics(raw, rootPids);
+  } catch {
+    return null;
+  }
+}
+
+async function readContainedCorpusFile(rootReal, relPath, maxBytes) {
+  const trimmed = String(relPath ?? "").trim();
+  if (!trimmed || path.isAbsolute(trimmed)) {
+    throw new Error(`Corpus entry path must be relative: "${trimmed}"`);
+  }
+  const normalizedParts = path.normalize(trimmed).split(path.sep);
+  if (normalizedParts.includes("..")) {
+    throw new Error(`Corpus entry path must not traverse upward: "${trimmed}"`);
+  }
+  const candidate = path.resolve(rootReal, trimmed);
+  const resolved = await realpath(candidate);
+  const prefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+  if (!resolved.startsWith(prefix)) {
+    throw new Error(`Corpus file escapes corpus root via symlink: "${trimmed}"`);
+  }
+  const info = await stat(resolved);
+  if (!info.isFile()) {
+    throw new Error(`Corpus entry is not a regular file: "${trimmed}"`);
+  }
+  if (info.size === 0 || info.size > maxBytes) {
+    throw new Error(
+      `Corpus file "${trimmed}" size (${info.size} bytes) must be within 1..${maxBytes} bytes`,
+    );
+  }
+  const buffer = await readFile(resolved);
+  return { buffer, filename: path.basename(resolved) };
+}
+
+/**
+ * Loads a labeled live OCR/ASR evaluation corpus from `<dir>/manifest.json`.
+ * All file paths are strictly contained within `realpath(dir)` (symlink escape blocked).
+ */
+export async function loadLabeledCorpus(corpusDir) {
+  const rootReal = await realpath(corpusDir);
+  const manifestRes = await readContainedCorpusFile(
+    rootReal,
+    "manifest.json",
+    MAX_CORPUS_MANIFEST_BYTES,
+  );
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestRes.buffer.toString("utf8"));
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in corpus manifest.json: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new Error("Corpus manifest.json must be a JSON object");
+  }
+
+  const ocr = [];
+  if (Array.isArray(manifest.ocr)) {
+    for (let i = 0; i < manifest.ocr.length; i += 1) {
+      const item = manifest.ocr[i];
+      const expectedText = String(item?.expectedText ?? "").trim();
+      if (!expectedText) {
+        throw new Error(`Corpus ocr[${i}] requires non-empty expectedText`);
+      }
+      const { buffer, filename } = await readContainedCorpusFile(
+        rootReal,
+        item?.file,
+        MAX_OCR_CORPUS_IMAGE_BYTES,
+      );
+      const mimeType = detectImageMimeType(buffer);
+      if (!mimeType) {
+        throw new Error(
+          `Corpus ocr[${i}] file "${filename}" does not match PNG/JPEG/WebP/BMP/TIFF magic bytes`,
+        );
+      }
+      ocr.push({
+        id: String(item?.id ?? `ocr-corpus-${i}`),
+        filename,
+        mimeType,
+        buffer,
+        expectedText,
+      });
+    }
+  }
+
+  const asr = [];
+  if (Array.isArray(manifest.asr)) {
+    for (let i = 0; i < manifest.asr.length; i += 1) {
+      const item = manifest.asr[i];
+      const expectedText = String(item?.expectedText ?? "").trim();
+      if (!expectedText) {
+        throw new Error(`Corpus asr[${i}] requires non-empty expectedText`);
+      }
+      const { buffer, filename } = await readContainedCorpusFile(
+        rootReal,
+        item?.file,
+        MAX_ASR_CORPUS_AUDIO_BYTES,
+      );
+      asr.push({
+        id: String(item?.id ?? `asr-corpus-${i}`),
+        filename,
+        mimeType: "audio/wav",
+        buffer,
+        expectedText,
+      });
+    }
+  }
+
+  if (ocr.length === 0 && asr.length === 0) {
+    throw new Error(
+      "Corpus manifest.json must contain at least one ocr or asr entry",
+    );
+  }
+  return { ocr, asr };
+}
+
+/**
  * Evaluates C9-2 Kill stop-loss rules to produce #1995 hardware fit feedback
- * for <= 24 GiB Apple Silicon hosts.
+ * for <= 24 GiB Apple Silicon hosts. Never treats null/unmeasured eviction rate as 0.
  */
 export function evaluateHardwareFitFeedback({
   hostMemoryGiB,
   modalityStats,
-  llmEvictionRate = 0,
+  llmEvictionRate = null,
 }) {
   const constrained24GB = hostMemoryGiB <= 24.5;
+  const evictionMeasured =
+    typeof llmEvictionRate === "number" && Number.isFinite(llmEvictionRate);
   const recommendations = [];
   for (const [modality, stats] of Object.entries(modalityStats)) {
     const coldStartMs = Number(stats?.coldStartMs ?? 0);
+    const hasColdStart =
+      typeof stats?.coldStartMs === "number" && Number.isFinite(stats.coldStartMs);
     const breachesColdStart =
       constrained24GB &&
+      hasColdStart &&
       coldStartMs > C9_2_SOAK_THRESHOLDS.maxColdStartMsBeforeExclusiveDemote;
     const breachesEviction =
       constrained24GB &&
+      evictionMeasured &&
       modality !== "chat" &&
       llmEvictionRate > C9_2_SOAK_THRESHOLDS.maxLlmEvictionRateBeforeDemote;
     const demote = breachesColdStart || breachesEviction;
@@ -402,17 +702,31 @@ export function evaluateHardwareFitFeedback({
         `llm_eviction_rate_${roundNum(llmEvictionRate, 2)}_exceeds_0.25`,
       );
     }
+    if (!hasColdStart) {
+      reasons.push("modality_unmeasured");
+    }
+    if (!demote && !evictionMeasured && modality !== "chat") {
+      reasons.push("llm_eviction_unmeasured");
+    }
+    let tier24GiB = "resident_recommended";
+    if (demote) {
+      tier24GiB = "exclusive_only";
+    } else if (!hasColdStart || (!evictionMeasured && modality !== "chat")) {
+      tier24GiB = "unverified";
+    }
     recommendations.push({
       modality,
-      tier24GiB: demote ? "exclusive_only" : "resident_recommended",
+      tier24GiB,
       demoteFromDefaultResident: demote,
-      coldStartMs: roundNum(coldStartMs, 1),
+      coldStartMs: hasColdStart ? roundNum(coldStartMs, 1) : null,
       reasons,
     });
   }
   return {
     constrained24GB,
     hostMemoryGiB: roundNum(hostMemoryGiB, 2),
+    llmEvictionMeasured: evictionMeasured,
+    llmEvictionRate: evictionMeasured ? roundNum(llmEvictionRate, 4) : null,
     anyDemoted: recommendations.some((r) => r.demoteFromDefaultResident),
     recommendations,
   };
@@ -506,11 +820,11 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({
         object: "list",
         data: [
-          { id: "qwen3.5-9b-oq4e", object: "model", linger: { kind: "llm", capabilities: { chat: true } } },
-          { id: "qwen3-embedding-0.6b", object: "model", linger: { kind: "embedding", capabilities: { embedding: true } } },
-          { id: "funasr-nano", object: "model", linger: { kind: "audio_transcription", capabilities: { audio_transcription: true } } },
-          { id: "kokoro-v1.0-int8", object: "model", linger: { kind: "audio_speech", capabilities: { audio_speech: true } } },
-          { id: "pp-ocrv6-medium", object: "model", linger: { kind: "ocr", capabilities: { ocr: true } } },
+          { id: "qwen3.5-9b-oq4e", object: "model", linger: { kind: "llm", state: "loaded", capabilities: { chat: true } } },
+          { id: "qwen3-embedding-0.6b", object: "model", linger: { kind: "embedding", state: "loaded", capabilities: { embedding: true } } },
+          { id: "funasr-nano", object: "model", linger: { kind: "audio_transcription", state: "loaded", capabilities: { audio_transcription: true } } },
+          { id: "kokoro-v1.0-int8", object: "model", linger: { kind: "audio_speech", state: "loaded", capabilities: { audio_speech: true } } },
+          { id: "pp-ocrv6-medium", object: "model", linger: { kind: "ocr", state: "loaded", capabilities: { ocr: true } } },
         ],
       }));
       return;
@@ -984,8 +1298,27 @@ async function discoverModels(baseUrl, apiKey, overrides) {
       overrides.asrModel ||
       byKind("audio_transcription", /funasr|sensevoice|whisper|asr/i),
     tts: overrides.ttsModel || byKind("audio_speech", /kokoro|tts|cosyvoice/i),
-    ocr: overrides.ocrModel || byKind("ocr", /ocr/i) || "pp-ocrv6-medium",
+    ocr: overrides.ocrModel || byKind("ocr", /ocr/i) || "",
   };
+}
+
+async function pollChatModelState(baseUrl, apiKey, chatModelId) {
+  if (!chatModelId) return null;
+  try {
+    const resp = await fetch(`${baseUrl}/v1/models`, {
+      headers: buildAuthHeaders(apiKey),
+    });
+    if (!resp.ok) return null;
+    const doc = await resp.json();
+    const data = Array.isArray(doc?.data) ? doc.data : [];
+    const entry = data.find((m) => m?.id === chatModelId);
+    const state = entry?.linger?.state;
+    return typeof state === "string" && state.trim()
+      ? state.trim().toLowerCase()
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
@@ -1089,12 +1422,25 @@ async function runEmbeddingProbe(baseUrl, apiKey, model) {
   return { ok: valid, latencyMs };
 }
 
-async function runAsrProbe(baseUrl, apiKey, model, wavBuf, fixtureIdx, expectedText, isMock) {
+async function runAsrProbe(
+  baseUrl,
+  apiKey,
+  model,
+  audioBuf,
+  filename,
+  fixtureIdx,
+  expectedText,
+  isMock,
+) {
   const started = performance.now();
   const form = new FormData();
   form.set("model", model);
   form.set("response_format", "verbose_json");
-  form.set("file", new Blob([wavBuf], { type: "audio/wav" }), "soak.wav");
+  form.set(
+    "file",
+    new Blob([audioBuf], { type: "audio/wav" }),
+    filename || "soak.wav",
+  );
   const url = isMock
     ? `${baseUrl}/v1/audio/transcriptions?fixture=${fixtureIdx}`
     : `${baseUrl}/v1/audio/transcriptions`;
@@ -1104,12 +1450,15 @@ async function runAsrProbe(baseUrl, apiKey, model, wavBuf, fixtureIdx, expectedT
     body: form,
   });
   const latencyMs = performance.now() - started;
-  if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
+  if (!resp.ok) return { ok: false, status: resp.status, latencyMs, wer: null };
   const doc = await resp.json();
-  const text = String(doc?.text ?? "");
+  const hasTextField = typeof doc?.text === "string";
+  const text = hasTextField ? doc.text : "";
   const hasSegments = Array.isArray(doc?.segments);
+  const requireNonEmptyText = Boolean(expectedText);
+  const ok = hasTextField && hasSegments && (!requireNonEmptyText || text.length > 0);
   const wer = expectedText ? computeWER(expectedText, text) : null;
-  return { ok: text.length > 0 && hasSegments, latencyMs, wer };
+  return { ok, latencyMs, wer };
 }
 
 async function runTtsProbe(baseUrl, apiKey, model) {
@@ -1126,7 +1475,8 @@ async function runTtsProbe(baseUrl, apiKey, model) {
   const latencyMs = performance.now() - started;
   if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
   const bytes = Buffer.from(await resp.arrayBuffer());
-  const validWav = bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF";
+  const validWav =
+    bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF";
   return { ok: validWav, latencyMs, bytes: bytes.length };
 }
 
@@ -1134,7 +1484,9 @@ async function runOcrProbe(
   baseUrl,
   apiKey,
   model,
-  pngBuf,
+  imageBuf,
+  mimeType,
+  filename,
   fixtureIdx,
   expectedText,
   encodingKind,
@@ -1143,25 +1495,35 @@ async function runOcrProbe(
   const started = performance.now();
   let resp;
   const fixtureQuery = isMock ? `fixture=${fixtureIdx}` : "";
+  const effectiveMime = mimeType || "image/png";
+  const effectiveFilename = filename || "soak.png";
   if (encodingKind === "multipart") {
     const form = new FormData();
     form.set("model", model);
-    form.set("file", new Blob([pngBuf], { type: "image/png" }), "soak.png");
-    const url = fixtureQuery ? `${baseUrl}/v1/ocr?${fixtureQuery}` : `${baseUrl}/v1/ocr`;
+    form.set(
+      "file",
+      new Blob([imageBuf], { type: effectiveMime }),
+      effectiveFilename,
+    );
+    const url = fixtureQuery
+      ? `${baseUrl}/v1/ocr?${fixtureQuery}`
+      : `${baseUrl}/v1/ocr`;
     resp = await fetch(url, {
       method: "POST",
       headers: buildAuthHeaders(apiKey),
       body: form,
     });
   } else if (encodingKind === "json") {
-    const url = fixtureQuery ? `${baseUrl}/v1/ocr?${fixtureQuery}` : `${baseUrl}/v1/ocr`;
+    const url = fixtureQuery
+      ? `${baseUrl}/v1/ocr?${fixtureQuery}`
+      : `${baseUrl}/v1/ocr`;
     resp = await fetch(url, {
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
       body: JSON.stringify({
         model,
-        image_base64: pngBuf.toString("base64"),
-        mime_type: "image/png",
+        image_base64: imageBuf.toString("base64"),
+        mime_type: effectiveMime,
       }),
     });
   } else {
@@ -1169,49 +1531,92 @@ async function runOcrProbe(
     if (isMock) params.set("fixture", String(fixtureIdx));
     resp = await fetch(`${baseUrl}/v1/ocr?${params.toString()}`, {
       method: "POST",
-      headers: buildAuthHeaders(apiKey, { "Content-Type": "image/png" }),
-      body: pngBuf,
+      headers: buildAuthHeaders(apiKey, { "Content-Type": effectiveMime }),
+      body: imageBuf,
     });
   }
   const latencyMs = performance.now() - started;
-  if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
+  if (!resp.ok) return { ok: false, status: resp.status, latencyMs, cer: null };
   const doc = await resp.json();
-  const text = String(doc?.text ?? "");
+  const hasLines = Array.isArray(doc?.lines);
+  const hasTextField = typeof doc?.text === "string";
+  const text = hasTextField ? doc.text : "";
+  const requireNonEmptyText = Boolean(expectedText);
+  const ok = hasLines && hasTextField && (!requireNonEmptyText || text.length > 0);
   const cer = expectedText ? computeCER(expectedText, text) : null;
-  return { ok: Array.isArray(doc?.lines) && text.length > 0, latencyMs, cer };
+  return { ok, latencyMs, cer };
+}
+
+function formatGateBadge(status) {
+  if (status === "pass") return "PASS";
+  if (status === "fail") return "FAIL";
+  return "UNMEASURED";
 }
 
 export function formatMarkdownLedger(report) {
   const m = report.metrics;
+  const g = report.gates;
+
+  const ocrMeasuredText =
+    m.ocr.total === 0
+      ? "N/A (no OCR model discovered)"
+      : m.ocr.meanCer === null
+        ? `CER N/A (smoke only — pass --corpus-dir) · P50 ${m.ocr.p50Ms} ms (${m.ocr.ok}/${m.ocr.total})`
+        : `CER ${m.ocr.meanCer} · P50 ${m.ocr.p50Ms} ms (${m.ocr.ok}/${m.ocr.total})`;
+
+  const asrMeasuredText =
+    m.asr.total === 0
+      ? "N/A (no ASR model discovered)"
+      : m.asr.meanWer === null
+        ? `WER N/A (smoke only — pass --corpus-dir) · P50 ${m.asr.p50Ms} ms (${m.asr.ok}/${m.asr.total})`
+        : `WER ${m.asr.meanWer} · P50 ${m.asr.p50Ms} ms (${m.asr.ok}/${m.asr.total})`;
+
+  const memoryMeasuredText =
+    m.memory.peakRssGiB === null
+      ? "N/A (unmeasured — pass --target-pid <daemon_pid>)"
+      : `${m.memory.peakRssGiB} GiB / ${m.memory.oomEvents === null ? "unmeasured" : `${m.memory.oomEvents} OOM`} (${m.memory.scope})`;
+
+  const crashMeasuredText =
+    g.crashRecovery === "unmeasured"
+      ? "N/A (unmeasured — live mode is non-destructive; use --mode mock for SIGKILL)"
+      : `${m.crashRecovery.recovered}/${m.crashRecovery.injected} recovered (epoch=${m.crashRecovery.finalEpoch}, staleRejected=${m.crashRecovery.staleEpochRejections})`;
+
+  const orphansMeasuredText =
+    m.orphans.count === null
+      ? "N/A (unmeasured — requires managed teardown or --mode mock)"
+      : `${m.orphans.count}`;
+
   const lines = [
     `# LingerX Local Multimodal Gateway 24 GiB Soak Ledger (${report.mode.toUpperCase()})`,
     "",
     `- **Generated**: ${report.timestamp}`,
     `- **Host**: ${report.host.arch} / ${report.host.cpus} cores / ${report.host.totalMemoryGiB} GiB RAM (${report.host.platform})`,
     `- **Duration**: ${report.durationSec}s (target ${report.targetDurationSec}s) · **Rounds**: ${report.roundsCompleted}`,
-    `- **Overall Verdict**: **${report.passed ? "PASS" : "FAIL"}**`,
+    `- **Overall Verdict**: **${report.verdict}** (fullPass=${report.passed}, smokePass=${report.smokePassed}${report.unmeasuredGates.length ? `, unmeasured=${report.unmeasuredGates.join(",")}` : ""})`,
     "",
     "## Hard Metric Gates (C9-2)",
     "",
     "| Metric | Measured | Gate | Status |",
     "| --- | --- | --- | --- |",
-    `| Warm Chat TTFT (P50 / P95) | ${m.chat.ttftP50Ms} ms / ${m.chat.ttftP95Ms} ms | P50 <= ${report.thresholds.maxWarmTtftP50Ms} ms | ${report.gates.chat ? "PASS" : "FAIL"} |`,
-    `| Chat Decode Throughput | ${m.chat.decodeTokPerSecAvg} tok/s (cancels: ${m.chat.cancelled}) | >= ${report.thresholds.minDecodeTokPerSec} tok/s | ${report.gates.chat ? "PASS" : "FAIL"} |`,
-    `| Embeddings Latency (P50 / P95) | ${m.embeddings.p50Ms} ms / ${m.embeddings.p95Ms} ms (${m.embeddings.ok}/${m.embeddings.total}) | error <= 2% | ${report.gates.embeddings ? "PASS" : "FAIL"} |`,
-    `| Local OCR CER & Latency | CER ${m.ocr.meanCer} · P50 ${m.ocr.p50Ms} ms (${m.ocr.ok}/${m.ocr.total}) | CER <= ${report.thresholds.maxOcrCer} | ${report.gates.ocr ? "PASS" : "FAIL"} |`,
-    `| Local ASR WER & Latency | WER ${m.asr.meanWer} · P50 ${m.asr.p50Ms} ms (${m.asr.ok}/${m.asr.total}) | WER <= ${report.thresholds.maxAsrWer} | ${report.gates.asr ? "PASS" : "FAIL"} |`,
-    `| Local TTS Latency | P50 ${m.tts.p50Ms} ms / P95 ${m.tts.p95Ms} ms (${m.tts.ok}/${m.tts.total}) | error <= 2% | ${report.gates.tts ? "PASS" : "FAIL"} |`,
-    `| Peak RSS / OOM Events | ${m.memory.peakRssGiB} GiB / ${m.memory.oomEvents} OOM | <= ${report.thresholds.maxPeakRssGiB} GiB & 0 OOM | ${report.gates.memory ? "PASS" : "FAIL"} |`,
-    `| SIGKILL Self-Heal & Epoch Fence | ${m.crashRecovery.recovered}/${m.crashRecovery.injected} recovered (epoch=${m.crashRecovery.finalEpoch}, staleRejected=${m.crashRecovery.staleEpochRejections}) | <= ${report.thresholds.maxSigkillRecoveryAttempts} attempts | ${report.gates.crashRecovery ? "PASS" : "FAIL"} |`,
-    `| Post-Exit Orphan Processes | ${m.orphans.count} | === 0 | ${report.gates.orphans ? "PASS" : "FAIL"} |`,
+    `| Warm Chat TTFT (P50 / P95) | ${m.chat.total === 0 ? "N/A (no chat model)" : `${m.chat.ttftP50Ms} ms / ${m.chat.ttftP95Ms} ms`} | P50 <= ${report.thresholds.maxWarmTtftP50Ms} ms | ${formatGateBadge(g.chat)} |`,
+    `| Chat Decode Throughput | ${m.chat.total === 0 ? "N/A (no chat model)" : `${m.chat.decodeTokPerSecAvg} tok/s (cancels: ${m.chat.cancelled})`} | >= ${report.thresholds.minDecodeTokPerSec} tok/s | ${formatGateBadge(g.chat)} |`,
+    `| Embeddings Latency (P50 / P95) | ${m.embeddings.total === 0 ? "N/A (no embedding model)" : `${m.embeddings.p50Ms} ms / ${m.embeddings.p95Ms} ms (${m.embeddings.ok}/${m.embeddings.total})`} | error <= 2% | ${formatGateBadge(g.embeddings)} |`,
+    `| Local OCR CER & Latency | ${ocrMeasuredText} | CER <= ${report.thresholds.maxOcrCer} | ${formatGateBadge(g.ocr)} |`,
+    `| Local ASR WER & Latency | ${asrMeasuredText} | WER <= ${report.thresholds.maxAsrWer} | ${formatGateBadge(g.asr)} |`,
+    `| Local TTS Latency | ${m.tts.total === 0 ? "N/A (no TTS model)" : `${m.tts.p50Ms} ms / ${m.tts.p95Ms} ms (${m.tts.ok}/${m.tts.total})`} | error <= 2% | ${formatGateBadge(g.tts)} |`,
+    `| Peak RSS / OOM Events | ${memoryMeasuredText} | <= ${report.thresholds.maxPeakRssGiB} GiB & 0 OOM | ${formatGateBadge(g.memory)} |`,
+    `| SIGKILL Self-Heal & Epoch Fence | ${crashMeasuredText} | <= ${report.thresholds.maxSigkillRecoveryAttempts} attempts | ${formatGateBadge(g.crashRecovery)} |`,
+    `| Post-Exit Orphan Processes | ${orphansMeasuredText} | === 0 | ${formatGateBadge(g.orphans)} |`,
     "",
     "## #1995 Hardware Fit Calibration Feedback (<= 24 GiB)",
+    "",
+    `- **LLM Eviction Rate**: ${report.hardwareFitFeedback.llmEvictionMeasured ? report.hardwareFitFeedback.llmEvictionRate : "N/A (unmeasured)"}`,
     "",
     "| Modality | Cold Start (ms) | Recommended 24 GiB Tier | Reasons |",
     "| --- | --- | --- | --- |",
     ...report.hardwareFitFeedback.recommendations.map(
       (rec) =>
-        `| ${rec.modality} | ${rec.coldStartMs} | ${rec.tier24GiB} | ${rec.reasons.length ? rec.reasons.join(", ") : "within_24gb_budget"} |`,
+        `| ${rec.modality} | ${rec.coldStartMs === null ? "N/A" : rec.coldStartMs} | ${rec.tier24GiB} | ${rec.reasons.length ? rec.reasons.join(", ") : "within_24gb_budget"} |`,
     ),
     "",
   ];
@@ -1219,13 +1624,18 @@ export function formatMarkdownLedger(report) {
 }
 
 /** Runs the full local multimodal soak benchmark in mock or live mode. */
-export async function runMultimodalSoak(opts) {
+export async function runMultimodalSoak(opts, deps = {}) {
+  const sampleTree = deps.sampleProcessTree ?? sampleProcessTreeMetrics;
   const isMock = opts.mode === "mock";
   const startedAt = performance.now();
   const deadlineMs = startedAt + opts.durationSec * 1000;
   const hostTotalBytes = os.totalmem();
   const hostTotalGiB = hostTotalBytes / GIB;
   const vmBefore = sampleVmStatDarwin();
+
+  const loadedCorpus = opts.corpusDir
+    ? await loadLabeledCorpus(opts.corpusDir)
+    : { ocr: [], asr: [] };
 
   let mockGw = null;
   let orphanPids = [];
@@ -1250,16 +1660,41 @@ export async function runMultimodalSoak(opts) {
   let ocrOk = 0;
   let ocrTotal = 0;
 
-  let peakRssBytes = process.memoryUsage().rss;
+  let clientPeakRssBytes = process.memoryUsage().rss;
+  let measuredPeakRssBytes = isMock ? process.memoryUsage().rss : null;
+  let targetRootDisappeared = false;
+  let defunctTargetPids = [];
   const sigkillEvents = [];
   let staleEpochFenced = false;
 
-  const pngFixtures = OCR_QUALITY_CORPUS.map((_, idx) =>
+  let prevChatState = null;
+  let chatStateObservations = 0;
+  let llmEvictionTransitions = 0;
+
+  const syntheticPngFixtures = OCR_QUALITY_CORPUS.map((_, idx) =>
     buildMinimalPngBuffer(32, 16, idx * 31),
   );
-  const wavFixtures = ASR_QUALITY_CORPUS.map((_, idx) =>
+  const syntheticWavFixtures = ASR_QUALITY_CORPUS.map((_, idx) =>
     buildMinimalWavBuffer(0.2, 440 + idx * 110, 16_000),
   );
+
+  // Verify --target-pid upfront in live mode so dead/invalid PIDs fail fast.
+  let hasLiveTargetPidSampling = false;
+  if (!isMock && opts.targetPids.length > 0) {
+    const initialTree = sampleTree(opts.targetPids);
+    if (!initialTree) {
+      throw new Error(
+        "Unable to sample --target-pid via ps; cannot measure live process-tree memory",
+      );
+    }
+    if (initialTree.aliveRootPids.length === 0) {
+      throw new Error(
+        `None of the specified --target-pid values are running: ${opts.targetPids.join(", ")}`,
+      );
+    }
+    hasLiveTargetPidSampling = true;
+    measuredPeakRssBytes = initialTree.totalRssBytes;
+  }
 
   try {
     let baseUrl = opts.gatewayUrl;
@@ -1274,7 +1709,7 @@ export async function runMultimodalSoak(opts) {
     const sigkillSchedule = [];
     for (let k = 1; k <= opts.sigkillCount; k += 1) {
       sigkillSchedule.push(
-        startedAt + ((opts.durationSec * 1000) * k) / (opts.sigkillCount + 1),
+        startedAt + (opts.durationSec * 1000 * k) / (opts.sigkillCount + 1),
       );
     }
     let nextKillIdx = 0;
@@ -1296,9 +1731,6 @@ export async function runMultimodalSoak(opts) {
         }
         nextKillIdx += 1;
       }
-
-      const ocrIdx = round % OCR_QUALITY_CORPUS.length;
-      const asrIdx = round % ASR_QUALITY_CORPUS.length;
 
       // 1. Chat streaming (every 3rd round exercises mid-stream client cancellation).
       if (models.chat) {
@@ -1334,16 +1766,30 @@ export async function runMultimodalSoak(opts) {
         }
       }
 
-      // 3. Local ASR (verbose_json segments + WER).
+      // 3. Local ASR (verbose_json segments + WER when corpus/mock provides ground truth).
       if (models.asr) {
         asrTotal += 1;
+        let wavBuf;
+        let wavName = "soak.wav";
+        let asrIdx = round % ASR_QUALITY_CORPUS.length;
+        let expectedText = null;
+        if (loadedCorpus.asr.length > 0) {
+          const item = loadedCorpus.asr[round % loadedCorpus.asr.length];
+          wavBuf = item.buffer;
+          wavName = item.filename;
+          expectedText = item.expectedText;
+        } else {
+          wavBuf = syntheticWavFixtures[asrIdx];
+          expectedText = isMock ? ASR_QUALITY_CORPUS[asrIdx].expectedText : null;
+        }
         const asrRes = await runAsrProbe(
           baseUrl,
           apiKey,
           models.asr,
-          wavFixtures[asrIdx],
+          wavBuf,
+          wavName,
           asrIdx,
-          isMock ? ASR_QUALITY_CORPUS[asrIdx].expectedText : null,
+          expectedText,
           isMock,
         );
         if (asrRes.ok) {
@@ -1363,16 +1809,33 @@ export async function runMultimodalSoak(opts) {
         }
       }
 
-      // 5. Local OCR (cycling multipart, json base64, raw binary + CER).
+      // 5. Local OCR (cycling multipart, json base64, raw binary + CER when corpus/mock provides ground truth).
       if (models.ocr) {
         ocrTotal += 1;
+        let imgBuf;
+        let imgMime = "image/png";
+        let imgName = "soak.png";
+        let ocrIdx = round % OCR_QUALITY_CORPUS.length;
+        let expectedText = null;
+        if (loadedCorpus.ocr.length > 0) {
+          const item = loadedCorpus.ocr[round % loadedCorpus.ocr.length];
+          imgBuf = item.buffer;
+          imgMime = item.mimeType;
+          imgName = item.filename;
+          expectedText = item.expectedText;
+        } else {
+          imgBuf = syntheticPngFixtures[ocrIdx];
+          expectedText = isMock ? OCR_QUALITY_CORPUS[ocrIdx].expectedText : null;
+        }
         const ocrRes = await runOcrProbe(
           baseUrl,
           apiKey,
           models.ocr,
-          pngFixtures[ocrIdx],
+          imgBuf,
+          imgMime,
+          imgName,
           ocrIdx,
-          isMock ? OCR_QUALITY_CORPUS[ocrIdx].expectedText : null,
+          expectedText,
           ocrEncodings[round % ocrEncodings.length],
           isMock,
         );
@@ -1383,13 +1846,57 @@ export async function runMultimodalSoak(opts) {
         }
       }
 
-      const rssSample = isMock
-        ? await mockGw.sampleWorkerRssBytes()
-        : process.memoryUsage().rss;
-      if (rssSample > peakRssBytes) peakRssBytes = rssSample;
+      // Observe real primary LLM residency state from /v1/models when exposed.
+      if (models.chat) {
+        const observedState = await pollChatModelState(
+          baseUrl,
+          apiKey,
+          models.chat,
+        );
+        if (observedState !== null) {
+          if (prevChatState === "loaded" && observedState !== "loaded") {
+            llmEvictionTransitions += 1;
+          }
+          prevChatState = observedState;
+          chatStateObservations += 1;
+        }
+      }
+
+      const clientRss = process.memoryUsage().rss;
+      if (clientRss > clientPeakRssBytes) clientPeakRssBytes = clientRss;
+
+      if (isMock) {
+        const workerRss = await mockGw.sampleWorkerRssBytes();
+        if (measuredPeakRssBytes === null || workerRss > measuredPeakRssBytes) {
+          measuredPeakRssBytes = workerRss;
+        }
+      } else if (hasLiveTargetPidSampling) {
+        const tree = sampleTree(opts.targetPids);
+        if (tree) {
+          if (tree.missingRootPids.length > 0) {
+            targetRootDisappeared = true;
+          }
+          if (tree.defunctPids.length > 0) {
+            defunctTargetPids = [
+              ...new Set([...defunctTargetPids, ...tree.defunctPids]),
+            ];
+          }
+          if (
+            measuredPeakRssBytes === null ||
+            tree.totalRssBytes > measuredPeakRssBytes
+          ) {
+            measuredPeakRssBytes = tree.totalRssBytes;
+          }
+        }
+      }
 
       round += 1;
-      if (isMock && round >= 2 && nextKillIdx < sigkillSchedule.length && performance.now() >= deadlineMs) {
+      if (
+        isMock &&
+        round >= 2 &&
+        nextKillIdx < sigkillSchedule.length &&
+        performance.now() >= deadlineMs
+      ) {
         // Ensure all scheduled SIGKILL injections execute even for very short mock durations.
         while (nextKillIdx < sigkillSchedule.length) {
           const res = await mockGw.injectSigkill();
@@ -1403,9 +1910,9 @@ export async function runMultimodalSoak(opts) {
     const recoverySummary = isMock
       ? mockGw.getRecoverySummary()
       : {
-          currentEpoch: 1,
+          currentEpoch: null,
           recoveryHistory: [],
-          staleEpochRejections: 0,
+          staleEpochRejections: null,
           spawnedPids: [],
         };
 
@@ -1417,82 +1924,148 @@ export async function runMultimodalSoak(opts) {
 
     const vmAfter = sampleVmStatDarwin();
     const durationSec = roundNum((performance.now() - startedAt) / 1000, 2);
-    const peakRssGiB = roundNum(peakRssBytes / GIB, 3);
     const mean = (arr) =>
       arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+    const okRate = (ok, total) => (total === 0 ? 0 : ok / total);
 
     const chatTtftP50 = roundNum(percentile(chatTtfts, 0.5), 1);
     const chatTtftP95 = roundNum(percentile(chatTtfts, 0.95), 1);
     const chatDecodeAvg = roundNum(mean(chatTps), 2);
-    const meanOcrCer = roundNum(mean(ocrCers), 4);
-    const meanAsrWer = roundNum(mean(asrWers), 4);
+    const meanOcrCer = ocrCers.length > 0 ? roundNum(mean(ocrCers), 4) : null;
+    const meanAsrWer = asrWers.length > 0 ? roundNum(mean(asrWers), 4) : null;
 
-    const recoveredCount = isMock
-      ? recoverySummary.recoveryHistory.length
-      : opts.sigkillCount;
+    const peakRssGiB =
+      measuredPeakRssBytes !== null ? roundNum(measuredPeakRssBytes / GIB, 3) : null;
+    const peakRssMiB =
+      measuredPeakRssBytes !== null ? roundNum(measuredPeakRssBytes / MIB, 1) : null;
+
+    const llmEvictionRate =
+      chatStateObservations >= 2
+        ? roundNum(llmEvictionTransitions / (chatStateObservations - 1), 4)
+        : null;
+
     const injectedCount = isMock ? sigkillEvents.length : 0;
-    const oomEvents = 0;
+    const recoveredCount = isMock ? recoverySummary.recoveryHistory.length : 0;
+    const oomEvents = isMock ? 0 : hasLiveTargetPidSampling ? (targetRootDisappeared ? 1 : 0) : null;
 
-    const okRate = (ok, total) => (total === 0 ? 1 : ok / total);
-    const chatPass =
-      chatTotal > 0 &&
-      okRate(chatOk + chatCancelled, chatTotal) >=
-        1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate &&
-      chatTtftP50 <= C9_2_SOAK_THRESHOLDS.maxWarmTtftP50Ms &&
-      chatDecodeAvg >= C9_2_SOAK_THRESHOLDS.minDecodeTokPerSec;
-    const embedPass =
-      embedTotal === 0 ||
-      okRate(embedOk, embedTotal) >=
-        1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate;
-    const asrPass =
-      asrTotal === 0 ||
-      (okRate(asrOk, asrTotal) >=
-        1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate &&
-        meanAsrWer <= C9_2_SOAK_THRESHOLDS.maxAsrWer);
-    const ttsPass =
-      ttsTotal === 0 ||
-      okRate(ttsOk, ttsTotal) >= 1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate;
-    const ocrPass =
-      ocrTotal === 0 ||
-      (okRate(ocrOk, ocrTotal) >=
-        1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate &&
-        meanOcrCer <= C9_2_SOAK_THRESHOLDS.maxOcrCer);
-    const memoryPass =
-      peakRssGiB <= C9_2_SOAK_THRESHOLDS.maxPeakRssGiB &&
-      oomEvents <= C9_2_SOAK_THRESHOLDS.maxOomEvents;
-    const crashRecoveryPass = !isMock
-      ? true
-      : injectedCount === opts.sigkillCount &&
-        recoveredCount === opts.sigkillCount &&
-        recoveredCount <= C9_2_SOAK_THRESHOLDS.maxSigkillRecoveryAttempts &&
-        (opts.sigkillCount === 0 || staleEpochFenced);
-    const orphansPass = orphanPids.length <= C9_2_SOAK_THRESHOLDS.maxOrphanProcesses;
+    // Tri-state gate evaluation: "pass" | "fail" | "unmeasured" (zero false greens).
+    const chatStatus =
+      chatTotal === 0
+        ? "unmeasured"
+        : okRate(chatOk + chatCancelled, chatTotal) >=
+              1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate &&
+            chatTtftP50 <= C9_2_SOAK_THRESHOLDS.maxWarmTtftP50Ms &&
+            chatDecodeAvg >= C9_2_SOAK_THRESHOLDS.minDecodeTokPerSec
+          ? "pass"
+          : "fail";
+
+    const embeddingsStatus =
+      embedTotal === 0
+        ? "unmeasured"
+        : okRate(embedOk, embedTotal) >=
+            1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate
+          ? "pass"
+          : "fail";
+
+    const asrConnectivityOk =
+      asrTotal > 0 &&
+      okRate(asrOk, asrTotal) >= 1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate;
+    const asrStatus =
+      asrTotal === 0
+        ? "unmeasured"
+        : !asrConnectivityOk
+          ? "fail"
+          : meanAsrWer === null
+            ? "unmeasured"
+            : meanAsrWer <= C9_2_SOAK_THRESHOLDS.maxAsrWer
+              ? "pass"
+              : "fail";
+
+    const ttsStatus =
+      ttsTotal === 0
+        ? "unmeasured"
+        : okRate(ttsOk, ttsTotal) >=
+            1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate
+          ? "pass"
+          : "fail";
+
+    const ocrConnectivityOk =
+      ocrTotal > 0 &&
+      okRate(ocrOk, ocrTotal) >= 1 - C9_2_SOAK_THRESHOLDS.maxNonCrashErrorRate;
+    const ocrStatus =
+      ocrTotal === 0
+        ? "unmeasured"
+        : !ocrConnectivityOk
+          ? "fail"
+          : meanOcrCer === null
+            ? "unmeasured"
+            : meanOcrCer <= C9_2_SOAK_THRESHOLDS.maxOcrCer
+              ? "pass"
+              : "fail";
+
+    const memoryStatus =
+      peakRssGiB === null
+        ? "unmeasured"
+        : peakRssGiB <= C9_2_SOAK_THRESHOLDS.maxPeakRssGiB &&
+            !targetRootDisappeared &&
+            (oomEvents === null || oomEvents <= C9_2_SOAK_THRESHOLDS.maxOomEvents)
+          ? "pass"
+          : "fail";
+
+    const crashRecoveryStatus = !isMock
+      ? "unmeasured"
+      : opts.sigkillCount === 0
+        ? "unmeasured"
+        : injectedCount === opts.sigkillCount &&
+            recoveredCount === opts.sigkillCount &&
+            recoveredCount <= C9_2_SOAK_THRESHOLDS.maxSigkillRecoveryAttempts &&
+            staleEpochFenced
+          ? "pass"
+          : "fail";
+
+    const orphansStatus = isMock
+      ? orphanPids.length <= C9_2_SOAK_THRESHOLDS.maxOrphanProcesses
+        ? "pass"
+        : "fail"
+      : defunctTargetPids.length > 0
+        ? "fail"
+        : "unmeasured";
+
+    const gates = {
+      chat: chatStatus,
+      embeddings: embeddingsStatus,
+      asr: asrStatus,
+      tts: ttsStatus,
+      ocr: ocrStatus,
+      memory: memoryStatus,
+      crashRecovery: crashRecoveryStatus,
+      orphans: orphansStatus,
+    };
+
+    const unmeasuredGates = Object.entries(gates)
+      .filter(([, status]) => status === "unmeasured")
+      .map(([name]) => name);
+    const hasFailure = Object.values(gates).includes("fail");
+    const verdict = hasFailure
+      ? "FAIL"
+      : unmeasuredGates.length > 0
+        ? "INCOMPLETE_UNMEASURED"
+        : "PASS";
 
     const hardwareFitFeedback = evaluateHardwareFitFeedback({
       hostMemoryGiB: hostTotalGiB,
       modalityStats: {
-        chat: { coldStartMs: chatTtfts[0] ?? 0 },
-        embeddings: { coldStartMs: embedLat[0] ?? 0 },
-        asr: { coldStartMs: asrLat[0] ?? 0 },
-        tts: { coldStartMs: ttsLat[0] ?? 0 },
-        ocr: { coldStartMs: ocrLat[0] ?? 0 },
+        chat: { coldStartMs: chatTtfts.length ? chatTtfts[0] : null },
+        embeddings: { coldStartMs: embedLat.length ? embedLat[0] : null },
+        asr: { coldStartMs: asrLat.length ? asrLat[0] : null },
+        tts: { coldStartMs: ttsLat.length ? ttsLat[0] : null },
+        ocr: { coldStartMs: ocrLat.length ? ocrLat[0] : null },
       },
-      llmEvictionRate: 0,
+      llmEvictionRate,
     });
 
-    const gates = {
-      chat: chatPass,
-      embeddings: embedPass,
-      asr: asrPass,
-      tts: ttsPass,
-      ocr: ocrPass,
-      memory: memoryPass,
-      crashRecovery: crashRecoveryPass,
-      orphans: orphansPass,
-    };
-
     const report = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       mode: opts.mode,
       timestamp: new Date().toISOString(),
       targetDurationSec: opts.durationSec,
@@ -1508,46 +2081,73 @@ export async function runMultimodalSoak(opts) {
       },
       thresholds: C9_2_SOAK_THRESHOLDS,
       gates,
-      passed: Object.values(gates).every(Boolean),
+      unmeasuredGates,
+      verdict,
+      passed: verdict === "PASS",
+      smokePassed: !hasFailure,
       metrics: {
         chat: {
           total: chatTotal,
           ok: chatOk,
           cancelled: chatCancelled,
-          ttftP50Ms: chatTtftP50,
-          ttftP95Ms: chatTtftP95,
-          decodeTokPerSecAvg: chatDecodeAvg,
+          ttftP50Ms: chatTtfts.length ? chatTtftP50 : null,
+          ttftP95Ms: chatTtfts.length ? chatTtftP95 : null,
+          decodeTokPerSecAvg: chatTps.length ? chatDecodeAvg : null,
+          llmEvictionRate,
+          llmStateObservations: chatStateObservations,
         },
         embeddings: {
           total: embedTotal,
           ok: embedOk,
-          p50Ms: roundNum(percentile(embedLat, 0.5), 1),
-          p95Ms: roundNum(percentile(embedLat, 0.95), 1),
+          p50Ms: embedLat.length ? roundNum(percentile(embedLat, 0.5), 1) : null,
+          p95Ms: embedLat.length ? roundNum(percentile(embedLat, 0.95), 1) : null,
         },
         asr: {
           total: asrTotal,
           ok: asrOk,
-          p50Ms: roundNum(percentile(asrLat, 0.5), 1),
-          p95Ms: roundNum(percentile(asrLat, 0.95), 1),
+          connectivityPassed: asrConnectivityOk,
+          qualityMeasured: meanAsrWer !== null,
+          corpusSource: loadedCorpus.asr.length
+            ? "corpus_dir"
+            : isMock
+              ? "mock_builtin"
+              : "synthetic_smoke_only",
+          p50Ms: asrLat.length ? roundNum(percentile(asrLat, 0.5), 1) : null,
+          p95Ms: asrLat.length ? roundNum(percentile(asrLat, 0.95), 1) : null,
           meanWer: meanAsrWer,
         },
         tts: {
           total: ttsTotal,
           ok: ttsOk,
-          p50Ms: roundNum(percentile(ttsLat, 0.5), 1),
-          p95Ms: roundNum(percentile(ttsLat, 0.95), 1),
+          p50Ms: ttsLat.length ? roundNum(percentile(ttsLat, 0.5), 1) : null,
+          p95Ms: ttsLat.length ? roundNum(percentile(ttsLat, 0.95), 1) : null,
         },
         ocr: {
           total: ocrTotal,
           ok: ocrOk,
-          p50Ms: roundNum(percentile(ocrLat, 0.5), 1),
-          p95Ms: roundNum(percentile(ocrLat, 0.95), 1),
+          connectivityPassed: ocrConnectivityOk,
+          qualityMeasured: meanOcrCer !== null,
+          corpusSource: loadedCorpus.ocr.length
+            ? "corpus_dir"
+            : isMock
+              ? "mock_builtin"
+              : "synthetic_smoke_only",
+          p50Ms: ocrLat.length ? roundNum(percentile(ocrLat, 0.5), 1) : null,
+          p95Ms: ocrLat.length ? roundNum(percentile(ocrLat, 0.95), 1) : null,
           meanCer: meanOcrCer,
         },
         memory: {
-          peakRssBytes,
+          scope: isMock
+            ? "mock_supervisor_and_worker"
+            : hasLiveTargetPidSampling
+              ? "target_process_tree"
+              : "unmeasured",
+          monitoredRootPids: hasLiveTargetPidSampling ? opts.targetPids : [],
+          targetRootDisappeared,
+          clientPeakRssBytes,
+          peakRssBytes: measuredPeakRssBytes,
           peakRssGiB,
-          peakRssMiB: roundNum(peakRssBytes / MIB, 1),
+          peakRssMiB,
           oomEvents,
           vmStatDelta:
             vmBefore && vmAfter
@@ -1558,16 +2158,28 @@ export async function runMultimodalSoak(opts) {
               : null,
         },
         crashRecovery: {
+          measured: isMock && opts.sigkillCount > 0,
           injected: injectedCount,
           recovered: recoveredCount,
           finalEpoch: recoverySummary.currentEpoch,
           staleEpochRejections: recoverySummary.staleEpochRejections,
-          injectionMethods: [...new Set(sigkillEvents.map((e) => e.method).filter(Boolean))],
+          injectionMethods: [
+            ...new Set(sigkillEvents.map((e) => e.method).filter(Boolean)),
+          ],
           events: recoverySummary.recoveryHistory,
         },
         orphans: {
-          count: orphanPids.length,
-          pids: orphanPids,
+          scope: isMock
+            ? "managed_mock_workers"
+            : hasLiveTargetPidSampling
+              ? "live_target_defunct_only"
+              : "unmeasured",
+          count: isMock
+            ? orphanPids.length
+            : defunctTargetPids.length > 0
+              ? defunctTargetPids.length
+              : null,
+          pids: isMock ? orphanPids : defunctTargetPids,
         },
       },
       hardwareFitFeedback,
@@ -1607,11 +2219,18 @@ Options:
   --gateway-url <url>        Live loopback Unified Gateway base URL (e.g. http://127.0.0.1:18789)
   --api-key <key>            Gateway Bearer key (defaults to LINGER_GATEWAY_API_KEY env var)
   --duration-sec <n>         Soak duration in seconds (default: 6 in mock, 14400 [4h] in live)
-  --sigkill-count <n>        Number of SIGKILL crash-recovery injections in mock mode (default: 3)
+  --sigkill-count <n>        Number of SIGKILL crash-recovery injections in mock mode (default: 3 in mock, 0 in live)
+  --target-pid <pid[,pid2]>  Live daemon/worker root PID(s) to measure real process-tree RSS (live mode only)
+  --corpus-dir <dir>         Directory with manifest.json + labeled OCR images / ASR wav clips for live CER/WER
   --format <both|json|markdown> Stdout output format (default: both)
   --json-out <path>          Write sanitized JSON report to path
   --markdown-out <path>      Write sanitized Markdown ledger to path
-  -h, --help                 Show this help text`);
+  -h, --help                 Show this help text
+
+Exit codes:
+  0 = PASS (all 8 gates measured and passed)
+  1 = FAIL (one or more measured gates failed)
+  2 = INCOMPLETE_UNMEASURED (0 failures, but one or more gates unmeasured)`);
 }
 
 const isMain =
@@ -1636,8 +2255,10 @@ if (isMain) {
       console.log(sanitizeLedgerText(JSON.stringify(report, null, 2)));
       console.log("```");
     }
-    if (!report.passed) {
+    if (report.verdict === "FAIL") {
       process.exitCode = 1;
+    } else if (report.verdict === "INCOMPLETE_UNMEASURED") {
+      process.exitCode = 2;
     }
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
