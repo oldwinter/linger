@@ -206,7 +206,7 @@ func (l *Library) StandbyPolicy() string {
 	return st.standbyPolicy
 }
 
-// OMLXBackend returns the registered *OMLXBackend if one is attached to Library.
+// OMLXBackend returns the first registered *OMLXBackend if one is attached to Library.
 func (l *Library) OMLXBackend() *OMLXBackend {
 	if l == nil {
 		return nil
@@ -217,6 +217,20 @@ func (l *Library) OMLXBackend() *OMLXBackend {
 		}
 	}
 	return nil
+}
+
+// OMLXBackends returns all registered *OMLXBackend instances attached to Library.
+func (l *Library) OMLXBackends() []*OMLXBackend {
+	if l == nil || len(l.backends) == 0 {
+		return nil
+	}
+	var out []*OMLXBackend
+	for _, b := range l.backends {
+		if omlx, ok := b.(*OMLXBackend); ok && omlx != nil {
+			out = append(out, omlx)
+		}
+	}
+	return out
 }
 
 // ActiveUseLeaseCount returns the number of active inference use leases across models.

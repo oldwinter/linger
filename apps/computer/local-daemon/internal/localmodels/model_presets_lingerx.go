@@ -210,6 +210,31 @@ func resolveExistingAncestorSymlinks(dir string) string {
 	}
 }
 
+func resolveExistingAncestorIdentity(dir string) (ancestorInfo os.FileInfo, relTail string, dirExists bool) {
+	canonicalDir := resolveExistingAncestorSymlinks(dir)
+	cur := canonicalDir
+	var tail []string
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if len(tail) == 0 {
+				return info, "", true
+			}
+			slices.Reverse(tail)
+			return info, filepath.Join(tail...), false
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil, "", false
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 // canonicalModelPresetsPath normalizes the parent directory through existing
 // symlinks while keeping the leaf filename unresolved so symlinked stateDir
 // aliases share one in-process lock/version store and a symlinked presets file
@@ -226,6 +251,17 @@ func canonicalModelPresetsPath(path string) string {
 	dir := filepath.Dir(abs)
 	base := filepath.Base(abs)
 	return filepath.Join(resolveExistingAncestorSymlinks(dir), base)
+}
+
+// ClampPresetMaxTokensToContext clamps maxTokens into the server ceiling and
+// the model's actual effective context window (including automatic safe
+// defaults when context_length is not explicitly overridden).
+func ClampPresetMaxTokensToContext(maxTokens uint64, effectiveContext uint64) uint64 {
+	clamped := min(maxTokens, ModelPresetMaxMaxTokens)
+	if effectiveContext > 0 && clamped > effectiveContext {
+		clamped = effectiveContext
+	}
+	return clamped
 }
 
 // NormalizePresetEngine maps engine names into canonical lowercase tokens.
@@ -611,24 +647,149 @@ func ClampAndValidateModelPreset(
 	return out, clamped, nil
 }
 
+type modelPresetTxCoordinator struct {
+	mu            sync.Mutex
+	globalHeld    bool
+	globalWaiters int
+	modelHeld     map[string]bool
+	changed       chan struct{}
+}
+
+func (c *modelPresetTxCoordinator) broadcastLocked() {
+	if c.changed != nil {
+		close(c.changed)
+		c.changed = nil
+	}
+}
+
+func (c *modelPresetTxCoordinator) waitChanLocked() <-chan struct{} {
+	if c.changed == nil {
+		c.changed = make(chan struct{})
+	}
+	return c.changed
+}
+
+func (c *modelPresetTxCoordinator) acquireModel(ctx context.Context, modelID string) (func(), error) {
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return func() {}, nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		if !c.globalHeld && c.globalWaiters == 0 && !c.modelHeld[id] {
+			if c.modelHeld == nil {
+				c.modelHeld = make(map[string]bool)
+			}
+			c.modelHeld[id] = true
+			c.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					c.mu.Lock()
+					delete(c.modelHeld, id)
+					c.broadcastLocked()
+					c.mu.Unlock()
+				})
+			}, nil
+		}
+		ch := c.waitChanLocked()
+		c.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (c *modelPresetTxCoordinator) acquireGlobal(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.globalWaiters++
+	c.mu.Unlock()
+	for {
+		c.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			c.globalWaiters--
+			c.broadcastLocked()
+			c.mu.Unlock()
+			return nil, err
+		}
+		if !c.globalHeld && len(c.modelHeld) == 0 {
+			c.globalWaiters--
+			c.globalHeld = true
+			c.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					c.mu.Lock()
+					c.globalHeld = false
+					c.broadcastLocked()
+					c.mu.Unlock()
+				})
+			}, nil
+		}
+		ch := c.waitChanLocked()
+		c.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			c.mu.Lock()
+			c.globalWaiters--
+			c.broadcastLocked()
+			c.mu.Unlock()
+			return nil, ctx.Err()
+		}
+	}
+}
+
 // ModelPresetStore provides process-shared, mutex-serialized, 0600 atomic
 // persistence of per-model runtime presets under
 // <stateDir>/local-models/model-presets-lingerx.json.
 type ModelPresetStore struct {
 	stateDir         string
 	path             string
+	peer             *ModelPresetStore
+	dirInfo          os.FileInfo
+	ancestorInfo     os.FileInfo
+	relTail          string
 	mu               sync.Mutex
 	now              func() time.Time
 	keySeq           map[string]uint64
 	seqCounter       uint64
+	prunedSeqCutoff  uint64
 	globalDeleteSeq  uint64
 	maxKeySeqEntries int
+	tx               modelPresetTxCoordinator
+}
+
+func followStorePeerLocked(s *ModelPresetStore) *ModelPresetStore {
+	for s != nil && s.peer != nil {
+		s = s.peer
+	}
+	return s
+}
+
+func refreshStoreDirInfoLocked(s *ModelPresetStore) {
+	if s == nil || s.path == "" || s.dirInfo != nil {
+		return
+	}
+	if info, err := os.Stat(filepath.Dir(s.path)); err == nil {
+		s.dirInfo = info
+		s.ancestorInfo = info
+		s.relTail = ""
+	}
 }
 
 // NewModelPresetStore returns the shared singleton store rooted at stateDir so
-// every caller in the process (including symlinked stateDir aliases pointing to
-// the same physical directory) coordinates through one write lock and per-key
-// version table.
+// every caller in the process (including symlinked and case-insensitive volume
+// aliases pointing to the same physical directory) coordinates through one
+// write lock, immediate-transaction lock, and per-key version table.
 func NewModelPresetStore(stateDir string, now func() time.Time) *ModelPresetStore {
 	cleanDir := strings.TrimSpace(stateDir)
 	rawPath := ModelPresetsFilePath(cleanDir)
@@ -644,9 +805,14 @@ func NewModelPresetStore(stateDir string, now func() time.Time) *ModelPresetStor
 		}
 	}
 	canonicalPath := canonicalModelPresetsPath(rawPath)
+	dir := filepath.Dir(canonicalPath)
+	ancInfo, relTail, dirExists := resolveExistingAncestorIdentity(dir)
+
 	modelPresetStoreRegistryMu.Lock()
 	defer modelPresetStoreRegistryMu.Unlock()
 	if existing, ok := modelPresetStoreRegistry[canonicalPath]; ok {
+		existing = followStorePeerLocked(existing)
+		modelPresetStoreRegistry[canonicalPath] = existing
 		if now != nil {
 			existing.mu.Lock()
 			existing.now = now
@@ -654,18 +820,120 @@ func NewModelPresetStore(stateDir string, now func() time.Time) *ModelPresetStor
 		}
 		return existing
 	}
+
+	if ancInfo != nil {
+		seen := make(map[*ModelPresetStore]struct{}, len(modelPresetStoreRegistry))
+		for _, entry := range modelPresetStoreRegistry {
+			cand := followStorePeerLocked(entry)
+			if cand == nil {
+				continue
+			}
+			if _, dup := seen[cand]; dup {
+				continue
+			}
+			seen[cand] = struct{}{}
+			refreshStoreDirInfoLocked(cand)
+			matched := false
+			switch {
+			case dirExists && cand.dirInfo != nil:
+				matched = os.SameFile(ancInfo, cand.dirInfo)
+			case !dirExists && cand.dirInfo == nil && cand.ancestorInfo != nil:
+				matched = os.SameFile(ancInfo, cand.ancestorInfo) && relTail == cand.relTail
+			}
+			if matched {
+				modelPresetStoreRegistry[canonicalPath] = cand
+				if now != nil {
+					cand.mu.Lock()
+					cand.now = now
+					cand.mu.Unlock()
+				}
+				return cand
+			}
+		}
+	}
+
 	if now == nil {
 		now = time.Now
 	}
 	store := &ModelPresetStore{
-		stateDir:         filepath.Dir(filepath.Dir(canonicalPath)),
+		stateDir:         filepath.Dir(dir),
 		path:             canonicalPath,
+		ancestorInfo:     ancInfo,
+		relTail:          relTail,
 		now:              now,
 		keySeq:           make(map[string]uint64),
 		maxKeySeqEntries: defaultMaxModelPresetKeySeqCount,
 	}
+	if dirExists {
+		store.dirInfo = ancInfo
+	}
 	modelPresetStoreRegistry[canonicalPath] = store
 	return store
+}
+
+func (s *ModelPresetStore) reconcileDirIdentity(createDir bool) *ModelPresetStore {
+	if s == nil {
+		return nil
+	}
+	if s.path == "" {
+		return s
+	}
+	if createDir {
+		_ = privatefs.EnsureDir(filepath.Dir(s.path))
+	}
+	modelPresetStoreRegistryMu.Lock()
+	defer modelPresetStoreRegistryMu.Unlock()
+	cur := followStorePeerLocked(s)
+	if cur.dirInfo != nil {
+		return cur
+	}
+	info, err := os.Stat(filepath.Dir(cur.path))
+	if err != nil {
+		return cur
+	}
+	seen := make(map[*ModelPresetStore]struct{}, len(modelPresetStoreRegistry))
+	for _, entry := range modelPresetStoreRegistry {
+		other := followStorePeerLocked(entry)
+		if other == nil || other == cur {
+			continue
+		}
+		if _, dup := seen[other]; dup {
+			continue
+		}
+		seen[other] = struct{}{}
+		refreshStoreDirInfoLocked(other)
+		if other.dirInfo != nil && os.SameFile(info, other.dirInfo) {
+			cur.peer = other
+			modelPresetStoreRegistry[cur.path] = other
+			return other
+		}
+	}
+	cur.dirInfo = info
+	cur.ancestorInfo = info
+	cur.relTail = ""
+	return cur
+}
+
+// AcquireModelImmediateTx serializes immediate preset mutations (apply_now=true)
+// for modelID across all handlers sharing this physical state directory while
+// leaving deferred (apply_now=false) mutations unblocked.
+func (s *ModelPresetStore) AcquireModelImmediateTx(ctx context.Context, modelID string) (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	target := s.reconcileDirIdentity(true)
+	return target.tx.acquireModel(ctx, modelID)
+}
+
+// AcquireGlobalImmediateTx serializes global immediate preset resets
+// (DELETE ?apply_now=true or ResetLocalModelDefaults) against all single-model
+// immediate preset mutations for this physical state directory.
+func (s *ModelPresetStore) AcquireGlobalImmediateTx(ctx context.Context) (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	target := s.reconcileDirIdentity(true)
+	return target.tx.acquireGlobal(ctx)
 }
 
 // Path returns the JSON file path managed by this store.
@@ -712,6 +980,9 @@ func (s *ModelPresetStore) pruneKeySeqLocked() {
 	}
 	slices.Sort(seqs)
 	cutoff := seqs[len(seqs)-keep-1]
+	if cutoff > s.prunedSeqCutoff {
+		s.prunedSeqCutoff = cutoff
+	}
 	for k, seq := range s.keySeq {
 		if seq <= cutoff {
 			delete(s.keySeq, k)
@@ -849,6 +1120,7 @@ func (s *ModelPresetStore) List() (ModelPresetFile, error) {
 	if s == nil {
 		return ModelPresetFile{Version: ModelPresetsSchemaVersion, Presets: map[string]ModelPreset{}}, nil
 	}
+	s = s.reconcileDirIdentity(false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc, err := s.readLocked()
@@ -869,6 +1141,7 @@ func (s *ModelPresetStore) Get(modelID string) (ModelPreset, bool, error) {
 	if s == nil || id == "" {
 		return ModelPreset{}, false, nil
 	}
+	s = s.reconcileDirIdentity(false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc, err := s.readLocked()
@@ -913,6 +1186,7 @@ func (s *ModelPresetStore) SetWithRollback(
 	if s == nil {
 		return normalized, clamped, noop, errors.New("model preset store is nil")
 	}
+	s = s.reconcileDirIdentity(true)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc, err := s.readLocked()
@@ -934,9 +1208,14 @@ func (s *ModelPresetStore) SetWithRollback(
 	}
 	gSeq := s.globalDeleteSeq
 	seq := s.bumpKeySeqLocked(id)
+	rolledBack := false
 	rollback := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if rolledBack {
+			return nil
+		}
+		rolledBack = true
 		// Never clobber a newer concurrent write or global delete.
 		if s.globalDeleteSeq != gSeq {
 			return nil
@@ -970,11 +1249,6 @@ func (s *ModelPresetStore) Delete(modelID string) (bool, error) {
 	return deleted, err
 }
 
-type presetKeySnapshot struct {
-	preset ModelPreset
-	seq    uint64
-}
-
 // DeleteWithRollback removes one model preset (or all presets when modelID is
 // empty) and returns a per-key rollback closure that restores only keys that
 // have not been concurrently overwritten or deleted again by another call.
@@ -987,86 +1261,123 @@ func (s *ModelPresetStore) DeleteWithRollback(modelID string) (bool, func() erro
 // sorted list of model IDs removed from disk. Even when the target key is
 // already absent on disk, DeleteWithRollbackAndIDs advances version tracking so
 // an overlapping earlier DELETE/PUT whose reload fails cannot resurrect it.
+// Global clears use a single monotonic clear sequence (without bloating keySeq)
+// so large batches (1,025+ entries) roll back 100% intact while still
+// protecting any newer concurrent writes or deletes.
 func (s *ModelPresetStore) DeleteWithRollbackAndIDs(modelID string) ([]string, func() error, error) {
 	noop := func() error { return nil }
 	if s == nil {
 		return nil, noop, nil
 	}
 	id := strings.TrimSpace(modelID)
+	s = s.reconcileDirIdentity(false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc, err := s.readLocked()
 	if err != nil {
 		return nil, noop, err
 	}
-	captured := make(map[string]presetKeySnapshot)
 	if id == "" {
-		// Always advance globalDeleteSeq so any earlier in-flight reload
-		// rollback cannot resurrect presets after an overlapping global delete.
-		s.globalDeleteSeq++
 		if len(doc.Presets) == 0 {
+			// Always advance globalDeleteSeq so an overlapping earlier reload
+			// rollback cannot resurrect presets after a concurrent global delete.
+			s.globalDeleteSeq++
 			return nil, noop, nil
 		}
+		captured := make(map[string]ModelPreset, len(doc.Presets))
+		clearedIDs := make([]string, 0, len(doc.Presets))
 		for k, v := range doc.Presets {
-			captured[k] = presetKeySnapshot{preset: cloneModelPreset(v)}
+			captured[k] = cloneModelPreset(v)
+			clearedIDs = append(clearedIDs, k)
 		}
 		doc.Presets = map[string]ModelPreset{}
-	} else {
-		prev, exists := doc.Presets[id]
-		if !exists {
-			// Advance the per-key sequence even on a no-op delete so a racing
-			// earlier DELETE whose reload fails cannot resurrect this key.
-			s.bumpKeySeqLocked(id)
-			return nil, noop, nil
+		if err := s.writeLocked(doc); err != nil {
+			return nil, noop, err
 		}
-		captured[id] = presetKeySnapshot{preset: cloneModelPreset(prev)}
-		delete(doc.Presets, id)
+		s.globalDeleteSeq++
+		gSeq := s.globalDeleteSeq
+		s.seqCounter++
+		clearSeq := s.seqCounter
+		slices.Sort(clearedIDs)
+		rolledBack := false
+		rollback := func() error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if rolledBack {
+				return nil
+			}
+			rolledBack = true
+			if s.globalDeleteSeq != gSeq {
+				return nil
+			}
+			cur, readErr := s.readLocked()
+			if readErr != nil {
+				return readErr
+			}
+			changed := false
+			for k, preset := range captured {
+				curSeq, ok := s.keySeq[k]
+				if ok && curSeq > clearSeq {
+					// Key was explicitly written or deleted after this global clear.
+					continue
+				}
+				if !ok && s.prunedSeqCutoff > clearSeq {
+					// Post-clear single-key history exceeded the pruning bound;
+					// avoid overwriting a potentially newer mutation.
+					continue
+				}
+				cur.Presets[k] = cloneModelPreset(preset)
+				changed = true
+			}
+			if !changed {
+				return nil
+			}
+			return s.writeLocked(cur)
+		}
+		return clearedIDs, rollback, nil
 	}
+
+	prev, exists := doc.Presets[id]
+	if !exists {
+		// Advance the per-key sequence even on a no-op delete so a racing
+		// earlier DELETE whose reload fails cannot resurrect this key.
+		s.bumpKeySeqLocked(id)
+		return nil, noop, nil
+	}
+	prevCopy := cloneModelPreset(prev)
+	delete(doc.Presets, id)
 	if err := s.writeLocked(doc); err != nil {
 		return nil, noop, err
 	}
 	gSeq := s.globalDeleteSeq
-	clearedIDs := make([]string, 0, len(captured))
-	for k, snap := range captured {
-		snap.seq = s.bumpKeySeqLocked(k)
-		captured[k] = snap
-		clearedIDs = append(clearedIDs, k)
-	}
-	slices.Sort(clearedIDs)
+	seq := s.bumpKeySeqLocked(id)
+	rolledBack := false
 	rollback := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if rolledBack {
+			return nil
+		}
+		rolledBack = true
 		if s.globalDeleteSeq != gSeq {
+			return nil
+		}
+		curSeq, ok := s.keySeq[id]
+		if !ok || curSeq != seq {
 			return nil
 		}
 		cur, readErr := s.readLocked()
 		if readErr != nil {
 			return readErr
 		}
-		changed := false
-		for k, snap := range captured {
-			// Skip keys overwritten or re-deleted by a newer concurrent mutation.
-			curSeq, ok := s.keySeq[k]
-			if !ok || curSeq != snap.seq {
-				continue
-			}
-			cur.Presets[k] = cloneModelPreset(snap.preset)
-			changed = true
-		}
-		if !changed {
-			return nil
-		}
+		cur.Presets[id] = cloneModelPreset(prevCopy)
 		if writeErr := s.writeLocked(cur); writeErr != nil {
 			return writeErr
 		}
-		for k, snap := range captured {
-			if curSeq, ok := s.keySeq[k]; ok && curSeq == snap.seq {
-				s.bumpKeySeqLocked(k)
-			}
-		}
+		s.bumpKeySeqLocked(id)
 		return nil
 	}
-	return clearedIDs, rollback, nil
+	return []string{id}, rollback, nil
 }
 
 // SnapshotAndClear removes one model preset (or all presets when modelID is
@@ -1229,11 +1540,17 @@ func (l *Library) PresetForModel(modelID string) (ModelPreset, bool) {
 }
 
 func (l *Library) nextPresetGenerationLocked(id string) uint64 {
+	l.nextPresetGen++
+	gen := l.nextPresetGen
 	if l.activePresetGen == nil {
 		l.activePresetGen = make(map[string]uint64)
 	}
-	l.activePresetGen[id]++
-	return l.activePresetGen[id]
+	l.activePresetGen[id] = gen
+	return gen
+}
+
+func (l *Library) isPresetGenerationCurrentLocked(id string, gen uint64) bool {
+	return gen != 0 && l.activePresetGen != nil && l.activePresetGen[id] == gen
 }
 
 // BeginPresetReload allocates a fresh monotonic generation token for modelID
@@ -1257,6 +1574,30 @@ func (l *Library) AdvancePresetGeneration(modelID string) uint64 {
 	return l.BeginPresetReload(modelID)
 }
 
+// InvalidatePresetGenerationIf invalidates expectedGen for modelID only if it
+// is still the active generation token, preventing one failed attempt from
+// invalidating a newer attempt while keeping activePresetGen bounded.
+func (l *Library) InvalidatePresetGenerationIf(modelID string, expectedGen uint64) bool {
+	if l == nil {
+		return false
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" || expectedGen == 0 {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.isPresetGenerationCurrentLocked(id, expectedGen) {
+		return false
+	}
+	if _, hasFrozen := l.activeLoadedPresets[id]; hasFrozen {
+		l.nextPresetGenerationLocked(id)
+	} else {
+		delete(l.activePresetGen, id)
+	}
+	return true
+}
+
 func (l *Library) isPresetGenerationCurrent(modelID string, gen uint64) bool {
 	if l == nil {
 		return false
@@ -1267,7 +1608,7 @@ func (l *Library) isPresetGenerationCurrent(modelID string, gen uint64) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.activePresetGen != nil && l.activePresetGen[id] == gen
+	return l.isPresetGenerationCurrentLocked(id, gen)
 }
 
 // FreezeLoadedPreset records the active runtime preset snapshot bound to a
@@ -1304,7 +1645,7 @@ func (l *Library) FreezeLoadedPresetIfGeneration(modelID string, gen uint64, pre
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.activePresetGen == nil || l.activePresetGen[id] != gen {
+	if !l.isPresetGenerationCurrentLocked(id, gen) {
 		return false
 	}
 	if l.activeLoadedPresets == nil {
@@ -1340,17 +1681,12 @@ func (l *Library) clearLoadedPresetLocked(id string) {
 		return
 	}
 	delete(l.activeLoadedPresets, id)
-	l.nextPresetGenerationLocked(id)
+	delete(l.activePresetGen, id)
 }
 
 func (l *Library) clearAllLoadedPresetsLocked() {
-	for id := range l.activeLoadedPresets {
-		l.nextPresetGenerationLocked(id)
-	}
-	for id := range l.activePresetGen {
-		l.nextPresetGenerationLocked(id)
-	}
 	clear(l.activeLoadedPresets)
+	clear(l.activePresetGen)
 }
 
 // ClearLoadedPreset removes the active loaded session snapshot for modelID and
@@ -1446,11 +1782,12 @@ func (l *Library) restoreLoadedPresetEntry(modelID string, preset *ModelPreset, 
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.nextPresetGenerationLocked(id)
 	if !tracked {
 		delete(l.activeLoadedPresets, id)
+		delete(l.activePresetGen, id)
 		return
 	}
+	l.nextPresetGenerationLocked(id)
 	if l.activeLoadedPresets == nil {
 		l.activeLoadedPresets = make(map[string]*ModelPreset)
 	}
@@ -1476,7 +1813,8 @@ func (l *Library) activeLoadedPresetsSnapshot() map[string]*ModelPreset {
 // PresetForRuntimeModel resolves the active clamped preset for a loaded local
 // model identified by either catalog model ID or Pi selector. When the loaded
 // session has a frozen snapshot (including explicit defaults), pending
-// next_load edits on disk are ignored until the model reloads.
+// next_load edits on disk are ignored until the model reloads. Output
+// max_tokens is clamped against the model's effective context window.
 func (l *Library) PresetForRuntimeModel(model string) (ModelPreset, bool) {
 	if l == nil {
 		return ModelPreset{}, false
@@ -1487,12 +1825,16 @@ func (l *Library) PresetForRuntimeModel(model string) (ModelPreset, bool) {
 	}
 	normalized := NormalizeLocalPiModel(trimmed)
 	candidateIDs := []string{trimmed}
+	var effectiveCtx uint64
 	l.mu.Lock()
 	if l.current != nil {
 		for _, row := range l.current.Models {
 			if row.ID == trimmed || sameLocalPiModel(row.PiModel, normalized) {
 				if !slices.Contains(candidateIDs, row.ID) {
 					candidateIDs = append(candidateIDs, row.ID)
+				}
+				if effectiveCtx == 0 && row.ContextTokens > 0 {
+					effectiveCtx = row.ContextTokens
 				}
 			}
 		}
@@ -1505,12 +1847,26 @@ func (l *Library) PresetForRuntimeModel(model string) (ModelPreset, bool) {
 			if spec.Model != "" && !slices.Contains(candidateIDs, spec.Model) {
 				candidateIDs = append(candidateIDs, spec.Model)
 			}
+			if spec.ContextTokens > 0 {
+				effectiveCtx = spec.ContextTokens
+			}
 		}
 	}
 	if _, served, ok := strings.Cut(normalized, "/"); ok && served != "" {
 		if !slices.Contains(candidateIDs, served) {
 			candidateIDs = append(candidateIDs, served)
 		}
+	}
+	clampForRuntime := func(p ModelPreset) ModelPreset {
+		if p.MaxTokens != nil && *p.MaxTokens > 0 {
+			ctxWin := effectiveCtx
+			if p.ContextLength != nil && *p.ContextLength > 0 {
+				ctxWin = *p.ContextLength
+			}
+			clamped := ClampPresetMaxTokensToContext(*p.MaxTokens, ctxWin)
+			p.MaxTokens = &clamped
+		}
+		return p
 	}
 	// Check frozen active session snapshots first so apply_now=false edits
 	// never leak into an already-loaded model's next inference call.
@@ -1522,7 +1878,7 @@ func (l *Library) PresetForRuntimeModel(model string) (ModelPreset, bool) {
 				if out == nil {
 					return ModelPreset{}, false
 				}
-				return *out, true
+				return clampForRuntime(*out), true
 			}
 		}
 	}
@@ -1530,10 +1886,64 @@ func (l *Library) PresetForRuntimeModel(model string) (ModelPreset, bool) {
 
 	for _, id := range candidateIDs {
 		if preset, ok := l.PresetForModel(id); ok {
-			return preset, true
+			return clampForRuntime(preset), true
 		}
 	}
 	return ModelPreset{}, false
+}
+
+// validateAndResolvePresetForToolLoad strictly reads and clamps any persisted
+// preset for modelID before a legacy localmodels tool or generic managed
+// backend starts unloading or loading. A 0-byte, corrupt, symlinked, or
+// oversized presets file always fails closed with a non-nil error.
+func (l *Library) validateAndResolvePresetForToolLoad(modelID string) (*ModelPreset, error) {
+	if l == nil {
+		return nil, nil
+	}
+	row, totalMemBytes, caps, _ := resolveModelPresetContext(ModelPresetsHTTPOptions{Library: l}, modelID, "")
+	if row != nil && caps.ReadOnly {
+		return nil, nil
+	}
+	store := l.PresetStore()
+	if store == nil {
+		return nil, nil
+	}
+	raw, found, err := store.Get(modelID)
+	if err != nil {
+		return nil, fmt.Errorf("read model preset for %s: %w", modelID, err)
+	}
+	if !found || raw.IsEmpty() {
+		return nil, nil
+	}
+	clampCaps := caps
+	if clampCaps.ReadOnly {
+		// Pre-snapshot load on an installed managed tool: validate against
+		// managed llama.cpp bounds so corrupt presets never silently pass.
+		clampCaps = ResolveModelPresetCapabilities("llama.cpp", true, totalMemBytes, 0, modelID)
+	}
+	clamped, _, err := ClampAndValidateModelPreset(raw, clampCaps)
+	if err != nil {
+		return nil, fmt.Errorf("validate model preset for %s: %w", modelID, err)
+	}
+	if clamped.IsEmpty() {
+		return nil, nil
+	}
+	return &clamped, nil
+}
+
+// applyModelPresetBeforeBackendLoad strictly validates persisted presets for
+// any managed LoadableBackend and, for managed oMLX backends, merges process
+// limits onto the backend's pure global tuning baseline before LoadModel runs.
+func (l *Library) applyModelPresetBeforeBackendLoad(
+	ctx context.Context,
+	modelID string,
+	backend LoadableBackend,
+	allowRestart bool,
+) (*ModelPreset, error) {
+	if omlx, ok := backend.(*OMLXBackend); ok {
+		return l.applyModelPresetBeforeOMLXLoad(ctx, modelID, omlx, allowRestart)
+	}
+	return l.validateAndResolvePresetForToolLoad(modelID)
 }
 
 // applyModelPresetBeforeOMLXLoad resolves and clamps the preset for modelID
@@ -1551,35 +1961,27 @@ func (l *Library) applyModelPresetBeforeOMLXLoad(
 	if !ok || omlx == nil || !omlx.IsManaged() {
 		return nil, nil
 	}
-	clamped, caps, err := l.ResolveClampedPresetForModel(modelID)
-	if err != nil {
-		return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, err)
-	}
-	if caps.ReadOnly {
-		// When LoadModel runs directly on a verified managed OMLXBackend
-		// before the first Snapshot refresh, still validate and clamp strictly
-		// against this managed backend's real bounds and host memory.
-		store := l.PresetStore()
-		if store != nil {
-			raw, found, readErr := store.Get(modelID)
-			if readErr != nil {
-				return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, readErr)
+	store := l.PresetStore()
+	var clamped *ModelPreset
+	if store != nil {
+		raw, found, readErr := store.Get(modelID)
+		if readErr != nil {
+			return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, readErr)
+		}
+		if found && !raw.IsEmpty() {
+			directCaps := ResolveModelPresetCapabilities(
+				EngineOMLX,
+				true,
+				omlx.Config().TotalMemoryBytes,
+				omlx.NativeContextTokens(modelID),
+				modelID,
+			)
+			normalized, _, clampErr := ClampAndValidateModelPreset(raw, directCaps)
+			if clampErr != nil {
+				return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, clampErr)
 			}
-			if found && !raw.IsEmpty() {
-				directCaps := ResolveModelPresetCapabilities(
-					EngineOMLX,
-					true,
-					omlx.Config().TotalMemoryBytes,
-					omlx.NativeContextTokens(modelID),
-					modelID,
-				)
-				normalized, _, clampErr := ClampAndValidateModelPreset(raw, directCaps)
-				if clampErr != nil {
-					return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, clampErr)
-				}
-				if !normalized.IsEmpty() {
-					clamped = &normalized
-				}
+			if !normalized.IsEmpty() {
+				clamped = &normalized
 			}
 		}
 	}
@@ -1676,12 +2078,8 @@ func resolveModelPresetContext(
 		omlx            *OMLXBackend
 	)
 	if opts.Library != nil {
-		omlx = opts.Library.OMLXBackend()
-		if omlx != nil && omlx.Config().TotalMemoryBytes > 0 {
-			totalMemBytes = omlx.Config().TotalMemoryBytes
-		}
 		if snap := opts.Library.Snapshot(); snap != nil {
-			if totalMemBytes == 0 && snap.Host != nil && snap.Host.RamTotalBytes > 0 {
+			if snap.Host != nil && snap.Host.RamTotalBytes > 0 {
 				totalMemBytes = snap.Host.RamTotalBytes
 			}
 			for i := range snap.Models {
@@ -1692,12 +2090,49 @@ func resolveModelPresetContext(
 				}
 			}
 		}
+		omlx = opts.Library.omlxBackendForModel(modelID, row)
+		if omlx != nil && omlx.Config().TotalMemoryBytes > 0 {
+			totalMemBytes = omlx.Config().TotalMemoryBytes
+		}
+		if totalMemBytes == 0 {
+			for _, candidate := range opts.Library.OMLXBackends() {
+				if candidate != nil && candidate.Config().TotalMemoryBytes > 0 {
+					totalMemBytes = candidate.Config().TotalMemoryBytes
+					break
+				}
+			}
+		}
 	}
 	if row != nil {
 		if row.ContextTokens > 0 {
 			modelContext = row.ContextTokens
 		}
+		var producer LocalModelBackend
+		if opts.Library != nil {
+			producer = opts.Library.backendProducerForModel(modelID)
+		}
 		switch {
+		case producer != nil:
+			if prodOMLX, ok := producer.(*OMLXBackend); ok {
+				omlx = prodOMLX
+				resolvedEngine = EngineOMLX
+				resolvedManaged = prodOMLX.IsManaged()
+				if nativeCtx := prodOMLX.NativeContextTokens(modelID); nativeCtx > 0 {
+					modelContext = nativeCtx
+				}
+			} else {
+				resolvedEngine = NormalizePresetEngine(row.Engine)
+				if resolvedEngine == "" {
+					resolvedEngine = NormalizePresetEngine(producer.Name())
+				}
+				if isExternalReadOnlyEngine(resolvedEngine, true) {
+					resolvedManaged = false
+				} else if _, loadable := producer.(LoadableBackend); loadable {
+					resolvedManaged = true
+				} else {
+					resolvedManaged = false
+				}
+			}
 		case omlx != nil && omlx.HandlesModel(*row):
 			resolvedEngine = EngineOMLX
 			resolvedManaged = omlx.IsManaged()
@@ -1882,6 +2317,14 @@ func mergeEffectivePreset(defaults ModelPreset, override *ModelPreset) ModelPres
 	if strings.TrimSpace(override.PagedSSDCacheMaxSize) != "" {
 		eff.PagedSSDCacheMaxSize = override.PagedSSDCacheMaxSize
 	}
+	if eff.MaxTokens != nil && *eff.MaxTokens > 0 {
+		var effCtx uint64
+		if eff.ContextLength != nil && *eff.ContextLength > 0 {
+			effCtx = *eff.ContextLength
+		}
+		clampedMax := ClampPresetMaxTokensToContext(*eff.MaxTokens, effCtx)
+		eff.MaxTokens = &clampedMax
+	}
 	eff.UpdatedAt = override.UpdatedAt
 	return eff
 }
@@ -2030,6 +2473,46 @@ func extractPresetPayload(req putModelPresetRequest) ModelPreset {
 	return preset
 }
 
+func freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts ModelPresetsHTTPOptions, targetModelID string) error {
+	if opts.Library == nil {
+		return nil
+	}
+	snap := opts.Library.Snapshot()
+	if snap == nil {
+		return nil
+	}
+	type pendingFreeze struct {
+		id     string
+		preset *ModelPreset
+	}
+	var toFreeze []pendingFreeze
+	for i := range snap.Models {
+		row := snap.Models[i]
+		if row.State != "loaded" {
+			continue
+		}
+		if targetModelID != "" && row.ID != targetModelID {
+			continue
+		}
+		_, _, caps, _ := resolveModelPresetContext(opts, row.ID, "")
+		if caps.ReadOnly {
+			continue
+		}
+		if _, alreadyTracked := opts.Library.snapshotLoadedPresetEntry(row.ID); alreadyTracked {
+			continue
+		}
+		curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(row.ID)
+		if curErr != nil {
+			return fmt.Errorf("snapshot current preset for loaded model %s: %w", row.ID, curErr)
+		}
+		toFreeze = append(toFreeze, pendingFreeze{id: row.ID, preset: curClamped})
+	}
+	for _, item := range toFreeze {
+		opts.Library.EnsureLoadedPresetFrozen(item.id, item.preset)
+	}
+	return nil
+}
+
 func applyPresetAndReloadLoadedModel(
 	ctx context.Context,
 	opts ModelPresetsHTTPOptions,
@@ -2037,8 +2520,15 @@ func applyPresetAndReloadLoadedModel(
 	row *wire.LocalModel,
 	caps ModelPresetCapabilities,
 	targetPreset *ModelPreset,
+	prevActive *ModelPreset,
+	prevTracked bool,
+	prevEffective *ModelPreset,
+	rollbackDisk func() error,
 ) (restartedOMLX bool, err error) {
 	if opts.Library == nil {
+		if rollbackDisk != nil {
+			_ = rollbackDisk()
+		}
 		return false, errors.New("local model library is unavailable to reload model")
 	}
 	var (
@@ -2046,39 +2536,69 @@ func applyPresetAndReloadLoadedModel(
 		isManagedOMLXRow  bool
 		prevModelCtx      uint64
 		prevOMLXTuning    OMLXRestartTuning
+		prevOMLXOverride  *OMLXModelGuardOverride
 		omlxRestartedHere bool
+		reloadSucceeded   bool
 	)
-	if o := opts.Library.OMLXBackend(); o != nil && caps.Engine == EngineOMLX && o.IsManaged() && (row == nil || o.HandlesModel(*row)) {
+	if o := opts.Library.omlxBackendForModel(modelID, row); o != nil && caps.Engine == EngineOMLX && o.IsManaged() && (row == nil || o.HandlesModel(*row)) {
 		omlx = o
 		isManagedOMLXRow = true
 		prevModelCtx, _ = omlx.ModelContextPreset(modelID)
 		prevOMLXTuning = omlx.CurrentRestartTuning()
+		prevOMLXOverride = omlx.SnapshotModelGuardOverride()
 	}
 
-	prevActive, prevTracked := opts.Library.snapshotLoadedPresetEntry(modelID)
-
-	rollbackRuntime := func(cause error) error {
+	rollbackAll := func(cause error) error {
+		var rbErrs []error
+		// Strict unified rollback order:
+		// 1. Restore version-guarded persisted presets on disk FIRST so no
+		//    subsequent Refresh or Pi sync can observe the rejected write.
+		if rollbackDisk != nil {
+			if diskErr := rollbackDisk(); diskErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("preset file rollback: %w", diskErr))
+			}
+		}
+		// 2. Restore in-memory frozen preset entry and oMLX runtime state.
 		opts.Library.restoreLoadedPresetEntry(modelID, prevActive, prevTracked)
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+		defer rbCancel()
 		if isManagedOMLXRow {
 			omlx.SetModelContextPreset(modelID, prevModelCtx)
 			if omlxRestartedHere {
-				rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
-				defer cancel()
 				memGB := prevOMLXTuning.MemoryGuardGB
 				hot := prevOMLXTuning.HotCacheMaxSize
 				ssd := prevOMLXTuning.PagedSSDCacheMaxSize
-				rbErr := omlx.applyRuntimeRestartTuningInternal(rbCtx, opts.BaseEnv, OMLXRestartTuningPatch{
+				if rbErr := omlx.applyRuntimeRestartTuningInternal(rbCtx, opts.BaseEnv, OMLXRestartTuningPatch{
 					MemoryGuardGB:        &memGB,
 					HotCacheMaxSize:      &hot,
 					PagedSSDCacheMaxSize: &ssd,
-				}, opts.OMLXRestartOptions, false)
-				if rbErr != nil {
-					return fmt.Errorf("%w (runtime rollback also failed: %w)", cause, rbErr)
+				}, opts.OMLXRestartOptions, false, prevOMLXOverride, true); rbErr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("omlx runtime rollback: %w", rbErr))
 				}
 			}
 		}
+		// Refresh snapshot when reload/restart mutated cached specs so Pi sync
+		// observes the restored context window.
+		if reloadSucceeded || omlxRestartedHere {
+			refreshCtx, cancel := context.WithTimeout(rbCtx, 5*time.Second)
+			_ = opts.Library.Refresh(refreshCtx)
+			cancel()
+		}
+		// 3. Sync Pi strictly with an explicit active-preset entry for modelID
+		//    (even when prevEffective is nil) so disk fallback cannot leak a
+		//    rejected value into models.json.
 		if stateDir := opts.Library.effectiveStateDir(); stateDir != "" {
-			opts.Library.syncLocalPiProfile(stateDir, opts.Library.Specs())
+			rbActive := opts.Library.activeLoadedPresetsSnapshot()
+			if rbActive == nil {
+				rbActive = make(map[string]*ModelPreset, 1)
+			}
+			rbActive[modelID] = cloneModelPresetPtr(prevEffective)
+			if piErr := opts.Library.syncLocalPiProfileStrict(stateDir, opts.Library.Specs(), rbActive); piErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("pi profile rollback sync: %w", piErr))
+			}
+		}
+		if len(rbErrs) > 0 {
+			return fmt.Errorf("%w (rollback failed: %w)", cause, errors.Join(rbErrs...))
 		}
 		return cause
 	}
@@ -2086,7 +2606,7 @@ func applyPresetAndReloadLoadedModel(
 	if isManagedOMLXRow {
 		beforeTuning := omlx.CurrentRestartTuning()
 		if err := omlx.ApplyEffectivePresetBeforeLoad(ctx, opts.BaseEnv, modelID, targetPreset, true, opts.OMLXRestartOptions); err != nil {
-			return false, rollbackRuntime(err)
+			return false, rollbackAll(err)
 		}
 		afterTuning := omlx.CurrentRestartTuning()
 		omlxRestartedHere = beforeTuning.MemoryGuardGB != afterTuning.MemoryGuardGB ||
@@ -2094,9 +2614,17 @@ func applyPresetAndReloadLoadedModel(
 			!strings.EqualFold(beforeTuning.PagedSSDCacheMaxSize, afterTuning.PagedSSDCacheMaxSize)
 	}
 
-	opts.Library.FreezeLoadedPreset(modelID, targetPreset)
 	if err := opts.Library.ReloadAndWaitLoaded(ctx, modelID, 25*time.Second); err != nil {
-		return false, rollbackRuntime(err)
+		return false, rollbackAll(err)
+	}
+	reloadSucceeded = true
+
+	// Explicit immediate apply MUST verify that Pi models.json and the preset
+	// max_tokens tracker synced cleanly; propagate any error with full rollback.
+	if stateDir := opts.Library.effectiveStateDir(); stateDir != "" {
+		if piErr := opts.Library.syncLocalPiProfileStrict(stateDir, opts.Library.Specs(), opts.Library.activeLoadedPresetsSnapshot()); piErr != nil {
+			return false, rollbackAll(fmt.Errorf("sync Pi profile after reload: %w", piErr))
+		}
 	}
 	return omlxRestartedHere, nil
 }
@@ -2135,6 +2663,23 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		return
 	}
 
+	// Serialize immediate apply operations per model BEFORE capturing pre-tx
+	// baselines or writing disk so concurrent immediate PUTs can never capture
+	// another attempt's uncommitted disk value or double-500 commit stale state.
+	if req.ApplyNow {
+		releaseTx, txErr := store.AcquireModelImmediateTx(r.Context(), modelID)
+		if txErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(txErr.Error()))
+			return
+		}
+		defer releaseTx()
+		row, _, caps, defaults = resolveModelPresetContext(opts, modelID, req.Engine)
+		if caps.ReadOnly {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
+			return
+		}
+	}
+
 	state := "idle"
 	if row != nil && strings.TrimSpace(row.State) != "" {
 		state = row.State
@@ -2144,15 +2689,41 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 	// active preset BEFORE modifying the persisted store so active inference
 	// and Pi sync keep using the currently loaded parameters until reload.
 	if !req.ApplyNow && state == "loaded" && opts.Library != nil {
-		curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(modelID)
-		if curErr == nil {
-			opts.Library.EnsureLoadedPresetFrozen(modelID, curClamped)
+		if freezeErr := freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts, modelID); freezeErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_read_failed", redact.Text(freezeErr.Error()))
+			return
 		}
+	}
+
+	var (
+		prevActive    *ModelPreset
+		prevTracked   bool
+		prevEffective *ModelPreset
+	)
+	if req.ApplyNow && state == "loaded" && opts.Library != nil {
+		prevActive, prevTracked = opts.Library.snapshotLoadedPresetEntry(modelID)
+		if prevTracked {
+			prevEffective = cloneModelPresetPtr(prevActive)
+		} else {
+			curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(modelID)
+			if curErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_read_failed", redact.Text(curErr.Error()))
+				return
+			}
+			prevEffective = curClamped
+		}
+		// Freeze the already-committed runtime preset before writing the new
+		// candidate to disk so concurrent refreshes or deferred edits while
+		// reload is in flight never observe uncommitted disk values.
+		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
 	}
 
 	incoming := extractPresetPayload(req)
 	saved, clamped, rollbackPreset, err := store.SetWithRollback(modelID, incoming, caps)
 	if err != nil {
+		if req.ApplyNow && state == "loaded" && opts.Library != nil && !prevTracked {
+			opts.Library.restoreLoadedPresetEntry(modelID, prevActive, prevTracked)
+		}
 		switch {
 		case errors.Is(err, ErrReadOnlyEngine):
 			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", err.Error())
@@ -2173,11 +2744,19 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		if !saved.IsEmpty() {
 			targetPtr = &saved
 		}
-		restarted, applyErr := applyPresetAndReloadLoadedModel(r.Context(), opts, modelID, row, caps, targetPtr)
+		restarted, applyErr := applyPresetAndReloadLoadedModel(
+			r.Context(),
+			opts,
+			modelID,
+			row,
+			caps,
+			targetPtr,
+			prevActive,
+			prevTracked,
+			prevEffective,
+			rollbackPreset,
+		)
 		if applyErr != nil {
-			if rbErr := rollbackPreset(); rbErr != nil {
-				applyErr = fmt.Errorf("%w (preset file rollback failed: %w)", applyErr, rbErr)
-			}
 			writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(applyErr.Error()))
 			return
 		}
@@ -2268,15 +2847,11 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		return
 	}
 
-	state := "idle"
-	if row != nil && strings.TrimSpace(row.State) != "" {
-		state = row.State
-	}
-
 	// Global immediate reset (DELETE ?apply_now=true with empty model_id) has a
 	// single transaction owner: when OnResetDefaults is configured, delegate
-	// directly so ResetLocalModelDefaults snapshots and clears disk presets,
-	// clears frozen loaded sessions, and reloads affected models atomically.
+	// directly so ResetLocalModelDefaults acquires the global tx lock,
+	// snapshots/clears disk presets + frozen loaded sessions, reloads affected
+	// models, and rolls back atomically on failure.
 	if applyNow && modelID == "" && opts.OnResetDefaults != nil {
 		res, resetErr := opts.OnResetDefaults(r.Context(), "")
 		if resetErr != nil {
@@ -2300,17 +2875,72 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		return
 	}
 
-	// Freeze currently loaded model preset BEFORE deleting on disk when
-	// apply_now=false so active sessions remain undisturbed until next load.
-	if !applyNow && modelID != "" && state == "loaded" && opts.Library != nil {
-		curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(modelID)
-		if curErr == nil {
-			opts.Library.EnsureLoadedPresetFrozen(modelID, curClamped)
+	if applyNow {
+		var (
+			releaseTx func()
+			txErr     error
+		)
+		if modelID == "" {
+			releaseTx, txErr = store.AcquireGlobalImmediateTx(r.Context())
+		} else {
+			releaseTx, txErr = store.AcquireModelImmediateTx(r.Context(), modelID)
 		}
+		if txErr != nil {
+			code := "reset_preset_failed"
+			if modelID == "" {
+				code = "reset_defaults_failed"
+			}
+			writeLocalModelsControlError(w, http.StatusInternalServerError, code, redact.Text(txErr.Error()))
+			return
+		}
+		defer releaseTx()
+		row, _, caps, defaults = resolveModelPresetContext(opts, modelID, engineHint)
+		if modelID != "" && caps.ReadOnly {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; LingerX will not modify or reload it.")
+			return
+		}
+	}
+
+	state := "idle"
+	if row != nil && strings.TrimSpace(row.State) != "" {
+		state = row.State
+	}
+
+	// Freeze all affected loaded managed models BEFORE deleting on disk when
+	// apply_now=false (both single-model AND global deferred deletes) so active
+	// sessions and Pi config remain undisturbed until next reload.
+	if !applyNow && opts.Library != nil {
+		if freezeErr := freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts, modelID); freezeErr != nil {
+			writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_delete_failed", redact.Text(freezeErr.Error()))
+			return
+		}
+	}
+
+	var (
+		prevActive    *ModelPreset
+		prevTracked   bool
+		prevEffective *ModelPreset
+	)
+	if applyNow && modelID != "" && state == "loaded" && opts.Library != nil {
+		prevActive, prevTracked = opts.Library.snapshotLoadedPresetEntry(modelID)
+		if prevTracked {
+			prevEffective = cloneModelPresetPtr(prevActive)
+		} else {
+			curClamped, _, curErr := opts.Library.ResolveClampedPresetForModel(modelID)
+			if curErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_delete_failed", redact.Text(curErr.Error()))
+				return
+			}
+			prevEffective = curClamped
+		}
+		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
 	}
 
 	clearedIDs, rollbackDelete, err := store.DeleteWithRollbackAndIDs(modelID)
 	if err != nil {
+		if applyNow && modelID != "" && state == "loaded" && opts.Library != nil && !prevTracked {
+			opts.Library.restoreLoadedPresetEntry(modelID, prevActive, prevTracked)
+		}
 		writeLocalModelsControlError(w, http.StatusInternalServerError, "presets_delete_failed", redact.Text(err.Error()))
 		return
 	}
@@ -2321,13 +2951,21 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 	reloadedModelID := ""
 	if applyNow && modelID != "" && state == "loaded" {
 		// Single-model preset reset restores ONLY this model's runtime limits
-		// and reloads it, rolling back the deleted preset on failure without
-		// resetting unrelated global daemon policies.
-		restarted, applyErr := applyPresetAndReloadLoadedModel(r.Context(), opts, modelID, row, caps, nil)
+		// and reloads it, rolling back the deleted preset in strict order on
+		// failure without resetting unrelated global daemon policies.
+		restarted, applyErr := applyPresetAndReloadLoadedModel(
+			r.Context(),
+			opts,
+			modelID,
+			row,
+			caps,
+			nil,
+			prevActive,
+			prevTracked,
+			prevEffective,
+			rollbackDelete,
+		)
 		if applyErr != nil {
-			if rbErr := rollbackDelete(); rbErr != nil {
-				applyErr = fmt.Errorf("%w (preset restore rollback failed: %w)", applyErr, rbErr)
-			}
 			writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_preset_failed", redact.Text(applyErr.Error()))
 			return
 		}
@@ -2338,14 +2976,25 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		// Standalone HTTP handler (no Daemon OnResetDefaults wired): act as the
 		// single transaction owner for clearing frozen loaded sessions and
 		// reloading affected loaded managed models.
-		omlx := opts.Library.OMLXBackend()
+		omlxBackends := opts.Library.OMLXBackends()
 		prevFrozen, hadFrozen := opts.Library.ClearAllLoadedPresets()
-		var prevOMLXCtx map[string]uint64
-		if omlx != nil {
-			prevOMLXCtx = omlx.SnapshotModelContextPresets()
+		prevOMLXCtxByBackend := make(map[*OMLXBackend]map[string]uint64, len(omlxBackends))
+		hadOMLXCtx := false
+		for _, omlx := range omlxBackends {
+			if omlx == nil {
+				continue
+			}
+			snapCtx := omlx.SnapshotModelContextPresets()
+			prevOMLXCtxByBackend[omlx] = snapCtx
+			for _, v := range snapCtx {
+				if v > 0 {
+					hadOMLXCtx = true
+					break
+				}
+			}
 			omlx.ClearAllModelContextPresets()
 		}
-		affected := make(map[string]struct{}, len(clearedIDs)+len(prevFrozen)+len(prevOMLXCtx))
+		affected := make(map[string]struct{}, len(clearedIDs)+len(prevFrozen))
 		for _, id := range clearedIDs {
 			affected[id] = struct{}{}
 		}
@@ -2354,12 +3003,14 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 				affected[id] = struct{}{}
 			}
 		}
-		for id, ctxVal := range prevOMLXCtx {
-			if ctxVal > 0 {
-				affected[id] = struct{}{}
+		for _, snapCtx := range prevOMLXCtxByBackend {
+			for id, ctxVal := range snapCtx {
+				if ctxVal > 0 {
+					affected[id] = struct{}{}
+				}
 			}
 		}
-		if hadFrozen || len(prevOMLXCtx) > 0 {
+		if hadFrozen || hadOMLXCtx {
 			deleted = true
 		}
 		var reloadTargets []string
@@ -2379,18 +3030,37 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 			}
 		}
 		slices.Sort(reloadTargets)
+		reloadedAny := false
+		rollbackGlobal := func(cause error) error {
+			var rbErrs []error
+			if rbErr := rollbackDelete(); rbErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("preset restore rollback: %w", rbErr))
+			}
+			opts.Library.RestoreLoadedPresets(prevFrozen)
+			for omlx, snapCtx := range prevOMLXCtxByBackend {
+				if omlx != nil {
+					omlx.RestoreModelContextPresets(snapCtx)
+				}
+			}
+			if reloadedAny {
+				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				_ = opts.Library.Refresh(refreshCtx)
+				cancel()
+			}
+			if piErr := opts.Library.SyncPiProfileStrict(); piErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("pi profile rollback sync: %w", piErr))
+			}
+			if len(rbErrs) > 0 {
+				return fmt.Errorf("%w (rollback failed: %w)", cause, errors.Join(rbErrs...))
+			}
+			return cause
+		}
 		for _, targetID := range reloadTargets {
 			if reloadErr := opts.Library.ReloadAndWaitLoaded(r.Context(), targetID, 25*time.Second); reloadErr != nil {
-				opts.Library.RestoreLoadedPresets(prevFrozen)
-				if omlx != nil {
-					omlx.RestoreModelContextPresets(prevOMLXCtx)
-				}
-				if rbErr := rollbackDelete(); rbErr != nil {
-					reloadErr = fmt.Errorf("%w (preset restore rollback failed: %w)", reloadErr, rbErr)
-				}
-				writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_defaults_failed", redact.Text(reloadErr.Error()))
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_defaults_failed", redact.Text(rollbackGlobal(reloadErr).Error()))
 				return
 			}
+			reloadedAny = true
 			if reloadedModelID == "" {
 				reloadedModelID = targetID
 			}
@@ -2402,6 +3072,10 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 			refreshCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			_ = opts.Library.Refresh(refreshCtx)
 			cancel()
+			if piErr := opts.Library.SyncPiProfileStrict(); piErr != nil {
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "reset_defaults_failed", redact.Text(rollbackGlobal(fmt.Errorf("sync Pi profile after global preset delete: %w", piErr)).Error()))
+				return
+			}
 		}
 	}
 	writeLocalModelsControlOK(w, ModelPresetDeleteResponse{

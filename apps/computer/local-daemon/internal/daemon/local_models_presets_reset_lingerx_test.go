@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -336,5 +337,286 @@ func TestGlobalImmediateDeletePresetsClearsFrozenSessionAndRevertsInferenceToDef
 	)
 	if invoker.lastReq.Temperature != nil || invoker.lastReq.MaxTokens != 0 {
 		t.Fatalf("inference still used stale preset after global DELETE ?apply_now=true: temp=%v max=%d", invoker.lastReq.Temperature, invoker.lastReq.MaxTokens)
+	}
+}
+
+func TestR3P2_1_GlobalImmediateDeleteFailureCompensatesGlobalOMLXMaxContextAndKnobs(t *testing.T) {
+	stateDir := t.TempDir()
+	var failModelB atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"id": "model-a-8b", "loaded": true, "context_length": 32768},
+					{"id": "model-b-8b", "loaded": true, "context_length": 32768},
+				},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			if failModelB.Load() && strings.Contains(r.URL.Path, "model-b-8b") {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"simulated model-b reload failure"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	snap := lib.Snapshot()
+	if snap == nil || len(snap.Models) != 2 {
+		t.Fatalf("expected 2 models in snapshot, got %+v", snap)
+	}
+
+	d := &Daemon{
+		localModels:          lib,
+		defaultIdleUnloadTTL: 15 * time.Minute,
+	}
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        stateDir,
+		Library:         lib,
+		OnResetDefaults: d.ResetLocalModelDefaults,
+	})
+
+	// Apply 8192/1234 to both models.
+	for _, m := range snap.Models {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPut,
+			"/v1/local-models/presets",
+			strings.NewReader(`{"model_id":"`+m.ID+`","apply_now":true,"preset":{"context_length":8192,"max_tokens":1234}}`),
+		))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s failed: %d %s", m.ID, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Configure custom global knobs (MaxContextTokens=16384, ForegroundQuietMs=500, StandbyPolicy=wake_on_demand).
+	backend.SetMaxContextTokens(16384)
+	quietMs := uint64(500)
+	lib.SetForegroundQuietMs(&quietMs)
+	if err := lib.SetStandbyPolicy("wake_on_demand"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger global immediate DELETE where A reloads cleanly and B fails 500.
+	failModelB.Store(true)
+	recDel := httptest.NewRecorder()
+	handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?apply_now=true", nil))
+	if recDel.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 when model B fails during global DELETE, got %d %s", recDel.Code, recDel.Body.String())
+	}
+
+	// Global runtime knobs MUST be compensated back to pre-reset values.
+	if got := backend.MaxContextTokens(); got != 16384 {
+		t.Fatalf("global oMLX MaxContextTokens lost after failed global DELETE: got %d, want 16384", got)
+	}
+	if q := lib.ForegroundQuietMs(); q == nil || *q != 500 {
+		t.Fatalf("global ForegroundQuietMs lost after failed global DELETE: got %v, want 500", q)
+	}
+	if p := lib.StandbyPolicy(); p != "wake_on_demand" {
+		t.Fatalf("global StandbyPolicy lost after failed global DELETE: got %q, want wake_on_demand", p)
+	}
+	// Disk presets, frozen presets, per-model contexts, and Pi models.json for BOTH models MUST be restored.
+	for _, m := range snap.Models {
+		saved, exists, err := lib.PresetStore().Get(m.ID)
+		if err != nil || !exists || saved.MaxTokens == nil || *saved.MaxTokens != 1234 {
+			t.Fatalf("disk preset for %s not restored: exists=%v err=%v saved=%+v", m.ID, exists, err, saved)
+		}
+		if ctxVal, ok := backend.ModelContextPreset(m.ID); !ok || ctxVal != 8192 {
+			t.Fatalf("per-model oMLX context for %s not restored: ok=%v ctx=%d", m.ID, ok, ctxVal)
+		}
+	}
+	modelsRaw, err := os.ReadFile(filepath.Join(localmodels.ManagedPiDir(stateDir), "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelsDoc struct {
+		Providers map[string]struct {
+			Models []struct {
+				ContextWindow uint64 `json:"contextWindow"`
+				MaxTokens     uint64 `json:"maxTokens"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(modelsRaw, &modelsDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, prov := range modelsDoc.Providers {
+		for _, pm := range prov.Models {
+			if pm.ContextWindow != 8192 || pm.MaxTokens != 1234 {
+				t.Fatalf("Pi models.json not fully restored after partial global DELETE failure: %+v", pm)
+			}
+		}
+	}
+}
+
+func TestR3P2_5_MaxTokensOnlyClampedConsistentlyAcrossGetEffectivePiAndDaemonInvoke(t *testing.T) {
+	stateDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-8b-4bit"}]}`))
+		case r.URL.Path == "/admin/api/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"id":             "qwen3-8b-4bit",
+					"loaded":         true,
+					"context_length": 131072,
+					"parameters":     "8B",
+					"memory_bytes":   5 << 30,
+				}},
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/load"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BinaryPath:            "/usr/local/bin/omlx",
+		BaseURL:               srv.URL,
+		TotalMemoryBytes:      24 << 30,
+		MemoryGuardGB:         15,
+		HotCacheMaxSize:       "1GB",
+		PagedSSDCacheMaxSize:  "32GB",
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory:    stateDir,
+		Backends:          []localmodels.LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	snap := lib.Snapshot()
+	if snap == nil || len(snap.Models) == 0 {
+		t.Fatal("expected discovered model")
+	}
+	modelID := snap.Models[0].ID
+	piModel := snap.Models[0].PiModel
+
+	invoker := &captureModelInvoker{}
+	d := &Daemon{
+		localModels:  lib,
+		modelInvoker: invoker,
+	}
+	handler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir: stateDir,
+		Library:  lib,
+	})
+
+	// Submit ONLY max_tokens=65536 (leaving context_length unset => 24 GiB auto safe 32768).
+	recPut := httptest.NewRecorder()
+	handler.ServeHTTP(recPut, httptest.NewRequest(
+		http.MethodPut,
+		"/v1/local-models/presets",
+		strings.NewReader(`{"model_id":"`+modelID+`","apply_now":true,"preset":{"max_tokens":65536}}`),
+	))
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT max_tokens=65536 failed: %d %s", recPut.Code, recPut.Body.String())
+	}
+
+	// 1. GET effective must report native bounds 131072, auto default 32768, and effective 32768/32768.
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/v1/local-models/presets?model_id="+modelID, nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET preset failed: %d %s", recGet.Code, recGet.Body.String())
+	}
+	var env struct {
+		OK   bool                        `json:"ok"`
+		Data localmodels.ModelPresetView `json:"data"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &env); err != nil || !env.OK {
+		t.Fatalf("decode GET: %v", err)
+	}
+	if env.Data.Capabilities.Bounds.ContextLengthMax != 131072 {
+		t.Fatalf("expected native bounds context_length_max=131072, got %d", env.Data.Capabilities.Bounds.ContextLengthMax)
+	}
+	if env.Data.Effective.ContextLength == nil || *env.Data.Effective.ContextLength != 32768 {
+		t.Fatalf("expected effective context_length=32768, got %v", env.Data.Effective.ContextLength)
+	}
+	if env.Data.Effective.MaxTokens == nil || *env.Data.Effective.MaxTokens != 32768 {
+		t.Fatalf("expected effective max_tokens clamped to auto window 32768, got %v", env.Data.Effective.MaxTokens)
+	}
+
+	// 2. Pi models.json must write 32768 / 32768.
+	modelsRaw, err := os.ReadFile(filepath.Join(localmodels.ManagedPiDir(stateDir), "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelsDoc struct {
+		Providers map[string]struct {
+			Models []struct {
+				ContextWindow uint64 `json:"contextWindow"`
+				MaxTokens     uint64 `json:"maxTokens"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(modelsRaw, &modelsDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, prov := range modelsDoc.Providers {
+		for _, pm := range prov.Models {
+			if pm.ContextWindow != 32768 || pm.MaxTokens != 32768 {
+				t.Fatalf("expected Pi models.json 32768/32768, got %d/%d", pm.ContextWindow, pm.MaxTokens)
+			}
+		}
+	}
+
+	// 3. Daemon inference request must clamp MaxTokens to 32768 (never 65536).
+	_ = d.invokeModelWithLease(
+		context.Background(),
+		nil,
+		protocol.Command{RuntimeType: "pi"},
+		modelInvokeRequest{Mode: provider.ModelInvokeText, Input: "hello", TimeoutMS: 5000},
+		piModel,
+		&modelInvoke{id: "inv-p2-5"},
+		func() {},
+	)
+	if invoker.lastReq.MaxTokens != 32768 {
+		t.Fatalf("expected Daemon invoke MaxTokens clamped to 32768, got %d", invoker.lastReq.MaxTokens)
 	}
 }

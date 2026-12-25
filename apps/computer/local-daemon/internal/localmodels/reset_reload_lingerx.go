@@ -3,6 +3,7 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -97,7 +98,7 @@ func (l *Library) reloadViaManagedBackend(
 	)
 	if !answered {
 		reloadCancel()
-		l.AdvancePresetGeneration(id)
+		l.InvalidatePresetGenerationIf(id, presetGen)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -105,12 +106,12 @@ func (l *Library) reloadViaManagedBackend(
 	}
 	if refusal != nil {
 		reloadCancel()
-		l.AdvancePresetGeneration(id)
+		l.InvalidatePresetGenerationIf(id, presetGen)
 		return l.reloadRefusalError(id, refusal)
 	}
 	if err := l.waitLoaded(ctx, budget, id, since, true); err != nil {
 		reloadCancel()
-		l.AdvancePresetGeneration(id)
+		l.InvalidatePresetGenerationIf(id, presetGen)
 		return err
 	}
 	return nil
@@ -135,6 +136,11 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		return l.reloadRefusalError(id, refusal)
 	}
 
+	attemptCtx, attemptCancel := context.WithCancel(budget)
+	defer attemptCancel()
+	stopWatchLaunch := context.AfterFunc(launchCtx, attemptCancel)
+	defer stopWatchLaunch()
+
 	action := Action{Name: ActionLoad, Model: id}
 	presetGen := l.BeginPresetReload(id)
 	l.mu.Lock()
@@ -148,6 +154,21 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			outcomeCh <- err
 		})
 	}
+	checkAttemptCancelled := func() error {
+		if err := attemptCtx.Err(); err != nil {
+			if l.ctx.Err() != nil {
+				return errLibraryClosed
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
+		}
+		if !l.isPresetGenerationCurrent(id, presetGen) {
+			return context.Canceled
+		}
+		return nil
+	}
 
 	go func() {
 		defer l.wg.Done()
@@ -159,16 +180,28 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			}
 		}()
 		if reservationWait {
-			if !l.waitForLoadReservation(launchCtx, id, "manual", &reservation) {
+			if !l.waitForLoadReservation(attemptCtx, id, "manual", &reservation) {
+				if err := checkAttemptCancelled(); err != nil {
+					finish(err)
+					return
+				}
 				finish(&LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id})
 				return
 			}
 		}
+		if err := checkAttemptCancelled(); err != nil {
+			finish(err)
+			return
+		}
 
 		if !l.settled() {
-			if err := l.awaitSettled(launchCtx); err != nil {
+			if err := l.awaitSettled(attemptCtx); err != nil {
 				if fenced := l.checkLaunchAllowed(gen); fenced != nil {
 					finish(l.reloadRefusalError(id, fenced))
+					return
+				}
+				if cancelErr := checkAttemptCancelled(); cancelErr != nil {
+					finish(cancelErr)
 					return
 				}
 				finish(errLibraryClosed)
@@ -182,7 +215,7 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		snapshotTrusted := !settleWaited || l.postSettleSnapshot
 		l.mu.Unlock()
 		if !known || !snapshotTrusted {
-			l.Refresh(launchCtx)
+			l.Refresh(attemptCtx)
 			if fenced := l.checkLaunchAllowed(gen); fenced != nil {
 				finish(l.reloadRefusalError(id, fenced))
 				return
@@ -191,6 +224,20 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 
 		if fenced := l.checkLaunchAllowed(gen); fenced != nil {
 			finish(l.reloadRefusalError(id, fenced))
+			return
+		}
+		if err := checkAttemptCancelled(); err != nil {
+			finish(err)
+			return
+		}
+
+		// Strictly parse and validate presets BEFORE unloading any running
+		// model or spawning a localmodels load child so a 0-byte or corrupt
+		// presets file fails closed with zero child spawns.
+		validatedPreset, presetErr := l.validateAndResolvePresetForToolLoad(id)
+		if presetErr != nil {
+			slog.Warn("local_models.preset_pre_load_apply_failed", "model", id, "error", redact.Text(presetErr.Error()))
+			finish(fmt.Errorf("validate preset for %s: %w", id, presetErr))
 			return
 		}
 
@@ -218,19 +265,23 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 				}
 			}()
 			l.cancelProbe(action.Model)
-			unloadCtx, cancel := context.WithTimeout(launchCtx, l.actionTimeout)
+			unloadCtx, cancel := context.WithTimeout(attemptCtx, l.actionTimeout)
 			stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: action.Model})
 			cancel()
 			if fenced := l.checkLaunchAllowed(gen); fenced != nil {
 				finish(l.reloadRefusalError(id, fenced))
 				return
 			}
+			if cancelErr := checkAttemptCancelled(); cancelErr != nil {
+				finish(cancelErr)
+				return
+			}
 			unloadRefusal := documentRefusal(stdout, exitCode, err)
 			slog.Info("local_models.action_finished", "action", ActionUnload, "model", action.Model,
 				"exit_code", exitCode, "refused", unloadRefusal != nil, "reason", "reset_before_reload")
 			if unloadRefusal != nil {
-				if launchCtx.Err() == nil {
-					l.Refresh(launchCtx)
+				if attemptCtx.Err() == nil {
+					l.Refresh(attemptCtx)
 				}
 				finish(l.reloadRefusalError(id, unloadRefusal))
 				return
@@ -243,14 +294,26 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			refreshOnRefusal = true
 		}
 
+		if err := checkAttemptCancelled(); err != nil {
+			finish(err)
+			return
+		}
+
 		output, err := l.jobOutput()
 		if err != nil {
 			slog.Warn("local_models.job_output_failed", "action", action.Name, "error", err)
-			if refreshOnRefusal && launchCtx.Err() == nil {
-				l.Refresh(launchCtx)
+			if refreshOnRefusal && attemptCtx.Err() == nil {
+				l.Refresh(attemptCtx)
 				l.runtimeChanged()
 			}
 			finish(&LocalModelLoadError{Code: CodeToolFailed, ModelID: id})
+			return
+		}
+
+		if err := checkAttemptCancelled(); err != nil {
+			_ = output.Close()
+			_ = os.Remove(output.Name())
+			finish(err)
 			return
 		}
 
@@ -258,6 +321,13 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			_ = output.Close()
 			_ = os.Remove(output.Name())
 			finish(l.reloadRefusalError(id, fenced))
+			return
+		}
+		if err := checkAttemptCancelled(); err != nil {
+			l.wg.Add(-2)
+			_ = output.Close()
+			_ = os.Remove(output.Name())
+			finish(err)
 			return
 		}
 		tool := l.currentTool()
@@ -276,8 +346,8 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			_ = output.Close()
 			_ = os.Remove(output.Name())
 			slog.Warn("local_models.job_start_failed", "action", action.Name, "error", err)
-			if refreshOnRefusal && launchCtx.Err() == nil {
-				l.Refresh(launchCtx)
+			if refreshOnRefusal && attemptCtx.Err() == nil {
+				l.Refresh(attemptCtx)
 				l.runtimeChanged()
 			}
 			finish(&LocalModelLoadError{Code: CodeToolFailed, ModelID: id})
@@ -287,14 +357,21 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 
 		l.mu.Lock()
 		fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
+		fencedByAttempt := !fencedByStop && (attemptCtx.Err() != nil || !l.isPresetGenerationCurrentLocked(id, presetGen))
 		l.mu.Unlock()
-		if fencedByStop {
+		if fencedByStop || fencedByAttempt {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			_ = os.Remove(output.Name())
 			l.wg.Add(-2)
-			ref := stoppingRefusal
-			finish(l.reloadRefusalError(id, &ref))
+			if fencedByStop {
+				ref := stoppingRefusal
+				finish(l.reloadRefusalError(id, &ref))
+			} else if cancelErr := checkAttemptCancelled(); cancelErr != nil {
+				finish(cancelErr)
+			} else {
+				finish(context.Canceled)
+			}
 			return
 		}
 
@@ -313,29 +390,33 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		reservationTransferred = true
 		go func() {
 			defer l.wg.Done()
-			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation, presetGen)
+			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation, presetGen, validatedPreset)
 		}()
 	}()
 
 	select {
 	case jobErr := <-outcomeCh:
 		if jobErr != nil {
-			l.AdvancePresetGeneration(id)
+			attemptCancel()
+			l.InvalidatePresetGenerationIf(id, presetGen)
 			return jobErr
 		}
 		if err := l.waitLoaded(ctx, budget, id, since, true); err != nil {
-			l.AdvancePresetGeneration(id)
+			attemptCancel()
+			l.InvalidatePresetGenerationIf(id, presetGen)
 			return err
 		}
 		return nil
 	case <-budget.Done():
-		l.AdvancePresetGeneration(id)
+		attemptCancel()
+		l.InvalidatePresetGenerationIf(id, presetGen)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		return &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
 	case <-l.ctx.Done():
-		l.AdvancePresetGeneration(id)
+		attemptCancel()
+		l.InvalidatePresetGenerationIf(id, presetGen)
 		return errLibraryClosed
 	}
 }
@@ -386,6 +467,7 @@ func (l *Library) superviseReloadJob(
 	finish func(error),
 	reservation *loadReservation,
 	presetGen uint64,
+	validatedPreset *ModelPreset,
 ) {
 	defer l.releaseLoadReservation(reservation)
 	answered := false
@@ -535,11 +617,7 @@ func (l *Library) superviseReloadJob(
 	l.mu.Unlock()
 
 	if succeeded {
-		if clamped, _, presetErr := l.ResolveClampedPresetForModel(action.Model); presetErr == nil {
-			l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, clamped)
-		} else {
-			slog.Warn("local_models.preset_freeze_on_reload_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
-		}
+		l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, validatedPreset)
 		if tool := l.currentTool(); tool != nil {
 			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
 				if err := ClearResumeLocalModels(tool.StateDirectory); err != nil {

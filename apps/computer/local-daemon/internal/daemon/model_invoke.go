@@ -416,7 +416,8 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 					effectiveTemp = &v
 				}
 				if effectiveMaxTokens <= 0 && preset.MaxTokens != nil && *preset.MaxTokens > 0 {
-					effectiveMaxTokens = int(min(*preset.MaxTokens, localmodels.ModelPresetMaxMaxTokens))
+					ctxWin := d.resolveLocalModelContextWindow(command.RuntimeType, model, 0)
+					effectiveMaxTokens = int(localmodels.ClampPresetMaxTokensToContext(*preset.MaxTokens, uint64(max(ctxWin, 0))))
 				}
 			}
 		}

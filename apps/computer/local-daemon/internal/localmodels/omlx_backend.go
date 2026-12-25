@@ -628,17 +628,82 @@ type OMLXBackend struct {
 	// child process exit channel to observe.
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
-	// globalBaselineGuard captures the active global memory and KV cache
-	// baseline (initialized from startup config and refreshed whenever the
-	// global tuning API updates it) so per-model presets merge against the
-	// user's current global policy without clobbering it on no-preset loads.
+	// globalBaselineGuard captures the active pure global memory and KV cache
+	// baseline (initialized from startup config and refreshed only from global
+	// tuning patches) so per-model presets merge against the user's current
+	// global policy without leaking model overrides into global defaults.
 	globalBaselineGuard OMLXMemoryGuard
+	// activeModelGuardOverride records any per-model memory/KV override
+	// currently overlaid onto the running oMLX process.
+	activeModelGuardOverride *OMLXModelGuardOverride
 	// modelContextMeta records each model's unclamped native context length
 	// and sizing metadata observed from oMLX before applying context clamps.
 	modelContextMeta map[string]omlxModelContextMeta
 	// modelContextPresets stores active per-model context overrides so
 	// co-loaded models on the same oMLX process never pollute each other.
 	modelContextPresets map[string]uint64
+}
+
+// OMLXModelGuardOverride captures process-level memory/KV limits overlaid by a
+// model preset independently from the backend's global tuning baseline.
+type OMLXModelGuardOverride struct {
+	MemoryGuardGB        *int
+	HotCacheMaxSize      string
+	PagedSSDCacheMaxSize string
+}
+
+func (o *OMLXModelGuardOverride) isEmpty() bool {
+	return o == nil ||
+		(o.MemoryGuardGB == nil &&
+			strings.TrimSpace(o.HotCacheMaxSize) == "" &&
+			strings.TrimSpace(o.PagedSSDCacheMaxSize) == "")
+}
+
+func cloneOMLXModelGuardOverride(in *OMLXModelGuardOverride) *OMLXModelGuardOverride {
+	if in.isEmpty() {
+		return nil
+	}
+	out := &OMLXModelGuardOverride{
+		HotCacheMaxSize:      strings.TrimSpace(in.HotCacheMaxSize),
+		PagedSSDCacheMaxSize: strings.TrimSpace(in.PagedSSDCacheMaxSize),
+	}
+	if in.MemoryGuardGB != nil {
+		v := *in.MemoryGuardGB
+		out.MemoryGuardGB = &v
+	}
+	return out
+}
+
+func buildOMLXModelGuardOverride(preset *ModelPreset) *OMLXModelGuardOverride {
+	if preset == nil {
+		return nil
+	}
+	var out OMLXModelGuardOverride
+	if preset.MemoryGuardGB != nil && *preset.MemoryGuardGB > 0 {
+		v := *preset.MemoryGuardGB
+		out.MemoryGuardGB = &v
+	}
+	if hot := strings.TrimSpace(preset.HotCacheMaxSize); hot != "" {
+		out.HotCacheMaxSize = hot
+	}
+	if ssd := strings.TrimSpace(preset.PagedSSDCacheMaxSize); ssd != "" {
+		out.PagedSSDCacheMaxSize = ssd
+	}
+	if out.isEmpty() {
+		return nil
+	}
+	return &out
+}
+
+// SnapshotModelGuardOverride returns a copy of the currently active per-model
+// memory/KV override overlaid on the oMLX process, or nil when none is active.
+func (b *OMLXBackend) SnapshotModelGuardOverride() *OMLXModelGuardOverride {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return cloneOMLXModelGuardOverride(b.activeModelGuardOverride)
 }
 
 type omlxModelContextMeta struct {

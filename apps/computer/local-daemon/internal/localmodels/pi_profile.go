@@ -42,6 +42,7 @@ const (
 	legacyMinPiMaxTokens           = uint64(4096)
 	maxPiModelsFileBytes           = 512 * 1024
 	maxManagedPiModelsBytes        = maxPiModelsFileBytes
+	maxPresetAppliedMaxTokensBytes = maxPiModelsFileBytes
 	maxLocalAPIKeyBytes            = 64 << 10
 	piFileLockRetries              = 40
 	piFileLockRetryGap             = 25 * time.Millisecond
@@ -1840,7 +1841,7 @@ func readPresetAppliedMaxTokens(piDir string) (map[string]presetAppliedMaxTokens
 	if !info.Mode().IsRegular() {
 		return nil, nil, false, fmt.Errorf("preset max_tokens tracker %s is not a regular file", path)
 	}
-	raw, err := readStrictBounded(path, maxLocalAPIKeyBytes)
+	raw, err := readStrictBounded(path, maxPresetAppliedMaxTokensBytes)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("read preset max_tokens tracker %s: %w", path, err)
 	}
@@ -1887,7 +1888,11 @@ func writePresetAppliedMaxTokens(piDir string, applied map[string]presetAppliedM
 	if err != nil {
 		return fmt.Errorf("encode preset max_tokens tracker: %w", err)
 	}
-	if err := writePrivateRawBytes(path, append(encoded, '\n')); err != nil {
+	encoded = append(encoded, '\n')
+	if len(encoded) > maxPresetAppliedMaxTokensBytes {
+		return fmt.Errorf("preset max_tokens tracker %s exceeds maximum size (%d bytes)", path, maxPresetAppliedMaxTokensBytes)
+	}
+	if err := writePrivateRawBytes(path, encoded); err != nil {
 		return fmt.Errorf("write preset max_tokens tracker %s: %w", path, err)
 	}
 	return nil
@@ -2087,17 +2092,14 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 		existingModel := findExistingPiModel(existingProviders[spec.Provider], spec.Model)
 		var maxTokens uint64
 		if hasPreset && preset.MaxTokens != nil && *preset.MaxTokens >= ModelPresetMinMaxTokens {
-			clampedMax := min(*preset.MaxTokens, ModelPresetMaxMaxTokens)
-			if contextWindow > 0 && clampedMax > contextWindow {
-				clampedMax = contextWindow
-			}
-			maxTokens = clampedMax
+			maxTokens = ClampPresetMaxTokensToContext(*preset.MaxTokens, contextWindow)
 			prevEntry, wasTracked := appliedMaxTokens[appliedKey]
 			var prevManual uint64
 			if wasTracked {
-				if existingModel != nil && existingModel.MaxTokens == prevEntry.Applied {
-					// Keep the original pre-preset manual maxTokens when updating
-					// or re-syncing an active preset.
+				if existingModel == nil || existingModel.MaxTokens == prevEntry.Applied {
+					// Preserve the original pre-preset manual maxTokens while
+					// re-syncing an active preset or after a temporary unload
+					// where models.json no longer contains the provider entry.
 					prevManual = prevEntry.PreviousManual
 				} else if isManualPiMaxTokensForSpec(spec, existingModel) {
 					prevManual = existingModel.MaxTokens
@@ -2115,10 +2117,11 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 			}
 		} else {
 			if prevEntry, tracked := appliedMaxTokens[appliedKey]; tracked {
-				if existingModel != nil && existingModel.MaxTokens == prevEntry.Applied {
-					// Existing maxTokens still matches the preset we applied:
-					// restore any pre-preset manual override or recompute clean
-					// engine defaults.
+				if existingModel == nil || existingModel.MaxTokens == prevEntry.Applied {
+					// Either the model was temporarily unloaded (no evidence of
+					// a newer post-preset manual edit) or models.json still
+					// holds the preset value we wrote: restore any saved
+					// pre-preset manual override or recompute clean defaults.
 					if prevEntry.PreviousManual > 0 {
 						maxTokens = clampManualPiMaxTokens(contextWindow, prevEntry.PreviousManual)
 					} else {

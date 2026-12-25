@@ -1427,7 +1427,7 @@ func (l *Library) resetStateAfterStop(stateDir string) {
 	l.specGen++
 	l.clearAllLoadedPresetsLocked()
 	l.mu.Unlock()
-	if omlx := l.OMLXBackend(); omlx != nil {
+	for _, omlx := range l.OMLXBackends() {
 		omlx.ClearAllModelContextPresets()
 	}
 	if stateDir != "" {

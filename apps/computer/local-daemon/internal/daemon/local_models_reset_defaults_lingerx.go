@@ -47,15 +47,51 @@ type localModelPresetSessionController interface {
 	ClearAllLoadedPresets() (prev map[string]*localmodels.ModelPreset, hadNonNil bool)
 }
 
-func isManagedResetReloadRow(row wire.LocalModel, omlx *localmodels.OMLXBackend) bool {
-	if omlx != nil && omlx.HandlesModel(row) {
-		return omlx.IsManaged()
+type localModelMultiOMLXProvider interface {
+	OMLXBackends() []*localmodels.OMLXBackend
+}
+
+type localModelStrictPiSyncer interface {
+	SyncPiProfileStrict() error
+}
+
+func cloneUint64Ptr(in *uint64) *uint64 {
+	if in == nil {
+		return nil
+	}
+	v := *in
+	return &v
+}
+
+func uint64PtrEqual(a, b *uint64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func isManagedResetReloadRow(row wire.LocalModel, omlxBackends []*localmodels.OMLXBackend) bool {
+	var matchedOMLX *localmodels.OMLXBackend
+	for _, omlx := range omlxBackends {
+		if omlx != nil && omlx.HandlesModel(row) {
+			if matchedOMLX != nil {
+				// Ambiguous multi-oMLX ownership: fail closed.
+				return false
+			}
+			matchedOMLX = omlx
+		}
+	}
+	if matchedOMLX != nil {
+		return matchedOMLX.IsManaged()
 	}
 	switch localmodels.NormalizePresetEngine(row.Engine) {
 	case "llama.cpp", "polystrata", "strata", localmodels.EngineMLX:
 		return true
 	case localmodels.EngineOMLX:
-		return omlx != nil && omlx.IsManaged()
+		return len(omlxBackends) == 1 && omlxBackends[0] != nil && omlxBackends[0].IsManaged()
 	default:
 		return false
 	}
@@ -158,6 +194,32 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	d.resetDefaultsMu.Lock()
 	defer d.resetDefaultsMu.Unlock()
 
+	trimmedModel := strings.TrimSpace(modelID)
+
+	// Acquire the shared preset transaction lock BEFORE the crash auto-restart
+	// fence (strict lock order: resetDefaultsMu -> presetTx -> crashFence ->
+	// Library/OMLX/Store/Pi locks) so single-model immediate preset writes and
+	// global resets never interleave or deadlock.
+	var presetStore *localmodels.ModelPresetStore
+	if psp, ok := d.localModels.(localModelPresetStoreProvider); ok {
+		presetStore = psp.PresetStore()
+	}
+	if presetStore != nil {
+		var (
+			releaseTx func()
+			txErr     error
+		)
+		if trimmedModel == "" {
+			releaseTx, txErr = presetStore.AcquireGlobalImmediateTx(ctx)
+		} else {
+			releaseTx, txErr = presetStore.AcquireModelImmediateTx(ctx, trimmedModel)
+		}
+		if txErr != nil {
+			return resp, txErr
+		}
+		defer releaseTx()
+	}
+
 	// Fence and drain crash auto-restart for the whole reset (oMLX tuning
 	// restart and the final reload) so no automatic load can race either.
 	releaseFence, fenceErr := fenceCrashAutoRestartsForTuning(d.localModels, "reset_to_defaults")
@@ -179,6 +241,41 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	defaultTTLSec := int(defaultTTL / time.Second)
 
 	tunable, _ := d.localModels.(localModelTuningLibrary)
+	var omlxBackend *localmodels.OMLXBackend
+	var omlxBackends []*localmodels.OMLXBackend
+	if multi, ok := d.localModels.(localModelMultiOMLXProvider); ok {
+		omlxBackends = multi.OMLXBackends()
+	}
+	if tunable != nil {
+		omlxBackend = tunable.OMLXBackend()
+		if len(omlxBackends) == 0 && omlxBackend != nil {
+			omlxBackends = []*localmodels.OMLXBackend{omlxBackend}
+		}
+	}
+
+	// Snapshot pre-reset global runtime knobs so any downstream failure
+	// (including partial multi-model reload failures) compensates every
+	// mutated global parameter instead of dropping user settings.
+	var (
+		prevIdleTTL         time.Duration
+		prevQuietMs         *uint64
+		prevStandbyPolicy   string
+		prevOMLXMaxCtx      uint64
+		prevOMLXGlobalGuard localmodels.OMLXMemoryGuard
+		prevOMLXOverride    *localmodels.OMLXModelGuardOverride
+		restartedOMLXGlobal bool
+		reloadedAny         bool
+	)
+	if tunable != nil {
+		prevIdleTTL = tunable.IdleUnloadTTL()
+		prevQuietMs = cloneUint64Ptr(tunable.ForegroundQuietMs())
+		prevStandbyPolicy = tunable.StandbyPolicy()
+	}
+	if omlxBackend != nil {
+		prevOMLXMaxCtx = omlxBackend.MaxContextTokens()
+		prevOMLXGlobalGuard = omlxBackend.DefaultMemoryGuard()
+		prevOMLXOverride = omlxBackend.SnapshotModelGuardOverride()
+	}
 
 	// Runs strictly inside localhealth's canonical lock & after conflict checks.
 	restoreDriftedLiveKnobs := func(rctx context.Context) ([]string, error) {
@@ -266,6 +363,7 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		}, localmodels.OMLXRestartTuningOptions{}); err != nil {
 			return false, fmt.Errorf("restart oMLX with default parameters: %w", err)
 		}
+		restartedOMLXGlobal = true
 		addRestored(lh.KnobOMLXMaxConcurrentReqs)
 		addRestored(lh.KnobOMLXMemoryGuardGB)
 		return true, nil
@@ -276,33 +374,27 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	// 2) Snapshot and clear in-memory frozen active sessions and per-model oMLX
 	//    context ceilings.
 	// 3) Reload targeted or preset-affected loaded managed models.
-	// 4) Roll back disk presets, frozen sessions, and oMLX per-model context
-	//    ceilings on any downstream failure (fail-closed).
-	trimmedModel := strings.TrimSpace(modelID)
+	// 4) Roll back disk presets FIRST, then global knobs, frozen sessions, and
+	//    per-model oMLX context ceilings, then re-sync Pi on any downstream
+	//    failure (fail-closed, propagating any compensation errors).
 	var (
-		clearedDiskIDs   []string
-		presetsCleared   bool
-		restorePresets   = func() error { return nil }
-		hadFrozenPresets bool
-		prevFrozenAll    map[string]*localmodels.ModelPreset
-		prevOMLXCtxAll   map[string]uint64
-		hadOMLXModelCtx  bool
+		clearedDiskIDs      []string
+		presetsCleared      bool
+		restorePresets      = func() error { return nil }
+		hadFrozenPresets    bool
+		prevFrozenAll       map[string]*localmodels.ModelPreset
+		prevOMLXCtxByTarget = make(map[*localmodels.OMLXBackend]map[string]uint64, len(omlxBackends))
+		hadOMLXModelCtx     bool
 	)
-	if psp, ok := d.localModels.(localModelPresetStoreProvider); ok {
-		if store := psp.PresetStore(); store != nil {
-			var clearErr error
-			clearedDiskIDs, restorePresets, clearErr = store.SnapshotAndClearWithIDs(trimmedModel)
-			if clearErr != nil {
-				return resp, fmt.Errorf("clear saved model presets: %w", clearErr)
-			}
-			presetsCleared = len(clearedDiskIDs) > 0
+	if presetStore != nil {
+		var clearErr error
+		clearedDiskIDs, restorePresets, clearErr = presetStore.SnapshotAndClearWithIDs(trimmedModel)
+		if clearErr != nil {
+			return resp, fmt.Errorf("clear saved model presets: %w", clearErr)
 		}
+		presetsCleared = len(clearedDiskIDs) > 0
 	}
 	presetCtrl, hasPresetCtrl := d.localModels.(localModelPresetSessionController)
-	var omlxBackend *localmodels.OMLXBackend
-	if tunable != nil {
-		omlxBackend = tunable.OMLXBackend()
-	}
 	if hasPresetCtrl {
 		prevFrozenAll = presetCtrl.SnapshotLoadedPresets()
 		if trimmedModel == "" {
@@ -316,23 +408,27 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 			hadFrozenPresets = true
 		}
 	}
-	if omlxBackend != nil {
-		prevOMLXCtxAll = omlxBackend.SnapshotModelContextPresets()
+	for _, b := range omlxBackends {
+		if b == nil {
+			continue
+		}
+		snapCtx := b.SnapshotModelContextPresets()
+		prevOMLXCtxByTarget[b] = snapCtx
 		if trimmedModel == "" {
-			for _, v := range prevOMLXCtxAll {
+			for _, v := range snapCtx {
 				if v > 0 {
 					hadOMLXModelCtx = true
 					break
 				}
 			}
-		} else if v, ok := omlxBackend.ModelContextPreset(trimmedModel); ok && v > 0 {
+		} else if v, ok := b.ModelContextPreset(trimmedModel); ok && v > 0 {
 			hadOMLXModelCtx = true
 		}
 	}
 
 	var globalReloadTargets []string
 	if trimmedModel == "" {
-		affected := make(map[string]struct{}, len(clearedDiskIDs)+len(prevFrozenAll)+len(prevOMLXCtxAll))
+		affected := make(map[string]struct{}, len(clearedDiskIDs)+len(prevFrozenAll))
 		for _, id := range clearedDiskIDs {
 			affected[id] = struct{}{}
 		}
@@ -341,9 +437,11 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 				affected[id] = struct{}{}
 			}
 		}
-		for id, v := range prevOMLXCtxAll {
-			if v > 0 {
-				affected[id] = struct{}{}
+		for _, snapCtx := range prevOMLXCtxByTarget {
+			for id, v := range snapCtx {
+				if v > 0 {
+					affected[id] = struct{}{}
+				}
 			}
 		}
 		if len(affected) > 0 {
@@ -356,7 +454,7 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 						if _, ok := affected[row.ID]; !ok {
 							continue
 						}
-						if !isManagedResetReloadRow(row, omlxBackend) {
+						if !isManagedResetReloadRow(row, omlxBackends) {
 							continue
 						}
 						globalReloadTargets = append(globalReloadTargets, row.ID)
@@ -377,11 +475,14 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 			presetCtrl.ClearLoadedPreset(trimmedModel)
 		}
 	}
-	if omlxBackend != nil {
+	for _, b := range omlxBackends {
+		if b == nil {
+			continue
+		}
 		if trimmedModel == "" {
-			omlxBackend.ClearAllModelContextPresets()
+			b.ClearAllModelContextPresets()
 		} else {
-			omlxBackend.SetModelContextPreset(trimmedModel, 0)
+			b.SetModelContextPreset(trimmedModel, 0)
 		}
 	}
 
@@ -396,6 +497,7 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 			if err := rw.ReloadAndWaitLoaded(rctx, targetID, resetDefaultsReloadWaitTimeout); err != nil {
 				return err
 			}
+			reloadedAny = true
 			if resp.ReloadedModelID == "" {
 				resp.ReloadedModelID = targetID
 			}
@@ -434,6 +536,7 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		); err != nil {
 			return err
 		}
+		reloadedAny = true
 		if resp.ReloadedModelID == "" {
 			resp.ReloadedModelID = targetID
 		}
@@ -461,16 +564,76 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	}
 
 	rollbackPresetsOnErr := func(err error) (localmodels.ResetDefaultsResponse, error) {
-		if hasPresetCtrl {
-			presetCtrl.RestoreLoadedPresets(prevFrozenAll)
-		}
-		if omlxBackend != nil {
-			omlxBackend.RestoreModelContextPresets(prevOMLXCtxAll)
-		}
+		var compErrs []error
+		// 1. Restore persisted disk presets FIRST so no subsequent Refresh or
+		// Pi sync can observe the cleared state.
 		if presetsCleared {
 			if rbErr := restorePresets(); rbErr != nil {
 				slog.Warn("local_models.reset_defaults_preset_rollback_failed", "error", rbErr)
+				compErrs = append(compErrs, fmt.Errorf("restore saved model presets: %w", rbErr))
 			}
+		}
+		// 2. Compensate mutated global runtime knobs (MaxContextTokens,
+		// ForegroundQuietMs, StandbyPolicy, IdleUnloadTTL, and global oMLX
+		// restart tuning).
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+		defer rbCancel()
+		if omlxBackend != nil && omlxBackend.MaxContextTokens() != prevOMLXMaxCtx {
+			omlxBackend.SetMaxContextTokens(prevOMLXMaxCtx)
+		}
+		if tunable != nil && !uint64PtrEqual(tunable.ForegroundQuietMs(), prevQuietMs) {
+			tunable.SetForegroundQuietMs(cloneUint64Ptr(prevQuietMs))
+		}
+		if tunable != nil && prevStandbyPolicy != "" && tunable.StandbyPolicy() != prevStandbyPolicy {
+			if rbErr := tunable.SetStandbyPolicy(prevStandbyPolicy); rbErr != nil {
+				compErrs = append(compErrs, fmt.Errorf("restore standby policy: %w", rbErr))
+			}
+		}
+		if tunable != nil && tunable.IdleUnloadTTL() != prevIdleTTL {
+			tunable.SetIdleUnloadTTL(prevIdleTTL)
+			if omlxBackend != nil && omlxBackend.IsManaged() {
+				if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
+					if snap := sp.Snapshot(); snap != nil {
+						for _, m := range snap.Models {
+							if m.State == "loaded" && omlxBackend.HandlesModel(m) {
+								if rbErr := omlxBackend.ConfigureModelIdleTTL(rbCtx, m.ID, prevIdleTTL); rbErr != nil {
+									compErrs = append(compErrs, fmt.Errorf("restore oMLX idle TTL for %s: %w", m.ID, rbErr))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if restartedOMLXGlobal && omlxBackend != nil && omlxBackend.IsManaged() {
+			if rbErr := omlxBackend.RestoreGlobalAndModelTuning(rbCtx, d.downloadSourceEnv, prevOMLXGlobalGuard, prevOMLXOverride, localmodels.OMLXRestartTuningOptions{}); rbErr != nil {
+				compErrs = append(compErrs, fmt.Errorf("restore oMLX global tuning: %w", rbErr))
+			}
+		}
+		// 3. Restore frozen active preset sessions and per-model oMLX contexts.
+		if hasPresetCtrl {
+			presetCtrl.RestoreLoadedPresets(prevFrozenAll)
+		}
+		for b, snapCtx := range prevOMLXCtxByTarget {
+			if b != nil {
+				b.RestoreModelContextPresets(snapCtx)
+			}
+		}
+		// 4. Refresh snapshot if any model reloaded or global context changed,
+		// then strictly sync Pi so partially-reloaded sibling models revert in
+		// models.json as well.
+		if (reloadedAny || restartedOMLXGlobal || (omlxBackend != nil && prevOMLXMaxCtx != 0)) && d.localModels != nil {
+			refreshCtx, cancel := context.WithTimeout(rbCtx, 10*time.Second)
+			_ = d.localModels.Refresh(refreshCtx)
+			cancel()
+		}
+		if syncer, ok := d.localModels.(localModelStrictPiSyncer); ok {
+			if piErr := syncer.SyncPiProfileStrict(); piErr != nil {
+				compErrs = append(compErrs, fmt.Errorf("sync Pi profile after rollback: %w", piErr))
+			}
+		}
+		if len(compErrs) > 0 {
+			err = fmt.Errorf("%w (rollback compensation failed: %w)", err, errors.Join(compErrs...))
 		}
 		return resp, err
 	}
@@ -528,6 +691,13 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		_ = d.localModels.Refresh(refreshCtx)
 		cancel()
+	}
+	if presetsAffected {
+		if syncer, ok := d.localModels.(localModelStrictPiSyncer); ok {
+			if piErr := syncer.SyncPiProfileStrict(); piErr != nil {
+				return rollbackPresetsOnErr(fmt.Errorf("sync Pi profile after preset reset: %w", piErr))
+			}
+		}
 	}
 
 	slices.Sort(resp.RestoredKeys)
