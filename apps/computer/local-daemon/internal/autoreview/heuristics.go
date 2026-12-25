@@ -1131,7 +1131,6 @@ func splitShellStepsPreserveQuotes(command string) [][]string {
 func isDecoratedOrPrefixedGitOrOrcaShell(cmd string) bool {
 	for _, tokens := range splitShellStepsPreserveQuotes(cmd) {
 		hasEnvPrefix := false
-		hasWrapper := false
 		for i := 0; i < len(tokens); i++ {
 			tok := tokens[i]
 			if isShellEnvAssignmentToken(tok) {
@@ -1140,7 +1139,6 @@ func isDecoratedOrPrefixedGitOrOrcaShell(cmd string) bool {
 			}
 			exe, decorated := normalizeShellExecutable(tok)
 			if isShellCommandWrapper(exe) {
-				hasWrapper = true
 				for j := i + 1; j < len(tokens); j++ {
 					if isShellEnvAssignmentToken(tokens[j]) {
 						continue
@@ -1153,7 +1151,7 @@ func isDecoratedOrPrefixedGitOrOrcaShell(cmd string) bool {
 				break
 			}
 			if exe == "git" || exe == "orca" {
-				if hasEnvPrefix || hasWrapper || decorated {
+				if hasEnvPrefix || decorated {
 					return true
 				}
 				if exe == "git" && i+1 < len(tokens) && strings.HasPrefix(tokens[i+1], "-") {
