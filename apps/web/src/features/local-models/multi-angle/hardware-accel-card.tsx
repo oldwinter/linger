@@ -228,7 +228,7 @@ export function HardwareAccelCard({
 
   const state =
     query.data ?? fallbackHardwareAccel(computerId, offline, view, t);
-  const enabled = state.enabled;
+  const enabled = Boolean(state.enabled);
   const disabled = offline || readOnly || mutation.isPending;
   const activeBackendLabel = backendShortLabel(state.effective_backend, t);
   const partialSync = !offline && isPartiallySynced(state);
@@ -246,6 +246,9 @@ export function HardwareAccelCard({
       : enabled
         ? t(m.hardwareAccelStatusActive, { backend: activeBackendLabel })
         : t(m.hardwareAccelStatusCpuOnly);
+  const showDeviceBadge =
+    Boolean(deviceLabel.trim()) &&
+    !statusText.toLowerCase().includes(deviceLabel.trim().toLowerCase());
 
   return (
     <section
@@ -266,12 +269,14 @@ export function HardwareAccelCard({
               <h2 className="text-sm font-medium text-foreground">
                 {t(m.hardwareAccelTitle)}
               </h2>
-              <span
-                className="inline-flex max-w-full items-center truncate rounded-md border border-border/70 bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-foreground/85"
-                data-hardware-accel-device=""
-              >
-                {deviceLabel}
-              </span>
+              {showDeviceBadge ? (
+                <span
+                  className="inline-flex max-w-full items-center truncate rounded-md border border-border/70 bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-foreground/85"
+                  data-hardware-accel-device=""
+                >
+                  {deviceLabel}
+                </span>
+              ) : null}
               <span
                 className={cn(
                   "inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium",
