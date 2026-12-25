@@ -24,6 +24,7 @@ import {
   POWER_AWAKE_MODES,
   type PowerAwakeMode,
 } from "../shared/power-awake-api.js";
+import { HAPTICS_MODES, type HapticsMode } from "../shared/haptics-api.js";
 import {
   DEFAULT_POINT_CHAT_ACCELERATOR,
   DEFAULT_POINT_CHAT_QUICK_ACTIONS,
@@ -61,6 +62,7 @@ export const APP_MODES = ["full", "gateway"] as const;
 export type AppMode = (typeof APP_MODES)[number];
 
 export { POWER_AWAKE_MODES, type PowerAwakeMode };
+export { HAPTICS_MODES, type HapticsMode };
 
 export const GATEWAY_CONSOLE_THEMES = [
   "system",
@@ -691,6 +693,7 @@ const desktopCompanionEndpointField = z
   .optional();
 const desktopCompanionAutoSyncField = z.boolean().optional();
 const desktopHideDockOnCloseField = z.boolean().default(false);
+const desktopHapticsModeField = z.enum(HAPTICS_MODES).optional();
 
 const desktopConfigSharedStrictFields = {
   serverUrl: z.string().url().optional(),
@@ -766,6 +769,7 @@ export const strictDesktopConfig = z.object({
   developerMode: developerModeConfigSchema.optional(),
   assistantWorkspaces: assistantWorkspacesConfig.optional(),
   hideDockOnClose: desktopHideDockOnCloseField,
+  hapticsMode: desktopHapticsModeField,
   powerAwake: powerAwakeConfigStrictField,
 });
 
@@ -869,6 +873,7 @@ export const desktopConfig = z.object({
   // macOS-only preference: hide the Dock icon after closing the main window so
   // LingerX stays in the menu bar only (never hides when the tray is unavailable).
   hideDockOnClose: desktopHideDockOnCloseField.catch(false),
+  hapticsMode: desktopHapticsModeField.catch(undefined),
   // Smart Power Awake Guard preferences (on-demand sleep prevention while
   // assistants or local models are active, with low-battery auto-pause).
   powerAwake: powerAwakeConfigTolerantField,

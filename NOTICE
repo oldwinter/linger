@@ -193,13 +193,19 @@ README demo materials
 12. Alma (yetone/alma)
     Copyright (c) 2025-2026 yetone. MIT License.
     Source: https://github.com/yetone/alma
-    Reference commit: e5e84ba580b0196df01ff47992bf2cacbb267dd1
+    Reference commits: e5e84ba580b0196df01ff47992bf2cacbb267dd1 (terminal UX),
+    b2511c5411ecae7a0f8262b4f86868805a6c8c7c (macOS trackpad haptics rhythm).
     Reference scope: shared/lib/herdr/prompt.ts and terminal UX patterns
     (structured interactive prompt detection, double-check pre-send guards,
-    per-turn change summaries, and conversation stability invariants).
+    per-turn change summaries, and conversation stability invariants), plus
+    velocity-adaptive macOS trackpad haptics implemented strictly with public
+    AppKit NSHapticFeedbackManager.
     Adapted files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/desktop/packaging/mac/linger-haptics.swift
+      apps/desktop/src/main/haptics-lingerx.ts
+      apps/web/src/lib/haptics-lingerx.ts
     License text: third_party/licenses/alma-MIT.txt

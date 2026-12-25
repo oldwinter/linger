@@ -253,6 +253,56 @@ class MacSigningTest(unittest.TestCase):
         self.assertIn(f"{expected_rel}:runtime", flags)
         self.assertFalse(any(item.startswith(f"{expected_rel}:") for item in entitlements))
 
+    def test_haptics_helper_layout_signing_and_public_api_only(self):
+        app = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, app)
+        raw_helper = os.path.join(app, "raw-haptics")
+        with open(raw_helper, "wb") as out:
+            out.write(MACHO)
+        computer_dir = os.path.join(app, "Contents", "Resources", "computer")
+        os.makedirs(computer_dir, exist_ok=True)
+        dest = self.mac.stage_haptics_helper(computer_dir, raw_helper)
+        os.remove(raw_helper)
+
+        self.assertEqual(dest, os.path.join(computer_dir, "linger-haptics"))
+        self.assertTrue(os.path.isfile(dest))
+        self.assertFalse(self.mac.bundled_node("Contents/Resources/computer/linger-haptics"))
+
+        args = self.mac.Signing("rcodesign", "id.p12", "id.password").app_args(app)
+        flags = [args[i + 1] for i, arg in enumerate(args) if arg == "--code-signature-flags"]
+        entitlements = [args[i + 1] for i, arg in enumerate(args) if arg == "--entitlements-xml-file"]
+        expected_rel = "Contents/Resources/computer/linger-haptics"
+        self.assertIn(f"{expected_rel}:runtime", flags)
+        self.assertFalse(any(item.startswith(f"{expected_rel}:") for item in entitlements))
+
+        swift_path = os.path.join(HERE, "mac", "linger-haptics.swift")
+        with open(swift_path, encoding="utf-8") as source:
+            swift_src = source.read()
+        self.assertIn("NSHapticFeedbackManager.defaultPerformer", swift_src)
+        for forbidden in ("MultitouchSupport", "MTActuator", "PrivateFrameworks", "dlopen", "raw:"):
+            self.assertNotIn(forbidden, swift_src)
+
+        toolchain = self._macos_swift_toolchain()
+        if toolchain is not None:
+            swiftc_bin, sdk_dir = toolchain
+            out_bin = os.path.join(app, "linger-haptics-compiled")
+            subprocess.run(
+                [swiftc_bin, "-sdk", sdk_dir, "-O", swift_path, "-o", out_bin],
+                check=True,
+            )
+            linked = subprocess.check_output(["otool", "-L", out_bin], encoding="utf-8")
+            self.assertIn("AppKit.framework", linked)
+            self.assertNotIn("PrivateFrameworks", linked)
+            proc = subprocess.run(
+                [out_bin],
+                input="alignment\nraw:6\nalignment,28,level\n",
+                text=True,
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+
     @staticmethod
     def _macos_swift_toolchain():
         if sys.platform != "darwin" or not os.path.isfile("/usr/bin/xcode-select"):

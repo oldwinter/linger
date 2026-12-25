@@ -55,6 +55,10 @@ import {
   type DockVisibilityLingerxModule,
   registerDockVisibilityIpc,
 } from "./dock-visibility-lingerx.js";
+import {
+  type HapticsLingerxModule,
+  registerHapticsIpc,
+} from "./haptics-lingerx.js";
 import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
@@ -621,6 +625,7 @@ export class DesktopIpcModule implements Module {
     const power = ctx.get<PowerGuardModule>("PowerGuard");
     const dockVisibility =
       optionalModule<DockVisibilityLingerxModule>("DockVisibility");
+    const haptics = optionalModule<HapticsLingerxModule>("Haptics");
     const powerAwake =
       optionalModule<PowerAwakeLingerxModule>("PowerAwakeGuard");
     const localServer = optionalModule<LocalServerModule>("LocalServer");
@@ -1906,6 +1911,12 @@ export class DesktopIpcModule implements Module {
         handleMainFrame,
         sendToWindow,
         rejectForbiddenKeys,
+      }),
+      registerHapticsIpc({
+        ctx,
+        haptics,
+        handleMainFrame,
+        sendToWindow,
       }),
     );
   }

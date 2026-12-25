@@ -21,6 +21,7 @@ import {
   type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
   type DockVisibilityStateSnapshot,
+  type HapticsStateSnapshot,
   type IMessageStatus,
   type LingerDesktopApi,
   type OpenKitchenSnapshot,
@@ -518,6 +519,24 @@ const api: LingerDesktopApi = {
             ipcRenderer.on(IPC.dockVisibilityStateEvent, listener);
             return () => {
               ipcRenderer.off(IPC.dockVisibilityStateEvent, listener);
+            };
+          },
+        },
+        haptics: {
+          getState: () => ipcRenderer.invoke(IPC.hapticsGetState),
+          setMode: (mode) => ipcRenderer.invoke(IPC.hapticsSetMode, mode),
+          tick: (sequence) =>
+            ipcRenderer
+              .invoke(IPC.hapticsTick, sequence)
+              .catch(() => undefined),
+          onState: (callback) => {
+            const listener = (
+              _event: unknown,
+              state: HapticsStateSnapshot,
+            ): void => callback(state);
+            ipcRenderer.on(IPC.hapticsStateEvent, listener);
+            return () => {
+              ipcRenderer.off(IPC.hapticsStateEvent, listener);
             };
           },
         },
