@@ -23,18 +23,21 @@ type Act =
   | { op: "open" }
   | { op: "close" }
   | { op: "advance"; ms: number }
+  | { op: "rollbackWall"; ms: number }
   | { op: "pairValid"; via: "code" | "pin"; deviceLabel: string }
   | { op: "pairBad"; via: "code" | "pin" }
   | { op: "finishMint"; slot: number; result: MintResult }
   | { op: "touch"; idx: number }
   | { op: "rotate"; idx: number }
   | { op: "revoke"; idx: number }
+  | { op: "revokeAll" }
   | { op: "flush" };
 
 type Reply =
   | { op: "open"; windowSeq: number }
   | { op: "close" }
-  | { op: "advance"; nowMs: number }
+  | { op: "advance"; nowMs: number; monoMs: number }
+  | { op: "rollbackWall"; nowMs: number }
   | {
       op: "pair";
       settled: boolean;
@@ -47,6 +50,7 @@ type Reply =
   | { op: "touch"; touched: boolean }
   | { op: "rotate"; rotated: boolean }
   | { op: "revoke"; revoked: boolean }
+  | { op: "revokeAll"; count: number }
   | { op: "flush" };
 
 interface Snap {
@@ -56,8 +60,8 @@ interface Snap {
   readonly inFlightMints: number;
   readonly deviceCount: number;
   readonly activeTokensValid: boolean;
+  readonly graceTokensBounded: boolean;
   readonly revokedTokensRejected: boolean;
-  readonly rotatedTokensRejected: boolean;
   readonly everyDeviceHasSession: boolean;
   readonly noOrphanSessions: boolean;
   readonly diskMatchesMemoryAfterFlush: boolean;
@@ -76,6 +80,7 @@ class PairingHarness {
   readonly dir: string;
   readonly manager: PairingManager;
   nowMs = 1_700_000_000_000;
+  monoMs = 10_000;
   windowSeq = 0;
   nextMintSlot = 1;
   currentWindowSecrets: {
@@ -85,6 +90,14 @@ class PairingHarness {
   } | null = null;
   readonly pendingMints: PendingMint[] = [];
   readonly liveTokens = new Map<string, string>();
+  readonly graceTokens = new Map<
+    string,
+    {
+      readonly token: string;
+      readonly expiresAtWall: number;
+      readonly expiresAtMono: number;
+    }
+  >();
   readonly deadTokens: string[] = [];
   readonly knownDeviceIds = new Set<string>();
   readonly successesByWindow = new Map<number, number>();
@@ -104,9 +117,11 @@ class PairingHarness {
       getTlsFingerprint: () => "fp-fixed",
       getTenantId: () => "tenant-1",
       now: () => this.nowMs,
+      monotonicNow: () => this.monoMs,
       pairingTtlMs: 1_000,
       maxAttempts: 2,
       touchFlushMs: 500,
+      rotationGraceMs: 1_000,
       mintDeviceSession: () =>
         new Promise<MintedDeviceSession | undefined>((resolve, reject) => {
           const hook = this.mintHook;
@@ -152,7 +167,21 @@ class PairingHarness {
       }
       case "advance": {
         this.nowMs += a.ms;
-        return { op: "advance", nowMs: this.nowMs };
+        this.monoMs += a.ms;
+        for (const [deviceId, entry] of this.graceTokens.entries()) {
+          if (
+            this.nowMs >= entry.expiresAtWall ||
+            this.monoMs >= entry.expiresAtMono
+          ) {
+            this.graceTokens.delete(deviceId);
+            this.deadTokens.push(entry.token);
+          }
+        }
+        return { op: "advance", nowMs: this.nowMs, monoMs: this.monoMs };
+      }
+      case "rollbackWall": {
+        this.nowMs -= a.ms;
+        return { op: "rollbackWall", nowMs: this.nowMs };
       }
       case "pairBad": {
         const res = await this.manager.pair({
@@ -255,9 +284,17 @@ class PairingHarness {
         const target = devices[a.idx];
         if (!target) return { op: "rotate", rotated: false };
         const prev = this.liveTokens.get(target.device_id);
+        const priorGrace = this.graceTokens.get(target.device_id);
         const res = this.manager.rotateToken(target.device_id);
         if (!res) return { op: "rotate", rotated: false };
-        if (prev) this.deadTokens.push(prev);
+        if (priorGrace) this.deadTokens.push(priorGrace.token);
+        if (prev) {
+          this.graceTokens.set(target.device_id, {
+            token: prev,
+            expiresAtWall: this.nowMs + 1_000,
+            expiresAtMono: this.monoMs + 1_000,
+          });
+        }
         this.liveTokens.set(target.device_id, res.token);
         return { op: "rotate", rotated: true };
       }
@@ -266,12 +303,27 @@ class PairingHarness {
         const target = devices[a.idx];
         if (!target) return { op: "revoke", revoked: false };
         const prev = this.liveTokens.get(target.device_id);
+        const priorGrace = this.graceTokens.get(target.device_id);
         const ok = this.manager.revokeDevice(target.device_id);
         if (ok) {
           this.liveTokens.delete(target.device_id);
+          this.graceTokens.delete(target.device_id);
           if (prev) this.deadTokens.push(prev);
+          if (priorGrace) this.deadTokens.push(priorGrace.token);
         }
         return { op: "revoke", revoked: ok };
+      }
+      case "revokeAll": {
+        const count = this.manager.revokeAllDevices();
+        for (const token of this.liveTokens.values()) {
+          this.deadTokens.push(token);
+        }
+        for (const entry of this.graceTokens.values()) {
+          this.deadTokens.push(entry.token);
+        }
+        this.liveTokens.clear();
+        this.graceTokens.clear();
+        return { op: "revokeAll", count };
       }
       case "flush": {
         this.manager.flush();
@@ -286,15 +338,47 @@ class PairingHarness {
 
     let activeTokensValid = true;
     for (const [deviceId, token] of this.liveTokens) {
-      const authed = this.manager.authenticateToken(token);
-      if (!authed || authed.device_id !== deviceId) {
+      const strictAuthed = this.manager.authenticateToken(token);
+      const graceAuthed = this.manager.authenticateToken(token, {
+        allowGrace: true,
+      });
+      if (
+        !strictAuthed ||
+        strictAuthed.device_id !== deviceId ||
+        !graceAuthed ||
+        graceAuthed.device_id !== deviceId
+      ) {
         activeTokensValid = false;
+      }
+    }
+
+    let graceTokensBounded = true;
+    for (const [deviceId, entry] of this.graceTokens) {
+      const withinBounds =
+        this.nowMs < entry.expiresAtWall && this.monoMs < entry.expiresAtMono;
+      const strictAuthed = this.manager.authenticateToken(entry.token);
+      const graceAuthed = this.manager.authenticateToken(entry.token, {
+        allowGrace: true,
+      });
+      if (strictAuthed !== undefined) {
+        graceTokensBounded = false;
+      }
+      if (withinBounds) {
+        if (!graceAuthed || graceAuthed.device_id !== deviceId) {
+          graceTokensBounded = false;
+        }
+      } else if (graceAuthed !== undefined) {
+        graceTokensBounded = false;
       }
     }
 
     let revokedTokensRejected = true;
     for (const token of this.deadTokens) {
-      if (this.manager.authenticateToken(token) !== undefined) {
+      if (
+        this.manager.authenticateToken(token) !== undefined ||
+        this.manager.authenticateToken(token, { allowGrace: true }) !==
+          undefined
+      ) {
         revokedTokensRejected = false;
       }
     }
@@ -322,8 +406,17 @@ class PairingHarness {
       getTlsFingerprint: () => "fp-fixed",
       getTenantId: () => "tenant-1",
       now: () => this.nowMs,
+      monotonicNow: () => this.monoMs,
       mintDeviceSession: async () => undefined,
     });
+    for (const entry of this.graceTokens.values()) {
+      if (
+        reloaded.authenticateToken(entry.token, { allowGrace: true }) !==
+        undefined
+      ) {
+        graceTokensBounded = false;
+      }
+    }
     const diskMatchesMemoryAfterFlush =
       reloaded.deviceCount() === this.manager.deviceCount() &&
       devices.every((d) => {
@@ -349,8 +442,8 @@ class PairingHarness {
       inFlightMints: this.pendingMints.length,
       deviceCount: this.manager.deviceCount(),
       activeTokensValid,
+      graceTokensBounded,
       revokedTokensRejected,
-      rotatedTokensRejected: revokedTokensRejected,
       everyDeviceHasSession,
       noOrphanSessions,
       diskMatchesMemoryAfterFlush,
@@ -388,7 +481,9 @@ export default test<
     const out: Choice<Act>[] = [
       choice({ op: "open" }, 2),
       choice({ op: "close" }),
-      choice({ op: "advance", ms: 600 }),
+      choice({ op: "advance", ms: 500 }),
+      choice({ op: "advance", ms: 1_000 }),
+      choice({ op: "rollbackWall", ms: 2_000 }),
       choice({ op: "pairValid", via: "code", deviceLabel: `dev-${w.step}` }, 3),
       choice({ op: "pairValid", via: "pin", deviceLabel: `pin-${w.step}` }, 2),
       choice({ op: "pairBad", via: "pin" }),
@@ -408,10 +503,13 @@ export default test<
         choice({ op: "finishMint", slot: pending.slot, result: "throw" }),
       );
     }
+    for (let idx = 0; idx < snap.deviceCount; idx += 1) {
+      out.push(choice({ op: "touch", idx }));
+      out.push(choice({ op: "rotate", idx }));
+      out.push(choice({ op: "revoke", idx }));
+    }
     if (snap.deviceCount > 0) {
-      out.push(choice({ op: "touch", idx: 0 }));
-      out.push(choice({ op: "rotate", idx: 0 }));
-      out.push(choice({ op: "revoke", idx: 0 }));
+      out.push(choice({ op: "revokeAll" }));
     }
     return out;
   },
@@ -421,6 +519,7 @@ export default test<
   check(w) {
     const s = w.snapshots.pairing;
     assert(s.activeTokensValid, "active-tokens-valid");
+    assert(s.graceTokensBounded, "grace-tokens-bounded");
     assert(s.revokedTokensRejected, "dead-tokens-rejected");
     assert(s.everyDeviceHasSession, "every-device-has-session");
     assert(s.noOrphanSessions, "no-orphan-sessions");
