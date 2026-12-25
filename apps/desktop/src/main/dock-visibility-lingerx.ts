@@ -87,6 +87,20 @@ interface TrackedWindowEntry {
   wasEverShown: boolean;
 }
 
+type RestoreCancelReason = "external_visible" | "no_focus" | "quit" | "stop";
+
+interface ActiveRestoreRequest {
+  readonly gen: number;
+  readonly opSeq: number;
+  readonly reason: string;
+  readonly promise: Promise<boolean>;
+  readonly cancel: (cancelReason: RestoreCancelReason) => void;
+  timeoutTimer: NodeJS.Timeout | undefined;
+  settled: boolean;
+  timedOut: boolean;
+  cancelReason: RestoreCancelReason | undefined;
+}
+
 const dockVisibilityPatchInput = z
   .object({
     hideDockOnClose: z.boolean(),
@@ -205,18 +219,19 @@ export class DockVisibilityLingerxModule implements Module {
   #runGeneration = 0;
   #dockHidden = false;
   #transitionSeq = 0;
+  #opSeq = 0;
+  #lastHideIntentSeq = 0;
   #lastDockShowCompletedAtMs: number | undefined;
   #hideRetryTimer: NodeJS.Timeout | undefined;
   #trayHealthTimer: NodeJS.Timeout | undefined;
   #trayLossRestoreTimer: NodeJS.Timeout | undefined;
   #lowFreqRecoveryTimer: NodeJS.Timeout | undefined;
-  #restoreTimeoutTimer: NodeJS.Timeout | undefined;
   #trayUnavailableRestorePending = false;
   #trayLossRestoreAttempts = 0;
   #emergencyWindowRecovered = false;
   #visibleWindowRestoreAttempts = 0;
   #visibleWindowRestoreNextAllowedAtMs = 0;
-  #restoreInFlight: Promise<boolean> | undefined;
+  #activeRestore: ActiveRestoreRequest | undefined;
   #lastEmitted: DockVisibilityStateSnapshot | undefined;
   readonly #closedToHideWindows = new WeakSet<object>();
   readonly #trackedWindows = new Map<TrackableWindowLike, TrackedWindowEntry>();
@@ -274,19 +289,22 @@ export class DockVisibilityLingerxModule implements Module {
   }
 
   async start(ctx: ModuleContext): Promise<void> {
+    this.#cancelActiveRestore("stop");
     this.#ctx = ctx;
     this.#started = true;
     this.#stopped = false;
     this.#quitting = false;
     this.#runGeneration += 1;
     this.#dockHidden = false;
+    this.#opSeq = 0;
+    this.#lastHideIntentSeq = 0;
     this.#lastDockShowCompletedAtMs = undefined;
     this.#trayUnavailableRestorePending = false;
     this.#trayLossRestoreAttempts = 0;
     this.#emergencyWindowRecovered = false;
     this.#visibleWindowRestoreAttempts = 0;
     this.#visibleWindowRestoreNextAllowedAtMs = 0;
-    this.#restoreInFlight = undefined;
+    this.#activeRestore = undefined;
     this.#lastEmitted = undefined;
     this.#clearAllTimers();
 
@@ -328,6 +346,8 @@ export class DockVisibilityLingerxModule implements Module {
     this.#quitting = true;
     this.#runGeneration += 1;
     this.#transitionSeq += 1;
+    this.#lastHideIntentSeq = 0;
+    this.#cancelActiveRestore("stop");
     this.#clearTrayRecoveryState();
     this.#clearVisibleWindowRecoveryState();
     this.#clearAllTimers();
@@ -341,6 +361,8 @@ export class DockVisibilityLingerxModule implements Module {
     this.#quitting = true;
     this.#runGeneration += 1;
     this.#transitionSeq += 1;
+    this.#lastHideIntentSeq = 0;
+    this.#cancelActiveRestore("quit");
     this.#clearTrayRecoveryState();
     this.#clearVisibleWindowRecoveryState();
     this.#clearAllTimers();
@@ -388,7 +410,21 @@ export class DockVisibilityLingerxModule implements Module {
   ): boolean | Promise<"hide" | "keep-open"> {
     if (this.#platform !== "darwin") return true;
     if (!this.#started || this.#stopped || this.#quitting) return true;
-    if (this.#isNoFocus()) return true;
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return true;
+    }
+
+    if (
+      closingWindow &&
+      !closingWindow.isDestroyed() &&
+      !this.#isAppHidden() &&
+      closingWindow.isVisible()
+    ) {
+      this.#closedToHideWindows.delete(closingWindow);
+      const tracked = this.#trackedWindows.get(closingWindow);
+      if (tracked) tracked.wasEverShown = true;
+    }
 
     if (this.#syncExternalDockVisible()) return true;
 
@@ -411,11 +447,14 @@ export class DockVisibilityLingerxModule implements Module {
   reconcileVisibleWindows(reason = "app_active"): void {
     if (this.#platform !== "darwin") return;
     if (!this.#started || this.#stopped || this.#quitting) return;
-    if (this.#isNoFocus()) return;
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return;
+    }
 
     if (this.#syncExternalDockVisible()) return;
     if (
-      this.#hasActuallyVisibleRegularWindow() &&
+      this.#hasAccessibleRegularWindow() &&
       (this.#dockHidden || this.#readDockVisible() === false)
     ) {
       void this.restoreDock(reason);
@@ -493,14 +532,15 @@ export class DockVisibilityLingerxModule implements Module {
         dockStillHidden &&
         !this.#isNoFocus() &&
         !this.#isTrayAvailableSync() &&
-        !this.#hasVisibleRegularWindow(window)
+        !this.#hasAccessibleRegularWindow(window) &&
+        !this.#hasPreservedRegularWindowWhileAppHidden(window)
       ) {
         void this.#recoverAfterLastWindowClosedWithoutTray();
         return;
       }
       if (!this.#isEnabled()) return;
       if (this.#isAppHidden()) return;
-      if (!this.#hasVisibleRegularWindow(window)) {
+      if (!this.#hasDockPreservingRegularWindow(window)) {
         void this.handleMainWindowClosedToHide(window);
       }
     };
@@ -534,24 +574,29 @@ export class DockVisibilityLingerxModule implements Module {
       this.#closedToHideWindows.add(closingWindow);
     }
     if (this.#platform !== "darwin") return false;
-    if (this.#isNoFocus()) return false;
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return false;
+    }
     if (!this.#started || this.#stopped || this.#quitting) return false;
     if (!this.#isEnabled()) return false;
     if (this.#isAppHidden()) return false;
-    if (this.#hasVisibleRegularWindow(closingWindow)) return false;
+    if (this.#hasDockPreservingRegularWindow(closingWindow)) return false;
 
     this.#clearHideRetryTimer();
     const seq = ++this.#transitionSeq;
+    const hideOpSeq = ++this.#opSeq;
+    this.#lastHideIntentSeq = hideOpSeq;
     const gen = this.#runGeneration;
 
-    if (this.#restoreInFlight) {
-      await this.#restoreInFlight.catch(() => undefined);
+    if (this.#activeRestore) {
+      await this.#activeRestore.promise.catch(() => undefined);
       if (seq !== this.#transitionSeq || !this.#isActiveGeneration(gen)) {
         return false;
       }
     }
 
-    return await this.#attemptHide(seq, gen, 0, closingWindow);
+    return await this.#attemptHide(seq, gen, 0, closingWindow, hideOpSeq);
   }
 
   /**
@@ -569,19 +614,23 @@ export class DockVisibilityLingerxModule implements Module {
   restoreDock(reason: string): Promise<boolean> {
     this.#clearHideRetryTimer();
     this.#transitionSeq += 1;
+    this.#lastHideIntentSeq = 0;
 
     if (this.#platform !== "darwin") return Promise.resolve(false);
-    if (this.#isNoFocus()) return Promise.resolve(false);
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return Promise.resolve(false);
+    }
     if (!this.#started || this.#quitting || this.#stopped) {
       return Promise.resolve(false);
     }
 
-    if (this.#restoreInFlight) {
-      return this.#restoreInFlight;
-    }
-
     if (this.#syncExternalDockVisible()) {
       return Promise.resolve(false);
+    }
+
+    if (this.#activeRestore) {
+      return this.#activeRestore.promise;
     }
 
     const visibleNow = this.#readDockVisible();
@@ -598,6 +647,7 @@ export class DockVisibilityLingerxModule implements Module {
     }
 
     const gen = this.#runGeneration;
+    const opSeq = ++this.#opSeq;
     let pending: Promise<void> | void;
     try {
       // Invoke synchronously before returning so native `app.dock.show()`
@@ -618,90 +668,211 @@ export class DockVisibilityLingerxModule implements Module {
       return Promise.resolve(this.#finalizeRestoreSuccess(reason));
     }
 
-    const run = new Promise<boolean>((resolve) => {
-      let settled = false;
-
-      const releaseInFlight = (): void => {
-        this.#clearRestoreTimeoutTimer();
-        if (this.#restoreInFlight === run) {
-          this.#restoreInFlight = undefined;
-        }
-      };
-
-      if (this.#dockShowTimeoutMs > 0) {
-        this.#clearRestoreTimeoutTimer();
-        this.#restoreTimeoutTimer = setTimeout(() => {
-          this.#restoreTimeoutTimer = undefined;
-          if (settled) return;
-          settled = true;
-          if (this.#restoreInFlight === run) {
-            this.#restoreInFlight = undefined;
-          }
-          if (!this.#isActiveGeneration(gen)) {
-            resolve(false);
-            return;
-          }
-          this.#recordRestoreFailure(
-            reason,
-            new Error(`dock.show timed out after ${this.#dockShowTimeoutMs}ms`),
-            { timedOut: true },
-          );
-          resolve(false);
-        }, this.#dockShowTimeoutMs);
-        this.#restoreTimeoutTimer.unref?.();
-      }
-
-      pending.then(
-        () => {
-          if (settled) {
-            if (this.#isActiveGeneration(gen)) {
-              this.#syncExternalDockVisible();
-            }
-            return;
-          }
-          settled = true;
-          releaseInFlight();
-          if (!this.#isActiveGeneration(gen)) {
-            resolve(false);
-            return;
-          }
-          resolve(this.#finalizeRestoreSuccess(reason));
-        },
-        (error: unknown) => {
-          if (settled) return;
-          settled = true;
-          releaseInFlight();
-          if (!this.#isActiveGeneration(gen)) {
-            resolve(false);
-            return;
-          }
-          this.#recordRestoreFailure(reason, error);
-          resolve(false);
-        },
-      );
+    let resolveOuter!: (value: boolean) => void;
+    const promise = new Promise<boolean>((resolve) => {
+      resolveOuter = resolve;
     });
 
-    this.#restoreInFlight = run;
-    return run;
+    const clearOwnTimeout = (): void => {
+      if (!req.timeoutTimer) return;
+      clearTimeout(req.timeoutTimer);
+      req.timeoutTimer = undefined;
+    };
+
+    const releaseIfCurrent = (): void => {
+      clearOwnTimeout();
+      if (this.#activeRestore === req) {
+        this.#activeRestore = undefined;
+      }
+    };
+
+    const finishOnce = (
+      result: boolean,
+      outcome?: {
+        readonly timedOut?: boolean;
+        readonly cancelReason?: RestoreCancelReason;
+      },
+    ): boolean => {
+      if (req.settled) return false;
+      req.settled = true;
+      if (outcome?.timedOut) {
+        req.timedOut = true;
+      }
+      if (outcome?.cancelReason) {
+        req.cancelReason = outcome.cancelReason;
+      }
+      releaseIfCurrent();
+      resolveOuter(result);
+      return true;
+    };
+
+    const req: ActiveRestoreRequest = {
+      gen,
+      opSeq,
+      reason,
+      promise,
+      cancel: (cancelReason) => {
+        finishOnce(false, { cancelReason });
+      },
+      timeoutTimer: undefined,
+      settled: false,
+      timedOut: false,
+      cancelReason: undefined,
+    };
+
+    this.#activeRestore = req;
+
+    if (this.#dockShowTimeoutMs > 0) {
+      req.timeoutTimer = setTimeout(() => {
+        req.timeoutTimer = undefined;
+        if (req.settled) return;
+        if (this.#isNoFocus()) {
+          finishOnce(false, { cancelReason: "no_focus" });
+          this.#abortForNoFocus();
+          return;
+        }
+        if (!this.#isActiveGeneration(gen)) {
+          finishOnce(false, {
+            cancelReason: this.#stopped ? "stop" : "quit",
+          });
+          return;
+        }
+        if (this.#syncExternalDockVisible()) {
+          return;
+        }
+        req.settled = true;
+        req.timedOut = true;
+        releaseIfCurrent();
+        this.#recordRestoreFailure(
+          reason,
+          new Error(`dock.show timed out after ${this.#dockShowTimeoutMs}ms`),
+          { timedOut: true },
+        );
+        resolveOuter(false);
+      }, this.#dockShowTimeoutMs);
+      req.timeoutTimer.unref?.();
+    }
+
+    pending.then(
+      () => {
+        if (req.settled) {
+          this.#handleLateRestoreResolution(req);
+          return;
+        }
+        if (this.#isNoFocus()) {
+          finishOnce(false, { cancelReason: "no_focus" });
+          this.#abortForNoFocus();
+          return;
+        }
+        if (!this.#isActiveGeneration(gen)) {
+          finishOnce(false, {
+            cancelReason: this.#stopped ? "stop" : "quit",
+          });
+          return;
+        }
+        req.settled = true;
+        releaseIfCurrent();
+        resolveOuter(this.#finalizeRestoreSuccess(reason));
+      },
+      (error: unknown) => {
+        if (req.settled) return;
+        if (this.#isNoFocus()) {
+          finishOnce(false, { cancelReason: "no_focus" });
+          this.#abortForNoFocus();
+          return;
+        }
+        if (!this.#isActiveGeneration(gen)) {
+          finishOnce(false, {
+            cancelReason: this.#stopped ? "stop" : "quit",
+          });
+          return;
+        }
+        req.settled = true;
+        releaseIfCurrent();
+        this.#recordRestoreFailure(reason, error);
+        resolveOuter(false);
+      },
+    );
+
+    return promise;
+  }
+
+  #handleLateRestoreResolution(req: ActiveRestoreRequest): void {
+    if (!req.timedOut) return;
+    if (!this.#isActiveGeneration(req.gen)) return;
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return;
+    }
+
+    const visibleNow = this.#readDockVisible();
+    if (visibleNow === false) {
+      return;
+    }
+
+    // Native `app.dock.show()` completed late: record the completion timestamp
+    // so any subsequent hide respects macOS's 1 s native `DockHide` cooldown,
+    // and truthfully reflect the now-visible Dock before evaluating re-hide.
+    this.#lastDockShowCompletedAtMs = this.#now();
+    const hadActiveRestore = this.#activeRestore !== undefined;
+    const wasHidden = this.#dockHidden;
+    this.#dockHidden = false;
+    this.#cancelActiveRestore("external_visible");
+    this.#clearTrayRecoveryState();
+    this.#clearVisibleWindowRecoveryState();
+    this.#clearWatchTimers();
+    if (wasHidden) {
+      this.#emitIfChanged();
+    }
+
+    // Only re-hide when THIS timed-out module `dock.show()` was superseded by a
+    // newer valid window-close hide intent (with no newer restore request) and
+    // every hide guardrail still holds. Independent external native `show`
+    // calls never enter this path and are never overridden.
+    if (
+      !hadActiveRestore &&
+      this.#lastHideIntentSeq > req.opSeq &&
+      this.#isEnabled() &&
+      !this.#isAppHidden() &&
+      !this.#hasDockPreservingRegularWindow() &&
+      this.#isTrayAvailableSync()
+    ) {
+      this.#clearHideRetryTimer();
+      const seq = ++this.#transitionSeq;
+      const hideOpSeq = this.#lastHideIntentSeq;
+      void this.#attemptHide(seq, req.gen, 0, undefined, hideOpSeq);
+    }
   }
 
   async #resolveUnsafeCloseDecision(
     closingWindow?: TrackableWindowLike,
   ): Promise<"hide" | "keep-open"> {
     const gen = this.#runGeneration;
-    if (!this.#isActiveGeneration(gen) || this.#isNoFocus()) {
+    if (!this.#isActiveGeneration(gen)) {
+      return "hide";
+    }
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
       return "hide";
     }
 
     const trayAvailable =
       (await this.#checkTrayAvailable()) && this.#isTrayAvailableSync();
     if (!this.#isActiveGeneration(gen)) return "hide";
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return "hide";
+    }
     if (trayAvailable) return "hide";
 
     if (this.#syncExternalDockVisible()) return "hide";
 
     const restored = await this.restoreDock("close_guard");
     if (!this.#isActiveGeneration(gen)) return "hide";
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return "hide";
+    }
 
     if (
       restored ||
@@ -714,13 +885,22 @@ export class DockVisibilityLingerxModule implements Module {
     const trayRechecked =
       (await this.#checkTrayAvailable()) && this.#isTrayAvailableSync();
     if (!this.#isActiveGeneration(gen)) return "hide";
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return "hide";
+    }
     if (trayRechecked) return "hide";
 
-    if (this.#hasVisibleRegularWindow(closingWindow)) {
+    if (this.#hasAccessibleRegularWindow(closingWindow)) {
       this.#ensureRecoveryWatch();
       return "hide";
     }
 
+    if (closingWindow) {
+      this.#closedToHideWindows.delete(closingWindow);
+      const tracked = this.#trackedWindows.get(closingWindow);
+      if (tracked) tracked.wasEverShown = true;
+    }
     this.#ctx?.log.warn("dock_visibility.close_blocked_no_entry_point", {});
     this.#ensureRecoveryWatch();
     return "keep-open";
@@ -728,17 +908,26 @@ export class DockVisibilityLingerxModule implements Module {
 
   async #recoverAfterLastWindowClosedWithoutTray(): Promise<void> {
     const gen = this.#runGeneration;
-    if (!this.#isActiveGeneration(gen) || this.#isNoFocus()) return;
+    if (!this.#isActiveGeneration(gen)) return;
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return;
+    }
     if (this.#syncExternalDockVisible()) return;
     const restored = await this.restoreDock(
       "last_window_closed_tray_unavailable",
     );
-    if (!this.#isActiveGeneration(gen) || this.#isNoFocus() || restored) return;
+    if (!this.#isActiveGeneration(gen) || restored) return;
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return;
+    }
     if (this.#syncExternalDockVisible()) return;
     if (
       (this.#dockHidden || this.#readDockVisible() === false) &&
       !this.#isTrayAvailableSync() &&
-      !this.#hasVisibleRegularWindow()
+      !this.#hasAccessibleRegularWindow() &&
+      !this.#hasPreservedRegularWindowWhileAppHidden()
     ) {
       this.#triggerEmergencyWindowRecovery();
       this.#ensureRecoveryWatch();
@@ -750,49 +939,71 @@ export class DockVisibilityLingerxModule implements Module {
     gen: number,
     attempt: number,
     closingWindow?: TrackableWindowLike,
+    hideOpSeq?: number,
   ): Promise<boolean> {
+    const clearHideIntentIfOwned = (): void => {
+      if (hideOpSeq !== undefined && this.#lastHideIntentSeq === hideOpSeq) {
+        this.#lastHideIntentSeq = 0;
+      }
+    };
+
+    if (this.#isNoFocus()) {
+      clearHideIntentIfOwned();
+      this.#abortForNoFocus();
+      return false;
+    }
     if (
       seq !== this.#transitionSeq ||
       !this.#isActiveGeneration(gen) ||
       !this.#isEnabled() ||
-      this.#isNoFocus() ||
       this.#isAppHidden()
     ) {
+      clearHideIntentIfOwned();
       return false;
     }
 
-    if (this.#hasVisibleRegularWindow(closingWindow)) {
+    if (this.#hasDockPreservingRegularWindow(closingWindow)) {
+      clearHideIntentIfOwned();
       return false;
     }
 
     const trayAvailable = await this.#checkTrayAvailable();
 
+    if (this.#isNoFocus()) {
+      clearHideIntentIfOwned();
+      this.#abortForNoFocus();
+      return false;
+    }
     if (
       seq !== this.#transitionSeq ||
       !this.#isActiveGeneration(gen) ||
       !this.#isEnabled() ||
-      this.#isNoFocus() ||
       this.#isAppHidden()
     ) {
+      clearHideIntentIfOwned();
       return false;
     }
 
-    if (this.#hasVisibleRegularWindow(closingWindow)) {
+    if (this.#hasDockPreservingRegularWindow(closingWindow)) {
+      clearHideIntentIfOwned();
       return false;
     }
 
     if (!trayAvailable || !this.#isTrayAvailableSync()) {
+      clearHideIntentIfOwned();
       this.#ctx?.log.warn("dock_visibility.hide_skipped_tray_unavailable", {});
       return false;
     }
 
     if (typeof this.#dock?.hide !== "function") {
+      clearHideIntentIfOwned();
       return false;
     }
 
     try {
       this.#dock.hide();
     } catch (error) {
+      clearHideIntentIfOwned();
       this.#ctx?.log.warn("dock_visibility.hide_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -806,8 +1017,9 @@ export class DockVisibilityLingerxModule implements Module {
       // expires, re-validating every guardrail before retrying.
       if (attempt < this.#maxHideRetries) {
         const delayMs = this.#computeHideRetryDelayMs();
-        this.#scheduleHideRetry(seq, gen, attempt + 1, delayMs);
+        this.#scheduleHideRetry(seq, gen, attempt + 1, delayMs, hideOpSeq);
       } else {
+        clearHideIntentIfOwned();
         this.#ctx?.log.warn("dock_visibility.hide_not_applied", {
           attempts: attempt + 1,
         });
@@ -818,6 +1030,7 @@ export class DockVisibilityLingerxModule implements Module {
     // Re-check synchronous tray liveness right after hiding in case the tray
     // vanished on the same call stack.
     if (!this.#isTrayAvailableSync()) {
+      clearHideIntentIfOwned();
       this.#dockHidden = true;
       this.#handleTrayLost();
       return false;
@@ -849,6 +1062,7 @@ export class DockVisibilityLingerxModule implements Module {
     gen: number,
     nextAttempt: number,
     delayMs: number,
+    hideOpSeq?: number,
   ): void {
     this.#clearHideRetryTimer();
     this.#hideRetryTimer = setTimeout(() => {
@@ -856,7 +1070,7 @@ export class DockVisibilityLingerxModule implements Module {
       if (seq !== this.#transitionSeq || !this.#isActiveGeneration(gen)) {
         return;
       }
-      void this.#attemptHide(seq, gen, nextAttempt);
+      void this.#attemptHide(seq, gen, nextAttempt, undefined, hideOpSeq);
     }, delayMs);
     this.#hideRetryTimer.unref?.();
   }
@@ -900,12 +1114,11 @@ export class DockVisibilityLingerxModule implements Module {
     reason: string,
     options: { readonly timedOut?: boolean } = {},
   ): void {
-    if (
-      !this.#started ||
-      this.#stopped ||
-      this.#quitting ||
-      this.#isNoFocus()
-    ) {
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return;
+    }
+    if (!this.#started || this.#stopped || this.#quitting) {
       this.#clearTrayRecoveryState();
       this.#clearVisibleWindowRecoveryState();
       this.#clearWatchTimers();
@@ -934,7 +1147,7 @@ export class DockVisibilityLingerxModule implements Module {
       this.#ensureTrayHealthWatch();
       if (
         reason === "visible_window_reconcile" ||
-        this.#hasActuallyVisibleRegularWindow()
+        this.#hasAccessibleRegularWindow()
       ) {
         const attemptIndex = this.#visibleWindowRestoreAttempts;
         this.#visibleWindowRestoreAttempts += 1;
@@ -962,7 +1175,8 @@ export class DockVisibilityLingerxModule implements Module {
     if (
       options.timedOut &&
       !this.#emergencyWindowRecovered &&
-      !this.#hasActuallyVisibleRegularWindow()
+      !this.#hasAccessibleRegularWindow() &&
+      !this.#hasPreservedRegularWindowWhileAppHidden()
     ) {
       this.#triggerEmergencyWindowRecovery();
     }
@@ -985,7 +1199,11 @@ export class DockVisibilityLingerxModule implements Module {
     // High-frequency backoff is exhausted: ensure a visible emergency window
     // exists once (without focus-stealing loops) and switch to controlled
     // low-frequency verification until Dock recovers, tray recovers, or quit.
-    if (!this.#emergencyWindowRecovered) {
+    if (
+      !this.#emergencyWindowRecovered &&
+      !this.#hasAccessibleRegularWindow() &&
+      !this.#hasPreservedRegularWindowWhileAppHidden()
+    ) {
       this.#triggerEmergencyWindowRecovery();
     }
     this.#ensureLowFreqRecoveryWatch();
@@ -1010,18 +1228,19 @@ export class DockVisibilityLingerxModule implements Module {
     } catch {
       // Best-effort last-resort window recovery.
     }
+    this.#syncVisibleWindowTracking();
   }
 
   #scheduleTrayLossRestoreRetry(delayMs: number): void {
     this.#clearTrayLossRestoreTimer();
     this.#trayLossRestoreTimer = setTimeout(() => {
       this.#trayLossRestoreTimer = undefined;
-      if (
-        !this.#started ||
-        this.#stopped ||
-        this.#quitting ||
-        this.#isNoFocus()
-      ) {
+      if (this.#isNoFocus()) {
+        this.#abortForNoFocus();
+        return;
+      }
+      if (!this.#started || this.#stopped || this.#quitting) {
+        this.#cancelActiveRestore(this.#stopped ? "stop" : "quit");
         this.#clearTrayRecoveryState();
         this.#clearWatchTimers();
         return;
@@ -1046,12 +1265,11 @@ export class DockVisibilityLingerxModule implements Module {
   #handleTrayLost(): void {
     this.#clearHideRetryTimer();
     this.#transitionSeq += 1;
-    if (
-      !this.#started ||
-      this.#stopped ||
-      this.#quitting ||
-      this.#isNoFocus()
-    ) {
+    if (this.#isNoFocus()) {
+      this.#abortForNoFocus();
+      return;
+    }
+    if (!this.#started || this.#stopped || this.#quitting) {
       this.#clearTrayRecoveryState();
       this.#clearWatchTimers();
       return;
@@ -1071,6 +1289,7 @@ export class DockVisibilityLingerxModule implements Module {
     if (this.#readDockVisible() !== true) return false;
     const wasHidden = this.#dockHidden;
     this.#dockHidden = false;
+    this.#cancelActiveRestore("external_visible");
     this.#clearTrayRecoveryState();
     this.#clearVisibleWindowRecoveryState();
     this.#clearWatchTimers();
@@ -1091,12 +1310,12 @@ export class DockVisibilityLingerxModule implements Module {
       return;
     }
     this.#trayHealthTimer = setInterval(() => {
-      if (
-        !this.#started ||
-        this.#stopped ||
-        this.#quitting ||
-        this.#isNoFocus()
-      ) {
+      if (this.#isNoFocus()) {
+        this.#abortForNoFocus();
+        return;
+      }
+      if (!this.#started || this.#stopped || this.#quitting) {
+        this.#cancelActiveRestore(this.#stopped ? "stop" : "quit");
         this.#clearTrayRecoveryState();
         this.#clearVisibleWindowRecoveryState();
         this.#clearWatchTimers();
@@ -1114,7 +1333,7 @@ export class DockVisibilityLingerxModule implements Module {
       if (!this.#isTrayAvailableSync()) {
         // Keep recovery alive until Dock is actually confirmed visible so a
         // delayed rejection or timeout of `dock.show()` never orphans recovery.
-        if (this.#restoreInFlight || this.#trayLossRestoreTimer) {
+        if (this.#activeRestore || this.#trayLossRestoreTimer) {
           return;
         }
         if (this.#trayLossRestoreAttempts < this.#maxTrayLossRestoreRetries) {
@@ -1122,7 +1341,8 @@ export class DockVisibilityLingerxModule implements Module {
         } else {
           if (
             !this.#emergencyWindowRecovered &&
-            !this.#hasActuallyVisibleRegularWindow()
+            !this.#hasAccessibleRegularWindow() &&
+            !this.#hasPreservedRegularWindowWhileAppHidden()
           ) {
             this.#triggerEmergencyWindowRecovery();
           }
@@ -1134,8 +1354,8 @@ export class DockVisibilityLingerxModule implements Module {
       // visible without firing `show`/`focus` (e.g. `app.show()` or fast popup)
       // and reconcile Dock visibility with single-flight backoff.
       if (
-        !this.#restoreInFlight &&
-        this.#hasActuallyVisibleRegularWindow() &&
+        !this.#activeRestore &&
+        this.#hasAccessibleRegularWindow() &&
         this.#now() >= this.#visibleWindowRestoreNextAllowedAtMs
       ) {
         void this.restoreDock("visible_window_reconcile");
@@ -1168,12 +1388,12 @@ export class DockVisibilityLingerxModule implements Module {
       return;
     }
     this.#lowFreqRecoveryTimer = setInterval(() => {
-      if (
-        !this.#started ||
-        this.#stopped ||
-        this.#quitting ||
-        this.#isNoFocus()
-      ) {
+      if (this.#isNoFocus()) {
+        this.#abortForNoFocus();
+        return;
+      }
+      if (!this.#started || this.#stopped || this.#quitting) {
+        this.#cancelActiveRestore(this.#stopped ? "stop" : "quit");
         this.#clearTrayRecoveryState();
         this.#clearVisibleWindowRecoveryState();
         this.#clearWatchTimers();
@@ -1194,24 +1414,23 @@ export class DockVisibilityLingerxModule implements Module {
         this.#ensureTrayHealthWatch();
         return;
       }
-      if (this.#restoreInFlight) {
+      if (this.#activeRestore) {
         return;
       }
       void this.restoreDock("tray_unavailable_low_freq").then((restored) => {
-        if (
-          restored ||
-          !this.#started ||
-          this.#stopped ||
-          this.#quitting ||
-          this.#isNoFocus()
-        ) {
+        if (this.#isNoFocus()) {
+          this.#abortForNoFocus();
+          return;
+        }
+        if (restored || !this.#started || this.#stopped || this.#quitting) {
           return;
         }
         if (this.#syncExternalDockVisible()) return;
         if (
           (this.#dockHidden || this.#readDockVisible() === false) &&
           !this.#isTrayAvailableSync() &&
-          !this.#hasVisibleRegularWindow()
+          !this.#hasAccessibleRegularWindow() &&
+          !this.#hasPreservedRegularWindowWhileAppHidden()
         ) {
           this.#triggerEmergencyWindowRecovery();
         }
@@ -1227,6 +1446,20 @@ export class DockVisibilityLingerxModule implements Module {
       !this.#quitting &&
       gen === this.#runGeneration
     );
+  }
+
+  #cancelActiveRestore(reason: RestoreCancelReason): void {
+    const active = this.#activeRestore;
+    if (!active) return;
+    active.cancel(reason);
+  }
+
+  #abortForNoFocus(): void {
+    this.#cancelActiveRestore("no_focus");
+    this.#clearHideRetryTimer();
+    this.#clearTrayRecoveryState();
+    this.#clearVisibleWindowRecoveryState();
+    this.#clearWatchTimers();
   }
 
   #clearTrayRecoveryState(): void {
@@ -1251,7 +1484,6 @@ export class DockVisibilityLingerxModule implements Module {
     this.#clearTrayHealthTimer();
     this.#clearTrayLossRestoreTimer();
     this.#clearLowFreqRecoveryTimer();
-    this.#clearRestoreTimeoutTimer();
   }
 
   #clearHideRetryTimer(): void {
@@ -1278,12 +1510,6 @@ export class DockVisibilityLingerxModule implements Module {
     this.#lowFreqRecoveryTimer = undefined;
   }
 
-  #clearRestoreTimeoutTimer(): void {
-    if (!this.#restoreTimeoutTimer) return;
-    clearTimeout(this.#restoreTimeoutTimer);
-    this.#restoreTimeoutTimer = undefined;
-  }
-
   #readDockVisible(): boolean | undefined {
     if (typeof this.#dock?.isVisible !== "function") return undefined;
     try {
@@ -1303,27 +1529,15 @@ export class DockVisibilityLingerxModule implements Module {
     }
   }
 
-  #hasVisibleRegularWindow(excludeWindow?: TrackableWindowLike): boolean {
+  /**
+   * Decides whether normal window close must preserve the Dock (skip hiding).
+   * Counts minimized regular windows and `app.isHidden()` (`Cmd+H`) as keeping
+   * the Dock visible so minimizing or app-level hiding never hides the Dock.
+   */
+  #hasDockPreservingRegularWindow(
+    excludeWindow?: TrackableWindowLike,
+  ): boolean {
     if (this.#isAppHidden()) {
-      // While macOS app.hide() (Cmd+H) is active, regular windows report
-      // isVisible() === false and isMinimized() === false transiently.
-      // Never mistake app-hidden windows for closed windows.
-      if (this.#getAllWindows) {
-        try {
-          for (const win of this.#getAllWindows()) {
-            if (win === excludeWindow) continue;
-            if (!isRegularInteractiveWindow(win)) continue;
-            if (!this.#closedToHideWindows.has(win)) {
-              const tracked = this.#trackedWindows.get(win);
-              if (!tracked || tracked.wasEverShown) {
-                return true;
-              }
-            }
-          }
-        } catch {
-          return true;
-        }
-      }
       return true;
     }
     if (this.#getAllWindows) {
@@ -1349,12 +1563,19 @@ export class DockVisibilityLingerxModule implements Module {
     return this.#isMainWindowVisible?.() === true;
   }
 
-  #hasActuallyVisibleRegularWindow(): boolean {
+  /**
+   * Strict entry-point check for last-window close protection and visible
+   * window reconciliation: requires an actually visible, non-minimized regular
+   * interactive window (excluding `excludeWindow`) while the app is not hidden.
+   */
+  #hasAccessibleRegularWindow(excludeWindow?: TrackableWindowLike): boolean {
     if (this.#isAppHidden()) return false;
     if (this.#getAllWindows) {
       try {
         for (const win of this.#getAllWindows()) {
+          if (win === excludeWindow) continue;
           if (!isRegularInteractiveWindow(win)) continue;
+          if (win.isMinimized?.() === true) continue;
           if (win.isVisible()) {
             this.#closedToHideWindows.delete(win);
             const tracked = this.#trackedWindows.get(win);
@@ -1364,10 +1585,58 @@ export class DockVisibilityLingerxModule implements Module {
         }
         return false;
       } catch {
-        // Fall through to main-window visibility check on error.
+        if (excludeWindow !== undefined) return false;
       }
     }
+    if (excludeWindow !== undefined) return false;
     return this.#isMainWindowVisible?.() === true;
+  }
+
+  /**
+   * While the user intentionally hid the app via `app.hide()` (`Cmd+H`),
+   * checks whether an unclosed, non-minimized regular window remains preserved
+   * inside the hidden app so background recovery watches do not steal focus.
+   */
+  #hasPreservedRegularWindowWhileAppHidden(
+    excludeWindow?: TrackableWindowLike,
+  ): boolean {
+    if (!this.#isAppHidden()) return false;
+    if (this.#getAllWindows) {
+      try {
+        for (const win of this.#getAllWindows()) {
+          if (win === excludeWindow) continue;
+          if (!isRegularInteractiveWindow(win)) continue;
+          if (win.isMinimized?.() === true) continue;
+          if (!this.#closedToHideWindows.has(win)) {
+            const tracked = this.#trackedWindows.get(win);
+            if (!tracked || tracked.wasEverShown) {
+              return true;
+            }
+          }
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    }
+    return excludeWindow === undefined && this.#emergencyWindowRecovered;
+  }
+
+  #syncVisibleWindowTracking(): void {
+    if (this.#isAppHidden() || !this.#getAllWindows) return;
+    try {
+      for (const win of this.#getAllWindows()) {
+        if (!isRegularInteractiveWindow(win)) continue;
+        if (win.isMinimized?.() === true) continue;
+        if (win.isVisible()) {
+          this.#closedToHideWindows.delete(win);
+          const tracked = this.#trackedWindows.get(win);
+          if (tracked) tracked.wasEverShown = true;
+        }
+      }
+    } catch {
+      // Best-effort tracking sync.
+    }
   }
 
   #isEnabled(): boolean {
