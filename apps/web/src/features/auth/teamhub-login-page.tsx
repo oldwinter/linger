@@ -24,7 +24,6 @@ import {
   type PublicEnterpriseSSOProvider,
 } from "@/features/enterprise/enterprise-discovery";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { authMessages as m } from "./auth.messages";
@@ -34,7 +33,7 @@ import {
   clearDesktopLocalAccountSignedOut,
   desktopLocalAccount,
 } from "./desktop-local-account";
-import { siteDataMessages } from "./site-data.messages";
+import { LoginSiteData } from "./login-site-data";
 import {
   type AuthenticationResult,
   formatAuthenticationError,
@@ -48,33 +47,45 @@ export function TeamHubLoginPage({
 }: {
   onAuthenticated?: (result: AuthenticationResult) => Promise<void> | void;
 }) {
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const returnTo = safeAuthenticationReturnTo(searchParams.get("return_to"));
   const authentication = useTeamHubAuthentication({
     onAuthenticated,
     returnTo,
   });
   const workspaceState = useDesktopLocalWorkspaceState();
+  if (workspaceState !== "remote") {
+    return (
+      <LocalWorkspaceLaunchSurface
+        authentication={authentication}
+        ready={workspaceState === "local"}
+      />
+    );
+  }
+
+  return (
+    <LoginSiteData>
+      <RemoteLogin authentication={authentication} returnTo={returnTo} />
+    </LoginSiteData>
+  );
+}
+
+function RemoteLogin({
+  authentication,
+  returnTo,
+}: {
+  authentication: AuthenticationController;
+  returnTo: string | null;
+}) {
+  const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
   const t = useT();
   const [ssoError, setSsoError] = useState<string | null>(null);
   const [startingSsoSlug, setStartingSsoSlug] = useState<string | null>(null);
   const startingSsoRef = useRef(false);
-  // Chromium can report cookieEnabled even when it rejects the session cookie.
-  // Only an explicit denial on the top-level login page rules out signing in.
-  const storageAccess = useQuery({
-    queryKey: ["auth", "storage-access"],
-    queryFn: () => document.hasStorageAccess(),
-    enabled:
-      workspaceState === "remote" &&
-      window.top === window &&
-      typeof document.hasStorageAccess === "function",
-    retry: false,
-  });
-  const ssoProvidersQuery = useQuery({
-    ...publicEnterpriseSSOProvidersQueryOptions(client),
-    enabled: workspaceState === "remote",
-  });
+  const ssoProvidersQuery = useQuery(
+    publicEnterpriseSSOProvidersQueryOptions(client),
+  );
   const rawSsoProviders = ssoProvidersQuery.data?.enterprise_mode
     ? ssoProvidersQuery.data.providers
     : [];
@@ -136,33 +147,6 @@ export function TeamHubLoginPage({
     const next = new URLSearchParams(searchParams);
     next.delete("reason");
     setSearchParams(next, { replace: true });
-  }
-
-  if (workspaceState !== "remote") {
-    return (
-      <LocalWorkspaceLaunchSurface
-        authentication={authentication}
-        ready={workspaceState === "local"}
-      />
-    );
-  }
-
-  if (storageAccess.data === false) {
-    return (
-      <AuthShell
-        subtitle={t(siteDataMessages.help)}
-        title={t(siteDataMessages.blocked)}
-      >
-        <Button
-          className="w-full"
-          onClick={() => window.location.reload()}
-          size="large"
-          tone="primary"
-        >
-          {t(commonMessages.tryAgain)}
-        </Button>
-      </AuthShell>
-    );
   }
 
   return (

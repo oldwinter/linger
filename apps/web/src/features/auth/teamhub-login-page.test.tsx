@@ -16,8 +16,12 @@ import {
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import siteDataZhCN from "@/i18n/locales/lingerx/auth-site-data.zh-CN.json";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
-import { resolveSafeEnterpriseSsoRedirectUrl } from "@/features/enterprise/enterprise-discovery";
+import {
+  enterpriseQueryKeys,
+  resolveSafeEnterpriseSsoRedirectUrl,
+} from "@/features/enterprise/enterprise-discovery";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
 import { clearDesktopLocalAccountSignedOut } from "./desktop-local-account";
@@ -32,29 +36,188 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function mockStorageAccess(access: () => Promise<boolean>, secure = true) {
+  defineGlobalProperty(window, "isSecureContext", { value: secure });
+  defineGlobalProperty(document, "hasStorageAccess", { value: access });
+}
+
 describe("TeamHubLoginPage", () => {
   it("offers a manual retry when the browser blocks site data and allows login once restored", async () => {
     const access = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
     const reload = vi.fn();
-    const login = vi.fn();
-    defineGlobalProperty(document, "hasStorageAccess", { value: access });
-    vi.stubGlobal("location", { ...window.location, reload });
-    const blocked = renderAuthenticationPage({ login });
+    const login = vi.fn(() => ({ id: "after-retry" }));
+    const queryClient = new QueryClient();
+    const onAuthenticated = vi.fn();
+    mockStorageAccess(access);
+    defineGlobalProperty(window, "location", {
+      value: { ...window.location, reload },
+    });
+    const blocked = renderAuthenticationPage({ login }, { queryClient });
     expect(
       await screen.findByRole("heading", { name: "Site data is blocked" }),
     ).toBeVisible();
     expect(screen.queryByLabelText("Password")).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /allow cookies and site data/i,
+    );
+    const retry = screen.getByRole("button", { name: "Try again" });
+    expect(retry).toHaveFocus();
+    expect(retry).toHaveAccessibleDescription(/allow cookies and site data/i);
+    expect(
+      queryClient.getQueryState(enterpriseQueryKeys.publicSSOProviders()),
+    ).toBeUndefined();
+    await act(async () => setLanguage("zh-CN"));
+    expect(
+      screen.getByRole("heading", { name: siteDataZhCN.authSiteData.blocked }),
+    ).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      siteDataZhCN.authSiteData.help,
+    );
+    expect(retry).toHaveAccessibleName(zhCN.common.tryAgain);
+    expect(retry).toHaveAccessibleDescription(siteDataZhCN.authSiteData.help);
+    expect(retry).toHaveFocus();
+    await act(async () => setLanguage("en"));
     expect(reload).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(reload).toHaveBeenCalledOnce();
     expect(login).not.toHaveBeenCalled();
 
     blocked.unmount();
-    renderAuthenticationPage({ login });
+    renderAuthenticationPage({ login }, { queryClient, onAuthenticated });
     await waitFor(() => expect(access).toHaveBeenCalledTimes(2));
     expect(screen.getByLabelText("Password")).toBeVisible();
     expect(login).not.toHaveBeenCalled();
+    fillSignIn();
+    fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+    await waitFor(() =>
+      expect(onAuthenticated).toHaveBeenCalledWith({
+        kind: "login",
+        session: { id: "after-retry", identity: { actors: [] } },
+      }),
+    );
+    expect(login).toHaveBeenCalledOnce();
   });
+
+  it("keeps keyboard focus on the language switcher when a pending check denies access", async () => {
+    let deny!: (value: boolean) => void;
+    mockStorageAccess(
+      () =>
+        new Promise<boolean>((resolve) => {
+          deny = resolve;
+        }),
+    );
+    renderAuthenticationPage({});
+    const language = screen.getByRole("button", { name: "English" });
+    language.focus();
+    await act(async () => deny(false));
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(language).toHaveFocus();
+  });
+
+  it.each(["http", "iframe"])(
+    "ignores misleading storage denials in %s",
+    async (context) => {
+      const access = vi.fn(async () => false);
+      mockStorageAccess(access, context !== "http");
+      if (context === "iframe")
+        defineGlobalProperty(window, "top", { value: {} });
+      const queryClient = new QueryClient();
+      queryClient.setQueryData(["auth", "storage-access"], false);
+      queryClient.setQueryData(enterpriseQueryKeys.publicSSOProviders(), {
+        enterprise_mode: true,
+        providers: [{ id: "test", slug: "test", display_name: "Example" }],
+      });
+      const onAuthenticated = vi.fn();
+      renderAuthenticationPage(
+        { login: () => ({ id: "verified" }) },
+        { queryClient, onAuthenticated },
+      );
+      expect(
+        screen.getByRole("button", { name: "Sign in with Example" }),
+      ).toBeVisible();
+      fillSignIn();
+      fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+      await waitFor(() => expect(onAuthenticated).toHaveBeenCalledOnce());
+      expect(access).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["missing", "getter", "throw", "reject"])(
+    "keeps login available when the check cannot run (%s)",
+    async (mode) => {
+      defineGlobalProperty(window, "isSecureContext", { value: true });
+      if (mode === "getter") {
+        defineGlobalProperty(document, "hasStorageAccess", {
+          get() {
+            throw new DOMException("Access denied", "SecurityError");
+          },
+        });
+      } else if (mode !== "missing") {
+        mockStorageAccess(() => {
+          if (mode === "throw") throw new Error("unavailable");
+          return Promise.reject(new Error("unavailable"));
+        });
+      }
+      const onAuthenticated = vi.fn();
+      renderAuthenticationPage(
+        { login: () => ({ id: "verified" }) },
+        { onAuthenticated },
+      );
+      expect(await screen.findByLabelText("Password")).toBeVisible();
+      fillSignIn();
+      fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+      await waitFor(() => expect(onAuthenticated).toHaveBeenCalledOnce());
+    },
+  );
+
+  it.each(["editing", "submitting"])(
+    "ignores a late denial while %s after the deadline",
+    async (stage) => {
+      vi.useFakeTimers();
+      let deny!: (value: boolean) => void;
+      mockStorageAccess(
+        () =>
+          new Promise<boolean>((resolve) => {
+            deny = resolve;
+          }),
+      );
+      let complete!: (value: unknown) => void;
+      const login = vi.fn(
+        () =>
+          new Promise((resolve) => {
+            complete = resolve;
+          }),
+      );
+      const onAuthenticated = vi.fn();
+      renderAuthenticationPage({ login }, { onAuthenticated });
+      expect(screen.getByRole("status")).toBeVisible();
+      expect(screen.queryByLabelText("Password")).not.toBeInTheDocument();
+      expect(login).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      fillSignIn();
+      const email = screen.getByLabelText("Email");
+      email.focus();
+      if (stage === "editing") {
+        await act(async () => deny(false));
+        expect(email).toHaveFocus();
+      }
+      expect(screen.getByLabelText("Password")).toHaveValue("secret-password");
+      fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      if (stage === "submitting") await act(async () => deny(false));
+      expect(screen.getByRole("button", { name: "Log in" })).toBeDisabled();
+      expect(login).toHaveBeenCalledOnce();
+      await act(async () => {
+        complete({ id: "verified" });
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(onAuthenticated).toHaveBeenCalledOnce();
+    },
+  );
 
   it.each(["login", "getSession"] as const)(
     "recovers a pending %s after ten seconds and ignores its late result",
@@ -557,6 +720,23 @@ describe("TeamHubLoginPage in the desktop app", () => {
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     clearDesktopLocalAccountSignedOut();
   });
+
+  it.each([true, false])(
+    "only checks site data for remote workspaces (owned %s)",
+    async (owned) => {
+      const access = vi.fn(async () => false);
+      mockStorageAccess(access);
+      desktop({ owned: async () => owned });
+      renderAuthenticationPage({});
+      if (owned) {
+        await screen.findByRole("button", { name: "Retry connection" });
+        expect(access).not.toHaveBeenCalled();
+      } else {
+        expect(await screen.findByRole("alert")).toHaveTextContent(/cookies/i);
+        expect(access).toHaveBeenCalledOnce();
+      }
+    },
+  );
 
   it("shows the normal email/password login form in a browser", () => {
     renderAuthenticationPage({});

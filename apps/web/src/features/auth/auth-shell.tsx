@@ -15,7 +15,7 @@ export function AuthShell({
   title,
 }: {
   children: ReactNode;
-  subtitle: string;
+  subtitle: ReactNode;
   title: string;
 }) {
   return (
