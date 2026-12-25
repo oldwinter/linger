@@ -458,3 +458,99 @@ func TestWorkspaceDropWatcherRetryOnDispatchErrorAndNoRehashWhenNotMoved(t *test
 		}
 	})
 }
+
+func TestDropInboxSecurityAuditHardening(t *testing.T) {
+	t.Run("GET status is strictly read-only and never creates workspace config", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		homeDir := filepath.Join(root, "home")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(homeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		svc := NewService(Dependencies{
+			StateDirectory:                stateDir,
+			HomeDirectory:                 homeDir,
+			AssistantWorkspacesInstanceID: "inst-ro-get",
+		})
+		handler := svc.HTTPHandler()
+
+		req := httptest.NewRequest(http.MethodGet, "/v1/storage/assistant-workspaces/drop-inbox?agent_id=agent_never_registered", nil)
+		req.Header.Set("X-Linger-Assistant-Instance-ID", "inst-ro-get")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var status DropInboxStatus
+		if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.Enabled || status.RulesExists || status.WorkspacePath != "" {
+			t.Fatalf("expected read-only unregistered status, got %+v", status)
+		}
+		// Verify GET did NOT mutate assistant workspace summary/config.
+		summary, err := svc.AssistantWorkspacesSummary(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range summary.Assistants {
+			if item.AgentID == "agent_never_registered" {
+				t.Fatalf("GET mutated workspace config and registered %q", item.AgentID)
+			}
+		}
+	})
+
+	t.Run("YAML KnownFields rejects unknown frontmatter keys and clamps NaN budget", func(t *testing.T) {
+		badYAML := []byte("---\nenabled: true\nevil_exec: rm -rf /\n---\nSummarize.\n")
+		if _, err := ParseDropRules(badYAML); err == nil {
+			t.Fatalf("expected ParseDropRules to reject unknown YAML frontmatter key")
+		}
+		nanYAML := []byte("---\nenabled: false\nmax_budget_usd: .nan\n---\nSummarize.\n")
+		parsed, err := ParseDropRules(nanYAML)
+		if err != nil {
+			t.Fatalf("ParseDropRules NaN err: %v", err)
+		}
+		if parsed.MaxBudgetUSD != DefaultDropRules().MaxBudgetUSD {
+			t.Fatalf("expected NaN budget reset to default %.2f, got %v", DefaultDropRules().MaxBudgetUSD, parsed.MaxBudgetUSD)
+		}
+	})
+
+	t.Run("moveProcessedDropFiles preserves same-second collisions uniquely", func(t *testing.T) {
+		wsDir := t.TempDir()
+		if _, err := EnsureDropInboxScaffold(wsDir, DefaultDropRules()); err != nil {
+			t.Fatal(err)
+		}
+		wsRoot, err := os.OpenRoot(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wsRoot.Close()
+		inboxRoot, err := wsRoot.OpenRoot(DropInboxDirName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inboxRoot.Close()
+
+		fixedNow := time.Date(2026, 12, 25, 18, 0, 0, 123456789, time.UTC)
+		inboxDir := filepath.Join(wsDir, DropInboxDirName)
+		for i := range 3 {
+			if err := os.WriteFile(filepath.Join(inboxDir, "dup.txt"), []byte(fmt.Sprintf("v%d", i)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := moveProcessedDropFiles(inboxRoot, []string{"dup.txt"}, fixedNow); err != nil {
+				t.Fatalf("move #%d failed: %v", i, err)
+			}
+		}
+		entries, err := os.ReadDir(filepath.Join(inboxDir, DropProcessedDirName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 3 {
+			t.Fatalf("expected 3 preserved files in _processed, got %d", len(entries))
+		}
+	})
+}

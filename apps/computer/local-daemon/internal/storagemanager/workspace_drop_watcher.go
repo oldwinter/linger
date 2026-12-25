@@ -22,6 +22,7 @@ const (
 	defaultDropPollInterval    = 250 * time.Millisecond
 	defaultDropDedupeCapacity  = 2048
 	dropSafeCopyReadBufferSize = 64 * 1024
+	maxInboxDirScanEntries     = 4096
 )
 
 // DropPolicyGuard carries mandatory security invariants attached to every
@@ -394,9 +395,9 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	if err != nil {
 		return
 	}
-	entries, readErr := inboxFS.ReadDir(-1)
+	entries, readErr := inboxFS.ReadDir(maxInboxDirScanEntries)
 	_ = inboxFS.Close()
-	if readErr != nil {
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return
 	}
 
@@ -676,7 +677,9 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	w.mu.Unlock()
 
 	if rules.MoveToProcessed {
-		_ = moveProcessedDropFiles(inboxRoot, moveNames, now)
+		if moveErr := moveProcessedDropFiles(inboxRoot, moveNames, now); moveErr != nil {
+			w.logger.Warn("drop_watcher.move_processed_failed", "agent_id", agentID, "error", moveErr)
+		}
 	}
 }
 
@@ -780,17 +783,39 @@ func moveProcessedDropFiles(inboxRoot *os.Root, names []string, now time.Time) e
 	if err := ensureRootSubdir(inboxRoot, DropProcessedDirName); err != nil {
 		return err
 	}
-	stamp := now.UTC().Format("20060102-150405")
+	stamp := now.UTC().Format("20060102-150405.000000000")
+	var firstErr error
 	for _, name := range names {
 		dst := DropProcessedDirName + "/" + name
 		if _, err := inboxRoot.Lstat(dst); err == nil {
 			ext := filepath.Ext(name)
 			base := strings.TrimSuffix(name, ext)
-			dst = fmt.Sprintf("%s/%s-%s%s", DropProcessedDirName, base, stamp, ext)
+			resolved := false
+			for attempt := 0; attempt < 32; attempt++ {
+				var candidate string
+				if attempt == 0 {
+					candidate = fmt.Sprintf("%s/%s-%s%s", DropProcessedDirName, base, stamp, ext)
+				} else {
+					candidate = fmt.Sprintf("%s/%s-%s-%d%s", DropProcessedDirName, base, stamp, attempt, ext)
+				}
+				if _, statErr := inboxRoot.Lstat(candidate); errors.Is(statErr, fs.ErrNotExist) {
+					dst = candidate
+					resolved = true
+					break
+				}
+			}
+			if !resolved {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("unable to find unique _processed destination for %q", name)
+				}
+				continue
+			}
 		}
-		_ = inboxRoot.Rename(name, dst)
+		if err := inboxRoot.Rename(name, dst); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }
 
 // DropInboxStatus is returned by GET/PUT /v1/storage/assistant-workspaces/drop-inbox
@@ -821,15 +846,27 @@ type DropInboxConfigUpdateRequest struct {
 }
 
 // AssistantDropInboxStatus returns the current drop-folder configuration and
-// watcher stats for one assistant without mutating disk state.
+// watcher stats for one assistant without mutating disk or config state.
 func (s *Service) AssistantDropInboxStatus(ctx context.Context, agentID string) (DropInboxStatus, error) {
 	trimmed := strings.TrimSpace(agentID)
 	if trimmed == "" {
 		return DropInboxStatus{}, ErrInvalidAgentID
 	}
-	wsPath, err := s.resolveAssistantWorkspacePath(ctx, trimmed)
+	wsPath, found, err := s.resolveAssistantWorkspacePath(ctx, trimmed, false)
 	if err != nil {
 		return DropInboxStatus{}, err
+	}
+	if !found {
+		status := DropInboxStatus{
+			AgentID:     trimmed,
+			RulesExists: false,
+			Enabled:     false,
+			Rules:       DefaultDropRules(),
+		}
+		if s.dropWatcher != nil {
+			status.WatcherRunning = s.dropWatcher.IsRunning()
+		}
+		return status, nil
 	}
 	rules, exists, err := ReadDropRulesFromWorkspace(wsPath)
 	if err != nil {
@@ -865,7 +902,7 @@ func (s *Service) ConfigureAssistantDropInbox(ctx context.Context, req DropInbox
 	if trimmed == "" {
 		return DropInboxStatus{}, ErrInvalidAgentID
 	}
-	wsPath, err := s.resolveAssistantWorkspacePath(ctx, trimmed)
+	wsPath, _, err := s.resolveAssistantWorkspacePath(ctx, trimmed, true)
 	if err != nil {
 		return DropInboxStatus{}, err
 	}
@@ -892,28 +929,32 @@ func (s *Service) ConfigureAssistantDropInbox(ctx context.Context, req DropInbox
 	return status, nil
 }
 
-func (s *Service) resolveAssistantWorkspacePath(ctx context.Context, agentID string) (string, error) {
+func (s *Service) resolveAssistantWorkspacePath(ctx context.Context, agentID string, allowCreate bool) (string, bool, error) {
 	summary, err := s.AssistantWorkspacesSummary(ctx)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	for _, item := range summary.Assistants {
 		if item.AgentID == agentID && strings.TrimSpace(item.EffectivePath) != "" {
-			return filepath.Clean(item.EffectivePath), nil
+			return filepath.Clean(item.EffectivePath), true, nil
 		}
 	}
-	// If the assistant is not yet registered in summary, ensure an entry safely.
+	if !allowCreate {
+		return "", false, nil
+	}
+	// If the assistant is not yet registered in summary, ensure an entry safely
+	// only for explicit mutating PUT requests.
 	updated, err := s.UpdateAssistantWorkspaceConfig(ctx, AssistantWorkspaceConfigUpdateRequest{
 		AgentID:     agentID,
 		EnsureAgent: true,
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	for _, item := range updated.Assistants {
 		if item.AgentID == agentID && strings.TrimSpace(item.EffectivePath) != "" {
-			return filepath.Clean(item.EffectivePath), nil
+			return filepath.Clean(item.EffectivePath), true, nil
 		}
 	}
-	return "", ErrInvalidAgentID
+	return "", false, ErrInvalidAgentID
 }

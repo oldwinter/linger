@@ -2,10 +2,13 @@ package storagemanager
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,6 +88,9 @@ func (r DropRules) Normalize() DropRules {
 	default:
 		out.OutputFormat = "markdown"
 	}
+	if math.IsNaN(out.MaxBudgetUSD) || math.IsInf(out.MaxBudgetUSD, 0) {
+		out.MaxBudgetUSD = DefaultDropRules().MaxBudgetUSD
+	}
 	if out.MaxBudgetUSD < 0 {
 		out.MaxBudgetUSD = 0
 	}
@@ -144,6 +150,7 @@ func ParseDropRules(raw []byte) (DropRules, error) {
 
 	parsed := defaults
 	dec := yaml.NewDecoder(strings.NewReader(frontmatter))
+	dec.KnownFields(true)
 	if err := dec.Decode(&parsed); err != nil && !errors.Is(err, io.EOF) {
 		return defaults, fmt.Errorf("parse _RULES.md frontmatter: %w", err)
 	}
@@ -298,8 +305,12 @@ func WriteDropRulesEnabled(workspaceDir string, enabled bool) (DropRules, string
 	if err == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular()) {
 		return DefaultDropRules(), "", fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
 	}
-	tmpName := ".rules.tmp"
-	f, err := inboxRoot.OpenFile(tmpName, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return DefaultDropRules(), "", fmt.Errorf("generate temp rules suffix: %w", err)
+	}
+	tmpName := ".rules." + hex.EncodeToString(rnd[:]) + ".tmp"
+	f, err := inboxRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return DefaultDropRules(), "", err
 	}
