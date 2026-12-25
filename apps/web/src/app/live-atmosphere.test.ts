@@ -252,7 +252,7 @@ describe("Subtle Live Atmosphere (offline solar & World Radio sync)", () => {
     );
     const actionCenterDrawerZ = extractTailwindZ(
       actionCenterDrawerSrc,
-      /className="fixed inset-0 z-(\[?\d+\]?) flex justify-start"/u,
+      /className="action-center-backdrop fixed inset-0 z-(\[?\d+\]?) flex justify-start"/u,
     );
 
     const workItemInspectorSrc = readFileSync(

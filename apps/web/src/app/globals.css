@@ -1,5 +1,6 @@
 @import "tailwindcss" source(none);
 @import "./visual-theme.css";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 /* Generate utilities once. A second scan in a lazy chunk would append base
    classes after responsive variants, overriding desktop navigation layout. */
@@ -1368,7 +1369,9 @@ a[href][aria-disabled="true"],
     .room-chat-loading > .room-header,
     .panel-sidebar-body > :first-child,
     .panel-tab-scroll,
-    .desktop-frame-bar
+    .desktop-frame-bar,
+    .olx-settings-return-bar,
+    .route-error-mobile-header
   ) {
   -webkit-app-region: drag;
   app-region: drag;
@@ -1401,8 +1404,17 @@ a[href][aria-disabled="true"],
     100vw - env(titlebar-area-width, calc(100vw - 138px)) + 16px
   );
 }
-:root[data-desktop-shell][data-desktop-chrome="overlay"] .desktop-frame-bar {
+:root[data-desktop-shell][data-desktop-chrome="overlay"] .desktop-frame-bar,
+:root[data-desktop-shell][data-desktop-chrome="overlay"]
+  .route-error-mobile-header {
   padding-right: var(--caption-space);
+}
+:root[data-desktop-shell][data-desktop-chrome="inset"]
+  .route-error-mobile-header {
+  padding-left: 86px;
+}
+:root[data-desktop-shell] .action-center-backdrop {
+  padding-top: var(--app-header-height, 44px);
 }
 :root[data-desktop-chrome="overlay"] .room-header {
   container: room-toolbar / inline-size;
@@ -1684,11 +1696,19 @@ a[href][aria-disabled="true"],
   .action-center-backdrop {
     padding: 10px 12px 12px calc(var(--app-rail-width) + 10px);
   }
+  body:has(.app-shell[data-interface="simple"]) .action-center-backdrop {
+    padding-left: 12px;
+  }
   :root[data-desktop-shell] .action-center-backdrop {
     padding-top: var(--app-header-height, 44px);
   }
   :root:not([data-desktop-shell]) .action-center-backdrop {
     padding-top: calc(var(--app-web-topbar-height, 40px) + 8px);
+  }
+  .action-center-drawer-panel {
+    overflow: hidden;
+    border: 1px solid hsl(var(--town-border));
+    border-radius: 16px;
   }
   .work-item-inspector-backdrop {
     padding: 10px 10px 12px 12px;
@@ -3246,6 +3266,24 @@ input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
   .app-shell[data-interface="simple"]
   .room-chat-header {
   padding-left: 86px;
+}
+
+:root[data-desktop-shell][data-desktop-chrome="inset"]
+  .app-shell[data-interface="simple"]
+  .olx-settings-return-bar {
+  min-height: var(--app-header-height);
+  padding-left: 86px;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+:root[data-desktop-shell][data-desktop-chrome="overlay"]
+  .app-shell[data-interface="simple"]
+  .olx-settings-return-bar {
+  min-height: var(--app-header-height);
+  padding-right: var(--caption-space);
+  -webkit-app-region: drag;
+  app-region: drag;
 }
 
 @media (prefers-reduced-motion: no-preference) {

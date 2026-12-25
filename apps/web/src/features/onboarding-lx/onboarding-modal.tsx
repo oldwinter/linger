@@ -66,7 +66,11 @@ export function OnboardingLxModal({
   const [rehearsed, setRehearsed] = useState(() =>
     Boolean(onboarding.state.milestones.quick_panel),
   );
-  const [previewIsland, setPreviewIsland] = useState(false);
+  const [previewIslandOverride, setPreviewIslandOverride] = useState<
+    boolean | null
+  >(null);
+  const showingIslandPreview =
+    previewIslandOverride ?? Boolean(desktopState?.hudIslandEnabled);
   const [selectedStarter, setSelectedStarter] = useState<number>(0);
 
   const platform = desktopState?.platform ?? "darwin";
@@ -611,7 +615,7 @@ export function OnboardingLxModal({
                       checked={desktopState?.hudIslandEnabled ?? false}
                       label={t(m.toggleIslandTitle)}
                       onChange={(next) => {
-                        setPreviewIsland(next);
+                        setPreviewIslandOverride(next);
                         void onboarding.setHudIsland(next);
                       }}
                       testId="onboarding-lx-toggle-island"
@@ -619,17 +623,19 @@ export function OnboardingLxModal({
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
-                      className="olx-accent-text text-xs font-medium hover:underline"
+                      aria-expanded={showingIslandPreview}
+                      className="olx-accent-text text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       data-testid="onboarding-lx-preview-island-btn"
-                      data-voice-close=""
-                      onClick={() => setPreviewIsland((prev) => !prev)}
+                      onClick={() =>
+                        setPreviewIslandOverride(!showingIslandPreview)
+                      }
                       type="button"
                     >
-                      {previewIsland || desktopState?.hudIslandEnabled
+                      {showingIslandPreview
                         ? t(m.toggleIslandHidePreviewBtn)
                         : t(m.toggleIslandPreviewBtn)}
                     </button>
-                    {previewIsland || desktopState?.hudIslandEnabled ? (
+                    {showingIslandPreview ? (
                       <div
                         className="olx-island-pill text-[11px]"
                         data-testid="onboarding-lx-island-preview"

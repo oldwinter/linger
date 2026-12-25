@@ -272,6 +272,15 @@ describe("AccountSettingsPage appearance", () => {
     expect(preview).toHaveAttribute("data-atmosphere-state", "paused-black");
     expect(preview).toHaveTextContent("Paused on Pure Black theme");
     expect(preview).toHaveTextContent("Paused");
+    const blackToggle = within(row).getByTestId("live-atmosphere-toggle");
+    expect(blackToggle).toBeDisabled();
+    expect(blackToggle).not.toBeChecked();
+    const blackSyncBtn = within(row).getByTestId(
+      "live-atmosphere-world-radio-sync",
+    );
+    expect(blackSyncBtn).toBeDisabled();
+    expect(blackSyncBtn).toHaveAttribute("aria-pressed", "false");
+    expect(blackSyncBtn).toHaveAttribute("data-sync-state", "paused-black");
 
     // Returning to Light restores active state; turning the switch off renders off state.
     fireEvent.click(
