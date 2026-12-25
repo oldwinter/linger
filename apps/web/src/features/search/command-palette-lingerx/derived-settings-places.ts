@@ -4,7 +4,8 @@ import { isDesktopShell } from "@/app/desktop-shell";
 import type { IconSvgElement } from "@/components/ui/icon";
 import type { CoreModuleId } from "@/features/core-modules/core-modules";
 import type { JumpPlace } from "@/features/jump/jump-places";
-import { SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS } from "@/features/onboarding-lx/simple-settings-guard";
+import { EVERYDAY_SETTINGS_ALLOWED_SEGMENTS } from "@/features/rooms/interface-mode/layout-policy";
+import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
 import { actionReceiptMessages } from "@/features/rooms/chat/action-receipt/action-receipt.messages";
 import { pointChatSettingsMessages } from "@/features/settings/point-chat-settings.messages";
 import { settingsMessages } from "@/features/settings/settings.messages";
@@ -61,7 +62,7 @@ function settingsSegmentAllowed(
   isSimpleMode: boolean,
   isJumpPlaceVisible?: (placeId: string) => boolean,
 ): boolean {
-  if (isSimpleMode && !SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(segment)) {
+  if (isSimpleMode && !EVERYDAY_SETTINGS_ALLOWED_SEGMENTS.has(segment)) {
     return false;
   }
   if (isJumpPlaceVisible && !isJumpPlaceVisible(segment)) {
@@ -72,25 +73,84 @@ function settingsSegmentAllowed(
 
 function buildSchemaPlace({
   encodedTenant,
+  isSimpleMode,
   schema,
   t,
 }: {
   encodedTenant: string;
+  isSimpleMode: boolean;
   schema: SettingsNavItemSchema;
   t: Translate;
 }): JumpPlace {
   const id = `settings-${schema.to}`;
-  const extraKeywords =
-    schema.to === "point-chat"
-      ? [
-          t(pointChatSettingsMessages.title),
-          t(pointChatSettingsMessages.windowSectionTitle),
-          t(pointChatSettingsMessages.quickActionsSectionTitle),
-          t(pointChatSettingsMessages.privacySectionTitle),
-          t(pointChatSettingsMessages.compactModeLabel),
-          t(pointChatSettingsMessages.opacityLabel),
-        ]
-      : [];
+  const extraKeywords: string[] = [];
+  if (schema.to === "point-chat") {
+    extraKeywords.push(
+      t(pointChatSettingsMessages.title),
+      t(pointChatSettingsMessages.windowSectionTitle),
+      t(pointChatSettingsMessages.quickActionsSectionTitle),
+      t(pointChatSettingsMessages.privacySectionTitle),
+      t(pointChatSettingsMessages.compactModeLabel),
+      t(pointChatSettingsMessages.opacityLabel),
+    );
+  }
+  if (schema.to === "voice") {
+    extraKeywords.push(
+      "voice",
+      "speech",
+      t(lm.settingsItemVoiceAndSpeech),
+      "\u8bed\u97f3",
+      "\u6717\u8bfb",
+    );
+  }
+  if (schema.to === "my-rules") {
+    extraKeywords.push(
+      "rules",
+      "my rules",
+      "\u89c4\u5219",
+      "\u6211\u7684\u89c4\u5219",
+    );
+  }
+  if (schema.to === "channels") {
+    extraKeywords.push(
+      "phone",
+      "phones",
+      "channels",
+      t(lm.settingsItemPhoneAndChannels),
+      "\u624b\u673a",
+      "\u6d88\u606f\u6e20\u9053",
+    );
+  }
+  if (schema.to === "system") {
+    extraKeywords.push(
+      "privacy",
+      "storage",
+      "cleanup",
+      t(lm.settingsItemPrivacyAndStorage),
+      "\u9690\u79c1",
+      "\u5b58\u50a8",
+      "\u6e05\u7406",
+    );
+  }
+  if (schema.to === "about") {
+    extraKeywords.push(
+      "about",
+      "updates",
+      t(lm.settingsItemAboutAndUpdates),
+      "\u5173\u4e8e",
+      "\u66f4\u65b0",
+    );
+  }
+  const title =
+    isSimpleMode && schema.to === "voice"
+      ? t(lm.settingsItemVoiceAndSpeech)
+      : isSimpleMode && schema.to === "channels"
+        ? t(lm.settingsItemPhoneAndChannels)
+        : isSimpleMode && schema.to === "system"
+          ? t(lm.settingsItemPrivacyAndStorage)
+          : isSimpleMode && schema.to === "about"
+            ? t(lm.settingsItemAboutAndUpdates)
+            : t(schema.label);
   return {
     detail: t(settingsMessages.title),
     id,
@@ -102,7 +162,7 @@ function buildSchemaPlace({
       t(settingsMessages.title),
     ],
     path: `/t/${encodedTenant}/settings/${schema.to}`,
-    title: t(schema.label),
+    title,
   };
 }
 
@@ -151,11 +211,14 @@ export function buildDerivedSettingsPlaces({
     if (!settingsSegmentAllowed(schema.to, isSimpleMode, isJumpPlaceVisible)) {
       continue;
     }
-    pushUnique(buildSchemaPlace({ encodedTenant, schema, t }));
+    pushUnique(buildSchemaPlace({ encodedTenant, isSimpleMode, schema, t }));
   }
 
-  // Nested System -> Network activity & Action receipts sub-routes (mirrors settings-search.ts).
-  if (settingsSegmentAllowed("system", isSimpleMode, isJumpPlaceVisible)) {
+  // Nested System -> Network activity & Action receipts sub-routes (Engineering Mode only).
+  if (
+    !isSimpleMode &&
+    settingsSegmentAllowed("system", isSimpleMode, isJumpPlaceVisible)
+  ) {
     const systemDetail = `${t(settingsMessages.title)} \u00b7 ${t(settingsMessages.system)}`;
     pushUnique({
       detail: systemDetail,

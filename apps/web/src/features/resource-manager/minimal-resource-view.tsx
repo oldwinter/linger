@@ -111,7 +111,7 @@ export function MinimalResourceView({
             />
             <span>{healthLabel}</span>
           </span>
-          <span className="hidden text-xs text-muted-foreground sm:inline">
+          <span className="hidden text-xs text-muted-foreground tabular-nums sm:inline">
             ·{" "}
             {summary.reclaimableEstimateBytes > 0
               ? t(m.reclaimablePreview, {
@@ -123,6 +123,7 @@ export function MinimalResourceView({
 
         <div className="flex shrink-0 items-center gap-1.5">
           <Button
+            className="tabular-nums"
             data-testid="minimal-one-click-relief"
             data-voice-risk="never"
             disabled={busyKey !== null || !hasReclaimable}
@@ -164,7 +165,7 @@ export function MinimalResourceView({
       {feedback ? (
         <div
           className={cn(
-            "border-b px-4 py-2 text-xs",
+            "border-b px-4 py-2 text-xs tabular-nums",
             resourceStatusToneClass(feedback.tone),
           )}
           role="status"

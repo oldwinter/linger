@@ -26,6 +26,7 @@ import {
   type OpenKitchenSnapshot,
   type PowerAwakeStateSnapshot,
   type PreviewViewState,
+  type WatchPipDesktopState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
 import type {
@@ -771,6 +772,24 @@ const api: LingerDesktopApi = {
       ipcRenderer.on(IPC.powerAwakeStateEvent, listener);
       return () => {
         ipcRenderer.off(IPC.powerAwakeStateEvent, listener);
+      };
+    },
+  },
+  watchPip: {
+    getState: () => ipcRenderer.invoke(IPC.watchPipGetState),
+    updatePreferences: (patch) =>
+      ipcRenderer.invoke(IPC.watchPipUpdatePreferences, patch),
+    open: (sessionId) => ipcRenderer.invoke(IPC.watchPipOpen, sessionId),
+    close: (sessionId) => ipcRenderer.invoke(IPC.watchPipClose, sessionId),
+    resetPosition: () => ipcRenderer.invoke(IPC.watchPipResetPosition),
+    setExpandedModalSession: (sessionId) =>
+      ipcRenderer.invoke(IPC.watchPipSetExpandedModalSession, sessionId),
+    onState: (callback) => {
+      const listener = (_event: unknown, state: WatchPipDesktopState): void =>
+        callback(state);
+      ipcRenderer.on(IPC.watchPipStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.watchPipStateEvent, listener);
       };
     },
   },

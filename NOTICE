@@ -193,16 +193,25 @@ README demo materials
 12. Alma (yetone/alma)
     Copyright (c) 2025-2026 yetone. MIT License.
     Source: https://github.com/yetone/alma
-    Reference commit: e5e84ba580b0196df01ff47992bf2cacbb267dd1
-    Reference scope: shared/lib/herdr/prompt.ts and terminal UX patterns
-    (structured interactive prompt detection, double-check pre-send guards,
-    per-turn change summaries, and conversation stability invariants).
-    Adapted files in this repository:
+    Reference commits:
+      - e5e84ba580b0196df01ff47992bf2cacbb267dd1 (herdr-core terminal UX)
+      - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (desktop floating Watch PiP stack,
+        dismiss cooldown, non-focus-stealing display, and macOS workspace flags)
+    Adapted/inspired files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
       apps/computer/local-daemon/cmd/linger-computer-daemon/desktop_power_awake_herdr.go
+      apps/desktop/src/shared/watch-pip-api.ts
+      apps/desktop/src/main/watch-pip-lingerx/module.ts
+      apps/desktop/src/main/watch-pip-lingerx/window-geometry.ts
+      apps/desktop/src/main/watch-pip-lingerx/ipc.ts
+      apps/desktop/src/preload/watch-pip-lingerx.ts
+      apps/desktop/src/shell/watch-pip-lingerx.html
+      apps/desktop/src/shell/watch-pip-lingerx.messages.ts
+      apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-controls.tsx
+      apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-lingerx.messages.ts
     This feature also draws on the local working-agent settle pattern from
     reference commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
     License text: third_party/licenses/alma-MIT.txt

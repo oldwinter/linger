@@ -95,6 +95,10 @@ import {
   hasCodeWrapPreference,
 } from "@/features/rooms/chat/code-table-ux-lingerx/code-wrap-preference";
 import {
+  clearSendShortcutPreference,
+  hasSendShortcutPreference,
+} from "@/features/rooms/chat/composer-writing-ux-lingerx/send-shortcut-preference";
+import {
   clearReplyTelemetryVisibility,
   hasReplyTelemetryVisibility,
 } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
@@ -297,6 +301,13 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasCodeWrapPreference,
     label: "Code block line wrapping",
     module: "features/rooms/chat/code-table-ux-lingerx/code-wrap-preference.ts",
+  },
+  {
+    clear: clearSendShortcutPreference,
+    hasAnything: hasSendShortcutPreference,
+    label: "Message send shortcut",
+    module:
+      "features/rooms/chat/composer-writing-ux-lingerx/send-shortcut-preference.ts",
   },
   {
     clear: clearCommandPalettePins,

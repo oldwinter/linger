@@ -345,6 +345,191 @@ func TestAuthProbeSingleFlightDeduplication(t *testing.T) {
 	}
 }
 
+func TestAuthProbeSingleFlightEvictsCanceledCallDuringTeardown(t *testing.T) {
+	sf := newAuthProbeSingleFlight()
+	const key = "antigravity:evict-during-teardown"
+
+	flight1Started := make(chan struct{})
+	flight1TearingDown := make(chan struct{})
+	releaseFlight1Teardown := make(chan struct{})
+	firstDone := make(chan runtimeProbeOutcome, 1)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	go func() {
+		out, shared := sf.do(ctx1, key, func(flightCtx context.Context) runtimeProbeOutcome {
+			close(flight1Started)
+			<-flightCtx.Done()
+			close(flight1TearingDown)
+			<-releaseFlight1Teardown
+			return canceledProbeOutcome(flightCtx.Err())
+		})
+		if shared {
+			t.Error("first caller unexpectedly joined an existing flight")
+		}
+		firstDone <- out
+	}()
+
+	<-flight1Started
+	cancel1()
+	// Wait until flight 1 has observed cancellation and is blocked in teardown.
+	// The canceled entry must already be evicted from sf.inFlight.
+	<-flight1TearingDown
+
+	flight2Started := make(chan struct{})
+	releaseFlight2 := make(chan struct{})
+	secondDone := make(chan struct {
+		out    runtimeProbeOutcome
+		shared bool
+	}, 1)
+
+	go func() {
+		out, shared := sf.do(context.Background(), key, func(flightCtx context.Context) runtimeProbeOutcome {
+			close(flight2Started)
+			select {
+			case <-releaseFlight2:
+				return runtimeProbeOutcome{Status: "ready"}
+			case <-flightCtx.Done():
+				return canceledProbeOutcome(flightCtx.Err())
+			}
+		})
+		secondDone <- struct {
+			out    runtimeProbeOutcome
+			shared bool
+		}{out: out, shared: shared}
+	}()
+
+	select {
+	case <-flight2Started:
+	case <-time.After(2 * time.Second):
+		close(releaseFlight1Teardown)
+		t.Fatal("second caller attached to canceled flight instead of starting a fresh flight")
+	}
+
+	// Finish flight 1's delayed teardown while flight 2 is still running.
+	// Flight 1 must not delete or disturb flight 2 in sf.inFlight.
+	close(releaseFlight1Teardown)
+	if out1 := <-firstDone; out1.Status != "error" || out1.failureKind != runtimeProbeFailureCanceled {
+		t.Fatalf("first canceled caller outcome=%+v, want error failureKind=canceled", out1)
+	}
+
+	// A third caller arriving after flight 1's teardown completes must coalesce
+	// onto flight 2 rather than spawning a duplicate flight.
+	thirdDone := make(chan struct {
+		out    runtimeProbeOutcome
+		shared bool
+	}, 1)
+	go func() {
+		out, shared := sf.do(context.Background(), key, func(context.Context) runtimeProbeOutcome {
+			t.Error("third caller spawned a duplicate flight; flight 1 teardown evicted flight 2")
+			return runtimeProbeOutcome{Status: "error"}
+		})
+		thirdDone <- struct {
+			out    runtimeProbeOutcome
+			shared bool
+		}{out: out, shared: shared}
+	}()
+
+	// Wait until the third waiter is registered on flight 2 before releasing it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sf.mu.Lock()
+		active := sf.inFlight[key]
+		waiters := 0
+		if active != nil {
+			waiters = active.waiters
+		}
+		sf.mu.Unlock()
+		if waiters >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseFlight2)
+			t.Fatalf("third caller did not attach to flight 2 (active=%v waiters=%d)", active != nil, waiters)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseFlight2)
+	res2 := <-secondDone
+	if res2.shared || res2.out.Status != "ready" {
+		t.Fatalf("second caller = %+v, want shared=false Status=ready", res2)
+	}
+	res3 := <-thirdDone
+	if !res3.shared || res3.out.Status != "ready" {
+		t.Fatalf("third caller = %+v, want shared=true Status=ready", res3)
+	}
+}
+
+func TestAuthProbeSingleFlightAlignsDeadlineAndCancelOutcome(t *testing.T) {
+	t.Run("deadline_exceeded_aligns_canceled_flight_to_timeout", func(t *testing.T) {
+		sf := newAuthProbeSingleFlight()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		out, shared := sf.do(ctx, "deadline-vs-cancel", func(flightCtx context.Context) runtimeProbeOutcome {
+			<-flightCtx.Done()
+			// Mirrors Antigravity/BYOR probes returning a canceled error when
+			// their shared runCtx is canceled by the last waiter's deadline.
+			return runtimeProbeOutcome{
+				Status:      "error",
+				Code:        "RUNTIME_DIAGNOSTIC_FAILED",
+				Message:     "Antigravity authentication check was canceled",
+				timedOut:    false,
+				failureKind: runtimeProbeFailureCanceled,
+			}
+		})
+		if shared {
+			t.Fatal("sole caller unexpectedly shared flight")
+		}
+		if out.Status != "error" || !out.timedOut || out.failureKind != runtimeProbeFailureTimeout || !strings.Contains(out.Message, "timed out") {
+			t.Fatalf("deadline outcome = %+v, want error timedOut=true failureKind=timeout with timeout message", out)
+		}
+	})
+
+	t.Run("explicit_cancel_aligns_timed_out_flight_to_canceled", func(t *testing.T) {
+		sf := newAuthProbeSingleFlight()
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		out, _ := sf.do(ctx, "cancel-vs-timeout", func(flightCtx context.Context) runtimeProbeOutcome {
+			close(started)
+			<-flightCtx.Done()
+			return runtimeProbeOutcome{
+				Status:      "error",
+				Code:        "RUNTIME_DIAGNOSTIC_FAILED",
+				Message:     "Antigravity authentication check timed out",
+				timedOut:    true,
+				failureKind: runtimeProbeFailureTimeout,
+			}
+		})
+		if out.Status != "error" || out.timedOut || out.failureKind != runtimeProbeFailureCanceled || !strings.Contains(out.Message, "canceled") {
+			t.Fatalf("cancel outcome = %+v, want error timedOut=false failureKind=canceled with canceled message", out)
+		}
+	})
+
+	t.Run("deadline_exceeded_preserves_completed_authentication_required", func(t *testing.T) {
+		sf := newAuthProbeSingleFlight()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		out, _ := sf.do(ctx, "deadline-vs-auth-required", func(flightCtx context.Context) runtimeProbeOutcome {
+			<-flightCtx.Done()
+			return runtimeProbeOutcome{
+				Status:  "authentication_required",
+				Code:    "RUNTIME_AUTHENTICATION_REQUIRED",
+				Message: "Sign-in required",
+			}
+		})
+		if out.Status != "authentication_required" || out.Code != "RUNTIME_AUTHENTICATION_REQUIRED" {
+			t.Fatalf("auth_required outcome = %+v, want authentication_required preserved", out)
+		}
+	})
+}
+
 // Keep a real second process with inherited pipes. On macOS the environment
 // of /bin/sleep can be unreadable, so ownership checks must protect it.
 func TestProbeTimeoutChild(t *testing.T) {

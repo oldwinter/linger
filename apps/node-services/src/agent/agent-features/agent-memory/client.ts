@@ -69,14 +69,29 @@ export function createMemoryClient(
       ),
     commit: async (id, document, signal) => {
       const response = await client.commitMemory(id, document, signal);
-      // An older TeamHub rejects optional rolling-upgrade fields with 400;
-      // drop them once so rolling upgrades keep committing memory checkpoints.
-      const hasRollingFields =
+      // An older TeamHub rejects optional rolling-upgrade metadata fields with
+      // 400; drop only lossless metadata (`pending.target` / `revision_source`)
+      // when no durable sidecar records (`salvaged_journals` / `retired_entries`)
+      // would be lost. Never silently drop journals or retired entries on HTTP 400.
+      const hasDurableSidecars =
+        (document.salvaged_journals !== undefined &&
+          document.salvaged_journals.length > 0) ||
+        (document.retired_entries !== undefined &&
+          document.retired_entries.length > 0);
+      const hasEmptyRollingSidecars =
+        (document.salvaged_journals !== undefined &&
+          document.salvaged_journals.length === 0) ||
+        (document.retired_entries !== undefined &&
+          document.retired_entries.length === 0);
+      const hasLosslessRollingFields =
         document.pending?.target !== undefined ||
-        document.retired_entries !== undefined ||
-        document.salvaged_journals !== undefined ||
-        document.revision_source !== undefined;
-      if (response.status === 400 && hasRollingFields) {
+        document.revision_source !== undefined ||
+        hasEmptyRollingSidecars;
+      if (
+        response.status === 400 &&
+        hasLosslessRollingFields &&
+        !hasDurableSidecars
+      ) {
         await response.body?.cancel();
         const {
           retired_entries: _retired,

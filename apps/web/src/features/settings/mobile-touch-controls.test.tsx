@@ -6,7 +6,13 @@ import { fileURLToPath } from "node:url";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
-import { DesktopPowerAwakeIndicator } from "@/features/local-computer/desktop-power-awake-indicator";
+import { ResourceHealthCapsule } from "@/features/resource-manager/resource-health-capsule";
+import {
+  DEFAULT_RESOURCE_POLICY,
+  type ResourceHealth,
+  type ResourceSnapshot,
+  type WebDesktopResourcesApi,
+} from "@/features/resource-manager/resource-manager-client";
 import { ReplyTelemetryFooter } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-footer";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
@@ -14,18 +20,88 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AccountProfileHero } from "./account-profile-hero";
 
-vi.mock("@/features/local-computer/use-desktop-power-awake", () => ({
-  useDesktopPowerAwake: () => ({
-    available: true,
-    blockingSessionSeq: 1,
-    saving: false,
-    setTemporaryPause: vi.fn(),
-    state: {
-      blockingMode: "prevent-app-suspension",
-      effectiveState: "blocking",
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+
+function makeCriticalResourceClient(): WebDesktopResourcesApi {
+  const health: ResourceHealth = {
+    sampledAtMs: 1_765_000_000_000,
+    daemonReachable: true,
+    hostMemoryPressure: "critical",
+    hostRamTotalBytes: 24 * GIB,
+    hostRamAvailableBytes: 0.9 * GIB,
+    hostRamUsedBytes: 23.1 * GIB,
+    hostSwapUsedBytes: 9.2 * GIB,
+    hostSwapTotalBytes: 12 * GIB,
+    hostCompressedBytes: 2.1 * GIB,
+    loadAvg: [3.2, 2.8, 2.1],
+    activeOperationsCount: 1,
+    parkedResidentsCount: 0,
+    loadedModelsCount: 1,
+    knownOrphanCount: 1,
+    knownOrphanBytes: 420 * MIB,
+    reclaimableEstimateBytes: 2.4 * GIB,
+    backpressureActive: true,
+    electronMemoryBytes: 320 * MIB,
+    nativeServicesMemoryBytes: 240 * MIB,
+    totalLingerXMemoryBytes: 3.1 * GIB,
+  };
+  const snapshot: ResourceSnapshot = {
+    sampledAtMs: health.sampledAtMs,
+    daemonReachable: true,
+    host: {
+      platform: "darwin",
+      ramTotalBytes: health.hostRamTotalBytes,
+      ramUsedBytes: health.hostRamUsedBytes,
+      ramAvailableBytes: health.hostRamAvailableBytes,
+      compressedBytes: health.hostCompressedBytes,
+      swapUsedBytes: health.hostSwapUsedBytes,
+      swapTotalBytes: health.hostSwapTotalBytes,
+      memoryPressure: "critical",
+      backpressureActive: true,
+      loadAvg: health.loadAvg,
+      cpuCores: 10,
     },
-  }),
-}));
+    summary: {
+      totalLingerXMemoryBytes: health.totalLingerXMemoryBytes,
+      activeTasksBytes: 1.2 * GIB,
+      localModelsBytes: 1.1 * GIB,
+      parkedResidentsBytes: 0,
+      coreEngineBytes: 400 * MIB,
+      orphanBytes: 420 * MIB,
+      reclaimableEstimateBytes: health.reclaimableEstimateBytes,
+      activeOperationsCount: 1,
+      orphanCount: 1,
+      parkedResidentsCount: 0,
+      loadedModelsCount: 1,
+      totalProcessCount: 4,
+    },
+    groups: [],
+    coreServices: [],
+    tasks: [],
+    models: [],
+    processes: [],
+    policy: DEFAULT_RESOURCE_POLICY,
+  };
+  return {
+    getHealth: vi.fn(async () => health),
+    getSnapshot: vi.fn(async () => snapshot),
+    runAction: vi.fn(async (req) => ({
+      ok: true,
+      action: req.action,
+      affectedCount: 1,
+      reclaimedBytesEstimate: 420 * MIB,
+    })),
+    getPolicy: vi.fn(async () => DEFAULT_RESOURCE_POLICY),
+    setPolicy: vi.fn(async (policy) => policy),
+    exportSnapshot: vi.fn(async () => ({
+      ok: true as const,
+      path: "/tmp/snapshot.json",
+      filename: "snapshot.json",
+      sizeBytes: 128,
+    })),
+  };
+}
 
 describe("Mobile 390px touch-reachable controls and viewport-clamped popovers", () => {
   it("renders an explicit accessible Edit button beside the profile name without data-voice-risk='never'", () => {
@@ -70,16 +146,22 @@ describe("Mobile 390px touch-reachable controls and viewport-clamped popovers", 
     expect(input).toHaveValue("Alice Chen");
   });
 
-  it("clamps DesktopPowerAwakeIndicator popover width inside narrow viewports", () => {
+  it("clamps critical ResourceHealthCapsule popover width inside narrow viewports", async () => {
     render(
       <MemoryRouter>
-        <DesktopPowerAwakeIndicator tenantId="tenant-northstar" />
+        <ResourceHealthCapsule
+          client={makeCriticalResourceClient()}
+          compact
+          tenantId="tenant-northstar"
+        />
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByTestId("power-awake-status-trigger"));
-    const popover = screen.getByTestId("power-awake-popover");
-    expect(popover).toHaveClass("max-w-[calc(100vw-2rem)]");
+    const trigger = await screen.findByTestId("resource-health-capsule");
+    expect(trigger).toHaveClass("w-7", "h-7", "p-0");
+    fireEvent.click(trigger);
+    const popover = await screen.findByTestId("resource-health-popover");
+    expect(popover).toHaveClass("max-w-[calc(100vw-24px)]");
   });
 
   it("reveals hover-only ReplyTelemetryFooter on touch devices with >= 32px hit targets", () => {
