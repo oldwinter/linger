@@ -22,5 +22,13 @@ export const selectionWatchLingerxMessages = defineMessages(
     targetSelectableBadge: "Selectable",
     targetSelectedAria: "{region}, {value}, selected",
     targetUnselectedAria: "{region}, {value}, not selected",
+    targetUrlError: "Enter a valid http:// or https:// page URL.",
+    targetUrlHelp:
+      "Enter the real http:// or https:// page URL to watch before creating scheduled rechecks.",
+    targetUrlLabel: "Target page URL",
+    targetUrlPlaceholder: "https://",
+    targetUrlReservedError:
+      "Reserved test hosts (.test or .invalid) cannot be used for scheduled rechecks.",
+    targetUrlUnsetPreviewLabel: "No target page URL set",
   },
 );

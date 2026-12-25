@@ -56,6 +56,53 @@ export function normalizeSelectionWatchSelector(selector: string): string {
   return selector.trim();
 }
 
+export type SelectionWatchPageUrlState =
+  | { readonly kind: "empty" }
+  | { readonly kind: "valid"; readonly url: string }
+  | { readonly kind: "invalid" }
+  | { readonly kind: "reserved_test_host" };
+
+function isReservedTestHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/\.$/u, "");
+  return (
+    normalized === "test" ||
+    normalized.endsWith(".test") ||
+    normalized === "invalid" ||
+    normalized.endsWith(".invalid")
+  );
+}
+
+/**
+ * Validates and normalizes the user-provided target page URL for a scheduled
+ * selection watch. Accepts only explicit `http:` / `https:` URLs and rejects
+ * RFC 2606 `.test` / `.invalid` placeholder hosts.
+ */
+export function resolveSelectionWatchPageUrl(
+  rawUrl: string,
+): SelectionWatchPageUrlState {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { kind: "empty" };
+  if (/\s/u.test(trimmed)) return { kind: "invalid" };
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { kind: "invalid" };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { kind: "invalid" };
+  }
+  if (!parsed.hostname) {
+    return { kind: "invalid" };
+  }
+  if (isReservedTestHostname(parsed.hostname)) {
+    return { kind: "reserved_test_host" };
+  }
+  return { kind: "valid", url: parsed.toString() };
+}
+
 /**
  * Produces the canonical preview regions list shared by both the panel renderer
  * and the relocate guidance resolver: preserves non-selectable ignored regions
