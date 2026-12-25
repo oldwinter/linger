@@ -1,4 +1,8 @@
 import { Select, SelectItem } from "@/components/ui/select";
+import {
+  isLocalRuntimeType,
+  RuntimeLogo,
+} from "@/features/local-computer/runtime-logo";
 import { useT } from "@/i18n/use-translation";
 
 import type {
@@ -302,7 +306,14 @@ export function InlineRuntimeSelector({
         >
           {runtimes.map((runtime) => (
             <SelectItem key={runtime.type} value={runtime.type}>
-              {runtimeDisplayLabel(runtime.type)}
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                {isLocalRuntimeType(runtime.type) ? (
+                  <RuntimeLogo size={15} type={runtime.type} />
+                ) : null}
+                <span className="truncate">
+                  {runtimeDisplayLabel(runtime.type)}
+                </span>
+              </span>
             </SelectItem>
           ))}
         </Select>
