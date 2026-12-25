@@ -235,7 +235,11 @@ describe("TeamBotsSettingsPage", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Shared Knowledge" }));
     expect(await screen.findByText("Mutual NDA Baseline")).toBeVisible();
     expect(screen.getByText("MSA Indemnity Escalation")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Approve & promote" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Approve contribution: MSA Indemnity Escalation",
+      }),
+    );
     await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
 
     // Switch to Anti-Leak Guard tab and run pre-send check + view zero-plaintext audit
@@ -391,7 +395,9 @@ describe("TeamBotsSettingsPage", () => {
       updated_at: NOW,
     });
 
-    const removeButtons = screen.getAllByRole("button", { name: "Remove" });
+    const removeButtons = screen.getAllByRole("button", {
+      name: /^Delete private /,
+    });
     fireEvent.click(removeButtons[0]!);
     fireEvent.click(removeButtons[0]!);
     await waitFor(() => expect(deleteMemorySpy).toHaveBeenCalledTimes(1));

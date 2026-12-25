@@ -10,6 +10,11 @@ import type { DesktopUnifiedGatewayStatus } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import {
+  focusRovingElement,
+  resolveNextRovingIndex,
+  resolveRovingTabStopIndex,
+} from "@/components/ui/roving-focus";
 import { showToast } from "@/components/ui/toast-store";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -310,8 +315,15 @@ export function ApiDocsDrawer({
             className="flex flex-wrap gap-1.5"
             role="tablist"
           >
-            {presets.map((preset) => {
+            {presets.map((preset, index) => {
               const selected = preset.id === selectedPreset.id;
+              const selectedIndex = presets.findIndex(
+                (entry) => entry.id === selectedPreset.id,
+              );
+              const tabStopIndex = resolveRovingTabStopIndex(
+                presets,
+                selectedIndex,
+              );
               return (
                 <button
                   aria-selected={selected}
@@ -324,7 +336,26 @@ export function ApiDocsDrawer({
                   data-testid={`gateway-docs-tab-${preset.id}`}
                   key={preset.id}
                   onClick={() => setActivePreset(preset.id)}
+                  onKeyDown={(event) => {
+                    const nextIndex = resolveNextRovingIndex(
+                      presets,
+                      index,
+                      event.key,
+                    );
+                    if (nextIndex === null) return;
+                    event.preventDefault();
+                    const nextPreset = presets[nextIndex];
+                    if (!nextPreset) return;
+                    setActivePreset(nextPreset.id);
+                    focusRovingElement(
+                      event,
+                      '[role="tablist"]',
+                      '[role="tab"]',
+                      nextIndex,
+                    );
+                  }}
                   role="tab"
+                  tabIndex={index === tabStopIndex ? 0 : -1}
                   type="button"
                 >
                   {t(preset.label)}

@@ -27,6 +27,11 @@ import {
 import { setThemePreference, useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  focusRovingElement,
+  resolveNextRovingIndex,
+  resolveRovingTabStopIndex,
+} from "@/components/ui/roving-focus";
 import { Spinner } from "@/components/ui/spinner";
 import { PointChatContextChip } from "@/features/rooms/chat/point-chat-context-chip";
 import {
@@ -35,6 +40,7 @@ import {
 } from "@/features/teamhub/point-chat-envelope";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { formatDateTime } from "@/lib/date-format";
 
@@ -892,32 +898,63 @@ export function RemoteConnectPage({
                       className="grid grid-cols-3 gap-1 rounded-lg border border-app-border bg-app-surface-soft p-1"
                       role="radiogroup"
                     >
-                      {(
-                        [
+                      {(() => {
+                        const routeOptions = [
                           ["auto", t(m.routeAuto)],
                           ["relay", t(m.routeRelayOnly)],
                           ["lan", t(m.routeLanOnly)],
-                        ] as const
-                      ).map(([value, label]) => {
-                        const checked = routePreference === value;
-                        return (
-                          <button
-                            aria-checked={checked}
-                            className={
-                              checked
-                                ? "rounded-md bg-app-surface px-2 py-1 text-xs font-medium text-app-ink shadow-sm"
-                                : "rounded-md px-2 py-1 text-xs text-app-muted hover:text-app-ink"
-                            }
-                            disabled={phase === "connecting"}
-                            key={value}
-                            onClick={() => setRoutePreference(value)}
-                            role="radio"
-                            type="button"
-                          >
-                            {label}
-                          </button>
+                        ] as const;
+                        const routeDisabled = phase === "connecting";
+                        const selectedRouteIndex = routeOptions.findIndex(
+                          ([val]) => val === routePreference,
                         );
-                      })}
+                        const routeTabStop = resolveRovingTabStopIndex(
+                          routeOptions,
+                          selectedRouteIndex,
+                          () => routeDisabled,
+                        );
+                        return routeOptions.map(([value, label], index) => {
+                          const checked = routePreference === value;
+                          return (
+                            <button
+                              aria-checked={checked}
+                              className={
+                                checked
+                                  ? "rounded-md bg-app-surface px-2 py-1 text-xs font-medium text-app-ink shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  : "rounded-md px-2 py-1 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              }
+                              disabled={routeDisabled}
+                              key={value}
+                              onClick={() => setRoutePreference(value)}
+                              onKeyDown={(event) => {
+                                const nextIndex = resolveNextRovingIndex(
+                                  routeOptions,
+                                  index,
+                                  event.key,
+                                  () => routeDisabled,
+                                  { vertical: true },
+                                );
+                                if (nextIndex === null) return;
+                                event.preventDefault();
+                                const nextOption = routeOptions[nextIndex];
+                                if (!nextOption) return;
+                                setRoutePreference(nextOption[0]);
+                                focusRovingElement(
+                                  event,
+                                  '[role="radiogroup"]',
+                                  '[role="radio"]',
+                                  nextIndex,
+                                );
+                              }}
+                              role="radio"
+                              tabIndex={index === routeTabStop ? 0 : -1}
+                              type="button"
+                            >
+                              {label}
+                            </button>
+                          );
+                        });
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -1006,49 +1043,73 @@ export function RemoteConnectPage({
               </div>
 
               <div
+                aria-label={t(uxa.remotePanelsTablistAria)}
                 className="grid grid-cols-2 gap-1 rounded-lg border border-app-border bg-app-surface-soft p-1"
                 role="tablist"
               >
-                <button
-                  aria-selected={activePanel === "rooms"}
-                  className={
-                    activePanel === "rooms"
-                      ? "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md bg-app-surface px-2 py-1.5 text-xs font-medium text-app-ink shadow-sm"
-                      : "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-app-muted hover:text-app-ink"
-                  }
-                  onClick={() => setActivePanel("rooms")}
-                  role="tab"
-                  type="button"
-                >
-                  <Icon className="shrink-0" icon={Message01Icon} size={13} />
-                  <span>{t(m.tabRooms)}</span>
-                  <span className="shrink-0 rounded-full bg-app-surface-soft px-1.5 text-2xs text-app-muted">
-                    {workspace.rooms.length}
-                  </span>
-                </button>
-                <button
-                  aria-selected={activePanel === "needs-you"}
-                  className={
-                    activePanel === "needs-you"
-                      ? "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md bg-app-surface px-2 py-1.5 text-xs font-medium text-app-ink shadow-sm"
-                      : "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-app-muted hover:text-app-ink"
-                  }
-                  onClick={() => setActivePanel("needs-you")}
-                  role="tab"
-                  type="button"
-                >
-                  <Icon
-                    className="shrink-0"
-                    icon={Notification01Icon}
-                    size={13}
-                  />
-                  <span>{t(m.tabNeedsYou)}</span>
-                  {pendingDecisions.length > 0 ? (
-                    <span className="shrink-0 rounded-full bg-primary px-1.5 text-2xs font-semibold text-primary-foreground">
-                      {pendingDecisions.length}
-                    </span>
-                  ) : null}
-                </button>
+                {(["rooms", "needs-you"] as const).map((panelId, index) => {
+                  const panelIds = ["rooms", "needs-you"] as const;
+                  const selected = activePanel === panelId;
+                  const tabStop = resolveRovingTabStopIndex(
+                    panelIds,
+                    panelIds.indexOf(activePanel),
+                  );
+                  return (
+                    <button
+                      aria-selected={selected}
+                      className={
+                        selected
+                          ? "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md bg-app-surface px-2 py-1.5 text-xs font-medium text-app-ink shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          : "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      }
+                      key={panelId}
+                      onClick={() => setActivePanel(panelId)}
+                      onKeyDown={(event) => {
+                        const nextIndex = resolveNextRovingIndex(
+                          panelIds,
+                          index,
+                          event.key,
+                        );
+                        if (nextIndex === null) return;
+                        event.preventDefault();
+                        const nextPanel = panelIds[nextIndex];
+                        if (!nextPanel) return;
+                        setActivePanel(nextPanel);
+                        focusRovingElement(
+                          event,
+                          '[role="tablist"]',
+                          '[role="tab"]',
+                          nextIndex,
+                        );
+                      }}
+                      role="tab"
+                      tabIndex={index === tabStop ? 0 : -1}
+                      type="button"
+                    >
+                      <Icon
+                        className="shrink-0"
+                        icon={
+                          panelId === "rooms"
+                            ? Message01Icon
+                            : Notification01Icon
+                        }
+                        size={13}
+                      />
+                      <span>
+                        {panelId === "rooms" ? t(m.tabRooms) : t(m.tabNeedsYou)}
+                      </span>
+                      {panelId === "rooms" ? (
+                        <span className="shrink-0 rounded-full bg-app-surface-soft px-1.5 text-2xs text-app-muted">
+                          {workspace.rooms.length}
+                        </span>
+                      ) : pendingDecisions.length > 0 ? (
+                        <span className="shrink-0 rounded-full bg-primary px-1.5 text-2xs font-semibold text-primary-foreground">
+                          {pendingDecisions.length}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
               </div>
 
               {workspace.loadingRooms ? (

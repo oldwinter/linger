@@ -28,6 +28,8 @@ import type {
   TeamHubMessage,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import { reasoningEffortLabel } from "../members/use-agent-model-selection";
@@ -688,6 +690,16 @@ export function BtwSideCabin({
                     </span>
                     {!isHuman && message.raw_message.trim() ? (
                       <button
+                        aria-label={
+                          compactAriaTarget(message.raw_message) ||
+                          compactAriaTarget(authorName)
+                            ? t(uxa.useSideCabinMessageTarget, {
+                                target:
+                                  compactAriaTarget(message.raw_message) ||
+                                  compactAriaTarget(authorName),
+                              })
+                            : undefined
+                        }
                         className="rounded px-1.5 py-0.5 text-2xs text-app-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         onClick={() =>
                           handleSendToComposer(message.raw_message)
@@ -805,32 +817,56 @@ export function BtwSideCabin({
         ) : null}
 
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          <Button
-            className="min-h-11 md:min-h-8"
-            data-testid="btw-send-to-composer"
-            data-voice-risk="never"
-            disabled={!distillableText}
-            onClick={() => handleSendToComposer()}
-            size="compact"
-            tone="secondary"
-            type="button"
-          >
-            <Icon icon={ArrowTurnBackwardIcon} size={13} />
-            <span>{t(m.sendToComposerAction)}</span>
-          </Button>
-          <Button
-            className="min-h-11 md:min-h-8"
-            data-testid="btw-recap-and-steer"
-            data-voice-risk="never"
-            disabled={!distillableText && !cabinId}
-            onClick={() => handleOpenRecapReview()}
-            size="compact"
-            tone="secondary"
-            type="button"
-          >
-            <Icon icon={SentIcon} size={13} />
-            <span>{t(m.recapAndSteerAction)}</span>
-          </Button>
+          {(() => {
+            const activeAgentName = compactAriaTarget(
+              agentMembers.find((agent) => agent.id === selectedAgentId)
+                ?.displayName,
+            );
+            return (
+              <>
+                <Button
+                  aria-label={
+                    activeAgentName
+                      ? t(uxa.sendSideCabinToComposerTarget, {
+                          agent: activeAgentName,
+                        })
+                      : undefined
+                  }
+                  className="min-h-11 md:min-h-8"
+                  data-testid="btw-send-to-composer"
+                  data-voice-risk="never"
+                  disabled={!distillableText}
+                  onClick={() => handleSendToComposer()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={ArrowTurnBackwardIcon} size={13} />
+                  <span>{t(m.sendToComposerAction)}</span>
+                </Button>
+                <Button
+                  aria-label={
+                    activeAgentName
+                      ? t(uxa.recapSideCabinTarget, {
+                          agent: activeAgentName,
+                        })
+                      : undefined
+                  }
+                  className="min-h-11 md:min-h-8"
+                  data-testid="btw-recap-and-steer"
+                  data-voice-risk="never"
+                  disabled={!distillableText && !cabinId}
+                  onClick={() => handleOpenRecapReview()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={SentIcon} size={13} />
+                  <span>{t(m.recapAndSteerAction)}</span>
+                </Button>
+              </>
+            );
+          })()}
         </div>
 
         <form

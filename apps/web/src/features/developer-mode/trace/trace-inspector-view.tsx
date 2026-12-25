@@ -12,6 +12,11 @@ import { useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  focusRovingElement,
+  resolveNextRovingIndex,
+  resolveRovingTabStopIndex,
+} from "@/components/ui/roving-focus";
 import { StatusPill } from "@/components/ui/status-pill";
 import {
   SegmentedBar,
@@ -723,20 +728,46 @@ export function TraceInspectorView({
               className="flex flex-wrap items-center gap-0.5 rounded-lg bg-muted/60 p-0.5"
               role="tablist"
             >
-              {detailTabs.map((tab) => {
+              {detailTabs.map((tab, index) => {
                 const active = detailTab === tab.id;
+                const activeIndex = detailTabs.findIndex(
+                  (entry) => entry.id === detailTab,
+                );
+                const tabStopIndex = resolveRovingTabStopIndex(
+                  detailTabs,
+                  activeIndex,
+                );
                 return (
                   <button
                     aria-selected={active}
                     className={cn(
-                      "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                      "rounded-md px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
                         ? "bg-background text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                     key={tab.id}
                     onClick={() => setDetailTab(tab.id)}
+                    onKeyDown={(event) => {
+                      const nextIndex = resolveNextRovingIndex(
+                        detailTabs,
+                        index,
+                        event.key,
+                      );
+                      if (nextIndex === null) return;
+                      event.preventDefault();
+                      const nextTab = detailTabs[nextIndex];
+                      if (!nextTab) return;
+                      setDetailTab(nextTab.id);
+                      focusRovingElement(
+                        event,
+                        '[role="tablist"]',
+                        '[role="tab"]',
+                        nextIndex,
+                      );
+                    }}
                     role="tab"
+                    tabIndex={index === tabStopIndex ? 0 : -1}
                     type="button"
                   >
                     {tab.label}
