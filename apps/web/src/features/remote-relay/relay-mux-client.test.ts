@@ -680,6 +680,65 @@ describe("RelayMuxClient end-to-end encrypted sessions", () => {
     client.disconnect();
   });
 
+  it("reports SSE failures during opening and on the active subscription", async () => {
+    const host = generateKeyPair();
+    const server = createMockNoiseServer({ hostKeyPair: host });
+    const client = await RelayMuxClient.connect({
+      endpointUrl: "wss://relay.lingerx.example",
+      routeTier: "relay",
+      hostPublicKey: host.publicKey,
+      hello: { type: "pair", invite: "inv_sse_abort", name: "Browser" },
+      keepaliveIntervalMs: 0,
+      webSocketFactory: server.webSocketFactory,
+    });
+
+    try {
+      const ctx = server.getContext()!;
+      const openRoom = (room: string, signal?: AbortSignal) =>
+        client.openEventStream({
+          path: `/v0/events?room=${room}%3A0`,
+          onEvent: () => undefined,
+          signal,
+        });
+      const controller = new AbortController();
+      const opening = openRoom("room_1", controller.signal);
+      controller.abort();
+      await expect(opening).rejects.toThrow("Request aborted");
+      expect(ctx.receivedFrames().at(-1)?.kind).toBe(FRAME_TYPES.RESET);
+
+      const next = openRoom("room_2");
+      const streamId = ctx.receivedFrames().at(-1)!.streamId;
+      ctx.sendFrame(
+        FRAME_TYPES.RESPONSE,
+        streamId,
+        encoder.encode(
+          JSON.stringify({
+            status: 200,
+            headers: { "Content-Type": ["text/event-stream"] },
+          }),
+        ),
+      );
+      const sub = await next;
+      ctx.sendFrame(
+        FRAME_TYPES.RESET,
+        streamId,
+        encoder.encode(JSON.stringify({ code: "DENIED" })),
+      );
+      await expect(sub.done).rejects.toMatchObject({
+        name: "RelayStreamResetError",
+        code: "DENIED",
+      });
+
+      const ended = openRoom("room_3");
+      ctx.sendFrame(FRAME_TYPES.END, ctx.receivedFrames().at(-1)!.streamId);
+      await expect(ended).rejects.toThrow(
+        "Stream ended before response headers arrived",
+      );
+    } finally {
+      client.disconnect();
+    }
+  });
+
   it("rejects openEventStream when the server replies with application/json instead of text/event-stream (#1098)", async () => {
     const host = generateKeyPair();
     const server = createMockNoiseServer({

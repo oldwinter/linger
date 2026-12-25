@@ -995,7 +995,12 @@ export class RelayMuxClient {
     );
     this.sendFrame(FRAME_TYPES.END, stream.id, EMPTY_BYTES);
 
-    const responseHead = await headPromise;
+    // A reset or abort can reject both promises before the caller has a
+    // subscription. Observe both now and keep the original done for later errors.
+    const responseHead = await Promise.race([headPromise, done]);
+    if (!responseHead) {
+      throw new Error("Stream ended before response headers arrived");
+    }
     if (responseHead.status < 200 || responseHead.status >= 300) {
       stream.finished = true;
       this.streams.delete(stream.id);
