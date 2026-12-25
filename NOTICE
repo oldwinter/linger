@@ -200,10 +200,9 @@ README demo materials
     Adapted files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
-    This feature also draws on the local working-agent settle pattern from
-    reference commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
-    Adapted file:
-      apps/computer/local-daemon/cmd/linger-computer-daemon/desktop_power_awake_herdr.go
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/computer/local-daemon/cmd/linger-computer-daemon/desktop_power_awake_herdr.go
+    This feature also draws on the local working-agent settle pattern from
+    reference commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
     License text: third_party/licenses/alma-MIT.txt

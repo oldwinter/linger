@@ -8,7 +8,7 @@ import (
 
 func TestIsLocalWorkingCodingAgent(t *testing.T) {
 	base := herdrcore.Terminal{
-		Address: "local/agent",
+		Address: "agent",
 		Argv:    []string{"claude"},
 		State:   herdrcore.TerminalStateLive,
 		Status:  &herdrcore.Status{State: herdrcore.StatusWorking},
@@ -19,7 +19,11 @@ func TestIsLocalWorkingCodingAgent(t *testing.T) {
 		want bool
 	}{
 		{"local coding agent", base, true},
+		{"explicit local machine", func() herdrcore.Terminal { t := base; t.Address = "local/agent"; return t }(), true},
 		{"remote agent", func() herdrcore.Terminal { t := base; t.Address = "ssh/agent"; return t }(), false},
+		{"vps agent", func() herdrcore.Terminal { t := base; t.Address = "vps/agent"; return t }(), false},
+		{"empty address", func() herdrcore.Terminal { t := base; t.Address = ""; return t }(), false},
+		{"malformed local address", func() herdrcore.Terminal { t := base; t.Address = "local/"; return t }(), false},
 		{"blocked agent", func() herdrcore.Terminal {
 			t := base
 			t.Status = &herdrcore.Status{State: herdrcore.StatusBlocked}
@@ -37,10 +41,26 @@ func TestIsLocalWorkingCodingAgent(t *testing.T) {
 	}
 }
 
+func TestIsLocalWorkingCodingAgentRejectsCachedUnhealthyPane(t *testing.T) {
+	term := herdrcore.Terminal{
+		Address: "builder-1",
+		Argv:    []string{"claude"},
+		State:   herdrcore.TerminalStateLive,
+		Status:  &herdrcore.Status{State: herdrcore.StatusWorking},
+		Health:  &herdrcore.PaneHealth{Kind: herdrcore.PaneHealthDisconnected},
+	}
+	if isLocalWorkingCodingAgent(term) {
+		t.Fatal("disconnected cached pane must not hold the awake lock")
+	}
+}
+
 func TestHerdrCoreAwakeTrackerNotifiesOnlyStateChanges(t *testing.T) {
 	tracker := newHerdrCoreAwakeTracker()
 	notifications := 0
-	tracker.SetNotify(func() { notifications++ })
+	tracker.SetNotify(func() {
+		notifications++
+		tracker.Snapshot()
+	})
 	term := herdrcore.Terminal{
 		Address: "local/agent",
 		Argv:    []string{"codex"},

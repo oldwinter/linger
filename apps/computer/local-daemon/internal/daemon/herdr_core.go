@@ -500,6 +500,12 @@ func (d *Daemon) getHerdrCorePaneHealth() *herdrcore.PaneHealthEvaluator {
 	return d.herdrCorePaneHealth
 }
 
+// HerdrCorePaneHealth returns the in-memory pane health evaluator used by
+// herdr-core status handling. Callers must only use ApplyCached on hot paths.
+func (d *Daemon) HerdrCorePaneHealth() *herdrcore.PaneHealthEvaluator {
+	return d.getHerdrCorePaneHealth()
+}
+
 func (d *Daemon) readHerdrCorePTYUsage() *lifecycle.PTYUsage {
 	d.herdrCoreMu.Lock()
 	reader := d.herdrCorePTYUsage

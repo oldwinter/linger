@@ -667,6 +667,72 @@ describe("PowerAwakeLingerxModule", () => {
     await h.host.stop("quit");
   });
 
+  it("treats herdr offline and Gateway Mode as immediate hard resets", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let gateway = false;
+    const h = await createHarness({
+      isGatewayMode: () => gateway,
+      herdrCoreWorkingIds: ["local/codex"],
+      herdrCoreWatchOnline: true,
+    });
+    expect(h.blocker.active.size).toBe(1);
+    h.setHerdrCore([], false);
+    expect(h.blocker.active.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    h.setHerdrCore(["local/codex"], true);
+    expect(h.blocker.active.size).toBe(1);
+    gateway = true;
+    h.host.ctx.bus.emit("gateway-mode.changed");
+    await h.guard.reconcileNow();
+    expect(h.blocker.active.size).toBe(0);
+    expect(h.guard.activeRunIds()).not.toContain("herdr:local/codex");
+    expect(vi.getTimerCount()).toBe(0);
+    await h.host.stop("quit");
+  });
+
+  it("clears the herdr settle placeholder for mode off, low battery, and temporary pause", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const off = await createHarness({
+      herdrCoreWorkingIds: ["local/off"],
+      herdrCoreWatchOnline: true,
+    });
+    off.setHerdrCore([], true);
+    expect(vi.getTimerCount()).toBe(1);
+    off.guard.updatePreferences({ mode: "off" });
+    expect(off.blocker.active.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    off.guard.updatePreferences({ mode: "prevent-app-suspension" });
+    off.setHerdrCore([], true);
+    expect(off.blocker.active.size).toBe(0);
+    await off.host.stop("quit");
+
+    const low = await createHarness({
+      herdrCoreWorkingIds: ["local/low"],
+      herdrCoreWatchOnline: true,
+    });
+    low.setHerdrCore([], true);
+    low.guard.setBatteryReading({
+      supported: true,
+      onBattery: true,
+      percent: 19,
+    });
+    expect(low.blocker.active.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await low.host.stop("quit");
+
+    const paused = await createHarness({
+      herdrCoreWorkingIds: ["local/pause"],
+      herdrCoreWatchOnline: true,
+    });
+    paused.setHerdrCore([], true);
+    expect(vi.getTimerCount()).toBe(1);
+    paused.guard.setTemporaryPause(true);
+    expect(paused.blocker.active.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await paused.host.stop("quit");
+  });
+
   it("releases immediately when terminal-workspace is disabled and keeps old daemons on pocket fallback", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const disabled = await createHarness({
@@ -690,6 +756,19 @@ describe("PowerAwakeLingerxModule", () => {
     });
     expect(legacy.blocker.active.size).toBe(1);
     await legacy.host.stop("quit");
+
+    const dynamic = await createHarness({
+      herdrCoreWorkingIds: ["local/claude"],
+      herdrCoreWatchOnline: true,
+    });
+    expect(dynamic.blocker.active.size).toBe(1);
+    dynamic.host.ctx.config.update({
+      coreModules: { disabledIds: ["terminal-workspace"] },
+    });
+    dynamic.host.ctx.bus.emit("core-modules.changed");
+    expect(dynamic.blocker.active.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await dynamic.host.stop("quit");
   });
 });
 

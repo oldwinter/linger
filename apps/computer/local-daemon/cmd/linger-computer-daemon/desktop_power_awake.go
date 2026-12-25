@@ -44,6 +44,12 @@ func newDaemonDesktopStatusSource(
 	}
 	if d != nil {
 		d.SetHumanWaitChangeHook(src.Notify)
+		if herdrAwake != nil {
+			herdrAwake.SetPaneHealth(d.HerdrCorePaneHealth())
+		}
+	}
+	if herdrAwake != nil {
+		herdrAwake.SetNotify(src.Notify)
 	}
 	if gw != nil {
 		gw.SetActivityHook(src.Notify)
