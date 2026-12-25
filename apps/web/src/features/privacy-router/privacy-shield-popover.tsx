@@ -5,7 +5,7 @@ import {
   PlusSignIcon,
   ShieldAlertIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -15,7 +15,12 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
+import {
+  isPrivacyModeAllowedByOrgFloor,
+  type EffectivePrivacyPolicyLock,
+} from "@/features/enterprise/enterprise-discovery";
 import { useT } from "@/i18n/use-translation";
+import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 import { cn } from "@/lib/cn";
 
 import {
@@ -83,12 +88,15 @@ export function policyModeBadgeMessage(mode: PrivacyPolicyMode) {
 export interface PrivacyAirlockControlsProps {
   readonly policy: PrivacyPolicyState | null | undefined;
   readonly classifierStatus?: PrivacyClassifierStatus;
+  readonly enterpriseLock?: EffectivePrivacyPolicyLock | null;
   readonly glossary: readonly GlossaryEntry[];
   readonly sessionAudit: SessionAuditSummary | null | undefined;
   readonly pendingDecisions: readonly PendingAirlockDecision[];
   readonly onPolicyModeChange: (mode: PrivacyPolicyMode) => void;
   readonly onLocalClassifierChange?: (enabled: boolean) => void;
-  readonly onUpdateGlossary: (entries: readonly GlossaryEntry[]) => void;
+  readonly onUpdateGlossary: (
+    entries: readonly GlossaryEntry[],
+  ) => boolean | Promise<boolean> | void;
   readonly onPurgeSession: (sessionId: string) => void;
   readonly onSubmitDecision?: (
     decisionId: string,
@@ -110,6 +118,7 @@ export function PrivacyAirlockControls({
   classifierStatus,
   compact = false,
   decisionNotice = null,
+  enterpriseLock = null,
   glossary,
   isPurging = false,
   isSubmittingDecision = false,
@@ -159,6 +168,22 @@ export function PrivacyAirlockControls({
       )
     : [];
 
+  const orgLockedTerms = useMemo(
+    () =>
+      new Set(
+        (enterpriseLock?.active ? enterpriseLock.orgGlossary : []).map(
+          (entry) => entry.term.toLowerCase(),
+        ),
+      ),
+    [enterpriseLock],
+  );
+  const isModeLockedByOrg = (modeOption: PrivacyPolicyMode): boolean =>
+    Boolean(
+      enterpriseLock?.active &&
+      (enterpriseLock.privacyAirlockLocked ||
+        !isPrivacyModeAllowedByOrgFloor(modeOption, enterpriseLock.minMode)),
+    );
+
   const activeCategories = ENTITY_CATEGORIES.filter(
     (category) => (entityCounts[category] ?? 0) > 0,
   );
@@ -197,7 +222,7 @@ export function PrivacyAirlockControls({
       setLastRemovedGlossaryEntry(null);
     }
     submittedGlossaryTermRef.current = normalized;
-    onUpdateGlossary([
+    void onUpdateGlossary([
       ...safeGlossary,
       { term: trimmed, category: newCategory, whole_word: true },
     ]);
@@ -206,11 +231,29 @@ export function PrivacyAirlockControls({
 
   function handleRemoveGlossaryTerm(entry: GlossaryEntry) {
     if (isUpdatingGlossary) return;
+    if (orgLockedTerms.has(entry.term.toLowerCase())) return;
     submittedGlossaryTermRef.current = null;
-    setLastRemovedGlossaryEntry(entry);
-    onUpdateGlossary(
+    const result = onUpdateGlossary(
       safeGlossary.filter((current) => current.term !== entry.term),
     );
+    if (result === false) {
+      return;
+    }
+    if (
+      result !== null &&
+      typeof result === "object" &&
+      typeof (result as PromiseLike<boolean>).then === "function"
+    ) {
+      void Promise.resolve(result)
+        .then((ok) => {
+          if (ok !== false) {
+            setLastRemovedGlossaryEntry(entry);
+          }
+        })
+        .catch(() => undefined);
+      return;
+    }
+    setLastRemovedGlossaryEntry(entry);
   }
 
   function handleUndoRemoveGlossaryTerm() {
@@ -221,7 +264,7 @@ export function PrivacyAirlockControls({
       (entry) => entry.term.toLowerCase() === restored.term.toLowerCase(),
     );
     if (alreadyPresent) return;
-    onUpdateGlossary([...safeGlossary, restored]);
+    void onUpdateGlossary([...safeGlossary, restored]);
   }
 
   return (
@@ -411,12 +454,34 @@ export function PrivacyAirlockControls({
           value={policyMode}
           variant="field"
         >
-          <SelectItem value="standard">{t(m.policyModeStandard)}</SelectItem>
-          <SelectItem value="strict">{t(m.policyModeStrict)}</SelectItem>
-          <SelectItem data-voice-risk="confirm" value="permissive">
+          <SelectItem
+            disabled={
+              isModeLockedByOrg("standard") && policyMode !== "standard"
+            }
+            value="standard"
+          >
+            {t(m.policyModeStandard)}
+          </SelectItem>
+          <SelectItem
+            disabled={isModeLockedByOrg("strict") && policyMode !== "strict"}
+            value="strict"
+          >
+            {t(m.policyModeStrict)}
+          </SelectItem>
+          <SelectItem
+            data-voice-risk="confirm"
+            disabled={
+              isModeLockedByOrg("permissive") && policyMode !== "permissive"
+            }
+            value="permissive"
+          >
             {t(m.policyModePermissive)}
           </SelectItem>
-          <SelectItem data-voice-risk="never" value="off">
+          <SelectItem
+            data-voice-risk="never"
+            disabled={isModeLockedByOrg("off") && policyMode !== "off"}
+            value="off"
+          >
             {t(m.policyModeOff)}
           </SelectItem>
         </Select>
@@ -565,27 +630,44 @@ export function PrivacyAirlockControls({
             className="flex flex-wrap gap-1.5"
             data-privacy-glossary-list="true"
           >
-            {safeGlossary.map((entry) => (
-              <li
-                className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-muted py-0.5 pl-2.5 pr-1 text-xs text-app-ink"
-                key={`${entry.category}:${entry.term}`}
-              >
-                <span className="truncate font-medium">{entry.term}</span>
-                <span className="shrink-0 text-muted-foreground">
-                  {t(categoryMessage(entry.category))}
-                </span>
-                <button
-                  aria-label={t(m.glossaryRemoveAria, { term: entry.term })}
-                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  data-voice-risk="never"
-                  disabled={isUpdatingGlossary}
-                  onClick={() => handleRemoveGlossaryTerm(entry)}
-                  type="button"
+            {safeGlossary.map((entry) => {
+              const orgLocked = orgLockedTerms.has(entry.term.toLowerCase());
+              return (
+                <li
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-muted py-0.5 pl-2.5 pr-1 text-xs text-app-ink"
+                  data-privacy-org-locked-term={orgLocked ? "true" : undefined}
+                  key={`${entry.category}:${entry.term}`}
                 >
-                  <Icon icon={Cancel01Icon} size={12} />
-                </button>
-              </li>
-            ))}
+                  {orgLocked ? (
+                    <Icon
+                      className="shrink-0 text-app-muted"
+                      icon={LockIcon}
+                      size={11}
+                    />
+                  ) : null}
+                  <span className="truncate font-medium">{entry.term}</span>
+                  <span className="shrink-0 text-muted-foreground">
+                    {t(categoryMessage(entry.category))}
+                  </span>
+                  {orgLocked ? (
+                    <span className="shrink-0 rounded-full bg-background/80 px-1.5 py-px text-[10px] font-medium text-app-muted">
+                      {t(uxm.shieldOrgLockedBadge)}
+                    </span>
+                  ) : (
+                    <button
+                      aria-label={t(m.glossaryRemoveAria, { term: entry.term })}
+                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      data-voice-risk="never"
+                      disabled={isUpdatingGlossary}
+                      onClick={() => handleRemoveGlossaryTerm(entry)}
+                      type="button"
+                    >
+                      <Icon icon={Cancel01Icon} size={12} />
+                    </button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
         {lastRemovedGlossaryEntry ? (

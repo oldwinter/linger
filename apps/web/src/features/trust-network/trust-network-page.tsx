@@ -164,8 +164,12 @@ function exchangeStatusMessage(status: string) {
  * `/t/:tenantId/settings/trust-network`.
  */
 export function TrustNetworkPage() {
-  const t = useT();
   const { tenantId = "" } = useParams();
+  return <TrustNetworkPageBody key={tenantId} tenantId={tenantId} />;
+}
+
+function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
+  const t = useT();
   const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
   const activeTab = parseTab(searchParams.get("tab"));
