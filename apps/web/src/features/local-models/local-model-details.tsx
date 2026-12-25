@@ -80,6 +80,7 @@ import {
   resolveQuantTier,
 } from "./locmodel-ux-lingerx/inline-quant-selector";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
+import { ModelRuntimePresetsPanel } from "./locmodel-ux-lingerx/model-runtime-presets-panel";
 import {
   containsSimpleModeJargon,
   formatSimpleModelName,
@@ -809,7 +810,9 @@ export function ModelFacts({
   disabled = false,
   entry,
   expanded = true,
+  isLocalDesktop,
   onCancelEngineUpgrade,
+  onPresetApplied,
   onSelectVariant,
   onUpdateDriver,
   onUpgradeEngine,
@@ -823,7 +826,9 @@ export function ModelFacts({
   disabled?: boolean;
   entry: ModelEntry;
   expanded?: boolean;
+  isLocalDesktop?: boolean;
   onCancelEngineUpgrade?: () => void;
+  onPresetApplied?: () => void;
   onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
@@ -1435,6 +1440,17 @@ export function ModelFacts({
           t={t}
           variants={variants}
           view={view}
+        />
+      ) : null}
+
+      {expanded && onComputer ? (
+        <ModelRuntimePresetsPanel
+          disabled={disabled}
+          entry={entry}
+          isLocalDesktop={isLocalDesktop}
+          isSimpleMode={isSimpleMode}
+          onPresetApplied={onPresetApplied}
+          readOnly={!view.viewer_is_owner}
         />
       ) : null}
 

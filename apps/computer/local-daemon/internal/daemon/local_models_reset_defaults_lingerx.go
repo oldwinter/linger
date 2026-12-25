@@ -35,6 +35,10 @@ type localModelReloadWaiter interface {
 	ReloadAndWaitLoaded(ctx context.Context, modelID string, timeout time.Duration) error
 }
 
+type localModelPresetStoreProvider interface {
+	PresetStore() *localmodels.ModelPresetStore
+}
+
 // waitForReloadTerminalLoaded waits until target modelID genuinely reaches
 // terminal "loaded" state after Act(ActionLoad) accepts the request. When the
 // model was already "loaded" before Act, a stale pre-reload "loaded" snapshot
@@ -216,19 +220,22 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		needsRestart := !omlx.Healthy(rctx) ||
 			current.MaxConcurrentRequests != adaptive.MaxConcurrentRequests ||
 			current.MemoryGuardGB != adaptive.LimitGB ||
-			current.HotCacheMaxSize != adaptive.HotCacheMaxSize
+			current.HotCacheMaxSize != adaptive.HotCacheMaxSize ||
+			current.PagedSSDCacheMaxSize != adaptive.PagedSSDCacheMaxSize
 		if !needsRestart {
 			return false, nil
 		}
 		maxConc := adaptive.MaxConcurrentRequests
 		memGuard := adaptive.LimitGB
 		hotCache := adaptive.HotCacheMaxSize
+		ssdCache := adaptive.PagedSSDCacheMaxSize
 		restartCtx, cancel := context.WithTimeout(rctx, 35*time.Second)
 		defer cancel()
 		if err := omlx.ApplyRuntimeRestartTuning(restartCtx, d.downloadSourceEnv, localmodels.OMLXRestartTuningPatch{
 			MaxConcurrentRequests: &maxConc,
 			MemoryGuardGB:         &memGuard,
 			HotCacheMaxSize:       &hotCache,
+			PagedSSDCacheMaxSize:  &ssdCache,
 		}, localmodels.OMLXRestartTuningOptions{}); err != nil {
 			return false, fmt.Errorf("restart oMLX with default parameters: %w", err)
 		}
@@ -296,6 +303,31 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		}
 	}
 
+	// Snapshot and clear persisted per-model presets before reload so the
+	// reset reload uses factory defaults; restore them on any downstream error
+	// to preserve fail-closed semantics.
+	var (
+		presetsCleared bool
+		restorePresets = func() error { return nil }
+	)
+	if psp, ok := d.localModels.(localModelPresetStoreProvider); ok {
+		if store := psp.PresetStore(); store != nil {
+			var clearErr error
+			presetsCleared, restorePresets, clearErr = store.SnapshotAndClear(trimmedModel)
+			if clearErr != nil {
+				return resp, fmt.Errorf("clear saved model presets: %w", clearErr)
+			}
+		}
+	}
+	rollbackPresetsOnErr := func(err error) (localmodels.ResetDefaultsResponse, error) {
+		if presetsCleared {
+			if rbErr := restorePresets(); rbErr != nil {
+				slog.Warn("local_models.reset_defaults_preset_rollback_failed", "error", rbErr)
+			}
+		}
+		return resp, err
+	}
+
 	// 1. Run serialized localhealth override reset + in-lock drifted knob
 	// restoration + batched oMLX restart + reload confirmation. Any error fails
 	// closed and leaves persisted overrides and collecting verifications intact.
@@ -307,7 +339,7 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 			ConfirmReload:           confirmReload,
 		})
 		if err != nil {
-			return resp, err
+			return rollbackPresetsOnErr(err)
 		}
 		resp.RestartedOMLX = lhRes.RestartedOMLX
 		for _, k := range lhRes.RestoredKeys {
@@ -316,21 +348,24 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	} else {
 		liveKeys, err := restoreDriftedLiveKnobs(ctx)
 		if err != nil {
-			return resp, err
+			return rollbackPresetsOnErr(err)
 		}
 		for _, k := range liveKeys {
 			addRestored(k)
 		}
 		restarted, err := restartOMLX(ctx, false)
 		if err != nil {
-			return resp, err
+			return rollbackPresetsOnErr(err)
 		}
 		resp.RestartedOMLX = restarted
 		if confirmReload != nil {
 			if err := confirmReload(ctx); err != nil {
-				return resp, err
+				return rollbackPresetsOnErr(err)
 			}
 		}
+	}
+	if presetsCleared {
+		addRestored("local_models.model_presets")
 	}
 
 	// 2. Refresh library snapshot after a successful non-reload parameter reset.

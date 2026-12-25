@@ -27,6 +27,7 @@ type OMLXRestartTuningPatch struct {
 	MaxConcurrentRequests *int
 	MemoryGuardGB         *int
 	HotCacheMaxSize       *string
+	PagedSSDCacheMaxSize  *string
 }
 
 // OMLXRestartTuningOptions allows injecting drain/lifecycle hooks in tests
@@ -195,6 +196,9 @@ func (b *OMLXBackend) ApplyRuntimeRestartTuning(
 	if patch.HotCacheMaxSize != nil {
 		nextCfg.HotCacheMaxSize = strings.TrimSpace(*patch.HotCacheMaxSize)
 	}
+	if patch.PagedSSDCacheMaxSize != nil {
+		nextCfg.PagedSSDCacheMaxSize = strings.TrimSpace(*patch.PagedSSDCacheMaxSize)
+	}
 	if err := nextCfg.Validate(); err != nil {
 		b.mu.Unlock()
 		return err
@@ -240,6 +244,59 @@ func (b *OMLXBackend) ApplyRuntimeRestartTuning(
 		return fmt.Errorf("omlx restart tuning failed (restored previous config): %w", startErr)
 	}
 	return nil
+}
+
+// ApplyPresetBeforeLoad applies a saved per-model preset to a managed oMLX
+// backend before LoadModel starts or loads weights. When the managed process
+// is not yet running, config limits are updated in place without a stop/start
+// cycle; when it is running with different memory/KV cache limits and
+// allowRestart is true, ApplyRuntimeRestartTuning performs a drained restart
+// with health verification and automatic rollback on failure.
+func (b *OMLXBackend) ApplyPresetBeforeLoad(
+	ctx context.Context,
+	baseEnv map[string]string,
+	preset ModelPreset,
+	allowRestart bool,
+) error {
+	if b == nil || !b.IsManaged() || preset.IsEmpty() {
+		return nil
+	}
+	if preset.ContextLength != nil && *preset.ContextLength > 0 {
+		b.SetMaxContextTokens(*preset.ContextLength)
+	}
+	current := b.CurrentRestartTuning()
+	needsRestart, patch := buildOMLXRestartPatchFromPreset(current, preset)
+	if !needsRestart {
+		return nil
+	}
+	b.mu.Lock()
+	running := b.running
+	if !running {
+		nextCfg := b.cfg
+		if patch.MemoryGuardGB != nil {
+			nextCfg.MemoryGuardGB = *patch.MemoryGuardGB
+		}
+		if patch.HotCacheMaxSize != nil {
+			nextCfg.HotCacheMaxSize = strings.TrimSpace(*patch.HotCacheMaxSize)
+		}
+		if patch.PagedSSDCacheMaxSize != nil {
+			nextCfg.PagedSSDCacheMaxSize = strings.TrimSpace(*patch.PagedSSDCacheMaxSize)
+		}
+		if err := nextCfg.Validate(); err != nil {
+			b.mu.Unlock()
+			return err
+		}
+		b.cfg = nextCfg
+		b.mu.Unlock()
+		return nil
+	}
+	b.mu.Unlock()
+	if !allowRestart {
+		return nil
+	}
+	restartCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	return b.ApplyRuntimeRestartTuning(restartCtx, baseEnv, patch, OMLXRestartTuningOptions{})
 }
 
 func (b *OMLXBackend) waitForActiveRequestsDrain(

@@ -77,6 +77,7 @@ var (
 type DirectPiModelSpec struct {
 	Provider      string   `json:"provider"`
 	Model         string   `json:"model"`
+	ModelID       string   `json:"model_id,omitempty"`
 	PiModel       string   `json:"pi_model"`
 	Name          string   `json:"name"`
 	API           string   `json:"api"`
@@ -1898,6 +1899,7 @@ func syncLocalPiProfileInternal(stateDir, userHomeDir string, specs []DirectPiMo
 		}
 	}
 
+	savedPresets := loadModelPresetsMap(stateDir)
 	var selected *DirectPiModelSpec
 	for i := range sortedSpecs {
 		spec := sortedSpecs[i]
@@ -1908,6 +1910,10 @@ func syncLocalPiProfileInternal(stateDir, userHomeDir string, specs []DirectPiMo
 		contextWindow := spec.ContextTokens
 		if contextWindow == 0 {
 			contextWindow = defaultLocalContext
+		}
+		preset, hasPreset := lookupPresetForSpec(savedPresets, spec)
+		if hasPreset && preset.ContextLength != nil && *preset.ContextLength >= ModelPresetMinContextTokens {
+			contextWindow = min(*preset.ContextLength, ModelPresetMaxContextTokens)
 		}
 		input := []string{"text"}
 		if spec.Vision {
@@ -1928,6 +1934,14 @@ func syncLocalPiProfileInternal(stateDir, userHomeDir string, specs []DirectPiMo
 				}
 			}
 		}
+		maxTokens := resolveManagedPiMaxTokensForSpec(spec, contextWindow, findExistingPiModel(existingProviders[spec.Provider], spec.Model))
+		if hasPreset && preset.MaxTokens != nil && *preset.MaxTokens >= ModelPresetMinMaxTokens {
+			clampedMax := min(*preset.MaxTokens, ModelPresetMaxMaxTokens)
+			if contextWindow > 0 && clampedMax > contextWindow {
+				clampedMax = contextWindow
+			}
+			maxTokens = clampedMax
+		}
 		entry := piProviderEntry{
 			BaseURL: baseURL,
 			API:     api,
@@ -1944,7 +1958,7 @@ func syncLocalPiProfileInternal(stateDir, userHomeDir string, specs []DirectPiMo
 					ThinkingLevelMap: thinkingLevelMapForSpec(spec, thinkingControl),
 					Input:            input,
 					ContextWindow:    contextWindow,
-					MaxTokens:        resolveManagedPiMaxTokensForSpec(spec, contextWindow, findExistingPiModel(existingProviders[spec.Provider], spec.Model)),
+					MaxTokens:        maxTokens,
 					Compat:           piModelCompatForEndpointWithThinking(api, baseURL, thinkingControl),
 				},
 			},
@@ -2599,6 +2613,9 @@ func specsFromSnapshot(stateDir string, snapshot wire.LocalModelsSnapshot, parse
 		}
 		normalizedPiModel := NormalizeLocalPiModel(row.PiModel)
 		if idx, exists := seen[normalizedPiModel]; exists {
+			if strings.TrimSpace(specs[idx].ModelID) == "" && row.ID != "" {
+				specs[idx].ModelID = row.ID
+			}
 			if strings.TrimSpace(specs[idx].Engine) == "" && row.Engine != "" {
 				specs[idx].Engine = row.Engine
 			}
@@ -2632,6 +2649,7 @@ func specsFromSnapshot(stateDir string, snapshot wire.LocalModelsSnapshot, parse
 		specs = append(specs, DirectPiModelSpec{
 			Provider:      providerID,
 			Model:         servedModel,
+			ModelID:       row.ID,
 			PiModel:       normalizedPiModel,
 			Name:          row.Name,
 			API:           "openai-completions",

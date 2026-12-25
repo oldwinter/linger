@@ -308,6 +308,7 @@ type Library struct {
 	// restoreCancels tracks cancel functions for in-flight startup restores so
 	// StopAll or Close preempts every restore (whether async or direct) before
 	// cancelling pre-launch loads. Guarded by mu.
+	presetStore    *ModelPresetStore
 	restoreCancels map[uint64]context.CancelFunc
 	nextRestoreID  uint64
 	// stopGen, stoppingCount, launchCtx/launchCancel, and activePreLaunch/preLaunchZero
@@ -3087,7 +3088,16 @@ func (l *Library) runBackendLoadActionWithOptions(
 			parentCtx = opts.attemptCtx
 		}
 		runCtx, cancel := context.WithTimeout(parentCtx, l.actionTimeout)
-		err := backend.LoadModel(runCtx, modelID)
+		var err error
+		if presetErr := l.applyModelPresetBeforeOMLXLoad(runCtx, modelID, backend, !opts.autoRestart); presetErr != nil {
+			slog.Warn("local_models.preset_pre_load_apply_failed", "model", modelID, "engine", engine, "error", redact.Text(presetErr.Error()))
+			if runCtx.Err() != nil {
+				err = runCtx.Err()
+			}
+		}
+		if err == nil {
+			err = backend.LoadModel(runCtx, modelID)
+		}
 		cancel()
 
 		// Automatic restarts are fenced through completion: if teardown

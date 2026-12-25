@@ -2113,11 +2113,17 @@ function Library({
         entry={entry}
         expanded={expandedKeys.has(group.key)}
         inSpotlight={inSpotlight}
+        isLocalDesktop={isLocalDesktop}
         key={group.key}
         onCancel={() => act({ action: "cancel", modelId })}
         onCancelEngineUpgrade={() => act({ action: "cancel", modelId })}
         onDownload={() => act({ action: "download", modelId })}
         onLoad={() => load(entry)}
+        onPresetApplied={() => {
+          void queryClient.invalidateQueries({
+            queryKey: localModelsQueryKey(tenantId, computerId),
+          });
+        }}
         onRemove={() => setDialog({ kind: "remove", modelId })}
         onSelectVariant={(nextModelId) => {
           if (

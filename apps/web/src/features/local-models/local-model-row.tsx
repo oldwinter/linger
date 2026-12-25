@@ -392,7 +392,9 @@ export function ModelRow({
   entry,
   expanded,
   inSpotlight = false,
+  isLocalDesktop,
   onCancelEngineUpgrade,
+  onPresetApplied,
   onSelectVariant,
   onUpdateDriver,
   onUpgradeEngine,
@@ -417,7 +419,9 @@ export function ModelRow({
   expanded: boolean;
   /** Rendered inside `FeaturedModelSpotlight`, which already carries the partner header. */
   inSpotlight?: boolean;
+  isLocalDesktop?: boolean;
   onCancelEngineUpgrade?: () => void;
+  onPresetApplied?: () => void;
   onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
@@ -887,7 +891,9 @@ export function ModelRow({
             disabled={disabled}
             entry={entry}
             expanded={expanded}
+            isLocalDesktop={isLocalDesktop}
             onCancelEngineUpgrade={onCancelEngineUpgrade}
+            onPresetApplied={onPresetApplied}
             onSelectVariant={onSelectVariant}
             onUpdateDriver={onUpdateDriver}
             onUpgradeEngine={onUpgradeEngine}
