@@ -599,6 +599,9 @@ func applyCompletedOperationIdentityAndCooldown(
 			active  QuotaCooldown
 			applied bool
 		)
+		if isAntigravity && !isWrapperObserved && !shouldAdoptObserved && !credChanged && bucket != AntigravityQuotaBucketAll {
+			event.antigravitySubject = pinned.quotaSubject(spec)
+		}
 		if shouldAdoptObserved && !credChanged {
 			entered, active, applied = e.QuotaCooldown.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
 				spec.Provider,

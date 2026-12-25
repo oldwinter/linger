@@ -1096,6 +1096,18 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
   its own local cooldown per model group and no Google account label.
   If a grant expires after discovery, a turn using the fallback checks
   that cooldown before sending a prompt.
+- A Run that hits an active Gemini or third-party cooldown can recheck
+  Orca's read-only account list before the prompt. The normal path adds no
+  probe. Retries for the same login and group share a two-second lookup.
+  Inconclusive reads back off from 15 seconds to five minutes. Refreshing
+  Antigravity accounts in Settings also reconciles existing cooldowns.
+  Only a unique per-account reading for the confirmed OAuth subject can
+  release a limit. It must be successful, less than five minutes old, newer
+  than the last limit, and show headroom in both the five-hour and weekly
+  windows and any additional group windows. An exhausted window keeps
+  the cooldown until the latest trustworthy reset. A concurrent limit or
+  credential change invalidates a pending read. API keys, independent
+  wrappers, unidentified logins and account-wide limits keep their guards.
 - The model catalog is the session's `model` config option: one model per
   family. A family's reasoning efforts are the levels its
   `<family>-<level>` entries in `availableModels` name, and each model's

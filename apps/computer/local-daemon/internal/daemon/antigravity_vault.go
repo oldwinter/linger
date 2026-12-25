@@ -102,6 +102,7 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 	vaultEnv := d.antigravityVaultEnvironment()
 	preInspect := d.maybeRequestAntigravityRefreshBeforeInspect(callCtx, vaultEnv)
 
+	applyQuota := d.executor.QuotaCooldown.BeginAntigravityQuotaRefresh()
 	snapshot, execErr := d.antigravityInspector.Inspect(callCtx, vaultEnv)
 	if execErr != nil {
 		code, message, retryable := classifyAntigravityInspectError(execErr)
@@ -112,6 +113,7 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 		)
 		return sendFailed(code, message, retryable)
 	}
+	applyQuota(snapshot)
 	if preInspect == antigravityPreInspectUnknown {
 		d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
 	}
