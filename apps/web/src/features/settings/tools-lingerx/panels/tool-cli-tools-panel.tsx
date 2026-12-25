@@ -115,6 +115,8 @@ interface ScopedTerminalDialogState {
   readonly initialAddress: string;
 }
 
+const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+
 function categoryHeading(category: CliToolCategory, t: Translate): string {
   switch (category) {
     case "code":
@@ -345,24 +347,63 @@ export function ToolCliToolsPanel() {
     };
   }, [computerId, connectionGen, isOnline, queryClient, tenantId]);
 
+  const refreshStatusSnapshot = (gen: number) => {
+    if (!tenantId || !computerId) return;
+    void fetchLocalCliToolsStatus(client.api, tenantId, computerId, {
+      refresh: true,
+    })
+      .then((fresh) => {
+        if (activeGenRef.current !== gen) return;
+        queryClient.setQueryData(
+          localCliToolsQueryKey(tenantId, computerId, gen),
+          fresh,
+        );
+      })
+      .catch(() => {
+        if (activeGenRef.current !== gen) return;
+        void queryClient.invalidateQueries({
+          queryKey: localCliToolsQueryKey(tenantId, computerId, gen),
+        });
+      });
+  };
+
+  const refreshStatusFromEffect = useEffectEvent((gen: number) => {
+    refreshStatusSnapshot(gen);
+  });
+
   // Incremental 1.5s job polling keyed strictly on resource identity.
+  const isActiveJobTerminal = Boolean(
+    activeJob &&
+    jobSnapshot &&
+    jobSnapshot.job_id === activeJob.jobId &&
+    isTerminalCliToolJobStatus(jobSnapshot.status),
+  );
   const pollingJobId =
     activeJob &&
+    !isActiveJobTerminal &&
     activeJob.connectionGen === connectionGen &&
     activeJob.computerId === computerId &&
     activeJob.tenantId === tenantId
       ? activeJob.jobId
       : null;
 
-  const reportPollingError = useEffectEvent((error: unknown) => {
-    setActionError(formatActionError(error, t));
-  });
+  const stopPollingWithError = useEffectEvent(
+    (error: unknown, shouldRefresh: boolean) => {
+      setActionError(formatActionError(error, t));
+      setActiveJob(null);
+      setJobSnapshot(null);
+      if (shouldRefresh) {
+        refreshStatusSnapshot(connectionGen);
+      }
+    },
+  );
 
   useEffect(() => {
     if (!pollingJobId || !tenantId || !computerId) return;
 
     let cancelled = false;
     let timerId: number | undefined;
+    let consecutiveErrors = 0;
     const controller = new AbortController();
     pollCursorRef.current = 0;
 
@@ -380,6 +421,7 @@ export function ToolCliToolsPanel() {
         );
         if (cancelled || activeGenRef.current !== connectionGen) return;
 
+        consecutiveErrors = 0;
         const incomingLines = Array.isArray(response.log_lines)
           ? response.log_lines
           : [];
@@ -398,27 +440,7 @@ export function ToolCliToolsPanel() {
         });
 
         if (isTerminalCliToolJobStatus(response.status)) {
-          // Automatically refresh tool snapshot after job finishes.
-          void fetchLocalCliToolsStatus(client.api, tenantId, computerId, {
-            refresh: true,
-          })
-            .then((fresh) => {
-              if (activeGenRef.current !== connectionGen) return;
-              queryClient.setQueryData(
-                localCliToolsQueryKey(tenantId, computerId, connectionGen),
-                fresh,
-              );
-            })
-            .catch(() => {
-              if (activeGenRef.current !== connectionGen) return;
-              void queryClient.invalidateQueries({
-                queryKey: localCliToolsQueryKey(
-                  tenantId,
-                  computerId,
-                  connectionGen,
-                ),
-              });
-            });
+          refreshStatusFromEffect(connectionGen);
           return;
         }
       } catch (error) {
@@ -429,15 +451,22 @@ export function ToolCliToolsPanel() {
         ) {
           return;
         }
-        // Stop polling on terminal transport/contract errors (including 404 job not found).
+        // Stop polling cleanly on terminal contract/transport errors or after the transient retry ceiling.
         const kind = classifyCliToolsHttpError(error);
-        if (
+        const isTerminalPollError =
           kind === "unsupported_daemon" ||
           kind === "computer_offline" ||
           kind === "job_not_found" ||
-          kind === "forbidden"
+          kind === "forbidden" ||
+          kind === "invalid_request";
+        consecutiveErrors += 1;
+        if (
+          isTerminalPollError ||
+          consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS
         ) {
-          reportPollingError(error);
+          const shouldRefresh =
+            kind !== "unsupported_daemon" && kind !== "computer_offline";
+          stopPollingWithError(error, shouldRefresh);
           return;
         }
       }
@@ -545,6 +574,9 @@ export function ToolCliToolsPanel() {
       });
     } catch (error) {
       if (activeGenRef.current !== gen) return;
+      if (action === "uninstall") {
+        setPendingUninstall(null);
+      }
       setActionError(formatActionError(error, t));
     } finally {
       if (activeGenRef.current === gen) {
@@ -557,8 +589,17 @@ export function ToolCliToolsPanel() {
     const targetJobId = jobIdOverride ?? activeJob?.jobId;
     if (!targetJobId || !tenantId || !computerId || cancellingJob) return;
     const gen = connectionGen;
+    const drawerIsOpen = Boolean(
+      activeJob &&
+      activeJob.open &&
+      activeJob.connectionGen === gen &&
+      activeJob.jobId === targetJobId,
+    );
     setCancellingJob(true);
     setCancelError(null);
+    if (!drawerIsOpen) {
+      setActionError(null);
+    }
     try {
       const updated = await cancelLocalCliToolJob(
         client.api,
@@ -567,16 +608,25 @@ export function ToolCliToolsPanel() {
         targetJobId,
       );
       if (activeGenRef.current !== gen) return;
-      setJobSnapshot((prev) => ({
+      const fullLines = Array.isArray(updated.log_lines)
+        ? updated.log_lines
+        : [];
+      pollCursorRef.current = updated.next_cursor ?? fullLines.length;
+      setJobSnapshot({
         ...updated,
-        log_lines:
-          prev && prev.job_id === updated.job_id
-            ? [...prev.log_lines, ...(updated.log_lines ?? [])]
-            : (updated.log_lines ?? []),
-      }));
+        log_lines: fullLines,
+      });
+      if (isTerminalCliToolJobStatus(updated.status)) {
+        refreshStatusSnapshot(gen);
+      }
     } catch (error) {
       if (activeGenRef.current !== gen) return;
-      setCancelError(formatActionError(error, t, "cancel"));
+      const message = formatActionError(error, t, "cancel");
+      if (drawerIsOpen) {
+        setCancelError(message);
+      } else {
+        setActionError(message);
+      }
     } finally {
       if (activeGenRef.current === gen) {
         setCancellingJob(false);
@@ -1120,8 +1170,16 @@ export function ToolCliToolsPanel() {
               >
                 <SettingsCard>
                   {group.tools.map((tool) => {
+                    const hasLiveServerJob = Boolean(
+                      tool.active_job_id &&
+                      !(
+                        jobSnapshot &&
+                        jobSnapshot.job_id === tool.active_job_id &&
+                        isTerminalCliToolJobStatus(jobSnapshot.status)
+                      ),
+                    );
                     const isActiveForTool =
-                      runningToolId === tool.id || Boolean(tool.active_job_id);
+                      runningToolId === tool.id || hasLiveServerJob;
                     return (
                       <CliToolsRow
                         airgapEnabled={airgapEnabled}
@@ -1185,7 +1243,14 @@ export function ToolCliToolsPanel() {
                   herdrOnline={herdrOnline}
                   isActiveJob={
                     runningToolId === companionTool.id ||
-                    Boolean(companionTool.active_job_id)
+                    Boolean(
+                      companionTool.active_job_id &&
+                      !(
+                        jobSnapshot &&
+                        jobSnapshot.job_id === companionTool.active_job_id &&
+                        isTerminalCliToolJobStatus(jobSnapshot.status)
+                      ),
+                    )
                   }
                   isEngineeringMode={isEngineeringMode}
                   launchingTerminal={
@@ -1256,7 +1321,11 @@ export function ToolCliToolsPanel() {
       activeJob.open &&
       activeJob.connectionGen === connectionGen ? (
         <CliToolsLogDrawer
-          action={activeJob.action}
+          action={
+            jobSnapshot && jobSnapshot.job_id === activeJob.jobId
+              ? jobSnapshot.action
+              : activeJob.action
+          }
           cancelError={cancelError}
           cancelling={cancellingJob}
           commandPreview={activeJob.commandPreview}
@@ -1278,7 +1347,7 @@ export function ToolCliToolsPanel() {
       {pendingUninstall && pendingUninstall.connectionGen === connectionGen ? (
         <ConfirmDialog
           cancelLabel={t(m.uninstallCancelling)}
-          confirmDisabled={airgapEnabled}
+          confirmDisabled={airgapEnabled || Boolean(startingTool)}
           confirmLabel={t(m.uninstallConfirmAction)}
           confirmTone="danger"
           description={t(m.uninstallConfirmDescription, {

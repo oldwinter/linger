@@ -36,7 +36,7 @@ export const cliToolsMessages = defineMessages("cliToolsLingerx", {
   // Banners & degradation states
   airgapBannerTitle: "Flight Mode is on",
   airgapBannerDescription:
-    "Only local tool checks are shown. Online installs, upgrades, and live sign-in checks are paused until Flight Mode is turned off.",
+    "Only local tool checks are shown. Installs, upgrades, uninstalls, and live sign-in checks are paused until Flight Mode is turned off.",
   offlineTitle: "This computer is offline",
   offlineDescription:
     "Bring this computer online to inspect or install shared command-line tools.",
@@ -96,7 +96,7 @@ export const cliToolsMessages = defineMessages("cliToolsLingerx", {
   keychainExplainSummary:
     "Signed in on this computer, but credentials are stored in the system keychain where assistant sandboxes cannot read them by default.",
   keychainExplainActionHint:
-    "Run this file-based sign-in command so every assistant can use it:",
+    "Assistants run in an isolated sandbox that cannot read your system keychain. Run this file-based sign-in command so credentials are saved where every assistant can use them:",
   keychainExplainToggleShow: "Why?",
   keychainExplainToggleCollapse: "Less",
   hostOnlyExplain:
@@ -137,6 +137,8 @@ export const cliToolsMessages = defineMessages("cliToolsLingerx", {
   logDrawerCommandLabel: "Command preview",
   logDrawerOutputLabel: "Live output",
   logDrawerWaitingOutput: "Waiting for output\u2026",
+  logDrawerTruncatedNotice:
+    "Earlier output lines were trimmed to keep the log compact.",
   logDrawerElapsed: "Elapsed {elapsed}",
   logDrawerStatusRunning: "Running",
   logDrawerStatusSucceeded: "Completed",

@@ -33,6 +33,7 @@ import {
   CLI_TOOLS_JOB_DETAIL_PATH,
   CLI_TOOLS_JOBS_PATH,
   CLI_TOOLS_STATUS_PATH,
+  formatCliToolContextSummary,
   isCliToolsUnsupportedError,
   resolveAllowlistedLoginCommand,
   type CliToolEntry,
@@ -369,7 +370,7 @@ function makeStatusSnapshot(
         installed: true,
         version: "0.4.2",
         path: "/opt/homebrew/bin/all-cli",
-        schema_version: "0.1",
+        schema_version: "v0.1",
         active: true,
       },
     },
@@ -1179,6 +1180,441 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
       ).toHaveTextContent(tc.expectedText);
       cleanup();
     }
+  });
+
+  it("F1: replaces full log_lines on cancel without duplicating, refreshes on row-level cancel after page re-entry, and surfaces row-level cancel errors", async () => {
+    // Part A: Cancel inside open drawer replaces full log_lines from cursor 0 without duplicating
+    {
+      const runtime = createTestTeamHubRuntime();
+      installDefaultHerdrOffline(runtime);
+      let refreshCount = 0;
+      runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, ({ query }) => {
+        if (query.get("refresh") === "true") refreshCount += 1;
+        return makeStatusSnapshot();
+      });
+      runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
+        job_id: "job-cancel-dedup",
+        tool_id: "linear",
+        action: "install",
+        installer: "brew",
+        command_preview: "brew install schpet/tap/linear",
+        status: "running",
+        started_at: "2026-12-25T10:00:00Z",
+      }));
+      runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, () => ({
+        job_id: "job-cancel-dedup",
+        tool_id: "linear",
+        action: "install",
+        installer: "brew",
+        status: "running",
+        started_at: "2026-12-25T10:00:00Z",
+        command_preview: "brew install schpet/tap/linear",
+        log_lines: ["line-1", "line-2"],
+        next_cursor: 2,
+      }));
+      // Backend Cancel returns m.Get(id, 0): full log array from index 0
+      runtime.server.on("POST", CLI_TOOLS_JOB_CANCEL_PATH, () => ({
+        job_id: "job-cancel-dedup",
+        tool_id: "linear",
+        action: "install",
+        installer: "brew",
+        status: "cancelled",
+        started_at: "2026-12-25T10:00:00Z",
+        finished_at: "2026-12-25T10:00:05Z",
+        command_preview: "brew install schpet/tap/linear",
+        log_lines: ["line-1", "line-2", "cancelled by owner"],
+        next_cursor: 3,
+      }));
+
+      renderCliToolsPanel({ runtime, simple: false });
+      fireEvent.click(await screen.findByTestId("cli-tool-install-linear"));
+      await waitFor(() =>
+        expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+          "line-1\nline-2",
+        ),
+      );
+
+      fireEvent.click(screen.getByTestId("cli-tools-log-cancel"));
+      await waitFor(() =>
+        expect(screen.getByTestId("cli-tools-log-output").textContent).toBe(
+          "line-1\nline-2\ncancelled by owner",
+        ),
+      );
+      await waitFor(() => expect(refreshCount).toBeGreaterThanOrEqual(1));
+      cleanup();
+    }
+
+    // Part B: Page re-entry with tool.active_job_id (activeJob === null): row-level Cancel refreshes & exits Running state
+    {
+      const runtime = createTestTeamHubRuntime();
+      installDefaultHerdrOffline(runtime);
+      let cancelledOnServer = false;
+      const refreshQueries: string[] = [];
+      runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, ({ query }) => {
+        if (query.get("refresh") === "true") refreshQueries.push("refresh");
+        return makeStatusSnapshot({
+          tools: makeCurated18Tools({
+            linear: {
+              active_job_id: cancelledOnServer ? undefined : "job-reentry-1",
+            },
+          }),
+        });
+      });
+      runtime.server.on("POST", CLI_TOOLS_JOB_CANCEL_PATH, () => {
+        cancelledOnServer = true;
+        return {
+          job_id: "job-reentry-1",
+          tool_id: "linear",
+          action: "install",
+          installer: "brew",
+          status: "cancelled",
+          started_at: "2026-12-25T10:00:00Z",
+          finished_at: "2026-12-25T10:00:04Z",
+          command_preview: "brew install schpet/tap/linear",
+          log_lines: ["cancelled"],
+          next_cursor: 1,
+        };
+      });
+
+      renderCliToolsPanel({ runtime, simple: false });
+      expect(
+        await screen.findByTestId("cli-tool-status-linear"),
+      ).toHaveTextContent("Running");
+      fireEvent.click(screen.getByTestId("cli-tool-cancel-linear"));
+      await waitFor(() => expect(refreshQueries).toHaveLength(1));
+      await waitFor(() =>
+        expect(screen.getByTestId("cli-tool-status-linear")).toHaveTextContent(
+          "Not installed",
+        ),
+      );
+      cleanup();
+    }
+
+    // Part C: Row-level Cancel failure while drawer is closed displays visible actionError
+    {
+      const runtime = createTestTeamHubRuntime();
+      installDefaultHerdrOffline(runtime);
+      runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
+        makeStatusSnapshot({
+          tools: makeCurated18Tools({
+            linear: { active_job_id: "job-reentry-fail" },
+          }),
+        }),
+      );
+      runtime.server.on("POST", CLI_TOOLS_JOB_CANCEL_PATH, () =>
+        teamHubErrorResponse(503, "COMPUTER_OFFLINE", "computer offline"),
+      );
+
+      renderCliToolsPanel({ runtime, simple: false });
+      fireEvent.click(await screen.findByTestId("cli-tool-cancel-linear"));
+      expect(
+        await screen.findByTestId("cli-tools-action-error"),
+      ).toHaveTextContent("went offline");
+      cleanup();
+    }
+  });
+
+  it("F2: maps CLI_TOOL_JOB_FAILED to localized copy instead of leaking backend English error_message", async () => {
+    const runtime = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime);
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => makeStatusSnapshot());
+    runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
+      job_id: "job-failed-en-leak",
+      tool_id: "linear",
+      action: "install",
+      installer: "brew",
+      command_preview: "brew install schpet/tap/linear",
+      status: "running",
+      started_at: "2026-12-25T10:00:00Z",
+    }));
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, () => ({
+      job_id: "job-failed-en-leak",
+      tool_id: "linear",
+      action: "install",
+      installer: "brew",
+      status: "failed",
+      exit_code: 1,
+      started_at: "2026-12-25T10:00:00Z",
+      finished_at: "2026-12-25T10:00:02Z",
+      command_preview: "brew install schpet/tap/linear",
+      log_lines: ["Error: formula not found"],
+      next_cursor: 1,
+      truncated: true,
+      error_code: "CLI_TOOL_JOB_FAILED",
+      error_message: "Package operation failed.",
+    }));
+
+    renderCliToolsPanel({ runtime, simple: false });
+    fireEvent.click(await screen.findByTestId("cli-tool-install-linear"));
+
+    const errEl = await screen.findByTestId("cli-tools-log-error");
+    expect(errEl).toHaveTextContent(
+      "The task failed to complete. Check the output above for details.",
+    );
+    expect(errEl).not.toHaveTextContent("Package operation failed.");
+    // F7(5): truncated notice displayed when job.truncated === true
+    expect(screen.getByTestId("cli-tools-log-truncated")).toHaveTextContent(
+      "trimmed to keep the log compact",
+    );
+  });
+
+  it("F3: stops polling and exits running state on 404 CLI_TOOL_JOB_NOT_FOUND, 400 INVALID_REQUEST, 503 COMPUTER_OFFLINE, and transient failure ceiling", async () => {
+    const cases: Array<{
+      readonly status: number;
+      readonly code: string;
+      readonly expectedText: string;
+      readonly expectedPolls: number;
+    }> = [
+      {
+        status: 404,
+        code: "CLI_TOOL_JOB_NOT_FOUND",
+        expectedText: "no longer available",
+        expectedPolls: 1,
+      },
+      {
+        status: 400,
+        code: "INVALID_REQUEST",
+        expectedText: "could not be validated",
+        expectedPolls: 1,
+      },
+      {
+        status: 503,
+        code: "COMPUTER_OFFLINE",
+        expectedText: "went offline",
+        expectedPolls: 1,
+      },
+      {
+        status: 502,
+        code: "DAEMON_REQUEST_FAILED",
+        expectedText: "could not complete the request",
+        expectedPolls: 5,
+      },
+    ];
+
+    for (const c of cases) {
+      const runtime = createTestTeamHubRuntime();
+      installDefaultHerdrOffline(runtime);
+      runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
+        makeStatusSnapshot(),
+      );
+      runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => ({
+        job_id: `job-poll-${c.code}`,
+        tool_id: "linear",
+        action: "install",
+        installer: "brew",
+        command_preview: "brew install schpet/tap/linear",
+        status: "running",
+        started_at: "2026-12-25T10:00:00Z",
+      }));
+      let pollCount = 0;
+      runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, () => {
+        pollCount += 1;
+        return teamHubErrorResponse(c.status, c.code, c.code);
+      });
+
+      renderCliToolsPanel({ runtime, simple: false });
+      await screen.findByTestId("cli-tool-install-linear");
+
+      vi.useFakeTimers({ shouldAdvanceTime: false });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("cli-tool-install-linear"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      for (let step = 0; step < 7; step += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(CLI_TOOL_JOB_POLL_INTERVAL_MS);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+
+      expect(pollCount).toBe(c.expectedPolls);
+      expect(screen.queryByTestId("cli-tools-log-drawer")).toBeNull();
+      expect(screen.getByTestId("cli-tool-status-linear")).toHaveTextContent(
+        "Not installed",
+      );
+      expect(screen.getByTestId("cli-tools-action-error")).toHaveTextContent(
+        c.expectedText,
+      );
+
+      vi.useRealTimers();
+      cleanup();
+    }
+  });
+
+  it("F4: closes uninstall confirmation dialog on start failure so actionError is visible and guards double-submit", async () => {
+    const runtime = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime);
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () => makeStatusSnapshot());
+
+    let rejectStart!: (reason?: unknown) => void;
+    runtime.server.on("POST", CLI_TOOLS_JOBS_PATH, () => {
+      return new Promise((_, reject) => {
+        rejectStart = reject;
+      });
+    });
+
+    renderCliToolsPanel({ runtime, simple: false });
+    await screen.findByTestId("cli-tool-more-rg");
+
+    fireEvent.click(screen.getByTestId("cli-tool-more-rg"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Uninstall" }));
+    expect(await screen.findByText("Uninstall ripgrep?")).toBeVisible();
+
+    const confirmBtn = screen.getByRole("button", { name: "Uninstall" });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(confirmBtn).toBeDisabled());
+
+    // Fail the uninstall start request -> modal closes and error banner is visible
+    await act(async () => {
+      rejectStart(new Error("boom"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByText("Uninstall ripgrep?")).toBeNull(),
+    );
+    expect(screen.getByTestId("cli-tools-action-error")).toBeVisible();
+  });
+
+  it("F5: only shows Enhanced by all-cli badge when prerequisites.all_cli.active is true", async () => {
+    const runtime = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime);
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
+      makeStatusSnapshot({
+        airgap_enabled: true,
+        prerequisites: {
+          brew: { installed: true, version: "4.4.18" },
+          npm: { installed: true, version: "10.9.2" },
+          all_cli: {
+            installed: true,
+            version: "0.4.2",
+            schema_version: "v0.1",
+            active: false,
+          },
+        },
+        tools: [
+          ...makeCurated18Tools(),
+          makeAllCliCompanion({ installed: true }),
+        ],
+      }),
+    );
+
+    renderCliToolsPanel({ runtime, simple: false });
+    await screen.findByTestId("cli-tools-summary-strip");
+
+    // Installed on disk but active: false -> MUST NOT show enhanced badge
+    expect(screen.queryByTestId("cli-tools-all-cli-badge")).toBeNull();
+    // F7(3): Airgap banner explicitly mentions uninstalls
+    expect(screen.getByTestId("cli-tools-airgap-banner")).toHaveTextContent(
+      "uninstalls",
+    );
+    expect(cliToolsZhCn.cliToolsLingerx.airgapBannerDescription).toContain(
+      "\u5378\u8f7d",
+    );
+  });
+
+  it("F6 & F7: strictly rejects shell metacharacters in login commands, formats context keys cleanly, labels re-entered upgrade drawers accurately, and shows login command for logged-out host-only tools", async () => {
+    // F6: shell metacharacters & control characters rejected, legitimate commands accepted
+    const baseTool = makeCurated18Tools()[0]!;
+    const malicious = [
+      "gh auth login\nrm -rf /",
+      "gh auth login\rwhoami",
+      "gh auth login\x00id",
+      "gh auth login\x1b[31m",
+      "gh auth login; id",
+      "gh auth login && id",
+      "gh auth login | cat /etc/passwd",
+      "gh auth login `id`",
+      "gh auth login $(id)",
+      "gh auth login > /tmp/x",
+      "gh auth login < /etc/passwd",
+      "gh auth login \\n",
+      "gh auth login 'quoted'",
+      'gh auth login "quoted"',
+    ];
+    for (const bad of malicious) {
+      expect(
+        resolveAllowlistedLoginCommand(
+          { ...baseTool, login_command: bad, sandbox_login_command: undefined },
+          { preferSandbox: false },
+        ),
+        bad,
+      ).toBeNull();
+    }
+    for (const good of [
+      "gh auth login --insecure-storage",
+      "linear auth login --oauth --plaintext",
+      "aws configure",
+      "rclone config",
+      "glab auth login",
+    ]) {
+      expect(
+        resolveAllowlistedLoginCommand(
+          {
+            ...baseTool,
+            login_command: good,
+            sandbox_login_command: undefined,
+          },
+          { preferSandbox: false },
+        ),
+        good,
+      ).toBe(good);
+    }
+
+    // F7(2): formatCliToolContextSummary formats organization, username, cluster, project without raw prefixes
+    expect(
+      formatCliToolContextSummary({
+        project: "core-web",
+        username: "@bob",
+        organization: "acme",
+        cluster: "prod-us",
+      }),
+    ).toBe("acme \u00b7 @bob \u00b7 prod-us \u00b7 core-web");
+
+    // F7(1) & F7(4): re-entered upgrade job drawer shows "Upgrading ..." and logged-out host-only aws shows login_command copy
+    const runtime = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime);
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
+      makeStatusSnapshot({
+        tools: makeCurated18Tools({
+          gh: { active_job_id: "job-upgrade-gh" },
+          aws: {
+            auth_state: "logged_out",
+            sandbox_reachability: "host_only_sandbox_denied",
+            login_command: "aws configure",
+          },
+        }),
+      }),
+    );
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, () => ({
+      job_id: "job-upgrade-gh",
+      tool_id: "gh",
+      action: "upgrade",
+      installer: "brew",
+      status: "running",
+      started_at: "2026-12-25T10:00:00Z",
+      command_preview: "brew upgrade gh",
+      log_lines: ["==> Upgrading gh"],
+      next_cursor: 1,
+    }));
+
+    renderCliToolsPanel({ runtime, simple: false });
+
+    // F7(4): host_only_sandbox_denied + logged_out still renders copyable aws configure command
+    expect(
+      await screen.findByTestId("cli-tool-host-only-note-aws"),
+    ).toBeVisible();
+    expect(screen.getByTestId("cli-tool-login-cmd-aws")).toHaveTextContent(
+      "aws configure",
+    );
+
+    // F7(1): View log on re-entered upgrade job labels drawer "Upgrading GitHub CLI"
+    fireEvent.click(screen.getByTestId("cli-tool-view-log-gh"));
+    expect(await screen.findByText("Upgrading GitHub CLI")).toBeVisible();
   });
 
   it("shows progressive LingerX Terminal sign-in when herdr-core is online and sends only allowlisted backend login commands", async () => {

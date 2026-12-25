@@ -289,12 +289,32 @@ export function CliToolsRow({
 
     if (isHostOnly) {
       return (
-        <p
-          className="mt-2.5 rounded-xl border border-border/70 bg-muted/50 px-3 py-2 text-xs text-muted-foreground [overflow-wrap:anywhere]"
+        <div
+          className="mt-2.5 space-y-2 rounded-xl border border-border/70 bg-muted/50 px-3 py-2 text-xs"
           data-testid={`cli-tool-host-only-note-${tool.id}`}
         >
-          {t(m.hostOnlyExplain)}
-        </p>
+          <p className="text-muted-foreground [overflow-wrap:anywhere]">
+            {t(m.hostOnlyExplain)}
+          </p>
+          {isLoggedOut && copyableLoginCommand ? (
+            <div className="space-y-1">
+              <p className="text-muted-foreground">{t(m.signInCommandHint)}</p>
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
+                <code
+                  className="min-w-0 flex-1 font-mono text-xs text-foreground [overflow-wrap:anywhere]"
+                  data-testid={`cli-tool-login-cmd-${tool.id}`}
+                  ref={commandRef}
+                >
+                  {copyableLoginCommand}
+                </code>
+                <CopyValueButton
+                  selectionTargetRef={commandRef}
+                  value={copyableLoginCommand}
+                />
+              </div>
+            </div>
+          ) : null}
+        </div>
       );
     }
 

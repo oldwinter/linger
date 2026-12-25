@@ -378,11 +378,7 @@ export function partitionCliToolsSnapshot(
     curatedTools.push(entry);
   }
 
-  const allCliEnhanced = Boolean(
-    snapshot.prerequisites?.all_cli?.active ||
-    snapshot.prerequisites?.all_cli?.installed ||
-    companionTool?.installed,
-  );
+  const allCliEnhanced = Boolean(snapshot.prerequisites?.all_cli?.active);
 
   return {
     curatedTools,
@@ -391,10 +387,14 @@ export function partitionCliToolsSnapshot(
   };
 }
 
+// Strict safe-token pattern for backend-returned allowlisted CLI sign-in commands:
+// rejects all ASCII control chars (0x00-0x1f, 0x7f) and shell metacharacters.
+const SAFE_ALLOWLISTED_LOGIN_CMD_RE = /^[A-Za-z0-9][A-Za-z0-9._/@:+=,\- ]*$/u;
+
 /**
  * Returns ONLY a backend-provided allowlisted sign-in command (never constructs
- * or concatenates shell commands on the client). Rejects control characters or
- * multi-line strings as defense in depth.
+ * or concatenates shell commands on the client). Rejects control characters and
+ * shell metacharacters as defense in depth before forwarding to terminal launch.
  */
 export function resolveAllowlistedLoginCommand(
   tool: CliToolEntry,
@@ -408,37 +408,68 @@ export function resolveAllowlistedLoginCommand(
     if (typeof candidate !== "string") continue;
     const trimmed = candidate.trim();
     if (!trimmed) continue;
-    if (/[\r\n\0]/u.test(trimmed)) continue;
+    if (!SAFE_ALLOWLISTED_LOGIN_CMD_RE.test(trimmed)) continue;
     return trimmed;
   }
   return null;
 }
+
+const BARE_CONTEXT_KEYS = new Set([
+  "host",
+  "account",
+  "user",
+  "username",
+  "profile",
+  "context",
+  "cluster",
+  "workspace",
+  "organization",
+  "org",
+  "team",
+  "namespace",
+  "region",
+  "project",
+]);
+
+const PREFERRED_CONTEXT_KEY_ORDER = [
+  "host",
+  "organization",
+  "org",
+  "workspace",
+  "team",
+  "account",
+  "username",
+  "user",
+  "profile",
+  "cluster",
+  "context",
+  "namespace",
+  "region",
+  "project",
+] as const;
 
 export function formatCliToolContextSummary(
   context: Readonly<Record<string, string>> | undefined,
 ): string | null {
   if (!context) return null;
   const parts: string[] = [];
-  for (const [key, rawValue] of Object.entries(context)) {
+  const seen = new Set<string>();
+
+  for (const key of PREFERRED_CONTEXT_KEY_ORDER) {
+    const rawValue = context[key];
     const value = typeof rawValue === "string" ? rawValue.trim() : "";
     if (!value) continue;
-    if (
-      key === "host" ||
-      key === "account" ||
-      key === "user" ||
-      key === "profile" ||
-      key === "context" ||
-      key === "workspace" ||
-      key === "team" ||
-      key === "org" ||
-      key === "namespace" ||
-      key === "region"
-    ) {
-      parts.push(value);
-    } else {
-      parts.push(`${key}: ${value}`);
-    }
+    seen.add(key);
+    parts.push(value);
   }
+
+  for (const [key, rawValue] of Object.entries(context)) {
+    if (seen.has(key)) continue;
+    const value = typeof rawValue === "string" ? rawValue.trim() : "";
+    if (!value) continue;
+    parts.push(BARE_CONTEXT_KEYS.has(key) ? value : `${key}: ${value}`);
+  }
+
   if (parts.length === 0) return null;
   return parts.join(" \u00b7 ");
 }

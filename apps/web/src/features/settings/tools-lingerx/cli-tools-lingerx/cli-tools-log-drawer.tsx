@@ -57,9 +57,7 @@ function formatTerminalJobError(
   const code = job?.error_code?.trim().toUpperCase();
   if (code === "AIRGAP_BLOCKED") return t(m.errorAirgapBlocked);
   if (code === "CLI_TOOL_JOB_TIMEOUT") return t(m.logDrawerErrorTimeout);
-  if (code === "CLI_TOOL_JOB_FAILED") {
-    return job?.error_message?.trim() || t(m.logDrawerErrorFailed);
-  }
+  if (code === "CLI_TOOL_JOB_FAILED") return t(m.logDrawerErrorFailed);
   return job?.error_message?.trim() || t(m.logDrawerFailedFallback);
 }
 
@@ -257,6 +255,14 @@ export function CliToolsLogDrawer({
               ? logLines.join("\n")
               : t(m.logDrawerWaitingOutput)}
           </pre>
+          {job?.truncated ? (
+            <p
+              className="text-xs text-muted-foreground"
+              data-testid="cli-tools-log-truncated"
+            >
+              {t(m.logDrawerTruncatedNotice)}
+            </p>
+          ) : null}
         </div>
 
         {status === "failed" ? (
