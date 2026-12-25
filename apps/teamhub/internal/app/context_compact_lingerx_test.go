@@ -43,7 +43,7 @@ func TestRoomContextCompact(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tt.upstream == "" || r.Method != "POST" || r.URL.Path != "/v1/agents/agent-a/context-compact" || r.Header.Get("Authorization") != "Bearer test-internal-token" {
+				if tt.upstream == "" || r.Method != http.MethodPost || r.URL.Path != "/v1/agents/agent-a/context-compact" || r.Header.Get("Authorization") != "Bearer test-internal-token" {
 					t.Error("unexpected dispatch")
 				}
 				var b map[string]any
@@ -63,7 +63,7 @@ func TestRoomContextCompact(t *testing.T) {
 				app.handleRoomCompaction(c, testCompactResolver{tt.runtime}, tt.account)
 			})
 			rec := httptest.NewRecorder()
-			route.ServeHTTP(rec, httptest.NewRequest("POST", "/v0/rooms/room-a/context-compact", strings.NewReader(tt.body)))
+			route.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v0/rooms/room-a/context-compact", strings.NewReader(tt.body)))
 			if rec.Code != tt.code || !strings.Contains(rec.Body.String(), tt.want) {
 				t.Fatalf("got %d %s", rec.Code, rec.Body.String())
 			}
