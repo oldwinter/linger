@@ -251,19 +251,29 @@ function mergeTurnFileChanges(
 ): TurnFileChange[] {
   const byPath = new Map<
     string,
-    { added: number; removed: number; lines: UnifiedDiffLine[] }
+    {
+      added: number;
+      removed: number;
+      segmentCount: number;
+      lines: UnifiedDiffLine[];
+    }
   >();
   for (const item of changes) {
     const existing = byPath.get(item.filePath);
     if (existing) {
+      const seg = existing.segmentCount;
+      existing.segmentCount += 1;
       existing.added += item.added;
       existing.removed += item.removed;
-      existing.lines.push(...item.lines);
+      existing.lines.push(
+        ...item.lines.map((line) => ({ ...line, id: `${seg}:${line.id}` })),
+      );
     } else {
       byPath.set(item.filePath, {
         added: item.added,
         removed: item.removed,
-        lines: [...item.lines],
+        segmentCount: 1,
+        lines: item.lines.map((line) => ({ ...line, id: `0:${line.id}` })),
       });
     }
   }
@@ -531,13 +541,13 @@ export function TurnChangesSummaryFooter({
                         {t(ux.turnDiffNoLines)}
                       </p>
                     ) : (
-                      visibleLines.map((line) => (
+                      visibleLines.map((line, lineIdx) => (
                         <div
                           className={cn(
                             "min-w-max px-3 whitespace-pre",
                             diffRowToneClass(line.kind),
                           )}
-                          key={line.id}
+                          key={`${line.id}:${lineIdx}`}
                         >
                           {line.raw || " "}
                         </div>

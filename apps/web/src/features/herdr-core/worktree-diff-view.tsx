@@ -252,6 +252,7 @@ export function WorktreeDiffStepInView({
       client.computerId,
       client.transportMode,
       terminal.address,
+      terminal.created_ms ?? null,
       worktreeLabelPath,
       selectedDiffPath,
       stagedOnly,
@@ -752,8 +753,9 @@ export function WorktreeDiffStepInView({
         setPreviewFilePath(null);
         return;
       }
-      event.preventDefault();
-      event.stopPropagation();
+      // Leave unhandled Escape bubbling so inner React 18 controls (ActionMenu,
+      // Select, etc.) can close cleanly; outer terminal modals stay protected
+      // by `isInsideProtectedTerminalSurface` in the cancel handler.
     };
     rootEl.addEventListener("keydown", onKeyDown);
     return () => rootEl.removeEventListener("keydown", onKeyDown);

@@ -23,6 +23,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { HerdrCoreApiError, type HerdrCoreClient } from "../api";
+import { herdrCoreMessages as m } from "../herdr-core.messages";
 import { terminalDisplayName, terminalStatusWord } from "../tree";
 import type { HerdrCoreTerminal } from "../types";
 import { herdrCoreUxMessages as ux } from "./herdr-core-ux.messages";
@@ -59,7 +60,10 @@ function promptFingerprint(prompt: PendingPrompt | null): string {
     prompt.kind,
     prompt.question,
     prompt.context?.title ?? "",
+    prompt.context?.detail ?? [],
     prompt.context?.command ?? "",
+    prompt.context?.notes ?? [],
+    prompt.context?.raw ?? null,
     prompt.options.map((o) => [o.number, o.label, o.checked]),
     prompt.submit?.label ?? "",
   ]);
@@ -118,6 +122,7 @@ export function InteractivePromptCard({
   const [customReplyOpen, setCustomReplyOpen] = useState(false);
   const [customReplyText, setCustomReplyText] = useState("");
   const abortRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
   const prevPropFingerprintRef = useRef(propFingerprint);
 
   useEffect(() => {
@@ -132,6 +137,7 @@ export function InteractivePromptCard({
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      busyRef.current = false;
     };
   }, [terminal.address, terminal.created_ms]);
 
@@ -139,7 +145,36 @@ export function InteractivePromptCard({
     ? null
     : (overridePrompt ?? parsedFromProp);
 
-  if (!activePrompt) return null;
+  if (!activePrompt) {
+    if (dismissedCleared && notice) {
+      return (
+        <section
+          aria-label={t(ux.promptCardTitle)}
+          className={cn(
+            "flex min-w-0 shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/80 px-3 py-2 text-xs text-[var(--app-status-warning-text)] shadow-xs",
+            className,
+          )}
+          data-testid="herdr-prompt-dismissed-notice"
+          role="status"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Icon className="shrink-0" icon={Alert01Icon} size={13} />
+            <span className="[overflow-wrap:anywhere]">{notice.text}</span>
+          </div>
+          <button
+            aria-label={t(ux.promptCardDismiss)}
+            className="shrink-0 rounded-md p-1 text-current/80 transition-colors hover:bg-card/60 hover:text-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-close=""
+            onClick={() => setNotice(null)}
+            type="button"
+          >
+            <Icon icon={Cancel01Icon} size={12} />
+          </button>
+        </section>
+      );
+    }
+    return null;
+  }
 
   const isLive = terminal.state === "live";
   const displayName = terminalDisplayName(terminal);
@@ -157,7 +192,9 @@ export function InteractivePromptCard({
       activePrompt.context.raw),
   );
 
-  async function verifyScreenUnchanged(): Promise<PendingPrompt | null> {
+  async function verifyScreenUnchanged(
+    expectedPrompt: PendingPrompt,
+  ): Promise<PendingPrompt | null> {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -169,6 +206,8 @@ export function InteractivePromptCard({
       120,
       controller.signal,
     );
+    if (controller.signal.aborted) return null;
+
     const latestPrompt = parsePrompt(latestRead.text ?? "");
     if (!latestPrompt) {
       setDismissedCleared(true);
@@ -181,7 +220,7 @@ export function InteractivePromptCard({
       return null;
     }
 
-    if (!isSameAsk(activePrompt, latestPrompt)) {
+    if (!isSameAsk(expectedPrompt, latestPrompt)) {
       setOverridePrompt(latestPrompt);
       setDismissedCleared(false);
       setNotice({
@@ -196,13 +235,20 @@ export function InteractivePromptCard({
   }
 
   async function handleOptionAction(option: PromptOption, index: number) {
-    if (!canWrite || !isLive || isBusy) return;
+    if (!canWrite || !isLive || !activePrompt || busyRef.current || isBusy) {
+      return;
+    }
+    busyRef.current = true;
     try {
-      const latestPrompt = await verifyScreenUnchanged();
+      const latestPrompt = await verifyScreenUnchanged(activePrompt);
       if (!latestPrompt) return;
 
-      setPhase("sending");
       const isCheckbox = option.checked !== null;
+      if (isCheckbox && latestPrompt.cursor === null) {
+        return;
+      }
+
+      setPhase("sending");
       const keys = isCheckbox
         ? [...moveKeys(latestPrompt, index, { confirm: false }), "space"]
         : moveKeys(latestPrompt, index, { confirm: true });
@@ -232,14 +278,24 @@ export function InteractivePromptCard({
             : String(error);
       setNotice({ tone: "danger", text: message });
     } finally {
+      busyRef.current = false;
       setPhase("idle");
     }
   }
 
   async function handleSubmitMultiSelect() {
-    if (!canWrite || !isLive || isBusy || !activePrompt?.submit) return;
+    if (
+      !canWrite ||
+      !isLive ||
+      !activePrompt?.submit ||
+      busyRef.current ||
+      isBusy
+    ) {
+      return;
+    }
+    busyRef.current = true;
     try {
-      const latestPrompt = await verifyScreenUnchanged();
+      const latestPrompt = await verifyScreenUnchanged(activePrompt);
       if (!latestPrompt || !latestPrompt.submit) return;
 
       setPhase("sending");
@@ -247,6 +303,7 @@ export function InteractivePromptCard({
         confirm: true,
         targetSubmit: true,
       });
+      if (keys.length === 0) return;
       const blocked =
         terminalStatusWord(terminal) === "blocked"
           ? buildBlockedGuard(terminal)
@@ -265,6 +322,7 @@ export function InteractivePromptCard({
         text: error instanceof Error ? error.message : String(error),
       });
     } finally {
+      busyRef.current = false;
       setPhase("idle");
     }
   }
@@ -272,20 +330,28 @@ export function InteractivePromptCard({
   async function handleCustomReplySubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const reply = customReplyText.trim();
-    if (!canWrite || !isLive || isBusy || !reply) return;
+    if (
+      !canWrite ||
+      !isLive ||
+      !activePrompt ||
+      busyRef.current ||
+      isBusy ||
+      !reply
+    ) {
+      return;
+    }
 
+    busyRef.current = true;
     try {
-      const latestPrompt = await verifyScreenUnchanged();
+      const latestPrompt = await verifyScreenUnchanged(activePrompt);
       if (!latestPrompt) return;
 
       setPhase("sending");
       const freeTextIndex = latestPrompt.options.findIndex((_, idx) =>
         isFreeTextOption(latestPrompt, idx),
       );
-      const blocked =
-        terminalStatusWord(terminal) === "blocked"
-          ? buildBlockedGuard(terminal)
-          : undefined;
+      const isBlocked = terminalStatusWord(terminal) === "blocked";
+      const blocked = isBlocked ? buildBlockedGuard(terminal) : undefined;
       if (freeTextIndex >= 0 && latestPrompt.cursor !== null) {
         const navKeys = moveKeys(latestPrompt, freeTextIndex, {
           confirm: false,
@@ -302,7 +368,7 @@ export function InteractivePromptCard({
       await client.sendPrompt({
         address: terminal.address,
         text: reply,
-        if: "blocked",
+        ...(isBlocked ? { if: "blocked" as const } : {}),
         ...(blocked ? { blocked } : {}),
         ...(typeof terminal.turn === "number" ? { turn: terminal.turn } : {}),
       });
@@ -317,6 +383,7 @@ export function InteractivePromptCard({
         text: error instanceof Error ? error.message : String(error),
       });
     } finally {
+      busyRef.current = false;
       setPhase("idle");
     }
   }
@@ -601,7 +668,7 @@ export function InteractivePromptCard({
                 type="button"
               >
                 <Icon icon={FlashIcon} size={12} />
-                <span>{t(ux.promptCardApprove)}</span>
+                <span>{t(m.takeOverAction)}</span>
               </Button>
             ) : null}
           </div>

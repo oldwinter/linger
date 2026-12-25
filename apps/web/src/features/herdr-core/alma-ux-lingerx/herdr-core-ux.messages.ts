@@ -3,7 +3,7 @@ import { defineMessages } from "@/i18n/messages";
 export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   reconnectingBanner: "Reconnecting to live terminal stream…",
   simpleWorkbenchTitle: "Assistant Terminals",
-  simpleServiceLabel: "Local terminal service",
+  simpleConnectingTerminal: "Connecting to terminal…",
   simpleNotInstalledTitle:
     "Local terminal service is not installed on this Computer",
   simpleNotInstalledBody:
@@ -12,7 +12,6 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   simpleUnavailableBody:
     "Start the local terminal service on this Computer to open and guide your terminals.",
   simpleStartLocalService: "Start terminal service",
-  simpleTechnicalDetails: "Technical details",
   simpleInteractiveMode: "Live Terminal",
   simpleDropFileHint: "Drag and drop a file to upload (max 8 MiB)",
   simpleKeepRecoveryHint:
@@ -23,11 +22,7 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   simpleCockpitUnavailableHint:
     "Install or start the local terminal service on this Computer to monitor terminals here.",
   promptCardTitle: "Action required",
-  promptCardApprove: "Approve",
-  promptCardDeny: "Deny",
   promptCardSubmit: "Submit",
-  promptCardCancel: "Cancel",
-  promptCardDetailsToggle: "Command & context",
   promptCardRawScreenToggle: "Screen preview",
   promptCardCustomReplyLabel: "Custom reply",
   promptCardCustomReplyPlaceholder: "Type your answer…",
@@ -61,7 +56,6 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   sidebarGroupFlat: "Tree",
   sidebarGroupStatus: "Status",
   sidebarGroupTime: "Time",
-  sidebarGroupSpace: "Space",
   sidebarStatusNeedsYou: "Needs you",
   sidebarStatusWorking: "Working",
   sidebarStatusDone: "Done",
@@ -72,5 +66,4 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   attachTerminalTarget: "{action} {target}",
   closePaneTarget: "{action} — {target}",
   killTerminalTarget: "{action} — {target}",
-  selectTerminalTarget: "Open {target}",
 });

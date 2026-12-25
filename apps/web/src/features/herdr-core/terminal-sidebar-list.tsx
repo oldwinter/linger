@@ -83,7 +83,7 @@ function classifyStatusBucket(
 ): "needs_you" | "working" | "done" {
   if (terminal.state !== "live") return "done";
   const word = terminalStatusWord(terminal);
-  if (word === "blocked") return "needs_you";
+  if (word === "blocked" || word === "error") return "needs_you";
   if (word === "working" || word === "running") return "working";
   return "done";
 }
@@ -213,10 +213,15 @@ export function TerminalSidebarList({
     }
     const ordered: SidebarBucket[] = [];
     if (needsYou.length > 0) {
+      const rankedNeedsYou = [...needsYou].sort((a, b) => {
+        const aBlocked = terminalStatusWord(a.terminal) === "blocked" ? 0 : 1;
+        const bBlocked = terminalStatusWord(b.terminal) === "blocked" ? 0 : 1;
+        return aBlocked - bBlocked;
+      });
       ordered.push({
         id: "needs_you",
         label: t(ux.sidebarStatusNeedsYou),
-        nodes: needsYou,
+        nodes: rankedNeedsYou,
       });
     }
     if (working.length > 0) {
@@ -240,8 +245,14 @@ export function TerminalSidebarList({
     if (effectiveViewMode !== "time") return null;
     const nowMs = Date.now();
     const sorted = [...flatNodes].sort((a, b) => {
-      const tsA = a.terminal.status_ms ?? a.terminal.created_ms;
-      const tsB = b.terminal.status_ms ?? b.terminal.created_ms;
+      const tsA =
+        typeof a.terminal.status_ms === "number" && a.terminal.status_ms > 0
+          ? a.terminal.status_ms
+          : a.terminal.created_ms;
+      const tsB =
+        typeof b.terminal.status_ms === "number" && b.terminal.status_ms > 0
+          ? b.terminal.status_ms
+          : b.terminal.created_ms;
       return tsB - tsA;
     });
     const today: TerminalTreeNode[] = [];
@@ -563,7 +574,7 @@ export function TerminalSidebarList({
       </div>
 
       {/* Pinned Blocked Attention Strip for immediate 1-click approval */}
-      {blockedVisible.length > 0 ? (
+      {blockedVisible.length > 0 && effectiveViewMode !== "status" ? (
         <div
           className="flex flex-col gap-1.5 rounded-xl border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/75 p-2"
           data-testid="herdr-pinned-blocked"

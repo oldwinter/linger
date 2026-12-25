@@ -261,10 +261,23 @@ function serializeOptionIdentity(options: readonly PromptOption[]): string {
   );
 }
 
+function stringArrayEqual(
+  a: readonly string[] | null | undefined,
+  b: readonly string[] | null | undefined,
+): boolean {
+  const arrA = a ?? [];
+  const arrB = b ?? [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i += 1) {
+    if (arrA[i] !== arrB[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Structural equivalence check for pre-send double-check verification.
- * Verifies prompt kind, question, context metadata (title/command/notes),
- * closing submit row, and every option label/checked state.
+ * Verifies prompt kind, question, full context metadata (title/detail/command/
+ * notes/raw), closing submit row, and every option label/checked state.
  */
 export function isSameAsk(
   prev: PendingPrompt | null,
@@ -275,9 +288,10 @@ export function isSameAsk(
     prev.kind === latest.kind &&
     prev.question === latest.question &&
     (prev.context?.title ?? "") === (latest.context?.title ?? "") &&
+    stringArrayEqual(prev.context?.detail, latest.context?.detail) &&
     (prev.context?.command ?? null) === (latest.context?.command ?? null) &&
-    JSON.stringify(prev.context?.notes ?? []) ===
-      JSON.stringify(latest.context?.notes ?? []) &&
+    stringArrayEqual(prev.context?.notes, latest.context?.notes) &&
+    (prev.context?.raw ?? null) === (latest.context?.raw ?? null) &&
     (prev.submit?.label ?? null) === (latest.submit?.label ?? null) &&
     (prev.submit?.row ?? null) === (latest.submit?.row ?? null) &&
     prev.options.length === latest.options.length &&

@@ -30,6 +30,7 @@ export interface XtermLike {
   clear?(): void;
   clearTextureAtlas?(): void;
   hasSelection?(): boolean;
+  clearSelection?(): void;
   getSelection?(): string;
   selectAll?(): void;
   paste?(data: string): void;

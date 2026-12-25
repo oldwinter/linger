@@ -930,6 +930,7 @@ export function LazyXtermView({
         event.preventDefault();
         event.stopPropagation();
         if (termRef.current?.hasSelection?.()) {
+          termRef.current.clearSelection?.();
           window.getSelection?.()?.removeAllRanges();
           return;
         }
@@ -950,7 +951,7 @@ export function LazyXtermView({
         };
       case "connecting":
         return {
-          label: t(m.connectingPty),
+          label: t(ux.simpleConnectingTerminal),
           dotClass: "bg-muted-foreground",
           textClass: "text-muted-foreground",
         };

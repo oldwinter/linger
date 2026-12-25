@@ -257,9 +257,9 @@ export function useConversationEmptyGrace(options: {
     retainedConversation: null,
     emptySinceMs: null,
   });
-  const [tickNowMs, setTickNowMs] = useState<number | null>(null);
+  const [, setGraceTick] = useState(0);
 
-  const nowMs = tickNowMs ?? Date.now();
+  const nowMs = Date.now();
   const transition = advanceEmptyGraceState(committedState, {
     sessionKey,
     incomingConversation,
@@ -299,8 +299,8 @@ export function useConversationEmptyGrace(options: {
       EMPTY_PAGE_GRACE_MS - (Date.now() - nextEmptySinceMs),
     );
     const timer = window.setTimeout(() => {
-      setTickNowMs(Date.now());
-    }, remaining + 10);
+      setGraceTick((value) => value + 1);
+    }, remaining);
     return () => window.clearTimeout(timer);
   }, [nextEmptySinceMs, sessionKey]);
 
@@ -325,6 +325,19 @@ function shallowRecordEqual(
   return true;
 }
 
+function shallowStringArrayEqual(
+  a: readonly string[] | null | undefined,
+  b: readonly string[] | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Invariant I10 (PM-381): Structural field equality for a single pane's
  * terminal record so polling updates to unrelated terminals never invalidate
@@ -344,6 +357,7 @@ export function areTerminalPaneFieldsEqual(
     a.cwd === b.cwd &&
     a.foreground_cwd === b.foreground_cwd &&
     a.coding_assistant === b.coding_assistant &&
+    shallowStringArrayEqual(a.argv, b.argv) &&
     a.parent === b.parent &&
     a.template === b.template &&
     a.title === b.title &&
@@ -368,6 +382,7 @@ export function areTerminalPaneFieldsEqual(
     a.status?.detail === b.status?.detail &&
     a.foreground?.pid === b.foreground?.pid &&
     a.foreground?.name === b.foreground?.name &&
+    shallowStringArrayEqual(a.foreground?.argv, b.foreground?.argv) &&
     a.foreground?.cwd === b.foreground?.cwd &&
     a.foreground?.command === b.foreground?.command &&
     shallowRecordEqual(a.labels, b.labels)

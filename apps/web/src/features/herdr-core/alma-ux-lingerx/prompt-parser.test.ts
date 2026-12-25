@@ -277,6 +277,91 @@ describe("prompt-parser (Alma clean-room adaptation)", () => {
     expect(isSameAsk(base, null)).toBe(false);
   });
 
+  it("rejects switched Agy context.detail and switched raw tool approval bodies in isSameAsk (P0-1)", () => {
+    const agySafe = parsePrompt(
+      [
+        "┃ researcher needs approval for Bash",
+        "┃ ls -la /tmp",
+        "┃ ctrl+k approve · alt+j manage",
+        "────────────────────────────────────────",
+        "> ",
+        "────────────────────────────────────────",
+        "? for shortcuts",
+      ].join("\n"),
+    );
+    const agyDangerous = parsePrompt(
+      [
+        "┃ researcher needs approval for Bash",
+        "┃ rm -rf /",
+        "┃ ctrl+k approve · alt+j manage",
+        "────────────────────────────────────────",
+        "> ",
+        "────────────────────────────────────────",
+        "? for shortcuts",
+      ].join("\n"),
+    );
+    expect(agySafe?.context?.command).toBeNull();
+    expect(agySafe?.context?.detail).toEqual(["ls -la /tmp"]);
+    expect(agyDangerous?.context?.detail).toEqual(["rm -rf /"]);
+    expect(isSameAsk(agySafe, agyDangerous)).toBe(false);
+
+    const rawToolA = parsePrompt(
+      [
+        "────────────────────────────────────",
+        "Write file",
+        "│ target: README.md",
+        "│ +hello",
+        "Do you want to proceed?",
+        "❯ 1. Yes",
+        "  2. No",
+        "Esc to cancel",
+      ].join("\n"),
+    );
+    const rawToolB = parsePrompt(
+      [
+        "────────────────────────────────────",
+        "Write file",
+        "│ target: /etc/hosts",
+        "│ +malicious",
+        "Do you want to proceed?",
+        "❯ 1. Yes",
+        "  2. No",
+        "Esc to cancel",
+      ].join("\n"),
+    );
+    expect(rawToolA?.context?.raw).not.toBeNull();
+    expect(rawToolB?.context?.raw).not.toBeNull();
+    expect(isSameAsk(rawToolA, rawToolB)).toBe(false);
+
+    const ompRawA = parsePrompt(
+      [
+        "╭─ Tool Approval ──────────────────────────────╮",
+        "│ Action payload alpha                         │",
+        "│                                              │",
+        "│ ❯ Approve Once                               │",
+        "│   Deny                                       │",
+        "├──────────────────────────────────────────────┤",
+        "│ ↑/↓ choose · Enter select · Esc deny         │",
+        "╰──────────────────────────────────────────────╯",
+      ].join("\n"),
+    );
+    const ompRawB = parsePrompt(
+      [
+        "╭─ Tool Approval ──────────────────────────────╮",
+        "│ Action payload beta                          │",
+        "│                                              │",
+        "│ ❯ Approve Once                               │",
+        "│   Deny                                       │",
+        "├──────────────────────────────────────────────┤",
+        "│ ↑/↓ choose · Enter select · Esc deny         │",
+        "╰──────────────────────────────────────────────╯",
+      ].join("\n"),
+    );
+    expect(ompRawA?.context?.raw).toContain("alpha");
+    expect(ompRawB?.context?.raw).toContain("beta");
+    expect(isSameAsk(ompRawA, ompRawB)).toBe(false);
+  });
+
   it("strips vertical side-panel dividers before parsing choices", () => {
     const splitScreen = [
       "Do you want to apply?      │ diff --git a/app.ts b/app.ts",

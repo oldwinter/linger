@@ -1310,7 +1310,7 @@ export function HerdrCoreWorkbench({
           />
         ) : null}
         <div
-          aria-label={t(m.workbenchTitle)}
+          aria-label={simple ? t(ux.simpleWorkbenchTitle) : t(m.workbenchTitle)}
           aria-modal={effectiveInternalFullscreen ? "true" : undefined}
           className={cn(
             "text-foreground",
@@ -1872,7 +1872,7 @@ export function HerdrCoreWorkbench({
                   <Suspense
                     fallback={
                       <div className="grid flex-1 place-items-center text-xs text-muted-foreground">
-                        {t(m.connectingPty)}
+                        {t(ux.simpleConnectingTerminal)}
                       </div>
                     }
                   >

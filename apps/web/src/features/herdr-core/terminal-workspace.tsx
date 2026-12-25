@@ -543,6 +543,12 @@ export function TerminalWorkspace({
     if (storageKey) {
       removePreference(storageKey + ".scroll." + id);
     }
+    const togglePrefix = `${id}:`;
+    for (const key of Array.from(stableToggleWriteRef.current.keys())) {
+      if (key.startsWith(togglePrefix)) {
+        stableToggleWriteRef.current.delete(key);
+      }
+    }
     setPaneViews((prev) => {
       if (!(id in prev)) return prev;
       const next = { ...prev };
@@ -1366,7 +1372,9 @@ export function TerminalWorkspace({
                           )}
                         >
                           <Suspense
-                            fallback={<span>{t(m.connectingPty)}</span>}
+                            fallback={
+                              <span>{t(ux.simpleConnectingTerminal)}</span>
+                            }
                           >
                             <Xterm
                               key={pane.id}

@@ -718,20 +718,27 @@ export const TerminalLightView = memo(function TerminalLightView({
       ) {
         return;
       }
-      event.preventDefault();
-      event.stopPropagation();
       if (confirmingKill) {
+        event.preventDefault();
+        event.stopPropagation();
         setConfirmingKill(false);
         return;
       }
       if (actionsMenuOpen) {
+        event.preventDefault();
+        event.stopPropagation();
         setActionsMenuOpen(false);
         return;
       }
       const selection = window.getSelection?.();
       if (selection && !selection.isCollapsed) {
+        event.preventDefault();
+        event.stopPropagation();
         selection.removeAllRanges();
       }
+      // Leave unhandled Escape bubbling so inner React 18 controls (Select,
+      // ActionMenu, popovers) can close cleanly; outer terminal modals stay
+      // protected by `isInsideProtectedTerminalSurface` in the cancel handler.
     };
     rootEl.addEventListener("keydown", onKeyDown);
     return () => rootEl.removeEventListener("keydown", onKeyDown);

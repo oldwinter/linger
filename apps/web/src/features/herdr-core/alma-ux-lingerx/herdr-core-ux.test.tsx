@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -32,6 +33,7 @@ import { createMockClient, sampleTerminal } from "../terminal-test-fixtures";
 import { parseHerdrAppDoc } from "../tree";
 import type {
   HerdrCoreConversation,
+  HerdrCoreSendRequest,
   HerdrCoreTerminal,
   HerdrCoreWorktreeStatusResponse,
 } from "../types";
@@ -44,9 +46,11 @@ import {
   EMPTY_PAGE_GRACE_MS,
   OPTIMISTIC_BUBBLE_EXPIRY_MS,
   reconcileOptimisticBubbles,
+  useConversationEmptyGrace,
   useStableTerminal,
 } from "./conversation-stability";
 import { resetXtermEscapeMarkerForTest } from "./escape-guard";
+import { herdrCoreUxMessages } from "./herdr-core-ux.messages";
 import { InteractivePromptCard } from "./interactive-prompt-card";
 
 function renderWithQuery(
@@ -834,6 +838,431 @@ describe("Alma herdr-core UX trio & #2164 / #2168 / #2170 regressions", () => {
     expect(
       screen.getByRole("button", { name: "Open beta-agent" }),
     ).toBeVisible();
+
+    // P1-5: Simple mode fullscreen container aria-label uses friendly title
+    // and connecting fallback has zero Live PTY jargon.
+    const workbenchRegion = screen.getByRole("region", {
+      name: "Assistant Terminals",
+    });
+    expect(workbenchRegion).toBeInTheDocument();
+    expect(herdrCoreUxMessages.simpleConnectingTerminal.source).not.toMatch(
+      FORBIDDEN_SIMPLE_JARGON,
+    );
+  });
+
+  it("enforces InteractivePromptCard concurrency lock, null-cursor checkbox guard, non-blocked custom reply, Take Over label, and dismissed notice (P0-2, P1-3, P2-9)", async () => {
+    const promptScreen = [
+      "────────────────────────────────────",
+      "Bash command",
+      "│ pnpm test",
+      "Do you want to proceed?",
+      "❯ 1. Yes",
+      "  2. No",
+      "  3. Type something else",
+      "Esc to cancel",
+    ].join("\n");
+
+    // 1. P1-3: Read-only card labels action button "Take Over", never "Approve".
+    const onTakeOver = vi.fn();
+    const roClient = createMockClient();
+    const { unmount: unmountRo } = render(
+      <InteractivePromptCard
+        canWrite={false}
+        client={roClient}
+        onTakeOver={onTakeOver}
+        screenText={promptScreen}
+        terminal={sampleTerminal({
+          address: "t-ro",
+          status: { state: "blocked", msg: "Waiting" },
+        })}
+      />,
+    );
+    const takeOverBtn = screen.getByRole("button", { name: "Take Over" });
+    expect(takeOverBtn).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    fireEvent.click(takeOverBtn);
+    expect(onTakeOver).toHaveBeenCalledTimes(1);
+    unmountRo();
+
+    // 2. P0-2a: Same-frame double-click sends keys strictly ONCE via busyRef.
+    let resolveRead!: (value: { text: string; complete: boolean }) => void;
+    const readTerminal = vi.fn(
+      () =>
+        new Promise<{ text: string; complete: boolean }>((resolve) => {
+          resolveRead = resolve;
+        }),
+    );
+    const sendKeys = vi.fn(async () => ({ ok: true }));
+    const sendPrompt = vi.fn(async (_input: HerdrCoreSendRequest) => ({
+      started: true,
+    }));
+    const rwClient = createMockClient({ readTerminal, sendKeys, sendPrompt });
+
+    const { unmount: unmountRw } = render(
+      <InteractivePromptCard
+        canWrite
+        client={rwClient}
+        screenText={promptScreen}
+        terminal={sampleTerminal({
+          address: "t-rw",
+          status: { state: "blocked", msg: "Waiting" },
+        })}
+      />,
+    );
+    const yesBtn = screen.getByTestId("herdr-prompt-option-1");
+    fireEvent.click(yesBtn);
+    fireEvent.click(yesBtn);
+    expect(readTerminal).toHaveBeenCalledTimes(1);
+    resolveRead({ text: promptScreen, complete: true });
+    await waitFor(() => {
+      expect(sendKeys).toHaveBeenCalledTimes(1);
+    });
+    unmountRw();
+
+    // 3. P0-2b: Multi-select checkbox with cursor === null sends 0 keys.
+    const cursorlessCheckboxScreen = [
+      "Select checks to run:",
+      "  1. [ ] Lint",
+      "  2. [x] Unit tests",
+      "  Submit",
+      "Space to toggle · Enter to confirm",
+    ].join("\n");
+    const cbSendKeys = vi.fn(async () => ({ ok: true }));
+    const cbClient = createMockClient({
+      readTerminal: vi.fn(async () => ({
+        text: cursorlessCheckboxScreen,
+        complete: true,
+      })),
+      sendKeys: cbSendKeys,
+    });
+    const { unmount: unmountCb } = render(
+      <InteractivePromptCard
+        canWrite
+        client={cbClient}
+        screenText={cursorlessCheckboxScreen}
+        terminal={sampleTerminal({
+          address: "t-cb",
+          status: { state: "blocked", msg: "Select" },
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("herdr-prompt-option-1"));
+    await waitFor(() => {
+      expect(cbClient.readTerminal).toHaveBeenCalledTimes(1);
+    });
+    expect(cbSendKeys).not.toHaveBeenCalled();
+    unmountCb();
+
+    // 4. P0-2c: Custom reply on a live non-blocked terminal omits `if: "blocked"`.
+    const nonBlockedSendPrompt = vi.fn(
+      async (_input: HerdrCoreSendRequest) => ({
+        started: true,
+      }),
+    );
+    const nonBlockedClient = createMockClient({
+      readTerminal: vi.fn(async () => ({ text: promptScreen, complete: true })),
+      sendKeys: vi.fn(async () => ({ ok: true })),
+      sendPrompt: nonBlockedSendPrompt,
+    });
+    const { unmount: unmountNb } = render(
+      <InteractivePromptCard
+        canWrite
+        client={nonBlockedClient}
+        screenText={promptScreen}
+        terminal={sampleTerminal({
+          address: "t-nb",
+          status: { state: "idle", msg: "Ready" },
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("herdr-prompt-custom-reply-toggle"));
+    fireEvent.change(screen.getByTestId("herdr-prompt-custom-reply-input"), {
+      target: { value: "Use --bail flag" },
+    });
+    fireEvent.submit(screen.getByTestId("herdr-prompt-custom-reply-form"));
+    await waitFor(() => {
+      expect(nonBlockedSendPrompt).toHaveBeenCalledTimes(1);
+    });
+    const sentPayload = nonBlockedSendPrompt.mock.calls[0]?.[0];
+    expect(sentPayload?.text).toBe("Use --bail flag");
+    expect(sentPayload?.if).toBeUndefined();
+    expect(sentPayload?.blocked).toBeUndefined();
+    unmountNb();
+
+    // 5. P2-9: Prompt dismissed before send still renders visible dismissible notice.
+    const dismissedClient = createMockClient({
+      readTerminal: vi.fn(async () => ({
+        text: "All done.\n$ ",
+        complete: true,
+      })),
+      sendKeys: vi.fn(async () => ({ ok: true })),
+    });
+    render(
+      <InteractivePromptCard
+        canWrite
+        client={dismissedClient}
+        screenText={promptScreen}
+        terminal={sampleTerminal({
+          address: "t-dismissed",
+          status: { state: "blocked", msg: "Waiting" },
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("herdr-prompt-option-1"));
+    const dismissedNotice = await screen.findByTestId(
+      "herdr-prompt-dismissed-notice",
+    );
+    expect(dismissedNotice).toHaveTextContent(
+      "This prompt is no longer waiting on screen. Nothing was sent.",
+    );
+    expect(dismissedClient.sendKeys).not.toHaveBeenCalled();
+    fireEvent.click(within(dismissedNotice).getByRole("button"));
+    expect(screen.queryByTestId("herdr-prompt-dismissed-notice")).toBeNull();
+  });
+
+  it("handles two consecutive full 10s empty-page grace cycles, instant session reset, and timer cleanup in useConversationEmptyGrace (P1-4)", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-25T10:00:00.000Z"));
+
+      const populated: HerdrCoreConversation = {
+        agent: "claude",
+        entries: [{ id: "e1", kind: "assistant", text: "Persisted reply" }],
+      };
+      const emptyConv: HerdrCoreConversation = {
+        agent: "claude",
+        entries: [],
+      };
+
+      function GraceHarness({
+        sessionKey,
+        incoming,
+      }: {
+        readonly sessionKey: string;
+        readonly incoming: HerdrCoreConversation | null;
+      }) {
+        const result = useConversationEmptyGrace({
+          sessionKey,
+          incomingConversation: incoming,
+          isTransientError: false,
+        });
+        return (
+          <div data-retaining={String(result.isRetainingEmptyGrace)}>
+            {result.conversation?.entries.map((e) => e.text).join("|") ??
+              "EMPTY"}
+          </div>
+        );
+      }
+
+      const { rerender, unmount } = render(
+        <GraceHarness incoming={populated} sessionKey="s-1" />,
+      );
+      expect(screen.getByText("Persisted reply")).toBeInTheDocument();
+
+      // Cycle 1: empty poll retained for 9,999ms, cleared at 10,000ms.
+      rerender(<GraceHarness incoming={emptyConv} sessionKey="s-1" />);
+      expect(screen.getByText("Persisted reply")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(9_999);
+      });
+      expect(screen.getByText("Persisted reply")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(screen.getByText("EMPTY")).toBeInTheDocument();
+
+      // Messages return, then Cycle 2 triggers another empty poll later.
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      rerender(<GraceHarness incoming={populated} sessionKey="s-1" />);
+      expect(screen.getByText("Persisted reply")).toBeInTheDocument();
+
+      rerender(<GraceHarness incoming={emptyConv} sessionKey="s-1" />);
+      expect(screen.getByText("Persisted reply")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(9_999);
+      });
+      expect(screen.getByText("Persisted reply")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(screen.getByText("EMPTY")).toBeInTheDocument();
+
+      // Session switch clears retained conversation immediately.
+      rerender(<GraceHarness incoming={populated} sessionKey="s-1" />);
+      rerender(<GraceHarness incoming={emptyConv} sessionKey="s-1" />);
+      expect(screen.getByText("Persisted reply")).toBeInTheDocument();
+      rerender(<GraceHarness incoming={emptyConv} sessionKey="s-2" />);
+      expect(screen.getByText("EMPTY")).toBeInTheDocument();
+
+      // Unmount cleans up pending timers cleanly.
+      rerender(<GraceHarness incoming={populated} sessionKey="s-2" />);
+      rerender(<GraceHarness incoming={emptyConv} sessionKey="s-2" />);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("classifies running error terminals in Needs you behind blocked and suppresses duplicate Pinned strip in Status mode (P2-6, P3-1)", () => {
+    const blocked = sampleTerminal({
+      address: "t-blocked",
+      name: "blocked-agent",
+      status: { state: "blocked", msg: "Approve command?" },
+    });
+    const errored = sampleTerminal({
+      address: "t-error",
+      name: "errored-agent",
+      status: { state: "error", msg: "Crash detected" },
+    });
+    const working = sampleTerminal({
+      address: "t-working",
+      name: "working-agent",
+      status: { state: "working", msg: "Running" },
+    });
+
+    render(
+      <TerminalSidebarList
+        filters={{
+          machine: "all",
+          roomOnly: false,
+          workItemId: "",
+          status: "all",
+          search: "",
+          showFinished: true,
+        }}
+        groupBySpace={false}
+        herdrAppDoc={parseHerdrAppDoc(null)}
+        machines={[]}
+        onFiltersChange={vi.fn()}
+        onGroupBySpaceChange={vi.fn()}
+        onSelect={vi.fn()}
+        onSyncToSpace={vi.fn()}
+        selectedAddress={null}
+        terminals={[errored, working, blocked]}
+      />,
+    );
+
+    // Tree mode shows the pinned strip.
+    expect(screen.getByTestId("herdr-pinned-blocked")).toBeVisible();
+
+    // Status mode suppresses the duplicate pinned strip and places error behind blocked in Needs you.
+    fireEvent.click(screen.getByTestId("herdr-sidebar-group-status"));
+    expect(screen.queryByTestId("herdr-pinned-blocked")).toBeNull();
+
+    const needsYouSection = screen
+      .getByTestId("herdr-sidebar-status-groups")
+      .querySelector('section[data-group-bucket="needs_you"]');
+    expect(needsYouSection).not.toBeNull();
+    const text = needsYouSection?.textContent ?? "";
+    expect(text).toContain("blocked-agent");
+    expect(text).toContain("errored-agent");
+    expect(text.indexOf("blocked-agent")).toBeLessThan(
+      text.indexOf("errored-agent"),
+    );
+  });
+
+  it("disambiguates merged diff line keys when the same file is edited multiple times in one turn (P2-7)", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const conversation: HerdrCoreConversation = {
+        agent: "claude",
+        entries: [
+          { id: "u1", kind: "user", text: "Edit twice" },
+          {
+            id: "d1",
+            kind: "diff",
+            name: "src/dup.ts",
+            text: "@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;",
+          },
+          {
+            id: "d2",
+            kind: "diff",
+            name: "src/dup.ts",
+            text: "@@ -10,1 +10,1 @@\n-const b = 1;\n+const b = 2;",
+          },
+          { id: "a1", kind: "assistant", text: "Updated src/dup.ts twice." },
+        ],
+      };
+
+      render(<TerminalConversation conversation={conversation} />);
+      fireEvent.click(screen.getByTestId("herdr-turn-diff-toggle"));
+      const drawer = screen.getByTestId("herdr-turn-diff-drawer");
+      fireEvent.click(
+        within(drawer).getByRole("button", { name: /src\/dup\.ts/i }),
+      );
+      expect(within(drawer).getByText("+const a = 2;")).toBeVisible();
+      expect(within(drawer).getByText("+const b = 2;")).toBeVisible();
+      const duplicateKeyWarnings = errorSpy.mock.calls.filter((args) =>
+        args.some(
+          (arg) =>
+            typeof arg === "string" &&
+            arg.includes("Encountered two children with the same key"),
+        ),
+      );
+      expect(duplicateKeyWarnings).toHaveLength(0);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("allows Escape to reach inner React controls inside WorktreeDiffStepInView and TerminalLightView without prematurely stopping propagation (P2-8) and compares argv in areTerminalPaneFieldsEqual (P3-4)", async () => {
+    // P3-4: argv & foreground.argv equality check
+    const base = sampleTerminal({
+      address: "t-argv",
+      argv: ["claude", "--model", "opus"],
+      foreground: { pid: 10, name: "node", argv: ["node", "test.js"] },
+    });
+    const sameArgv = sampleTerminal({
+      address: "t-argv",
+      argv: ["claude", "--model", "opus"],
+      foreground: { pid: 10, name: "node", argv: ["node", "test.js"] },
+    });
+    const diffArgv = sampleTerminal({
+      address: "t-argv",
+      argv: ["claude", "--model", "sonnet"],
+      foreground: { pid: 10, name: "node", argv: ["node", "test.js"] },
+    });
+    const diffFgArgv = sampleTerminal({
+      address: "t-argv",
+      argv: ["claude", "--model", "opus"],
+      foreground: { pid: 10, name: "node", argv: ["node", "other.js"] },
+    });
+    expect(areTerminalPaneFieldsEqual(base, sameArgv)).toBe(true);
+    expect(areTerminalPaneFieldsEqual(base, diffArgv)).toBe(false);
+    expect(areTerminalPaneFieldsEqual(base, diffFgArgv)).toBe(false);
+
+    // P2-8: Inner Select inside TerminalLightView receives Escape when no
+    // light-view overlay is active.
+    const lightClient = createMockClient({
+      readTerminal: vi.fn(async () => ({
+        text: "plain transcript output\n",
+        complete: true,
+      })),
+    });
+    const rootEscapeSpy = vi.fn();
+    document.addEventListener("keydown", rootEscapeSpy);
+    try {
+      renderWithQuery(
+        <TerminalLightView
+          canWrite={false}
+          client={lightClient}
+          onRefreshList={vi.fn()}
+          onToggleWrite={vi.fn()}
+          terminal={sampleTerminal({ address: "t-esc-inner" })}
+        />,
+      );
+      const lightView = await screen.findByTestId("herdr-light-view");
+      const selectTrigger = within(lightView).getByRole("combobox");
+      selectTrigger.focus();
+      fireEvent.keyDown(selectTrigger, { key: "Escape" });
+      expect(rootEscapeSpy).toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", rootEscapeSpy);
+    }
   });
 });
 
