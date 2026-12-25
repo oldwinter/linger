@@ -98,6 +98,7 @@ import type {
   WorldRadioStation,
 } from "./types";
 import { radioControls } from "./world-radio-controls.messages";
+import { countryFilterMessages } from "./world-radio-filter.messages";
 import { radioTelemetry } from "./world-radio-telemetry";
 import { worldRadioMessages as m } from "./world-radio.messages";
 import { WorldRadioFftBars } from "./world-radio-fft-bars";
@@ -731,6 +732,13 @@ export function WorldRadioPage({
     radio.aiTuneBusy ||
     radio.errorCode === "no_matching_stations",
   );
+
+  function removeCountryFilterLabel(code: string): string {
+    const country = formatCountryName(code, language);
+    return country === code
+      ? t(countryFilterMessages.removeByCode, { code })
+      : t(countryFilterMessages.remove, { country, code });
+  }
 
   function themeName(id: WorldRadioResolvedGlobeTheme): string {
     switch (id) {
@@ -1391,6 +1399,7 @@ export function WorldRadioPage({
                     </button>
                     {radio.countryLock ? (
                       <button
+                        aria-label={removeCountryFilterLabel(radio.countryLock)}
                         className="wr-chip"
                         data-active="true"
                         onClick={() => setWorldRadioCountryLock(null)}

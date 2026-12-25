@@ -1209,6 +1209,51 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     );
   });
 
+  it.each([
+    ["en", true, "AU", "Remove Australia (AU) filter"],
+    ["en", false, "JP", "Remove Japan (JP) filter"],
+    ["zh-CN", true, "JP", "\u79fb\u9664\u65e5\u672c\uff08JP\uff09\u7b5b\u9009"],
+    [
+      "zh-CN",
+      false,
+      "AU",
+      "\u79fb\u9664\u6fb3\u5927\u5229\u4e9a\uff08AU\uff09\u7b5b\u9009",
+    ],
+    ["en", false, "AA", "Remove AA filter"],
+  ] as const)(
+    "names and removes the %s country filter (embedded=%s, %s) without tuning",
+    async (language, embedded, code, name) => {
+      await setLanguage(language);
+      setWorldRadioFetchForTest(
+        async () => new Response(null, { status: 404 }),
+      );
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
+            <MemoryRouter>
+              <WorldRadioPage embedded={embedded} tenantId="demo" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() =>
+        expect(getWorldRadioState().catalogLoaded).toBe(true),
+      );
+      const { currentStation, playbackStatus } = getWorldRadioState();
+      expect(screen.queryByRole("button", { name })).toBeNull();
+      act(() => setWorldRadioCountryLock(code));
+      const button = screen.getByRole("button", { name });
+      expect(button).toHaveTextContent(code);
+      fireEvent.click(button);
+      expect(button).not.toBeInTheDocument();
+      expect(getWorldRadioState()).toMatchObject({
+        countryLock: null,
+        currentStation,
+        playbackStatus,
+      });
+    },
+  );
+
   it("exposes accessible favorites filter label, empty-favorites notice, and cleans truncated catalog place names (#1477)", async () => {
     expect(
       normalizeWorldRadioPlaceName(
