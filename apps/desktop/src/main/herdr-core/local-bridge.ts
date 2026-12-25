@@ -17,7 +17,7 @@ import { enrichMachinesWithTerminalCounts } from "./machine-counts.js";
 import {
   detectHerdrCore,
   mergeHerdrCoreLoginShellEnv,
-  probeHerdrCoreFast,
+  probeHerdrCoreFastAsync,
   startHerdrCoreServer,
   trackHerdrCoreLoginShellEnv,
   type HerdrCoreDetectorDeps,
@@ -826,7 +826,7 @@ export class HerdrCoreLocalBridge {
 
   async listActiveLocalCwds(): Promise<readonly string[]> {
     try {
-      const { target, detection } = this.#resolveFastDialTarget();
+      const { target, detection } = await this.#resolveFastDialTarget();
       if (!this.#options.dialTargetOverride && !detection.running) {
         return [];
       }
@@ -852,7 +852,7 @@ export class HerdrCoreLocalBridge {
 
   async getActivitySummary(): Promise<HerdrCoreActivitySummary> {
     try {
-      const { target, detection } = this.#resolveFastDialTarget();
+      const { target, detection } = await this.#resolveFastDialTarget();
       if (!this.#options.dialTargetOverride && !detection.running) {
         return { available: false, workingCount: 0, blockedCount: 0 };
       }
@@ -1204,10 +1204,10 @@ export class HerdrCoreLocalBridge {
     );
   }
 
-  #resolveFastDialTarget(): {
+  async #resolveFastDialTarget(): Promise<{
     readonly target: HerdrCoreDialTarget;
     readonly detection: HerdrCoreDetection;
-  } {
+  }> {
     if (this.#options.dialTargetOverride) {
       const target = this.#options.dialTargetOverride();
       const detection: HerdrCoreDetection = this.#lastDetection ?? {
@@ -1223,7 +1223,7 @@ export class HerdrCoreLocalBridge {
       };
       return { target, detection };
     }
-    const detection = probeHerdrCoreFast(
+    const detection = await probeHerdrCoreFastAsync(
       this.#effectiveDetectorDeps(),
       this.#lastDetection,
     );
@@ -1995,9 +1995,18 @@ export class HerdrCoreLocalBridge {
             all: false,
           }).catch(() => null),
         ]);
-        const liveTerminals = listOutcome
-          ? (listOutcome.terminals ?? [])
-          : null;
+        let liveTerminals: HerdrCoreTerminal[] | null = null;
+        if (listOutcome) {
+          const liveSet = new Set<string>();
+          liveTerminals = (listOutcome.terminals ?? []).map((term) => {
+            if (term.state === "live") {
+              liveSet.add(term.address);
+              return this.#paneHealth.applyCached(term);
+            }
+            return term;
+          });
+          this.#paneHealth.prune(liveSet);
+        }
         writeJson(
           res,
           200,

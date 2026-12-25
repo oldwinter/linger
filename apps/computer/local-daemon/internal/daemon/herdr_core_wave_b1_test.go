@@ -10,10 +10,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -126,7 +128,7 @@ func TestHerdrCoreSessionRepairOwnerOnlyAndGuards(t *testing.T) {
 					HostManagerName: hostMgr,
 					HostIsGUI:       hostIsGUI,
 					CoreConfirmed:   true,
-					RetiredHolders:  []herdrcore.RetiredHolderTarget{{PID: 5555, Instance: "old", Terminals: 1}},
+					RetiredHolders:  []herdrcore.RetiredHolderTarget{{PID: 5555, Instance: "old", Terminals: 1, StartTimeSec: 1700000555, HasStartTime: true}},
 				}, nil
 			default:
 				return herdrcore.SessionProbeResult{
@@ -134,7 +136,7 @@ func TestHerdrCoreSessionRepairOwnerOnlyAndGuards(t *testing.T) {
 					HostManagerName: hostMgr,
 					HostIsGUI:       hostIsGUI,
 					CoreConfirmed:   true,
-					RetiredHolders:  []herdrcore.RetiredHolderTarget{{PID: 5555, Instance: "old", Terminals: 1}},
+					RetiredHolders:  []herdrcore.RetiredHolderTarget{{PID: 5555, Instance: "old", Terminals: 1, StartTimeSec: 1700000555, HasStartTime: true}},
 				}, nil
 			}
 		},
@@ -203,6 +205,26 @@ func TestHerdrCoreRunTranslatesPTYExhausted(t *testing.T) {
 	if !strings.Contains(detail, "430/511") {
 		t.Fatalf("expected usage counts in detail, got %q", detail)
 	}
+
+	// P2-7: Typed disk ENOSPC on terminal.run must NOT be misclassified as pty_exhausted.
+	diskFullStub := &diskENOSPCStubClient{}
+	dDisk := &Daemon{herdrCore: diskFullStub}
+	dDisk.herdrCoreV1.Store(true)
+	diskRes, err := dDisk.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "run", json.RawMessage(`{"argv":["zsh"]}`))
+	if err != nil {
+		t.Fatalf("callHerdrCore disk ENOSPC error: %v", err)
+	}
+	if diskRes["status"] == "pty_exhausted" {
+		t.Fatalf("disk PathError ENOSPC must not map to pty_exhausted: %+v", diskRes)
+	}
+}
+
+type diskENOSPCStubClient struct {
+	HerdrCoreClient
+}
+
+func (*diskENOSPCStubClient) TerminalRun(context.Context, herdrcore.TerminalRunParams) (herdrcore.RunResult, error) {
+	return herdrcore.RunResult{}, &os.PathError{Op: "write", Path: "test.log", Err: syscall.ENOSPC}
 }
 
 type ptyExhaustedStubClient struct {
@@ -447,6 +469,12 @@ type slowHealthStubClient struct {
 	readCalls atomic.Int32
 }
 
+func (s *slowHealthStubClient) MachineList(context.Context) (herdrcore.MachineListResult, error) {
+	return herdrcore.MachineListResult{
+		Machines: []herdrcore.MachineView{{Name: "local", State: "connected"}},
+	}, nil
+}
+
 func (s *slowHealthStubClient) ServerStatus(context.Context) (herdrcore.StatusResult, error) {
 	return herdrcore.StatusResult{Version: "0.1.21", Live: uint(len(s.terminals))}, nil
 }
@@ -568,5 +596,79 @@ func TestHerdrCoreSnapshotBudgetAndCachePruningAndStatusParity(t *testing.T) {
 	}
 	if parityStub.readCalls.Load() != readsBeforeStatus {
 		t.Fatalf("status must not issue extra screen reads: before=%d after=%d", readsBeforeStatus, parityStub.readCalls.Load())
+	}
+
+	// P2-6: Standalone /machines must also agree (blocked_count == 0) with ZERO extra screen reads.
+	machinesRes, err := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "machines", nil)
+	if err != nil {
+		t.Fatalf("machines error: %v", err)
+	}
+	machinesList, ok := machinesRes["machines"].([]map[string]any)
+	if !ok || len(machinesList) != 1 || machinesList[0]["blocked_count"] != 0 {
+		t.Fatalf("machines blocked_count must agree with cleared list row (0): %+v", machinesRes["machines"])
+	}
+	if parityStub.readCalls.Load() != readsBeforeStatus {
+		t.Fatalf("machines must not issue extra screen reads: before=%d after=%d", readsBeforeStatus, parityStub.readCalls.Load())
+	}
+}
+
+func TestHerdrCoreWatcherRediscoversDeadCachedSocketWithoutStatusCall(t *testing.T) {
+	// P2-5: Watcher starting on a cached dead socket A must evict A by identity
+	// on subscribe failure and rediscover socket B via shared discovery without
+	// waiting for an external /status call.
+	deadClient := &herdrcore.Client{
+		Dial: func(context.Context) (io.ReadWriteCloser, error) {
+			return nil, os.ErrNotExist
+		},
+	}
+	srvB := newFakeHerdrCoreServer(t)
+	clientB := srvB.client()
+
+	var discoverCalls atomic.Int32
+	d := &Daemon{
+		herdrCore: deadClient,
+		herdrCoreDiscover: func() (HerdrCoreClient, bool) {
+			discoverCalls.Add(1)
+			return clientB, true
+		},
+	}
+
+	watchCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	subscribedOnB := make(chan struct{}, 1)
+	go func() {
+		_ = herdrcore.WatchWithOptions(
+			watchCtx,
+			deadClient,
+			herdrcore.WatchOptions{
+				RetryInitial:     10 * time.Millisecond,
+				RetryMax:         25 * time.Millisecond,
+				DisableSettle:    true,
+				ResolveClient:    d.ResolveHerdrCoreWatchClient,
+				OnSubscribeError: d.InvalidateHerdrCoreWatchClient,
+				OnSnapshot: func(_ []herdrcore.Terminal) {
+					select {
+					case subscribedOnB <- struct{}{}:
+					default:
+					}
+				},
+			},
+			func(context.Context, herdrcore.Event) error { return nil },
+		)
+	}()
+
+	select {
+	case <-subscribedOnB:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("watcher did not rediscover replacement socket B (discoverCalls=%d)", discoverCalls.Load())
+	}
+	if d.currentHerdrCoreClient() != clientB {
+		t.Fatalf("expected daemon client updated to clientB")
+	}
+	// Evicting old deadClient again must NOT clear the newer clientB.
+	d.InvalidateHerdrCoreWatchClient(deadClient, os.ErrNotExist)
+	if d.currentHerdrCoreClient() != clientB {
+		t.Fatalf("stale invalidation must not clobber concurrently installed clientB")
 	}
 }

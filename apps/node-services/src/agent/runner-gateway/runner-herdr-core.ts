@@ -216,42 +216,61 @@ export class RunnerHerdrCore {
       if (
         error instanceof TeamHubRuntimeStateError &&
         error.status === 400 &&
-        (event.status?.kind !== undefined ||
-          event.suppress_phone_push !== undefined)
+        (event.suppress_phone_push !== undefined ||
+          event.status?.kind !== undefined)
       ) {
-        // Older TeamHub releases reject unknown status.kind or suppress_phone_push
-        // with HTTP 400; drop only those optional fields and retry once so state still lands.
+        // Staged mixed-version HTTP 400 fallback:
+        // 1. Strip only the newest field (suppress_phone_push) first so an
+        //    intermediate TeamHub release keeps supported status.kind values.
+        // 2. Only if that retry also returns HTTP 400, strip status.kind too.
+        const report = this.#context.computerRegistry?.reportHerdrCoreEvent;
         const {
           suppress_phone_push: _droppedSuppress,
           status: rawStatus,
           ...restEvent
         } = event;
-        let legacyStatus = rawStatus;
-        if (rawStatus?.kind !== undefined) {
-          const { kind: _droppedKind, ...strippedStatus } = rawStatus;
-          legacyStatus = strippedStatus;
-        }
-        try {
-          await this.#context.computerRegistry?.reportHerdrCoreEvent?.(
-            connection.runnerId,
-            {
+        let lastRetryError: unknown = error;
+        let shouldStripKind = event.status?.kind !== undefined;
+
+        if (event.suppress_phone_push !== undefined) {
+          try {
+            await report?.(connection.runnerId, {
               ...restEvent,
-              ...(legacyStatus === undefined ? {} : { status: legacyStatus }),
-            },
-          );
-          return;
-        } catch (retryError) {
-          logAgentEvent("warn", "runner.herdr_core_event.report_failed", {
-            runnerId: connection.runnerId,
-            kind: event.kind,
-            address: event.address,
-            status:
-              retryError instanceof TeamHubRuntimeStateError
-                ? retryError.status
-                : null,
-          });
-          return;
+              ...(rawStatus === undefined ? {} : { status: rawStatus }),
+            });
+            return;
+          } catch (stageOneError) {
+            lastRetryError = stageOneError;
+            shouldStripKind =
+              shouldStripKind &&
+              stageOneError instanceof TeamHubRuntimeStateError &&
+              stageOneError.status === 400;
+          }
         }
+
+        if (shouldStripKind && rawStatus?.kind !== undefined) {
+          const { kind: _droppedKind, ...strippedStatus } = rawStatus;
+          try {
+            await report?.(connection.runnerId, {
+              ...restEvent,
+              status: strippedStatus,
+            });
+            return;
+          } catch (stageTwoError) {
+            lastRetryError = stageTwoError;
+          }
+        }
+
+        logAgentEvent("warn", "runner.herdr_core_event.report_failed", {
+          runnerId: connection.runnerId,
+          kind: event.kind,
+          address: event.address,
+          status:
+            lastRetryError instanceof TeamHubRuntimeStateError
+              ? lastRetryError.status
+              : null,
+        });
+        return;
       }
       logAgentEvent("warn", "runner.herdr_core_event.report_failed", {
         runnerId: connection.runnerId,

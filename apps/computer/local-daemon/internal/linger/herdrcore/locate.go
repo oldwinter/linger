@@ -47,6 +47,7 @@ type Installation struct {
 	Session     string
 	Transport   TransportKind
 	stateSocket string
+	environment []string
 }
 
 // Locate finds hc or herdr-core on the user's terminal PATH and resolves its
@@ -63,12 +64,14 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 		return Installation{}, false
 	}
 	session := sessionNameForOS(goos, environment)
+	envSlice := herdrCoreEnvSlice(goos, environment)
 	if goos == "windows" {
 		return Installation{
 			Executable:  executable,
 			Session:     session,
 			Transport:   TransportConnectStdio,
 			stateSocket: resolveStateSocketForOS(goos, environment, session),
+			environment: envSlice,
 		}, true
 	}
 	socket := socketPathForOS(goos, environment)
@@ -82,6 +85,7 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 		Session:     session,
 		Transport:   transport,
 		stateSocket: resolveStateSocketForOS(goos, environment, session),
+		environment: envSlice,
 	}, true
 }
 
@@ -367,12 +371,42 @@ func hasExistingHerdrCoreStateWith(goos, socketPath, session string, exists func
 
 // Client returns a Client configured to talk to this Installation.
 func (i Installation) Client() *Client {
+	var envCopy []string
+	if len(i.environment) > 0 {
+		envCopy = append([]string(nil), i.environment...)
+	}
 	return &Client{
 		Socket:          i.Socket,
 		Executable:      i.Executable,
 		Session:         i.Session,
+		Environment:     envCopy,
 		UseConnectStdio: i.Transport == TransportConnectStdio,
 	}
+}
+
+func herdrCoreEnvSlice(goos string, environment map[string]string) []string {
+	if len(environment) == 0 {
+		return nil
+	}
+	keys := []string{
+		"PATH",
+		"HC_SOCKET",
+		"HC_SESSION",
+		"HC_CONFIG",
+		"HC_INSTALL_DIR",
+		"XDG_STATE_HOME",
+		"XDG_CONFIG_HOME",
+		"XDG_RUNTIME_DIR",
+		"LOCALAPPDATA",
+		"APPDATA",
+	}
+	var out []string
+	for _, key := range keys {
+		if val := strings.TrimSpace(lookupEnv(goos, environment, key)); val != "" {
+			out = append(out, key+"="+val)
+		}
+	}
+	return out
 }
 
 func findExecutable(goos, pathEnv string) string {

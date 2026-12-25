@@ -1,5 +1,11 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -10,10 +16,11 @@ import {
   detectHerdrCore,
   parseHerdrCoreConfigToml,
   probeHerdrCoreFast,
+  probeHerdrCoreFastAsync,
   resolveHerdrCoreSession,
   resolveHerdrCoreSocketPath,
 } from "./detector.js";
-import { mapRpcError } from "./events-sse.js";
+import { handleHerdrCoreEventsSse, mapRpcError } from "./events-sse.js";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
 import {
   applyPaneHealthToTerminal,
@@ -21,6 +28,7 @@ import {
   evaluateTerminalsBounded,
   FEATURE_HERDR_CORE_PANE_HEALTH_V1,
   PaneHealthEvaluator,
+  redactHealthMessage,
 } from "./pane-health.js";
 import {
   encodeFrame,
@@ -147,8 +155,18 @@ describe("Wave B1 Deliverable 2: macOS Aqua login_session & POST /session/repair
             hostIsGui,
             coreConfirmed: true,
             retiredHolders: [
-              { pid: 3001, instance: "inst-1", terminals: 1 },
-              { pid: 3002, instance: "inst-2", terminals: 1 },
+              {
+                pid: 3001,
+                instance: "inst-1",
+                terminals: 1,
+                startTime: "Fri Dec 25 00:00:00 2026",
+              },
+              {
+                pid: 3002,
+                instance: "inst-2",
+                terminals: 1,
+                startTime: "Fri Dec 25 00:00:00 2026",
+              },
             ],
           };
         }
@@ -162,8 +180,18 @@ describe("Wave B1 Deliverable 2: macOS Aqua login_session & POST /session/repair
           hostIsGui,
           coreConfirmed: true,
           retiredHolders: [
-            { pid: 3001, instance: "inst-1", terminals: 1 },
-            { pid: 3002, instance: "inst-2", terminals: 1 },
+            {
+              pid: 3001,
+              instance: "inst-1",
+              terminals: 1,
+              startTime: "Fri Dec 25 00:00:00 2026",
+            },
+            {
+              pid: 3002,
+              instance: "inst-2",
+              terminals: 1,
+              startTime: "Fri Dec 25 00:00:00 2026",
+            },
           ],
         };
       },
@@ -299,7 +327,14 @@ describe("Wave B1 Deliverable 2: macOS Aqua login_session & POST /session/repair
               hostManagerName: "Aqua",
               hostIsGui: true,
               coreConfirmed: true,
-              retiredHolders: [{ pid: 4001, instance: "old", terminals: 1 }],
+              retiredHolders: [
+                {
+                  pid: 4001,
+                  instance: "old",
+                  terminals: 1,
+                  startTime: "Fri Dec 25 00:00:00 2026",
+                },
+              ],
             }
           : {
               status: {
@@ -310,7 +345,14 @@ describe("Wave B1 Deliverable 2: macOS Aqua login_session & POST /session/repair
               hostManagerName: "Aqua",
               hostIsGui: true,
               coreConfirmed: true,
-              retiredHolders: [{ pid: 4001, instance: "old", terminals: 1 }],
+              retiredHolders: [
+                {
+                  pid: 4001,
+                  instance: "old",
+                  terminals: 1,
+                  startTime: "Fri Dec 25 00:00:00 2026",
+                },
+              ],
             },
       restart: async () => {
         restarts += 1;
@@ -558,7 +600,9 @@ describe("Wave B1 Deliverable 4A & 5 & 4B: Bridge resume, PTY quota, and >512 Ki
       isPtyExhaustedError(Object.assign(new Error("fail"), { code: "ENXIO" })),
     ).toBe(true);
     expect(
-      isPtyExhaustedError(Object.assign(new Error("fail"), { code: "ENOSPC" })),
+      isPtyExhaustedError(
+        Object.assign(new Error("openpty failed: ENOSPC"), { code: "ENOSPC" }),
+      ),
     ).toBe(true);
     expect(PTY_EXHAUSTED_CODE).toBe("pty_exhausted");
   });
@@ -1082,7 +1126,8 @@ describe("Wave B1 Round 1 Blind Review Regression Locks", () => {
     expect(fast.running).toBe(true);
     await bridge.stop();
 
-    // P2-8: Oversized (>64 KiB) and malformed TOML both return {} cleanly.
+    // P2-8: Oversized (>64 KiB) and malformed TOML both return {} cleanly,
+    // including invalid arrays (`x = [,]`) and duplicate `[client]` headers.
     const oversized = `session = "huge"\n# ${"a".repeat(64 * 1024 + 10)}`;
     expect(parseHerdrCoreConfigToml(oversized)).toEqual({});
     expect(parseHerdrCoreConfigToml('session = "ok"\n[broken\n')).toEqual({});
@@ -1090,5 +1135,697 @@ describe("Wave B1 Round 1 Blind Review Regression Locks", () => {
     expect(parseHerdrCoreConfigToml('session = "a"\nsession = "b"\n')).toEqual(
       {},
     );
+    expect(parseHerdrCoreConfigToml('session = "a"\nx = [,]\n')).toEqual({});
+    expect(parseHerdrCoreConfigToml('session = "a"\nx = [1,,2]\n')).toEqual({});
+    expect(
+      parseHerdrCoreConfigToml(
+        '[client]\nsession = "a"\n[client]\nsocket = "/tmp/a.sock"\n',
+      ),
+    ).toEqual({});
+
+    // P2-8: Async fast discovery reads config.toml without sync main-thread I/O.
+    const cfgHome = mkdtempSync(path.join(os.tmpdir(), "hc-fast-async-"));
+    tempDirs.push(cfgHome);
+    const cfgDir = path.join(cfgHome, ".config", "herdr-core");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(
+      path.join(cfgDir, "config.toml"),
+      '[client]\nsession = "async-fast"\n',
+    );
+    const fastAsync = await probeHerdrCoreFastAsync({
+      platform: "darwin",
+      env: { HOME: cfgHome },
+      homeDir: cfgHome,
+      isSocket: () => false,
+    });
+    expect(fastAsync.session).toBe("async-fast");
+
+    // P2-7: Typed disk ENOSPC on POST /terminals must NOT map to pty_exhausted.
+    const diskEnospc = Object.assign(
+      new Error("ENOSPC: no space left on device, write 'test.log'"),
+      { code: "ENOSPC", path: "test.log" },
+    );
+    expect(isPtyExhaustedError(diskEnospc)).toBe(false);
+    expect(mapRpcError(diskEnospc, { allowPtyExhausted: true }).code).not.toBe(
+      PTY_EXHAUSTED_CODE,
+    );
+    const ptmxEnospc = Object.assign(
+      new Error("ENOSPC: no space left on device, open '/dev/ptmx'"),
+      { code: "ENOSPC", path: "/dev/ptmx" },
+    );
+    expect(isPtyExhaustedError(ptmxEnospc)).toBe(true);
+  });
+
+  it("R2 P1-1, P1-2, P1-3: rejects uncertain/post-restart-only holders, incomplete status, and restarts 0-holder core into Aqua", async () => {
+    // P1-1: Missing startTime continuity fingerprint is NEVER signaled.
+    const signaled: number[] = [];
+    const missingFingerprintCount = await handoffRetiredHoldersVerified(
+      [{ pid: 1001, terminals: 1 }],
+      {
+        selfPid: 9999,
+        selfUid: 501,
+        inspectProcess: async () => ({
+          uid: 501,
+          startTime: "Fri Dec 25 00:00:00 2026",
+          comm: "herdr-core",
+        }),
+        signalHup: (pid) => signaled.push(pid),
+      },
+    );
+    expect(missingFingerprintCount).toBe(0);
+    expect(signaled).toEqual([]);
+
+    // P1-1: Post-restart-only PID or holder missing pre-restart fingerprint gets 0 handoffs.
+    let restarted1 = false;
+    let handoffCalls1 = 0;
+    const p11Repairer = new HerdrCoreSessionRepairer({
+      platform: "darwin",
+      verifyAttempts: 2,
+      detect: async () =>
+        restarted1
+          ? {
+              status: {
+                gui: true,
+                manager_name: "Aqua",
+                retired_ssh_holders: 2,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              retiredHolders: [
+                {
+                  pid: 6101,
+                  instance: "inst-a",
+                  terminals: 1,
+                  startTime: "Fri Dec 25 00:00:00 2026",
+                }, // lacked pre-restart fingerprint
+                {
+                  pid: 6102,
+                  instance: "inst-b",
+                  terminals: 1,
+                  startTime: "Fri Dec 25 00:00:01 2026",
+                }, // appeared only AFTER restart
+              ],
+            }
+          : {
+              status: {
+                gui: false,
+                manager_name: "Background",
+                retired_ssh_holders: 1,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              retiredHolders: [{ pid: 6101, instance: "inst-a", terminals: 1 }],
+            },
+      restart: async () => {
+        restarted1 = true;
+      },
+      handoff: async (targets) => {
+        handoffCalls1 += 1;
+        return targets.length;
+      },
+    });
+    const p11Res = await p11Repairer.repair({});
+    expect(handoffCalls1).toBe(0);
+    expect(p11Res.repaired).toBe(false);
+    expect(p11Res.reason).toBe("holders_remaining");
+
+    // P1-2: Incomplete post-restart status omitting holders (`{"live": 1}`) never produces repaired: true.
+    let restarted2 = false;
+    const p12Repairer = new HerdrCoreSessionRepairer({
+      platform: "darwin",
+      verifyAttempts: 2,
+      detect: async () =>
+        restarted2
+          ? {
+              status: {
+                gui: true,
+                manager_name: "Aqua",
+                retired_ssh_holders: 0,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              holdersUnconfirmed: true,
+              liveTerminals: 1,
+              retiredHolders: [],
+            }
+          : {
+              status: {
+                gui: false,
+                manager_name: "Background",
+                retired_ssh_holders: 1,
+              },
+              hostManagerName: "Aqua",
+              hostIsGui: true,
+              coreConfirmed: true,
+              liveTerminals: 1,
+              retiredHolders: [
+                {
+                  pid: 7101,
+                  instance: "bg-1",
+                  terminals: 1,
+                  startTime: "Fri Dec 25 00:00:00 2026",
+                },
+              ],
+            },
+      restart: async () => {
+        restarted2 = true;
+      },
+    });
+    const p12Res = await p12Repairer.repair({});
+    expect(p12Res.repaired).toBe(false);
+    expect(p12Res.reason).toBe("verification_failed");
+    expect(p12Res.login_session).toBeUndefined();
+
+    // P1-3: Zero-holder core stopped by server.restart is explicitly started in Aqua
+    // via startServer (`hc server start`) and confirmed over delayed polls.
+    let phase3 = 0; // 0=Background(0 holders), 1=stopped(ENOENT), 2=Aqua(0 holders)
+    let startCalls = 0;
+    let pollCount = 0;
+    const makeZeroHolderTransport = () => {
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      let buf = "";
+      c2s.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const req = JSON.parse(line) as { id: number; method: string };
+            if (req.method === "hello") {
+              s2c.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: { login_session: { gui: phase3 === 2 } },
+                })}\n`,
+              );
+            } else if (req.method === "server.status") {
+              s2c.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: { live: 0, holders: [] },
+                })}\n`,
+              );
+            } else if (req.method === "server.restart") {
+              phase3 = 1; // Real hc 0.1.21 stops 0-holder core and unlinks socket!
+              s2c.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: { stopped: true },
+                })}\n`,
+              );
+            }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+      return {
+        readable: s2c,
+        writable: c2s,
+        close: () => {
+          c2s.end();
+          s2c.end();
+        },
+      };
+    };
+
+    const p13Repairer = new HerdrCoreSessionRepairer({
+      platform: "darwin",
+      verifyAttempts: 12,
+      verifyIntervalMs: 5,
+      queryManagerName: async () => "Aqua",
+      socketExists: () => phase3 !== 1,
+      startServer: async () => {
+        startCalls += 1;
+        // Simulate delayed core startup (~3 polls of ENOENT before Aqua socket binds).
+        setTimeout(() => {
+          phase3 = 2;
+        }, 15);
+      },
+    });
+    const p13Res = await p13Repairer.repair({
+      binaryPath: "/usr/local/bin/hc",
+      socketPath: "/tmp/fake-zero-holder.sock",
+      connectTransport: async () => {
+        pollCount += 1;
+        if (phase3 === 1) {
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        }
+        return makeZeroHolderTransport();
+      },
+    });
+    expect(startCalls).toBe(1);
+    expect(pollCount).toBeGreaterThan(2);
+    expect(p13Res.repaired).toBe(true);
+    expect(p13Res.login_session).toEqual({
+      gui: true,
+      manager_name: "Aqua",
+      retired_ssh_holders: 0,
+    });
+  });
+
+  it("R2 P1-4: Desktop SSE orders snapshot before live events even when CLOSE arrives during slow snapshot, and never credits partial lines", async () => {
+    const clientToServer = new PassThrough();
+    const serverToClient = new PassThrough();
+    const decoder = new FrameDecoder();
+    const receivedCredits: number[] = [];
+    let framed = false;
+    let handshakeBuf = Buffer.alloc(0);
+
+    const ev11 = `${JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: {
+        seq: 11,
+        terminal: "t2",
+        type: "created",
+        data: {
+          address: "t2",
+          state: "live",
+          cwd: "/tmp",
+          argv: ["zsh"],
+          labels: {},
+          cols: 80,
+          rows: 24,
+          created_ms: 2,
+        },
+      },
+    })}\n`;
+    const ev12 = `${JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: {
+        seq: 12,
+        terminal: "t2",
+        type: "turn",
+        data: { turn: 1, state: "working" },
+      },
+    })}\n`;
+    const ev13 = `${JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: {
+        seq: 13,
+        terminal: "t2",
+        type: "status",
+        data: { status: { state: "idle" } },
+      },
+    })}\n`;
+
+    clientToServer.on("data", (chunk: Buffer) => {
+      if (!framed) {
+        handshakeBuf = Buffer.concat([handshakeBuf, chunk]);
+        const nl = handshakeBuf.indexOf(0x0a);
+        if (nl === -1) return;
+        const req = JSON.parse(
+          handshakeBuf.subarray(0, nl).toString("utf8"),
+        ) as { id: number };
+        framed = true;
+        serverToClient.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { framed: true, generation: 1 },
+          })}\n`,
+        );
+        const rest = handshakeBuf.subarray(nl + 1);
+        for (const f of decoder.push(rest)) handleFrame(f);
+        return;
+      }
+      for (const f of decoder.push(chunk)) handleFrame(f);
+    });
+
+    function handleFrame(frame: {
+      channel: number;
+      kind: number;
+      payload: Buffer;
+    }) {
+      if (frame.channel === 0 && frame.kind === FrameKind.DATA) {
+        const req = JSON.parse(frame.payload.toString("utf8")) as {
+          id: number;
+          method: string;
+        };
+        if (req.method === "events.subscribe") {
+          const reply = Buffer.from(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                channel: 9,
+                seq: 10,
+                terminals: [
+                  {
+                    address: "t1",
+                    state: "live",
+                    cwd: "/tmp",
+                    argv: ["zsh"],
+                    labels: {},
+                    cols: 80,
+                    rows: 24,
+                    created_ms: 1,
+                  },
+                ],
+              },
+            }),
+            "utf8",
+          );
+          serverToClient.write(encodeFrame(0, FrameKind.DATA, reply));
+          // Send live events + CLOSE while snapshot readScreen is still delayed (120ms)!
+          setTimeout(() => {
+            serverToClient.write(
+              encodeFrame(9, FrameKind.DATA, Buffer.from(ev11 + ev12, "utf8")),
+            );
+          }, 10);
+          setTimeout(() => {
+            serverToClient.write(
+              encodeFrame(9, FrameKind.DATA, Buffer.from(ev13, "utf8")),
+            );
+            serverToClient.write(
+              encodeFrame(9, FrameKind.CLOSE, Buffer.alloc(0)),
+            );
+          }, 40);
+        }
+      } else if (frame.channel === 9 && frame.kind === FrameKind.CREDIT) {
+        receivedCredits.push(frame.payload.readUInt32LE(0));
+      }
+    }
+
+    const writtenChunks: string[] = [];
+    const req = Object.assign(new EventEmitter(), { setTimeout: vi.fn() });
+    const res = Object.assign(new EventEmitter(), {
+      setTimeout: vi.fn(),
+      writeHead: vi.fn(),
+      flushHeaders: vi.fn(),
+      write: vi.fn((chunk: string) => {
+        writtenChunks.push(chunk);
+        return true;
+      }),
+      end: vi.fn(),
+      writableLength: 0,
+      writableEnded: false,
+      destroyed: false,
+      headersSent: false,
+    });
+    const evaluator = new PaneHealthEvaluator({ homeDir: "/nonexistent" });
+    await handleHerdrCoreEventsSse({
+      req: req as never,
+      res: res as never,
+      target: {
+        connectTransport: async () => ({
+          readable: serverToClient,
+          writable: clientToServer,
+          close: () => {
+            clientToServer.end();
+            serverToClient.end();
+          },
+        }),
+      },
+      query: new URLSearchParams(),
+      extraHeaders: {},
+      activeSessions: new Set(),
+      paneHealth: evaluator,
+      readScreen: async (addr) => {
+        if (addr === "t1") {
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        return "ok\n";
+      },
+      validateIdentifier: (raw) => (typeof raw === "string" ? raw : null),
+      writeError: vi.fn(),
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const combined = writtenChunks.join("");
+    const ids = [...combined.matchAll(/^id: (\d+)$/gmu)].map((m) =>
+      Number(m[1]),
+    );
+    expect(ids).toEqual([10, 11, 12, 13]);
+
+    // Second check: split 126-byte line -> first 30 bytes MUST issue 0 credit.
+    const c2s2 = new PassThrough();
+    const s2c2 = new PassThrough();
+    const dec2 = new FrameDecoder();
+    const splitCredits: number[] = [];
+    let framed2 = false;
+    let hs2 = Buffer.alloc(0);
+    const fullLine = Buffer.from(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        method: "event",
+        params: {
+          seq: 20,
+          terminal: "t9",
+          type: "title",
+          data: { title: "split-line-credit-check-padding-1234567890" },
+        },
+      })}\n`,
+      "utf8",
+    );
+    let sendSecondHalf: (() => void) | undefined;
+
+    c2s2.on("data", (chunk: Buffer) => {
+      if (!framed2) {
+        hs2 = Buffer.concat([hs2, chunk]);
+        const nl = hs2.indexOf(0x0a);
+        if (nl === -1) return;
+        const req2 = JSON.parse(hs2.subarray(0, nl).toString("utf8")) as {
+          id: number;
+        };
+        framed2 = true;
+        s2c2.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: req2.id,
+            result: { framed: true, generation: 1 },
+          })}\n`,
+        );
+        for (const f of dec2.push(hs2.subarray(nl + 1))) handle2(f);
+        return;
+      }
+      for (const f of dec2.push(chunk)) handle2(f);
+    });
+    function handle2(frame: {
+      channel: number;
+      kind: number;
+      payload: Buffer;
+    }) {
+      if (frame.channel === 0 && frame.kind === FrameKind.DATA) {
+        const req2 = JSON.parse(frame.payload.toString("utf8")) as {
+          id: number;
+          method: string;
+        };
+        if (req2.method === "events.subscribe") {
+          s2c2.write(
+            encodeFrame(
+              0,
+              FrameKind.DATA,
+              Buffer.from(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req2.id,
+                  result: { channel: 4, seq: 19, terminals: [] },
+                }),
+                "utf8",
+              ),
+            ),
+          );
+          setTimeout(() => {
+            s2c2.write(
+              encodeFrame(4, FrameKind.DATA, fullLine.subarray(0, 30)),
+            );
+            sendSecondHalf = () => {
+              s2c2.write(encodeFrame(4, FrameKind.DATA, fullLine.subarray(30)));
+              s2c2.write(encodeFrame(4, FrameKind.CLOSE, Buffer.alloc(0)));
+            };
+          }, 10);
+        }
+      } else if (frame.channel === 4 && frame.kind === FrameKind.CREDIT) {
+        splitCredits.push(frame.payload.readUInt32LE(0));
+      }
+    }
+
+    const req2 = Object.assign(new EventEmitter(), { setTimeout: vi.fn() });
+    const res2 = Object.assign(new EventEmitter(), {
+      setTimeout: vi.fn(),
+      writeHead: vi.fn(),
+      flushHeaders: vi.fn(),
+      write: vi.fn(() => true),
+      end: vi.fn(),
+      writableLength: 0,
+      writableEnded: false,
+      destroyed: false,
+      headersSent: false,
+    });
+    await handleHerdrCoreEventsSse({
+      req: req2 as never,
+      res: res2 as never,
+      target: {
+        connectTransport: async () => ({
+          readable: s2c2,
+          writable: c2s2,
+          close: () => {
+            c2s2.end();
+            s2c2.end();
+          },
+        }),
+      },
+      query: new URLSearchParams(),
+      extraHeaders: {},
+      activeSessions: new Set(),
+      validateIdentifier: (raw) => (typeof raw === "string" ? raw : null),
+      writeError: vi.fn(),
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    // Partial 30-byte prefix MUST NOT have been credited yet!
+    expect(splitCredits).toEqual([]);
+    sendSecondHalf?.();
+    await new Promise((r) => setTimeout(r, 35));
+    expect(splitCredits).toEqual([fullLine.length]);
+  });
+
+  it("R2 P2-3, P2-6, P2-9: rejects symlinked transcripts asynchronously, redacts JSON secret fields, and keeps /machines blocked_count in parity", async () => {
+    // P2-3: Symlinked transcript must NOT be followed.
+    const home = mkdtempSync(path.join(os.tmpdir(), "hc-symlink-transcript-"));
+    tempDirs.push(home);
+    const cwd = path.join(home, "repo");
+    const sid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+    const secretFile = path.join(home, "target.jsonl");
+    writeFileSync(
+      secretFile,
+      '{"type":"error","message":"Weekly usage limit reached; resets at 2026-12-26T00:00:00Z"}\n',
+    );
+    const projDir = path.join(
+      home,
+      ".claude",
+      "projects",
+      cwd.replace(/[^a-zA-Z0-9]/gu, "-"),
+    );
+    mkdirSync(projDir, { recursive: true });
+    symlinkSync(secretFile, path.join(projDir, `${sid}.jsonl`));
+
+    const evaluator = new PaneHealthEvaluator({ homeDir: home });
+    const evalRes = await evaluator.evaluate({
+      address: "t-sym",
+      state: "live",
+      cwd,
+      argv: ["claude", "--session-id", sid],
+      labels: {},
+      cols: 80,
+      rows: 24,
+      created_ms: 100,
+    });
+    expect(evalRes.health.kind).toBe("ok");
+
+    // P2-9: Structured JSON secret fields must NEVER leak into health.message.
+    const jsonLine =
+      '{"password":"sampleMarker","api_key":"secretVal99","message":"usage limit reached"}';
+    const redacted = redactHealthMessage(jsonLine);
+    expect(redacted).not.toContain("sampleMarker");
+    expect(redacted).not.toContain("secretVal99");
+    expect(redacted).toContain("usage limit reached");
+    const classified = classifyPaneHealthText(jsonLine);
+    expect(classified.kind).toBe("usage_limit");
+    expect(classified.message).not.toContain("sampleMarker");
+    expect(classified.message).not.toContain("secretVal99");
+
+    // P2-6: Standalone GET /machines counts cleared stale blocked pane as 0 without extra screen reads.
+    let readCalls = 0;
+    const staleTerm: HerdrCoreTerminal = {
+      address: "t-stale",
+      state: "live",
+      cwd: "/tmp",
+      argv: ["zsh"],
+      labels: {},
+      cols: 80,
+      rows: 24,
+      created_ms: 500,
+      turn: 1,
+      status_ms: 1000,
+      status: { state: "blocked", msg: "stale" },
+      foreground: { pid: 100, name: "zsh" },
+    };
+    const bridge = new HerdrCoreLocalBridge({
+      dialTargetOverride: () => ({
+        connectTransport: async () => {
+          const c2s = new PassThrough();
+          const s2c = new PassThrough();
+          let buf = "";
+          c2s.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            let nl = buf.indexOf("\n");
+            while (nl !== -1) {
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (line) {
+                const req = JSON.parse(line) as { id: number; method: string };
+                let result: unknown = {};
+                if (req.method === "terminal.list") {
+                  result = {
+                    terminals: [staleTerm],
+                    machines: [{ name: "local", state: "connected" }],
+                    hidden_finished: 0,
+                  };
+                } else if (req.method === "terminal.read") {
+                  readCalls += 1;
+                  result = { text: "user@mac repo % \n", complete: true };
+                } else if (req.method === "machine.list") {
+                  result = {
+                    machines: [{ name: "local", state: "connected" }],
+                  };
+                }
+                s2c.write(
+                  `${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`,
+                );
+              }
+              nl = buf.indexOf("\n");
+            }
+          });
+          return {
+            readable: s2c,
+            writable: c2s,
+            close: () => {
+              c2s.end();
+              s2c.end();
+            },
+          };
+        },
+      }),
+    });
+    const port = await bridge.start();
+    try {
+      const headers = { authorization: `Bearer ${bridge.token()}` };
+      // First populate cache via GET /terminals (clears stale blocked -> idle).
+      const listRes = await fetch(
+        `http://127.0.0.1:${port}/herdr-core/terminals`,
+        { headers },
+      );
+      expect(listRes.status).toBe(200);
+      const listBody = (await listRes.json()) as {
+        terminals: HerdrCoreTerminal[];
+      };
+      expect(listBody.terminals[0]?.status?.state).toBe("idle");
+      expect(readCalls).toBe(1);
+
+      // GET /machines must report blocked_count: 0 with ZERO extra screen reads.
+      const machRes = await fetch(
+        `http://127.0.0.1:${port}/herdr-core/machines`,
+        { headers },
+      );
+      expect(machRes.status).toBe(200);
+      const machBody = (await machRes.json()) as {
+        machines: Array<{ name: string; blocked_count?: number }>;
+      };
+      expect(machBody.machines[0]?.blocked_count).toBe(0);
+      expect(readCalls).toBe(1);
+    } finally {
+      await bridge.stop();
+    }
   });
 });

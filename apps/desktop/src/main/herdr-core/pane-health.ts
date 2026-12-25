@@ -1,4 +1,5 @@
-import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open as openFileAsync, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -38,6 +39,60 @@ const ANSI_ESCAPE_PATTERN =
   /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu;
 const BARE_SHELL_PROMPT_PATTERN = /^[^\n]{0,120}(?:[$%#❯➜>])\s*$/u;
 
+const CREDENTIAL_EXACT_NAMES = new Set([
+  "auth",
+  "authorization",
+  "proxy_authorization",
+  "cookie",
+  "set_cookie",
+  "password",
+  "passwd",
+  "secret",
+  "token",
+  "credentials",
+  "credential",
+  "database_url",
+  "db_url",
+  "redis_url",
+  "private_key",
+  "gateway_key",
+  "magpie_key",
+  "caller_key",
+  "callerkey",
+  "totp_secret",
+  "totp_input",
+  "totp_code",
+  "vault_master_key",
+  "master_key_base64",
+]);
+
+const CREDENTIAL_SUFFIXES: readonly string[] = [
+  "_api_key",
+  "_apikey",
+  "_secret",
+  "_secret_key",
+  "_secret_access_key",
+  "_access_key",
+  "_token",
+  "_pass",
+  "_passwd",
+  "_password",
+  "_private_key",
+  "_gateway_key",
+  "_magpie_key",
+  "_caller_key",
+  "_callerkey",
+  "_totp_secret",
+  "_master_key",
+];
+
+function isCredentialFieldName(rawName: string): boolean {
+  const normalized = rawName.toLowerCase().replace(/[-.]/gu, "_");
+  if (CREDENTIAL_EXACT_NAMES.has(normalized)) return true;
+  const prefixed = `_${normalized}`;
+  return CREDENTIAL_SUFFIXES.some((suffix) => prefixed.endsWith(suffix));
+}
+
 const REDACT_PATTERNS: readonly {
   readonly re: RegExp;
   readonly rep: string;
@@ -58,8 +113,14 @@ const REDACT_PATTERNS: readonly {
     re: /(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/giu,
     rep: "$1[REDACTED]$3",
   },
+  // JSON / quoted key-value pairs: `"password": "value"`, `\"token\":\"value\"`
   {
-    re: /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|authorization|cookie)\s*[:=]\s*["']?)([^\s"',;}{]{4,})/giu,
+    re: /((?:\\?["'])(?:[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|access[_-]?key|secret(?:[_-]?key)?|token|pass(?:wd|word)?|private[_-]?key|gateway[_-]?key|magpie[_-]?key|caller[_-]?key|master[_-]?key)|auth(?:orization)?|proxy[_-]?authorization|(?:set[_-])?cookie|credentials?|(?:database|db|redis)[_-]?url)(?:\\?["'])\s*:\s*(?:\\?["']))((?:\\.|[^"'\\\r\n])*)/giu,
+    rep: "$1[REDACTED]",
+  },
+  // Plain / unquoted key=value or key: value pairs
+  {
+    re: /(\b(?:[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|access[_-]?key|secret(?:[_-]?key)?|token|pass(?:wd|word)?|private[_-]?key|gateway[_-]?key|magpie[_-]?key|caller[_-]?key|master[_-]?key)|auth(?:orization)?|proxy[_-]?authorization|(?:set[_-])?cookie|credentials?|(?:database|db|redis)[_-]?url)\s*[:=]\s*["']?)([^\s"',;}{]+)/giu,
     rep: "$1[REDACTED]",
   },
 ];
@@ -126,12 +187,51 @@ function stripAnsi(raw: string): string {
   return raw.replace(ANSI_ESCAPE_PATTERN, "");
 }
 
-export function redactHealthMessage(raw: string): string {
-  let clean = stripAnsi(raw);
+function applyRedactPatterns(text: string): string {
+  let clean = text;
   for (const { re, rep } of REDACT_PATTERNS) {
     clean = clean.replace(re, rep);
   }
-  return clean.trim();
+  return clean;
+}
+
+function redactJsonValue(value: unknown, depth = 0): unknown {
+  if (depth >= 16) return "[REDACTED DEPTH LIMIT]";
+  if (typeof value === "string") return applyRedactPatterns(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactJsonValue(item, depth + 1));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      if (isCredentialFieldName(key)) {
+        out[key] = typeof item === "string" && item === "" ? "" : "[REDACTED]";
+      } else {
+        out[key] = redactJsonValue(item, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function redactHealthMessage(raw: string): string {
+  const stripped = stripAnsi(raw).trim();
+  if (!stripped) return "";
+  if (stripped.startsWith("{") && stripped.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(stripped) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const redacted = redactJsonValue(parsed);
+        return applyRedactPatterns(JSON.stringify(redacted)).trim();
+      }
+    } catch {
+      // Fall through to line-level regex redaction on malformed/truncated JSON.
+    }
+  }
+  return applyRedactPatterns(stripped).trim();
 }
 
 function nonEmptyLines(text: string): string[] {
@@ -247,17 +347,58 @@ function buildResumeCmd(agent: string, sessionId: string): string | undefined {
   return undefined;
 }
 
-function readBoundedFileTail(filePath: string): string {
-  let fd: number | undefined;
+function transcriptOpenFlags(): number {
+  let flags = fsConstants.O_RDONLY;
+  if (typeof fsConstants.O_NOFOLLOW === "number") {
+    flags |= fsConstants.O_NOFOLLOW;
+  }
+  if (
+    process.platform !== "win32" &&
+    typeof fsConstants.O_NONBLOCK === "number"
+  ) {
+    flags |= fsConstants.O_NONBLOCK;
+  }
+  return flags;
+}
+
+/**
+ * Asynchronously reads up to the trailing 64 KiB of a regular transcript file
+ * while refusing symlinks and FIFOs (`O_NOFOLLOW` + `O_NONBLOCK` + `lstat`/`fstat`
+ * regular-file and `dev`/`ino` verification), matching Go's Channel A guard.
+ */
+async function readBoundedFileTailAsync(filePath: string): Promise<string> {
+  let fh: Awaited<ReturnType<typeof openFileAsync>> | undefined;
   try {
-    const info = statSync(filePath);
-    if (!info.isFile() || info.size === 0) return "";
-    const start = Math.max(0, info.size - TRANSCRIPT_TAIL_BYTES);
-    const length = info.size - start;
+    const linfo = await lstat(filePath);
+    if (linfo.isSymbolicLink() || !linfo.isFile() || linfo.size <= 0) {
+      return "";
+    }
+    fh = await openFileAsync(filePath, transcriptOpenFlags());
+    const finfo = await fh.stat();
+    if (!finfo.isFile() || finfo.size <= 0) {
+      return "";
+    }
+    if (
+      process.platform !== "win32" &&
+      (finfo.dev !== linfo.dev || finfo.ino !== linfo.ino)
+    ) {
+      return "";
+    }
+    const start = Math.max(0, finfo.size - TRANSCRIPT_TAIL_BYTES);
+    const length = finfo.size - start;
     const buffer = Buffer.allocUnsafe(length);
-    fd = openSync(filePath, "r");
-    const bytesRead = readSync(fd, buffer, 0, length, start);
-    let text = buffer.subarray(0, bytesRead).toString("utf8");
+    let total = 0;
+    while (total < length) {
+      const { bytesRead } = await fh.read(
+        buffer,
+        total,
+        length - total,
+        start + total,
+      );
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+    }
+    let text = buffer.subarray(0, total).toString("utf8");
     if (start > 0) {
       const nl = text.indexOf("\n");
       if (nl !== -1) text = text.slice(nl + 1);
@@ -266,23 +407,19 @@ function readBoundedFileTail(filePath: string): string {
   } catch {
     return "";
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close errors.
-      }
+    if (fh) {
+      await fh.close().catch(() => undefined);
     }
   }
 }
 
-function readClaudeSessionId(
+async function readClaudeSessionIdAsync(
   homeDir: string,
   pid: number,
   cwd: string,
-): string {
+): Promise<string> {
   try {
-    const raw = readBoundedFileTail(
+    const raw = await readBoundedFileTailAsync(
       path.join(homeDir, ".claude", "sessions", `${pid}.json`),
     );
     if (!raw) return "";
@@ -305,12 +442,12 @@ function readClaudeSessionId(
   }
 }
 
-function readTranscriptTail(
+async function readTranscriptTailAsync(
   homeDir: string,
   term: HerdrCoreTerminal,
   agent: string,
   initialSessionId: string,
-): string {
+): Promise<string> {
   if (!homeDir || term.address.includes("/")) return "";
   const cwd =
     term.foreground?.cwd && path.isAbsolute(term.foreground.cwd)
@@ -325,11 +462,11 @@ function readTranscriptTail(
       typeof term.foreground?.pid === "number" &&
       term.foreground.pid > 0
     ) {
-      sid = readClaudeSessionId(homeDir, term.foreground.pid, cwd);
+      sid = await readClaudeSessionIdAsync(homeDir, term.foreground.pid, cwd);
     }
     if (!UUID_PATTERN.test(sid)) return "";
     const project = cwd.replace(/[^a-zA-Z0-9]/gu, "-");
-    return readBoundedFileTail(
+    return readBoundedFileTailAsync(
       path.join(homeDir, ".claude", "projects", project, `${sid}.jsonl`),
     );
   }
@@ -340,11 +477,10 @@ function readTranscriptTail(
     const projectDir = path.join(homeDir, ".pi", "agent", "sessions", project);
     try {
       const suffix = `_${initialSessionId}.jsonl`;
-      const entries = readdirSync(projectDir).filter((name) =>
-        name.endsWith(suffix),
-      );
+      const allEntries = await readdir(projectDir);
+      const entries = allEntries.filter((name) => name.endsWith(suffix));
       if (entries.length !== 1) return "";
-      return readBoundedFileTail(path.join(projectDir, entries[0]!));
+      return readBoundedFileTailAsync(path.join(projectDir, entries[0]!));
     } catch {
       return "";
     }
@@ -546,7 +682,7 @@ export class PaneHealthEvaluator {
     const { agent, sessionId } = detectTerminalAgent(term);
     const defaultResumeCmd = buildResumeCmd(agent, sessionId);
 
-    const transcriptTail = readTranscriptTail(
+    const transcriptTail = await readTranscriptTailAsync(
       this.#homeDir,
       term,
       agent,

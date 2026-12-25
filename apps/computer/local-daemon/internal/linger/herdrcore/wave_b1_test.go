@@ -211,7 +211,7 @@ func TestSessionRepairerPolicies(t *testing.T) {
 						HostManagerName: "Aqua",
 						HostIsGUI:       true,
 						CoreConfirmed:   true,
-						RetiredHolders:  []RetiredHolderTarget{{PID: 5001, Instance: "old-1", Terminals: 1}},
+						RetiredHolders:  []RetiredHolderTarget{{PID: 5001, Instance: "old-1", Terminals: 1, StartTimeSec: 1700000100, HasStartTime: true}},
 					}, nil
 				}
 				return SessionProbeResult{
@@ -219,7 +219,7 @@ func TestSessionRepairerPolicies(t *testing.T) {
 					HostManagerName: "Aqua",
 					HostIsGUI:       true,
 					CoreConfirmed:   true,
-					RetiredHolders:  []RetiredHolderTarget{{PID: 5001, Instance: "old-1", Terminals: 1}},
+					RetiredHolders:  []RetiredHolderTarget{{PID: 5001, Instance: "old-1", Terminals: 1, StartTimeSec: 1700000100, HasStartTime: true}},
 				}, nil
 			},
 			Restart: func(context.Context, SessionClient) error {
@@ -269,8 +269,8 @@ func TestSessionRepairerPolicies(t *testing.T) {
 						HostIsGUI:       true,
 						CoreConfirmed:   true,
 						RetiredHolders: []RetiredHolderTarget{
-							{PID: 2001, Instance: "inst-1", Terminals: 1},
-							{PID: 2002, Instance: "inst-2", Terminals: 1},
+							{PID: 2001, Instance: "inst-1", Terminals: 1, StartTimeSec: 1700000201, HasStartTime: true},
+							{PID: 2002, Instance: "inst-2", Terminals: 1, StartTimeSec: 1700000202, HasStartTime: true},
 						},
 					}, nil
 				default:
@@ -280,8 +280,8 @@ func TestSessionRepairerPolicies(t *testing.T) {
 						HostIsGUI:       true,
 						CoreConfirmed:   true,
 						RetiredHolders: []RetiredHolderTarget{
-							{PID: 2001, Instance: "inst-1", Terminals: 1},
-							{PID: 2002, Instance: "inst-2", Terminals: 1},
+							{PID: 2001, Instance: "inst-1", Terminals: 1, StartTimeSec: 1700000201, HasStartTime: true},
+							{PID: 2002, Instance: "inst-2", Terminals: 1, StartTimeSec: 1700000202, HasStartTime: true},
 						},
 					}, nil
 				}
@@ -338,6 +338,132 @@ func TestSessionRepairerPolicies(t *testing.T) {
 		res, err := repairer.Repair(t.Context(), nil)
 		if err != nil || !res.Repaired || restarts.Load() != 2 {
 			t.Fatalf("expected second repair after cooldown, got res=%+v err=%v restarts=%d", res, err, restarts.Load())
+		}
+	})
+
+	t.Run("P1-1: never signals post-restart-only PID or holder missing continuity fingerprint", func(t *testing.T) {
+		var restarted atomic.Bool
+		var handoffCalls atomic.Int32
+		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{
+			VerifyAttempts: 2,
+			Detect: func(context.Context, SessionClient) (SessionProbeResult, error) {
+				if !restarted.Load() {
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+						// Missing continuity fingerprint (HasStartTime: false).
+						RetiredHolders: []RetiredHolderTarget{{PID: 6001, Instance: "inst-a", Terminals: 1, HasStartTime: false}},
+					}, nil
+				}
+				return SessionProbeResult{
+					Status:          LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 2},
+					HostManagerName: "Aqua",
+					HostIsGUI:       true,
+					CoreConfirmed:   true,
+					RetiredHolders: []RetiredHolderTarget{
+						{PID: 6001, Instance: "inst-a", Terminals: 1, HasStartTime: true, StartTimeSec: 1700000601}, // lacked pre-restart fingerprint
+						{PID: 6002, Instance: "inst-b", Terminals: 1, HasStartTime: true, StartTimeSec: 1700000602}, // appeared only AFTER restart
+					},
+				}, nil
+			},
+			Restart: func(context.Context, SessionClient) error {
+				restarted.Store(true)
+				return nil
+			},
+			Handoff: func(_ context.Context, targets []RetiredHolderTarget) (int, error) {
+				handoffCalls.Add(1)
+				return len(targets), nil
+			},
+		})
+		res, err := repairer.Repair(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if handoffCalls.Load() != 0 {
+			t.Fatalf("expected 0 handoff calls for uncertain/post-restart-only PIDs, got %d", handoffCalls.Load())
+		}
+		if res.Repaired || res.Reason != "holders_remaining" {
+			t.Fatalf("expected repaired=false reason=holders_remaining, got %+v", res)
+		}
+	})
+
+	t.Run("P1-2: incomplete post-restart status omitting holders never returns repaired=true", func(t *testing.T) {
+		var restarted atomic.Bool
+		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{
+			VerifyAttempts: 2,
+			Detect: func(context.Context, SessionClient) (SessionProbeResult, error) {
+				if !restarted.Load() {
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 1},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+						LiveTerminals:   1,
+						RetiredHolders:  []RetiredHolderTarget{{PID: 7001, Instance: "bg-1", Terminals: 1, StartTimeSec: 1700000701, HasStartTime: true}},
+					}, nil
+				}
+				// Post-restart hello reports GUI=true, but server.status returned {"live": 1} without holders.
+				return SessionProbeResult{
+					Status:             LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 0},
+					HostManagerName:    "Aqua",
+					HostIsGUI:          true,
+					CoreConfirmed:      true,
+					HoldersUnconfirmed: true,
+					LiveTerminals:      1,
+				}, nil
+			},
+			Restart: func(context.Context, SessionClient) error {
+				restarted.Store(true)
+				return nil
+			},
+			Handoff: func(_ context.Context, targets []RetiredHolderTarget) (int, error) {
+				return len(targets), nil
+			},
+		})
+		res, err := repairer.Repair(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Repaired || res.Reason != "verification_failed" || res.LoginSession != nil {
+			t.Fatalf("incomplete status must not return repaired=true: %+v", res)
+		}
+	})
+
+	t.Run("P1-3: delayed restart recovery (>10 polls) succeeds within widened verification window", func(t *testing.T) {
+		var restarted atomic.Bool
+		var postPolls atomic.Int32
+		repairer := NewSessionRepairer(clock, 60*time.Second, SessionRepairOps{
+			VerifyAttempts: 20,
+			VerifyInterval: 0,
+			Detect: func(context.Context, SessionClient) (SessionProbeResult, error) {
+				if !restarted.Load() {
+					return SessionProbeResult{
+						Status:          LoginSessionStatus{GUI: false, ManagerName: "Background", RetiredSSHHolders: 0},
+						HostManagerName: "Aqua",
+						HostIsGUI:       true,
+						CoreConfirmed:   true,
+					}, nil
+				}
+				if postPolls.Add(1) < 12 {
+					return SessionProbeResult{}, os.ErrNotExist
+				}
+				return SessionProbeResult{
+					Status:          LoginSessionStatus{GUI: true, ManagerName: "Aqua", RetiredSSHHolders: 0},
+					HostManagerName: "Aqua",
+					HostIsGUI:       true,
+					CoreConfirmed:   true,
+				}, nil
+			},
+			Restart: func(context.Context, SessionClient) error {
+				restarted.Store(true)
+				return nil
+			},
+		})
+		res, err := repairer.Repair(t.Context(), nil)
+		if err != nil || !res.Repaired || res.LoginSession == nil || !res.LoginSession.GUI {
+			t.Fatalf("expected delayed recovery to succeed, got res=%+v err=%v", res, err)
 		}
 	})
 }

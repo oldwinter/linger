@@ -340,6 +340,114 @@ describe("RunnerHerdrCore control plane", () => {
     expect(reportMock.mock.calls[1]?.[1]?.status).not.toHaveProperty("kind");
   });
 
+  it("P2-2: stages HTTP 400 fallback by stripping suppress_phone_push before status.kind", async () => {
+    // Intermediate TeamHub accepts status.kind="permission" but rejects suppress_phone_push.
+    const { connection, gateway } = await connect("dev", false);
+    const registry = testRegistryOf(gateway);
+    const reportMock = vi.fn(
+      async (
+        _runnerId: string,
+        payload: { suppress_phone_push?: boolean; status?: { kind?: string } },
+      ) => {
+        if ("suppress_phone_push" in payload) {
+          throw new TeamHubRuntimeStateError(
+            400,
+            "unknown field suppress_phone_push",
+            "INVALID_REQUEST",
+          );
+        }
+      },
+    );
+    registry.reportHerdrCoreEvent = reportMock;
+
+    await connection.receive({
+      type: "runner.herdr_core_event",
+      protocol_version: "2",
+      runner_id: "computer-hc",
+      sent_at: "2026-11-27T01:03:00Z",
+      event: {
+        kind: "agent_blocked",
+        address: "t-stage-1",
+        turn: 7,
+        status_ms: 1732670580000,
+        status: {
+          state: "blocked",
+          kind: "permission",
+          app: "claude",
+          msg: "Allow bash?",
+        },
+        suppress_phone_push: true,
+      },
+    });
+
+    expect(reportMock).toHaveBeenCalledTimes(2);
+    expect(reportMock.mock.calls[1]?.[1]).not.toHaveProperty(
+      "suppress_phone_push",
+    );
+    expect(reportMock.mock.calls[1]?.[1]).toMatchObject({
+      status: {
+        state: "blocked",
+        kind: "permission",
+        app: "claude",
+        msg: "Allow bash?",
+      },
+    });
+
+    // Legacy TeamHub rejects both suppress_phone_push and status.kind -> two staged retries.
+    const legacyReportMock = vi.fn(
+      async (
+        _runnerId: string,
+        payload: { suppress_phone_push?: boolean; status?: { kind?: string } },
+      ) => {
+        if ("suppress_phone_push" in payload) {
+          throw new TeamHubRuntimeStateError(
+            400,
+            "unknown field suppress_phone_push",
+            "INVALID_REQUEST",
+          );
+        }
+        if (payload.status && "kind" in payload.status) {
+          throw new TeamHubRuntimeStateError(
+            400,
+            "unknown field status.kind",
+            "INVALID_REQUEST",
+          );
+        }
+      },
+    );
+    registry.reportHerdrCoreEvent = legacyReportMock;
+
+    await connection.receive({
+      type: "runner.herdr_core_event",
+      protocol_version: "2",
+      runner_id: "computer-hc",
+      sent_at: "2026-11-27T01:04:00Z",
+      event: {
+        kind: "agent_blocked",
+        address: "t-stage-2",
+        turn: 8,
+        status_ms: 1732670640000,
+        status: {
+          state: "blocked",
+          kind: "permission",
+          app: "claude",
+        },
+        suppress_phone_push: true,
+      },
+    });
+
+    expect(legacyReportMock).toHaveBeenCalledTimes(3);
+    expect(legacyReportMock.mock.calls[1]?.[1]).toMatchObject({
+      status: { state: "blocked", kind: "permission" },
+    });
+    expect(legacyReportMock.mock.calls[2]?.[1]).not.toHaveProperty(
+      "suppress_phone_push",
+    );
+    expect(legacyReportMock.mock.calls[2]?.[1]?.status).not.toHaveProperty(
+      "kind",
+    );
+  });
+
   it("allows owner-scoped session_repair tool dispatch", async () => {
     const { connection, gateway, nextToolCall } = await connect("dev", false);
     const pending = gateway.callHerdrCore({

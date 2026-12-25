@@ -68,6 +68,10 @@ type WatchOptions struct {
 	// ResolveClient optionally resolves the latest herdr-core client before each
 	// subscribe/reconnect attempt so rediscovered sockets replace stale clients.
 	ResolveClient func() *Client
+	// OnSubscribeError is optionally invoked when subscribing or reading from
+	// client fails, allowing callers to evict a stale cached socket by identity
+	// so the next ResolveClient call can trigger rediscovery.
+	OnSubscribeError func(failed *Client, err error)
 	// OnSnapshot is invoked after an initial subscribe snapshot or missed resync.
 	OnSnapshot func(terminals []Terminal)
 	// OnRemoved is invoked when a terminal is removed from the watched set.
@@ -250,6 +254,9 @@ func WatchWithOptions(ctx context.Context, client *Client, options WatchOptions,
 		connected, err := w.subscribeOnce(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if err != nil && opts.OnSubscribeError != nil {
+			opts.OnSubscribeError(w.client, err)
 		}
 		if connected {
 			delay = opts.RetryInitial

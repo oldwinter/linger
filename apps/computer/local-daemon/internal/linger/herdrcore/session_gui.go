@@ -13,7 +13,7 @@ import (
 const DefaultSessionRepairCooldown = 60 * time.Second
 
 const (
-	defaultRepairVerifyAttempts = 6
+	defaultRepairVerifyAttempts = 32
 	defaultRepairVerifyInterval = 250 * time.Millisecond
 )
 
@@ -43,6 +43,8 @@ type RetiredHolderTarget struct {
 	PID           uint32
 	Instance      string
 	Terminals     uint
+	UID           uint32
+	HasUID        bool
 	StartTimeSec  int64
 	StartTimeUsec int32
 	HasStartTime  bool
@@ -75,8 +77,12 @@ type SessionProbeResult struct {
 	HostIsGUI       bool
 	// CoreConfirmed is true only when herdr-core itself explicitly reported
 	// hello.login_session.gui and server.status succeeded.
-	CoreConfirmed  bool
-	RetiredHolders []RetiredHolderTarget
+	CoreConfirmed bool
+	// HoldersUnconfirmed is true when server.status omitted the authoritative
+	// holders inventory array (for example returning only {"live": 1}).
+	HoldersUnconfirmed bool
+	LiveTerminals      uint
+	RetiredHolders     []RetiredHolderTarget
 }
 
 // SessionRepairOps allows tests to inject macOS launchctl, restart,
@@ -241,11 +247,11 @@ func (r *SessionRepairer) executeRepair(ctx context.Context, client SessionClien
 			LoginSession: statusPtr,
 		}, false, ErrNonGUISession
 	}
-	if !before.CoreConfirmed {
+	if !before.CoreConfirmed || before.HoldersUnconfirmed {
 		return SessionRepairResult{
 			Repaired: false,
 			Reason:   "unconfirmed_session",
-			Message:  "Cannot confirm herdr-core login session metadata; refusing to claim healthy or mutate state blindly.",
+			Message:  "Cannot confirm herdr-core login session and holder inventory; refusing to claim healthy or mutate state blindly.",
 		}, false, nil
 	}
 	if before.Status.GUI && before.Status.RetiredSSHHolders == 0 {
@@ -277,21 +283,26 @@ func (r *SessionRepairer) executeRepair(ctx context.Context, client SessionClien
 	// Re-probe after restart before deciding which retired holders still need
 	// handoff so we never signal holders that already migrated or exited.
 	currentProbe := before
-	currentConfirmed := before.CoreConfirmed
+	currentConfirmed := before.CoreConfirmed && !before.HoldersUnconfirmed
 	if restarted {
 		probe, ok := r.pollConfirm(ctx, client, func(p SessionProbeResult) bool {
-			return p.CoreConfirmed && p.Status.GUI
+			return p.CoreConfirmed && !p.HoldersUnconfirmed && p.Status.GUI
 		})
 		if !ok {
-			var statusPtr *LoginSessionStatus
-			if probe.CoreConfirmed {
+			if probe.CoreConfirmed && !probe.Status.GUI {
 				s := probe.Status
-				statusPtr = &s
 				return SessionRepairResult{
 					Repaired:     false,
 					Reason:       "still_background",
 					Message:      "Restart completed, but herdr-core still reports a non-GUI Background login session.",
-					LoginSession: statusPtr,
+					LoginSession: &s,
+				}, mutated, nil
+			}
+			if probe.CoreConfirmed && probe.HoldersUnconfirmed {
+				return SessionRepairResult{
+					Repaired: false,
+					Reason:   "verification_failed",
+					Message:  "Restart completed, but herdr-core server.status omitted authoritative holder inventory; cannot confirm retired holders.",
 				}, mutated, nil
 			}
 			return SessionRepairResult{
@@ -304,9 +315,11 @@ func (r *SessionRepairer) executeRepair(ctx context.Context, client SessionClien
 		currentConfirmed = true
 	}
 
-	targetsToHandoff := before.RetiredHolders
+	var targetsToHandoff []RetiredHolderTarget
 	if restarted {
 		targetsToHandoff = matchRemainingRetiredHolders(before.RetiredHolders, currentProbe.RetiredHolders)
+	} else {
+		targetsToHandoff = filterVerifiedRetiredHolders(before.RetiredHolders)
 	}
 
 	handedOff := 0
@@ -330,20 +343,21 @@ func (r *SessionRepairer) executeRepair(ctx context.Context, client SessionClien
 		}
 	}
 
-	// Confirm final recovery from live core state; never fabricate Aqua/0 holders.
+	// Confirm final recovery from live core state with authoritative holder
+	// inventory; never fabricate Aqua/0 holders.
 	finalProbe := currentProbe
-	if !currentConfirmed || !currentProbe.Status.GUI || currentProbe.Status.RetiredSSHHolders != 0 {
+	if !currentConfirmed || currentProbe.HoldersUnconfirmed || !currentProbe.Status.GUI || currentProbe.Status.RetiredSSHHolders != 0 {
 		finalProbe, _ = r.pollConfirm(ctx, client, func(p SessionProbeResult) bool {
-			return p.CoreConfirmed && p.Status.GUI && p.Status.RetiredSSHHolders == 0
+			return p.CoreConfirmed && !p.HoldersUnconfirmed && p.Status.GUI && p.Status.RetiredSSHHolders == 0
 		})
 	}
 
-	if !finalProbe.CoreConfirmed {
+	if !finalProbe.CoreConfirmed || finalProbe.HoldersUnconfirmed {
 		return SessionRepairResult{
 			Repaired:         false,
 			HandedOffHolders: handedOff,
 			Reason:           "verification_failed",
-			Message:          "Could not confirm post-repair herdr-core login session status.",
+			Message:          "Could not confirm post-repair herdr-core login session and authoritative holder inventory.",
 		}, mutated, nil
 	}
 
@@ -405,33 +419,63 @@ func (r *SessionRepairer) pollConfirm(
 	return lastProbe, false
 }
 
-// matchRemainingRetiredHolders keeps only retired holders that are still
-// reported as retired after restart, preserving pre-restart start-time
-// fingerprints while matching both PID and non-empty Instance ID.
+// filterVerifiedRetiredHolders keeps only retired holders that carry a
+// pre-verified continuity fingerprint (start time) so uncertain targets never
+// receive SIGHUP.
+func filterVerifiedRetiredHolders(targets []RetiredHolderTarget) []RetiredHolderTarget {
+	var verified []RetiredHolderTarget
+	for _, target := range targets {
+		if !target.HasStartTime {
+			continue
+		}
+		verified = append(verified, target)
+	}
+	return verified
+}
+
+// matchRemainingRetiredHolders requires positive identity continuity across
+// restart: only retired holders that existed BEFORE restart with a verified
+// start-time fingerprint AND remain retired AFTER restart (with matching
+// Instance ID and start time) are eligible for handoff. PIDs that appear only
+// after restart or lack continuity fingerprints are strictly skipped.
 func matchRemainingRetiredHolders(before, after []RetiredHolderTarget) []RetiredHolderTarget {
-	if len(after) == 0 {
+	if len(before) == 0 || len(after) == 0 {
 		return nil
 	}
 	beforeByPID := make(map[uint32]RetiredHolderTarget, len(before))
 	for _, target := range before {
+		if !target.HasStartTime {
+			continue
+		}
 		beforeByPID[target.PID] = target
+	}
+	if len(beforeByPID) == 0 {
+		return nil
 	}
 	var matched []RetiredHolderTarget
 	for _, current := range after {
-		if prev, ok := beforeByPID[current.PID]; ok {
-			if prev.Instance != "" && current.Instance != "" && prev.Instance != current.Instance {
-				continue
-			}
-			merged := current
-			if prev.HasStartTime {
-				merged.StartTimeSec = prev.StartTimeSec
-				merged.StartTimeUsec = prev.StartTimeUsec
-				merged.HasStartTime = true
-			}
-			matched = append(matched, merged)
-		} else {
-			matched = append(matched, current)
+		prev, ok := beforeByPID[current.PID]
+		if !ok {
+			continue
 		}
+		if (prev.Instance != "" || current.Instance != "") && prev.Instance != current.Instance {
+			continue
+		}
+		if prev.HasUID && current.HasUID && prev.UID != current.UID {
+			continue
+		}
+		if current.HasStartTime && (current.StartTimeSec != prev.StartTimeSec || current.StartTimeUsec != prev.StartTimeUsec) {
+			continue
+		}
+		merged := current
+		merged.StartTimeSec = prev.StartTimeSec
+		merged.StartTimeUsec = prev.StartTimeUsec
+		merged.HasStartTime = true
+		if prev.HasUID {
+			merged.UID = prev.UID
+			merged.HasUID = true
+		}
+		matched = append(matched, merged)
 	}
 	return matched
 }

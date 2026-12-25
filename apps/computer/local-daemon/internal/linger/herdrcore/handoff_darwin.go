@@ -98,6 +98,14 @@ func handoffRetiredHoldersWith(
 			slog.Warn("herdrcore.handoff_skipped_self_pid", "pid", pid)
 			continue
 		}
+		if !target.HasStartTime {
+			slog.Warn("herdrcore.handoff_skipped_unverified", "pid", pid, "reason", "missing_continuity_fingerprint")
+			continue
+		}
+		if target.HasUID && target.UID != selfUID {
+			slog.Warn("herdrcore.handoff_skipped_uid_mismatch", "pid", pid, "got_uid", target.UID, "want_uid", selfUID)
+			continue
+		}
 		if inspectProc == nil {
 			slog.Warn("herdrcore.handoff_skipped_unverified", "pid", pid, "reason", "missing_inspector")
 			continue
@@ -118,11 +126,9 @@ func handoffRetiredHoldersWith(
 			slog.Warn("herdrcore.handoff_skipped_comm_mismatch", "pid", pid, "comm", ident.Comm)
 			continue
 		}
-		if target.HasStartTime {
-			if !ident.HasStartTime || ident.StartTimeSec != target.StartTimeSec || ident.StartTimeUsec != target.StartTimeUsec {
-				slog.Warn("herdrcore.handoff_skipped_starttime_mismatch", "pid", pid)
-				continue
-			}
+		if !ident.HasStartTime || ident.StartTimeSec != target.StartTimeSec || ident.StartTimeUsec != target.StartTimeUsec {
+			slog.Warn("herdrcore.handoff_skipped_starttime_mismatch", "pid", pid)
+			continue
 		}
 		if err := signalHUP(pid); err != nil {
 			if errors.Is(err, syscall.ESRCH) {

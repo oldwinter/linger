@@ -431,6 +431,27 @@ func (d *Daemon) ResolveHerdrCoreWatchClient() *herdrcore.Client {
 	return nil
 }
 
+// InvalidateHerdrCoreWatchClient safely evicts failed from the cached daemon
+// client slot when a watcher dial/stream failure occurs, resetting the probe
+// throttle so the watcher's next reconnect can rediscover a replacement socket
+// via the shared singleflight discovery path without waiting on /status.
+func (d *Daemon) InvalidateHerdrCoreWatchClient(failed *herdrcore.Client, err error) {
+	if failed == nil || err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	var hcErr *herdrcore.Error
+	if errors.As(err, &hcErr) {
+		// Server responded with a JSON-RPC error; the socket itself is alive.
+		return
+	}
+	d.herdrCoreMu.Lock()
+	if d.herdrCoreDiscover != nil && d.herdrCore == failed {
+		d.herdrCore = nil
+		d.herdrCoreLastProbe = time.Time{}
+	}
+	d.herdrCoreMu.Unlock()
+}
+
 func (d *Daemon) currentHerdrCoreClient() HerdrCoreClient {
 	d.herdrCoreMu.Lock()
 	defer d.herdrCoreMu.Unlock()
@@ -1403,7 +1424,18 @@ func (d *Daemon) herdrCoreMachines(ctx context.Context) map[string]any {
 	}
 	var counts herdrCoreMachineCounts
 	if listed, listErr := client.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); listErr == nil {
-		counts = countHerdrCoreMachineTerminals(listed.Terminals)
+		evaluator := d.getHerdrCorePaneHealth()
+		liveSet := make(map[string]struct{}, len(listed.Terminals))
+		applied := make([]herdrcore.Terminal, len(listed.Terminals))
+		for i, term := range listed.Terminals {
+			if term.State == herdrcore.TerminalStateLive {
+				liveSet[term.Address] = struct{}{}
+				term = evaluator.ApplyCached(term)
+			}
+			applied[i] = term
+		}
+		evaluator.Prune(liveSet)
+		counts = countHerdrCoreMachineTerminals(applied)
 	}
 	return map[string]any{"machines": serializeHerdrCoreMachines(res.Machines, counts)}
 }

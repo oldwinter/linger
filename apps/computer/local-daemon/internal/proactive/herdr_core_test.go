@@ -64,13 +64,25 @@ func TestPhoneAlertGateThreeStagesAndCleanup(t *testing.T) {
 		t.Fatalf("expected working_gate at 60s of work, got ok=%v reason=%q", ok, reason)
 	}
 
-	advance(60 * time.Second) // t2 working 120s.
+	// Staying in the same blocked hold for 60s more must preserve the suppressed decision.
+	advance(60 * time.Second)
+	if ok, reason := gate.Allow(herdrcore.Event{
+		Kind:    herdrcore.EventBlocked,
+		Address: "t2",
+		Status:  &herdrcore.Status{State: herdrcore.StatusBlocked},
+	}); ok || reason != GateReasonWorkingGate {
+		t.Fatalf("expected latched working_gate while still blocked, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Returning to working starts a fresh timer: 120s of sustained work allows blocked.
+	gate.ObserveStatus("t2", herdrcore.StatusWorking)
+	advance(120 * time.Second)
 	if ok, reason := gate.Allow(herdrcore.Event{
 		Kind:    herdrcore.EventBlocked,
 		Address: "t2",
 		Status:  &herdrcore.Status{State: herdrcore.StatusBlocked},
 	}); !ok || reason != "" {
-		t.Fatalf("expected blocked allowed at 120s of work, got ok=%v reason=%q", ok, reason)
+		t.Fatalf("expected blocked allowed after 120s continuous work, got ok=%v reason=%q", ok, reason)
 	}
 
 	// Stage 3: 60s done cooldown per terminal.
@@ -118,9 +130,15 @@ func TestPhoneAlertGateThreeStagesAndCleanup(t *testing.T) {
 			Status:   &herdrcore.Status{State: herdrcore.StatusWorking},
 			StatusMS: &workingStartMS,
 		},
+		{
+			Address:  "t4b",
+			State:    herdrcore.TerminalStateLive,
+			Status:   &herdrcore.Status{State: herdrcore.StatusWorking},
+			StatusMS: &workingStartMS,
+		},
 	})
-	if got := gate.TrackedCount(); got != 1 {
-		t.Fatalf("TrackedCount after ResetSnapshot = %d, want 1", got)
+	if got := gate.TrackedCount(); got != 2 {
+		t.Fatalf("TrackedCount after ResetSnapshot = %d, want 2", got)
 	}
 	if ok, reason := gate.Allow(herdrcore.Event{
 		Kind:    herdrcore.EventBlocked,
@@ -130,16 +148,18 @@ func TestPhoneAlertGateThreeStagesAndCleanup(t *testing.T) {
 		t.Fatalf("expected startup_quiet_window immediately after ResetSnapshot, got ok=%v reason=%q", ok, reason)
 	}
 	advance(21 * time.Second)
+	// t4b enters blocked AFTER the quiet window with seeded 150s working time -> allowed.
 	if ok, reason := gate.Allow(herdrcore.Event{
 		Kind:    herdrcore.EventBlocked,
-		Address: "t4",
+		Address: "t4b",
 		Status:  &herdrcore.Status{State: herdrcore.StatusBlocked},
 	}); !ok || reason != "" {
-		t.Fatalf("expected t4 blocked allowed after snapshot quiet window with seeded working time, got ok=%v reason=%q", ok, reason)
+		t.Fatalf("expected t4b blocked allowed after snapshot quiet window with seeded working time, got ok=%v reason=%q", ok, reason)
 	}
 
 	// Remove and Prune prevent unbounded memory growth.
 	gate.Remove("t4")
+	gate.Remove("t4b")
 	if got := gate.TrackedCount(); got != 0 {
 		t.Fatalf("TrackedCount after Remove = %d, want 0", got)
 	}
@@ -178,10 +198,31 @@ func TestPhoneAlertGateGatesTerminalChangedBlockedConsistently(t *testing.T) {
 		t.Fatalf("terminal_changed(blocked) must respect 120s working gate, got allowed=%v reason=%q", allowed, reason)
 	}
 
-	// Allowed once working >= 120s.
+	// P2-1: Staying blocked for 121s, resuming working for 5s, and blocking again
+	// MUST NOT carry over the prior workingSince timestamp from before the blocked turn.
+	now = now.Add(121 * time.Second)
+	if allowed, reason := gate.Allow(blockedChanged); allowed || reason != GateReasonWorkingGate {
+		t.Fatalf("same blocked hold must stay suppressed even after 121s, got allowed=%v reason=%q", allowed, reason)
+	}
+	_, _ = gate.Allow(herdrcore.Event{
+		Kind:    herdrcore.EventTerminalChanged,
+		Address: "t1",
+		Status:  &herdrcore.Status{State: herdrcore.StatusWorking},
+	})
+	now = now.Add(5 * time.Second)
+	if allowed, reason := gate.Allow(blockedChanged); allowed || reason != GateReasonWorkingGate {
+		t.Fatalf("second 5s working turn after 121s blocked hold must still be suppressed, got allowed=%v reason=%q", allowed, reason)
+	}
+
+	// Returning to working and working continuously for 120s allows blocked.
+	_, _ = gate.Allow(herdrcore.Event{
+		Kind:    herdrcore.EventTerminalChanged,
+		Address: "t1",
+		Status:  &herdrcore.Status{State: herdrcore.StatusWorking},
+	})
 	now = now.Add(120 * time.Second)
 	if allowed, reason := gate.Allow(blockedChanged); !allowed || reason != "" {
-		t.Fatalf("terminal_changed(blocked) should be allowed after 120s working, got allowed=%v reason=%q", allowed, reason)
+		t.Fatalf("terminal_changed(blocked) should be allowed after 120s continuous working, got allowed=%v reason=%q", allowed, reason)
 	}
 }
 

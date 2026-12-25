@@ -40,6 +40,9 @@ type PhoneAlertGateOptions struct {
 type terminalGateState struct {
 	workingSince    time.Time
 	lastDoneAlertAt time.Time
+	inBlocked       bool
+	blockedAllowed  bool
+	blockedReason   string
 }
 
 // PhoneAlertGate applies a 3-stage anti-spam filter (20s startup quiet window,
@@ -105,6 +108,9 @@ func (g *PhoneAlertGate) ResetSnapshot(terminals []herdrcore.Terminal) {
 			st = &terminalGateState{}
 		}
 		if term.Status != nil && term.Status.State == herdrcore.StatusWorking {
+			st.inBlocked = false
+			st.blockedAllowed = false
+			st.blockedReason = ""
 			if st.workingSince.IsZero() {
 				if term.StatusMS != nil && *term.StatusMS > 0 {
 					ts := time.UnixMilli(int64(*term.StatusMS))
@@ -117,8 +123,20 @@ func (g *PhoneAlertGate) ResetSnapshot(terminals []herdrcore.Terminal) {
 					st.workingSince = now
 				}
 			}
-		} else if term.Status == nil || term.Status.State != herdrcore.StatusBlocked {
+		} else if term.Status != nil && term.Status.State == herdrcore.StatusBlocked {
+			// A terminal already blocked at snapshot time has no new working
+			// window; returning to working starts a fresh timer.
 			st.workingSince = time.Time{}
+			if !st.inBlocked {
+				st.inBlocked = true
+				st.blockedAllowed = false
+				st.blockedReason = GateReasonStartupQuietWindow
+			}
+		} else {
+			st.workingSince = time.Time{}
+			st.inBlocked = false
+			st.blockedAllowed = false
+			st.blockedReason = ""
 		}
 		next[address] = st
 	}
@@ -143,12 +161,61 @@ func (g *PhoneAlertGate) observeStatusLocked(address, state string, now time.Tim
 	st := g.ensureStateLocked(address)
 	switch state {
 	case herdrcore.StatusWorking:
-		if st.workingSince.IsZero() {
+		if st.inBlocked || st.workingSince.IsZero() {
 			st.workingSince = now
+		}
+		st.inBlocked = false
+		st.blockedAllowed = false
+		st.blockedReason = ""
+	case herdrcore.StatusBlocked:
+		// Latch blocked entry if not already evaluated by Allow so a later
+		// return to working always starts a fresh workingSince timer.
+		if !st.inBlocked {
+			st.inBlocked = true
+			if now.Sub(g.startedAt) < g.startupQuietWindow {
+				st.blockedAllowed = false
+				st.blockedReason = GateReasonStartupQuietWindow
+			} else if st.workingSince.IsZero() || now.Sub(st.workingSince) < g.workingGateDuration {
+				st.blockedAllowed = false
+				st.blockedReason = GateReasonWorkingGate
+			} else {
+				st.blockedAllowed = true
+				st.blockedReason = ""
+			}
+			st.workingSince = time.Time{}
 		}
 	case herdrcore.StatusIdle, herdrcore.StatusDone, herdrcore.StatusError, "":
 		st.workingSince = time.Time{}
+		st.inBlocked = false
+		st.blockedAllowed = false
+		st.blockedReason = ""
 	}
+}
+
+func (g *PhoneAlertGate) allowBlockedLocked(st *terminalGateState, now time.Time) (bool, string) {
+	// Keep the same decision throughout one continuous blocked hold; once
+	// the terminal returns to working, observeStatusLocked starts a fresh timer.
+	if st.inBlocked {
+		return st.blockedAllowed, st.blockedReason
+	}
+	var allowed bool
+	var reason string
+	switch {
+	case now.Sub(g.startedAt) < g.startupQuietWindow:
+		allowed = false
+		reason = GateReasonStartupQuietWindow
+	case st.workingSince.IsZero() || now.Sub(st.workingSince) < g.workingGateDuration:
+		allowed = false
+		reason = GateReasonWorkingGate
+	default:
+		allowed = true
+		reason = ""
+	}
+	st.inBlocked = true
+	st.blockedAllowed = allowed
+	st.blockedReason = reason
+	st.workingSince = time.Time{}
+	return allowed, reason
 }
 
 func (g *PhoneAlertGate) ensureStateLocked(address string) *terminalGateState {
@@ -186,17 +253,25 @@ func (g *PhoneAlertGate) Allow(event herdrcore.Event) (bool, string) {
 		}
 		// A terminal_changed carrying status=blocked can enter the mobile blocked
 		// push sink in TeamHub; gate it identically to agent_blocked.
-		if now.Sub(g.startedAt) < g.startupQuietWindow {
-			return false, GateReasonStartupQuietWindow
-		}
 		if address == "" {
+			if now.Sub(g.startedAt) < g.startupQuietWindow {
+				return false, GateReasonStartupQuietWindow
+			}
 			return true, ""
 		}
 		st := g.ensureStateLocked(address)
-		if st.workingSince.IsZero() || now.Sub(st.workingSince) < g.workingGateDuration {
-			return false, GateReasonWorkingGate
+		return g.allowBlockedLocked(st, now)
+	}
+
+	if event.Kind == herdrcore.EventBlocked {
+		if address == "" {
+			if now.Sub(g.startedAt) < g.startupQuietWindow {
+				return false, GateReasonStartupQuietWindow
+			}
+			return true, ""
 		}
-		return true, ""
+		st := g.ensureStateLocked(address)
+		return g.allowBlockedLocked(st, now)
 	}
 
 	if now.Sub(g.startedAt) < g.startupQuietWindow {
@@ -212,13 +287,11 @@ func (g *PhoneAlertGate) Allow(event herdrcore.Event) (bool, string) {
 	st := g.ensureStateLocked(address)
 
 	switch event.Kind {
-	case herdrcore.EventBlocked:
-		if st.workingSince.IsZero() || now.Sub(st.workingSince) < g.workingGateDuration {
-			return false, GateReasonWorkingGate
-		}
-		return true, ""
 	case herdrcore.EventFinished:
 		st.workingSince = time.Time{}
+		st.inBlocked = false
+		st.blockedAllowed = false
+		st.blockedReason = ""
 		if !st.lastDoneAlertAt.IsZero() && now.Sub(st.lastDoneAlertAt) < g.doneCooldown {
 			return false, GateReasonDoneCooldown
 		}
@@ -226,6 +299,9 @@ func (g *PhoneAlertGate) Allow(event herdrcore.Event) (bool, string) {
 		return true, ""
 	case herdrcore.EventError:
 		st.workingSince = time.Time{}
+		st.inBlocked = false
+		st.blockedAllowed = false
+		st.blockedReason = ""
 		return true, ""
 	default:
 		return true, ""

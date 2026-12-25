@@ -24380,7 +24380,8 @@ export interface components {
       handed_off_holders?: number;
       reason?: string;
       message?: string;
-      login_session: components["schemas"]["HerdrCoreLoginSession"];
+      /** @description Present when herdr-core confirmed its macOS login session state; omitted when session verification could not be confirmed. */
+      login_session?: components["schemas"]["HerdrCoreLoginSession"];
     };
     /**
      * @description OSC 7501 agent status state reported by a herdr-core terminal.

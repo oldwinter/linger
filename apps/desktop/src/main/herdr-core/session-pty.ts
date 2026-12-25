@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 
@@ -23,14 +23,18 @@ const LAUNCHCTL_TIMEOUT_MS = 2_000;
 const SYSCTL_TIMEOUT_MS = 2_000;
 const PS_TIMEOUT_MS = 2_000;
 const MAX_DARWIN_PID = 0x7fffffff;
-const DEFAULT_VERIFY_ATTEMPTS = 6;
+const DEFAULT_VERIFY_ATTEMPTS = 32;
 const DEFAULT_VERIFY_INTERVAL_MS = 250;
+const RESTART_STOP_WAIT_TIMEOUT_MS = 1_500;
+const RESTART_STOP_POLL_INTERVAL_MS = 100;
+const SERVER_START_TIMEOUT_MS = 10_000;
+const SERVER_START_RETRY_DELAY_MS = 250;
 
 const OS_ERROR_6_PATTERN = /\b(?:os\s+error\s+6|errno\s*=?\s*6)\b/iu;
 const ENXIO_PATTERN = /\benxio\b/iu;
 const ENOSPC_PATTERN = /\b(?:enospc|os\s+error\s+28|errno\s*=?\s*28)\b/iu;
 const PTY_CONTEXT_PATTERN =
-  /\b(?:pty|ptys|ptmx|tty|openpty|pseudoterminal)\b/iu;
+  /(?:\b(?:pty|ptys|ptmx|tty|openpty|pseudoterminal)\b|\/dev\/(?:pts|ptmx|tty))/iu;
 
 interface HolderInfoWire {
   readonly current?: boolean;
@@ -48,6 +52,7 @@ interface HelloLoginSessionWire {
 interface StatusHoldersWire {
   readonly holder?: HolderInfoWire | null;
   readonly holders?: readonly HolderInfoWire[];
+  readonly live?: number;
 }
 
 export interface ProcessIdentity {
@@ -60,6 +65,7 @@ export interface RetiredHolderTarget {
   readonly pid: number;
   readonly instance?: string;
   readonly terminals: number;
+  readonly uid?: number;
   readonly startTime?: string;
 }
 
@@ -188,7 +194,17 @@ export function isPtyExhaustedError(error: unknown): boolean {
   if (typeof error === "object" && error !== null && "code" in error) {
     const rawCode = (error as { readonly code?: unknown }).code;
     const code = typeof rawCode === "string" ? rawCode.toUpperCase() : "";
-    if (code === "ENXIO" || code === "ENOSPC") return true;
+    if (code === "ENXIO") return true;
+    if (code === "ENOSPC") {
+      const rawPath =
+        "path" in error &&
+        typeof (error as { readonly path?: unknown }).path === "string"
+          ? (error as { readonly path: string }).path
+          : "";
+      return (
+        PTY_CONTEXT_PATTERN.test(message) || PTY_CONTEXT_PATTERN.test(rawPath)
+      );
+    }
   }
   return matchesPtyExhaustedSignature(message);
 }
@@ -246,6 +262,9 @@ export interface SessionProbeResult {
   readonly hostIsGui: boolean;
   /** True only when herdr-core explicitly returned hello.login_session.gui and server.status. */
   readonly coreConfirmed: boolean;
+  /** True when server.status omitted the authoritative holders array (for example {"live": 1}). */
+  readonly holdersUnconfirmed?: boolean;
+  readonly liveTerminals?: number;
   readonly retiredHolders: readonly RetiredHolderTarget[];
 }
 
@@ -260,6 +279,8 @@ export interface SessionRepairerDeps {
   readonly queryManagerName?: () => Promise<string>;
   readonly inspectProcess?: (pid: number) => Promise<ProcessIdentity | null>;
   readonly signalHup?: (pid: number) => void;
+  readonly startServer?: (target: HerdrCoreDialTarget) => Promise<void>;
+  readonly socketExists?: (socketPath: string) => boolean;
   readonly detect?: (
     target: HerdrCoreDialTarget,
   ) => Promise<SessionProbeResult>;
@@ -331,9 +352,10 @@ async function defaultInspectDarwinProcess(
 async function collectRetiredHolderTargets(
   coreGui: boolean,
   status: StatusHoldersWire | null,
+  selfUid: number,
   inspectProcess: (pid: number) => Promise<ProcessIdentity | null>,
 ): Promise<RetiredHolderTarget[]> {
-  if (!status) return [];
+  if (!status || !Array.isArray(status.holders)) return [];
   const seen = new Set<number>();
   const rawHolders: HolderInfoWire[] = [];
   const consider = (holder: HolderInfoWire | null | undefined): void => {
@@ -345,7 +367,7 @@ async function collectRetiredHolderTargets(
     seen.add(pid);
     rawHolders.push(holder);
   };
-  for (const holder of status.holders ?? []) {
+  for (const holder of status.holders) {
     if (!holder.current || !coreGui) {
       consider(holder);
     }
@@ -357,13 +379,20 @@ async function collectRetiredHolderTargets(
   for (const holder of rawHolders) {
     const pid = holder.pid!;
     const ident = await inspectProcess(pid).catch(() => null);
+    const verifiedIdentity =
+      ident !== null &&
+      Boolean(ident.startTime) &&
+      (selfUid < 0 || ident.uid === selfUid) &&
+      isHerdrCoreHolderComm(ident.comm);
     targets.push({
       pid,
       ...(typeof holder.instance === "string" && holder.instance.trim()
         ? { instance: holder.instance.trim() }
         : {}),
       terminals: holder.terminals ?? 0,
-      ...(ident?.startTime ? { startTime: ident.startTime } : {}),
+      ...(verifiedIdentity
+        ? { uid: ident.uid, startTime: ident.startTime }
+        : {}),
     });
   }
   return targets;
@@ -390,11 +419,14 @@ export async function handoffRetiredHoldersVerified(
   for (const target of targets) {
     if (!isValidDarwinPid(target.pid) || target.pid === selfPid) continue;
     if (selfUid < 0) continue;
+    // Never signal a holder lacking a verified pre-restart continuity fingerprint.
+    if (!target.startTime) continue;
+    if (target.uid !== undefined && target.uid !== selfUid) continue;
     const ident = await inspect(target.pid).catch(() => null);
     if (!ident) continue;
     if (ident.uid !== selfUid) continue;
     if (!isHerdrCoreHolderComm(ident.comm)) continue;
-    if (target.startTime && ident.startTime !== target.startTime) continue;
+    if (ident.startTime !== target.startTime) continue;
     try {
       signalHup(target.pid);
       handedOff += 1;
@@ -410,34 +442,83 @@ export async function handoffRetiredHoldersVerified(
   return handedOff;
 }
 
+function filterVerifiedRetiredHolders(
+  targets: readonly RetiredHolderTarget[],
+): RetiredHolderTarget[] {
+  return targets.filter((target) => Boolean(target.startTime));
+}
+
 function matchRemainingRetiredHolders(
   before: readonly RetiredHolderTarget[],
   after: readonly RetiredHolderTarget[],
 ): RetiredHolderTarget[] {
-  if (after.length === 0) return [];
-  const beforeByPid = new Map<number, RetiredHolderTarget>(
-    before.map((target) => [target.pid, target]),
-  );
+  if (before.length === 0 || after.length === 0) return [];
+  const beforeByPid = new Map<number, RetiredHolderTarget>();
+  for (const target of before) {
+    if (!target.startTime) continue;
+    beforeByPid.set(target.pid, target);
+  }
+  if (beforeByPid.size === 0) return [];
   const matched: RetiredHolderTarget[] = [];
   for (const current of after) {
     const prev = beforeByPid.get(current.pid);
-    if (prev) {
-      if (
-        prev.instance &&
-        current.instance &&
-        prev.instance !== current.instance
-      ) {
-        continue;
-      }
-      matched.push({
-        ...current,
-        ...(prev.startTime ? { startTime: prev.startTime } : {}),
-      });
-    } else {
-      matched.push(current);
+    if (!prev) {
+      // Never signal a PID that only appeared after restart.
+      continue;
     }
+    if (
+      (prev.instance || current.instance) &&
+      prev.instance !== current.instance
+    ) {
+      continue;
+    }
+    if (
+      prev.uid !== undefined &&
+      current.uid !== undefined &&
+      prev.uid !== current.uid
+    ) {
+      continue;
+    }
+    if (current.startTime && current.startTime !== prev.startTime) {
+      continue;
+    }
+    matched.push({
+      ...current,
+      startTime: prev.startTime,
+      ...(prev.uid !== undefined ? { uid: prev.uid } : {}),
+    });
   }
   return matched;
+}
+
+function defaultSocketExists(socketPath: string): boolean {
+  try {
+    return lstatSync(socketPath).isSocket();
+  } catch {
+    return false;
+  }
+}
+
+async function defaultStartHerdrCoreServer(
+  target: HerdrCoreDialTarget,
+): Promise<void> {
+  const binaryPath = target.binaryPath?.trim();
+  if (!binaryPath) {
+    throw new Error("herdr-core binary path is unavailable");
+  }
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...target.env,
+  };
+  if (target.session && target.session !== "default") {
+    env.HC_SESSION = target.session;
+  }
+  await execFileAsync(binaryPath, ["server", "start"], {
+    env,
+    timeout: SERVER_START_TIMEOUT_MS,
+    windowsHide: true,
+    maxBuffer: 1024 * 1024,
+  });
 }
 
 /**
@@ -556,17 +637,30 @@ export class HerdrCoreSessionRepairer {
 
     const hasCoreGui = typeof hello?.login_session?.gui === "boolean";
     const hasCoreStatus = status !== null;
+    const holdersUnconfirmed = !Array.isArray(status?.holders);
+    const liveTerminals =
+      typeof status?.live === "number" && Number.isFinite(status.live)
+        ? Math.max(0, Math.trunc(status.live))
+        : 0;
     const coreGui = hasCoreGui ? Boolean(hello?.login_session?.gui) : false;
     const effectiveManager = hasCoreGui
       ? coreGui
         ? "Aqua"
         : "Background"
       : "unknown";
+    const selfUid =
+      this.#deps.selfUid ??
+      (typeof process.getuid === "function" ? process.getuid() : -1);
     const inspectProcess =
       this.#deps.inspectProcess ?? defaultInspectDarwinProcess;
     const retiredHolders =
-      hasCoreGui && hasCoreStatus
-        ? await collectRetiredHolderTargets(coreGui, status, inspectProcess)
+      hasCoreGui && hasCoreStatus && !holdersUnconfirmed
+        ? await collectRetiredHolderTargets(
+            coreGui,
+            status,
+            selfUid,
+            inspectProcess,
+          )
         : [];
 
     return {
@@ -578,6 +672,8 @@ export class HerdrCoreSessionRepairer {
       hostManagerName: hostManager,
       hostIsGui,
       coreConfirmed: hasCoreGui && hasCoreStatus,
+      holdersUnconfirmed,
+      liveTerminals,
       retiredHolders,
     };
   }
@@ -608,6 +704,76 @@ export class HerdrCoreSessionRepairer {
     return { probe: lastProbe, ok: false };
   }
 
+  async #defaultRestartIntoAqua(target: HerdrCoreDialTarget): Promise<void> {
+    let restartError: Error | null = null;
+    try {
+      await callHerdrCoreRpc(
+        target,
+        "server.restart",
+        {},
+        SERVER_START_TIMEOUT_MS,
+      );
+    } catch (error) {
+      restartError =
+        error instanceof Error
+          ? error
+          : new Error(
+              typeof error === "string" ? error : "herdr-core restart failed",
+            );
+    }
+
+    const hasBinary = Boolean(target.binaryPath?.trim());
+    if (!hasBinary && !this.#deps.startServer) {
+      if (restartError) {
+        throw restartError;
+      }
+      return;
+    }
+
+    const socketExists = this.#deps.socketExists ?? defaultSocketExists;
+    const socketPath = target.socketPath?.trim() ?? "";
+    if (socketPath) {
+      const deadline = this.#now() + RESTART_STOP_WAIT_TIMEOUT_MS;
+      while (socketExists(socketPath) && this.#now() < deadline) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, RESTART_STOP_POLL_INTERVAL_MS);
+          timer.unref?.();
+        });
+      }
+    }
+
+    const startFn = this.#deps.startServer ?? defaultStartHerdrCoreServer;
+    let startError: Error | null = null;
+    try {
+      await startFn(target);
+    } catch (firstErr) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, SERVER_START_RETRY_DELAY_MS);
+        timer.unref?.();
+      });
+      try {
+        await startFn(target);
+      } catch (secondErr) {
+        const rawErr = secondErr ?? firstErr;
+        startError =
+          rawErr instanceof Error
+            ? rawErr
+            : new Error(
+                typeof rawErr === "string"
+                  ? rawErr
+                  : "herdr-core server start failed",
+              );
+      }
+    }
+
+    if (startError) {
+      if (socketPath && socketExists(socketPath)) {
+        return;
+      }
+      throw startError;
+    }
+  }
+
   async #executeRepair(
     target: HerdrCoreDialTarget,
   ): Promise<HerdrCoreSessionRepairResult> {
@@ -620,12 +786,12 @@ export class HerdrCoreSessionRepairer {
         before.coreConfirmed ? before.status : undefined,
       );
     }
-    if (!before.coreConfirmed) {
+    if (!before.coreConfirmed || before.holdersUnconfirmed) {
       return {
         repaired: false,
         reason: "unconfirmed_session",
         message:
-          "Cannot confirm herdr-core login session metadata; refusing to claim healthy or mutate state blindly.",
+          "Cannot confirm herdr-core login session and holder inventory; refusing to claim healthy or mutate state blindly.",
       };
     }
     if (before.status.gui && before.status.retired_ssh_holders === 0) {
@@ -646,9 +812,8 @@ export class HerdrCoreSessionRepairer {
         restarted = true;
         const restartFn =
           this.#deps.restart ??
-          (async (dialTarget: HerdrCoreDialTarget) => {
-            await callHerdrCoreRpc(dialTarget, "server.restart", {}, 10_000);
-          });
+          ((dialTarget: HerdrCoreDialTarget) =>
+            this.#defaultRestartIntoAqua(dialTarget));
         await restartFn(target);
       }
 
@@ -656,16 +821,30 @@ export class HerdrCoreSessionRepairer {
       if (restarted) {
         const confirmed = await this.#pollConfirm(
           target,
-          (probe) => probe.coreConfirmed && probe.status.gui,
+          (probe) =>
+            probe.coreConfirmed &&
+            !probe.holdersUnconfirmed &&
+            probe.status.gui,
         );
         if (!confirmed.ok) {
-          if (confirmed.probe?.coreConfirmed) {
+          if (confirmed.probe?.coreConfirmed && !confirmed.probe.status.gui) {
             return {
               repaired: false,
               reason: "still_background",
               message:
                 "Restart completed, but herdr-core still reports a non-GUI Background login session.",
               login_session: confirmed.probe.status,
+            };
+          }
+          if (
+            confirmed.probe?.coreConfirmed &&
+            confirmed.probe.holdersUnconfirmed
+          ) {
+            return {
+              repaired: false,
+              reason: "verification_failed",
+              message:
+                "Restart completed, but herdr-core server.status omitted authoritative holder inventory; cannot confirm retired holders.",
             };
           }
           return {
@@ -683,7 +862,7 @@ export class HerdrCoreSessionRepairer {
             before.retiredHolders,
             currentProbe.retiredHolders,
           )
-        : before.retiredHolders;
+        : filterVerifiedRetiredHolders(before.retiredHolders);
 
       let handedOff = 0;
       if (targetsToHandoff.length > 0) {
@@ -703,6 +882,7 @@ export class HerdrCoreSessionRepairer {
       let finalProbe: SessionProbeResult | null = currentProbe;
       const alreadyFinal =
         currentProbe.coreConfirmed &&
+        !currentProbe.holdersUnconfirmed &&
         currentProbe.status.gui &&
         currentProbe.status.retired_ssh_holders === 0;
       if (!alreadyFinal) {
@@ -710,19 +890,20 @@ export class HerdrCoreSessionRepairer {
           target,
           (probe) =>
             probe.coreConfirmed &&
+            !probe.holdersUnconfirmed &&
             probe.status.gui &&
             probe.status.retired_ssh_holders === 0,
         );
         finalProbe = confirmed.probe;
       }
 
-      if (!finalProbe?.coreConfirmed) {
+      if (!finalProbe?.coreConfirmed || finalProbe.holdersUnconfirmed) {
         return {
           repaired: false,
           ...(handedOff > 0 ? { handed_off_holders: handedOff } : {}),
           reason: "verification_failed",
           message:
-            "Could not confirm post-repair herdr-core login session status.",
+            "Could not confirm post-repair herdr-core login session and authoritative holder inventory.",
         };
       }
 

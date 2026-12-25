@@ -1228,6 +1228,7 @@ func run(args []string) (resultErr error) {
 				herdrcore.WatchOptions{
 					EmitTerminalChanges: true,
 					ResolveClient:       resolveWatchClient,
+					OnSubscribeError:    localDaemon.InvalidateHerdrCoreWatchClient,
 					OnSnapshot:          phoneAlertGate.ResetSnapshot,
 					OnRemoved:           phoneAlertGate.Remove,
 				},

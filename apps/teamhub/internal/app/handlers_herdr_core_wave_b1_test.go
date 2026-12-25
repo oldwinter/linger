@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func TestHerdrCoreWaveB1SessionRepairAndPtyExhausted(t *testing.T) {
@@ -70,6 +72,38 @@ func TestHerdrCoreWaveB1SessionRepairAndPtyExhausted(t *testing.T) {
 		}
 		if !strings.Contains(rec.Body.String(), `"repaired":true`) {
 			t.Fatalf("unexpected body: %s", rec.Body.String())
+		}
+		var contractResp httpapi.HerdrCoreSessionRepairResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &contractResp); err != nil {
+			t.Fatalf("failed to unmarshal OpenAPI HerdrCoreSessionRepairResponse: %v", err)
+		}
+		if !contractResp.Repaired || contractResp.LoginSession == nil || !contractResp.LoginSession.Gui {
+			t.Fatalf("unexpected contract response: %+v", contractResp)
+		}
+	})
+
+	t.Run("P2-4: unconfirmed_session and verification_failed HTTP 200 responses satisfy OpenAPI contract without login_session", func(t *testing.T) {
+		for _, reason := range []string{"unconfirmed_session", "verification_failed"} {
+			caller := &fakeOwnerHerdrCoreCaller{
+				result: map[string]any{
+					"repaired": false,
+					"reason":   reason,
+					"message":  "Could not confirm herdr-core session.",
+				},
+			}
+			engine := makeEngine(caller)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/computers/comp-1/herdr-core/session/repair", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("reason=%s status=%d body=%s", reason, rec.Code, rec.Body.String())
+			}
+			var contractResp httpapi.HerdrCoreSessionRepairResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &contractResp); err != nil {
+				t.Fatalf("reason=%s failed OpenAPI contract decode: %v", reason, err)
+			}
+			if contractResp.Repaired || contractResp.LoginSession != nil || contractResp.Reason == nil || *contractResp.Reason != reason {
+				t.Fatalf("reason=%s unexpected contract response: %+v", reason, contractResp)
+			}
 		}
 	})
 

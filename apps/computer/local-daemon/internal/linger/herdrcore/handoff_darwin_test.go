@@ -5,6 +5,7 @@ package herdrcore
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"syscall"
 	"testing"
@@ -35,6 +36,7 @@ func TestHandoffRetiredHoldersVerificationAndFiltering(t *testing.T) {
 		{PID: 10004, StartTimeSec: 1700000400, StartTimeUsec: 0, HasStartTime: true},
 		{PID: 10005, StartTimeSec: 1700000500, StartTimeUsec: 0, HasStartTime: true},
 		{PID: 10006, StartTimeSec: 1700000600, StartTimeUsec: 0, HasStartTime: true}, // inspector fails
+		{PID: 10001, HasStartTime: false},                                            // P1-1: missing continuity fingerprint must NEVER be signaled
 	}
 
 	var signaled []int
@@ -89,6 +91,7 @@ func TestDetectLoginSessionDarwinNeverImpersonatesMissingCore(t *testing.T) {
 	probe, err := detectLoginSessionDarwinWith(
 		t.Context(),
 		&stubDarwinSessionClient{helloErr: errors.New("dial failed")},
+		501,
 		func(context.Context) (string, error) { return "Aqua", nil },
 		nil,
 	)
@@ -103,6 +106,7 @@ func TestDetectLoginSessionDarwinNeverImpersonatesMissingCore(t *testing.T) {
 	probe2, err := detectLoginSessionDarwinWith(
 		t.Context(),
 		&stubDarwinSessionClient{hello: HelloResult{}},
+		501,
 		func(context.Context) (string, error) { return "Aqua", nil },
 		nil,
 	)
@@ -111,5 +115,64 @@ func TestDetectLoginSessionDarwinNeverImpersonatesMissingCore(t *testing.T) {
 	}
 	if probe2.CoreConfirmed || probe2.Status.GUI {
 		t.Fatalf("hello without login_session must not claim core GUI: %+v", probe2)
+	}
+
+	// P1-2: server.status omitting authoritative holders array (e.g. {"live": 1})
+	// must set HoldersUnconfirmed=true so repair cannot falsely return repaired=true.
+	guiTrue := true
+	probe3, err := detectLoginSessionDarwinWith(
+		t.Context(),
+		&stubDarwinSessionClient{
+			hello:  HelloResult{LoginSession: &LoginSession{GUI: &guiTrue}},
+			status: StatusResult{Live: 1}, // Holders == nil (omitted in JSON)
+		},
+		501,
+		func(context.Context) (string, error) { return "Aqua", nil },
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("detectLoginSessionDarwinWith error: %v", err)
+	}
+	if !probe3.HoldersUnconfirmed || probe3.LiveTerminals != 1 {
+		t.Fatalf("status without holders array must set HoldersUnconfirmed=true: %+v", probe3)
+	}
+}
+
+func TestRestartHerdrCoreServerStartsFreshAquaCoreForZeroHolders(t *testing.T) {
+	// P1-3: On zero-holder core, server.restart stops the core and leaves socket ENOENT.
+	// restartHerdrCoreServerWith must invoke `hc server start` in the current Aqua session.
+	var restartCalled bool
+	var startCalled int
+	var startSession string
+	socketAlive := true
+
+	err := restartHerdrCoreServerWith(
+		t.Context(),
+		&Client{
+			Executable: "/usr/local/bin/hc",
+			Session:    "work",
+			Socket:     "/tmp/fake-hc.sock",
+			Dial: func(context.Context) (io.ReadWriteCloser, error) {
+				restartCalled = true
+				socketAlive = false
+				return nil, errors.New("eof after restart")
+			},
+		},
+		func(_ context.Context, executable, session string, _ []string) error {
+			startCalled++
+			startSession = session
+			if executable != "/usr/local/bin/hc" {
+				t.Fatalf("unexpected executable: %q", executable)
+			}
+			socketAlive = true
+			return nil
+		},
+		func(string) bool { return socketAlive },
+	)
+	if err != nil {
+		t.Fatalf("restartHerdrCoreServerWith error: %v", err)
+	}
+	if !restartCalled || startCalled != 1 || startSession != "work" || !socketAlive {
+		t.Fatalf("expected restart + Aqua startServer(work), got restart=%v start=%d session=%q alive=%v", restartCalled, startCalled, startSession, socketAlive)
 	}
 }

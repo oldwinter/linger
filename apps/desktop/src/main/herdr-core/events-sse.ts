@@ -1,4 +1,3 @@
-import { StringDecoder } from "node:string_decoder";
 import type {
   IncomingMessage,
   OutgoingHttpHeaders,
@@ -211,13 +210,14 @@ export async function handleHerdrCoreEventsSse({
   const connectAbort = new AbortController();
   let eventChannel: number | null = null;
   let headersSent = false;
+  let snapshotReady = false;
+  let remoteClosedBeforeSnapshot = false;
   // aborted = hard teardown (client disconnect, OS resume, error, explicit close).
   // channelClosing = graceful remote FrameKind.CLOSE; drain already-queued events first.
   let aborted = false;
   let channelClosing = false;
-  let lineBuffer = "";
+  let rawLineBuf: Buffer = Buffer.alloc(0);
   let framedSession: HerdrCoreFramedSession | null = null;
-  const decoder = new StringDecoder("utf8");
   let pendingBytes = 0;
   let queuedCreditBytes = 0;
   let heldCredit = 0;
@@ -421,9 +421,25 @@ export async function handleHerdrCoreEventsSse({
     });
   };
 
-  const emitRpcLine = (rawLine: string): void => {
+  const releaseSyncOrQueuedCredit = (creditBytes: number): void => {
+    if (creditBytes <= 0) return;
+    if (pendingAsyncTasks === 0) {
+      sendOrHoldCredit(creditBytes);
+    } else {
+      queuedCreditBytes += creditBytes;
+      enqueueEmit(async () => {
+        queuedCreditBytes = Math.max(0, queuedCreditBytes - creditBytes);
+        sendOrHoldCredit(creditBytes);
+      });
+    }
+  };
+
+  const emitRpcLine = (rawLine: string, creditBytes: number): void => {
     const trimmed = rawLine.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      releaseSyncOrQueuedCredit(creditBytes);
+      return;
+    }
     let parsed: {
       readonly method?: unknown;
       readonly params?: Record<string, unknown>;
@@ -434,15 +450,22 @@ export async function handleHerdrCoreEventsSse({
         readonly params?: Record<string, unknown>;
       };
     } catch {
+      releaseSyncOrQueuedCredit(creditBytes);
       return;
     }
     if (parsed.method === "heartbeat") {
       if (pendingAsyncTasks === 0) {
-        if (!aborted) writeSse("event: heartbeat\ndata: {}\n\n");
+        if (!aborted && writeSse("event: heartbeat\ndata: {}\n\n")) {
+          sendOrHoldCredit(creditBytes);
+        }
       } else {
+        queuedCreditBytes += creditBytes;
         enqueueEmit(async () => {
+          queuedCreditBytes = Math.max(0, queuedCreditBytes - creditBytes);
           if (aborted) return;
-          writeSse("event: heartbeat\ndata: {}\n\n");
+          if (writeSse("event: heartbeat\ndata: {}\n\n")) {
+            sendOrHoldCredit(creditBytes);
+          }
         });
       }
       return;
@@ -464,14 +487,20 @@ export async function handleHerdrCoreEventsSse({
         if (!aborted) {
           const rawData = asObject(paramsObj.data);
           updateTrackedTerminalFromEvent(evType, evTerminal, rawData);
-          writeSse(
-            `event: event\n${idLine}data: ${JSON.stringify(paramsObj)}\n\n`,
-          );
+          if (
+            writeSse(
+              `event: event\n${idLine}data: ${JSON.stringify(paramsObj)}\n\n`,
+            )
+          ) {
+            sendOrHoldCredit(creditBytes);
+          }
         }
         return;
       }
 
+      queuedCreditBytes += creditBytes;
       enqueueEmit(async () => {
+        queuedCreditBytes = Math.max(0, queuedCreditBytes - creditBytes);
         if (aborted) return;
         let outgoing = paramsObj;
         const rawData = asObject(paramsObj.data);
@@ -509,9 +538,13 @@ export async function handleHerdrCoreEventsSse({
             }
           }
         }
-        writeSse(
-          `event: event\n${idLine}data: ${JSON.stringify(outgoing)}\n\n`,
-        );
+        if (
+          writeSse(
+            `event: event\n${idLine}data: ${JSON.stringify(outgoing)}\n\n`,
+          )
+        ) {
+          sendOrHoldCredit(creditBytes);
+        }
       });
       return;
     }
@@ -521,14 +554,19 @@ export async function handleHerdrCoreEventsSse({
       const idLine =
         typeof seq === "number" && Number.isFinite(seq) ? `id: ${seq}\n` : "";
       if (!paneHealth && pendingAsyncTasks === 0) {
-        if (!aborted) {
+        if (
+          !aborted &&
           writeSse(
             `event: missed\n${idLine}data: ${JSON.stringify(paramsObj)}\n\n`,
-          );
+          )
+        ) {
+          sendOrHoldCredit(creditBytes);
         }
         return;
       }
+      queuedCreditBytes += creditBytes;
       enqueueEmit(async () => {
+        queuedCreditBytes = Math.max(0, queuedCreditBytes - creditBytes);
         if (aborted) return;
         let outgoing = paramsObj;
         if (paneHealth && Array.isArray(paramsObj.terminals)) {
@@ -538,23 +576,28 @@ export async function handleHerdrCoreEventsSse({
           if (aborted) return;
           outgoing = { ...paramsObj, terminals: enriched };
         }
-        writeSse(
-          `event: missed\n${idLine}data: ${JSON.stringify(outgoing)}\n\n`,
-        );
+        if (
+          writeSse(
+            `event: missed\n${idLine}data: ${JSON.stringify(outgoing)}\n\n`,
+          )
+        ) {
+          sendOrHoldCredit(creditBytes);
+        }
       });
+      return;
     }
+    releaseSyncOrQueuedCredit(creditBytes);
   };
 
   const finishGracefulClose = (): void => {
-    if (aborted) return;
+    if (aborted || channelClosing) return;
     channelClosing = true;
-    const trailing = decoder.end();
-    if (trailing) {
-      lineBuffer += trailing;
-    }
-    if (lineBuffer.trim()) {
-      emitRpcLine(lineBuffer);
-      lineBuffer = "";
+    if (rawLineBuf.length > 0) {
+      const trailing = rawLineBuf.toString("utf8");
+      rawLineBuf = Buffer.alloc(0);
+      if (trailing.trim()) {
+        emitRpcLine(trailing, 0);
+      }
     }
     if (pendingAsyncTasks === 0) {
       teardown(false, false);
@@ -577,35 +620,25 @@ export async function handleHerdrCoreEventsSse({
     if (frame.kind !== FrameKind.DATA) return;
     const frameBytes = frame.payload.length;
     if (frameBytes > 0) {
-      queuedCreditBytes += frameBytes;
-      if (queuedCreditBytes > MAX_SSE_LINE_BUFFER_BYTES) {
+      rawLineBuf =
+        rawLineBuf.length === 0
+          ? frame.payload
+          : Buffer.concat([rawLineBuf, frame.payload]);
+      if (rawLineBuf.length + queuedCreditBytes > MAX_SSE_LINE_BUFFER_BYTES) {
         teardown(true, false);
         return;
       }
-      lineBuffer += decoder.write(frame.payload);
-      if (Buffer.byteLength(lineBuffer, "utf8") > MAX_SSE_LINE_BUFFER_BYTES) {
-        teardown(true, false);
-        return;
-      }
-      let nl = lineBuffer.indexOf("\n");
+      // Credit is released ONLY for complete newline-delimited events after
+      // they have been written to the SSE response; partial buffered fragments
+      // remain uncredited until their completing newline arrives.
+      let nl = rawLineBuf.indexOf(0x0a);
       while (nl !== -1) {
-        const line = lineBuffer.slice(0, nl);
-        lineBuffer = lineBuffer.slice(nl + 1);
-        emitRpcLine(line);
+        const lineByteLen = nl + 1;
+        const line = rawLineBuf.subarray(0, nl).toString("utf8");
+        rawLineBuf = rawLineBuf.subarray(lineByteLen);
+        emitRpcLine(line, lineByteLen);
         if (aborted) return;
-        nl = lineBuffer.indexOf("\n");
-      }
-      // Release flow-control credit ONLY after the SSE writes for this frame
-      // have actually been consumed (synchronously if no async tasks pending,
-      // or after the queued async task completes).
-      if (pendingAsyncTasks === 0) {
-        queuedCreditBytes = Math.max(0, queuedCreditBytes - frameBytes);
-        sendOrHoldCredit(frameBytes);
-      } else {
-        enqueueEmit(async () => {
-          queuedCreditBytes = Math.max(0, queuedCreditBytes - frameBytes);
-          sendOrHoldCredit(frameBytes);
-        });
+        nl = rawLineBuf.indexOf(0x0a);
       }
     }
   };
@@ -619,7 +652,7 @@ export async function handleHerdrCoreEventsSse({
     aborted = true;
     connectAbort.abort();
     preChannelFrames.length = 0;
-    lineBuffer = "";
+    rawLineBuf = Buffer.alloc(0);
     res.off("drain", drain);
     activeSseStreams.delete(sseHandle);
     sseStreams?.delete(sseHandle);
@@ -672,7 +705,7 @@ export async function handleHerdrCoreEventsSse({
       {
         onFrame: (frame) => {
           if (aborted || channelClosing) return;
-          if (eventChannel === null || !headersSent) {
+          if (eventChannel === null || !snapshotReady) {
             pendingBytes += frame.payload.length;
             if (
               preChannelFrames.length >= MAX_PENDING_EVENT_FRAMES ||
@@ -699,6 +732,10 @@ export async function handleHerdrCoreEventsSse({
         },
         onClose: () => {
           if (aborted || channelClosing) return;
+          if (!snapshotReady) {
+            remoteClosedBeforeSnapshot = true;
+            return;
+          }
           finishGracefulClose();
         },
       },
@@ -753,10 +790,14 @@ export async function handleHerdrCoreEventsSse({
     writeSse(
       `event: snapshot\nid: ${seq}\ndata: ${JSON.stringify(snapshotPayload)}\n\n`,
     );
+    snapshotReady = true;
 
     for (const frame of preChannelFrames.splice(0)) {
       if (aborted) return;
       handleChannelFrame(connected.session, frame);
+    }
+    if (remoteClosedBeforeSnapshot && !aborted && !channelClosing) {
+      finishGracefulClose();
     }
     // Only hc heartbeats prove liveness. Do not synthesize relay keepalives.
   } catch (error) {

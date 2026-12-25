@@ -24599,10 +24599,10 @@ type HerdrCoreSessionRepairResponse struct {
 	HandedOffHolders *int  `json:"handed_off_holders,omitempty"`
 
 	// LoginSession macOS login session state for herdr-core (Aqua GUI vs Background) and retired SSH holder count.
-	LoginSession HerdrCoreLoginSession `json:"login_session"`
-	Message      *string               `json:"message,omitempty"`
-	Reason       *string               `json:"reason,omitempty"`
-	Repaired     bool                  `json:"repaired"`
+	LoginSession *HerdrCoreLoginSession `json:"login_session,omitempty"`
+	Message      *string                `json:"message,omitempty"`
+	Reason       *string                `json:"reason,omitempty"`
+	Repaired     bool                   `json:"repaired"`
 }
 
 // HerdrCoreStatusResponse defines model for HerdrCoreStatusResponse.

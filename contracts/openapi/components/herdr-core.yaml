@@ -198,7 +198,7 @@ components:
     HerdrCoreSessionRepairResponse:
       type: object
       additionalProperties: false
-      required: [repaired, login_session]
+      required: [repaired]
       description: Result of an explicit owner-triggered macOS login session repair.
       properties:
         repaired:
@@ -216,6 +216,7 @@ components:
           maxLength: 1000
         login_session:
           $ref: "#/components/schemas/HerdrCoreLoginSession"
+          description: Present when herdr-core confirmed its macOS login session state; omitted when session verification could not be confirmed.
     HerdrCoreMachine:
       type: object
       additionalProperties: true

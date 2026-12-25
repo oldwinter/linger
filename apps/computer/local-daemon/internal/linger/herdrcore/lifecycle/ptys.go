@@ -23,7 +23,7 @@ var (
 	osError6Pattern = regexp.MustCompile(`(?i)\b(?:os\s+error\s+6|errno\s*=?\s*6)\b`)
 	enxioPattern    = regexp.MustCompile(`(?i)\benxio\b`)
 	enospcPattern   = regexp.MustCompile(`(?i)\b(?:enospc|os\s+error\s+28|errno\s*=?\s*28)\b`)
-	ptyContextRe    = regexp.MustCompile(`(?i)\b(?:pty|ptys|ptmx|tty|openpty|pseudoterminal)\b`)
+	ptyContextRe    = regexp.MustCompile(`(?i)(?:\b(?:pty|ptys|ptmx|tty|openpty|pseudoterminal)\b|/dev/(?:pts|ptmx|tty))`)
 )
 
 // PTYUsage summarizes host PTY allocation against kernel limits.
@@ -72,7 +72,7 @@ func IsPTYExhaustedError(err error) bool {
 		return false
 	}
 	if errors.Is(err, syscall.ENOSPC) {
-		return true
+		return ptyContextRe.MatchString(err.Error())
 	}
 	return matchesPTYExhaustedSignature(err.Error())
 }

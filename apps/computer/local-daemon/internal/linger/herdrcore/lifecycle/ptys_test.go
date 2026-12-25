@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"syscall"
@@ -35,8 +36,9 @@ func TestComputePTYReserve(t *testing.T) {
 func TestIsPTYExhaustedError(t *testing.T) {
 	exhausted := []error{
 		syscall.ENXIO,
-		syscall.ENOSPC,
 		fmt.Errorf("wrapped: %w", syscall.ENXIO),
+		fmt.Errorf("openpty failed: %w", syscall.ENOSPC),
+		&os.PathError{Op: "open", Path: "/dev/ptmx", Err: syscall.ENOSPC},
 		&herdrcore.Error{Code: -32000, Kind: herdrcore.ErrKindSpawnFailed, Message: "openpty failed: Device not configured (os error 6)"},
 		&herdrcore.Error{Code: -32000, Kind: herdrcore.ErrKindIO, Message: "ptmx allocation failed: os error 28"},
 		&herdrcore.Error{Code: -32000, Kind: "pty_exhausted", Message: "out of ptys"},
@@ -51,6 +53,8 @@ func TestIsPTYExhaustedError(t *testing.T) {
 	nonExhausted := []error{
 		nil,
 		errors.New("permission denied"),
+		syscall.ENOSPC,
+		&os.PathError{Op: "write", Path: "test.log", Err: syscall.ENOSPC},
 		&herdrcore.Error{Code: -32602, Kind: herdrcore.ErrKindInvalidParams, Message: "invalid cols"},
 		&herdrcore.Error{Code: -32000, Kind: herdrcore.ErrKindIO, Message: "connection refused (os error 61)"},
 		&herdrcore.Error{Code: -32000, Kind: herdrcore.ErrKindIO, Message: "operation timed out (os error 60)"},
