@@ -301,7 +301,7 @@ describe("Experimental features (Labs)", () => {
     expect(livingUiToggle).toBeChecked();
     expect(disableAllButton).toBeEnabled();
     // Standalone route feature exposes direct "Open" link when enabled.
-    const openLink = screen.getByRole("link", { name: "Open" });
+    const openLink = screen.getByRole("link", { name: /^Open / });
     expect(openLink.getAttribute("href")).toBe(
       "/t/tenant_1/library/life-alchemy",
     );

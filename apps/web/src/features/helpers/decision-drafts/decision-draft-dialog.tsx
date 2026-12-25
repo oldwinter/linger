@@ -14,6 +14,7 @@ import { documentDetailPath } from "@/features/rooms/files/document-detail-route
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { cn } from "@/lib/cn";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { uxMobile390Messages as ux } from "@/i18n/ux-mobile-390.messages";
 
 import {
@@ -435,6 +436,9 @@ export function DecisionDraftDialog({
                     </div>
                   </div>
                   <Button
+                    aria-label={t(a11y.reopenSavedDraftTarget, {
+                      title: saved.title || t(m.title),
+                    })}
                     className="shrink-0"
                     onClick={() => openSavedDraft(saved)}
                     size="compact"
@@ -570,7 +574,7 @@ export function DecisionDraftDialog({
                         aria-label={t(ux.removeMetric, {
                           metric: criterion.label,
                         })}
-                        className="rounded-md p-1 text-app-muted hover:bg-app-surface-soft hover:text-foreground"
+                        className="rounded-md p-1 text-app-muted hover:bg-app-surface-soft hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         data-voice-risk="never"
                         disabled={draft.criteria.length <= 1}
                         onClick={() =>
@@ -755,7 +759,7 @@ export function DecisionDraftDialog({
                     </span>
                     {draft.options.length > 1 ? (
                       <button
-                        className="shrink-0 rounded-md p-1 text-app-muted hover:bg-app-surface-soft hover:text-foreground"
+                        className="shrink-0 rounded-md p-1 text-app-muted hover:bg-app-surface-soft hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         data-voice-risk="never"
                         onClick={() =>
                           updateDraft((current) => ({
@@ -869,9 +873,11 @@ function SourceQuote({
           </Link>
         ) : null}
         <button
-          aria-label={`${t(m.removeSource)} ${index}`}
+          aria-label={t(a11y.removeSourceTarget, {
+            label: source.label || String(index),
+          })}
           data-voice-risk="never"
-          className="ml-auto shrink-0 rounded-md p-1 hover:bg-app-surface-soft hover:text-foreground"
+          className="ml-auto shrink-0 rounded-md p-1 hover:bg-app-surface-soft hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={onRemove}
           type="button"
         >

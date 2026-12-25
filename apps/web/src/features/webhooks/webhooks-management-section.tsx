@@ -26,6 +26,7 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { formatUpdatedAt } from "@/lib/date-format";
@@ -694,7 +695,7 @@ export function WebhooksManagementSection({
           <span className="min-w-0 flex-1 break-words">{notice.text}</span>
           <button
             aria-label={t(commonMessages.close)}
-            className="shrink-0 rounded p-0.5 opacity-80 hover:opacity-100"
+            className="shrink-0 rounded p-0.5 opacity-80 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-voice-close
             onClick={() => setNotice(null)}
             type="button"
@@ -984,6 +985,9 @@ export function WebhooksManagementSection({
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Button
+                      aria-label={t(a11y.editWebhookTarget, {
+                        name: endpoint.name,
+                      })}
                       onClick={() => {
                         setFormError(null);
                         setEditingEndpoint(endpoint);
@@ -997,6 +1001,12 @@ export function WebhooksManagementSection({
                     </Button>
                     <Button
                       aria-expanded={deliveriesOpen}
+                      aria-label={t(
+                        deliveriesOpen
+                          ? a11y.hideDeliveriesTarget
+                          : a11y.viewDeliveriesTarget,
+                        { name: endpoint.name },
+                      )}
                       data-testid={`webhook-deliveries-toggle-${endpoint.id}`}
                       data-voice-close
                       onClick={() =>
@@ -1016,6 +1026,9 @@ export function WebhooksManagementSection({
                       </span>
                     </Button>
                     <Button
+                      aria-label={t(a11y.rotateSecretTarget, {
+                        name: endpoint.name,
+                      })}
                       data-testid={`webhook-rotate-${endpoint.id}`}
                       onClick={() => {
                         setRotateError(null);
@@ -1031,6 +1044,9 @@ export function WebhooksManagementSection({
                   </div>
 
                   <Button
+                    aria-label={t(a11y.deleteWebhookTarget, {
+                      name: endpoint.name,
+                    })}
                     data-testid={`webhook-delete-${endpoint.id}`}
                     data-voice-risk="never"
                     onClick={() => {

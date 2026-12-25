@@ -15,7 +15,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
@@ -35,6 +35,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { dshExtensionsMessages as dm } from "../dsh-extensions.messages";
@@ -1034,6 +1035,10 @@ export function ToolDshExtensionsPanel() {
         <div className="flex flex-wrap items-center justify-end gap-2">
           {needsInstall && options?.allowInstall ? (
             <Button
+              aria-label={t(
+                isRowBusy ? a11y.installingExtension : a11y.installExtension,
+                { name: title },
+              )}
               data-testid={`dsh-extension-install-${entry.package_name}`}
               disabled={
                 anyMutationBusy ||
@@ -1167,10 +1172,14 @@ export function ToolDshExtensionsPanel() {
             <p className="text-xs leading-relaxed text-muted-foreground">
               {t(dm.noComputerDescription)}
             </p>
-            <Link to={computersHref}>
-              <Button size="compact" tone="secondary" type="button">
-                {t(dm.goToComputersAction)}
-              </Button>
+            <Link
+              className={buttonClassName({
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={computersHref}
+            >
+              {t(dm.goToComputersAction)}
             </Link>
           </div>
         </SettingsCard>
@@ -1250,10 +1259,14 @@ export function ToolDshExtensionsPanel() {
             <p className="text-xs leading-relaxed text-muted-foreground">
               {t(dm.notInstalledDescription)}
             </p>
-            <Link to={computersHref}>
-              <Button size="compact" tone="secondary" type="button">
-                {t(dm.goToComputersAction)}
-              </Button>
+            <Link
+              className={buttonClassName({
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={computersHref}
+            >
+              {t(dm.goToComputersAction)}
             </Link>
           </div>
         </SettingsCard>

@@ -368,14 +368,11 @@ export function SkillUploadDialog({
           </div>
         ) : (
           <div
-            aria-label={t(m.choosePackageFile)}
-            className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-6 py-8 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+            className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-8 text-center transition-colors ${
               dragActive
                 ? "border-foreground bg-muted/60"
                 : "border-app-border bg-muted/20 hover:border-border-hover hover:bg-muted/35"
             }`}
-            data-voice-risk="never"
-            onClick={openFilePicker}
             onDragLeave={() => setDragActive(false)}
             onDragOver={(event) => {
               event.preventDefault();
@@ -386,14 +383,6 @@ export function SkillUploadDialog({
               setDragActive(false);
               handleChosenFile(event.dataTransfer.files[0]);
             }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                openFilePicker();
-              }
-            }}
-            role="button"
-            tabIndex={0}
           >
             <span className="grid size-10 place-items-center rounded-full bg-app-surface text-app-ink shadow-xs">
               <Icon icon={Upload04Icon} size={18} />
@@ -407,16 +396,13 @@ export function SkillUploadDialog({
               aria-label={t(m.choosePackageFile)}
               className="sr-only"
               onChange={(event) => handleChosenFile(event.target.files?.[0])}
-              onClick={(event) => event.stopPropagation()}
               ref={fileInputRef}
               type="file"
             />
             <Button
               className="mt-4"
-              onClick={(event) => {
-                event.stopPropagation();
-                openFilePicker();
-              }}
+              data-voice-risk="never"
+              onClick={openFilePicker}
               size="compact"
               tone="secondary"
               type="button"

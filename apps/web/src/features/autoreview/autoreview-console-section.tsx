@@ -19,6 +19,7 @@ import {
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
 import {
   type AutoReviewClient,
@@ -670,7 +671,9 @@ export function AutoreviewConsoleSection({
                 </div>
                 {rule.source !== "enterprise" ? (
                   <Button
-                    aria-label={t(m.deleteRuleAction)}
+                    aria-label={t(a11y.deleteAutoreviewRuleTarget, {
+                      rule: rule.instruction,
+                    })}
                     data-testid={`autoreview-delete-rule-${rule.id}`}
                     data-voice-risk="never"
                     disabled={!overview.online || deleteRuleMutation.isPending}
@@ -773,6 +776,9 @@ export function AutoreviewConsoleSection({
                 </div>
                 {cat.auto_allowed || cat.clean_approval_streak > 0 ? (
                   <Button
+                    aria-label={t(a11y.revokeAutonomyTarget, {
+                      category: cat.category,
+                    })}
                     data-testid={`autonomy-revoke-${cat.category}`}
                     data-voice-risk="confirm"
                     disabled={revokeAutonomyMutation.isPending}

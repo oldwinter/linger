@@ -9,6 +9,7 @@ import {
 import { wikiDocumentPath } from "@/features/wiki/wiki-routes";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { impactMessages as m } from "./impact.messages";
 import { proposal, type Publication, type Scope } from "./model";
 import type { Submit } from "./read";
@@ -131,6 +132,7 @@ export function ReviewRow({
         );
   const suggestion =
     delta?.kind === "changed" ? (draft ?? proposal(item, delta.passage)) : "";
+  const targetTitle = publication?.title || item.source.relativePath;
   return (
     <article className="min-w-0 space-y-2 border-t border-border pt-3">
       <div className="flex flex-wrap items-baseline gap-2 text-xs font-medium">
@@ -191,6 +193,7 @@ export function ReviewRow({
           <div className="flex flex-wrap gap-1.5">
             {!deferred && delta?.kind === "changed" && canEdit && (
               <Button
+                aria-label={t(a11y.acceptImpactTarget, { title: targetTitle })}
                 size="compact"
                 tone="primary"
                 data-voice-risk="never"
@@ -208,6 +211,10 @@ export function ReviewRow({
             )}
             {fingerprint && (
               <Button
+                aria-label={t(
+                  deferred ? a11y.resumeImpactTarget : a11y.deferImpactTarget,
+                  { title: targetTitle },
+                )}
                 size="compact"
                 onClick={() =>
                   submit(item, {
@@ -221,6 +228,7 @@ export function ReviewRow({
             )}
             {item.previous && canEdit && (
               <Button
+                aria-label={t(a11y.undoImpactTarget, { title: targetTitle })}
                 size="compact"
                 data-voice-risk="never"
                 onClick={() => submit(item, { kind: "undo" })}
@@ -229,6 +237,10 @@ export function ReviewRow({
               </Button>
             )}
             <Button
+              aria-label={t(
+                item.locked ? a11y.unlockImpactTarget : a11y.lockImpactTarget,
+                { title: targetTitle },
+              )}
               size="compact"
               tone="ghost"
               data-voice-risk="never"
@@ -243,6 +255,9 @@ export function ReviewRow({
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span>{t(m.confirm)}</span>
           <Button
+            aria-label={t(a11y.confirmForgetImpactTarget, {
+              title: targetTitle,
+            })}
             size="compact"
             tone="danger"
             data-voice-risk="never"
@@ -255,7 +270,12 @@ export function ReviewRow({
           </Button>
         </div>
       ) : (
-        <Button size="compact" tone="ghost" onClick={() => setRemove(true)}>
+        <Button
+          aria-label={t(a11y.forgetImpactTarget, { title: targetTitle })}
+          size="compact"
+          tone="ghost"
+          onClick={() => setRemove(true)}
+        >
           {t(m.forget)}
         </Button>
       )}

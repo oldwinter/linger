@@ -20,8 +20,8 @@ import type {
   TeamHubRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
-import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
@@ -362,7 +362,9 @@ export function HelperWorkspaceBar({
                     helper.canWriteMaterials &&
                     onDeleteKnowledgeSource ? (
                       <Button
-                        aria-label={t(commonMessages.remove)}
+                        aria-label={t(a11y.removeMaterialTarget, {
+                          title: entry.title,
+                        })}
                         data-voice-risk="never"
                         onClick={() =>
                           onDeleteKnowledgeSource(entry.knowledgeSourceId!)
@@ -501,6 +503,9 @@ export function HelperWorkspaceBar({
                     </button>
                     {onCompleteGoal ? (
                       <Button
+                        aria-label={t(a11y.completeGoalTarget, {
+                          title: item.title,
+                        })}
                         disabled={isRunning || isWaiting}
                         onClick={() => onCompleteGoal(item)}
                         size="compact"

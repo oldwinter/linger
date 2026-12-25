@@ -22,6 +22,7 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import {
@@ -685,6 +686,12 @@ function HelperStyleMountRow({
         </p>
       </div>
       <Button
+        aria-label={t(
+          mountedSource
+            ? a11y.unmountStyleProfileTarget
+            : a11y.mountStyleProfileTarget,
+          { name: agentName },
+        )}
         data-testid={`style-mount-toggle-${agentId}`}
         disabled={!mountedSource && !markdown.trim()}
         loading={toggleMutation.isPending}

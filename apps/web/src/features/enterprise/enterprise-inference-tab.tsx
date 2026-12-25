@@ -24,6 +24,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
@@ -525,6 +526,12 @@ export function EnterpriseInferenceTab({
                         {canWrite ? (
                           <>
                             <Button
+                              aria-label={t(
+                                node.status === "active"
+                                  ? a11y.disableNodeTarget
+                                  : a11y.enableNodeTarget,
+                                { name: node.name },
+                              )}
                               disabled={updateNode.isPending}
                               onClick={() => {
                                 if (toggleNodePendingRef.current.has(node.id))
@@ -563,6 +570,9 @@ export function EnterpriseInferenceTab({
                               )}
                             </Button>
                             <Button
+                              aria-label={t(a11y.deleteNodeTarget, {
+                                name: node.name,
+                              })}
                               data-voice-risk="never"
                               onClick={() => setDeletingNode(node)}
                               size="compact"
@@ -649,6 +659,9 @@ export function EnterpriseInferenceTab({
                   </div>
                   {canWrite ? (
                     <Button
+                      aria-label={t(a11y.deleteQuotaTarget, {
+                        scope: quota.scope_id,
+                      })}
                       data-voice-risk="never"
                       disabled={deleteQuota.isPending}
                       onClick={() => {
@@ -797,6 +810,9 @@ export function EnterpriseInferenceTab({
                     </div>
                     {canWrite && !isRevoked ? (
                       <Button
+                        aria-label={t(a11y.revokeTokenTarget, {
+                          label: tok.label,
+                        })}
                         data-voice-risk="confirm"
                         onClick={() => setRevokingToken(tok)}
                         size="compact"

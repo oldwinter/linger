@@ -28,6 +28,7 @@ import {
 import { VoiceTtsSection } from "@/features/voice-settings/voice-tts-section";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { localModelsMessages } from "../local-models.messages";
@@ -554,6 +555,7 @@ function CrossPlatformEngineRow({
           <div className="flex shrink-0 items-center gap-1.5">
             {!engine.installed && engine.can_install ? (
               <Button
+                aria-label={t(a11y.installEngineTarget, { name: engine.name })}
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
@@ -573,6 +575,7 @@ function CrossPlatformEngineRow({
               engine.running ? (
                 engine.origin === "managed" ? (
                   <Button
+                    aria-label={t(a11y.stopEngineTarget, { name: engine.name })}
                     disabled={busy}
                     loading={pending}
                     onClick={() =>
@@ -590,6 +593,7 @@ function CrossPlatformEngineRow({
                 ) : null
               ) : (
                 <Button
+                  aria-label={t(a11y.startEngineTarget, { name: engine.name })}
                   disabled={busy}
                   loading={pending}
                   onClick={() =>
@@ -608,6 +612,9 @@ function CrossPlatformEngineRow({
             ) : null}
             {engine.installed && engine.can_uninstall ? (
               <Button
+                aria-label={t(a11y.uninstallEngineTarget, {
+                  name: engine.name,
+                })}
                 data-voice-risk="confirm"
                 disabled={busy}
                 loading={pending}
@@ -778,6 +785,7 @@ function CrossPlatformModelRow({
           <div className="flex shrink-0 items-center gap-1.5">
             {model.state === "downloading" ? (
               <Button
+                aria-label={t(a11y.cancelModelTarget, { name: model.name })}
                 disabled={pending}
                 loading={pending}
                 onClick={() =>
@@ -797,6 +805,7 @@ function CrossPlatformModelRow({
             model.state !== "downloading" &&
             model.can_download ? (
               <Button
+                aria-label={t(a11y.downloadModelTarget, { name: model.name })}
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
@@ -814,7 +823,8 @@ function CrossPlatformModelRow({
             ) : null}
             {model.installed && model.can_remove ? (
               <Button
-                data-voice-risk="confirm"
+                aria-label={t(a11y.removeModelTarget, { name: model.name })}
+                data-voice-risk="never"
                 disabled={busy}
                 loading={pending}
                 onClick={() =>

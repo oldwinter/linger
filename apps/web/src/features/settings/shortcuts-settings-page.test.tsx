@@ -254,7 +254,11 @@ describe("Shortcuts settings page", () => {
     expect(toggle).toHaveAttribute("aria-checked", "false");
 
     // Recording a new shortcut captures Cmd+Alt+K and saves it.
-    fireEvent.click(screen.getByRole("button", { name: "Change shortcut" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Change shortcut for Quick Note global shortcut",
+      }),
+    );
     fireEvent.keyDown(window, {
       altKey: true,
       code: "KeyK",
@@ -269,7 +273,11 @@ describe("Shortcuts settings page", () => {
     );
 
     // Reset default restores the built-in accelerator.
-    fireEvent.click(screen.getByRole("button", { name: "Reset default" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Reset shortcut for Quick Note global shortcut",
+      }),
+    );
     await waitFor(() =>
       expect(set).toHaveBeenCalledWith({
         accelerator: null,
@@ -407,7 +415,7 @@ describe("Shortcuts settings page", () => {
 
     // Remap Quick Panel shortcut via key capture.
     const changeButtons = screen.getAllByRole("button", {
-      name: "Change shortcut",
+      name: /^Change shortcut for /,
     });
     fireEvent.click(changeButtons[0]!);
     fireEvent.keyDown(window, {

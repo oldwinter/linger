@@ -15,6 +15,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { relativeTime } from "@/features/local-computer/computer-relative-time";
 import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import {
@@ -1039,6 +1040,9 @@ function CompanionDeviceRow({
         </div>
         {!confirming ? (
           <Button
+            aria-label={t(a11y.revokeDeviceTarget, {
+              device: device.deviceName,
+            })}
             data-voice-risk="confirm"
             disabled={busy}
             onClick={onRequestRevoke}
@@ -1065,6 +1069,9 @@ function CompanionDeviceRow({
               {t(commonMessages.cancel)}
             </Button>
             <Button
+              aria-label={t(a11y.confirmRevokeDeviceTarget, {
+                device: device.deviceName,
+              })}
               data-voice-risk="confirm"
               disabled={busy}
               onClick={onConfirmRevoke}

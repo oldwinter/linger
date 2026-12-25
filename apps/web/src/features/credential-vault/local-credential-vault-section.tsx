@@ -20,6 +20,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { CredentialVaultEntryDialog } from "./credential-vault-entry-dialog";
@@ -487,7 +488,7 @@ export function LocalCredentialVaultSection({
               />
               <input
                 aria-label={t(m.searchPlaceholder)}
-                className="h-9 w-full rounded-lg border border-border bg-background pr-3 pl-8 text-xs text-foreground focus:border-ring focus:outline-none"
+                className="h-9 w-full rounded-lg border border-border bg-background pr-3 pl-8 text-xs text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onChange={(event) => setSearchQuery(event.target.value)}
                 placeholder={t(m.searchPlaceholder)}
                 type="search"
@@ -507,7 +508,7 @@ export function LocalCredentialVaultSection({
                 <button
                   aria-pressed={kindFilter === filterKey}
                   className={cn(
-                    "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                    "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     kindFilter === filterKey
                       ? "bg-app-hover text-app-ink"
                       : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -626,6 +627,13 @@ export function LocalCredentialVaultSection({
 
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <Button
+                          aria-label={t(
+                            isRevealed
+                              ? a11y.hideCredentialTarget
+                              : a11y.revealCredentialTarget,
+                            { title: entry.title },
+                          )}
+                          aria-pressed={isRevealed}
                           data-voice-risk="never"
                           loading={revealingRef === entry.vault_ref}
                           onClick={() =>
@@ -642,6 +650,9 @@ export function LocalCredentialVaultSection({
                           {isRevealed ? t(m.hideAction) : t(m.revealAction)}
                         </Button>
                         <Button
+                          aria-label={t(a11y.editCredentialTarget, {
+                            title: entry.title,
+                          })}
                           data-voice-risk="never"
                           onClick={() => void handleOpenEdit(entry)}
                           size="compact"
@@ -654,6 +665,10 @@ export function LocalCredentialVaultSection({
                         {isConfirmingDelete ? (
                           <>
                             <Button
+                              aria-label={t(
+                                a11y.confirmDeleteCredentialTarget,
+                                { title: entry.title },
+                              )}
                               data-voice-risk="never"
                               loading={mutating}
                               onClick={() => void handleDelete(entry.vault_ref)}
@@ -676,7 +691,9 @@ export function LocalCredentialVaultSection({
                           </>
                         ) : (
                           <Button
-                            aria-label={`${t(m.deleteAction)} ${entry.title}`}
+                            aria-label={t(a11y.deleteCredentialTarget, {
+                              title: entry.title,
+                            })}
                             data-voice-risk="never"
                             onClick={() => setConfirmDeleteRef(entry.vault_ref)}
                             size="compact"

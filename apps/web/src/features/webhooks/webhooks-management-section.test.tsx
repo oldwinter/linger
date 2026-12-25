@@ -1273,7 +1273,7 @@ describe("WebhooksManagementSection", () => {
 
     // P2-6: Editing contains in dialog sends only filter_patch { contains: null } (not whole filters).
     capturedPatchBody = null;
-    fireEvent.click(within(card).getByRole("button", { name: "Edit & rules" }));
+    fireEvent.click(within(card).getByRole("button", { name: /^Edit / }));
     const editDialog = await screen.findByRole("dialog", {
       name: "Edit webhook",
     });

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { desktopPinnedCards } from "@/app/desktop-shell";
@@ -9,6 +9,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { mirrorStyles } from "@/features/rooms/chat/voice-mode/voice-pip";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 import { useFloatingLivePanel } from "./live-panel-floating-store";
 import { closeTearOff, useTearOff } from "./tear-off";
 import { tearOffMessages as m } from "./tear-off-entry.messages";
@@ -72,6 +73,15 @@ export function TearOffHost({
   );
 }
 
+const TEAR_OFF_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
 function TearOffHostActive({
   tenantId,
   rooms,
@@ -82,15 +92,81 @@ function TearOffHostActive({
   const active = useTearOff();
   const t = useT();
   const popup = active?.popup;
+  const asideRef = useRef<HTMLElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const isActiveForTenant = Boolean(
+    active && active.source.tenantId === tenantId,
+  );
+  const isPopoutWindow = Boolean(popup && !popup.closed);
   useEffect(() => () => closeTearOff(), [tenantId]);
   useEffect(() => {
     if (!popup || popup.closed) return;
     return mirrorStyles(popup.document);
   }, [popup]);
+  useEffect(() => {
+    if (!isActiveForTenant) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposition(event)
+      ) {
+        event.preventDefault();
+        closeTearOff();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    if (popup && !popup.closed) {
+      popup.addEventListener("keydown", onKeyDown);
+    }
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (popup && !popup.closed) {
+        popup.removeEventListener("keydown", onKeyDown);
+      }
+    };
+  }, [isActiveForTenant, popup]);
+  useEffect(() => {
+    if (!isActiveForTenant || isPopoutWindow) return;
+    const aside = asideRef.current;
+    const currentActive = document.activeElement;
+    openerRef.current =
+      currentActive instanceof HTMLElement &&
+      currentActive !== document.body &&
+      currentActive !== document.documentElement &&
+      !aside?.contains(currentActive)
+        ? currentActive
+        : null;
+    if (aside) {
+      const firstFocusable = aside.querySelector<HTMLElement>(
+        TEAR_OFF_FOCUSABLE_SELECTOR,
+      );
+      (firstFocusable ?? aside).focus();
+    }
+    return () => {
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (!opener) return;
+      queueMicrotask(() => {
+        if (aside?.isConnected) return;
+        const activeAfter = document.activeElement;
+        if (
+          activeAfter !== null &&
+          activeAfter !== document.body &&
+          activeAfter !== document.documentElement
+        ) {
+          return;
+        }
+        if (opener.isConnected && !opener.closest("[inert]")) {
+          opener.focus();
+        }
+      });
+    };
+  }, [isActiveForTenant, isPopoutWindow]);
   const editor = useQuery({
     queryKey: ["tear-off-editor"],
     queryFn: loadEditor,
-    enabled: active?.source.tenantId === tenantId,
+    enabled: isActiveForTenant,
     staleTime: Infinity,
     retry: false,
     networkMode: "always",
@@ -98,7 +174,6 @@ function TearOffHostActive({
   if (!active || active.source.tenantId !== tenantId) return null;
   const Card = editor.data;
   const source = active.source;
-  const isPopoutWindow = Boolean(popup && !popup.closed);
   const content = Card ? (
     <Card
       isPopoutWindow={isPopoutWindow}
@@ -122,8 +197,10 @@ function TearOffHostActive({
   if (popup && !popup.closed) return createPortal(content, popup.document.body);
   return createPortal(
     <aside
-      className="fixed inset-x-2 bottom-2 z-50 mx-auto h-[min(90dvh,42rem)] max-w-md overflow-hidden rounded-2xl border border-border bg-card shadow-lg sm:right-5 sm:left-auto sm:w-96"
       aria-label={t(m.action)}
+      className="fixed inset-x-2 bottom-2 z-50 mx-auto h-[min(90dvh,42rem)] max-w-md overflow-hidden rounded-2xl border border-border bg-card shadow-lg focus:outline-none sm:right-5 sm:left-auto sm:w-96"
+      ref={asideRef}
+      tabIndex={-1}
     >
       {content}
     </aside>,

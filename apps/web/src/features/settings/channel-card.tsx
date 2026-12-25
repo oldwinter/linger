@@ -172,14 +172,9 @@ export function ChannelCard({
         />
 
         {canExpand ? (
-          <button
-            aria-controls={bodyId}
-            aria-expanded={showBody}
-            aria-label={title}
-            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={onToggleExpanded}
-            tabIndex={-1}
-            type="button"
+          <span
+            aria-hidden="true"
+            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60"
           >
             <Icon
               className={cn(
@@ -189,7 +184,7 @@ export function ChannelCard({
               icon={ArrowDown01Icon}
               size={14}
             />
-          </button>
+          </span>
         ) : null}
       </div>
 
