@@ -13,6 +13,7 @@ import {
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -33,6 +34,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard, type ChannelStatusTone } from "./channel-card";
@@ -541,8 +543,15 @@ function WeChatChannelCard({
     if (hasError) setOpen(true);
   }
   const [copiedId, setCopiedId] = useState(false);
+  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const copyTimer = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    if (!binding) {
+      setConfirmDisconnectOpen(false);
+    }
+  }, [binding]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -673,7 +682,7 @@ function WeChatChannelCard({
           data-voice-risk="never"
           disabled={busy}
           loading={disconnecting}
-          onClick={onDisconnect}
+          onClick={() => setConfirmDisconnectOpen(true)}
           size="compact"
           tone="danger"
           type="button"
@@ -684,6 +693,23 @@ function WeChatChannelCard({
             : t(channelsMessages.disconnect)}
         </Button>
       </div>
+      {confirmDisconnectOpen ? (
+        <ConfirmDialog
+          confirmLabel={t(uxr.channelDisconnectConfirm)}
+          confirmTone="danger"
+          description={t(uxr.channelDisconnectDescription, {
+            channel: t(channelsMessages.wechatName),
+          })}
+          error={actionError ? t(channelsMessages.actionFailed) : null}
+          onCancel={() => setConfirmDisconnectOpen(false)}
+          onConfirm={onDisconnect}
+          pending={disconnecting}
+          title={t(uxr.channelDisconnectTitle, {
+            channel: t(channelsMessages.wechatName),
+          })}
+          voiceRisk="never"
+        />
+      ) : null}
     </ChannelCard>
   );
 }
@@ -907,9 +933,26 @@ export function ChannelsSettingsPage() {
 
       <div className="mt-6 flex min-w-0 flex-col gap-4" ref={cardsContainerRef}>
         {channelsQuery.isError ? (
-          <FormFeedback tone="danger">
-            {t(channelsMessages.loadFailed)}
-          </FormFeedback>
+          <div
+            className="flex flex-wrap items-center justify-between gap-2"
+            data-testid="channels-load-error"
+          >
+            <div className="min-w-0 flex-1">
+              <FormFeedback tone="danger">
+                {t(channelsMessages.loadFailed)}
+              </FormFeedback>
+            </div>
+            <Button
+              data-testid="channels-load-retry"
+              loading={channelsQuery.isFetching}
+              onClick={() => void channelsQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(uxr.channelRetryLoad)}
+            </Button>
+          </div>
         ) : null}
 
         {openIMessage && !hasDesktopIMessageBridge ? (
@@ -1001,7 +1044,7 @@ export function ChannelsSettingsPage() {
               <FeishuChannelCard
                 available={Boolean(data?.available)}
                 binding={feishuBinding}
-                defaultOpen={openParam ? openFeishu : !feishuBinding}
+                defaultOpen={openFeishu}
                 headerAction={viewChatAction("feishu")}
                 loading={channelsQuery.isPending}
               />
@@ -1011,7 +1054,7 @@ export function ChannelsSettingsPage() {
               <SlackChannelCard
                 available={Boolean(data?.available)}
                 binding={slackBinding}
-                defaultOpen={openParam ? openSlack : !slackBinding}
+                defaultOpen={openSlack}
                 headerAction={viewChatAction("slack")}
                 loading={channelsQuery.isPending}
               />
@@ -1020,7 +1063,7 @@ export function ChannelsSettingsPage() {
               <DingTalkChannelCard
                 available={Boolean(data?.available)}
                 binding={dingtalkBinding}
-                defaultOpen={openParam ? openDingTalk : !dingtalkBinding}
+                defaultOpen={openDingTalk}
                 headerAction={viewChatAction("dingtalk")}
                 loading={channelsQuery.isPending}
               />
@@ -1029,7 +1072,7 @@ export function ChannelsSettingsPage() {
               <MatrixChannelCard
                 available={Boolean(data?.available)}
                 binding={matrixBinding}
-                defaultOpen={openParam ? openMatrix : !matrixBinding}
+                defaultOpen={openMatrix}
                 headerAction={viewChatAction("matrix")}
                 loading={channelsQuery.isPending}
               />
@@ -1038,7 +1081,7 @@ export function ChannelsSettingsPage() {
               <MattermostChannelCard
                 available={Boolean(data?.available)}
                 binding={mattermostBinding}
-                defaultOpen={openParam ? openMattermost : !mattermostBinding}
+                defaultOpen={openMattermost}
                 headerAction={viewChatAction("mattermost")}
                 loading={channelsQuery.isPending}
               />

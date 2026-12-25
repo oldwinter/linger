@@ -50,6 +50,7 @@ import {
 } from "@/features/settings/settings-ui";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
@@ -64,6 +65,7 @@ import {
 
 const MIN_PORT = 1024;
 const MAX_PORT = 65535;
+const AUTO_HIDE_API_KEY_MS = 30_000;
 const EMPTY_MODELS: readonly DesktopUnifiedGatewayModelEntry[] = [];
 
 /** Settings › Unified Gateway: local OpenAI / Responses / Anthropic gateway control surface. */
@@ -91,12 +93,17 @@ export function UnifiedGatewayPage() {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
   const [resetKeyOpen, setResetKeyOpen] = useState(false);
+  const [confirmLanEnableOpen, setConfirmLanEnableOpen] = useState(false);
+  const [confirmStopOpen, setConfirmStopOpen] = useState(false);
   const [enteringGatewayMode, setEnteringGatewayMode] = useState(false);
   const [busyConfirmCount, setBusyConfirmCount] = useState<number | null>(null);
   const [revealedSecretState, setRevealedSecretState] = useState<{
     readonly version: string;
     readonly value: string;
+    readonly revealedAt: number;
   } | null>(null);
+  const [secretAutoHiddenNotice, setSecretAutoHiddenNotice] = useState(false);
+  const [secretRemainingSeconds, setSecretRemainingSeconds] = useState(30);
   const [loadingSecret, setLoadingSecret] = useState(false);
   const [portDraft, setPortDraft] = useState<string | null>(null);
   const [portValidationError, setPortValidationError] = useState<string | null>(
@@ -149,6 +156,30 @@ export function UnifiedGatewayPage() {
       prev && prev.version === keyVersion ? prev : null,
     );
   }, [keyVersion]);
+
+  // Auto-hide revealed Gateway API key after 30s and clean up timers on hide/unmount.
+  useEffect(() => {
+    if (!revealedSecret || !revealedSecretState) return;
+    const deadline = revealedSecretState.revealedAt + AUTO_HIDE_API_KEY_MS;
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setSecretRemainingSeconds(remaining);
+    };
+    updateRemaining();
+    const hideTimer = window.setTimeout(
+      () => {
+        secretReqSeqRef.current += 1;
+        setRevealedSecretState(null);
+        setSecretAutoHiddenNotice(true);
+      },
+      Math.max(0, deadline - Date.now()),
+    );
+    const tickInterval = window.setInterval(updateRemaining, 1_000);
+    return () => {
+      window.clearTimeout(hideTimer);
+      window.clearInterval(tickInterval);
+    };
+  }, [revealedSecret, revealedSecretState]);
 
   const effectivePort = status?.boundPort ?? status?.port ?? 23333;
   const displayedPortDraft = portDraft ?? String(status?.port ?? 23333);
@@ -232,9 +263,11 @@ export function UnifiedGatewayPage() {
       return bridge.stop();
     },
     onSuccess: (res) => {
+      setConfirmStopOpen(false);
       applyStatusResult(res);
     },
     onError: () => {
+      setConfirmStopOpen(false);
       setActionError(t(m.errorGeneric));
     },
   });
@@ -245,6 +278,9 @@ export function UnifiedGatewayPage() {
       return bridge.updateConfig(patch);
     },
     onSuccess: (res, patch) => {
+      if (patch.lanEnabled) {
+        setConfirmLanEnableOpen(false);
+      }
       const ok = applyStatusResult(res, patch.port);
       if (
         ok &&
@@ -261,6 +297,7 @@ export function UnifiedGatewayPage() {
       }
     },
     onError: () => {
+      setConfirmLanEnableOpen(false);
       setActionError(t(m.errorGeneric));
     },
   });
@@ -291,9 +328,11 @@ export function UnifiedGatewayPage() {
       if (mountedRef.current) {
         secretReqSeqRef.current += 1;
         setLoadingSecret(false);
+        setSecretAutoHiddenNotice(false);
         setRevealedSecretState({
           version: nextVersion,
           value: res.data.apiKey,
+          revealedAt: Date.now(),
         });
       }
       return {
@@ -375,12 +414,14 @@ export function UnifiedGatewayPage() {
     if (revealedSecret !== null) {
       secretReqSeqRef.current += 1;
       setRevealedSecretState(null);
+      setSecretAutoHiddenNotice(false);
       setLoadingSecret(false);
       return;
     }
     const seq = ++secretReqSeqRef.current;
     const expectedVersion = keyVersionRef.current;
     setLoadingSecret(true);
+    setSecretAutoHiddenNotice(false);
     try {
       const secret = await fetchRawSecret();
       if (
@@ -391,7 +432,11 @@ export function UnifiedGatewayPage() {
         return;
       }
       if (secret) {
-        setRevealedSecretState({ version: expectedVersion, value: secret });
+        setRevealedSecretState({
+          version: expectedVersion,
+          value: secret,
+          revealedAt: Date.now(),
+        });
       }
     } finally {
       if (mountedRef.current && secretReqSeqRef.current === seq) {
@@ -421,6 +466,7 @@ export function UnifiedGatewayPage() {
     if (!nextOpen) {
       secretReqSeqRef.current += 1;
       setRevealedSecretState(null);
+      setSecretAutoHiddenNotice(false);
       setLoadingSecret(false);
     }
     setAdvancedOpen(nextOpen);
@@ -632,7 +678,7 @@ export function UnifiedGatewayPage() {
               data-voice-risk="never"
               disabled={!status.daemonReachable || isBusyToggle}
               loading={stopMutation.isPending}
-              onClick={() => stopMutation.mutate()}
+              onClick={() => setConfirmStopOpen(true)}
               size="default"
               tone="secondary"
             >
@@ -919,12 +965,11 @@ export function UnifiedGatewayPage() {
                 disabled={!status.daemonReachable || configMutation.isPending}
                 onChange={(event) => {
                   const nextLan = event.target.checked;
-                  configMutation.mutate({
-                    lanEnabled: nextLan,
-                    ...(nextLan
-                      ? { allowUnauthenticatedLocalhost: false }
-                      : {}),
-                  });
+                  if (nextLan) {
+                    setConfirmLanEnableOpen(true);
+                    return;
+                  }
+                  configMutation.mutate({ lanEnabled: false });
                 }}
                 role="switch"
                 type="checkbox"
@@ -1105,66 +1150,89 @@ export function UnifiedGatewayPage() {
                 <SettingRow
                   description={t(m.apiKeyDescription)}
                   footer={
-                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                      <code
-                        className="min-w-0 flex-1 truncate rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-foreground"
-                        data-testid="unified-gateway-api-key-value"
-                      >
-                        {revealedSecret ?? (status.maskedApiKey || "—")}
-                      </code>
-                      <Button
-                        aria-label={t(
-                          revealedSecret ? m.apiKeyHideAria : m.apiKeyShowAria,
-                        )}
-                        data-testid="unified-gateway-api-key-reveal"
-                        data-voice-risk="never"
-                        disabled={
-                          !status.hasApiKey ||
-                          (revealedSecret === null && loadingSecret)
-                        }
-                        onClick={() => void handleToggleRevealSecret()}
-                        size="compactIcon"
-                        tone="secondary"
-                      >
-                        <Icon
-                          icon={revealedSecret ? ViewOffSlashIcon : ViewIcon}
-                          size={14}
-                        />
-                      </Button>
-                      <Button
-                        aria-label={t(m.apiKeyCopyAria)}
-                        data-testid="unified-gateway-api-key-copy"
-                        data-voice-risk="never"
-                        disabled={!status.hasApiKey || loadingSecret}
-                        onClick={() => void handleCopyApiKey()}
-                        size="compactIcon"
-                        tone="secondary"
-                      >
-                        <Icon
-                          className={
-                            copiedId === "api-key"
-                              ? "text-app-success"
-                              : undefined
+                    <div className="mt-2.5 flex flex-col gap-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <code
+                          className="min-w-0 flex-1 truncate rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-foreground"
+                          data-testid="unified-gateway-api-key-value"
+                        >
+                          {revealedSecret ?? (status.maskedApiKey || "—")}
+                        </code>
+                        <Button
+                          aria-label={t(
+                            revealedSecret
+                              ? m.apiKeyHideAria
+                              : m.apiKeyShowAria,
+                          )}
+                          data-testid="unified-gateway-api-key-reveal"
+                          data-voice-risk="never"
+                          disabled={
+                            !status.hasApiKey ||
+                            (revealedSecret === null && loadingSecret)
                           }
-                          icon={
-                            copiedId === "api-key" ? Tick02Icon : Copy01Icon
+                          onClick={() => void handleToggleRevealSecret()}
+                          size="compactIcon"
+                          tone="secondary"
+                        >
+                          <Icon
+                            icon={revealedSecret ? ViewOffSlashIcon : ViewIcon}
+                            size={14}
+                          />
+                        </Button>
+                        <Button
+                          aria-label={t(m.apiKeyCopyAria)}
+                          data-testid="unified-gateway-api-key-copy"
+                          data-voice-risk="never"
+                          disabled={!status.hasApiKey || loadingSecret}
+                          onClick={() => void handleCopyApiKey()}
+                          size="compactIcon"
+                          tone="secondary"
+                        >
+                          <Icon
+                            className={
+                              copiedId === "api-key"
+                                ? "text-app-success"
+                                : undefined
+                            }
+                            icon={
+                              copiedId === "api-key" ? Tick02Icon : Copy01Icon
+                            }
+                            size={14}
+                          />
+                        </Button>
+                        <Button
+                          data-testid="unified-gateway-api-key-reset"
+                          data-voice-risk="never"
+                          disabled={
+                            !status.daemonReachable ||
+                            rotateKeyMutation.isPending
                           }
-                          size={14}
-                        />
-                      </Button>
-                      <Button
-                        data-testid="unified-gateway-api-key-reset"
-                        data-voice-risk="never"
-                        disabled={
-                          !status.daemonReachable || rotateKeyMutation.isPending
-                        }
-                        onClick={() => setResetKeyOpen(true)}
-                        size="compact"
-                        tone="secondary"
-                      >
-                        <Icon icon={RefreshIcon} size={13} />
-                        <span>{t(m.apiKeyResetButton)}</span>
-                      </Button>
+                          onClick={() => setResetKeyOpen(true)}
+                          size="compact"
+                          tone="secondary"
+                        >
+                          <Icon icon={RefreshIcon} size={13} />
+                          <span>{t(m.apiKeyResetButton)}</span>
+                        </Button>
+                      </div>
+                      {revealedSecret ? (
+                        <p
+                          className="text-[11px] tabular-nums text-muted-foreground"
+                          data-testid="unified-gateway-api-key-autohide"
+                        >
+                          {t(uxr.gatewayKeyAutoHideHint, {
+                            seconds: secretRemainingSeconds,
+                          })}
+                        </p>
+                      ) : secretAutoHiddenNotice ? (
+                        <p
+                          className="text-[11px] text-muted-foreground"
+                          data-testid="unified-gateway-api-key-autohidden"
+                          role="status"
+                        >
+                          {t(uxr.gatewayKeyAutoHiddenNotice)}
+                        </p>
+                      ) : null}
                     </div>
                   }
                   label={
@@ -1275,6 +1343,37 @@ export function UnifiedGatewayPage() {
         open={docsOpen}
         status={status}
       />
+
+      {confirmLanEnableOpen ? (
+        <ConfirmDialog
+          confirmLabel={t(uxr.gatewayLanEnableConfirm)}
+          confirmTone="danger"
+          description={t(uxr.gatewayLanEnableDescription)}
+          onCancel={() => setConfirmLanEnableOpen(false)}
+          onConfirm={() =>
+            configMutation.mutate({
+              lanEnabled: true,
+              allowUnauthenticatedLocalhost: false,
+            })
+          }
+          pending={configMutation.isPending}
+          title={t(uxr.gatewayLanEnableTitle)}
+          voiceRisk="never"
+        />
+      ) : null}
+
+      {confirmStopOpen ? (
+        <ConfirmDialog
+          confirmLabel={t(uxr.gatewayStopConfirm)}
+          confirmTone="danger"
+          description={t(uxr.gatewayStopDescription)}
+          onCancel={() => setConfirmStopOpen(false)}
+          onConfirm={() => stopMutation.mutate()}
+          pending={stopMutation.isPending}
+          title={t(uxr.gatewayStopTitle)}
+          voiceRisk="never"
+        />
+      ) : null}
 
       {resetKeyOpen ? (
         <ConfirmDialog

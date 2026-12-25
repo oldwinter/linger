@@ -54,6 +54,8 @@ export function ConfirmDialog({
       footer={
         <>
           <Button
+            data-autofocus=""
+            data-voice-close=""
             disabled={pending}
             onClick={handleCancel}
             size="compact"

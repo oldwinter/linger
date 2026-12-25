@@ -60,18 +60,22 @@ function isFocusableTarget(
   );
 }
 
-function firstFocusable(root: Element | null): HTMLElement | null {
+function focusableElements(root: Element | null): HTMLElement[] {
   if (!root) {
-    return null;
+    return [];
   }
 
+  const elements: HTMLElement[] = [];
   for (const element of root.querySelectorAll<HTMLElement>(focusableSelector)) {
     if (!element.closest("[inert]")) {
-      return element;
+      elements.push(element);
     }
   }
+  return elements;
+}
 
-  return null;
+function firstFocusable(root: Element | null): HTMLElement | null {
+  return focusableElements(root)[0] ?? null;
 }
 
 function captureActiveOpener(): HTMLElement | null {
@@ -209,6 +213,13 @@ export function ModalDialog({
       }
     } else {
       dialog.setAttribute("open", "");
+      const target =
+        dialog.querySelector<HTMLElement>("[data-autofocus]") ??
+        firstFocusable(dialog.querySelector(".app-dialog-body")) ??
+        firstFocusable(dialog.querySelector(".app-dialog-footer")) ??
+        closeButtonRef.current ??
+        firstFocusable(dialog);
+      target?.focus();
     }
 
     return () => {
@@ -277,9 +288,48 @@ export function ModalDialog({
       data-size={size}
       hidden={!open}
       onCancel={(event) => {
-        if (event.target !== event.currentTarget) return;
+        if (event.target !== event.currentTarget || event.defaultPrevented) {
+          return;
+        }
         event.preventDefault();
         (onCancel ?? onClose)();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          if (event.defaultPrevented) return;
+          const dialog = dialogRef.current;
+          if (dialog && typeof dialog.showModal !== "function") {
+            event.preventDefault();
+            (onCancel ?? onClose)();
+          }
+          return;
+        }
+        if (event.key !== "Tab") return;
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const focusables = focusableElements(dialog);
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (
+            active === first ||
+            active === dialog ||
+            !(active instanceof Node) ||
+            !dialog.contains(active)
+          ) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (
+          active === last ||
+          !(active instanceof Node) ||
+          !dialog.contains(active)
+        ) {
+          event.preventDefault();
+          first.focus();
+        }
       }}
       ref={dialogRef}
     >

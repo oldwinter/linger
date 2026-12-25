@@ -8,6 +8,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { cn } from "@/lib/cn";
 
 import { credentialVaultMessages as m } from "./credential-vault.messages";
@@ -185,8 +186,9 @@ export function CredentialVaultEntryDialog({
       clearSecretInputs();
       onClose();
     } catch (cause) {
-      clearSecretInputs();
-      setError(errorMessage(cause));
+      // Preserve typed password / TOTP inputs on save failure so the user can
+      // fix validation or network errors and retry without re-typing secrets.
+      setError(errorMessage(cause) || t(uxr.vaultSaveFailedFallback));
     } finally {
       savingRef.current = false;
       setBusy(false);

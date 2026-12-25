@@ -19,6 +19,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { formatDateTime } from "@/lib/date-format";
 
 import { companionMessages as m } from "./companion.messages";
@@ -90,6 +91,7 @@ export function CompanionGardenSection({
     string | null
   >(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [domainDrafts, setDomainDrafts] = useState<Record<string, string>>({});
   const [domainResponses, setDomainResponses] = useState<
     Record<string, CompanionGardenCustomDomainResponse>
@@ -231,6 +233,7 @@ export function CompanionGardenSection({
 
   const copyText = async (key: string, value: string) => {
     window.clearTimeout(copyTimerRef.current);
+    setCopyError(null);
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKey(key);
@@ -240,6 +243,7 @@ export function CompanionGardenSection({
       );
     } catch {
       setCopiedKey(null);
+      setCopyError(t(uxr.copyFailed));
     }
   };
 
@@ -288,6 +292,9 @@ export function CompanionGardenSection({
       title={t(m.gardenSectionTitle)}
     >
       {notice ? <FormFeedback tone="success">{notice}</FormFeedback> : null}
+      {copyError ? (
+        <FormFeedback tone="danger">{copyError}</FormFeedback>
+      ) : null}
       {exportWarning ? (
         <FormFeedback tone="danger">{exportWarning}</FormFeedback>
       ) : null}

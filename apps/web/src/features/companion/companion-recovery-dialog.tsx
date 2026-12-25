@@ -17,6 +17,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
@@ -35,6 +36,7 @@ import {
 export type CompanionRecoveryDialogMode = "generate" | "unlock";
 
 const COPY_FEEDBACK_MS = 1_800;
+const AUTO_HIDE_RECOVERY_MS = 30_000;
 
 /**
  * Displays a one-time 24-word BIP-39 Recovery Kit (with clipboard copy and
@@ -61,6 +63,9 @@ export function CompanionRecoveryDialog({
   const [generated, setGenerated] =
     useState<CompanionRecoveryPhraseResponse | null>(null);
   const [wordsVisible, setWordsVisible] = useState(true);
+  const [wordsRevealedAt, setWordsRevealedAt] = useState<number | null>(null);
+  const [wordsRemainingSeconds, setWordsRemainingSeconds] = useState(30);
+  const [wordsAutoHiddenNotice, setWordsAutoHiddenNotice] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -103,6 +108,37 @@ export function CompanionRecoveryDialog({
   const generateInFlightRef = useRef(false);
   const unlockInFlightRef = useRef(false);
   const saveKitInFlightRef = useRef(false);
+  const pendingUnlockMnemonicRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      pendingUnlockMnemonicRef.current = null;
+    };
+  }, []);
+
+  // Auto-hide revealed recovery mnemonic after 30s and clean up timers on hide/close/unmount.
+  useEffect(() => {
+    if (!generated || !wordsVisible || wordsRevealedAt === null) return;
+    const deadline = wordsRevealedAt + AUTO_HIDE_RECOVERY_MS;
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setWordsRemainingSeconds(remaining);
+    };
+    updateRemaining();
+    const hideTimer = window.setTimeout(
+      () => {
+        setWordsVisible(false);
+        setWordsRevealedAt(null);
+        setWordsAutoHiddenNotice(true);
+      },
+      Math.max(0, deadline - Date.now()),
+    );
+    const tickInterval = window.setInterval(updateRemaining, 1_000);
+    return () => {
+      window.clearTimeout(hideTimer);
+      window.clearInterval(tickInterval);
+    };
+  }, [generated, wordsRevealedAt, wordsVisible]);
 
   const generateMutation = useMutation({
     mutationFn: () =>
@@ -112,6 +148,8 @@ export function CompanionRecoveryDialog({
     onSuccess: (response) => {
       setGenerated(response);
       setWordsVisible(true);
+      setWordsRevealedAt(Date.now());
+      setWordsAutoHiddenNotice(false);
       setSaveMessage(null);
       void invalidateCompanionQueries(queryClient, tenantId);
     },
@@ -121,13 +159,9 @@ export function CompanionRecoveryDialog({
   });
 
   const unlockMutation = useMutation({
-    mutationFn: ({
-      mnemonic,
-      vaultId,
-    }: {
-      readonly mnemonic: string;
-      readonly vaultId: string;
-    }) => {
+    mutationFn: ({ vaultId }: { readonly vaultId: string }) => {
+      const mnemonic = pendingUnlockMnemonicRef.current ?? "";
+      pendingUnlockMnemonicRef.current = null;
       const trimmedVaultId = vaultId.trim();
       return initializeCompanionRecoveryPhrase(client, tenantId, {
         action: "unlock",
@@ -140,6 +174,7 @@ export function CompanionRecoveryDialog({
       void invalidateCompanionQueries(queryClient, tenantId);
     },
     onSettled: () => {
+      pendingUnlockMnemonicRef.current = null;
       unlockInFlightRef.current = false;
     },
   });
@@ -197,8 +232,8 @@ export function CompanionRecoveryDialog({
       return;
     }
     unlockInFlightRef.current = true;
+    pendingUnlockMnemonicRef.current = unlockInput;
     unlockMutation.mutate({
-      mnemonic: unlockInput,
       vaultId: unlockVaultId,
     });
   }
@@ -327,7 +362,12 @@ export function CompanionRecoveryDialog({
                 </CompanionMetaRow>
                 <Button
                   data-voice-risk="never"
-                  onClick={() => setWordsVisible((visible) => !visible)}
+                  onClick={() => {
+                    const nextVisible = !wordsVisible;
+                    setWordsAutoHiddenNotice(false);
+                    setWordsVisible(nextVisible);
+                    setWordsRevealedAt(nextVisible ? Date.now() : null);
+                  }}
                   size="compact"
                   tone="ghost"
                 >
@@ -342,6 +382,25 @@ export function CompanionRecoveryDialog({
                   </span>
                 </Button>
               </div>
+
+              {wordsVisible ? (
+                <p
+                  className="text-[11px] tabular-nums text-muted-foreground"
+                  data-testid="companion-recovery-autohide"
+                >
+                  {t(uxr.recoveryAutoHideHint, {
+                    seconds: wordsRemainingSeconds,
+                  })}
+                </p>
+              ) : wordsAutoHiddenNotice ? (
+                <p
+                  className="text-[11px] text-muted-foreground"
+                  data-testid="companion-recovery-autohidden"
+                  role="status"
+                >
+                  {t(uxr.recoveryAutoHiddenNotice)}
+                </p>
+              ) : null}
 
               <ol
                 className="grid grid-cols-2 gap-2 rounded-xl border border-border bg-muted/40 p-3 sm:grid-cols-3"

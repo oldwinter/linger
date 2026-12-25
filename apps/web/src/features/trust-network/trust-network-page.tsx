@@ -19,10 +19,11 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { fieldControlClassName } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
@@ -36,6 +37,9 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { QrCodeGraphic } from "@/features/settings/qr-code-graphic";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
+import { writeClipboardText } from "@/lib/clipboard";
+import { cn } from "@/lib/cn";
 
 import {
   trustExchangesQueryOptions,
@@ -51,6 +55,36 @@ import { trustNetworkMessages as m } from "./trust-network.messages";
 
 type TrustNetworkTab = "contacts" | "approvals" | "groups";
 type ProtocolChoice = "schedule_availability" | "file_transfer" | "task_sync";
+type TrustDestructiveAction =
+  | { readonly kind: "revoke-peer"; readonly id: string; readonly name: string }
+  | {
+      readonly kind: "close-group";
+      readonly id: string;
+      readonly title: string;
+    }
+  | {
+      readonly kind: "revoke-invite";
+      readonly id: string;
+      readonly label: string;
+    };
+
+function formatRemainingCountdown(
+  expiresAt: string | undefined,
+  nowMs: number,
+): string | null {
+  if (!expiresAt) return null;
+  const targetMs = Date.parse(expiresAt);
+  if (!Number.isFinite(targetMs)) return null;
+  const remainingSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  if (remainingSec <= 0) return "0:00";
+  const hours = Math.floor(remainingSec / 3600);
+  const minutes = Math.floor((remainingSec % 3600) / 60);
+  const seconds = remainingSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
 
 function parseTab(raw: string | null): TrustNetworkTab {
   if (raw === "contacts" || raw === "approvals" || raw === "groups") {
@@ -244,10 +278,38 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState("");
   const [groupMsgBody, setGroupMsgBody] = useState("");
+  const [pendingConfirm, setPendingConfirm] =
+    useState<TrustDestructiveAction | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const groups = Array.isArray(groupsQuery.data?.items)
     ? groupsQuery.data.items.filter(Boolean)
     : [];
+  const rawInvites = Array.isArray(invitesQuery.data?.items)
+    ? invitesQuery.data.items.filter(Boolean)
+    : [];
+  const hasLiveCountdown =
+    rawInvites.some(
+      (inv) => inv.status === "pending" && Boolean(inv.expires_at),
+    ) ||
+    groups.some((grp) => grp.status === "active" && Boolean(grp.expires_at));
+
+  useEffect(() => {
+    if (!hasLiveCountdown) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [hasLiveCountdown]);
   const effectiveGroupId = selectedGroupId || groups[0]?.id || "";
   const groupMessagesQuery = useQuery({
     ...trustGroupMessagesQueryOptions(client, tenantId, effectiveGroupId),
@@ -367,9 +429,13 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   }
 
   async function handleRevokeInvite(inviteId: string) {
-    await runLockedAction(`revokeInvite:${inviteId}`, () =>
+    const res = await runLockedAction(`revokeInvite:${inviteId}`, () =>
       mutations.revokeInvite.mutateAsync(inviteId),
     );
+    if (res.ok) {
+      setPendingConfirm(null);
+      setConfirmError(null);
+    }
   }
 
   async function handleRedeemInvite(e: FormEvent) {
@@ -410,9 +476,13 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   }
 
   async function handleRevokePeer(peerId: string) {
-    await runLockedAction(`revokePeer:${peerId}`, () =>
+    const res = await runLockedAction(`revokePeer:${peerId}`, () =>
       mutations.revokePeer.mutateAsync(peerId),
     );
+    if (res.ok) {
+      setPendingConfirm(null);
+      setConfirmError(null);
+    }
   }
 
   async function handleApproveExchange(
@@ -503,9 +573,54 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   }
 
   async function handleCloseGroup(groupId: string) {
-    await runLockedAction(`closeGroup:${groupId}`, () =>
+    const res = await runLockedAction(`closeGroup:${groupId}`, () =>
       mutations.closeGroup.mutateAsync(groupId),
     );
+    if (res.ok) {
+      setPendingConfirm(null);
+      setConfirmError(null);
+    }
+  }
+
+  async function handleCopyInviteCode(code: string) {
+    try {
+      await writeClipboardText(code);
+      if (!mountedRef.current) return;
+      setFeedback({
+        tone: "info",
+        text: t(m.copiedCodeNotice),
+      });
+    } catch {
+      if (!mountedRef.current) return;
+      setFeedback({
+        tone: "danger",
+        text: t(uxr.copyFailed),
+      });
+    }
+  }
+
+  const confirmPending =
+    (pendingConfirm?.kind === "revoke-peer" &&
+      mutations.revokePeer.isPending) ||
+    (pendingConfirm?.kind === "close-group" &&
+      mutations.closeGroup.isPending) ||
+    (pendingConfirm?.kind === "revoke-invite" &&
+      mutations.revokeInvite.isPending);
+
+  async function handleConfirmDestructiveAction() {
+    if (!pendingConfirm || confirmPending) return;
+    setConfirmError(null);
+    try {
+      if (pendingConfirm.kind === "revoke-peer") {
+        await handleRevokePeer(pendingConfirm.id);
+      } else if (pendingConfirm.kind === "close-group") {
+        await handleCloseGroup(pendingConfirm.id);
+      } else {
+        await handleRevokeInvite(pendingConfirm.id);
+      }
+    } catch (err) {
+      setConfirmError(errorMessage(err));
+    }
   }
 
   async function handleSendGroupMessage(e: FormEvent) {
@@ -595,7 +710,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
             <p className="text-[11px] text-muted-foreground">
               {t(m.statActivePeers)}
             </p>
-            <p className="text-base font-semibold text-foreground">
+            <p className="text-base font-semibold tabular-nums text-foreground">
               {status.active_peer_count}
             </p>
           </div>
@@ -603,7 +718,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
             <p className="text-[11px] text-muted-foreground">
               {t(m.statPendingApprovals)}
             </p>
-            <p className="text-base font-semibold text-foreground">
+            <p className="text-base font-semibold tabular-nums text-foreground">
               {status.pending_approval_count}
             </p>
           </div>
@@ -611,7 +726,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
             <p className="text-[11px] text-muted-foreground">
               {t(m.statPendingConsent)}
             </p>
-            <p className="text-base font-semibold text-foreground">
+            <p className="text-base font-semibold tabular-nums text-foreground">
               {status.pending_consent_count}
             </p>
           </div>
@@ -619,7 +734,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
             <p className="text-[11px] text-muted-foreground">
               {t(m.statIsolatedGroups)}
             </p>
-            <p className="text-base font-semibold text-foreground">
+            <p className="text-base font-semibold tabular-nums text-foreground">
               {status.active_group_count}
             </p>
           </div>
@@ -703,18 +818,8 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                     <Button
                       className="shrink-0"
                       onClick={() => {
-                        if (
-                          latestInvite.invite_code &&
-                          typeof navigator !== "undefined" &&
-                          navigator.clipboard
-                        ) {
-                          void navigator.clipboard.writeText(
-                            latestInvite.invite_code,
-                          );
-                          setFeedback({
-                            tone: "info",
-                            text: t(m.copiedCodeNotice),
-                          });
+                        if (latestInvite.invite_code) {
+                          void handleCopyInviteCode(latestInvite.invite_code);
                         }
                       }}
                       size="compact"
@@ -738,32 +843,53 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                 </p>
               ) : (
                 <ul className="space-y-2">
-                  {invites.map((inv) => (
-                    <li
-                      className="flex items-center justify-between gap-2 rounded-xl border border-border/70 px-3 py-2 text-xs"
-                      key={inv.id}
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate font-medium text-foreground">
-                          {inv.label || inv.id}
-                        </p>
-                        <p className="text-[11px] text-muted-foreground">
-                          {t(inviteStatusMessage(inv.status))}
-                        </p>
-                      </div>
-                      {inv.status === "pending" ? (
-                        <Button
-                          data-voice-risk="confirm"
-                          disabled={mutations.revokeInvite.isPending}
-                          onClick={() => void handleRevokeInvite(inv.id)}
-                          size="compact"
-                          tone="danger"
-                        >
-                          {t(m.revokeInviteAction)}
-                        </Button>
-                      ) : null}
-                    </li>
-                  ))}
+                  {invites.map((inv) => {
+                    const countdown =
+                      inv.status === "pending"
+                        ? formatRemainingCountdown(inv.expires_at, nowMs)
+                        : null;
+                    return (
+                      <li
+                        className="flex items-center justify-between gap-2 rounded-xl border border-border/70 px-3 py-2 text-xs"
+                        key={inv.id}
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-foreground">
+                            {inv.label || inv.id}
+                          </p>
+                          <p className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <span>{t(inviteStatusMessage(inv.status))}</span>
+                            {countdown ? (
+                              <span
+                                className="font-mono tabular-nums"
+                                data-testid={`trust-invite-countdown-${inv.id}`}
+                              >
+                                · {t(uxr.trustExpiresIn, { time: countdown })}
+                              </span>
+                            ) : null}
+                          </p>
+                        </div>
+                        {inv.status === "pending" ? (
+                          <Button
+                            data-voice-risk="never"
+                            disabled={mutations.revokeInvite.isPending}
+                            onClick={() => {
+                              setConfirmError(null);
+                              setPendingConfirm({
+                                kind: "revoke-invite",
+                                id: inv.id,
+                                label: inv.label || inv.id,
+                              });
+                            }}
+                            size="compact"
+                            tone="danger"
+                          >
+                            {t(m.revokeInviteAction)}
+                          </Button>
+                        ) : null}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -906,9 +1032,16 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                         ) : null}
                         {peer.status !== "revoked" ? (
                           <Button
-                            data-voice-risk="confirm"
+                            data-voice-risk="never"
                             disabled={mutations.revokePeer.isPending}
-                            onClick={() => void handleRevokePeer(peer.id)}
+                            onClick={() => {
+                              setConfirmError(null);
+                              setPendingConfirm({
+                                kind: "revoke-peer",
+                                id: peer.id,
+                                name: peer.display_name,
+                              });
+                            }}
                             size="compact"
                             tone="danger"
                           >
@@ -1396,66 +1529,102 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
               </p>
             ) : (
               <ul className="space-y-2">
-                {groups.map((grp) => (
-                  <li
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/20 p-3"
-                    data-trust-group-card={grp.id}
-                    key={grp.id}
-                  >
-                    <button
-                      className="min-w-0 flex-1 text-left"
-                      onClick={() => setSelectedGroupId(grp.id)}
-                      type="button"
+                {groups.map((grp) => {
+                  const isSelected = grp.id === effectiveGroupId;
+                  const groupCountdown =
+                    grp.status === "active"
+                      ? formatRemainingCountdown(grp.expires_at, nowMs)
+                      : null;
+                  return (
+                    <li
+                      className={cn(
+                        "flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 transition-colors",
+                        isSelected
+                          ? "border-primary bg-primary/10 ring-1 ring-primary/30"
+                          : "border-border/80 bg-muted/20 hover:bg-muted/35",
+                      )}
+                      data-selected={isSelected ? "true" : "false"}
+                      data-trust-group-card={grp.id}
+                      key={grp.id}
                     >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-foreground">
-                          {grp.title}
-                        </span>
-                        <StatusPill
-                          tone={grp.status === "active" ? "success" : "neutral"}
-                        >
-                          {grp.status === "active"
-                            ? t(m.groupStatusActive)
-                            : grp.status === "closed"
-                              ? t(m.groupStatusClosed)
-                              : t(m.statusUnknown)}
-                        </StatusPill>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        {grp.purpose}
-                      </p>
-                      <div className="mt-1 flex flex-wrap gap-1">
-                        {!grp.allow_personal_memory ? (
-                          <StatusPill tone="neutral">
-                            {t(m.lockMemoryOff)}
-                          </StatusPill>
-                        ) : null}
-                        {!grp.allow_local_vault ? (
-                          <StatusPill tone="neutral">
-                            {t(m.lockVaultOff)}
-                          </StatusPill>
-                        ) : null}
-                        {!grp.allow_personal_connectors ? (
-                          <StatusPill tone="neutral">
-                            {t(m.lockConnectorsOff)}
-                          </StatusPill>
-                        ) : null}
-                      </div>
-                    </button>
-                    {grp.status === "active" ? (
-                      <Button
-                        data-voice-risk="never"
-                        disabled={mutations.closeGroup.isPending}
-                        onClick={() => void handleCloseGroup(grp.id)}
-                        size="compact"
-                        tone="danger"
+                      <button
+                        aria-current={isSelected ? "true" : undefined}
+                        className="min-w-0 flex-1 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => setSelectedGroupId(grp.id)}
+                        type="button"
                       >
-                        <Icon icon={Delete02Icon} size={13} />
-                        {t(m.closeGroupAction)}
-                      </Button>
-                    ) : null}
-                  </li>
-                ))}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium text-foreground">
+                            {grp.title}
+                          </span>
+                          {isSelected ? (
+                            <StatusPill tone="info">
+                              {t(uxr.trustSelectedGroupBadge)}
+                            </StatusPill>
+                          ) : null}
+                          <StatusPill
+                            tone={
+                              grp.status === "active" ? "success" : "neutral"
+                            }
+                          >
+                            {grp.status === "active"
+                              ? t(m.groupStatusActive)
+                              : grp.status === "closed"
+                                ? t(m.groupStatusClosed)
+                                : t(m.statusUnknown)}
+                          </StatusPill>
+                          {groupCountdown ? (
+                            <span
+                              className="font-mono text-[11px] tabular-nums text-muted-foreground"
+                              data-testid={`trust-group-countdown-${grp.id}`}
+                            >
+                              {t(uxr.trustExpiresIn, { time: groupCountdown })}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          {grp.purpose}
+                        </p>
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {!grp.allow_personal_memory ? (
+                            <StatusPill tone="neutral">
+                              {t(m.lockMemoryOff)}
+                            </StatusPill>
+                          ) : null}
+                          {!grp.allow_local_vault ? (
+                            <StatusPill tone="neutral">
+                              {t(m.lockVaultOff)}
+                            </StatusPill>
+                          ) : null}
+                          {!grp.allow_personal_connectors ? (
+                            <StatusPill tone="neutral">
+                              {t(m.lockConnectorsOff)}
+                            </StatusPill>
+                          ) : null}
+                        </div>
+                      </button>
+                      {grp.status === "active" ? (
+                        <Button
+                          data-voice-risk="never"
+                          disabled={mutations.closeGroup.isPending}
+                          onClick={() => {
+                            setConfirmError(null);
+                            setPendingConfirm({
+                              kind: "close-group",
+                              id: grp.id,
+                              title: grp.title,
+                            });
+                          }}
+                          size="compact"
+                          tone="danger"
+                        >
+                          <Icon icon={Delete02Icon} size={13} />
+                          {t(m.closeGroupAction)}
+                        </Button>
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             )}
 
@@ -1507,6 +1676,42 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
             ) : null}
           </section>
         </div>
+      ) : null}
+      {pendingConfirm ? (
+        <ConfirmDialog
+          confirmLabel={
+            pendingConfirm.kind === "revoke-peer"
+              ? t(uxr.trustRevokePeerConfirm)
+              : pendingConfirm.kind === "close-group"
+                ? t(uxr.trustCloseGroupConfirm)
+                : t(uxr.trustRevokeInviteConfirm)
+          }
+          confirmTone="danger"
+          description={
+            pendingConfirm.kind === "revoke-peer"
+              ? t(uxr.trustRevokePeerDescription, { name: pendingConfirm.name })
+              : pendingConfirm.kind === "close-group"
+                ? t(uxr.trustCloseGroupDescription)
+                : t(uxr.trustRevokeInviteDescription)
+          }
+          error={confirmError}
+          onCancel={() => {
+            setConfirmError(null);
+            setPendingConfirm(null);
+          }}
+          onConfirm={() => void handleConfirmDestructiveAction()}
+          pending={confirmPending}
+          title={
+            pendingConfirm.kind === "revoke-peer"
+              ? t(uxr.trustRevokePeerTitle, { name: pendingConfirm.name })
+              : pendingConfirm.kind === "close-group"
+                ? t(uxr.trustCloseGroupTitle, { title: pendingConfirm.title })
+                : t(uxr.trustRevokeInviteTitle, {
+                    label: pendingConfirm.label,
+                  })
+          }
+          voiceRisk="never"
+        />
       ) : null}
     </main>
   );
