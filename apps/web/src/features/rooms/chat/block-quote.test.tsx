@@ -115,18 +115,23 @@ describe("Block quotes", () => {
     const raw = source.segments.map((s) => s.content).join("");
     source.raw_message = raw;
     const stage = vi.fn();
+    const client = new QueryClient();
     const view = (concise: boolean) => (
-      <BlockQuoteSource.Provider value={{ body: raw, message: source, stage }}>
-        {concise ? (
-          <ConciseReplyCard body={raw} segments={source.segments} />
-        ) : (
-          <MessageMarkdown
-            authorKind="agent"
-            body={raw}
-            segments={source.segments}
-          />
-        )}
-      </BlockQuoteSource.Provider>
+      <QueryClientProvider client={client}>
+        <BlockQuoteSource.Provider
+          value={{ body: raw, message: source, stage }}
+        >
+          {concise ? (
+            <ConciseReplyCard body={raw} segments={source.segments} />
+          ) : (
+            <MessageMarkdown
+              authorKind="agent"
+              body={raw}
+              segments={source.segments}
+            />
+          )}
+        </BlockQuoteSource.Provider>
+      </QueryClientProvider>
     );
     const { rerender } = render(view(true));
     fireEvent.click(screen.getAllByRole("button", { name: /Table card/i })[1]!);

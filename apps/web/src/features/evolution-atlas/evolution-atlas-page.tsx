@@ -1090,7 +1090,6 @@ export function EvolutionAtlasPage() {
                   aria-label={t(m.clearSearch)}
                   className="absolute right-2 inline-flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:text-foreground"
                   data-testid="evolution-clear-search"
-                  data-voice-risk="confirm"
                   onClick={() => setQuery("")}
                   title={t(m.clearSearch)}
                   type="button"
@@ -1146,7 +1145,6 @@ export function EvolutionAtlasPage() {
             {hasActiveFilters && visibleNodes.length > 0 ? (
               <Button
                 data-testid="evolution-reset-filters"
-                data-voice-risk="confirm"
                 onClick={handleResetFilters}
                 size="compact"
                 tone="ghost"
@@ -1169,7 +1167,7 @@ export function EvolutionAtlasPage() {
                   : "border-border bg-card text-muted-foreground hover:border-app-border-strong hover:text-foreground",
               )}
               data-testid="evolution-inspector-toggle"
-              data-voice-close
+              data-voice-close={desktopInspectorOpen ? "" : undefined}
               onClick={handleToggleDesktopInspector}
               title={
                 desktopInspectorOpen
@@ -1280,7 +1278,6 @@ export function EvolutionAtlasPage() {
                 </p>
                 <Button
                   data-testid="evolution-empty-reset"
-                  data-voice-risk="confirm"
                   onClick={handleResetFilters}
                   size="compact"
                   tone="secondary"

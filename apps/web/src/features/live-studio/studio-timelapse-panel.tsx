@@ -573,7 +573,6 @@ export function StudioTimelapsePanel({
                 : "text-app-muted hover:text-app-ink"
             }`}
             data-testid="aspect-ratio-16-9"
-            data-voice-risk="confirm"
             onClick={() => setAspectRatio("16:9")}
             type="button"
           >
@@ -587,7 +586,6 @@ export function StudioTimelapsePanel({
                 : "text-app-muted hover:text-app-ink"
             }`}
             data-testid="aspect-ratio-9-16"
-            data-voice-risk="confirm"
             onClick={() => setAspectRatio("9:16")}
             type="button"
           >
@@ -667,7 +665,6 @@ export function StudioTimelapsePanel({
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button
               className="rounded-lg bg-app-surface"
-              data-voice-risk="confirm"
               onClick={() => {
                 setPreviewSample(true);
                 const initial = reducedMotion ? 0.94 : 0.45;
@@ -715,7 +712,6 @@ export function StudioTimelapsePanel({
           {/* Playback transport, optional muted-by-default soundscape toggle, & scrubber */}
           <div className="flex flex-wrap items-center gap-2.5">
             <Button
-              data-voice-risk="confirm"
               disabled={reducedMotion}
               onClick={() => {
                 if (playing) {
@@ -738,12 +734,7 @@ export function StudioTimelapsePanel({
               <Icon icon={playing ? PauseIcon : PlayIcon} size={14} />
               <span>{playing ? t(m.timelapsePause) : t(m.timelapsePlay)}</span>
             </Button>
-            <Button
-              data-voice-risk="confirm"
-              onClick={startReplay}
-              size="compact"
-              tone="ghost"
-            >
+            <Button onClick={startReplay} size="compact" tone="ghost">
               <Icon icon={RefreshIcon} size={14} />
               <span>{t(m.timelapseReplay)}</span>
             </Button>

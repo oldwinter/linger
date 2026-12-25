@@ -121,6 +121,30 @@ const notActions: Record<string, string> = {
     "toggles the inline HUD Island preview pill in place; it closes no dialog or panel",
   "/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx: herdrCoreUx.promptCardSubmit":
     "submits a terminal interactive prompt reply (intentionally marked stricter data-voice-risk='never')",
+  "/src/features/agents/package/agent-package-trial-modal.tsx: agentPackage.trialDiscardAction":
+    "closes the unsaved sandbox trial modal without persisting changes (marked data-voice-close='')",
+  "/src/features/companion/companion-conflict-dialog.tsx: companion.conflictDismissAction":
+    "resolves a sync conflict by dismissing it (marked data-voice-risk='never'); it closes no dialog or panel by itself",
+  "/src/features/companion/companion-recovery-dialog.tsx: companion.recoveryHideWords":
+    "toggles recovery phrase visibility in place (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/evolution-atlas/evolution-atlas-page.tsx: evolutionAtlas.clearFilters":
+    "clears read-only search and lineage filters in place; it mutates no data",
+  "/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-automations-section.tsx: agentTaskSidebarArchivedLingerx.tidyMemoryArchivedHint":
+    "tooltip explaining an archived assistant's memory is paused; clicking only opens the read-only memory view",
+  "/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-up-next-section.tsx: agentTaskSidebar.upNextDismiss":
+    "30-day blacklists a proactive Look Around suggestion (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/team-bots/team-bots-page.tsx: teamBots.leakGuardStrictOption":
+    "dropdown option raising anti-leak protection ('Strict block'); describes privacy guard mode, not a destructive ban",
+  "/src/features/team-bots/team-bots-page.tsx: teamBots.leakGuardStrictBadge":
+    "status badge inside a read-only team bot selection card; clicking only selects the bot to inspect",
+  "/src/features/unified-gateway/unified-gateway-page.tsx: unifiedGateway.apiKeyHideAria":
+    "toggles local gateway API key secret visibility in place (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/webhooks/webhook-deliveries-panel.tsx: webhooks.deliveryHidePayload":
+    "folds the inline delivery payload summary in place; it closes no dialog or panel",
+  "/src/features/webhooks/webhook-deliveries-panel.tsx: webhooks.deliveryShowPayload":
+    "expands the read-only webhook payload summary ('Payload' is not a payment action)",
+  "/src/features/work-items/task-budget.tsx: taskBudget.exhausted":
+    "status line inside the read-only <summary> disclosure; clicking only expands or collapses budget details",
 };
 
 type Need = "confirm" | "never" | "close";
@@ -167,8 +191,14 @@ function hasMarker(tag: JsxTag, need: Need) {
   if (!marker) return false;
   if (need === "close") return true;
   const value = marker.initializer;
-  // A value worked out at render time is trusted; a literal must match.
-  return !value || !ts.isStringLiteral(value) || value.text === need;
+  // A value worked out at render time is trusted; a literal must match or be
+  // strictly stronger (`never` always satisfies `confirm`).
+  return (
+    !value ||
+    !ts.isStringLiteral(value) ||
+    value.text === need ||
+    (need === "confirm" && value.text === "never")
+  );
 }
 
 /** The JSX tag a name inside it names: an attribute's tag or a text's control. */
@@ -214,7 +244,11 @@ function itemMarker(item: ts.ObjectLiteralExpression, need: Need) {
   if (!property) return false;
   if (need === "close" || !ts.isPropertyAssignment(property)) return true;
   const value = property.initializer;
-  return !ts.isStringLiteral(value) || value.text === need;
+  return (
+    !ts.isStringLiteral(value) ||
+    value.text === need ||
+    (need === "confirm" && value.text === "never")
+  );
 }
 
 /** `m` for `import { fooMessages as m }` or `const m = fooMessages`. */

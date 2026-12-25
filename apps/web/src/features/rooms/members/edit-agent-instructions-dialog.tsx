@@ -52,6 +52,7 @@ export function EditAgentInstructionsDialog({
           </Button>
           {canEdit ? (
             <Button
+              data-voice-risk="never"
               disabled={disabled || !value.trim() || !changed}
               form={formId}
               loading={isPending}

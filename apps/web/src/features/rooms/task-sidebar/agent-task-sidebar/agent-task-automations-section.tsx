@@ -238,7 +238,6 @@ export function AgentTaskAutomationsSection({
             aria-label={t(m.tidyMemoryOpenLabel)}
             className="group/row flex min-h-7 w-full items-center gap-2 rounded-sm px-2 py-1 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             data-testid="agent-tidy-memory-row"
-            data-voice-risk="never"
             onClick={onOpenMemory}
             title={t(
               assistantArchived

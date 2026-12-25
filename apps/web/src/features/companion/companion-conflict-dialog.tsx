@@ -79,11 +79,16 @@ export function CompanionConflictDialog({
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <Button disabled={busy} onClick={onClose} tone="secondary">
+            <Button
+              data-voice-close=""
+              disabled={busy}
+              onClick={onClose}
+              tone="secondary"
+            >
               {t(commonMessages.cancel)}
             </Button>
             <Button
-              data-voice-close
+              data-voice-risk="never"
               disabled={busy}
               onClick={() => triggerResolve({ resolution: "dismiss" })}
               size="compact"
@@ -95,6 +100,7 @@ export function CompanionConflictDialog({
           <div className="flex flex-wrap items-center gap-2">
             {mergeMode ? (
               <Button
+                data-voice-risk="never"
                 loading={busy}
                 onClick={() =>
                   triggerResolve({
@@ -124,6 +130,7 @@ export function CompanionConflictDialog({
                   <span>{t(m.conflictEditMergedAction)}</span>
                 </Button>
                 <Button
+                  data-voice-risk="never"
                   disabled={busy}
                   onClick={() => triggerResolve({ resolution: "keep_remote" })}
                   size="compact"
@@ -132,6 +139,7 @@ export function CompanionConflictDialog({
                   {t(m.conflictKeepRemoteAction)}
                 </Button>
                 <Button
+                  data-voice-risk="never"
                   loading={busy}
                   onClick={() => triggerResolve({ resolution: "keep_local" })}
                   size="compact"

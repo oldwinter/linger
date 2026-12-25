@@ -454,6 +454,7 @@ function SetupAppRow({
         ) : app && showConnections ? (
           <CardButton
             aria-label={t(cardsMessages.connectApp, { name })}
+            data-voice-risk="never"
             disabled={
               !interactive || !flow.canStart(app) || flow.connection.isPending
             }
@@ -818,6 +819,7 @@ function SetupReplies({
   return (
     <>
       <CardButton
+        data-voice-risk="never"
         disabled={decision.submitting}
         onClick={() => void decision.submit({ decision: "skipped" })}
         tone="subtle"
@@ -825,6 +827,7 @@ function SetupReplies({
         {t(onDone ? cardsMessages.skip : cardsMessages.skipForNow)}
       </CardButton>
       <CardButton
+        data-voice-risk="never"
         disabled={decision.submitting || confirmDisabled}
         onClick={
           onDone ?? (() => void decision.submit({ decision: "connected" }))

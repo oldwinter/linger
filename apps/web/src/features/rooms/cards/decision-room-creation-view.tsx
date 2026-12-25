@@ -47,8 +47,10 @@ export function RoomCreationDecision(props: RoomMessageCardProps) {
         reasonMode="required"
         words={{
           approve: cardsMessages.createRoom,
+          approveRisk: "never",
           approved: cardsMessages.created,
           deny: cardsMessages.dontCreate,
+          denyRisk: "never",
           denied: cardsMessages.notCreated,
           running: cardsMessages.creating,
         }}
