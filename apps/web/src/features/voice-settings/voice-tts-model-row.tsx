@@ -355,6 +355,7 @@ function TtsModelListItem({
   const supportedOnHost = isPhase3VoiceModelSupportedOnHost(model.id, host);
   const hintId = useId();
   const downloadProps = {
+    onClick: downloadHint?.onRepair ?? onDownload,
     "aria-describedby": downloadHint || !supportedOnHost ? hintId : undefined,
     disabled:
       !canAct ||
@@ -370,7 +371,6 @@ function TtsModelListItem({
           <Button
             aria-label={`${t(m.ttsModelActionDownload)} ${label}`}
             {...downloadProps}
-            onClick={onDownload}
             size="compact"
             tone="subtle"
           >
@@ -392,7 +392,6 @@ function TtsModelListItem({
           <Button
             aria-label={`${t(m.ttsModelActionRetry)} ${label}`}
             {...downloadProps}
-            onClick={onDownload}
             size="compact"
             tone="secondary"
           >
@@ -451,6 +450,7 @@ function TtsModelListItem({
         <>
           <VoiceModelEngineMetadataStrip
             hint={downloadHint?.message}
+            onRecheck={downloadHint?.onRecheck}
             hintId={hintId}
             host={host}
             modelId={model.id}

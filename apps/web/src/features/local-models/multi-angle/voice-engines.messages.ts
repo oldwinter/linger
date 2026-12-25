@@ -21,10 +21,13 @@ export const localModelsVoiceEnginesMessages = defineMessages(
     platformUnsupportedTtsHint:
       "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer.",
     platformUnknown:
-      "This computer hasn’t reported its chip yet. Reopen this page in a moment.",
+      "This computer hasn’t reported its chip yet. Check the connection and try again shortly.",
     downloadChecking: "Checking this computer’s voice support…",
     downloadUnknown:
-      "Couldn’t confirm voice support. Check the connection and reopen this page.",
+      "Couldn’t confirm voice support. Check the connection and try again.",
+    checkAgain: "Check again",
+    recheckInstalled:
+      "The model is installed. Check again to see if it’s ready.",
     downloadOffline: "This computer is offline. Reconnect it to download.",
     downloadAirgap:
       "Downloads are paused in Air-Gapped Mode. You can still use installed models.",
@@ -37,9 +40,19 @@ export const localModelsVoiceEnginesMessages = defineMessages(
       "The voice tools can’t be installed. Check for updates on this computer.",
     engineIncluded:
       "The required voice tools will be installed with the model.",
-    spaceUnknown: "Check the free space on this computer and reopen this page.",
+    repairEngine:
+      "The model is already here. Retry to install only the missing voice tools.",
+    repairFailed:
+      "The voice tools couldn’t be installed. Check the connection and retry.",
+    engineBusy: "Voice tools are being updated. Check again shortly.",
+    spaceUnknown:
+      "The computer will check free space where the model is saved when you download.",
+    spaceRefused:
+      "The last download ran out of space. Free up space where models are saved and retry.",
+    spaceClose:
+      "The last estimate was short by less than 0.1 GB. Download to check the current free space.",
     spaceLow:
-      "The download needs about {size} GB of free space, including temporary files. Free up space and reopen this page.",
+      "The last estimate was short by about {size} GB. Download to check the current free space.",
     repoSourcePrefix: "Source: {repo}",
 
     // Bilingual mixed-read TTS preview

@@ -1,14 +1,14 @@
+import { Button } from "@/components/ui/button";
 import type { TeamHubLocalTtsVoice } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import type { LocalModelHost } from "../local-models-queries";
 import { localModelsVoiceEnginesMessages as m } from "./voice-engines.messages";
 
 export interface VoiceHostPlatform {
-  readonly platform?: LocalModelHost["platform"];
+  readonly platform?: string | null;
   readonly arch?: string | null;
   readonly os?: string | null;
 }
@@ -125,9 +125,10 @@ function appleSiliconSupport(
   host: VoiceHostPlatform | null | undefined,
 ): boolean | undefined {
   // TeamHub projects LocalModelHost.platform. The audio probe calls it os.
-  const platform = (host?.platform ?? host?.os ?? "").trim().toLowerCase();
+  const platform = (host?.platform?.trim() || host?.os?.trim())?.toLowerCase();
   const arch = (host?.arch ?? "").trim().toLowerCase();
-  if (platform === "windows" || platform === "linux") return false;
+  if (platform === "windows" || platform === "win32" || platform === "linux")
+    return false;
   if (platform !== "darwin") return undefined;
   if (arch === "arm64" || arch === "aarch64") return true;
   if (arch === "x86_64" || arch === "amd64" || arch === "x64") return false;
@@ -173,11 +174,13 @@ export function formatPhase3TtsVoiceLabel(
 export function VoiceModelEngineMetadataStrip({
   hint,
   hintId,
+  onRecheck,
   host,
   modelId,
 }: {
   readonly hint?: string;
   readonly hintId: string;
+  readonly onRecheck?: () => void;
   readonly host?: VoiceHostPlatform | null;
   readonly modelId: string;
 }) {
@@ -185,14 +188,9 @@ export function VoiceModelEngineMetadataStrip({
   const meta = getPhase3VoiceModelMeta(modelId);
   const supported = isPhase3VoiceModelSupportedOnHost(modelId, host);
   const message =
-    hint ??
-    (!supported && meta?.unsupportedHint
-      ? t(
-          appleSiliconSupport(host) === undefined
-            ? m.platformUnknown
-            : meta.unsupportedHint,
-        )
-      : undefined);
+    meta?.unsupportedHint && appleSiliconSupport(host) === false
+      ? t(meta.unsupportedHint)
+      : (hint ?? (!supported ? t(m.platformUnknown) : undefined));
   const description = message ? (
     <p
       className="text-xs leading-snug text-(--app-status-warning-text)"
@@ -243,6 +241,18 @@ export function VoiceModelEngineMetadataStrip({
         </span>
       </div>
       {description}
+      {onRecheck ? (
+        <Button
+          aria-label={`${t(m.checkAgain)} ${t(meta.name)}`}
+          aria-describedby={hintId}
+          size="compact"
+          tone="secondary"
+          onClick={onRecheck}
+          type="button"
+        >
+          {t(m.checkAgain)}
+        </Button>
+      ) : null}
     </div>
   );
 }

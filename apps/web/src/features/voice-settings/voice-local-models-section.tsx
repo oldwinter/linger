@@ -870,6 +870,7 @@ function SpeechModelRow({
   const supportedOnHost = isPhase3VoiceModelSupportedOnHost(model.id, host);
   const hintId = useId();
   const downloadProps = {
+    onClick: downloadHint?.onRepair ?? onDownload,
     "aria-describedby": downloadHint || !supportedOnHost ? hintId : undefined,
     disabled:
       !canAct ||
@@ -885,7 +886,6 @@ function SpeechModelRow({
           <Button
             aria-label={`${t(m.actionDownload)} ${label}`}
             {...downloadProps}
-            onClick={onDownload}
             size="compact"
             tone="subtle"
           >
@@ -907,7 +907,6 @@ function SpeechModelRow({
           <Button
             aria-label={`${t(m.actionRetry)} ${label}`}
             {...downloadProps}
-            onClick={onDownload}
             size="compact"
             tone="secondary"
           >
@@ -967,6 +966,7 @@ function SpeechModelRow({
         <>
           <VoiceModelEngineMetadataStrip
             hint={downloadHint?.message}
+            onRecheck={downloadHint?.onRecheck}
             hintId={hintId}
             host={host}
             modelId={model.id}
