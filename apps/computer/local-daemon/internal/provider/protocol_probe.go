@@ -71,6 +71,28 @@ type runtimeProbeOutcome struct {
 	// catalog is the model list an authentication probe already read, so
 	// discovery does not start the Runtime a second time for it.
 	catalog *native.ModelList
+	// availableCommands holds the ACP slash commands advertised via
+	// available_commands_update during the probe, when supported. Stored behind
+	// a pointer so runtimeProbeOutcome stays comparable.
+	availableCommands *runtimeCommandList
+}
+
+type runtimeCommandList struct {
+	commands []RuntimeCommand
+}
+
+func newRuntimeCommandList(commands []RuntimeCommand) *runtimeCommandList {
+	if len(commands) == 0 {
+		return nil
+	}
+	return &runtimeCommandList{commands: native.CloneRuntimeCommands(commands)}
+}
+
+func (l *runtimeCommandList) clone() []RuntimeCommand {
+	if l == nil || len(l.commands) == 0 {
+		return nil
+	}
+	return native.CloneRuntimeCommands(l.commands)
 }
 
 type probeOptions struct {

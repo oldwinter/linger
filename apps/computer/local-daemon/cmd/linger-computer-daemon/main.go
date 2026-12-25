@@ -1213,7 +1213,9 @@ func run(args []string) (resultErr error) {
 		go func() {
 			defer fullSubsystemsWG.Done()
 			defer herdrAwake.Reset()
-			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{})
+			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{
+				IsMuted: localDaemon.IsHerdrCoreMuted,
+			})
 			resolveWatchClient := func() *herdrcore.Client {
 				if current := localDaemon.ResolveHerdrCoreWatchClient(); current != nil {
 					return current
@@ -1256,6 +1258,11 @@ func run(args []string) (resultErr error) {
 					return localDaemon.PublishHerdrCoreEvent(emitCtx, event)
 				},
 			)
+		}()
+		fullSubsystemsWG.Add(1)
+		go func() {
+			defer fullSubsystemsWG.Done()
+			localDaemon.StartHerdrCoreUXLoops(subCtx)
 		}()
 		fullSubsystemsWG.Add(1)
 		go func() {
