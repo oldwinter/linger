@@ -69,6 +69,7 @@ import {
 } from "./cold-start-recovery-lingerx.js";
 import { attachContentContextMenu } from "./context-menu.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
+import { markTransientOverlayWindow } from "./dock-visibility-lingerx.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
 import type { LanguageModule } from "./language.js";
@@ -125,6 +126,8 @@ export interface MicrophoneAccessApi {
   readonly ask: () => Promise<boolean>;
 }
 
+export type WindowCloseDecision = boolean | "hide" | "quit" | "keep-open";
+
 export interface WindowManagerOptions {
   readonly preload: string;
   readonly shellPreload: string;
@@ -137,8 +140,16 @@ export interface WindowManagerOptions {
   // instead of silently receiving zero-filled PCM buffers from CoreAudio.
   readonly microphoneAccess?: MicrophoneAccessApi;
   // Whether closing the main window should hide it to the tray (default: true).
-  // When false (for example on Linux without a system tray), closing quits.
-  readonly hideOnClose?: () => boolean | Promise<boolean>;
+  // When false/"quit" (for example on Linux without a system tray), closing
+  // quits. When "keep-open", closing leaves the window visible so the user
+  // never loses their last entry point.
+  readonly hideOnClose?: () =>
+    | WindowCloseDecision
+    | Promise<WindowCloseDecision>;
+  // Invoked right before showing or revealing the main or gateway window.
+  readonly onBeforeShow?: () => void;
+  // Invoked after the main window is hidden by closing it (not on quit).
+  readonly onHiddenOnClose?: () => void;
   // Requests app quit when the main window closes without a tray to hide to.
   readonly requestQuit?: () => void | Promise<void>;
   // Opens the Mobile Companion pairing window from the non-macOS title bar.
@@ -690,6 +701,7 @@ export class WindowManagerModule implements Module {
     this.#ensureWindow();
     const window = this.#window;
     if (!window || window.isDestroyed()) return;
+    this.#options.onBeforeShow?.();
 
     this.#voiceWindow?.close();
     this.#previews.closeAll();
@@ -1044,6 +1056,7 @@ export class WindowManagerModule implements Module {
       this.showGatewayConsole();
       return;
     }
+    this.#options.onBeforeShow?.();
     if (this.#window) {
       if (!this.#content || this.#content.webContents.isDestroyed()) {
         this.#attachFullContentView(this.#window);
@@ -1469,9 +1482,14 @@ export class WindowManagerModule implements Module {
       event.preventDefault();
       if (this.#handlingClose) return;
       const hideDecision = this.#options.hideOnClose?.() ?? true;
-      if (typeof hideDecision === "boolean") {
-        if (hideDecision) {
+      if (
+        typeof hideDecision === "boolean" ||
+        typeof hideDecision === "string"
+      ) {
+        if (hideDecision === "keep-open") return;
+        if (hideDecision === true || hideDecision === "hide") {
           window.hide();
+          this.#options.onHiddenOnClose?.();
           return;
         }
         this.#quitFromClose(window);
@@ -1479,11 +1497,13 @@ export class WindowManagerModule implements Module {
       }
       this.#handlingClose = true;
       void hideDecision
-        .catch(() => false)
-        .then(async (shouldHide) => {
+        .catch((): WindowCloseDecision => false)
+        .then(async (decision) => {
           if (this.#quitting || window.isDestroyed()) return;
-          if (shouldHide) {
+          if (decision === "keep-open") return;
+          if (decision === true || decision === "hide") {
             window.hide();
+            this.#options.onHiddenOnClose?.();
             return;
           }
           await this.#quitFromCloseInner(window);
@@ -1697,6 +1717,7 @@ export class WindowManagerModule implements Module {
     if (!this.#pendingShow || !this.#window || this.#window.isDestroyed())
       return;
     this.#pendingShow = false;
+    this.#options.onBeforeShow?.();
     const wasMinimized = this.#window.isMinimized();
     if (wasMinimized) this.#window.restore();
     this.#ensureWindowOnScreen({ allowWhileMinimized: wasMinimized });
@@ -2469,6 +2490,7 @@ export class WindowManagerModule implements Module {
     contents.on("did-create-window", (child, details) => {
       const main = this.#window;
       const frameName = details?.frameName ?? "";
+      markTransientOverlayWindow(child);
       if (frameName === "linger-commute-card") {
         this.#closeBriefing = acceptVoiceWindow(
           child,

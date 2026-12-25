@@ -137,6 +137,11 @@ import {
 } from "./developer-mode-api.js";
 export * from "./developer-mode-api.js";
 import {
+  DOCK_VISIBILITY_IPC,
+  type DesktopDockVisibilityApi,
+} from "./dock-visibility-api.js";
+export * from "./dock-visibility-api.js";
+import {
   POWER_AWAKE_IPC,
   type DesktopPowerAwakeApi,
 } from "./power-awake-api.js";
@@ -1129,6 +1134,7 @@ export interface LingerDesktopApi {
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
   readonly developerMode?: DesktopDeveloperModeApi;
+  readonly dockVisibility?: DesktopDockVisibilityApi;
   readonly powerAwake?: DesktopPowerAwakeApi;
 }
 
@@ -1576,6 +1582,7 @@ export const IPC = {
   ...UNIFIED_GATEWAY_IPC,
   ...LOCAL_MODELS_UX_IPC,
   ...DEVELOPER_MODE_IPC,
+  ...DOCK_VISIBILITY_IPC,
   ...POWER_AWAKE_IPC,
   setupTelemetryState: "setup-telemetry.state",
   setupTelemetryRespond: "setup-telemetry.respond",
