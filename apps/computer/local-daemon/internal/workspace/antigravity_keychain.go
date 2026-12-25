@@ -47,10 +47,10 @@ const (
 	AntigravityStorageIsolatedHome  AntigravityCredentialStorageMode = "isolated_home"
 )
 
-// UsesFileWrapper reports whether discovery selected a file-backed wrapper
-// before any API-key fallback. A native replacement must not get its files.
-func (source AntigravityCredentialStorageMode) UsesFileWrapper(fileRetry bool, path, override string) bool {
-	return (source == AntigravityStorageFileStore || source == AntigravityStorageAPIKey && fileRetry) &&
+// UsesFileWrapper requires an authenticated file session. A failed retry
+// alone cannot authorize projecting a grant into a later invocation.
+func (source AntigravityCredentialStorageMode) UsesFileWrapper(path, override string) bool {
+	return source == AntigravityStorageFileStore &&
 		IsCustomAntigravityWrapperPath(path, override)
 }
 

@@ -31,6 +31,8 @@ const (
 // AntigravityFileLogin records local routing evidence from an authenticated session.
 // The scope of an opaque grant is not evidence of a public account change.
 type AntigravityFileLogin struct {
+	// Bind a script's login to the executable validated by full discovery.
+	Script os.FileInfo `json:"-"`
 	// A forwarding script that only saw a file while Keychain was absent
 	// has not demonstrated that it requires the file when Keychain returns.
 	FollowsHost    bool   `json:"-"`

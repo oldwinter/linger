@@ -146,6 +146,7 @@ exec "$FAKE" "$@"
 					t.Fatalf("wrong login %q", d.AntigravityLoginSource)
 				}
 				spec.ExecutablePath, spec.ExecutableOverride = d.ExecutablePath, d.ExecutableOverride
+				spec.AntigravityFileLogin = d.AntigravityFileLogin
 				spec.AntigravityLoginSource, spec.AntigravityFileRetry = d.AntigravityLoginSource, d.AntigravityFileRetry
 				spec.AccountEmail, spec.AccountKeyHash, spec.AccountIdentityKnown = d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown
 			}

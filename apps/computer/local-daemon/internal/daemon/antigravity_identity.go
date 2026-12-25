@@ -70,7 +70,7 @@ func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagn
 					source:      diag.AntigravityLoginSource,
 					fileRetry:   diag.AntigravityFileRetry,
 					route:       diag.AntigravityFileLogin.Route(),
-					fileWrapper: !diag.AntigravityFileLogin.FollowsHost && diag.AntigravityLoginSource.UsesFileWrapper(diag.AntigravityFileRetry, diag.ExecutablePath, diag.ExecutableOverride),
+					fileWrapper: !diag.AntigravityFileLogin.FollowsHost && diag.AntigravityLoginSource.UsesFileWrapper(diag.ExecutablePath, diag.ExecutableOverride),
 				}
 			}
 			return state

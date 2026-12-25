@@ -184,11 +184,6 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		// empty session in a fresh file-backed home. Never retry a prompt.
 		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, localworkspace.AntigravityStorageFileStore, nil)
 		result.FileRetry = result.LoginSource == localworkspace.AntigravityStorageAPIKey
-		if result.FileRetry {
-			// Both OAuth attempts were challenged. Trying a file does not prove
-			// that the script used it or that it should receive it on a later turn.
-			result.FileLogin = localworkspace.AntigravityFileLogin{Wrapper: true, FollowsHost: true}
-		}
 	}
 	return result, err
 }

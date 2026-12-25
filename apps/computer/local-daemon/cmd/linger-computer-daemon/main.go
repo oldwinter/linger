@@ -1079,20 +1079,7 @@ func run(args []string) (resultErr error) {
 			AntigravitySessions: antigravityModelSessions,
 			PiSessions:          piModelSessions,
 			RuntimeHomeRoot:     filepath.Join(computer.StateDirectory, "runtime-homes"),
-			Lookup: func(ctx context.Context, runtimeType string) (provider.ModelInvokeRuntime, bool, error) {
-				installed, ok, err := providerCatalog.Lookup(ctx, runtimeType)
-				var fileAccount string
-				if installed.AntigravityLoginSource == localworkspace.AntigravityStorageFileStore {
-					fileAccount = installed.AccountKeyHash
-				}
-				return provider.ModelInvokeRuntime{
-					AntigravityFileAccount: fileAccount,
-					AntigravityFileLogin:   installed.AntigravityFileLogin,
-					ExecutablePath:         installed.ExecutablePath, Environment: installed.Environment, Version: installed.Version,
-					AntigravityFileWrapper: installed.AntigravityLoginSource.UsesFileWrapper(installed.AntigravityFileRetry, installed.ExecutablePath, installed.ExecutableOverride),
-					DefaultModel:           installed.DefaultModel, Models: installed.Models,
-				}, ok, err
-			},
+			Lookup:              modelRuntimeLookup(providerCatalog),
 		},
 	})
 	if err != nil {
@@ -2209,6 +2196,24 @@ func runtimeObservations(computer computerconfig.Config, diagnostics []provider.
 		}
 	}
 	return result
+}
+
+func modelRuntimeLookup(providerCatalog *lingercontext.ProviderCatalog) func(context.Context, string) (provider.ModelInvokeRuntime, bool, error) {
+	return func(ctx context.Context, runtimeType string) (provider.ModelInvokeRuntime, bool, error) {
+		installed, ok, err := providerCatalog.Lookup(ctx, runtimeType)
+		var fileAccount string
+		if installed.AntigravityLoginSource == localworkspace.AntigravityStorageFileStore {
+			fileAccount = installed.AccountKeyHash
+		}
+		return provider.ModelInvokeRuntime{
+			AntigravityFileAccount: fileAccount,
+			AntigravityFileRetry:   installed.AntigravityFileRetry,
+			AntigravityFileLogin:   installed.AntigravityFileLogin,
+			ExecutablePath:         installed.ExecutablePath, Environment: installed.Environment, Version: installed.Version,
+			AntigravityFileWrapper: installed.AntigravityLoginSource.UsesFileWrapper(installed.ExecutablePath, installed.ExecutableOverride),
+			DefaultModel:           installed.DefaultModel, Models: installed.Models,
+		}, ok, err
+	}
 }
 
 func providerInstallations(discovered provider.DiscoveryResult, environment map[string]string, localModelsStateDir string) (map[string]lingercontext.ProviderInstallation, []string) {

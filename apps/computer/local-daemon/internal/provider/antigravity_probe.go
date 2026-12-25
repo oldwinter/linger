@@ -4,11 +4,62 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
+	"os"
+	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
+
+// Recheck only an unresolved wrapper fallback. Ask for empty sessions in
+// discovery order without a key. A second challenge leaves key selection
+// to the actual connection. No model request can be replayed here.
+func recheckAntigravityLogin(ctx context.Context, tempBase, path string, env map[string]string, login ws.AntigravityFileLogin, retry bool) (native.AntigravityProbe, error) {
+	var empty native.AntigravityProbe
+	if login.Script == nil && (!retry || !ws.IsCustomAntigravityWrapperPath(path, "")) {
+		return empty, nil
+	}
+	if login.Script != nil {
+		info, err := os.Stat(path)
+		if err != nil {
+			return empty, ws.ErrAntigravityLoginUnavailable
+		}
+		// A new script must pass full discovery before it can see a saved
+		// grant. Native replacements already withhold wrapper credentials.
+		if fileInfoChanged(info, login.Script) {
+			if ws.IsCustomAntigravityWrapperPath(path, path) {
+				return empty, ws.ErrAntigravityLoginUnavailable
+			}
+			return empty, nil
+		}
+	}
+	if !retry {
+		return empty, nil
+	}
+	if permission.PolicyModeFromEnv(env) == permission.PolicyModeReadOnlySweep {
+		return empty, ws.ErrAntigravityLoginUnavailable
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, boundedAntigravityAuthTimeout(0))
+	defer cancel()
+	oauth := maps.Clone(env)
+	removeAntigravityAPIKeys(oauth)
+	probe, err := native.ProbeAntigravityWithOptions(probeCtx, native.NewInvocation(path, nil).WithEnvironment(oauth),
+		native.AntigravityProbeOptions{TempBase: tempBase, CustomWrapper: true, SkipModelCatalog: true})
+	if err != nil || probe.LoginSource == "" && !probe.AuthenticationRequired {
+		return empty, ws.ErrAntigravityLoginUnavailable
+	}
+	return probe, nil
+}
+
+func removeAntigravityAPIKeys(env map[string]string) {
+	maps.DeleteFunc(env, func(name, _ string) bool {
+		return strings.EqualFold(name, "GEMINI_API_KEY") || strings.EqualFold(name, "GOOGLE_API_KEY")
+	})
+}
 
 // probeAntigravityAuthentication opens an empty ACP session: Antigravity
 // answers session/new with ACP's authentication-required error when neither

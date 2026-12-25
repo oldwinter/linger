@@ -602,6 +602,17 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return execution, nil
 		}
 	}
+	if spec.Provider == "antigravity" {
+		login, err := recheckAntigravityLogin(ctx, e.TempBase, spec.ExecutablePath, spec.Environment, spec.AntigravityFileLogin, spec.AntigravityFileRetry)
+		if err != nil {
+			return nil, err
+		}
+		if login.LoginSource != "" {
+			spec.AntigravityLoginSource, spec.AntigravityFileLogin = login.LoginSource, login.FileLogin
+			spec.AccountEmail, spec.AccountKeyHash = SanitizePublicAccountEmail(login.AccountEmail), login.AccountKeyHash
+			spec.AccountIdentityKnown = login.AccountIdentityKnown || spec.AccountEmail != "" || spec.AccountKeyHash != ""
+		}
+	}
 	pinned := pinOperationIdentityStart(e, spec)
 	if spec.OnAntigravityCredentialPinned != nil {
 		spec.OnAntigravityCredentialPinned(pinned.credFingerprint)
@@ -746,6 +757,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 
 	environment := cloneEnvironment(spec.Environment)
+	if spec.Provider == "antigravity" && spec.AntigravityFileRetry && spec.AntigravityLoginSource != localworkspace.AntigravityStorageAPIKey {
+		// A recovered OAuth connection must not reuse a parked key session.
+		removeAntigravityAPIKeys(environment)
+	}
 	hostHome := localworkspace.EnvLookup(environment, "HOME")
 	if hostHome == "" {
 		hostHome = localworkspace.EnvLookup(environment, "USERPROFILE")

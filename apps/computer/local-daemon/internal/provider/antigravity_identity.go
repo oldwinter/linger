@@ -64,6 +64,7 @@ func prepareAntigravityOperationHome(
 	if login.Independent && (login.HasSubject || spec.AccountEmail != "") && spec.AccountIdentityKnown &&
 		login.AccountKeyHash == expected && spec.AccountKeyHash == expected {
 		options.ConfirmedIndependent = &login
+		options.ConfirmedEmail = spec.AccountEmail
 	}
 	return ws.PrepareAntigravityRuntimeHomeWithOptions(
 		ctx,
@@ -159,6 +160,9 @@ func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnos
 
 func (d *RuntimeDiagnostic) applyReadyIdentity(outcome runtimeProbeOutcome) {
 	d.AntigravityFileLogin = outcome.antigravityFileLogin
+	if isAntigravityCustomWrapperDiagnostic(*d) {
+		d.AntigravityFileLogin.Script = d.executable
+	}
 	d.AntigravityLoginSource, d.AntigravityFileRetry = outcome.antigravityLoginSource, outcome.antigravityFileRetry
 	d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = "", "", false
 	d.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
@@ -256,7 +260,7 @@ func (p pinnedOperationIdentity) usesFileWrapper(spec OperationSpec) bool {
 			ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride)
 	}
 	if p.hostKeychainActive && spec.AntigravityLoginSource != "" {
-		return spec.AntigravityLoginSource.UsesFileWrapper(spec.AntigravityFileRetry, spec.ExecutablePath, spec.ExecutableOverride)
+		return spec.AntigravityLoginSource.UsesFileWrapper(spec.ExecutablePath, spec.ExecutableOverride)
 	}
 	if !ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
 		return false
@@ -628,6 +632,9 @@ func applyCompletedOperationIdentityAndCooldown(
 }
 
 func sameRuntimeDiagnosticIdentity(left, right RuntimeDiagnostic) bool {
+	if l, r := left.AntigravityFileLogin.Script, right.AntigravityFileLogin.Script; (l == nil) != (r == nil) || l != nil && fileInfoChanged(l, r) {
+		return false
+	}
 	return left.AccountEmail == right.AccountEmail &&
 		left.AccountKeyHash == right.AccountKeyHash &&
 		left.AccountIdentityKnown == right.AccountIdentityKnown &&

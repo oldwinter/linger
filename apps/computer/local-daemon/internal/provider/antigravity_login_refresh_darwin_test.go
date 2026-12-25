@@ -108,21 +108,10 @@ func TestAntigravityLoginAfterDiscovery(t *testing.T) {
 	for _, initial := range []string{"file", "first", "unknown", "partial"} {
 		t.Run("independent/"+initial, func(t *testing.T) {
 			f := newLoginChangeFixture(t, fake, initial != "file")
-			install := func(account string) {
-				writeAntigravityTestFile(t, filepath.Join(f.bin, "agy"), fmt.Sprintf(`#!/bin/sh
-for arg; do
- if [ "$prev" = --gemini-dir ]; then
-   echo '%s' > "$arg/antigravity-cli/antigravity-oauth-token"
- fi
- prev=$arg
-done
-exec "%s" "$@"
-`, antigravityTransitionGrant(account), filepath.Join(f.bin, "helper")))
-			}
 			var protected string
 			switch initial {
 			case "first":
-				install(initial)
+				f.installIndependent(initial)
 			case "unknown":
 				protected = "opaque-fixture"
 			case "partial":
@@ -143,7 +132,7 @@ exec "%s" "$@"
 				}
 				installAntigravityLoginCLI(t, f.bin, true)
 			}
-			install("second")
+			f.installIndependent("second")
 			next := f.discover().Diagnostics[0]
 			if !next.AntigravityFileLogin.Independent || next.AccountEmail != "second@example.com" {
 				t.Fatal("independent wrapper not discovered")
@@ -204,6 +193,7 @@ exec "%s" "$@"
 				if err := os.Remove(trace); err != nil {
 					t.Fatal(err)
 				}
+				env["TEST_AGY_RECHECK_TRACE"] = trace + ".rechecks"
 				// Only a positive second OAuth handshake establishes file use.
 				// The forwarder recovers on H before the next discovery.
 				env["NATIVE_AGY_FAKE"] = "midturn-quota-429-after-text"
@@ -245,6 +235,10 @@ exec "%s" "$@"
 				env["NATIVE_AGY_FAKE"] = "turn"
 				if r, n := f.turn(d); n != 1 || r.Status != "completed" {
 					t.Error("expired limit did not recover")
+				}
+				rechecks, _ := os.ReadFile(env["TEST_AGY_RECHECK_TRACE"])
+				if target == "host" && string(rechecks) != "000" || target == "file" && len(rechecks) != 0 {
+					t.Errorf("unexpected auth-only recheck stages %q", rechecks)
 				}
 			})
 		}
@@ -396,8 +390,8 @@ func (f *loginChangeFixture) background(d *RuntimeDiagnostic) func(string, strin
 		Lookup: func(context.Context, string) (ModelInvokeRuntime, bool, error) {
 			return ModelInvokeRuntime{
 				ExecutablePath: d.ExecutablePath, Environment: env, Version: d.Version,
-				AntigravityFileWrapper: d.AntigravityLoginSource.UsesFileWrapper(d.AntigravityFileRetry, d.ExecutablePath, d.ExecutableOverride),
-				AntigravityFileLogin:   d.AntigravityFileLogin}, true, nil
+				AntigravityFileWrapper: d.AntigravityLoginSource.UsesFileWrapper(d.ExecutablePath, d.ExecutableOverride),
+				AntigravityFileRetry:   d.AntigravityFileRetry, AntigravityFileLogin: d.AntigravityFileLogin}, true, nil
 		}}
 	t.Cleanup(func() { invoker.Close() })
 	return func(session, want string) string {
@@ -444,4 +438,96 @@ func (f *loginChangeFixture) home() string {
 		f.t.Fatal(err)
 	}
 	return ws.AntigravityAppDataDir(home)
+}
+
+func (f *loginChangeFixture) installIndependent(account string) {
+	writeAntigravityTestFile(f.t, filepath.Join(f.bin, "agy"), fmt.Sprintf(`#!/bin/sh
+for arg; do
+ if [ "$prev" = --gemini-dir ]; then
+   echo '%s' > "$arg/antigravity-cli/antigravity-oauth-token"
+ fi
+ prev=$arg
+done
+exec "%s" "$@"
+`, antigravityTransitionGrant(account), filepath.Join(f.bin, "helper")))
+}
+
+// Before independent wrapper homes, the daemon staged a unified host
+// login before the wrapper wrote its own legacy token in the same Context.
+func TestAntigravityIndependentUpgrade(t *testing.T) {
+	fake := buildAntigravityFakeBinary(t)
+	for _, name := range []string{"reuse", "switch", "different-email", "modified-session", "unmarked", "detached"} {
+		t.Run(name, func(t *testing.T) {
+			f := newLoginChangeFixture(t, fake, true)
+			if err := os.Remove(f.file); err != nil {
+				t.Fatal(err)
+			}
+			old := antigravityTransitionGrant("first")
+			if name == "different-email" || name == "detached" {
+				old = `{"email":"first@example.com","refresh_token":"fixture"}`
+			} else {
+				writeAntigravityTestFile(t, f.file+"-unified", antigravityTransitionGrant("host"))
+				writeAntigravityTestFile(t, f.file+"-unified-session", "paired")
+			}
+			h, err := ws.PrepareAntigravityRuntimeHome(t.Context(), f.executor.RuntimeHomeRoot, f.opts.Environment,
+				ws.RuntimeHomeIdentity{TenantID: "t", OwnerActorID: "o", AgentID: "a", ScopeID: t.Name(), ProviderType: "antigravity"}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Close(); err != nil {
+				t.Fatal(err)
+			}
+			legacy := filepath.Join(f.home(), "antigravity-oauth-token")
+			writeAntigravityTestFile(t, legacy, old)
+			session := "paired"
+			switch name {
+			case "modified-session", "detached":
+				session = "child"
+				writeAntigravityTestFile(t, legacy+"-unified-session", session)
+			case "unmarked":
+				if err := os.Remove(filepath.Join(f.home(), ".linger-auth-source.sha256.antigravity-oauth-token-unified")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target := "second"
+			if name == "reuse" {
+				target = "first"
+			}
+			f.installIndependent(target)
+			d := f.discover().Diagnostics[0]
+			if !d.AntigravityFileLogin.Independent || d.AccountEmail != target+"@example.com" {
+				t.Fatal("independent grant not discovered")
+			}
+			if name == "unmarked" || name == "modified-session" || name == "detached" {
+				before := f.prompts()
+				_, err = f.executor.Start(t.Context(), f.spec(d), func(context.Context, protocol.Event) error { return nil })
+				if !errors.Is(err, ws.ErrAntigravityLoginUnavailable) || f.prompts() != before {
+					t.Fatal("ran with an ambiguous grant")
+				}
+				beforeFiles := map[string]string{"": old, "-unified-session": session}
+				if name != "detached" {
+					beforeFiles["-unified"] = antigravityTransitionGrant("host")
+				}
+				for suffix, want := range beforeFiles {
+					if got, err := os.ReadFile(legacy + suffix); err != nil || string(got) != want {
+						t.Error("changed an unverified grant")
+					}
+				}
+				return
+			}
+			for range 2 {
+				if r, n := f.turn(d); n != 1 || r.Status != "completed" {
+					t.Fatal("could not resume with the confirmed grant")
+				}
+				if id, ok := ws.ReadAntigravityPublicIdentityInAppDataDir(f.home()); !ok || id.AccountKeyHash != d.AccountKeyHash {
+					t.Fatal("wrong independent grant")
+				}
+				for _, suffix := range []string{"-unified", "-unified-session"} {
+					if _, err := os.Stat(legacy + suffix); !os.IsNotExist(err) {
+						t.Fatal("obsolete host projection retained")
+					}
+				}
+			}
+		})
+	}
 }

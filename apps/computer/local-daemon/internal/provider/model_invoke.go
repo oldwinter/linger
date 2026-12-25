@@ -117,6 +117,7 @@ const claudeWorkspaceTools = "Read,Write,Edit,Glob,Grep"
 
 // ModelInvokeRuntime is an installed Runtime a model call runs.
 type ModelInvokeRuntime struct {
+	AntigravityFileRetry   bool                                `json:"-"`
 	AntigravityFileWrapper bool                                `json:"-"`
 	AntigravityFileAccount string                              `json:"-"`
 	AntigravityFileLogin   localworkspace.AntigravityFileLogin `json:"-"`
@@ -364,6 +365,18 @@ func (m ModelInvoker) Invoke(ctx context.Context, request ModelInvokeRequest) Mo
 }
 
 func (m ModelInvoker) invoke(ctx context.Context, request ModelInvokeRequest, installed ModelInvokeRuntime) ModelInvokeResult {
+	if request.RuntimeType == "antigravity" {
+		login, err := recheckAntigravityLogin(ctx, m.TempBase, installed.ExecutablePath, installed.Environment, installed.AntigravityFileLogin, installed.AntigravityFileRetry)
+		if err != nil {
+			return ModelInvokeResult{Outcome: ModelInvokeRuntimeUnavailable, Reason: err.Error()}
+		}
+		if login.LoginSource != "" {
+			installed.AntigravityFileLogin = login.FileLogin
+			installed.AntigravityFileWrapper = login.FileLogin.Wrapper
+			installed.Environment = cloneEnvironment(installed.Environment)
+			removeAntigravityAPIKeys(installed.Environment)
+		}
+	}
 	if result, ok := m.sessionInvoke(ctx, request, installed); ok {
 		return result
 	}

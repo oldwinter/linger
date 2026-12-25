@@ -174,7 +174,7 @@ exec "$TEST_AGY_TRANSITION_ACP" "$@"
 			TenantID: "tenant", OwnerActorID: "owner", AgentID: "agent", ScopeID: scope, TaskID: "task", ExecutablePath: agy, ExecutableOverride: v.ExecutableOverride,
 			ExecutableOverrideSource: v.ExecutableOverrideSource, AccountKeyHash: v.AccountKeyHash, AccountEmail: v.AccountEmail,
 			AccountIdentityKnown: v.AccountIdentityKnown, AntigravityLoginSource: v.AntigravityLoginSource,
-			AntigravityFileRetry: v.AntigravityFileRetry}
+			AntigravityFileRetry: v.AntigravityFileRetry, AntigravityFileLogin: v.AntigravityFileLogin}
 	}
 	reset := now.Add(122*time.Hour + 46*time.Minute + 56*time.Second)
 	run := func(s provider.OperationSpec, email string, limited, blocked bool) {

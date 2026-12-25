@@ -35,7 +35,13 @@ func init() {
 					count++
 				}
 			}
-			f, err := os.OpenFile(os.Getenv("TEST_AGY_STORE_TRACE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+			trace := os.Getenv("TEST_AGY_STORE_TRACE")
+			// Count fresh auth-only probes separately from actual ACP/print launches.
+			cwd, _ := os.Getwd()
+			if rechecks := os.Getenv("TEST_AGY_RECHECK_TRACE"); rechecks != "" && filepath.Base(cwd) == "workspace" {
+				trace = rechecks
+			}
+			f, err := os.OpenFile(trace, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 			if err != nil {
 				os.Exit(2)
 			}

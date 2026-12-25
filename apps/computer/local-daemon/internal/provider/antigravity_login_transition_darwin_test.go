@@ -209,7 +209,7 @@ exec "%s" "$@"
 					t.Fatal(err)
 				}
 				invoker := ModelInvoker{TempBase: t.TempDir(), StableWorkDir: t.TempDir(), AntigravitySessions: &AntigravitySessions{Root: t.TempDir()}, Lookup: func(context.Context, string) (ModelInvokeRuntime, bool, error) {
-					return ModelInvokeRuntime{ExecutablePath: agy, Environment: env, AntigravityFileWrapper: d.AntigravityLoginSource.UsesFileWrapper(d.AntigravityFileRetry, agy, ""), AntigravityFileLogin: d.AntigravityFileLogin, AntigravityFileAccount: d.AccountKeyHash}, true, nil
+					return ModelInvokeRuntime{ExecutablePath: agy, Environment: env, AntigravityFileWrapper: d.AntigravityLoginSource.UsesFileWrapper(agy, ""), AntigravityFileLogin: d.AntigravityFileLogin, AntigravityFileAccount: d.AccountKeyHash}, true, nil
 				}}
 				req := ModelInvokeRequest{RuntimeType: "antigravity", Mode: ModelInvokeText, Instructions: "Test", Input: "Hello", Timeout: 10 * time.Second}
 				if resident {

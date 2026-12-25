@@ -134,6 +134,7 @@ type AntigravityRuntimeHomeOptions struct {
 	// Only fresh, matching public account evidence can replace another
 	// wrapper's grant. An adopted or opaque login alone cannot.
 	ConfirmedIndependent *AntigravityFileLogin
+	ConfirmedEmail       string `json:"-"`
 	// PreserveLogin protects existing authorization during a store outage.
 	// A fresh home can only be seeded from the previously confirmed account.
 	PreserveLogin bool
@@ -330,13 +331,10 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 		}
 	}
 	if options.IndependentWrapper && options.ConfirmedIndependent != nil && !options.PreserveLogin {
-		// No host files were read for this wrapper. Replace only a known,
-		// conflicting projection, never a partial or ambiguous bundle.
-		conflict, err := antigravityConflictingLogin(homeRoot, appDataRel, *options.ConfirmedIndependent)
+		retain, err = options.retainIndependentLogin(homeRoot, appDataRel, retireOnce)
 		if err != nil {
 			return nil, err
 		}
-		retain = !conflict
 	}
 	if !retain {
 		repair := antigravityTokenDriftedToDifferentAccount(homeRoot, filepath.Join(appDataRel, antigravityOAuthTokenFile), tokenSource, options.ExpectedAccountKeyHash) ||
@@ -1364,26 +1362,75 @@ func reconcileAbsentAntigravityLogin(homeRoot *os.Root, fileRel, markerRel, prev
 	return nil
 }
 
-func antigravityConflictingLogin(homeRoot *os.Root, appDataRel string, login AntigravityFileLogin) (bool, error) {
-	var previous string
+// A wrapper may have written its own legacy token alongside a unified
+// projection from an older daemon. Remove only a verified host projection.
+// A different hash alone cannot distinguish a switch from richer metadata.
+func (options AntigravityRuntimeHomeOptions) retainIndependentLogin(root *os.Root, dir string, retire func() error) (bool, error) {
+	login := options.ConfirmedIndependent
+	var previous AntigravityPublicIdentity
 	for _, name := range []string{antigravityOAuthTokenFile, antigravityUnifiedOAuthTokenFile} {
-		data, err := readAntigravitySeedFileFromRoot(homeRoot, filepath.Join(appDataRel, name))
+		data, err := readAntigravitySeedFileFromRoot(root, filepath.Join(dir, name))
 		if err != nil {
-			return false, err
+			return true, err
 		}
 		if data == nil {
+			// No public identity can tie a detached session to the legacy grant.
+			if name == antigravityUnifiedOAuthTokenFile {
+				if _, err := root.Lstat(filepath.Join(dir, antigravityUnifiedOAuthSessionFile)); !errors.Is(err, os.ErrNotExist) {
+					return true, ErrAntigravityLoginUnavailable
+				}
+			}
 			continue
 		}
-		old, ok := ParseAntigravityPublicIdentity(data)
-		if !ok || (old.Subject != "") != login.HasSubject || old.Subject == "" && old.Email == "" {
-			return false, nil
+		id, ok := ParseAntigravityPublicIdentity(data)
+		if !ok || id.Subject == "" && id.Email == "" {
+			return true, ErrAntigravityLoginUnavailable
 		}
-		if previous != "" && previous != old.AccountKeyHash {
-			return false, nil
+		if previous.AccountKeyHash == "" {
+			previous = id
+			if id.AccountKeyHash != login.AccountKeyHash && (id.Subject != "") != login.HasSubject &&
+				!AntigravityConfirmedDifferentAccount(id, AntigravityPublicIdentity{Email: options.ConfirmedEmail}) {
+				return true, ErrAntigravityLoginUnavailable
+			}
+			continue
 		}
-		previous = old.AccountKeyHash
+		if previous.AccountKeyHash == id.AccountKeyHash {
+			continue
+		}
+		if !AntigravityConfirmedDifferentAccount(previous, id) || !antigravityProjectedUnified(root, dir, data) {
+			return true, ErrAntigravityLoginUnavailable
+		}
+		if previous.AccountKeyHash == login.AccountKeyHash {
+			replace := true
+			for _, aux := range []string{antigravityUnifiedOAuthSessionFile, antigravityUnifiedOAuthTokenFile} {
+				if err := reconcileAntigravityLoginFile(root, dir, aux, nil, &replace, retire); err != nil {
+					return true, err
+				}
+			}
+		}
 	}
-	return previous != "" && previous != login.AccountKeyHash, nil
+	return previous.AccountKeyHash == "" || previous.AccountKeyHash == login.AccountKeyHash, nil
+}
+
+// Match the complete source record written by the older projection code.
+// An absent legacy source distinguishes the child's token from a host seed.
+func antigravityProjectedUnified(root *os.Root, dir string, unified []byte) bool {
+	session, err := readAntigravitySeedFileFromRoot(root, filepath.Join(dir, antigravityUnifiedOAuthSessionFile))
+	if err != nil {
+		return false
+	}
+	for _, file := range []struct {
+		name string
+		data []byte
+	}{
+		{antigravityOAuthTokenFile, nil}, {antigravityUnifiedOAuthTokenFile, unified}, {antigravityUnifiedOAuthSessionFile, session},
+	} {
+		marker, err := readAntigravitySeedFileFromRoot(root, antigravityLoginMarker(dir, file.name))
+		if err != nil || string(marker) != antigravityAuthSourceDigest(file.data) {
+			return false
+		}
+	}
+	return true
 }
 
 func antigravityWrapperOwnsLogin(homeRoot *os.Root, appDataRel, accountKeyHash string) (bool, error) {
