@@ -3242,3 +3242,46 @@ func TestR3P3_1_ActivePresetGenBoundedAcrossFailedRowsAndStopAll(t *testing.T) {
 		t.Fatalf("expected fresh generation > staleGen (%d), got %d", staleGen, freshGen)
 	}
 }
+
+func TestR3P1_1_DeletedStateDirRecycledInodeNeverHijacksNewStore(t *testing.T) {
+	// Regression for Linux ext4/tmpfs inode recycling across TempDir cleanups:
+	// a previously registered store whose directory was deleted must be evicted
+	// instead of falsely matching a newly created unrelated directory via stale
+	// cached os.FileInfo.
+	base := t.TempDir()
+	oldDir := filepath.Join(base, "ephemeral-old")
+	oldStore := NewModelPresetStore(oldDir, nil)
+	caps := ResolveModelPresetCapabilities("llama.cpp", true, 24<<30, 65536, "recycled-test:4bit")
+	if _, _, err := oldStore.Set("recycled-test:4bit", ModelPreset{MaxTokens: presetUint64Ptr(1234)}, caps); err != nil {
+		t.Fatalf("seed oldStore: %v", err)
+	}
+	if err := os.RemoveAll(oldDir); err != nil {
+		t.Fatal(err)
+	}
+
+	newDir := filepath.Join(base, "ephemeral-new")
+	if err := os.MkdirAll(filepath.Join(newDir, "local-models"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	newStore := NewModelPresetStore(newDir, nil)
+	if newStore == oldStore {
+		t.Fatal("deleted store hijacked new directory via recycled inode")
+	}
+	modelPresetStoreRegistryMu.Lock()
+	_, oldStillRegistered := modelPresetStoreRegistry[oldStore.Path()]
+	modelPresetStoreRegistryMu.Unlock()
+	if oldStillRegistered {
+		t.Fatal("expected deleted store entry to be evicted from modelPresetStoreRegistry")
+	}
+	if newStore.Path() != canonicalModelPresetsPath(ModelPresetsFilePath(newDir)) {
+		t.Fatalf("newStore bound to wrong path: got %q", newStore.Path())
+	}
+	if _, _, err := newStore.Set("recycled-test:4bit", ModelPreset{MaxTokens: presetUint64Ptr(2345)}, caps); err != nil {
+		t.Fatalf("newStore.Set: %v", err)
+	}
+	got, ok, err := newStore.Get("recycled-test:4bit")
+	if err != nil || !ok || got.MaxTokens == nil || *got.MaxTokens != 2345 {
+		t.Fatalf("expected newStore to persist to newDir, got ok=%v err=%v preset=%+v", ok, err, got)
+	}
+}

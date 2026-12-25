@@ -210,7 +210,7 @@ func resolveExistingAncestorSymlinks(dir string) string {
 	}
 }
 
-func resolveExistingAncestorIdentity(dir string) (ancestorInfo os.FileInfo, relTail string, dirExists bool) {
+func resolveExistingAncestorIdentity(dir string) (ancestorInfo os.FileInfo, ancestorPath string, relTail string, dirExists bool) {
 	canonicalDir := resolveExistingAncestorSymlinks(dir)
 	cur := canonicalDir
 	var tail []string
@@ -218,17 +218,17 @@ func resolveExistingAncestorIdentity(dir string) (ancestorInfo os.FileInfo, relT
 		info, err := os.Stat(cur)
 		if err == nil {
 			if len(tail) == 0 {
-				return info, "", true
+				return info, cur, "", true
 			}
 			slices.Reverse(tail)
-			return info, filepath.Join(tail...), false
+			return info, cur, filepath.Join(tail...), false
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, "", false
+			return nil, "", "", false
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return nil, "", false
+			return nil, "", "", false
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
@@ -755,8 +755,8 @@ type ModelPresetStore struct {
 	stateDir         string
 	path             string
 	peer             *ModelPresetStore
-	dirInfo          os.FileInfo
-	ancestorInfo     os.FileInfo
+	dirExisted       bool
+	ancestorPath     string
 	relTail          string
 	mu               sync.Mutex
 	now              func() time.Time
@@ -775,14 +775,40 @@ func followStorePeerLocked(s *ModelPresetStore) *ModelPresetStore {
 	return s
 }
 
-func refreshStoreDirInfoLocked(s *ModelPresetStore) {
-	if s == nil || s.path == "" || s.dirInfo != nil {
-		return
+// liveStoreDirIdentityLocked re-stats cand's directory or nearest ancestor LIVE
+// from the filesystem so deleted directories whose inode numbers were later
+// recycled by the OS (for example across sequential TempDir cleanups on Linux
+// ext4/tmpfs) never falsely match a newly created unrelated state directory.
+func liveStoreDirIdentityLocked(cand *ModelPresetStore) (liveInfo os.FileInfo, liveRelTail string, liveDirExists bool, dead bool) {
+	if cand == nil || cand.path == "" {
+		return nil, "", false, true
 	}
-	if info, err := os.Stat(filepath.Dir(s.path)); err == nil {
-		s.dirInfo = info
-		s.ancestorInfo = info
-		s.relTail = ""
+	dir := filepath.Dir(cand.path)
+	if info, err := os.Stat(dir); err == nil {
+		cand.dirExisted = true
+		cand.ancestorPath = dir
+		cand.relTail = ""
+		return info, "", true, false
+	}
+	if cand.dirExisted {
+		// Directory existed previously and has since been deleted.
+		return nil, "", false, true
+	}
+	if cand.ancestorPath != "" {
+		if info, err := os.Stat(cand.ancestorPath); err == nil {
+			return info, cand.relTail, false, false
+		}
+		// Nearest existing ancestor was deleted.
+		return nil, "", false, true
+	}
+	return nil, "", false, true
+}
+
+func evictStoreFromRegistryLocked(dead *ModelPresetStore) {
+	for k, v := range modelPresetStoreRegistry {
+		if v == dead || followStorePeerLocked(v) == dead {
+			delete(modelPresetStoreRegistry, k)
+		}
 	}
 }
 
@@ -806,23 +832,28 @@ func NewModelPresetStore(stateDir string, now func() time.Time) *ModelPresetStor
 	}
 	canonicalPath := canonicalModelPresetsPath(rawPath)
 	dir := filepath.Dir(canonicalPath)
-	ancInfo, relTail, dirExists := resolveExistingAncestorIdentity(dir)
+	ancInfo, ancPath, relTail, dirExists := resolveExistingAncestorIdentity(dir)
 
 	modelPresetStoreRegistryMu.Lock()
 	defer modelPresetStoreRegistryMu.Unlock()
 	if existing, ok := modelPresetStoreRegistry[canonicalPath]; ok {
 		existing = followStorePeerLocked(existing)
-		modelPresetStoreRegistry[canonicalPath] = existing
-		if now != nil {
-			existing.mu.Lock()
-			existing.now = now
-			existing.mu.Unlock()
+		if _, _, _, dead := liveStoreDirIdentityLocked(existing); !dead {
+			modelPresetStoreRegistry[canonicalPath] = existing
+			if now != nil {
+				existing.mu.Lock()
+				existing.now = now
+				existing.mu.Unlock()
+			}
+			return existing
 		}
-		return existing
+		evictStoreFromRegistryLocked(existing)
 	}
 
 	if ancInfo != nil {
 		seen := make(map[*ModelPresetStore]struct{}, len(modelPresetStoreRegistry))
+		var deadStores []*ModelPresetStore
+		var matchedStore *ModelPresetStore
 		for _, entry := range modelPresetStoreRegistry {
 			cand := followStorePeerLocked(entry)
 			if cand == nil {
@@ -832,23 +863,34 @@ func NewModelPresetStore(stateDir string, now func() time.Time) *ModelPresetStor
 				continue
 			}
 			seen[cand] = struct{}{}
-			refreshStoreDirInfoLocked(cand)
+			candInfo, candRelTail, candDirExists, dead := liveStoreDirIdentityLocked(cand)
+			if dead {
+				deadStores = append(deadStores, cand)
+				continue
+			}
 			matched := false
 			switch {
-			case dirExists && cand.dirInfo != nil:
-				matched = os.SameFile(ancInfo, cand.dirInfo)
-			case !dirExists && cand.dirInfo == nil && cand.ancestorInfo != nil:
-				matched = os.SameFile(ancInfo, cand.ancestorInfo) && relTail == cand.relTail
+			case dirExists && candDirExists && candInfo != nil:
+				matched = os.SameFile(ancInfo, candInfo)
+			case !dirExists && !candDirExists && candInfo != nil:
+				matched = os.SameFile(ancInfo, candInfo) && relTail == candRelTail
 			}
 			if matched {
-				modelPresetStoreRegistry[canonicalPath] = cand
-				if now != nil {
-					cand.mu.Lock()
-					cand.now = now
-					cand.mu.Unlock()
-				}
-				return cand
+				matchedStore = cand
+				break
 			}
+		}
+		for _, dead := range deadStores {
+			evictStoreFromRegistryLocked(dead)
+		}
+		if matchedStore != nil {
+			modelPresetStoreRegistry[canonicalPath] = matchedStore
+			if now != nil {
+				matchedStore.mu.Lock()
+				matchedStore.now = now
+				matchedStore.mu.Unlock()
+			}
+			return matchedStore
 		}
 	}
 
@@ -858,14 +900,12 @@ func NewModelPresetStore(stateDir string, now func() time.Time) *ModelPresetStor
 	store := &ModelPresetStore{
 		stateDir:         filepath.Dir(dir),
 		path:             canonicalPath,
-		ancestorInfo:     ancInfo,
+		dirExisted:       dirExists,
+		ancestorPath:     ancPath,
 		relTail:          relTail,
 		now:              now,
 		keySeq:           make(map[string]uint64),
 		maxKeySeqEntries: defaultMaxModelPresetKeySeqCount,
-	}
-	if dirExists {
-		store.dirInfo = ancInfo
 	}
 	modelPresetStoreRegistry[canonicalPath] = store
 	return store
@@ -884,7 +924,7 @@ func (s *ModelPresetStore) reconcileDirIdentity(createDir bool) *ModelPresetStor
 	modelPresetStoreRegistryMu.Lock()
 	defer modelPresetStoreRegistryMu.Unlock()
 	cur := followStorePeerLocked(s)
-	if cur.dirInfo != nil {
+	if cur.dirExisted {
 		return cur
 	}
 	info, err := os.Stat(filepath.Dir(cur.path))
@@ -892,6 +932,8 @@ func (s *ModelPresetStore) reconcileDirIdentity(createDir bool) *ModelPresetStor
 		return cur
 	}
 	seen := make(map[*ModelPresetStore]struct{}, len(modelPresetStoreRegistry))
+	var deadStores []*ModelPresetStore
+	var mergedWith *ModelPresetStore
 	for _, entry := range modelPresetStoreRegistry {
 		other := followStorePeerLocked(entry)
 		if other == nil || other == cur {
@@ -901,15 +943,26 @@ func (s *ModelPresetStore) reconcileDirIdentity(createDir bool) *ModelPresetStor
 			continue
 		}
 		seen[other] = struct{}{}
-		refreshStoreDirInfoLocked(other)
-		if other.dirInfo != nil && os.SameFile(info, other.dirInfo) {
-			cur.peer = other
-			modelPresetStoreRegistry[cur.path] = other
-			return other
+		otherInfo, _, otherDirExists, dead := liveStoreDirIdentityLocked(other)
+		if dead {
+			deadStores = append(deadStores, other)
+			continue
+		}
+		if otherDirExists && otherInfo != nil && os.SameFile(info, otherInfo) {
+			mergedWith = other
+			break
 		}
 	}
-	cur.dirInfo = info
-	cur.ancestorInfo = info
+	for _, dead := range deadStores {
+		evictStoreFromRegistryLocked(dead)
+	}
+	if mergedWith != nil {
+		cur.peer = mergedWith
+		modelPresetStoreRegistry[cur.path] = mergedWith
+		return mergedWith
+	}
+	cur.dirExisted = true
+	cur.ancestorPath = filepath.Dir(cur.path)
 	cur.relTail = ""
 	return cur
 }
