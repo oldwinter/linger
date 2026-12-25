@@ -29,16 +29,24 @@ import {
   findMessageMentionQuery,
   type MessageMentionQuery,
 } from "./message-mentions";
+import {
+  type AtAppDiscoveryMenuState,
+  useAtAppDiscovery,
+} from "./at-app-discovery-lingerx";
+import type { RoomDraftScope } from "../room-drafts";
 import type { ComposerDraft } from "./use-composer-draft";
+import type { ComposerReferenceInsertion } from "./use-composer-reference-insertion";
 
 const mentionTabs = ["all", "people", "docs"] as const;
+const mentionTabsWithApps = ["all", "people", "docs", "apps"] as const;
 const peopleMentionTabs = ["all", "people"] as const;
+const peopleMentionTabsWithApps = ["all", "people", "apps"] as const;
 const EMPTY_ACTORS: TeamHubActorRef[] = [];
 const EMPTY_DOCUMENTS: MessageDocumentOption[] = [];
 const EMPTY_AT_PICKER_ITEMS: AtPickerItem[] = [];
 const EMPTY_SKILLS: MessageSkillOption[] = [];
 const EMPTY_TOKEN_MAP: ReadonlyMap<string, string> = new Map();
-export type MentionTab = (typeof mentionTabs)[number];
+export type MentionTab = (typeof mentionTabsWithApps)[number];
 export type { SkillSourceFilter, SlashPickerItem };
 
 export type AtPickerItem =
@@ -52,6 +60,7 @@ export interface ComposerPickerInput {
   draft: ComposerDraft;
   everyoneMentionAgentCount?: number;
   everyoneMentionEnabled?: boolean;
+  historyScope?: RoomDraftScope;
   mentionComputerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionComputerLabels?: ReadonlyMap<string, string>;
   mentionOptions: TeamHubActorRef[];
@@ -70,9 +79,10 @@ const MAX_RECENT_PICKER_SKILLS = 3;
 export function useComposerPicker({
   directAgent,
   documentMentionsEnabled,
-  draft: { documentOptions, selectedMentionsRef, selectedMentionTokensRef },
+  draft,
   everyoneMentionAgentCount = 0,
   everyoneMentionEnabled = false,
+  historyScope,
   mentionComputerIdentities,
   mentionComputerLabels,
   mentionOptions,
@@ -82,6 +92,8 @@ export function useComposerPicker({
   skillOptions,
   slashCommands = EMPTY_SLASH_COMMANDS,
 }: ComposerPickerInput) {
+  const { documentOptions, selectedMentionsRef, selectedMentionTokensRef } =
+    draft;
   const t = useT();
   const [mentionQuery, setMentionQuery] = useState<MessageMentionQuery | null>(
     null,
@@ -95,6 +107,52 @@ export function useComposerPicker({
     useState<MessageMentionQuery | null>(null);
   const mentionListId = useId();
   const hasNonEmptyMentionQuery = Boolean(mentionQuery?.query);
+
+  /** Opens or closes the `@` picker and reports the Document query to the owner. */
+  function applyMentionQuery(nextMentionQuery: MessageMentionQuery | null) {
+    setMentionQuery((current) =>
+      current &&
+      nextMentionQuery &&
+      current.start === nextMentionQuery.start &&
+      current.end === nextMentionQuery.end &&
+      current.query === nextMentionQuery.query
+        ? current
+        : nextMentionQuery,
+    );
+    onDocumentQueryChange?.(
+      documentMentionsEnabled && nextMentionQuery
+        ? nextMentionQuery.query
+        : null,
+    );
+  }
+
+  function closePicker() {
+    applyMentionQuery(null);
+    setSkillQuery(null);
+    setSkillSourceFilter("all");
+    setSlashCommandQuery(null);
+  }
+
+  const appDiscoveryRaw = useAtAppDiscovery({
+    closePicker,
+    draft,
+    historyScope,
+    open: Boolean(mentionQuery),
+    query: mentionQuery?.query ?? "",
+    tab: mentionTab,
+  });
+  const availableMentionTabs: readonly MentionTab[] = documentMentionsEnabled
+    ? appDiscoveryRaw.enabled
+      ? mentionTabsWithApps
+      : mentionTabs
+    : appDiscoveryRaw.enabled
+      ? peopleMentionTabsWithApps
+      : peopleMentionTabs;
+  const effectiveMentionTab: MentionTab = availableMentionTabs.includes(
+    mentionTab,
+  )
+    ? mentionTab
+    : "all";
   const thisComputerSearchLabel = t(agentComputerMessages.thisComputer);
   const mentionExtraSearchText = useMemo(() => {
     if (
@@ -138,16 +196,28 @@ export function useComposerPicker({
     thisComputerSearchLabel,
   ]);
   const matchingRoomMentions = useMemo(() => {
-    if (!mentionQuery || mentionTab === "docs") return EMPTY_ACTORS;
+    if (
+      !mentionQuery ||
+      effectiveMentionTab === "docs" ||
+      effectiveMentionTab === "apps"
+    ) {
+      return EMPTY_ACTORS;
+    }
     return findMessageMentionCandidates(
       mentionQuery,
       mentionOptions,
       mentionExtraSearchText,
     );
-  }, [mentionExtraSearchText, mentionOptions, mentionQuery, mentionTab]);
+  }, [
+    effectiveMentionTab,
+    mentionExtraSearchText,
+    mentionOptions,
+    mentionQuery,
+  ]);
   const needsDocumentSearchIndex =
     documentMentionsEnabled &&
-    mentionTab !== "people" &&
+    effectiveMentionTab !== "people" &&
+    effectiveMentionTab !== "apps" &&
     hasNonEmptyMentionQuery &&
     documentOptions.length > 0;
   const documentSearchIndex = useMemo(
@@ -158,7 +228,12 @@ export function useComposerPicker({
     [documentOptions, needsDocumentSearchIndex],
   );
   const matchingDocuments = useMemo(() => {
-    if (!documentMentionsEnabled || !mentionQuery || mentionTab === "people") {
+    if (
+      !documentMentionsEnabled ||
+      !mentionQuery ||
+      effectiveMentionTab === "people" ||
+      effectiveMentionTab === "apps"
+    ) {
       return EMPTY_DOCUMENTS;
     }
     if (!mentionQuery.query) {
@@ -173,16 +248,15 @@ export function useComposerPicker({
     documentMentionsEnabled,
     documentOptions,
     documentSearchIndex,
+    effectiveMentionTab,
     mentionQuery,
-    mentionTab,
   ]);
-  const availableMentionTabs = documentMentionsEnabled
-    ? mentionTabs
-    : peopleMentionTabs;
   const atPickerItems = useMemo<AtPickerItem[]>(() => {
-    if (!mentionQuery) return EMPTY_AT_PICKER_ITEMS;
+    if (!mentionQuery || effectiveMentionTab === "apps") {
+      return EMPTY_AT_PICKER_ITEMS;
+    }
     const items: AtPickerItem[] = [];
-    if (mentionTab !== "docs") {
+    if (effectiveMentionTab !== "docs") {
       if (
         everyoneMentionEnabled &&
         matchesEveryonePickerQuery(mentionQuery.query)
@@ -196,19 +270,19 @@ export function useComposerPicker({
         items.push({ actor, kind: "actor" });
       }
     }
-    if (mentionTab !== "people") {
+    if (effectiveMentionTab !== "people") {
       for (const document of matchingDocuments) {
         items.push({ document, kind: "document" });
       }
     }
     return items;
   }, [
+    effectiveMentionTab,
     everyoneMentionAgentCount,
     everyoneMentionEnabled,
     matchingDocuments,
     matchingRoomMentions,
     mentionQuery,
-    mentionTab,
   ]);
   const hasSkillQuery = skillQuery !== null;
   const hasNonEmptySkillQuery = Boolean(skillQuery?.query);
@@ -309,17 +383,29 @@ export function useComposerPicker({
       (skillQuery &&
         (skillQuery.explicitAgent || effectiveSkillSourceFilter !== "all"))),
   );
-  const selectablePickerIndices = useMemo(
-    () =>
-      slashPickerOpen
-        ? slashPickerItems.map((_, index) => index)
-        : mentionQuery
-          ? atPickerItems.flatMap((item, index) =>
-              isAtPickerItemSelectable(item) ? [index] : [],
-            )
-          : [],
-    [atPickerItems, mentionQuery, slashPickerItems, slashPickerOpen],
-  );
+  const selectablePickerIndices = useMemo(() => {
+    if (slashPickerOpen) {
+      return slashPickerItems.map((_, index) => index);
+    }
+    if (!mentionQuery) return [];
+    const baseIndices = atPickerItems.flatMap((item, index) =>
+      isAtPickerItemSelectable(item) ? [index] : [],
+    );
+    if (appDiscoveryRaw.selectableCount === 0) {
+      return baseIndices;
+    }
+    const offset = atPickerItems.length;
+    for (let index = 0; index < appDiscoveryRaw.selectableCount; index += 1) {
+      baseIndices.push(offset + index);
+    }
+    return baseIndices;
+  }, [
+    appDiscoveryRaw.selectableCount,
+    atPickerItems,
+    mentionQuery,
+    slashPickerItems,
+    slashPickerOpen,
+  ]);
   const activePickerLength = selectablePickerIndices.length;
   const activeMentionIndex =
     selectablePickerIndices[mentionSelection] === mentionSelection ||
@@ -327,22 +413,45 @@ export function useComposerPicker({
       ? mentionSelection
       : (selectablePickerIndices[0] ?? 0);
 
-  /** Opens or closes the `@` picker and reports the Document query to the owner. */
-  function applyMentionQuery(nextMentionQuery: MessageMentionQuery | null) {
-    setMentionQuery((current) =>
-      current &&
-      nextMentionQuery &&
-      current.start === nextMentionQuery.start &&
-      current.end === nextMentionQuery.end &&
-      current.query === nextMentionQuery.query
-        ? current
-        : nextMentionQuery,
-    );
-    onDocumentQueryChange?.(
-      documentMentionsEnabled && nextMentionQuery
-        ? nextMentionQuery.query
-        : null,
-    );
+  const appDiscovery: AtAppDiscoveryMenuState | undefined =
+    appDiscoveryRaw.enabled
+      ? {
+          activeIndex: activeMentionIndex,
+          hasContent: appDiscoveryRaw.hasContent,
+          isError: appDiscoveryRaw.isError,
+          isLoading: appDiscoveryRaw.isLoading,
+          isOffline: appDiscoveryRaw.isOffline,
+          listId: mentionListId,
+          offset: atPickerItems.length,
+          onSelectionChange: setMentionSelection,
+          query: mentionQuery?.query ?? "",
+          registerNavigate: appDiscoveryRaw.registerNavigate,
+          selectApp: appDiscoveryRaw.selectApp,
+          showOfflineNoticeInAll: appDiscoveryRaw.showOfflineNoticeInAll,
+          tab: effectiveMentionTab,
+          visibleApps: appDiscoveryRaw.visibleApps,
+        }
+      : undefined;
+
+  function wrapInsertion(
+    insertion: ComposerReferenceInsertion,
+  ): ComposerReferenceInsertion {
+    return {
+      ...insertion,
+      insertAtPickerItem(item: AtPickerItem) {
+        if (activeMentionIndex >= atPickerItems.length) {
+          const app =
+            appDiscoveryRaw.visibleApps[
+              activeMentionIndex - atPickerItems.length
+            ];
+          if (app) {
+            appDiscoveryRaw.selectApp(app);
+          }
+          return;
+        }
+        insertion.insertAtPickerItem(item);
+      },
+    };
   }
 
   function updateMentionQuery(nextBody: string, cursor: number) {
@@ -429,16 +538,10 @@ export function useComposerPicker({
       setMentionTab("all");
   }
 
-  function closePicker() {
-    applyMentionQuery(null);
-    setSkillQuery(null);
-    setSkillSourceFilter("all");
-    setSlashCommandQuery(null);
-  }
-
   return {
     activeMentionIndex,
     activePickerLength,
+    appDiscovery,
     applyMentionQuery,
     atPickerItems,
     availableMentionTabs,
@@ -449,7 +552,7 @@ export function useComposerPicker({
     matchingSlashCommands,
     mentionListId,
     mentionQuery,
-    mentionTab,
+    mentionTab: effectiveMentionTab,
     selectablePickerIndices,
     setMentionSelection,
     setMentionTab,
@@ -462,6 +565,7 @@ export function useComposerPicker({
     slashPickerItems,
     slashPickerOpen,
     updateMentionQuery,
+    wrapInsertion,
   };
 }
 

@@ -149,6 +149,7 @@ import {
   useComposerVoiceTurn,
 } from "./use-composer-voice";
 import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize";
+import { AtAppDiscoveryList, atAppTab } from "./at-app-discovery-lingerx";
 
 export interface MessageComposition {
   expectedMembership?: Audience;
@@ -523,6 +524,7 @@ function useMessageComposer(
     draft,
     everyoneMentionAgentCount,
     everyoneMentionEnabled,
+    historyScope,
     mentionComputerIdentities,
     mentionComputerLabels,
     mentionOptions,
@@ -732,7 +734,7 @@ function useMessageComposer(
     clearReplyContext,
     draft,
     history,
-    insertion,
+    insertion: picker.wrapInsertion(insertion),
     onSelectSlashCommand: selectSlashCommand,
     picker: { ...picker, slashPickerOpen },
     quoteReply,
@@ -779,6 +781,7 @@ function useMessageComposer(
     blockQuote,
     activeMentionIndex: picker.activeMentionIndex,
     activePickerLength: templateTarget?.open ? 0 : picker.activePickerLength,
+    appDiscovery: picker.appDiscovery,
     availableMentionTabs: picker.availableMentionTabs,
     availableSkillSources: picker.availableSkillSources,
     ariaLabel: ariaLabel ?? t(composerMessages.messageRoom),
@@ -1100,6 +1103,7 @@ function ComposerPickerMenus({
   controller: {
     activeMentionIndex,
     admittableAgentIds,
+    appDiscovery,
     atPickerItems,
     availableMentionTabs,
     availableSkillSources,
@@ -1136,6 +1140,7 @@ function ComposerPickerMenus({
         <MentionMenu
           activeIndex={activeMentionIndex}
           admittableAgentIds={admittableAgentIds}
+          appDiscovery={appDiscovery}
           computerIdentities={mentionComputerIdentities}
           computerLabels={mentionComputerLabels}
           items={atPickerItems}
@@ -2457,6 +2462,7 @@ const MENTION_DEFAULT_VIEWPORT_HEIGHT_PX = 360;
 
 const mentionTabMessages = {
   all: composerMessages.mentionTabAll,
+  apps: atAppTab,
   docs: composerMessages.mentionTabDocs,
   people: composerMessages.mentionTabPeople,
 } satisfies Record<MentionTab, Message>;
@@ -2483,6 +2489,7 @@ function computeMentionWindow({
 function MentionMenu({
   activeIndex,
   admittableAgentIds,
+  appDiscovery,
   computerIdentities,
   computerLabels,
   items,
@@ -2498,6 +2505,7 @@ function MentionMenu({
 }: {
   activeIndex: number;
   admittableAgentIds?: ReadonlySet<string>;
+  appDiscovery?: ReturnType<typeof useComposerPicker>["appDiscovery"];
   computerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
   computerLabels?: ReadonlyMap<string, string>;
   items: AtPickerItem[];
@@ -2866,7 +2874,7 @@ function MentionMenu({
                 />
               ))
             )
-          ) : (
+          ) : appDiscovery?.hasContent ? null : (
             <p className="px-3 py-5 text-center text-xs text-app-muted">
               {t(
                 tab === "docs"
@@ -2877,6 +2885,7 @@ function MentionMenu({
               )}
             </p>
           )}
+          {appDiscovery && <AtAppDiscoveryList state={appDiscovery} />}
         </div>
       </div>
     </div>
