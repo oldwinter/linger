@@ -11,6 +11,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useState,
 } from "react";
@@ -35,6 +36,7 @@ import {
 } from "@/features/desktop-update/release-unbox-model";
 import { useTranslation } from "@/i18n/use-translation";
 
+import { desktopRollbackMessages as r } from "./desktop-rollback.messages";
 import { desktopUpdatesSettingsMessages as m } from "./desktop-updates-settings.messages";
 
 const LazyDesktopWhatsNewCard = lazy(() =>
@@ -82,65 +84,55 @@ function formatHistoryTimestamp(raw: unknown, locale: string): string {
 }
 
 function rollbackReasonCopy(
-  reason: DesktopRollbackUnavailableReason | undefined,
-  t: ReturnType<typeof useTranslation>["t"],
-): string {
-  switch (reason) {
-    case "no_previous_release":
-      return t(m.rollbackReasonNoPrevious);
-    case "rollback_unsafe":
-      return t(m.rollbackReasonUnsafe);
-    case "schema_incompatible":
-      return t(m.rollbackReasonSchema);
-    case "shell_incompatible":
-      return t(m.rollbackReasonShell);
-    case "bundle_integrity_failed":
-      return t(m.rollbackReasonIntegrity);
-    case "previous_denylisted":
-      return t(m.rollbackReasonDenylisted);
-    case "update_in_progress":
-      return t(m.rollbackReasonUpdateBusy);
-    case "active_operations":
-      return t(m.rollbackReasonActiveOps);
-    default:
-      return t(m.rollbackReasonUnavailable);
-  }
-}
-
-function rollbackResultErrorCopy(
-  code:
+  reason:
     | DesktopRollbackUnavailableReason
     | "invalid_request"
     | "rollback_failed"
     | undefined,
-  fallbackMessage: string | undefined,
   t: ReturnType<typeof useTranslation>["t"],
-): string {
-  switch (code) {
+  targetVersion?: string,
+): string | undefined {
+  switch (reason) {
     case "no_previous_release":
-      return t(m.rollbackReasonNoPrevious);
+      return t(r.noCandidate);
     case "rollback_unsafe":
-      return t(m.rollbackReasonUnsafe);
+      return targetVersion
+        ? t(r.unsafeVersion, { version: targetVersion })
+        : t(m.rollbackReasonUnsafe);
     case "schema_incompatible":
-      return t(m.rollbackReasonSchema);
+      return targetVersion
+        ? t(r.schemaVersion, { version: targetVersion })
+        : t(r.schema);
     case "shell_incompatible":
-      return t(m.rollbackReasonShell);
+      return targetVersion
+        ? t(r.shellVersion, { version: targetVersion })
+        : t(r.shell);
     case "bundle_integrity_failed":
-      return t(m.rollbackReasonIntegrity);
+      return targetVersion
+        ? t(r.integrityVersion, { version: targetVersion })
+        : t(r.integrity);
     case "previous_denylisted":
-      return t(m.rollbackReasonDenylisted);
+      return targetVersion
+        ? t(r.denylistedVersion, { version: targetVersion })
+        : t(r.denylisted);
     case "update_in_progress":
-      return t(m.rollbackReasonUpdateBusy);
+      return targetVersion
+        ? t(r.updateBusyVersion, { version: targetVersion })
+        : t(m.rollbackReasonUpdateBusy);
     case "active_operations":
-      return t(m.rollbackReasonActiveOps);
-    case "not_available":
-      return t(m.rollbackReasonUnavailable);
+      return targetVersion
+        ? t(r.activeOpsVersion, { version: targetVersion })
+        : t(m.rollbackReasonActiveOps);
     case "invalid_request":
-      return t(m.rollbackErrorInvalidRequest);
+      return t(r.invalidRequest);
     case "rollback_failed":
-      return t(m.rollbackErrorFailed);
+      return t(r.restoreFailed);
     default:
-      return fallbackMessage?.trim() || t(m.rollbackErrorFailed);
+      if (targetVersion)
+        return t(r.unavailableVersion, { version: targetVersion });
+      return reason === "not_available"
+        ? t(m.rollbackReasonUnavailable)
+        : undefined;
   }
 }
 
@@ -175,8 +167,7 @@ function stageLabel(
 
 /**
  * Lazy-loaded Time-Machine & Guard Report sub-panel for Settings -> Updates.
- * Renders replay What's New Highlight, 1-click verified Version Rollback with
- * double confirmation, and the redacted update health & rollback timeline.
+ * Shows release highlights, the local rollback candidate, and update history.
  */
 export function DesktopUpdateTimeMachinePanel({
   updateApi,
@@ -188,6 +179,7 @@ export function DesktopUpdateTimeMachinePanel({
   const { language, t } = useTranslation();
   const isZh = language === "zh-CN";
   const inRouter = useInRouterContext();
+  const reasonId = useId();
   const [report, setReport] = useState<DesktopUpdateGuardReport | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmChecked, setConfirmChecked] = useState(false);
@@ -332,20 +324,14 @@ export function DesktopUpdateTimeMachinePanel({
         });
         refreshReport();
       } else {
+        // The action rechecks eligibility and does not return a target on failure.
         setFeedback({
           tone: "danger",
-          text: t(m.rollbackFailed, {
-            error: rollbackResultErrorCopy(result?.code, result?.message, t),
-          }),
+          text: rollbackReasonCopy(result?.code, t) ?? t(r.unknownFailure),
         });
       }
-    } catch (error) {
-      setFeedback({
-        tone: "danger",
-        text: t(m.rollbackFailed, {
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      });
+    } catch {
+      setFeedback({ tone: "danger", text: t(r.unknownFailure) });
     } finally {
       setRollingBack(false);
     }
@@ -356,18 +342,26 @@ export function DesktopUpdateTimeMachinePanel({
   }
 
   const rollback = report.rollback;
+  const targetVersion =
+    typeof rollback?.targetVersion === "string"
+      ? rollback.targetVersion.trim() || undefined
+      : undefined;
   const canRollback = Boolean(
     rollback?.available === true &&
     rollback?.rollbackSafe === true &&
-    typeof rollback?.targetVersion === "string" &&
-    rollback.targetVersion.trim().length > 0 &&
+    targetVersion &&
     typeof updateApi.rollbackToPreviousVersion === "function",
   );
-  const targetVersion =
-    typeof rollback?.targetVersion === "string" &&
-    rollback.targetVersion.trim().length > 0
-      ? rollback.targetVersion
+  // Desktop can also infer upgradedFrom from a local pointer or a viewed changelog.
+  const from =
+    typeof report.upgradedFrom === "string"
+      ? report.upgradedFrom.trim()
       : undefined;
+  const recordedUpgrade =
+    from &&
+    from !== report.currentVersion &&
+    report.lastInstall?.version === report.currentVersion &&
+    report.lastInstall.previousVersion === from;
   const history = Array.isArray(report.history) ? report.history : [];
 
   return (
@@ -386,10 +380,9 @@ export function DesktopUpdateTimeMachinePanel({
             </span>
             {report.currentVersion ? (
               <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-xs tabular-nums text-muted-foreground">
-                {report.upgradedFrom &&
-                report.upgradedFrom !== report.currentVersion
-                  ? t(m.upgradedFromSummary, {
-                      from: report.upgradedFrom,
+                {from && from !== report.currentVersion
+                  ? t(recordedUpgrade ? m.upgradedFromSummary : r.changes, {
+                      from,
                       to: report.currentVersion,
                     })
                   : t(m.versionSummary, { version: report.currentVersion })}
@@ -425,7 +418,7 @@ export function DesktopUpdateTimeMachinePanel({
         </div>
       ) : null}
 
-      {/* 1-Click Verified Version Rollback */}
+      {/* Local rollback candidate and eligibility */}
       <div
         className="rounded-xl border border-border bg-muted/35 p-4"
         data-testid="desktop-updates-rollback-card"
@@ -455,11 +448,13 @@ export function DesktopUpdateTimeMachinePanel({
                 </span>
               </span>
             </div>
-            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              {t(m.rollbackDescription)}
-            </p>
+            {recordedUpgrade && targetVersion && targetVersion !== from ? (
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                {t(r.different)}
+              </p>
+            ) : null}
             <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:max-w-sm">
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
+              <div className="flex flex-col justify-between rounded-lg border border-border bg-background px-3 py-2">
                 <dt className="text-muted-foreground">
                   {t(m.rollbackCurrentLabel)}
                 </dt>
@@ -467,17 +462,16 @@ export function DesktopUpdateTimeMachinePanel({
                   {report.currentVersion}
                 </dd>
               </div>
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <dt className="text-muted-foreground">
-                  {t(m.rollbackPreviousLabel)}
-                </dt>
+              <div className="flex flex-col justify-between rounded-lg border border-border bg-background px-3 py-2">
+                <dt className="text-muted-foreground">{t(r.candidate)}</dt>
                 <dd className="mt-0.5 font-medium tabular-nums text-foreground">
-                  {targetVersion ?? t(m.rollbackNoPrevious)}
+                  {targetVersion ?? t(r.empty)}
                 </dd>
               </div>
             </dl>
           </div>
           <Button
+            aria-describedby={canRollback ? undefined : reasonId}
             className="min-h-11 self-start sm:min-h-8"
             data-testid="desktop-updates-rollback-btn"
             disabled={!canRollback || rollingBack}
@@ -491,7 +485,11 @@ export function DesktopUpdateTimeMachinePanel({
           >
             <Icon icon={RotateLeft01Icon} size={14} />
             <span>
-              {rollingBack ? t(m.rollbackRollingBack) : t(m.rollbackButton)}
+              {rollingBack
+                ? t(m.rollbackRollingBack)
+                : targetVersion
+                  ? t(r.action, { version: targetVersion })
+                  : t(m.rollbackButton)}
             </span>
           </Button>
         </div>
@@ -500,8 +498,15 @@ export function DesktopUpdateTimeMachinePanel({
           <div
             className="mt-3 rounded-lg border border-(--app-status-neutral-border) bg-background px-3 py-2 text-xs leading-relaxed text-muted-foreground"
             data-testid="desktop-updates-rollback-disabled-reason"
+            id={reasonId}
           >
-            <p>{rollbackReasonCopy(rollback?.reason, t)}</p>
+            <p>
+              {rollbackReasonCopy(
+                rollback?.reason ?? "not_available",
+                t,
+                targetVersion,
+              ) ?? t(m.rollbackReasonUnavailable)}
+            </p>
           </div>
         ) : null}
 

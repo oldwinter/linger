@@ -1,0 +1,25 @@
+{
+  "desktopRollback": {
+    "action": "回滚至 {version}",
+    "activeOpsVersion": "请等待当前运行中的任务与语音会话结束后再回滚至 {version}。",
+    "candidate": "本机回滚候选",
+    "changes": "从 {from} 到 {to} 的更新",
+    "denylisted": "本机保留的回滚版本未通过启动检查。",
+    "denylistedVersion": "版本 {version} 未通过启动检查。",
+    "different": "本机保留的回滚版本与升级前的版本不同。",
+    "empty": "暂无",
+    "integrity": "本机保留的版本未通过完整性校验，请从官方发布页重新下载。",
+    "integrityVersion": "本机保留的 {version} 未通过完整性校验，请从官方发布页重新下载。",
+    "invalidRequest": "只能选择本机保留的回滚候选版本。",
+    "noCandidate": "本机未找到回滚候选版本。",
+    "restoreFailed": "未能恢复本机保留的回滚版本。",
+    "schema": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+    "schemaVersion": "本地数据库与 {version} 不兼容。为保护本地数据，已禁用自动回滚。",
+    "shell": "本机保留的回滚版本与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。",
+    "shellVersion": "版本 {version} 与当前的 LingerX 桌面端不兼容。请从官方发布页下载匹配的安装包。",
+    "unavailableVersion": "暂时无法回滚至 {version}。",
+    "unknownFailure": "未能完成回滚。",
+    "unsafeVersion": "无法回滚至 {version}。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。",
+    "updateBusyVersion": "请等待当前更新完成或取消后再回滚至 {version}。"
+  }
+}
