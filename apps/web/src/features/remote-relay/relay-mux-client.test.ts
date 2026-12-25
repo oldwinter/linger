@@ -1,8 +1,9 @@
+import { getEventListeners } from "node:events";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   bytesToHex,
@@ -24,7 +25,9 @@ import {
   encodeFrame,
   FRAME_TYPES,
   MAX_CONTROL_BYTES,
+  MAX_FRAME_PAYLOAD,
   MAX_MESSAGE_BYTES,
+  MAX_OPEN_STREAMS,
   type MuxFrame,
   RELAY_CLOSE_CODES,
   RelayHttpError,
@@ -380,6 +383,264 @@ describe("protocol constants and frame codec parity", () => {
         (c) => c.tier,
       ),
     ).toEqual(["relay"]);
+  });
+});
+
+describe("Relay SSE subscription lifecycle", () => {
+  const sse = {
+    status: 200,
+    headers: { "Content-Type": ["text/event-stream; charset=utf-8"] },
+  };
+  const data = encoder.encode("data: first\n\n");
+  const denied = encoder.encode(JSON.stringify({ code: "DENIED" }));
+
+  async function connect() {
+    const host = generateKeyPair();
+    const server = createMockNoiseServer({ hostKeyPair: host });
+    let socket!: BinaryWebSocket;
+    const client = await RelayMuxClient.connect({
+      endpointUrl: "wss://relay.lingerx.example",
+      routeTier: "relay",
+      hostPublicKey: host.publicKey,
+      hello: { type: "pair", invite: "inv_sse", name: "Browser" },
+      keepaliveIntervalMs: 0,
+      webSocketFactory(url) {
+        socket = server.webSocketFactory(url);
+        return socket;
+      },
+    });
+    onTestFinished(() => client.disconnect());
+    const ctx = server.getContext()!;
+    const open = (room = "room_1") => {
+      const controller = new AbortController();
+      const onEvent = vi.fn();
+      const opening = client.openEventStream({
+        path: `/v0/events?room=${room}%3A0`,
+        signal: controller.signal,
+        onEvent,
+      });
+      const id = ctx.receivedFrames().at(-1)?.streamId;
+      return { controller, onEvent, opening, id: id! };
+    };
+    const respond = (id: number, head: unknown = sse) =>
+      ctx.sendFrame(
+        FRAME_TYPES.RESPONSE,
+        id,
+        encoder.encode(JSON.stringify(head)),
+      );
+    const resets = () =>
+      ctx
+        .receivedFrames()
+        .filter((frame) => frame.kind === FRAME_TYPES.RESET)
+        .map(({ streamId, payload }) => [
+          streamId,
+          JSON.parse(decoder.decode(payload)),
+        ]);
+    return { client, ctx, socket, open, respond, resets };
+  }
+
+  it.each(["before headers", "during handoff", "while active"])(
+    "preserves RESET codes %s",
+    async (phase) => {
+      const { ctx, open, respond, resets } = await connect();
+      const { opening, controller, id } = open();
+      if (phase !== "before headers") respond(id);
+      const result = phase === "while active" ? (await opening).done : opening;
+      ctx.sendFrame(FRAME_TYPES.RESET, id, denied);
+      await expect(result).rejects.toMatchObject({
+        name: "RelayStreamResetError",
+        code: "DENIED",
+      });
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+      expect(resets()).toEqual([]);
+    },
+  );
+
+  it.each(["before headers", "during handoff", "while active"])(
+    "preserves socket closure %s",
+    async (phase) => {
+      const { ctx, open, respond, resets } = await connect();
+      const { opening, controller, id } = open();
+      if (phase !== "before headers") respond(id);
+      const result = phase === "while active" ? (await opening).done : opening;
+      ctx.close(4408, "idle");
+      await expect(result).rejects.toMatchObject({
+        name: "RelayCloseError",
+        code: 4408,
+        reason: "idle",
+      });
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+      expect(resets()).toEqual([]);
+    },
+  );
+
+  it("isolates handoff abort, first event, late frames and repeated close by Room", async () => {
+    const { ctx, open, respond, resets } = await connect();
+    const first = open();
+    const second = open("room_2");
+    respond(first.id);
+    queueMicrotask(() => first.controller.abort());
+    ctx.sendFrame(FRAME_TYPES.DATA, first.id, data);
+    ctx.sendFrame(FRAME_TYPES.DATA, second.id, data);
+    respond(second.id);
+    ctx.sendFrame(FRAME_TYPES.DATA, second.id, data);
+    await expect(first.opening).rejects.toThrow("Request aborted");
+    expect(resets()).toEqual([[first.id, { code: "CANCELED" }]]);
+    const sub = await second.opening;
+    expect(sub.isEnded()).toBe(false);
+    expect(first.onEvent).not.toHaveBeenCalled();
+    expect(second.onEvent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ data: "first" }),
+    );
+    sub.close();
+    sub.close();
+    expect(getEventListeners(second.controller.signal, "abort")).toHaveLength(
+      0,
+    );
+    second.controller.abort();
+    ctx.sendFrame(FRAME_TYPES.DATA, second.id, data);
+    ctx.sendFrame(FRAME_TYPES.RESET, second.id, denied);
+    await expect(sub.done).resolves.toBeUndefined();
+    expect(sub.isEnded()).toBe(true);
+    expect(second.onEvent).toHaveBeenCalledOnce();
+    expect(resets()).toEqual([
+      [first.id, { code: "CANCELED" }],
+      [second.id, { code: "CANCELED" }],
+    ]);
+  });
+
+  it("rejects done on active abort even if the caller observes it later", async () => {
+    const { open, respond, resets } = await connect();
+    const { opening, id, controller } = open();
+    respond(id);
+    const sub = await opening;
+    controller.abort();
+    sub.close();
+    expect(sub.isEnded()).toBe(true);
+    await expect(sub.done).rejects.toThrow("Request aborted");
+    expect(resets()).toEqual([[id, { code: "CANCELED" }]]);
+  });
+
+  it.each([
+    { head: { ...sse, status: 401 }, code: "HTTP_401" },
+    {
+      head: { status: 200, headers: { "Content-Type": ["text/plain"] } },
+      code: "INVALID_EVENT_STREAM",
+    },
+    {
+      head: {
+        status: 200,
+        headers: { "Content-Type": ["text/event-stream-x"] },
+      },
+      code: "INVALID_EVENT_STREAM",
+    },
+    { head: null, code: "INVALID_EVENT_STREAM" },
+  ])(
+    "blocks events and skips a redundant reset on $head followed by END",
+    async ({ head, code }) => {
+      const { ctx, open, respond, resets } = await connect();
+      const { opening, controller, onEvent, id } = open();
+      respond(id, head);
+      ctx.sendFrame(FRAME_TYPES.DATA, id, data);
+      ctx.sendFrame(FRAME_TYPES.END, id);
+      await expect(opening).rejects.toMatchObject({
+        name: "RelayHttpError",
+        code,
+      });
+      expect(onEvent).not.toHaveBeenCalled();
+      expect(resets()).toEqual([]);
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    },
+  );
+
+  it("resets an invalid live response once and ignores its late frames", async () => {
+    const { ctx, open, respond, resets } = await connect();
+    const { opening, id, controller, onEvent } = open();
+    respond(id, null);
+    await expect(opening).rejects.toMatchObject({
+      code: "INVALID_EVENT_STREAM",
+    });
+    controller.abort();
+    ctx.sendFrame(FRAME_TYPES.DATA, id, data);
+    await Promise.resolve();
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(resets()).toEqual([[id, { code: "CANCELED" }]]);
+  });
+
+  it("rejects early END without dispatching data or dropping a valid final event", async () => {
+    const { ctx, open, respond, resets } = await connect();
+    const early = open();
+    ctx.sendFrame(FRAME_TYPES.DATA, early.id, data);
+    ctx.sendFrame(FRAME_TYPES.END, early.id);
+    await expect(early.opening).rejects.toThrow(
+      "Stream ended before response headers arrived",
+    );
+    expect(early.onEvent).not.toHaveBeenCalled();
+    const valid = open();
+    respond(valid.id);
+    ctx.sendFrame(FRAME_TYPES.DATA, valid.id, encoder.encode("data: tail"));
+    ctx.sendFrame(FRAME_TYPES.END, valid.id);
+    const sub = await valid.opening;
+    expect(valid.onEvent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ data: "tail" }),
+    );
+    expect(sub.isEnded()).toBe(true);
+    await expect(sub.done).resolves.toBeUndefined();
+    expect(getEventListeners(valid.controller.signal, "abort")).toHaveLength(0);
+    expect(resets()).toEqual([]);
+  });
+
+  it("releases every failed REQUEST slot without sending a reset", async () => {
+    const { client, open, respond, ctx } = await connect();
+    const path = "/".repeat(MAX_FRAME_PAYLOAD + 1);
+    for (let i = 0; i <= MAX_OPEN_STREAMS; i++) {
+      await expect(
+        client.openEventStream({ path, onEvent: vi.fn() }),
+      ).rejects.toThrow("Frame payload");
+    }
+    expect(ctx.receivedFrames()).toHaveLength(0);
+    const { opening, id } = open();
+    respond(id);
+    (await opening).close();
+  });
+
+  it.each(["REQUEST", "END"])(
+    "cleans up a synchronous %s send failure",
+    async (kind) => {
+      const { socket, open, resets } = await connect();
+      const send = socket.send.bind(socket);
+      const error = new Error("send failed");
+      const spy = vi.spyOn(socket, "send");
+      if (kind === "END") spy.mockImplementationOnce(send);
+      spy.mockImplementationOnce((bytes) => {
+        // The transport may have accepted the write before reporting failure.
+        send(bytes);
+        throw error;
+      });
+      const { opening, controller, id } = open();
+      await expect(opening).rejects.toBe(error);
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+      controller.abort();
+      expect(resets()).toEqual(
+        kind === "END" ? [[id, { code: "CANCELED" }]] : [],
+      );
+    },
+  );
+
+  it("keeps a reentrant close error and never sends END on the dead socket", async () => {
+    const { socket, open, resets } = await connect();
+    const spy = vi.spyOn(socket, "send").mockImplementationOnce(() => {
+      socket.onclose?.({ code: 4408, reason: "idle" } as CloseEvent);
+      throw new Error("late send failure");
+    });
+    const { opening, controller } = open();
+    await expect(opening).rejects.toMatchObject({
+      name: "RelayCloseError",
+      code: 4408,
+    });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(spy).toHaveBeenCalledOnce();
+    expect(resets()).toEqual([]);
   });
 });
 

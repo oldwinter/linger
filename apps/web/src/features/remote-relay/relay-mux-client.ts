@@ -406,12 +406,11 @@ interface PendingStream {
   chunks: Uint8Array[];
   sendWindow: number;
   windowWaiters: (() => void)[];
-  resolveHead: (head: ResponseHead) => void;
-  rejectHead: (error: Error) => void;
+  onHead?: (head: ResponseHead) => void;
+  removeAbortListener?: () => void;
   onData?: (chunk: Uint8Array) => void;
   onEnd?: () => void;
   onError?: (error: Error) => void;
-  headSettled: boolean;
   finished: boolean;
 }
 
@@ -936,13 +935,6 @@ export class RelayMuxClient {
     const sseDecoder = new TextDecoder("utf-8");
     let buffer = "";
 
-    let resolveDone!: () => void;
-    let rejectDone!: (error: Error) => void;
-    const done = new Promise<void>((resolve, reject) => {
-      resolveDone = resolve;
-      rejectDone = reject;
-    });
-
     const flushEvents = (final: boolean) => {
       buffer = buffer.replace(/\r\n/gu, "\n");
       let boundary = buffer.indexOf("\n\n");
@@ -964,23 +956,27 @@ export class RelayMuxClient {
       }
     };
 
+    // Frames in the same burst can arrive before the opening await resumes.
+    // Validate before dispatch and keep the first failure until handoff.
+    let accepted = false;
+    let openingError: Error | undefined;
+    const ready = new Promise<void>((resolve) => {
+      stream.onHead = (head) => {
+        openingError = eventStreamResponseError(head);
+        accepted = !openingError;
+        resolve();
+      };
+      stream.onError = (error) => {
+        openingError ??= error;
+        resolve();
+      };
+      stream.onEnd = resolve;
+    });
     stream.onData = (chunk) => {
+      if (!accepted) return;
       buffer += sseDecoder.decode(chunk, { stream: true });
       flushEvents(false);
     };
-    stream.onEnd = () => {
-      buffer += sseDecoder.decode();
-      flushEvents(true);
-      resolveDone();
-    };
-    stream.onError = (error) => {
-      rejectDone(error);
-    };
-
-    const headPromise = new Promise<ResponseHead>((resolve, reject) => {
-      stream.resolveHead = resolve;
-      stream.rejectHead = reject;
-    });
 
     const head: RequestHead = {
       method: "GET",
@@ -988,50 +984,50 @@ export class RelayMuxClient {
       headers: { Accept: ["text/event-stream"] },
     };
 
-    this.sendFrame(
-      FRAME_TYPES.REQUEST,
-      stream.id,
-      textEncoder.encode(JSON.stringify(head)),
-    );
-    this.sendFrame(FRAME_TYPES.END, stream.id, EMPTY_BYTES);
+    let requested = false;
+    try {
+      this.sendFrame(
+        FRAME_TYPES.REQUEST,
+        stream.id,
+        textEncoder.encode(JSON.stringify(head)),
+      );
+      requested = true;
+      if (!stream.finished) {
+        this.sendFrame(FRAME_TYPES.END, stream.id, EMPTY_BYTES);
+      }
+      await ready;
+      if (openingError) throw openingError;
+      if (!accepted) {
+        throw new Error("Stream ended before response headers arrived");
+      }
+    } catch (error) {
+      if (!stream.finished) {
+        this.finishStream(stream);
+        if (requested) this.resetStream(stream.id, "CANCELED");
+      }
+      throw openingError ?? error;
+    }
 
-    // A reset or abort can reject both promises before the caller has a
-    // subscription. Observe both now and keep the original done for later errors.
-    const responseHead = await Promise.race([headPromise, done]);
-    if (!responseHead) {
-      throw new Error("Stream ended before response headers arrived");
-    }
-    if (responseHead.status < 200 || responseHead.status >= 300) {
-      stream.finished = true;
-      this.streams.delete(stream.id);
-      this.resetStream(stream.id, "CANCELED");
-      resolveDone();
-      throw new RelayHttpError(
-        responseHead.status,
-        `HTTP_${responseHead.status}`,
-        `Event stream refused with HTTP ${responseHead.status}`,
-      );
-    }
-    if (!hasEventStreamContentType(responseHead.headers)) {
-      stream.finished = true;
-      this.streams.delete(stream.id);
-      this.resetStream(stream.id, "CANCELED");
-      resolveDone();
-      throw new RelayHttpError(
-        responseHead.status,
-        "INVALID_EVENT_STREAM",
-        "Event stream did not return text/event-stream",
-      );
-    }
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve, reject) => {
+      resolveDone = resolve;
+      stream.onError = reject;
+      stream.onEnd = () => {
+        buffer += sseDecoder.decode();
+        flushEvents(true);
+        resolve();
+      };
+    });
+    // A caller can see isEnded() and skip done if cancellation wins the
+    // next microtask. Observe that rejection but return the original promise.
+    void done.catch(() => undefined);
+    if (stream.finished) stream.onEnd?.();
 
     return {
       close: () => {
         if (!stream.finished) {
-          stream.finished = true;
-          this.streams.delete(stream.id);
-          if (!this.closed) {
-            this.resetStream(stream.id, "CANCELED");
-          }
+          this.finishStream(stream);
+          this.resetStream(stream.id, "CANCELED");
           resolveDone();
         }
       },
@@ -1072,9 +1068,6 @@ export class RelayMuxClient {
       chunks: [],
       sendWindow: STREAM_WINDOW_BYTES,
       windowWaiters: [],
-      resolveHead: () => {},
-      rejectHead: () => {},
-      headSettled: false,
       finished: false,
     };
     this.streams.set(id, stream);
@@ -1086,6 +1079,8 @@ export class RelayMuxClient {
         this.resetStream(id, "CANCELED");
       };
       signal.addEventListener("abort", onAbort, { once: true });
+      stream.removeAbortListener = () =>
+        signal.removeEventListener("abort", onAbort);
     }
     return stream;
   }
@@ -1225,10 +1220,8 @@ export class RelayMuxClient {
           textDecoder.decode(frame.payload),
         ) as ResponseHead;
         stream.responseHead = head;
-        if (!stream.headSettled) {
-          stream.headSettled = true;
-          stream.resolveHead(head);
-        }
+        stream.onHead?.(head);
+        stream.onHead = undefined;
         break;
       }
       case FRAME_TYPES.DATA: {
@@ -1240,8 +1233,7 @@ export class RelayMuxClient {
         break;
       }
       case FRAME_TYPES.END: {
-        stream.finished = true;
-        this.streams.delete(frame.streamId);
+        this.finishStream(stream);
         stream.onEnd?.();
         break;
       }
@@ -1285,16 +1277,17 @@ export class RelayMuxClient {
     }
   }
 
-  private failStream(stream: PendingStream, error: Error): void {
-    if (stream.finished) return;
+  private finishStream(stream: PendingStream): void {
     stream.finished = true;
     this.streams.delete(stream.id);
+    stream.removeAbortListener?.();
+  }
+
+  private failStream(stream: PendingStream, error: Error): void {
+    if (stream.finished) return;
+    this.finishStream(stream);
     const waiters = stream.windowWaiters.splice(0);
     for (const wake of waiters) wake();
-    if (!stream.headSettled) {
-      stream.headSettled = true;
-      stream.rejectHead(error);
-    }
     stream.onError?.(error);
   }
 
@@ -1330,6 +1323,32 @@ export class RelayMuxClient {
   }
 }
 
+function eventStreamResponseError(
+  head: ResponseHead | null,
+): RelayHttpError | undefined {
+  if (!head || !Number.isInteger(head.status)) {
+    return new RelayHttpError(
+      0,
+      "INVALID_EVENT_STREAM",
+      "Invalid event stream response",
+    );
+  }
+  if (head.status < 200 || head.status >= 300) {
+    return new RelayHttpError(
+      head.status,
+      `HTTP_${head.status}`,
+      `Event stream refused with HTTP ${head.status}`,
+    );
+  }
+  if (!hasEventStreamContentType(head.headers)) {
+    return new RelayHttpError(
+      head.status,
+      "INVALID_EVENT_STREAM",
+      "Event stream did not return text/event-stream",
+    );
+  }
+}
+
 function hasEventStreamContentType(
   headers: Record<string, string[]> | undefined,
 ): boolean {
@@ -1341,7 +1360,7 @@ function hasEventStreamContentType(
       list.some(
         (value) =>
           typeof value === "string" &&
-          value.toLowerCase().includes("text/event-stream"),
+          value.split(";", 1)[0]?.trim().toLowerCase() === "text/event-stream",
       )
     ) {
       return true;
