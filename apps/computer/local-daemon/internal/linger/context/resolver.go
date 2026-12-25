@@ -451,6 +451,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		Model:                    request.Runtime.Model, DefaultModel: installation.DefaultModel,
 		OfferedModels:     offeredModels,
 		Prompt:            request.Input.Text,
+		RuntimeDirectives: request.RuntimeDirectives.Clone(),
 		ExecutionRunRef:   strings.TrimSpace(request.RunContext.ExecutionRunRef),
 		ResumeAfterYield:  request.RunContext.ResumeAfterYield,
 		HumanInteractions: request.RunContext.HumanInteractions,
@@ -746,7 +747,8 @@ type semanticRequest struct {
 	Input struct {
 		Text string `json:"text,omitempty"`
 	} `json:"input,omitempty"`
-	RunResources struct {
+	RuntimeDirectives *provider.RuntimeDirectives `json:"runtime_directives,omitempty"`
+	RunResources      struct {
 		MCPServers    json.RawMessage `json:"mcp_servers"`
 		LocalVaultIDs []string        `json:"local_vault_ids,omitempty"`
 	} `json:"run_resources,omitempty"`
