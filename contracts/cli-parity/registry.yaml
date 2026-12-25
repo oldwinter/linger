@@ -5411,6 +5411,13 @@ operations:
     status: exempt
     exemption_reason: sse_or_realtime_stream
     notes: Stateless NDJSON stream for a Human's browser-only temporary conversation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/prompt-optimize
+    operation_id: optimizePrompt
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Stateless one-click composer draft refinement for unsent Human prompts without persistence.
   - method: GET
     path: /v0/tenants/{tenantId}/companion/status
     operation_id: getCompanionStatus

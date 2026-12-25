@@ -160,6 +160,9 @@ import {
   ComposerExpandWritingButton,
   SendShortcutToolbarToggle,
 } from "./composer-writing-ux-lingerx/send-shortcut-selector";
+import type { PromptOptimizeRunner } from "./prompt-optimize-lingerx/prompt-optimize-client";
+import { PromptOptimizeControls } from "./prompt-optimize-lingerx/prompt-optimize-controls";
+import { usePromptOptimize } from "./prompt-optimize-lingerx/use-prompt-optimize";
 
 export interface MessageComposition {
   expectedMembership?: Audience;
@@ -348,6 +351,8 @@ export interface MessageComposerProps {
   composerHeaderAddon?: ReactNode;
   /** Extra lightweight toolbar control placed next to the attach/model controls. */
   toolbarAddon?: ReactNode;
+  /** Optional prompt-optimization runner override for isolated tests and visual proofs. */
+  promptOptimizeRunner?: PromptOptimizeRunner;
 }
 
 export const MessageComposer = forwardRef<
@@ -450,6 +455,7 @@ function useMessageComposer(
     onSend,
     onStageAttachment,
     placeholder,
+    promptOptimizeRunner,
     recentSkillKeys,
     resolveDocumentLink,
     selectedContextMessages = EMPTY_CONTEXT_MESSAGES,
@@ -592,6 +598,36 @@ function useMessageComposer(
   const pendingFocusSheetSelectionRef = useRef<FocusSheetSelection | null>(
     null,
   );
+  const focusSheetTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const handleFocusSheetTextareaElement = useCallback(
+    (element: HTMLTextAreaElement | null) => {
+      focusSheetTextareaRef.current = element;
+    },
+    [],
+  );
+  const promptOptimizeTenantId =
+    historyScope?.tenantId ?? voiceModeTarget?.tenantId;
+  const promptOptimizeRoomId = historyScope?.roomId ?? voiceModeTarget?.roomId;
+  const getPromptOptimizeSelectionElement = useCallback(
+    () => focusSheetTextareaRef.current ?? draft.textareaRef.current,
+    [draft.textareaRef],
+  );
+  const promptOptimize = usePromptOptimize({
+    disabled: disabled || draft.submitting || voice.voiceMode.entered,
+    draft,
+    enabled: focusSheetEnabled,
+    getSelectionElement: getPromptOptimizeSelectionElement,
+    roomId: promptOptimizeRoomId,
+    runner: promptOptimizeRunner,
+    tenantId: promptOptimizeTenantId,
+  });
+  const handleEditBody = useCallback(
+    (value: string, caret: number, inputType?: string) => {
+      promptOptimize.handleDraftEdited();
+      draft.editBody(value, caret, inputType);
+    },
+    [draft, promptOptimize],
+  );
   useLayoutEffect(() => {
     if (activeFocusSheetState !== null) return;
     const selection = pendingFocusSheetSelectionRef.current;
@@ -662,6 +698,7 @@ function useMessageComposer(
       if (sentMode === "queue") {
         setManualDeliveryMode("steer");
       }
+      promptOptimize.resetAfterSend();
       setFocusSheetState(null);
       restoreFocusAfterSendRef.current = true;
     },
@@ -870,7 +907,9 @@ function useMessageComposer(
     closeFocusSheet,
     focusSheetEnabled,
     focusSheetState: activeFocusSheetState,
+    handleFocusSheetTextareaElement,
     openFocusSheet,
+    promptOptimize,
     resize,
     resizeEnabled,
     syncHighlightScroll,
@@ -952,7 +991,7 @@ function useMessageComposer(
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
     triggerCommandPrefix,
-    editBody: draft.editBody,
+    editBody: handleEditBody,
     updateMentionQuery,
     voiceMode: voice.voiceMode,
     visibleBody: draft.visibleBody,
@@ -1218,7 +1257,22 @@ function MessageComposerView({
             onSend={(overrideDeliveryMode) => {
               void controller.send(overrideDeliveryMode);
             }}
+            onTextareaElement={controller.handleFocusSheetTextareaElement}
             placeholder={controller.placeholder}
+            promptOptimizeControls={
+              controller.promptOptimize.available ? (
+                <PromptOptimizeControls
+                  canUndo={controller.promptOptimize.canUndo}
+                  disabled={controller.promptOptimize.disabled}
+                  hasDraft={controller.promptOptimize.hasDraft}
+                  liveAnnouncement={controller.promptOptimize.liveAnnouncement}
+                  onOptimize={controller.promptOptimize.optimize}
+                  onUndo={controller.promptOptimize.undo}
+                  optimizing={controller.promptOptimize.optimizing}
+                  testIdPrefix="focus-sheet-prompt-optimize"
+                />
+              ) : undefined
+            }
             selectedContextMessages={selectedContextMessages}
             selectedFiles={selectedFiles}
             sendDisabled={
@@ -1604,6 +1658,7 @@ function ComposerSendControls({
     handleFiles,
     onCancel,
     openFocusSheet,
+    promptOptimize,
     queueModifierHeld,
     resolvingDocumentLinks,
     selectedFiles,
@@ -1665,6 +1720,19 @@ function ComposerSendControls({
           );
         void send(queueClick ? "queue" : undefined);
       }}
+      promptOptimizeControls={
+        promptOptimize.available ? (
+          <PromptOptimizeControls
+            canUndo={promptOptimize.canUndo}
+            disabled={promptOptimize.disabled}
+            hasDraft={promptOptimize.hasDraft}
+            liveAnnouncement={promptOptimize.liveAnnouncement}
+            onOptimize={promptOptimize.optimize}
+            onUndo={promptOptimize.undo}
+            optimizing={promptOptimize.optimizing}
+          />
+        ) : undefined
+      }
       queueModifierHeld={queueModifierHeld}
       submitLabel={submitLabel}
       voiceModeControls={
@@ -2238,6 +2306,7 @@ function ComposerToolbar({
   modelSwitch,
   toolbarAddon,
   onSend,
+  promptOptimizeControls,
   queueModifierHeld,
   sendDisabled,
   submitLabel,
@@ -2257,6 +2326,7 @@ function ComposerToolbar({
   modelSwitch?: ReactNode;
   toolbarAddon?: ReactNode;
   onSend: (event?: MouseEvent<HTMLButtonElement>) => void;
+  promptOptimizeControls?: ReactNode;
   queueModifierHeld?: boolean;
   sendDisabled: boolean;
   submitLabel?: string;
@@ -2309,7 +2379,7 @@ function ComposerToolbar({
         </div>
       ) : null}
       <div
-        className={`message-composer-toolbar-right ml-auto flex items-center gap-1.5 ${voiceModeEntered ? "min-w-0 flex-1" : "shrink-0"}`}
+        className={`message-composer-toolbar-right ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5 ${voiceModeEntered ? "min-w-0 flex-1" : "shrink-0"}`}
       >
         {submitLabel ? (
           <>
@@ -2339,6 +2409,7 @@ function ComposerToolbar({
                 />
               </>
             ) : null}
+            {promptOptimizeControls}
             <ComposerDeliveryControls
               betweenControls={voiceModeControls}
               deliveryMode={deliveryMode}

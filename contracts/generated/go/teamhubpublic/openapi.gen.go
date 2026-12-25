@@ -12299,6 +12299,24 @@ func (e ProactiveRuleStatus) Valid() bool {
 	}
 }
 
+// Defines values for PromptOptimizeMode.
+const (
+	PromptOptimizeModeChat  PromptOptimizeMode = "chat"
+	PromptOptimizeModeHerdr PromptOptimizeMode = "herdr"
+)
+
+// Valid indicates whether the value is a known member of the PromptOptimizeMode enum.
+func (e PromptOptimizeMode) Valid() bool {
+	switch e {
+	case PromptOptimizeModeChat:
+		return true
+	case PromptOptimizeModeHerdr:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for QuickAskSource.
 const (
 	QuickAskSourceActionButton QuickAskSource = "action_button"
@@ -32349,6 +32367,28 @@ type PromotePersonalIdeaResponse struct {
 	Idea PersonalIdea `json:"idea"`
 }
 
+// PromptOptimizeMode defines model for PromptOptimizeMode.
+type PromptOptimizeMode string
+
+// PromptOptimizeRequest defines model for PromptOptimizeRequest.
+type PromptOptimizeRequest struct {
+	// LocalOnly When true, only bound local models may process the draft; cloud models are never called. Server-side Air-Gap or enterprise cloud-block policies also force local_only.
+	LocalOnly *bool               `json:"local_only,omitempty"`
+	Mode      *PromptOptimizeMode `json:"mode,omitempty"`
+
+	// Prompt Unsent draft prompt to refine without persisting to any Room or log.
+	Prompt string `json:"prompt"`
+
+	// RoomId Optional Room ID used to verify membership and prefer the Room's active model.
+	RoomId *string `json:"room_id,omitempty"`
+}
+
+// PromptOptimizeResponse defines model for PromptOptimizeResponse.
+type PromptOptimizeResponse struct {
+	Model  string `json:"model"`
+	Prompt string `json:"prompt"`
+}
+
 // ProposeTrustFileTransferRequest defines model for ProposeTrustFileTransferRequest.
 type ProposeTrustFileTransferRequest struct {
 	ContentBase64  string  `json:"content_base64"`
@@ -41215,6 +41255,9 @@ type ReplyLivePanelBlockJSONRequestBody = LivePanelReplyRequest
 
 // CreateLivePanelShareJSONRequestBody defines body for CreateLivePanelShare for application/json ContentType.
 type CreateLivePanelShareJSONRequestBody = CreateLivePanelShareRequest
+
+// OptimizePromptJSONRequestBody defines body for OptimizePrompt for application/json ContentType.
+type OptimizePromptJSONRequestBody = PromptOptimizeRequest
 
 // SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
 type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest

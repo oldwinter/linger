@@ -2684,6 +2684,24 @@ func (e ProactiveMandateStrength) Valid() bool {
 	}
 }
 
+// Defines values for PromptOptimizeMode.
+const (
+	PromptOptimizeModeChat  PromptOptimizeMode = "chat"
+	PromptOptimizeModeHerdr PromptOptimizeMode = "herdr"
+)
+
+// Valid indicates whether the value is a known member of the PromptOptimizeMode enum.
+func (e PromptOptimizeMode) Valid() bool {
+	switch e {
+	case PromptOptimizeModeChat:
+		return true
+	case PromptOptimizeModeHerdr:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomContextCompactResultStatus.
 const (
 	RoomCompactBusy        RoomContextCompactResultStatus = "busy"
@@ -5499,6 +5517,36 @@ type ProfileMemorySyncRequest struct {
 	TenantId     AgentId `json:"tenant_id"`
 }
 
+// PromptOptimizeInvocation defines model for PromptOptimizeInvocation.
+type PromptOptimizeInvocation struct {
+	AgentId          string                          `json:"agent_id"`
+	ComputerId       string                          `json:"computer_id"`
+	LocalOnly        bool                            `json:"local_only"`
+	LocalRuntimeType *string                         `json:"local_runtime_type,omitempty"`
+	Mode             *PromptOptimizeMode             `json:"mode,omitempty"`
+	OwnerActorId     string                          `json:"owner_actor_id"`
+	PreferredRoutes  *[]PromptOptimizeRouteCandidate `json:"preferred_routes,omitempty"`
+	Prompt           string                          `json:"prompt"`
+	RuntimeModel     *string                         `json:"runtime_model,omitempty"`
+	TenantId         string                          `json:"tenant_id"`
+}
+
+// PromptOptimizeMode defines model for PromptOptimizeMode.
+type PromptOptimizeMode string
+
+// PromptOptimizeResponse defines model for PromptOptimizeResponse.
+type PromptOptimizeResponse struct {
+	Model  string `json:"model"`
+	Prompt string `json:"prompt"`
+}
+
+// PromptOptimizeRouteCandidate defines model for PromptOptimizeRouteCandidate.
+type PromptOptimizeRouteCandidate struct {
+	ComputerId       string  `json:"computer_id"`
+	LocalRuntimeType string  `json:"local_runtime_type"`
+	RuntimeModel     *string `json:"runtime_model,omitempty"`
+}
+
 // PublishedWikiGraphUpdateRequest defines model for PublishedWikiGraphUpdateRequest.
 type PublishedWikiGraphUpdateRequest struct {
 	OwnerActorId   AgentId `json:"owner_actor_id"`
@@ -6467,6 +6515,9 @@ type RefreshPocketNoteTrackingItemsJSONRequestBody = PocketNoteTrackingRefreshRe
 
 // SyncProfileMemoryJSONRequestBody defines body for SyncProfileMemory for application/json ContentType.
 type SyncProfileMemoryJSONRequestBody = ProfileMemorySyncRequest
+
+// InvokePromptOptimizeJSONRequestBody defines body for InvokePromptOptimize for application/json ContentType.
+type InvokePromptOptimizeJSONRequestBody = PromptOptimizeInvocation
 
 // UpdateGraphForPublishedWikiJSONRequestBody defines body for UpdateGraphForPublishedWiki for application/json ContentType.
 type UpdateGraphForPublishedWikiJSONRequestBody = PublishedWikiGraphUpdateRequest
@@ -7748,6 +7799,11 @@ type ClientInterface interface {
 
 	SyncProfileMemory(ctx context.Context, body SyncProfileMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// InvokePromptOptimizeWithBody request with any body
+	InvokePromptOptimizeWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	InvokePromptOptimize(ctx context.Context, body InvokePromptOptimizeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// UpdateGraphForPublishedWikiWithBody request with any body
 	UpdateGraphForPublishedWikiWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -8407,6 +8463,30 @@ func (c *Client) SyncProfileMemoryWithBody(ctx context.Context, contentType stri
 
 func (c *Client) SyncProfileMemory(ctx context.Context, body SyncProfileMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewSyncProfileMemoryRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) InvokePromptOptimizeWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInvokePromptOptimizeRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) InvokePromptOptimize(ctx context.Context, body InvokePromptOptimizeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInvokePromptOptimizeRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -10493,6 +10573,46 @@ func NewSyncProfileMemoryRequestWithBody(server string, contentType string, body
 	}
 
 	operationPath := fmt.Sprintf("/internal/v1/profile-memory-syncs")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewInvokePromptOptimizeRequest calls the generic InvokePromptOptimize builder with application/json body
+func NewInvokePromptOptimizeRequest(server string, body InvokePromptOptimizeJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewInvokePromptOptimizeRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewInvokePromptOptimizeRequestWithBody generates requests for InvokePromptOptimize with any type of body
+func NewInvokePromptOptimizeRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/prompt-optimize")
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -13600,6 +13720,11 @@ type ClientWithResponsesInterface interface {
 
 	SyncProfileMemoryWithResponse(ctx context.Context, body SyncProfileMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*SyncProfileMemoryResponse, error)
 
+	// InvokePromptOptimizeWithBodyWithResponse request with any body
+	InvokePromptOptimizeWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InvokePromptOptimizeResponse, error)
+
+	InvokePromptOptimizeWithResponse(ctx context.Context, body InvokePromptOptimizeJSONRequestBody, reqEditors ...RequestEditorFn) (*InvokePromptOptimizeResponse, error)
+
 	// UpdateGraphForPublishedWikiWithBodyWithResponse request with any body
 	UpdateGraphForPublishedWikiWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdateGraphForPublishedWikiResponse, error)
 
@@ -14496,6 +14621,40 @@ func (r SyncProfileMemoryResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r SyncProfileMemoryResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type InvokePromptOptimizeResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *PromptOptimizeResponse
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *Forbidden
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r InvokePromptOptimizeResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r InvokePromptOptimizeResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r InvokePromptOptimizeResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -16875,6 +17034,23 @@ func (c *ClientWithResponses) SyncProfileMemoryWithResponse(ctx context.Context,
 	return ParseSyncProfileMemoryResponse(rsp)
 }
 
+// InvokePromptOptimizeWithBodyWithResponse request with arbitrary body returning *InvokePromptOptimizeResponse
+func (c *ClientWithResponses) InvokePromptOptimizeWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InvokePromptOptimizeResponse, error) {
+	rsp, err := c.InvokePromptOptimizeWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInvokePromptOptimizeResponse(rsp)
+}
+
+func (c *ClientWithResponses) InvokePromptOptimizeWithResponse(ctx context.Context, body InvokePromptOptimizeJSONRequestBody, reqEditors ...RequestEditorFn) (*InvokePromptOptimizeResponse, error) {
+	rsp, err := c.InvokePromptOptimize(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInvokePromptOptimizeResponse(rsp)
+}
+
 // UpdateGraphForPublishedWikiWithBodyWithResponse request with arbitrary body returning *UpdateGraphForPublishedWikiResponse
 func (c *ClientWithResponses) UpdateGraphForPublishedWikiWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdateGraphForPublishedWikiResponse, error) {
 	rsp, err := c.UpdateGraphForPublishedWikiWithBody(ctx, contentType, body, reqEditors...)
@@ -18523,6 +18699,60 @@ func ParseSyncProfileMemoryResponse(rsp *http.Response) (*SyncProfileMemoryRespo
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
 		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseInvokePromptOptimizeResponse parses an HTTP response from a InvokePromptOptimizeWithResponse call
+func ParseInvokePromptOptimizeResponse(rsp *http.Response) (*InvokePromptOptimizeResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &InvokePromptOptimizeResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PromptOptimizeResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

@@ -73,7 +73,9 @@ export interface ComposerFocusSheetProps {
   ) => void;
   readonly onRetryAttachment: (attachment: ComposerAttachment) => void;
   readonly onSend: (overrideDeliveryMode?: TeamHubMessageDeliveryMode) => void;
+  readonly onTextareaElement?: (element: HTMLTextAreaElement | null) => void;
   readonly placeholder: string;
+  readonly promptOptimizeControls?: ReactNode;
   readonly selectedContextMessages: readonly TeamHubMessage[];
   readonly selectedFiles: readonly ComposerAttachment[];
   readonly sendDisabled: boolean;
@@ -140,7 +142,9 @@ export function ComposerFocusSheet({
   onRemoveDocumentContext,
   onRetryAttachment,
   onSend,
+  onTextareaElement,
   placeholder,
+  promptOptimizeControls,
   selectedContextMessages,
   selectedFiles,
   sendDisabled,
@@ -163,6 +167,13 @@ export function ComposerFocusSheet({
     onCloseRef.current = onClose;
     fallbackReturnFocusRef.current = fallbackReturnFocus;
   }, [fallbackReturnFocus, onClose]);
+
+  useLayoutEffect(() => {
+    onTextareaElement?.(textareaRef.current);
+    return () => {
+      onTextareaElement?.(null);
+    };
+  }, [onTextareaElement]);
 
   const readCurrentSelection = useCallback((): FocusSheetSelection => {
     const textarea = textareaRef.current;
@@ -669,6 +680,7 @@ export function ComposerFocusSheet({
             </span>
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-2">
+            {promptOptimizeControls}
             <Button
               aria-keyshortcuts={sendShortcutAriaKeyShortcuts(sendShortcutMode)}
               aria-label={sendAriaLabel}

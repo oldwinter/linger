@@ -659,6 +659,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-ephemeral-chat.yaml#/stream'
+  /v0/tenants/{tenantId}/prompt-optimize:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-prompt-optimize.yaml#/optimize'
   /v0/tenants/{tenantId}/another-me:
     parameters:
       - $ref: '#/components/parameters/TenantId'
