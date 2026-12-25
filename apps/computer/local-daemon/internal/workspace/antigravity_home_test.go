@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -19,6 +20,27 @@ func antigravityTestIdentity() RuntimeHomeIdentity {
 		AgentID:      "agent-1",
 		ScopeID:      "context-1",
 		ProviderType: "antigravity",
+	}
+}
+
+func TestAntigravityOAuthFilesAndMarkers(t *testing.T) {
+	want := []string{
+		"antigravity-oauth-token",
+		"antigravity-oauth-token-unified",
+		"antigravity-oauth-token-unified-session",
+		".linger-auth-source.sha256",
+		".linger-auth-source.sha256.antigravity-oauth-token-unified",
+		".linger-auth-source.sha256.antigravity-oauth-token-unified-session",
+	}
+	got := AntigravityOAuthFilesAndMarkers()
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("OAuth files and markers = %v, want %v", got, want)
+	}
+	got[0] = "unrelated"
+	if slices.Contains(AntigravityOAuthFilesAndMarkers(), "unrelated") {
+		t.Fatal("caller mutated the shared OAuth file list")
 	}
 }
 
