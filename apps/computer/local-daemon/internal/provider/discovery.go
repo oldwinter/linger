@@ -1273,17 +1273,14 @@ func cursorPathIdentifiesCursor(path string) bool {
 	}
 	parts := strings.FieldsFunc(normalized, func(r rune) bool { return r == '/' })
 	for i, part := range parts {
-		stem := stripWindowsExecutableExt(part)
-		if stem == ".cursor" || stem == "cursor.app" ||
-			strings.HasPrefix(stem, "cursor-agent") || strings.HasPrefix(stem, "cursor-cli") {
-			return true
+		// Never treat an OS user-home directory segment (/Users/<user>/...,
+		// /home/<user>/..., C:\Users\<user>\...) as Cursor installation evidence.
+		if isUserHomeSegment(parts, i) {
+			continue
 		}
-		// Never treat an OS user-home directory segment (/Users/cursor/...,
-		// /home/cursor/..., C:\Users\cursor\...) as Cursor installation evidence.
-		if stem == "cursor" {
-			if isUserHomeSegment(parts, i) {
-				continue
-			}
+		stem := stripWindowsExecutableExt(part)
+		if stem == "cursor" || stem == ".cursor" || stem == "cursor.app" ||
+			strings.HasPrefix(stem, "cursor-agent") || strings.HasPrefix(stem, "cursor-cli") {
 			return true
 		}
 	}

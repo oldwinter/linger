@@ -31,15 +31,18 @@ func writeCursorDiscoveryFixture(t *testing.T, path, version, counter string, ve
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	delay := ""
-	if versionDelay > 0 {
-		delay = fmt.Sprintf("trap 'kill \"$sleep_pid\" 2>/dev/null; exit 143' TERM INT\n/bin/sleep %.3f &\nsleep_pid=$!\nwait \"$sleep_pid\"\n", versionDelay.Seconds())
-	}
 	counterScript := ""
 	if counter != "" {
 		counterScript = fmt.Sprintf("printf '1\\n' >> %q\n", counter)
 	}
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then\n%s%sprintf '%%s\n' %q\nexit 0\nfi\nif [ \"$1\" != \"acp\" ]; then exit 2; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *'\"method\":\"session/new\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"m1\",\"availableModels\":[{\"modelId\":\"m1\",\"name\":\"Fixture\"}]}}}' ;;\n  esac\ndone\n", counterScript, delay, version)
+	versionAction := fmt.Sprintf("printf '%%s\\n' %q\nexit 0\n", version)
+	if versionDelay > 0 {
+		// Replace the shell process directly with /bin/sleep so killing the
+		// probe PID closes stdout/stderr immediately with no child process
+		// holding inherited pipes open past the per-probe deadline.
+		versionAction = fmt.Sprintf("exec /bin/sleep %.3f\n", versionDelay.Seconds())
+	}
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then\n%s%sfi\nif [ \"$1\" != \"acp\" ]; then exit 2; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *'\"method\":\"session/new\"'*) printf '%%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"m1\",\"availableModels\":[{\"modelId\":\"m1\",\"name\":\"Fixture\"}]}}}' ;;\n  esac\ndone\n", counterScript, versionAction)
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +54,7 @@ func writeCursorSessionTimeoutFixture(t *testing.T, path, version string, sessio
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then\nprintf '%%s\n' %q\nexit 0\nfi\nif [ \"$1\" != \"acp\" ]; then exit 2; fi\ntrap 'kill \"$sleep_pid\" 2>/dev/null; exit 143' TERM INT\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *'\"method\":\"session/new\"'*) /bin/sleep %.3f & sleep_pid=$!; wait \"$sleep_pid\" ;;\n  esac\ndone\n", version, sessionDelay.Seconds())
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then\nprintf '%%s\\n' %q\nexit 0\nfi\nif [ \"$1\" != \"acp\" ]; then exit 2; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *'\"method\":\"session/new\"'*) exec /bin/sleep %.3f ;;\n  esac\ndone\n", version, sessionDelay.Seconds())
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -775,14 +778,21 @@ func TestCursorDiscoveryIdentityAcceptsSupportedVersionForms(t *testing.T) {
 }
 
 func TestCursorUsernameDoesNotQualifyGenericAgent(t *testing.T) {
-	// Unit checks: OS user-home directory named "cursor" must never qualify generic agent.
+	// Unit checks: OS user-home directory named "cursor", "cursor-agent", or
+	// "cursor-cli" must never qualify generic agent.
 	rejected := []struct {
 		entry, canonical string
 	}{
 		{entry: "/Users/cursor/.local/bin/agent", canonical: "/opt/homebrew/bin/other-agent"},
+		{entry: "/Users/cursor-agent/.local/bin/agent", canonical: "/opt/homebrew/bin/other-agent"},
+		{entry: "/Users/cursor-cli/.local/bin/agent", canonical: "/opt/homebrew/bin/other-agent"},
 		{entry: "/home/cursor/.local/bin/agent", canonical: "/usr/local/bin/other-agent"},
+		{entry: "/home/cursor-agent/.local/bin/agent", canonical: "/usr/local/bin/other-agent"},
+		{entry: "/home/cursor-cli/.local/bin/agent", canonical: "/usr/local/bin/other-agent"},
 		{entry: `C:\Users\cursor\bin\agent.exe`, canonical: `C:\Users\cursor\bin\agent.exe`},
 		{entry: `C:\Users\cursor\bin\agent.cmd`, canonical: `C:\Users\cursor\bin\agent.cmd`},
+		{entry: `C:\Users\cursor-agent\bin\agent.exe`, canonical: `C:\Users\cursor-agent\bin\agent.exe`},
+		{entry: `C:\Users\cursor-cli\bin\agent.exe`, canonical: `C:\Users\cursor-cli\bin\agent.exe`},
 	}
 	for _, tc := range rejected {
 		if cursorAgentEntryEligible(tc.entry, tc.canonical) {
@@ -794,11 +804,13 @@ func TestCursorUsernameDoesNotQualifyGenericAgent(t *testing.T) {
 	}
 
 	// Genuine Cursor install layouts remain eligible even inside user homes
-	// named "cursor", "users", or "home".
+	// named "cursor", "cursor-agent", "cursor-cli", "users", or "home".
 	accepted := []struct {
 		entry, canonical string
 	}{
 		{entry: "/Users/cursor/.cursor/bin/agent", canonical: "/Users/cursor/.cursor/bin/agent"},
+		{entry: "/Users/cursor-agent/.cursor/bin/agent", canonical: "/Users/cursor-agent/.cursor/bin/agent"},
+		{entry: "/Users/cursor-cli/.cursor/bin/agent", canonical: "/Users/cursor-cli/.cursor/bin/agent"},
 		{entry: "/Users/users/.cursor/bin/agent", canonical: "/Users/users/.cursor/bin/agent"},
 		{entry: "/home/home/.cursor/bin/agent", canonical: "/home/home/.cursor/bin/agent"},
 		{entry: "/Users/home/.cursor/bin/agent", canonical: "/Users/home/.cursor/bin/agent"},
@@ -811,6 +823,7 @@ func TestCursorUsernameDoesNotQualifyGenericAgent(t *testing.T) {
 		{entry: "/Users/cursor/Library/Application Support/Cursor/bin/agent", canonical: "/Users/cursor/Library/Application Support/Cursor/bin/agent"},
 		{entry: `C:\Users\cursor\AppData\Local\Programs\cursor\resources\app\bin\agent.cmd`, canonical: `C:\Users\cursor\AppData\Local\Programs\cursor\resources\app\bin\agent.cmd`},
 		{entry: `C:\Users\cursor\AppData\Local\cursor-agent\agent.exe`, canonical: `C:\Users\cursor\AppData\Local\cursor-agent\agent.exe`},
+		{entry: `C:\Users\cursor-agent\.cursor\bin\agent.exe`, canonical: `C:\Users\cursor-agent\.cursor\bin\agent.exe`},
 		{entry: "/Users/cursor/.local/bin/agent", canonical: "/Users/cursor/.local/share/cursor-agent/versions/2026.12.02/cursor-agent"},
 	}
 	for _, tc := range accepted {
@@ -822,32 +835,55 @@ func TestCursorUsernameDoesNotQualifyGenericAgent(t *testing.T) {
 		}
 	}
 
-	// Real-subprocess check: /Users/cursor/.local/bin/agent symlinked to an unrelated Homebrew binary
-	// must be excluded before probing (probe count = 0).
+	// Real-subprocess checks: /Users/<cursor|cursor-agent|cursor-cli>/.local/bin/agent
+	// symlinked to an unrelated binary must be excluded before probing (probe count = 0),
+	// while /Users/cursor-agent/.cursor/bin/agent remains discoverable.
 	if runtime.GOOS == "windows" {
 		return
 	}
-	root := t.TempDir()
-	cursorUserLocalBin := filepath.Join(root, "Users", "cursor", ".local", "bin")
-	unrelatedTarget := filepath.Join(root, "opt", "homebrew", "bin", "unrelated-agent")
-	counter := filepath.Join(root, "unrelated-probes")
-	writeCursorDiscoveryFixture(t, unrelatedTarget, "2026.12.02-5c6ebdc", counter, 0)
-	if err := os.MkdirAll(cursorUserLocalBin, 0o700); err != nil {
-		t.Fatal(err)
+	for _, username := range []string{"cursor", "cursor-agent", "cursor-cli"} {
+		t.Run("unrelated agent under Users/"+username+" is never probed", func(t *testing.T) {
+			root := t.TempDir()
+			userLocalBin := filepath.Join(root, "Users", username, ".local", "bin")
+			unrelatedTarget := filepath.Join(root, "opt", "homebrew", "bin", "unrelated-agent")
+			counter := filepath.Join(root, "unrelated-probes")
+			writeCursorDiscoveryFixture(t, unrelatedTarget, "2026.12.02-5c6ebdc", counter, 0)
+			if err := os.MkdirAll(userLocalBin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(unrelatedTarget, filepath.Join(userLocalBin, "agent")); err != nil {
+				t.Fatal(err)
+			}
+			diagnostic := discoverCursorFixture(t, map[string]string{
+				"PATH": userLocalBin,
+				"HOME": filepath.Join(root, "Users", username),
+			}, DiscoveryOptions{SkipModelCatalog: true})
+			if diagnostic.Status != "not_installed" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_NOT_INSTALLED" {
+				t.Fatalf("username=%s unrelated agent diagnostic = %+v, want not_installed", username, diagnostic)
+			}
+			if got := readProbeCount(t, counter); got != 0 {
+				t.Fatalf("unrelated agent under /Users/%s/.local/bin was probed %d times, want 0", username, got)
+			}
+		})
 	}
-	if err := os.Symlink(unrelatedTarget, filepath.Join(cursorUserLocalBin, "agent")); err != nil {
-		t.Fatal(err)
-	}
-	diagnostic := discoverCursorFixture(t, map[string]string{
-		"PATH": cursorUserLocalBin,
-		"HOME": filepath.Join(root, "Users", "cursor"),
-	}, DiscoveryOptions{SkipModelCatalog: true})
-	if diagnostic.Status != "not_installed" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_NOT_INSTALLED" {
-		t.Fatalf("username=cursor unrelated agent diagnostic = %+v, want not_installed", diagnostic)
-	}
-	if got := readProbeCount(t, counter); got != 0 {
-		t.Fatalf("unrelated agent under /Users/cursor/.local/bin was probed %d times, want 0", got)
-	}
+
+	t.Run("genuine Cursor binary under Users/cursor-agent/.cursor/bin is discovered", func(t *testing.T) {
+		root := t.TempDir()
+		cursorBin := filepath.Join(root, "Users", "cursor-agent", ".cursor", "bin")
+		agentPath := filepath.Join(cursorBin, "agent")
+		writeCursorDiscoveryFixture(t, agentPath, "2026.12.02-5c6ebdc", "", 0)
+		canonicalAgent, err := filepath.EvalSymlinks(agentPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diagnostic := discoverCursorFixture(t, map[string]string{
+			"PATH": cursorBin,
+			"HOME": filepath.Join(root, "Users", "cursor-agent"),
+		}, DiscoveryOptions{SkipModelCatalog: true})
+		if diagnostic.Status != "ready" || diagnostic.ExecutablePath != canonicalAgent {
+			t.Fatalf("genuine Cursor under /Users/cursor-agent/.cursor/bin diagnostic = %+v, want ready %q", diagnostic, canonicalAgent)
+		}
+	})
 }
 
 func TestCursorResolveExecutableDoesNotReturnOutdatedOnWalkExpiry(t *testing.T) {
