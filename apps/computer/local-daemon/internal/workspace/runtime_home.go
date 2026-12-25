@@ -568,6 +568,12 @@ type RuntimeHomePruneOptions struct {
 	// per provider against MaxIdleAge and MaxBytesPerProvider (MaxDirsPerProvider
 	// still takes precedence when positive and smaller and outside RecentProtectAge).
 	MinKeepPerProvider int
+	// BloatTrimIdleAge enables safe in-home trimming of disposable bloat
+	// (Codex `logs_<N>.sqlite*`, Antigravity `brain/*/scratch/` and oversized
+	// `acp.log`, plus stale `runner-diagnostics.log`) on unlocked idle homes
+	// that have been idle for at least this duration before evaluating byte
+	// budgets. Values <= 0 disable in-home bloat trimming.
+	BloatTrimIdleAge time.Duration
 	// DryRun computes statistics and planned evictions without deleting files.
 	DryRun bool
 	// BeforeRemove runs immediately before deleting a locked-for-eviction
@@ -587,6 +593,7 @@ func DefaultRuntimeHomePruneOptions() RuntimeHomePruneOptions {
 		MaxIdleAge:          DefaultRuntimeHomeMaxIdleAge,
 		RecentProtectAge:    DefaultRuntimeHomeRecentProtectAge,
 		MinKeepPerProvider:  DefaultRuntimeHomeMinKeepPerProvider,
+		BloatTrimIdleAge:    DefaultRuntimeHomeBloatTrimAge,
 	}
 }
 
@@ -600,6 +607,8 @@ type ProviderRuntimeHomeStats struct {
 	AfterBytes     int64  `json:"after_bytes"`
 	ActiveDirs     int    `json:"active_dirs"`
 	RemovedDirs    int    `json:"removed_dirs"`
+	TrimmedDirs    int    `json:"trimmed_dirs,omitempty"`
+	TrimmedBytes   int64  `json:"trimmed_bytes,omitempty"`
 	FreedBytes     int64  `json:"freed_bytes"`
 	FailedRemovals int    `json:"failed_removals,omitempty"`
 }
@@ -607,16 +616,18 @@ type ProviderRuntimeHomeStats struct {
 // RuntimeHomePruneReport captures per-provider and aggregate occupancy and
 // eviction totals for one InspectRuntimeHomes or PruneRuntimeHomes pass.
 type RuntimeHomePruneReport struct {
-	Root             string                     `json:"root"`
-	DryRun           bool                       `json:"dry_run"`
-	TotalBeforeDirs  int                        `json:"total_before_dirs"`
-	TotalBeforeBytes int64                      `json:"total_before_bytes"`
-	TotalAfterDirs   int                        `json:"total_after_dirs"`
-	TotalAfterBytes  int64                      `json:"total_after_bytes"`
-	TotalActiveDirs  int                        `json:"total_active_dirs"`
-	TotalRemovedDirs int                        `json:"total_removed_dirs"`
-	TotalFreedBytes  int64                      `json:"total_freed_bytes"`
-	Providers        []ProviderRuntimeHomeStats `json:"providers"`
+	Root              string                     `json:"root"`
+	DryRun            bool                       `json:"dry_run"`
+	TotalBeforeDirs   int                        `json:"total_before_dirs"`
+	TotalBeforeBytes  int64                      `json:"total_before_bytes"`
+	TotalAfterDirs    int                        `json:"total_after_dirs"`
+	TotalAfterBytes   int64                      `json:"total_after_bytes"`
+	TotalActiveDirs   int                        `json:"total_active_dirs"`
+	TotalRemovedDirs  int                        `json:"total_removed_dirs"`
+	TotalTrimmedDirs  int                        `json:"total_trimmed_dirs,omitempty"`
+	TotalTrimmedBytes int64                      `json:"total_trimmed_bytes,omitempty"`
+	TotalFreedBytes   int64                      `json:"total_freed_bytes"`
+	Providers         []ProviderRuntimeHomeStats `json:"providers"`
 }
 
 type runtimeHomeCandidate struct {
@@ -677,8 +688,10 @@ func PruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.L
 		report.TotalAfterBytes += stats.AfterBytes
 		report.TotalActiveDirs += stats.ActiveDirs
 		report.TotalRemovedDirs += stats.RemovedDirs
+		report.TotalTrimmedDirs += stats.TrimmedDirs
+		report.TotalTrimmedBytes += stats.TrimmedBytes
 		report.TotalFreedBytes += stats.FreedBytes
-		if logger != nil && (stats.BeforeDirs > 0 || stats.RemovedDirs > 0) {
+		if logger != nil && (stats.BeforeDirs > 0 || stats.RemovedDirs > 0 || stats.TrimmedDirs > 0) {
 			logger.Info("runtime_homes.provider_usage",
 				"provider", stats.Provider,
 				"dry_run", opts.DryRun,
@@ -688,12 +701,14 @@ func PruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.L
 				"bytes", stats.AfterBytes,
 				"active_dirs", stats.ActiveDirs,
 				"removed_dirs", stats.RemovedDirs,
+				"trimmed_dirs", stats.TrimmedDirs,
+				"trimmed_bytes", stats.TrimmedBytes,
 				"freed_bytes", stats.FreedBytes,
 				"failed_removals", stats.FailedRemovals,
 			)
 		}
 	}
-	if logger != nil && (report.TotalBeforeDirs > 0 || report.TotalRemovedDirs > 0) {
+	if logger != nil && (report.TotalBeforeDirs > 0 || report.TotalRemovedDirs > 0 || report.TotalTrimmedDirs > 0) {
 		logger.Info("runtime_homes.usage",
 			"root", report.Root,
 			"dry_run", opts.DryRun,
@@ -703,6 +718,8 @@ func PruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.L
 			"total_bytes", report.TotalAfterBytes,
 			"active_dirs", report.TotalActiveDirs,
 			"removed_dirs", report.TotalRemovedDirs,
+			"trimmed_dirs", report.TotalTrimmedDirs,
+			"trimmed_bytes", report.TotalTrimmedBytes,
 			"freed_bytes", report.TotalFreedBytes,
 		)
 	}
@@ -762,10 +779,15 @@ func runtimeHomeLastUsed(homePath string, dirInfo fs.FileInfo) time.Time {
 	for _, rel := range []string{
 		runtimeHomeLockFile,
 		runtimeHomeResidentLockFile,
-		"acp.log",
+		runtimeHomeDiagnosticsLogFile,
+		antigravityACPLogFile,
 		"sessions",
 		filepath.Join("gemini", "antigravity-cli", antigravityOAuthTokenFile),
+		filepath.Join("gemini", "antigravity-cli", antigravityUnifiedOAuthTokenFile),
+		filepath.Join("gemini", "antigravity-cli", antigravityUnifiedOAuthSessionFile),
 		filepath.Join("gemini", "antigravity-cli", antigravityAuthSourceFile),
+		filepath.Join("gemini", "antigravity-cli", "conversations"),
+		filepath.Join("gemini", "antigravity-cli", antigravityBrainDirName),
 	} {
 		if info, err := os.Lstat(filepath.Join(homePath, rel)); err == nil && info.ModTime().After(latest) {
 			latest = info.ModTime()
@@ -774,23 +796,40 @@ func runtimeHomeLastUsed(homePath string, dirInfo fs.FileInfo) time.Time {
 	return latest
 }
 
+// isLockFileHeld probes whether lockPath exists and is currently locked
+// without passing O_CREAT so probing never resurrects a lock file during
+// concurrent eviction.
 func isLockFileHeld(lockPath string) bool {
 	info, err := os.Lstat(lockPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || isSymlinkOrIrregular(info) {
 		return true
 	}
-	lock, acquired, err := privatefs.AcquireLock(lockPath)
+	dirRoot, err := os.OpenRoot(filepath.Dir(lockPath))
 	if errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
-	if err != nil || !acquired {
+	if err != nil {
 		return true
 	}
-	privatefs.ReleaseLock(lock)
-	return false
+	defer func() { _ = dirRoot.Close() }()
+
+	file, err := dirRoot.OpenFile(filepath.Base(lockPath), os.O_RDWR, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	if err := privatefs.CheckFile(file, "file", false); err != nil {
+		_ = file.Close()
+		return true
+	}
+	acquired, lockErr := privatefs.TryLock(file)
+	privatefs.ReleaseLock(file)
+	return lockErr != nil || !acquired
 }
 
 func isRuntimeHomeActive(homePath string) bool {
@@ -909,9 +948,6 @@ func pruneProviderRuntimeHomes(
 			stats.ActiveDirs++
 			active = append(active, candidate)
 		} else {
-			if provider == "dsh" && !opts.DryRun {
-				_ = os.Remove(filepath.Join(homePath, "dsh", DSHOverlayPatchFileName))
-			}
 			idle = append(idle, candidate)
 		}
 	}
@@ -925,13 +961,63 @@ func pruneProviderRuntimeHomes(
 		return strings.Compare(a.name, b.name)
 	})
 
+	stats.AfterDirs = stats.BeforeDirs
+	stats.AfterBytes = stats.BeforeBytes
+
+	// Phase 1: trim strictly allowlisted disposable bloat (Codex tracing log
+	// SQLite DBs, Antigravity per-conversation scratch dirs, oversized/stale
+	// logs, and DSH crash-leftover overlay patches) inside unlocked, non-expired
+	// idle homes BEFORE evaluating byte budgets so healthy resumable sessions
+	// are not prematurely evicted by disposable scratch or diagnostic files.
+	stillIdle := make([]runtimeHomeCandidate, 0, len(idle))
+	for _, c := range idle {
+		age := now.Sub(c.lastUsed)
+		idleExpired := opts.MaxIdleAge > 0 && age > opts.MaxIdleAge
+		if !idleExpired && shouldInspectIdleHomeForTrim(provider, age, opts) {
+			var (
+				trimmed   int64
+				activeNow bool
+				trimErr   error
+			)
+			if opts.DryRun {
+				trimmed = measureIdleRuntimeHomeBloat(provider, c.path, age, opts)
+			} else {
+				trimmed, activeNow, trimErr = trimIdleRuntimeHome(provider, c.path, age, c.lastUsed, opts)
+			}
+			if activeNow {
+				stats.ActiveDirs++
+				active = append(active, c)
+				continue
+			}
+			if trimErr != nil && logger != nil {
+				logger.Warn("runtime_homes.trim_failed", "provider", provider, "path", c.path, "error", trimErr)
+			}
+			if trimmed > 0 {
+				if trimmed >= c.bytes {
+					c.bytes = 0
+				} else {
+					c.bytes -= trimmed
+				}
+				stats.TrimmedDirs++
+				stats.TrimmedBytes += trimmed
+				stats.FreedBytes += trimmed
+				if trimmed >= stats.AfterBytes {
+					stats.AfterBytes = 0
+				} else {
+					stats.AfterBytes -= trimmed
+				}
+			}
+		}
+		stillIdle = append(stillIdle, c)
+	}
+
 	keptDirs := len(active)
 	var keptBytes int64
 	for _, c := range active {
 		keptBytes += c.bytes
 	}
 	var evict []runtimeHomeCandidate
-	for _, c := range idle {
+	for _, c := range stillIdle {
 		age := now.Sub(c.lastUsed)
 		idleExpired := opts.MaxIdleAge > 0 && age > opts.MaxIdleAge
 		overByteBudget := opts.MaxBytesPerProvider > 0 && keptBytes+c.bytes > opts.MaxBytesPerProvider
@@ -957,14 +1043,16 @@ func pruneProviderRuntimeHomes(
 		}
 	}
 
-	stats.AfterDirs = stats.BeforeDirs
-	stats.AfterBytes = stats.BeforeBytes
 	for _, c := range evict {
 		if opts.DryRun {
 			stats.RemovedDirs++
 			stats.FreedBytes += c.bytes
 			stats.AfterDirs--
-			stats.AfterBytes -= c.bytes
+			if c.bytes >= stats.AfterBytes {
+				stats.AfterBytes = 0
+			} else {
+				stats.AfterBytes -= c.bytes
+			}
 			continue
 		}
 		removed, activeNow, removeErr := evictRuntimeHomeDir(provider, c.path, opts.BeforeRemove)
@@ -983,7 +1071,11 @@ func pruneProviderRuntimeHomes(
 			stats.RemovedDirs++
 			stats.FreedBytes += c.bytes
 			stats.AfterDirs--
-			stats.AfterBytes -= c.bytes
+			if c.bytes >= stats.AfterBytes {
+				stats.AfterBytes = 0
+			} else {
+				stats.AfterBytes -= c.bytes
+			}
 		}
 	}
 	return stats
