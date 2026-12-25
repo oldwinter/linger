@@ -292,6 +292,7 @@ type Daemon struct {
 	herdrCoreRepairer     *herdrcore.SessionRepairer
 	herdrCorePaneHealth   *herdrcore.PaneHealthEvaluator
 	herdrCoreTranscript   *transcript.Engine
+	herdrCoreUX           *herdrCoreUXState
 	herdrCorePTYUsage     func() (*lifecycle.PTYUsage, error)
 	herdrCoreStreamTarget HerdrCoreStreamTarget
 	// gatewayOrigin is the Hub's HTTP(S) origin derived from a non-loopback

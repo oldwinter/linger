@@ -1,0 +1,600 @@
+package ux
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/transcript"
+)
+
+const (
+	// MaxCheckpointFileBytes skips files larger than 8 MiB when capturing shadow snapshots.
+	MaxCheckpointFileBytes = 8 << 20
+	// MaxCheckpointUntrackedFiles skips untracked file capture when untracked count > 20,000.
+	MaxCheckpointUntrackedFiles = 20000
+	// MaxCheckpointsPerRepo caps stored checkpoint metadata records per repository.
+	MaxCheckpointsPerRepo = 256
+)
+
+var (
+	// ErrCheckpointNotFound indicates no shadow checkpoint exists for the target ID/message.
+	ErrCheckpointNotFound = errors.New("checkpoint not found")
+	// ErrNotGitRepo indicates the target directory is not a valid Git working tree.
+	ErrNotGitRepo = errors.New("directory is not a git repository")
+)
+
+// CheckpointPoint records one shadow Git snapshot bound to a terminal message.
+type CheckpointPoint struct {
+	ID                  string   `json:"id"`
+	Address             string   `json:"address"`
+	MessageID           string   `json:"message_id"`
+	Label               string   `json:"label,omitempty"`
+	CommitOID           string   `json:"commit_oid"`
+	TreeOID             string   `json:"tree_oid"`
+	RepoRoot            string   `json:"repo_root"`
+	CreatedAt           string   `json:"created_at"`
+	SkippedLargeFiles   int      `json:"skipped_large_files,omitempty"`
+	SkippedUntracked    bool     `json:"skipped_untracked,omitempty"`
+	CapturedFileCount   int      `json:"captured_file_count"`
+	IsUndoBeforeRewind  bool     `json:"is_undo_before_rewind,omitempty"`
+	CapturedSamplePaths []string `json:"-"`
+}
+
+// CheckpointDiffSummary summarizes files and line deltas between the current
+// working tree and a target checkpoint.
+type CheckpointDiffSummary struct {
+	CheckpointID  string   `json:"checkpoint_id"`
+	MessageID     string   `json:"message_id"`
+	AffectedFiles int      `json:"affected_files"`
+	LinesAdded    int      `json:"lines_added"`
+	LinesRemoved  int      `json:"lines_removed"`
+	Files         []string `json:"files"`
+}
+
+// ShadowCheckpointStore maintains zero-intrusion shadow Git repositories under
+// $XDG_STATE_HOME/linger/herdr-core/checkpoints/<repo-hash>/ using
+// objects/info/alternates pointing at the main repository's .git/objects.
+// It NEVER writes to the main repository's .git/index, .git/HEAD, or refs.
+type ShadowCheckpointStore struct {
+	mu       sync.Mutex
+	stateDir string
+	now      func() time.Time
+}
+
+// NewShadowCheckpointStore creates a zero-intrusion ShadowCheckpointStore.
+func NewShadowCheckpointStore(stateDir string, now func() time.Time) *ShadowCheckpointStore {
+	if now == nil {
+		now = time.Now
+	}
+	return &ShadowCheckpointStore{
+		stateDir: stateDir,
+		now:      now,
+	}
+}
+
+func (s *ShadowCheckpointStore) shadowDirForRepo(repoRoot string) (string, string, error) {
+	absRepo, err := filepath.Abs(strings.TrimSpace(repoRoot))
+	if err != nil {
+		return "", "", ErrNotGitRepo
+	}
+	absRepo = filepath.Clean(absRepo)
+	gitObjectsDir, err := resolveMainGitObjectsDir(absRepo)
+	if err != nil {
+		return "", "", err
+	}
+	sum := sha256.Sum256([]byte(absRepo))
+	repoHash := hex.EncodeToString(sum[:16])
+	shadowDir := filepath.Join(s.stateDir, "checkpoints", repoHash)
+	if err := ensureShadowRepo(shadowDir, gitObjectsDir); err != nil {
+		return "", "", err
+	}
+	return shadowDir, absRepo, nil
+}
+
+func resolveMainGitObjectsDir(repoRoot string) (string, error) {
+	dotGit := filepath.Join(repoRoot, ".git")
+	info, err := os.Lstat(dotGit)
+	if err != nil {
+		return "", ErrNotGitRepo
+	}
+	gitDir := dotGit
+	if info.Mode().IsRegular() {
+		raw, err := os.ReadFile(dotGit)
+		if err != nil {
+			return "", ErrNotGitRepo
+		}
+		line := strings.TrimSpace(string(raw))
+		if !strings.HasPrefix(line, "gitdir:") {
+			return "", ErrNotGitRepo
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(repoRoot, target)
+		}
+		gitDir = filepath.Clean(target)
+	}
+	// Worktree gitdirs have commondir pointing to the shared .git/objects.
+	if commonRaw, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		common := strings.TrimSpace(string(commonRaw))
+		if common != "" {
+			if !filepath.IsAbs(common) {
+				common = filepath.Join(gitDir, common)
+			}
+			objDir := filepath.Join(filepath.Clean(common), "objects")
+			if st, statErr := os.Stat(objDir); statErr == nil && st.IsDir() {
+				return objDir, nil
+			}
+		}
+	}
+	objDir := filepath.Join(gitDir, "objects")
+	st, err := os.Stat(objDir)
+	if err != nil || !st.IsDir() {
+		return "", ErrNotGitRepo
+	}
+	return objDir, nil
+}
+
+func ensureShadowRepo(shadowDir, mainObjectsDir string) error {
+	headPath := filepath.Join(shadowDir, "HEAD")
+	if _, err := os.Stat(headPath); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(shadowDir, 0700); err != nil {
+			return err
+		}
+		cmd := exec.Command("git", "init", "--bare", shadowDir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("init shadow repo: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	altPath := filepath.Join(shadowDir, "objects", "info", "alternates")
+	want := mainObjectsDir + "\n"
+	existing, err := os.ReadFile(altPath)
+	if err != nil || string(existing) != want {
+		if err := transcript.WriteFileAtomic(altPath, []byte(want)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *ShadowCheckpointStore) shadowGitEnv(shadowDir, repoRoot string) []string {
+	indexPath := filepath.Join(shadowDir, "shadow.index")
+	base := os.Environ()
+	filtered := make([]string, 0, len(base)+8)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "GIT_DIR=") ||
+			strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
+			strings.HasPrefix(kv, "GIT_INDEX_FILE=") ||
+			strings.HasPrefix(kv, "GIT_ALTERNATE_OBJECT_DIRECTORIES=") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return append(filtered,
+		"GIT_DIR="+shadowDir,
+		"GIT_WORK_TREE="+repoRoot,
+		"GIT_INDEX_FILE="+indexPath,
+		"GIT_AUTHOR_NAME=Linger Shadow Checkpoint",
+		"GIT_AUTHOR_EMAIL=shadow@linger.local",
+		"GIT_COMMITTER_NAME=Linger Shadow Checkpoint",
+		"GIT_COMMITTER_EMAIL=shadow@linger.local",
+	)
+}
+
+func (s *ShadowCheckpointStore) runShadowGit(ctx context.Context, shadowDir, repoRoot string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repoRoot
+	cmd.Env = s.shadowGitEnv(shadowDir, repoRoot)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("shadow git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// CreateCheckpoint captures the working tree into the isolated shadow Git repo
+// without writing anything to the main repo's .git/index, .git/HEAD, or refs.
+func (s *ShadowCheckpointStore) CreateCheckpoint(
+	ctx context.Context,
+	repoRoot, address, messageID, label string,
+	isUndoBefore bool,
+) (CheckpointPoint, error) {
+	if s == nil {
+		return CheckpointPoint{}, errors.New("checkpoint store is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	shadowDir, absRepo, err := s.shadowDirForRepo(repoRoot)
+	if err != nil {
+		return CheckpointPoint{}, err
+	}
+
+	// Reset shadow index cleanly so each checkpoint is an exact snapshot.
+	shadowIndex := filepath.Join(shadowDir, "shadow.index")
+	_ = os.Remove(shadowIndex)
+
+	trackedSet := readTrackedFilesReadOnly(ctx, absRepo)
+	untrackedCount := 0
+	skippedLarge := 0
+	skippedUntracked := false
+
+	type fileEntry struct {
+		relPath string
+		tracked bool
+	}
+	var toStage []fileEntry
+	walkErr := filepath.WalkDir(absRepo, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Name() == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(absRepo, path)
+		if err != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		_, isTracked := trackedSet[relSlash]
+		if !isTracked {
+			untrackedCount++
+			if untrackedCount > MaxCheckpointUntrackedFiles {
+				skippedUntracked = true
+				return nil
+			}
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		if info.Size() > MaxCheckpointFileBytes {
+			skippedLarge++
+			return nil
+		}
+		toStage = append(toStage, fileEntry{relPath: relSlash, tracked: isTracked})
+		return nil
+	})
+	if walkErr != nil {
+		return CheckpointPoint{}, walkErr
+	}
+
+	// If untracked count exceeded 20,000, drop all untracked files and capture tracked files only.
+	var paths []string
+	for _, f := range toStage {
+		if skippedUntracked && !f.tracked {
+			continue
+		}
+		paths = append(paths, f.relPath)
+	}
+	sort.Strings(paths)
+
+	// Stage files in bounded batches into the shadow index ONLY.
+	const batchSize = 200
+	for i := 0; i < len(paths); i += batchSize {
+		end := min(i+batchSize, len(paths))
+		args := append([]string{"add", "-f", "--"}, paths[i:end]...)
+		if _, err := s.runShadowGit(ctx, shadowDir, absRepo, args...); err != nil {
+			return CheckpointPoint{}, err
+		}
+	}
+
+	treeOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "write-tree")
+	if err != nil {
+		return CheckpointPoint{}, err
+	}
+	treeOID := strings.TrimSpace(string(treeOut))
+
+	msg := strings.TrimSpace(label)
+	if msg == "" {
+		msg = "checkpoint " + messageID
+	}
+	commitOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "commit-tree", treeOID, "-m", msg)
+	if err != nil {
+		return CheckpointPoint{}, err
+	}
+	commitOID := strings.TrimSpace(string(commitOut))
+
+	now := s.now().UTC()
+	idSum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d", address, messageID, commitOID, now.UnixNano())))
+	point := CheckpointPoint{
+		ID:                 "cp-" + hex.EncodeToString(idSum[:8]),
+		Address:            strings.TrimSpace(address),
+		MessageID:          strings.TrimSpace(messageID),
+		Label:              msg,
+		CommitOID:          commitOID,
+		TreeOID:            treeOID,
+		RepoRoot:           absRepo,
+		CreatedAt:          now.Format(time.RFC3339),
+		SkippedLargeFiles:  skippedLarge,
+		SkippedUntracked:   skippedUntracked,
+		CapturedFileCount:  len(paths),
+		IsUndoBeforeRewind: isUndoBefore,
+	}
+
+	points := s.loadPointsLocked(shadowDir)
+	points = append(points, point)
+	if len(points) > MaxCheckpointsPerRepo {
+		points = points[len(points)-MaxCheckpointsPerRepo:]
+	}
+	if err := s.savePointsLocked(shadowDir, points); err != nil {
+		return CheckpointPoint{}, err
+	}
+	return point, nil
+}
+
+// ListPoints returns recorded checkpoints for address within repoRoot.
+func (s *ShadowCheckpointStore) ListPoints(repoRoot, address string) ([]CheckpointPoint, error) {
+	if s == nil {
+		return []CheckpointPoint{}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	shadowDir, _, err := s.shadowDirForRepo(repoRoot)
+	if err != nil {
+		return []CheckpointPoint{}, nil
+	}
+	all := s.loadPointsLocked(shadowDir)
+	addr := strings.TrimSpace(address)
+	out := make([]CheckpointPoint, 0, len(all))
+	for _, p := range all {
+		if addr == "" || p.Address == addr {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// PreviewDiff computes affected file count and +/- line stats between the
+// current working tree and the checkpoint matching messageID (or checkpoint ID).
+func (s *ShadowCheckpointStore) PreviewDiff(ctx context.Context, repoRoot, address, messageID string) (CheckpointDiffSummary, error) {
+	if s == nil {
+		return CheckpointDiffSummary{}, ErrCheckpointNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	shadowDir, absRepo, err := s.shadowDirForRepo(repoRoot)
+	if err != nil {
+		return CheckpointDiffSummary{}, err
+	}
+	target, ok := findPoint(s.loadPointsLocked(shadowDir), address, messageID)
+	if !ok {
+		return CheckpointDiffSummary{}, ErrCheckpointNotFound
+	}
+
+	// Build a temporary snapshot tree of the current working tree inside the shadow repo.
+	currentTree, err := s.snapshotCurrentTreeLocked(ctx, shadowDir, absRepo)
+	if err != nil {
+		return CheckpointDiffSummary{}, err
+	}
+	out, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--numstat", currentTree, target.TreeOID)
+	if err != nil {
+		return CheckpointDiffSummary{}, err
+	}
+	summary := parseNumstatDiff(string(out), target.ID, target.MessageID)
+	return summary, nil
+}
+
+// RestoreToMessage ALWAYS creates a mandatory "before" undo checkpoint prior to
+// restoring code files from the target shadow checkpoint.
+func (s *ShadowCheckpointStore) RestoreToMessage(
+	ctx context.Context,
+	repoRoot, address, messageID string,
+) (target CheckpointPoint, undoPoint CheckpointPoint, diff CheckpointDiffSummary, err error) {
+	if s == nil {
+		return CheckpointPoint{}, CheckpointPoint{}, CheckpointDiffSummary{}, ErrCheckpointNotFound
+	}
+	// Step 1: Mandatory undo safety — capture a "before" checkpoint BEFORE mutating any working tree files.
+	undoPoint, err = s.CreateCheckpoint(ctx, repoRoot, address, "before-"+messageID, "before-rewind", true)
+	if err != nil {
+		return CheckpointPoint{}, CheckpointPoint{}, CheckpointDiffSummary{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	shadowDir, absRepo, err := s.shadowDirForRepo(repoRoot)
+	if err != nil {
+		return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, err
+	}
+	target, ok := findPoint(s.loadPointsLocked(shadowDir), address, messageID)
+	if !ok {
+		return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, ErrCheckpointNotFound
+	}
+
+	diffOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--numstat", undoPoint.TreeOID, target.TreeOID)
+	if err != nil {
+		return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, err
+	}
+	diff = parseNumstatDiff(string(diffOut), target.ID, target.MessageID)
+
+	// Find files present in undoPoint.TreeOID that were NOT in target.TreeOID so we remove newly added files cleanly.
+	delOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--name-only", "--diff-filter=D", undoPoint.TreeOID, target.TreeOID)
+	if err != nil {
+		return CheckpointPoint{}, undoPoint, diff, err
+	}
+	for _, rel := range strings.Split(strings.TrimSpace(string(delOut)), "\n") {
+		rel = strings.TrimSpace(rel)
+		if rel == "" || !filepath.IsLocal(filepath.FromSlash(rel)) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(absRepo, filepath.FromSlash(rel)))
+	}
+
+	// Restore target tree files using the SHADOW index only — zero writes to main .git/index!
+	if _, err := s.runShadowGit(ctx, shadowDir, absRepo, "read-tree", target.TreeOID); err != nil {
+		return CheckpointPoint{}, undoPoint, diff, err
+	}
+	if _, err := s.runShadowGit(ctx, shadowDir, absRepo, "checkout-index", "-a", "-f"); err != nil {
+		return CheckpointPoint{}, undoPoint, diff, err
+	}
+	return target, undoPoint, diff, nil
+}
+
+func (s *ShadowCheckpointStore) snapshotCurrentTreeLocked(ctx context.Context, shadowDir, absRepo string) (string, error) {
+	shadowIndex := filepath.Join(shadowDir, "shadow.index")
+	_ = os.Remove(shadowIndex)
+	trackedSet := readTrackedFilesReadOnly(ctx, absRepo)
+	var paths []string
+	untrackedCount := 0
+	skippedUntracked := false
+	_ = filepath.WalkDir(absRepo, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Name() == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(absRepo, path)
+		if err != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		_, tracked := trackedSet[relSlash]
+		if !tracked {
+			untrackedCount++
+			if untrackedCount > MaxCheckpointUntrackedFiles {
+				skippedUntracked = true
+				return nil
+			}
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > MaxCheckpointFileBytes {
+			return nil
+		}
+		paths = append(paths, relSlash)
+		return nil
+	})
+	if skippedUntracked {
+		filtered := paths[:0]
+		for _, p := range paths {
+			if _, ok := trackedSet[p]; ok {
+				filtered = append(filtered, p)
+			}
+		}
+		paths = filtered
+	}
+	sort.Strings(paths)
+	const batchSize = 200
+	for i := 0; i < len(paths); i += batchSize {
+		end := min(i+batchSize, len(paths))
+		args := append([]string{"add", "-f", "--"}, paths[i:end]...)
+		if _, err := s.runShadowGit(ctx, shadowDir, absRepo, args...); err != nil {
+			return "", err
+		}
+	}
+	out, err := s.runShadowGit(ctx, shadowDir, absRepo, "write-tree")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (s *ShadowCheckpointStore) loadPointsLocked(shadowDir string) []CheckpointPoint {
+	raw, err := os.ReadFile(filepath.Join(shadowDir, "points.json"))
+	if err != nil {
+		return nil
+	}
+	var points []CheckpointPoint
+	if json.Unmarshal(raw, &points) != nil {
+		return nil
+	}
+	return points
+}
+
+func (s *ShadowCheckpointStore) savePointsLocked(shadowDir string, points []CheckpointPoint) error {
+	encoded, err := json.MarshalIndent(points, "", "  ")
+	if err != nil {
+		return err
+	}
+	return transcript.WriteFileAtomic(filepath.Join(shadowDir, "points.json"), append(encoded, '\n'))
+}
+
+func findPoint(points []CheckpointPoint, address, messageOrID string) (CheckpointPoint, bool) {
+	addr := strings.TrimSpace(address)
+	key := strings.TrimSpace(messageOrID)
+	for i := len(points) - 1; i >= 0; i-- {
+		p := points[i]
+		if addr != "" && p.Address != addr {
+			continue
+		}
+		if p.MessageID == key || p.ID == key {
+			return p, true
+		}
+	}
+	return CheckpointPoint{}, false
+}
+
+func readTrackedFilesReadOnly(ctx context.Context, repoRoot string) map[string]struct{} {
+	out := make(map[string]struct{})
+	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z")
+	cmd.Dir = repoRoot
+	raw, err := cmd.Output()
+	if err != nil {
+		return out
+	}
+	for _, entry := range bytes.Split(raw, []byte{0}) {
+		if len(entry) > 0 {
+			out[string(entry)] = struct{}{}
+		}
+	}
+	return out
+}
+
+func parseNumstatDiff(raw, checkpointID, messageID string) CheckpointDiffSummary {
+	summary := CheckpointDiffSummary{
+		CheckpointID: checkpointID,
+		MessageID:    messageID,
+		Files:        []string{},
+	}
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) < 3 {
+			continue
+		}
+		if add, err := strconv.Atoi(parts[0]); err == nil {
+			summary.LinesAdded += add
+		}
+		if del, err := strconv.Atoi(parts[1]); err == nil {
+			summary.LinesRemoved += del
+		}
+		summary.Files = append(summary.Files, parts[2])
+	}
+	summary.AffectedFiles = len(summary.Files)
+	return summary
+}

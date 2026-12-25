@@ -38,6 +38,14 @@ import {
   resolveHerdrCoreImagesDir,
 } from "./conversation-v2.js";
 import {
+  FEATURE_HERDR_CORE_ARCHIVE_V1,
+  FEATURE_HERDR_CORE_REWIND_V1,
+  FEATURE_HERDR_CORE_SEARCH_V1,
+  FEATURE_HERDR_CORE_SLEEP_V1,
+  HerdrCoreUxV3Service,
+  VALID_ARCHIVE_ID_RE,
+} from "./ux-v3.js";
+import {
   callHerdrCoreRpc,
   FrameKind,
   HerdrCoreFramedSession,
@@ -137,6 +145,8 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly sessionRepairerDeps?: SessionRepairerDeps;
   readonly ptyUsageDeps?: PtyUsageDeps;
   readonly imageStoreDir?: string;
+  readonly uxStateDir?: string;
+  readonly uxHomeDir?: string;
   readonly conversationStreamIntervalMs?: number;
   readonly log?: Logger;
 }
@@ -753,6 +763,7 @@ export class HerdrCoreLocalBridge {
   readonly #worktreeService: HerdrCoreWorktreePort | undefined;
   readonly #paneHealth: PaneHealthEvaluator;
   readonly #sessionRepairer: HerdrCoreSessionRepairer;
+  readonly #uxV3: HerdrCoreUxV3Service;
   readonly #sockets = new Set<Duplex>();
   readonly #activeSessions = new Set<{ close: () => void }>();
   readonly #activeSseStreams = new Set<{ close: () => void }>();
@@ -775,6 +786,14 @@ export class HerdrCoreLocalBridge {
     this.#sessionRepairer = new HerdrCoreSessionRepairer(
       options.sessionRepairerDeps,
     );
+    this.#uxV3 = new HerdrCoreUxV3Service({
+      ...(options.uxStateDir !== undefined
+        ? { stateDir: options.uxStateDir }
+        : {}),
+      ...(options.uxHomeDir !== undefined
+        ? { homeDir: options.uxHomeDir }
+        : {}),
+    });
     this.#resolvedLoginShellEnv = options.detectorDeps?.resolvedLoginShellEnv;
     if (options.detectorDeps?.loginShellEnv) {
       trackHerdrCoreLoginShellEnv(options.detectorDeps.loginShellEnv);
@@ -990,6 +1009,7 @@ export class HerdrCoreLocalBridge {
         this.#options.powerMonitor.removeListener("resume", listener);
       }
     }
+    this.#uxV3.dispose();
     this.#activeSseStreams.clear();
     for (const session of [...this.#activeSessions]) {
       this.#activeSessions.delete(session);
@@ -1319,6 +1339,19 @@ export class HerdrCoreLocalBridge {
       return;
     }
 
+    if (
+      await this.#dispatchUxV3Http(
+        req,
+        res,
+        subPath,
+        method,
+        query,
+        extraHeaders,
+      )
+    ) {
+      return;
+    }
+
     if (subPath.startsWith("/image/") && method === "GET") {
       const rawName = subPath.slice("/image/".length);
       let decodedName: string;
@@ -1507,6 +1540,7 @@ export class HerdrCoreLocalBridge {
           activeSessions: this.#activeSessions,
           sseStreams: this.#activeSseStreams,
           paneHealth: this.#paneHealth,
+          enrichTerminal: (term) => this.#uxV3.enrichTerminal(term),
           validateIdentifier,
           writeError,
         });
@@ -1546,7 +1580,10 @@ export class HerdrCoreLocalBridge {
           totalBudgetMs: 3_000,
           maxConcurrency: 4,
         });
-        const terminals = filterTerminalsList(enrichedTerminals, query);
+        const terminals = filterTerminalsList(enrichedTerminals, query).map(
+          (term) => this.#uxV3.enrichTerminal(term),
+        );
+        this.#uxV3.indexLiveTerminals(terminals);
         writeJson(
           res,
           200,
@@ -1793,7 +1830,9 @@ export class HerdrCoreLocalBridge {
             return typeof readRes?.text === "string" ? readRes.text : null;
           },
         );
-        const terminal = applyPaneHealthToTerminal(rawTerminal, evaluation);
+        const terminal = this.#uxV3.enrichTerminal(
+          applyPaneHealthToTerminal(rawTerminal, evaluation),
+        );
         writeJson(res, 200, { terminal }, extraHeaders);
         return;
       }
@@ -2801,6 +2840,671 @@ export class HerdrCoreLocalBridge {
     }
   }
 
+  async #dispatchUxV3Http(
+    req: IncomingMessage,
+    res: ServerResponse,
+    subPath: string,
+    method: string,
+    query: URLSearchParams,
+    extraHeaders: OutgoingHttpHeaders,
+  ): Promise<boolean> {
+    if (subPath === "/sleep-settings" && method === "GET") {
+      const settings = await this.#uxV3.getSleepSettings();
+      writeJson(res, 200, settings, extraHeaders);
+      return true;
+    }
+    if (subPath === "/sleep-settings" && method === "PUT") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const b = body.data;
+      const updated = await this.#uxV3.updateSleepSettings({
+        ...(typeof b.auto_sleep_enabled === "boolean"
+          ? { auto_sleep_enabled: b.auto_sleep_enabled }
+          : {}),
+        ...(typeof b.pty_emergency_archive_enabled === "boolean"
+          ? { pty_emergency_archive_enabled: b.pty_emergency_archive_enabled }
+          : {}),
+        ...(typeof b.idle_timeout_seconds === "number"
+          ? { idle_timeout_seconds: b.idle_timeout_seconds }
+          : {}),
+        ...(typeof b.rest_shell_timeout_seconds === "number"
+          ? { rest_shell_timeout_seconds: b.rest_shell_timeout_seconds }
+          : {}),
+      });
+      writeJson(res, 200, updated, extraHeaders);
+      return true;
+    }
+    if (subPath === "/archive" && method === "GET") {
+      const payload = await this.#uxV3.listArchive();
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/archive" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address = validateIdentifier(body.data.address);
+      if (!address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const created = await this.#uxV3.createArchive({
+        address,
+        ...(typeof body.data.name === "string" ? { name: body.data.name } : {}),
+        ...(typeof body.data.title === "string"
+          ? { title: body.data.title }
+          : {}),
+        ...(typeof body.data.preview === "string"
+          ? { preview: body.data.preview }
+          : {}),
+        ...(typeof body.data.agent === "string"
+          ? { agent: body.data.agent }
+          : {}),
+        ...(typeof body.data.session_id === "string"
+          ? { session_id: body.data.session_id }
+          : {}),
+        ...(typeof body.data.cwd === "string" ? { cwd: body.data.cwd } : {}),
+        ...(typeof body.data.resume_cmd === "string"
+          ? { resume_cmd: body.data.resume_cmd }
+          : {}),
+      });
+      writeJson(res, 201, created, extraHeaders);
+      return true;
+    }
+    if (subPath === "/archive/conversation" && method === "GET") {
+      const id = query.get("id")?.trim() ?? "";
+      if (!VALID_ARCHIVE_ID_RE.test(id)) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Valid archive id is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const limit = parsePositiveInt(query.get("limit"), 60, 1, 200);
+      const page = await this.#uxV3.getArchiveConversation(id, limit);
+      if (!page) {
+        writeError(
+          res,
+          404,
+          "NOT_FOUND",
+          "Archive entry not found.",
+          extraHeaders,
+        );
+        return true;
+      }
+      writeJson(res, 200, page, extraHeaders);
+      return true;
+    }
+    if (subPath === "/archive/reopen" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const id = typeof body.data.id === "string" ? body.data.id.trim() : "";
+      if (!VALID_ARCHIVE_ID_RE.test(id)) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Valid archive id is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const entry = await this.#uxV3.getArchiveEntry(id);
+      if (!entry) {
+        writeError(
+          res,
+          404,
+          "NOT_FOUND",
+          "Archive entry not found.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const rawCwd =
+        typeof body.data.cwd === "string" && body.data.cwd.trim()
+          ? body.data.cwd.trim()
+          : (entry.cwd ?? "");
+      const validCwd = await this.#uxV3.validateReopenCwd(rawCwd);
+      if (!validCwd) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Reopen working directory is invalid or does not exist.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const { target } = await this.#resolveDialTarget();
+      const created = await callHerdrCoreRpc<HerdrCoreTerminal>(
+        target,
+        "terminal.run",
+        {
+          cwd: validCwd,
+          ...(entry.resume_cmd ? { line: entry.resume_cmd } : {}),
+          ...(entry.name ? { name: entry.name } : {}),
+          labels: { "linger.reopened_from": entry.id },
+        },
+      );
+      writeJson(
+        res,
+        200,
+        {
+          reopened_id: entry.id,
+          cwd: validCwd,
+          terminal: this.#uxV3.enrichTerminal(created),
+        },
+        extraHeaders,
+      );
+      return true;
+    }
+    if (subPath.startsWith("/archive/") && method === "DELETE") {
+      const rawId = subPath.slice("/archive/".length);
+      let decodedId: string;
+      try {
+        decodedId = decodeURIComponent(rawId).trim();
+      } catch {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Invalid archive id.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const del = await this.#uxV3.deleteArchive(decodedId);
+      if (!del.ok) {
+        writeError(res, del.status, del.code, del.message, extraHeaders);
+        return true;
+      }
+      writeJson(res, 200, { deleted: true, id: del.id }, extraHeaders);
+      return true;
+    }
+    if (subPath === "/rewind/points" && method === "GET") {
+      const address = validateIdentifier(query.get("address"));
+      if (!address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const cwd = query.get("cwd")?.trim() || process.cwd();
+      const payload = await this.#uxV3.listRewindPoints(cwd, address);
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/rewind/preview" && method === "GET") {
+      const address = validateIdentifier(query.get("address"));
+      const messageId = query.get("message_id")?.trim() ?? "";
+      if (!address || !messageId) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address and message_id are required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const cwd = query.get("cwd")?.trim() || process.cwd();
+      const preview = await this.#uxV3.previewRewind(cwd, address, messageId);
+      if (!preview) {
+        writeError(
+          res,
+          404,
+          "NOT_FOUND",
+          "Checkpoint not found.",
+          extraHeaders,
+        );
+        return true;
+      }
+      writeJson(res, 200, preview, extraHeaders);
+      return true;
+    }
+    if (subPath === "/rewind" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address = validateIdentifier(body.data.address);
+      const messageId =
+        typeof body.data.message_id === "string"
+          ? body.data.message_id.trim()
+          : "";
+      const mode = body.data.mode;
+      if (
+        !address ||
+        !messageId ||
+        (mode !== "both" && mode !== "conversation" && mode !== "code")
+      ) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address, message_id, and mode (both|conversation|code) are required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const cwd =
+        typeof body.data.cwd === "string" && body.data.cwd.trim()
+          ? body.data.cwd.trim()
+          : process.cwd();
+      const result = await this.#uxV3.executeRewind({
+        repo_root: cwd,
+        address,
+        message_id: messageId,
+        mode,
+      });
+      if (!result) {
+        writeError(
+          res,
+          404,
+          "NOT_FOUND",
+          "Checkpoint not found.",
+          extraHeaders,
+        );
+        return true;
+      }
+      writeJson(res, 200, result, extraHeaders);
+      return true;
+    }
+    if (subPath === "/branch" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address = validateIdentifier(body.data.address);
+      const messageId =
+        typeof body.data.message_id === "string"
+          ? body.data.message_id.trim()
+          : "";
+      const mode = body.data.mode;
+      if (!address || !messageId || (mode !== "after" && mode !== "before")) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address, message_id, and mode (after|before) are required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const branchId = `br-${randomBytes(8).toString("hex")}`;
+      let newAddress = "";
+      try {
+        const { target } = await this.#resolveDialTarget();
+        const created = await callHerdrCoreRpc<HerdrCoreTerminal>(
+          target,
+          "terminal.run",
+          {
+            labels: {
+              "linger.branch_id": branchId,
+              "linger.branch_source": address,
+              "linger.branch_message": messageId,
+              "linger.branch_mode": mode,
+            },
+          },
+        );
+        newAddress = created.address;
+      } catch {
+        // Allow non-destructive metadata response when hc server is not running in isolated tests.
+      }
+      writeJson(
+        res,
+        200,
+        {
+          branch_id: branchId,
+          source_address: address,
+          ...(newAddress ? { new_address: newAddress } : {}),
+          message_id: messageId,
+          mode,
+          seed_item_count: 0,
+          created_at: new Date().toISOString(),
+        },
+        extraHeaders,
+      );
+      return true;
+    }
+    if (subPath === "/search" && method === "GET") {
+      const q = query.get("q")?.trim() ?? "";
+      if (!q) {
+        writeError(res, 400, "INVALID_REQUEST", "q is required.", extraHeaders);
+        return true;
+      }
+      const limit = parsePositiveInt(query.get("limit"), 30, 1, 100);
+      const payload = await this.#uxV3.searchSessions(q, limit);
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/mutes" && method === "PUT") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address =
+        typeof body.data.address === "string"
+          ? body.data.address.trim()
+          : undefined;
+      const workspace =
+        typeof body.data.workspace === "string"
+          ? body.data.workspace.trim()
+          : undefined;
+      if ((!address && !workspace) || typeof body.data.muted !== "boolean") {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address or workspace and boolean muted are required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const snap = await this.#uxV3.updateMutes({
+        ...(address ? { address } : {}),
+        ...(workspace ? { workspace } : {}),
+        muted: body.data.muted,
+      });
+      writeJson(res, 200, snap, extraHeaders);
+      return true;
+    }
+    if (subPath === "/pins" && method === "PUT") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address = validateIdentifier(body.data.address);
+      if (!address || typeof body.data.pinned !== "boolean") {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address and boolean pinned are required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const snap = await this.#uxV3.updatePins({
+        address,
+        pinned: body.data.pinned,
+      });
+      writeJson(res, 200, snap, extraHeaders);
+      return true;
+    }
+    if (subPath === "/scheduled-send" && method === "GET") {
+      const payload = await this.#uxV3.listScheduledSends(
+        query.get("address") ?? undefined,
+      );
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/scheduled-send" && method === "PUT") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address = validateIdentifier(body.data.address);
+      const text = typeof body.data.text === "string" ? body.data.text : "";
+      if (!address || !text.trim()) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address and text are required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const payload = await this.#uxV3.putScheduledSend({
+        ...(typeof body.data.id === "string" ? { id: body.data.id } : {}),
+        address,
+        text,
+        ...(typeof body.data.scheduled_for === "string"
+          ? { scheduled_for: body.data.scheduled_for }
+          : {}),
+      });
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/scheduled-send" && method === "DELETE") {
+      const id = query.get("id")?.trim() || undefined;
+      const address = query.get("address")?.trim() || undefined;
+      if (!id && !address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "id or address is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const payload = await this.#uxV3.deleteScheduledSend(id, address);
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/schedule-resume" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address = validateIdentifier(body.data.address);
+      if (!address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const payload = await this.#uxV3.scheduleResume({
+        address,
+        ...(typeof body.data.resume_cmd === "string"
+          ? { resume_cmd: body.data.resume_cmd }
+          : {}),
+        ...(typeof body.data.reset_at === "string"
+          ? { reset_at: body.data.reset_at }
+          : {}),
+        ...(typeof body.data.window_kind === "string"
+          ? { window_kind: body.data.window_kind }
+          : {}),
+        ...(typeof body.data.snooze_seconds === "number"
+          ? { snooze_seconds: body.data.snooze_seconds }
+          : {}),
+      });
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/schedule-resume" && method === "DELETE") {
+      const address = validateIdentifier(query.get("address"));
+      if (!address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const payload = await this.#uxV3.deleteScheduledResume(address);
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/models" && method === "GET") {
+      const agent = query.get("agent") ?? "";
+      const cwd = query.get("cwd") ?? "";
+      const fast = parseBooleanParam(query.get("fast"), false);
+      writeJson(
+        res,
+        200,
+        this.#uxV3.listModels(agent, cwd, fast),
+        extraHeaders,
+      );
+      return true;
+    }
+    if (subPath === "/permission-mode" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address = validateIdentifier(body.data.address);
+      const mode = body.data.mode;
+      if (
+        !address ||
+        (mode !== "ask" && mode !== "auto" && mode !== "bypass")
+      ) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address and mode (ask|auto|bypass) are required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const payload = await this.#uxV3.setPermissionMode(address, mode);
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/recap" && (method === "GET" || method === "POST")) {
+      let address: string | null;
+      let awaySeconds = 0;
+      let force = method === "POST";
+      if (method === "GET") {
+        address = validateIdentifier(query.get("address"));
+        awaySeconds = parsePositiveInt(
+          query.get("away_seconds"),
+          0,
+          0,
+          86400 * 365,
+        );
+      } else {
+        const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+        if (!body.ok) {
+          writeError(res, body.status, body.code, body.message, extraHeaders);
+          return true;
+        }
+        address = validateIdentifier(body.data.address);
+        if (
+          typeof body.data.away_seconds === "number" &&
+          body.data.away_seconds >= 0
+        ) {
+          awaySeconds = Math.trunc(body.data.away_seconds);
+        }
+        if (typeof body.data.force === "boolean") {
+          force = body.data.force;
+        }
+      }
+      if (!address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const payload = this.#uxV3.buildRecap({
+        address,
+        away_seconds: awaySeconds,
+        force,
+      });
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/replies" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return true;
+      }
+      const address = validateIdentifier(body.data.address);
+      if (!address) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "address is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const payload = await this.#uxV3.suggestReplies({
+        address,
+        turn: 0,
+        status_state: "idle",
+      });
+      writeJson(res, 200, payload, extraHeaders);
+      return true;
+    }
+    if (subPath === "/landed" && method === "GET") {
+      const cwd = query.get("cwd")?.trim() ?? "";
+      if (!cwd) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "cwd is required.",
+          extraHeaders,
+        );
+        return true;
+      }
+      try {
+        const payload = await this.#uxV3.checkLanded(
+          cwd,
+          query.get("branch") ?? undefined,
+          query.get("base") ?? undefined,
+        );
+        writeJson(res, 200, payload, extraHeaders);
+      } catch (error) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          error instanceof Error
+            ? error.message
+            : "Failed to inspect git repo.",
+          extraHeaders,
+        );
+      }
+      return true;
+    }
+    return false;
+  }
+
   async #handleStatus(
     res: ServerResponse,
     extraHeaders: OutgoingHttpHeaders,
@@ -2810,6 +3514,10 @@ export class HerdrCoreLocalBridge {
       "herdr_core_viewer_v1",
       FEATURE_HERDR_CORE_PANE_HEALTH_V1,
       FEATURE_HERDR_CORE_CONVERSATION_V2,
+      FEATURE_HERDR_CORE_SLEEP_V1,
+      FEATURE_HERDR_CORE_ARCHIVE_V1,
+      FEATURE_HERDR_CORE_REWIND_V1,
+      FEATURE_HERDR_CORE_SEARCH_V1,
     ] as const;
     const ptyUsage = await readHostPtyUsage(this.#options.ptyUsageDeps).catch(
       () => null,

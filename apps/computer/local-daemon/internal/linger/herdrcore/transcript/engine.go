@@ -227,6 +227,16 @@ func (e *Engine) ReadSubagent(ctx context.Context, term TerminalContext, toolID 
 	return e.readSessionRef(ctx, childRef, term.Cwd, opts)
 }
 
+// ReadSessionFile reads and paginates a known session file directly using the
+// 7-engine parser and rooted safe-file reader, enabling zero-terminal previews
+// for archived tabs and read-only external past sessions.
+func (e *Engine) ReadSessionFile(ctx context.Context, ref SessionRef, cwd string, opts PageOptions) (ConversationPage, error) {
+	if e == nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, nil
+	}
+	return e.readSessionRef(ctx, &ref, cwd, opts)
+}
+
 func (e *Engine) readSessionRef(ctx context.Context, ref *SessionRef, cwd string, opts PageOptions) (ConversationPage, error) {
 	state, fileEnd, err := e.loadParsedState(ctx, ref, cwd, opts.ImageURLBase)
 	if err != nil {
