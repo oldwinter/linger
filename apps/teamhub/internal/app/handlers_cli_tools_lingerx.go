@@ -8,38 +8,76 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-func (a *App) getLocalComputerCliTools(c *gin.Context) { a.cliToolsControl(c, "cli_tools_status") }
-func (a *App) startLocalComputerCliToolJob(c *gin.Context) {
-	a.cliToolsControl(c, "cli_tools_start_job")
-}
-func (a *App) getLocalComputerCliToolJob(c *gin.Context) { a.cliToolsControl(c, "cli_tools_get_job") }
-func (a *App) cancelLocalComputerCliToolJob(c *gin.Context) {
-	a.cliToolsControl(c, "cli_tools_cancel_job")
+const (
+	cliToolsStatus    = "cli_tools_status"
+	cliToolsStartJob  = "cli_tools_start_job"
+	cliToolsGetJob    = "cli_tools_get_job"
+	cliToolsCancelJob = "cli_tools_cancel_job"
+)
+
+func (a *App) getLocalComputerCliTools(c *gin.Context) {
+	computer, payload, ok := a.cliToolsRequest(c, cliToolsStatus)
+	if !ok {
+		return
+	}
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, cliToolsStatus, payload)
+	a.cliToolsResponse(c, cliToolsStatus, raw, err)
 }
 
-func (a *App) cliToolsControl(c *gin.Context, action string) {
+func (a *App) startLocalComputerCliToolJob(c *gin.Context) {
+	computer, payload, ok := a.cliToolsRequest(c, cliToolsStartJob)
+	if !ok {
+		return
+	}
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, cliToolsStartJob, payload)
+	a.cliToolsResponse(c, cliToolsStartJob, raw, err)
+}
+
+func (a *App) getLocalComputerCliToolJob(c *gin.Context) {
+	computer, payload, ok := a.cliToolsRequest(c, cliToolsGetJob)
+	if !ok {
+		return
+	}
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, cliToolsGetJob, payload)
+	a.cliToolsResponse(c, cliToolsGetJob, raw, err)
+}
+
+func (a *App) cancelLocalComputerCliToolJob(c *gin.Context) {
+	computer, payload, ok := a.cliToolsRequest(c, cliToolsCancelJob)
+	if !ok {
+		return
+	}
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, cliToolsCancelJob, payload)
+	a.cliToolsResponse(c, cliToolsCancelJob, raw, err)
+}
+
+func (a *App) cliToolsRequest(c *gin.Context, action string) (agentruntimestate.LocalComputer, map[string]any, bool) {
 	c.Header("Cache-Control", "no-store")
 	tenant := c.Param("tenantId")
 	if _, ok := a.spaceHuman(c, tenant); !ok {
-		return
+		return agentruntimestate.LocalComputer{}, nil, false
 	}
 	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenant, c.Param("computerId"))
 	if !ok {
-		return
+		return agentruntimestate.LocalComputer{}, nil, false
 	}
 	payload, valid := cliToolsPayload(c, action)
 	if !valid {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid CLI tools request")
-		return
+		return agentruntimestate.LocalComputer{}, nil, false
 	}
 	if !online {
 		a.writeError(c, http.StatusServiceUnavailable, "COMPUTER_OFFLINE", "Local Computer is offline")
-		return
+		return agentruntimestate.LocalComputer{}, nil, false
 	}
-	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, action, payload)
+	return computer, payload, true
+}
+
+func (a *App) cliToolsResponse(c *gin.Context, action string, raw map[string]any, err error) {
 	if err != nil {
 		a.cliToolsError(c, err)
 		return
@@ -58,14 +96,14 @@ func cliToolsPayload(c *gin.Context, action string) (map[string]any, bool) {
 	}
 	payload := map[string]any{}
 	switch action {
-	case "cli_tools_status":
+	case cliToolsStatus:
 		if len(q) > 0 {
 			if len(q["refresh"]) != 1 || (q.Get("refresh") != "true" && q.Get("refresh") != "false") {
 				return nil, false
 			}
 			payload["refresh"] = q.Get("refresh") == "true"
 		}
-	case "cli_tools_start_job":
+	case cliToolsStartJob:
 		var req httpapi.CliToolJobRequest
 		if len(q) > 0 || decodeJSON(c, &req) != nil || !req.ToolId.Valid() || !req.Action.Valid() || (req.Installer != nil && !req.Installer.Valid()) {
 			return nil, false
@@ -75,7 +113,7 @@ func cliToolsPayload(c *gin.Context, action string) (map[string]any, bool) {
 		if req.Installer != nil {
 			payload["installer"] = *req.Installer
 		}
-	case "cli_tools_get_job", "cli_tools_cancel_job":
+	case cliToolsGetJob, cliToolsCancelJob:
 		id := c.Param("jobId")
 		if !isSafeLocalAiPathSegment(id) || len(id) > 128 {
 			return nil, false
@@ -83,7 +121,7 @@ func cliToolsPayload(c *gin.Context, action string) (map[string]any, bool) {
 		payload["job_id"] = id
 		if len(q) > 0 {
 			cursor, err := strconv.ParseUint(q.Get("cursor"), 10, 31)
-			if action != "cli_tools_get_job" || len(q["cursor"]) != 1 || err != nil {
+			if action != cliToolsGetJob || len(q["cursor"]) != 1 || err != nil {
 				return nil, false
 			}
 			payload["cursor"] = int(cursor)
@@ -101,7 +139,7 @@ func cliToolsView(action string, raw map[string]any) any {
 		return nil
 	}
 	switch action {
-	case "cli_tools_status":
+	case cliToolsStatus:
 		var status httpapi.CliToolsStatus
 		if json.Unmarshal(data, &status) != nil || !status.Os.Valid() || status.CheckedAt.IsZero() || status.Tools == nil || raw["prerequisites"] == nil || raw["airgap_enabled"] == nil {
 			return nil
@@ -112,7 +150,7 @@ func cliToolsView(action string, raw map[string]any) any {
 			}
 		}
 		return status
-	case "cli_tools_start_job":
+	case cliToolsStartJob:
 		var started httpapi.CliToolJobStarted
 		if json.Unmarshal(data, &started) == nil && started.Status.Valid() && started.JobId != "" && started.ToolId != "" && started.Installer.Valid() && started.Action.Valid() && started.CommandPreview != "" && !started.StartedAt.IsZero() {
 			return started
