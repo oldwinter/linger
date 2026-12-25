@@ -39,7 +39,9 @@ const (
 	sharedTaskPlayground   = "playground"
 	sharedTaskPollInterval = time.Second
 	// A Meta rechecks its links under s.mu at least this often.
-	sharedTaskFullCheckInterval = 30 * time.Second
+	sharedTaskFullCheckInterval     = 30 * time.Second
+	defaultMetaDiscoveryIdleTimeout = 15 * time.Minute
+	defaultAlterEgoActiveWindow     = 15 * time.Minute
 )
 
 var sharedTaskIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -211,13 +213,16 @@ func initializeSharedTaskSchema(db *sql.DB) error {
 	) STRICT`); err != nil {
 		return err
 	}
-	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS shared_task_links (
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS shared_task_links (
 		execution_context_key TEXT NOT NULL,
 		task_id TEXT NOT NULL,
 		link_path TEXT NOT NULL,
 		target_path TEXT NOT NULL,
 		PRIMARY KEY (execution_context_key, task_id)
-	) STRICT`)
+	) STRICT`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_shared_task_links_path_task ON shared_task_links(link_path, task_id)`)
 	return err
 }
 
@@ -381,12 +386,7 @@ func (s *ViewStore) ensureSharedTaskLink(ctx context.Context, key, workspaceDir,
 	if err != nil {
 		return err
 	}
-	if exists && registered == target {
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO shared_task_links(execution_context_key,task_id,link_path,target_path) VALUES(?,?,?,?)
-			ON CONFLICT(execution_context_key,task_id) DO UPDATE SET link_path=excluded.link_path,target_path=excluded.target_path`,
-			key, taskID, link, target); err != nil {
-			return err
-		}
+	if exists && filepath.Clean(registered) == filepath.Clean(target) {
 		return nil
 	}
 	if err := os.Mkdir(filepath.Dir(link), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -463,14 +463,24 @@ func (s *ViewStore) sharedTaskLogger() *slog.Logger {
 	return slog.Default()
 }
 
-// sharedTaskState runs one discovery loop per active Meta View.
+// sharedTaskState runs one discovery loop per active Meta View and tracks
+// recently active alter_ego contexts in-memory so sibling linking stays bounded
+// to live concurrent tasks instead of fanning out to dormant historical rows.
 type sharedTaskState struct {
-	mu      sync.Mutex
-	storage *SharedTaskStorage
-	poll    time.Duration
-	loops   map[string]*metaDiscovery
-	wg      sync.WaitGroup
-	closed  bool
+	mu                   sync.Mutex
+	storage              *SharedTaskStorage
+	poll                 time.Duration
+	idleTimeout          time.Duration
+	alterEgoActiveWindow time.Duration
+	loops                map[string]*metaDiscovery
+	activeAlterEgos      map[string]activeAlterEgo
+	wg                   sync.WaitGroup
+	closed               bool
+}
+
+type activeAlterEgo struct {
+	scope    SharedTaskScope
+	lastSeen time.Time
 }
 
 type metaDiscovery struct {
@@ -481,44 +491,17 @@ type metaDiscovery struct {
 
 var errMetaDiscoveryStopped = errors.New("Meta discovery stopped")
 
-// UseSharedTaskStorage binds this endpoint's shared Task storage and resumes
-// discovery for every active Meta View with a registered scope.
+// UseSharedTaskStorage binds this endpoint's shared Task storage. Meta
+// discovery loops start lazily on Meta Ensure/reuse or sibling Task activity
+// rather than spawning one polling goroutine per historical Meta at startup.
 func (s *ViewStore) UseSharedTaskStorage(storage SharedTaskStorage) error {
 	s.shared.mu.Lock()
 	s.shared.storage = &storage
 	s.shared.mu.Unlock()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return ErrContextClosed
-	}
-	rows, err := s.db.Query(`SELECT view_json FROM context_views_v3 WHERE ready=1
-		AND json_extract(view_json,'$.shared_task_scope.role')=?`, sharedTaskRoleMeta)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	var restored []View
-	for rows.Next() {
-		var encoded string
-		var command View
-		if err := rows.Scan(&encoded); err != nil {
-			_ = rows.Close()
-			s.mu.Unlock()
-			return err
-		}
-		if json.Unmarshal([]byte(encoded), &command) == nil && command.SharedTaskScope != nil {
-			restored = append(restored, command)
-		}
-	}
-	err = rows.Err()
-	_ = rows.Close()
-	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	for _, command := range restored {
-		s.startMetaDiscovery(command.ExecutionContextKey, *command.SharedTaskScope)
 	}
 	return nil
 }
@@ -596,28 +579,156 @@ func (s *ViewStore) afterSharedTaskApply(record ViewRecord) {
 		s.startMetaDiscovery(record.View.ExecutionContextKey, *scope)
 		return
 	}
+	s.markAlterEgoActive(record.View.ExecutionContextKey, *scope)
 	// A Task created on this daemon appears in its Meta without waiting for
-	// the next periodic check, which still runs regardless.
+	// the next periodic check, lazily starting the Room's Meta discovery loop
+	// if it has not been started yet or previously idle-stopped.
+	s.kickOrStartMetaDiscoveryForRoom(*scope)
+	s.linkIntoSiblingTasks(record.View.ExecutionContextKey, *scope)
+}
+
+func (s *ViewStore) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *ViewStore) alterEgoActiveWindowLocked() time.Duration {
+	if s.shared.alterEgoActiveWindow > 0 {
+		return s.shared.alterEgoActiveWindow
+	}
+	return defaultAlterEgoActiveWindow
+}
+
+func (s *ViewStore) metaDiscoveryPoll() time.Duration {
 	s.shared.mu.Lock()
+	poll := s.shared.poll
+	s.shared.mu.Unlock()
+	if poll <= 0 {
+		return sharedTaskPollInterval
+	}
+	return poll
+}
+
+func (s *ViewStore) metaDiscoveryIdleTimeout() time.Duration {
+	s.shared.mu.Lock()
+	idle := s.shared.idleTimeout
+	s.shared.mu.Unlock()
+	if idle <= 0 {
+		return defaultMetaDiscoveryIdleTimeout
+	}
+	return idle
+}
+
+func (s *ViewStore) activeMetaDiscoveryCount() int {
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	return len(s.shared.loops)
+}
+
+func (s *ViewStore) markAlterEgoActive(key string, scope SharedTaskScope) {
+	now := s.currentTime()
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	if s.shared.closed {
+		return
+	}
+	window := s.alterEgoActiveWindowLocked()
+	if s.shared.activeAlterEgos == nil {
+		s.shared.activeAlterEgos = make(map[string]activeAlterEgo)
+	}
+	for existingKey, entry := range s.shared.activeAlterEgos {
+		if now.Sub(entry.lastSeen) > window {
+			delete(s.shared.activeAlterEgos, existingKey)
+		}
+	}
+	s.shared.activeAlterEgos[key] = activeAlterEgo{scope: scope, lastSeen: now}
+}
+
+func (s *ViewStore) activeSiblingAlterEgos(excludeKey string, scope SharedTaskScope) []string {
+	now := s.currentTime()
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	if s.shared.closed || len(s.shared.activeAlterEgos) == 0 {
+		return nil
+	}
+	window := s.alterEgoActiveWindowLocked()
+	var siblings []string
+	for key, entry := range s.shared.activeAlterEgos {
+		if now.Sub(entry.lastSeen) > window {
+			delete(s.shared.activeAlterEgos, key)
+			continue
+		}
+		if key == excludeKey {
+			continue
+		}
+		if entry.scope.TenantID == scope.TenantID &&
+			entry.scope.AgentID == scope.AgentID &&
+			entry.scope.OriginRoomID == scope.OriginRoomID {
+			siblings = append(siblings, key)
+		}
+	}
+	slices.Sort(siblings)
+	return siblings
+}
+
+func (s *ViewStore) kickOrStartMetaDiscoveryForRoom(scope SharedTaskScope) {
+	kicked := false
+	s.shared.mu.Lock()
+	if s.shared.closed || s.shared.storage == nil {
+		s.shared.mu.Unlock()
+		return
+	}
 	for _, loop := range s.shared.loops {
 		if loop.scope.TenantID == scope.TenantID && loop.scope.AgentID == scope.AgentID && loop.scope.OriginRoomID == scope.OriginRoomID {
 			select {
 			case loop.kick <- struct{}{}:
 			default:
 			}
+			kicked = true
 		}
 	}
 	s.shared.mu.Unlock()
-	s.linkIntoSiblingTasks(record.View.ExecutionContextKey, *scope)
+	if kicked {
+		return
+	}
+	metaKeyBytes, err := json.Marshal([]string{sharedTaskRoleMeta, scope.AgentID, "room", scope.OriginRoomID})
+	if err != nil {
+		return
+	}
+	metaKey := string(metaKeyBytes)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	record, err := s.read(context.Background(), metaKey)
+	s.mu.Unlock()
+	if err != nil || record.Unready || record.View.SharedTaskScope == nil {
+		return
+	}
+	metaScope := *record.View.SharedTaskScope
+	if metaScope.Role != sharedTaskRoleMeta ||
+		metaScope.TenantID != scope.TenantID ||
+		metaScope.AgentID != scope.AgentID ||
+		metaScope.OriginRoomID != scope.OriginRoomID {
+		return
+	}
+	s.startMetaDiscovery(metaKey, metaScope)
 }
 
-// linkIntoSiblingTasks links one Task into the other ready alter_ego Views of
-// its Room, so an earlier Task reads a later one's output at the same path. An
-// alter_ego has no discovery loop: Views are never released, and each one
-// links the Room's existing Tasks when it is applied.
+// linkIntoSiblingTasks links one Task into the other active alter_ego Views of
+// its Room, so a concurrent earlier Task reads a later one's output at the same
+// path. Dormant historical alter_ego Views are skipped here and catch up cleanly
+// via refreshSharedTaskOnReuse whenever they are reused.
 func (s *ViewStore) linkIntoSiblingTasks(key string, scope SharedTaskScope) {
 	storage := s.sharedTaskStorage()
 	if storage == nil {
+		return
+	}
+	siblings := s.activeSiblingAlterEgos(key, scope)
+	if len(siblings) == 0 {
 		return
 	}
 	ctx := context.Background()
@@ -625,27 +736,6 @@ func (s *ViewStore) linkIntoSiblingTasks(key string, scope SharedTaskScope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT execution_context_key FROM shared_task_scopes WHERE execution_context_key<>?
-		AND json_extract(scope_json,'$.tenant_id')=? AND json_extract(scope_json,'$.agent_id')=?
-		AND json_extract(scope_json,'$.origin_room_id')=? AND json_extract(scope_json,'$.role')=?`,
-		key, scope.TenantID, scope.AgentID, scope.OriginRoomID, sharedTaskRoleAlterEgo)
-	if err != nil {
-		logger.Warn("runner.shared_task.link_failed", "execution_context_key", key, "task_id", scope.TaskID, "role", scope.Role, "stage", "siblings", "error", err)
-		return
-	}
-	var siblings []string
-	for rows.Next() {
-		var sibling string
-		if rows.Scan(&sibling) == nil {
-			siblings = append(siblings, sibling)
-		}
-	}
-	err = rows.Err()
-	_ = rows.Close()
-	if err != nil {
-		logger.Warn("runner.shared_task.link_failed", "execution_context_key", key, "task_id", scope.TaskID, "role", scope.Role, "stage", "siblings", "error", err)
 		return
 	}
 	target := storage.taskDirectory(scope, scope.TaskID)
@@ -716,33 +806,72 @@ func (s *ViewStore) closeSharedTasks() {
 		loop.cancel()
 		delete(s.shared.loops, key)
 	}
+	clear(s.shared.activeAlterEgos)
 	s.shared.mu.Unlock()
 	s.shared.wg.Wait()
 }
 
 // runMetaDiscovery checks the Meta's Room tasks directory every poll interval
 // and whenever a Task on this daemon kicks it. A kick during a check is
-// coalesced into the next one.
+// coalesced into the next one. Inactive loops idle-stop cleanly and re-arm on
+// the next Meta Ensure/reuse or sibling Task activity.
 func (s *ViewStore) runMetaDiscovery(ctx context.Context, key string, loop *metaDiscovery) {
-	poll := s.shared.poll
-	if poll <= 0 {
-		poll = sharedTaskPollInterval
-	}
+	poll := s.metaDiscoveryPoll()
+	idleTimeout := s.metaDiscoveryIdleTimeout()
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
+	idleTimer := time.NewTimer(idleTimeout)
+	defer func() {
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+	}()
+	resetIdle := func() {
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(idleTimeout)
+	}
 	discovery := metaDiscoveryProgress{reported: map[string]bool{}}
 	if !s.metaViewActive(ctx, key, loop.scope) {
 		return
 	}
 	for {
-		if !s.discoverMetaTasks(ctx, key, loop.scope, &discovery) {
+		keepGoing, changed := s.discoverMetaTasks(ctx, key, loop.scope, &discovery)
+		if !keepGoing {
 			return
+		}
+		if changed {
+			resetIdle()
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
 		case <-loop.kick:
+			resetIdle()
+		case <-ticker.C:
+		case <-idleTimer.C:
+			// Re-check for a concurrent kick under s.shared.mu before
+			// unregistering this loop so no wake event is dropped at the boundary.
+			s.shared.mu.Lock()
+			select {
+			case <-loop.kick:
+				s.shared.mu.Unlock()
+				resetIdle()
+				continue
+			default:
+				if s.shared.loops[key] == loop {
+					delete(s.shared.loops, key)
+				}
+				s.shared.mu.Unlock()
+				return
+			}
 		}
 	}
 }
@@ -778,12 +907,13 @@ func (p *metaDiscoveryProgress) current(names []string, scope SharedTaskScope, s
 }
 
 // discoverMetaTasks lists the Room's Tasks without s.mu and makes each entry
-// current under s.mu. A read failure keeps every existing link. It reports false when
-// the Meta View is gone and the loop must stop.
-func (s *ViewStore) discoverMetaTasks(ctx context.Context, key string, scope SharedTaskScope, progress *metaDiscoveryProgress) bool {
+// current under s.mu. A read failure keeps every existing link. It reports
+// keepGoing=false when the Meta View is gone and the loop must stop, and
+// changed=true when the Room's discovered task set or workspace changed.
+func (s *ViewStore) discoverMetaTasks(ctx context.Context, key string, scope SharedTaskScope, progress *metaDiscoveryProgress) (keepGoing bool, changed bool) {
 	storage := s.sharedTaskStorage()
 	if storage == nil || ctx.Err() != nil {
-		return false
+		return false, false
 	}
 	logger := s.sharedTaskLogger()
 	names, err := listSharedTaskNames(storage.roomTasks(scope))
@@ -792,7 +922,7 @@ func (s *ViewStore) discoverMetaTasks(ctx context.Context, key string, scope Sha
 			logger.Warn("runner.shared_task.discovery_failed", "execution_context_key", key, "role", scope.Role, "stage", "list", "error", err)
 		}
 		progress.failing = true
-		return true
+		return true, false
 	}
 	if progress.failing {
 		logger.Info("runner.shared_task.discovery_recovered", "execution_context_key", key, "role", scope.Role)
@@ -800,15 +930,17 @@ func (s *ViewStore) discoverMetaTasks(ctx context.Context, key string, scope Sha
 	}
 	now := time.Now()
 	if progress.current(names, scope, storage, now) {
-		return true
+		return true, false
 	}
+	prevWorkspace := progress.workspace
+	prevLinked := progress.linked
 	workspace, results, err := s.linkMetaTasks(ctx, key, scope, names, storage)
 	if errors.Is(err, errMetaDiscoveryStopped) {
-		return false
+		return false, false
 	}
 	if err != nil {
 		logger.Warn("runner.shared_task.link_failed", "execution_context_key", key, "role", scope.Role, "stage", "discovery", "error", err)
-		return true
+		return true, false
 	}
 	for index, taskID := range names {
 		err := results[index]
@@ -828,7 +960,8 @@ func (s *ViewStore) discoverMetaTasks(ctx context.Context, key string, scope Sha
 	if !slices.ContainsFunc(results, func(err error) bool { return err != nil }) {
 		progress.linked = names
 	}
-	return true
+	changed = prevWorkspace == "" || prevWorkspace != workspace || !slices.Equal(prevLinked, names)
+	return true, changed
 }
 
 // metaViewActive reports whether the Meta View still holds scope. A replayed

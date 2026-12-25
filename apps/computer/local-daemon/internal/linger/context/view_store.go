@@ -206,9 +206,10 @@ type ViewStore struct {
 	mu         sync.Mutex
 	closed     bool
 	// ensureMu serializes Ensure per Context, so one fetch serves concurrent
-	// Operations of that Context.
-	ensureMu    sync.Mutex
-	ensureLocks map[string]*sync.Mutex
+	// Operations of that Context, and tracks in-flight keys for hygiene.
+	ensureMu       sync.Mutex
+	ensureLocks    map[string]*sync.Mutex
+	inFlightEnsure map[string]int
 	// verifiedMu guards the verified-file cache and its read counter. Downloads
 	// run without mu, so digest checks can run concurrently for different keys.
 	verifiedMu                  sync.Mutex
@@ -662,8 +663,15 @@ func openViewStore(path, root string, client *http.Client, warm downloadWarmSett
 	store := &ViewStore{
 		db: db, path: path, root: root, httpClient: client, logger: slog.Default(), now: time.Now,
 		ensureLocks:             make(map[string]*sync.Mutex),
+		inFlightEnsure:          make(map[string]int),
 		verifiedProjectionFiles: make(map[string]verifiedProjectionFile), connected: time.Now(),
 		skills: skillPackageCache{root: skillPackages, locks: make(map[string]*sync.Mutex)},
+	}
+	if _, sweepErr := sweepContextViewsStartup(db, root, store.logger); sweepErr != nil {
+		store.logger.Warn("runner.context_view.startup_sweep_failed", "error", sweepErr)
+	}
+	if _, hygieneErr := store.RunSharedTaskHygiene(context.Background(), SharedTaskHygieneOptions{AllowVacuum: true}); hygieneErr != nil {
+		store.logger.Warn("runner.shared_task.startup_hygiene_failed", "error", hygieneErr)
 	}
 	store.startDownloadWarmer(warm)
 	return store, nil
@@ -834,6 +842,8 @@ func (s *ViewStore) Ensure(ctx context.Context, request ViewRequest, source Cont
 	lock := s.ensureLock(request.ExecutionContextKey)
 	lock.Lock()
 	defer lock.Unlock()
+	s.markEnsureInFlight(request.ExecutionContextKey, 1)
+	defer s.markEnsureInFlight(request.ExecutionContextKey, -1)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -988,6 +998,20 @@ func (s *ViewStore) ensureLock(key string) *sync.Mutex {
 		s.ensureLocks[key] = lock
 	}
 	return lock
+}
+
+func (s *ViewStore) markEnsureInFlight(key string, delta int) {
+	s.ensureMu.Lock()
+	defer s.ensureMu.Unlock()
+	if s.inFlightEnsure == nil {
+		s.inFlightEnsure = make(map[string]int)
+	}
+	next := s.inFlightEnsure[key] + delta
+	if next <= 0 {
+		delete(s.inFlightEnsure, key)
+	} else {
+		s.inFlightEnsure[key] = next
+	}
 }
 
 type manifestDocument struct {
