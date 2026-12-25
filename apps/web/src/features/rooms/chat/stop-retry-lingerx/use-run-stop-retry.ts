@@ -84,10 +84,18 @@ function getOwnerStore(owner: object): OwnerStopStore {
   }
   const resolvedStore = ownerStore;
   if (owner instanceof QueryClient) {
-    // Seed a sentinel query so `queryClient.clear()` (logout / account switch)
-    // immediately removes it and triggers full cleanup of all stop states and timers.
-    if (owner.getQueryData(SENTINEL_QUERY_KEY) === undefined) {
-      owner.setQueryData(SENTINEL_QUERY_KEY, 1);
+    // Seed a sentinel query with `gcTime: Infinity` so default 5-minute QueryClient
+    // garbage collection never evicts it while active stops exist, while `queryClient.clear()`
+    // (logout / account switch) still removes it immediately and wipes all slots & timers.
+    owner.setQueryDefaults(SENTINEL_QUERY_KEY, { gcTime: Infinity });
+    if (
+      !owner.getQueryCache().find({ queryKey: SENTINEL_QUERY_KEY, exact: true })
+    ) {
+      const sentinel = owner.getQueryCache().build(owner, {
+        queryKey: SENTINEL_QUERY_KEY,
+        gcTime: Infinity,
+      });
+      sentinel.setData(1);
     }
     if (!resolvedStore.sentinelBound) {
       resolvedStore.sentinelBound = true;

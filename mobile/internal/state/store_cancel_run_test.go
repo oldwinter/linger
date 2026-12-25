@@ -410,3 +410,155 @@ func TestCancelRunRejectsMismatchedReceiptRunIDWithoutMutatingLocalState(t *test
 		t.Fatalf("mismatched run_id receipt must not flip run_a to aborted, got %+v", runs)
 	}
 }
+
+func TestCancelRunAlreadyTerminalStaleRefreshPreservesConcurrentNewActiveRunB(t *testing.T) {
+	fake, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(fake.Close)
+	fake.SeedAllFixtures()
+
+	targetURL, err := url.Parse(fake.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	var interceptRefresh atomic.Bool
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var startedOnce sync.Once
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs/run_a/cancel") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"run_id":"run_a","status":"already_terminal"}`))
+			return
+		}
+		if interceptRefresh.Load() && r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/run-statuses") {
+			startedOnce.Do(func() { close(refreshStarted) })
+			<-releaseRefresh
+			w.Header().Set("Content-Type", "application/json")
+			// Simulate stale GET snapshot that predates Run B.
+			_, _ = w.Write([]byte(`{"runs":[]}`))
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	t.Cleanup(store.Close)
+	if _, err := store.LoginDirect(context.Background(), proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	interceptRefresh.Store(true)
+
+	now := time.Now().UTC()
+	store.mu.Lock()
+	store.activeRuns = []api.RoomRunStatus{
+		{
+			RunID:     "run_a",
+			RoomID:    "room_general",
+			Agent:     api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+			Status:    "active",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	}
+	store.rebuildWorkingRoomsLocked()
+	store.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.CancelRunWithRequestID(context.Background(), "room_general", "run_a", "req-stale-get")
+		done <- err
+	}()
+
+	<-refreshStarted
+	// While ListRoomRunStatuses is in flight outside s.mu, Run B becomes active locally.
+	store.mu.Lock()
+	store.activeRuns = append(store.activeRuns, api.RoomRunStatus{
+		RunID:     "run_b",
+		RoomID:    "room_general",
+		Agent:     api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+		Status:    "active",
+		CreatedAt: now.Add(time.Second),
+		UpdatedAt: now.Add(time.Second),
+	})
+	store.rebuildWorkingRoomsLocked()
+	store.mu.Unlock()
+
+	close(releaseRefresh)
+	if err := <-done; err != nil {
+		t.Fatalf("CancelRunWithRequestID failed: %v", err)
+	}
+
+	runs := store.RoomRunStatuses("room_general")
+	if len(runs) != 1 || runs[0].RunID != "run_b" || runs[0].Status != "active" {
+		t.Fatalf("stale already_terminal refresh must preserve active run_b and drop run_a, got %+v", runs)
+	}
+	if !store.Snapshot().WorkingRoomIDs["room_general"] {
+		t.Fatalf("room_general must remain marked working while run_b is active")
+	}
+}
+
+func TestCancelRunSameActiveRunAttempt1Late503DoesNotPolluteTransientErrorAfterAttempt2(t *testing.T) {
+	attempt1Started := make(chan struct{})
+	releaseAttempt1 := make(chan struct{})
+	var callNum int32
+	store, _ := setupCancelTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		n := atomic.AddInt32(&callNum, 1)
+		if n == 1 {
+			close(attempt1Started)
+			<-releaseAttempt1
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"RUN_CANCEL_UNCONFIRMED","message":"A1 late 503"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"run_id":"run_a","status":"cancel_requested"}`))
+	})
+
+	now := time.Now().UTC()
+	store.mu.Lock()
+	store.activeRuns = []api.RoomRunStatus{
+		{
+			RunID:     "run_a",
+			RoomID:    "room_general",
+			Agent:     api.RoomRunStatusAgentRef{ID: "act_bot", DisplayName: "Scout"},
+			Status:    "active",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	}
+	store.transientError = ""
+	store.rebuildWorkingRoomsLocked()
+	store.mu.Unlock()
+
+	attempt1Done := make(chan error, 1)
+	go func() {
+		_, err := store.CancelRunWithRequestID(context.Background(), "room_general", "run_a", "req-same-k")
+		attempt1Done <- err
+	}()
+	<-attempt1Started
+
+	// Attempt 2 starts on the same active Run A and succeeds with cancel_requested.
+	res2, err2 := store.CancelRunWithRequestID(context.Background(), "room_general", "run_a", "req-same-k")
+	if err2 != nil || res2.Status != "cancel_requested" {
+		t.Fatalf("attempt 2 expected cancel_requested, got res=%+v err=%v", res2, err2)
+	}
+
+	// Now Attempt 1 finishes late with 503 -> must return error to Attempt 1 caller,
+	// but MUST NOT overwrite global transientError!
+	close(releaseAttempt1)
+	if err1 := <-attempt1Done; err1 == nil {
+		t.Fatalf("expected attempt 1 to return 503 error to caller")
+	}
+	if got := store.Snapshot().TransientError; got != "" {
+		t.Fatalf("late 503 from Attempt 1 on same active run must not overwrite global transientError, got %q", got)
+	}
+}

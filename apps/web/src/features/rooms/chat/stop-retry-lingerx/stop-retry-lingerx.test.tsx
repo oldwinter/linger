@@ -16,6 +16,7 @@ import type {
 
 import { RoomExecutionDock } from "../agent-streaming-status-dock";
 import { AgentRunStopButton } from "../room-run-controls";
+import { RunStopRetryControl } from "./run-stop-retry-control";
 import {
   beginRunStop,
   INITIAL_RUN_STOP_RETRY_STATE,
@@ -953,5 +954,88 @@ describe("Round 2 adversarial regression coverage (P1-4, P2-3, P2-6, P2-8, P3)",
     });
     expect(document.activeElement).toBe(otherBtn);
     queryClient.clear();
+  });
+
+  it("keeps sentinel alive past 5-minute QueryClient GC (6 min) while still clearing immediately on queryClient.clear()", async () => {
+    vi.useFakeTimers();
+    const cancel = vi
+      .fn<(requestId: string) => Promise<TeamHubRoomRunCancelResult>>()
+      .mockImplementation(
+        () => new Promise<TeamHubRoomRunCancelResult>(() => {}),
+      );
+
+    // Match production QueryClient default 5-minute (300,000 ms) gcTime.
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          gcTime: 5 * 60 * 1_000,
+        },
+      },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentRunStopButton
+          cancel={cancel}
+          controlKey="actor-a"
+          name="Local"
+          runId="run-gc-survival"
+          scopeKey={["teamhub", "tenant-1", "room-gc"]}
+        />
+      </QueryClientProvider>,
+    );
+
+    const btn = screen.getByRole("button", { name: "Stop Local's task" });
+    fireEvent.click(btn);
+    expect(btn).toBeDisabled();
+    expect(btn).toHaveTextContent("Stopping");
+
+    // Advance 8s -> enters retry_required, then advance to 6 minutes total (360,000 ms > 5 min default GC).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_STOP_TIMEOUT_MS);
+    });
+    expect(btn).toHaveAccessibleName("Retry stopping Local's task");
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    // Also verify an active Stopping button survives the 5-minute GC window (e.g. long-lived QueryClient).
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RunStopRetryControl
+          cancel={cancel}
+          controlKey="actor-b"
+          name="Reviewer"
+          runId="run-gc-stopping"
+          scopeKey={["teamhub", "tenant-1", "room-gc"]}
+          timeoutMs={400_000}
+        />
+      </QueryClientProvider>,
+    );
+    const stoppingBtn = screen.getByRole("button", {
+      name: "Stop Reviewer's task",
+    });
+    fireEvent.click(stoppingBtn);
+    expect(stoppingBtn).toBeDisabled();
+    expect(stoppingBtn).toHaveTextContent("Stopping");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(360_000);
+    });
+    // Both retry_required (Local) and active stopping (Reviewer) survive 6 minutes untouched!
+    expect(btn).toHaveAccessibleName("Retry stopping Local's task");
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(stoppingBtn).toBeDisabled();
+    expect(stoppingBtn).toHaveTextContent("Stopping");
+
+    // Calling queryClient.clear() (logout / account switch) still wipes all slots immediately!
+    act(() => {
+      queryClient.clear();
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Stop Local's task" }),
+    ).toHaveTextContent("Stop");
+    expect(
+      screen.getByRole("button", { name: "Stop Reviewer's task" }),
+    ).toHaveTextContent("Stop");
   });
 });
