@@ -216,13 +216,15 @@ export function ModalDialog({
       }
     } else {
       dialog.setAttribute("open", "");
-      const target =
-        dialog.querySelector<HTMLElement>("[data-autofocus]") ??
-        firstFocusable(dialog.querySelector(".app-dialog-body")) ??
-        firstFocusable(dialog.querySelector(".app-dialog-footer")) ??
-        closeButtonRef.current ??
-        firstFocusable(dialog);
-      target?.focus();
+      if (trapFocus) {
+        const target =
+          dialog.querySelector<HTMLElement>("[data-autofocus]") ??
+          firstFocusable(dialog.querySelector(".app-dialog-body")) ??
+          firstFocusable(dialog.querySelector(".app-dialog-footer")) ??
+          closeButtonRef.current ??
+          firstFocusable(dialog);
+        target?.focus();
+      }
     }
 
     return () => {
@@ -266,7 +268,7 @@ export function ModalDialog({
         });
       }
     };
-  }, [activeOpener, open]);
+  }, [activeOpener, open, trapFocus]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
