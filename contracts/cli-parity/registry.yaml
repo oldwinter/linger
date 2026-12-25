@@ -4041,6 +4041,20 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Skills Library custom Skill archive/delete UI workflow endpoint.
   - method: GET
+    path: /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/file
+    operation_id: getSkillManifestFile
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Skill detail and history workflow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/restore
+    operation_id: restoreSkillManifest
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Skill detail and history workflow.
+  - method: GET
     path: /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content
     operation_id: getSkillManifestContent
     domain: skills
@@ -4907,6 +4921,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human goal completion workflow keeping the Helper identity active.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/background-card
+    operation_id: getAgentBackgroundCard
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human direct chat background card workflow.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/agents/{agentId}/background-card
+    operation_id: putAgentBackgroundCard
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human direct chat background card workflow.
   - method: GET
     path: /v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources
     operation_id: listHelperKnowledgeSources

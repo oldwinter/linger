@@ -1,5 +1,33 @@
 components:
   schemas:
+    SkillManifestFileContent:
+      type: object
+      additionalProperties: false
+      required: [content_base64]
+      properties:
+        content_base64:
+          type: string
+          description: Verified raw file bytes encoded as standard base64.
+    SkillRestoreRequest:
+      type: object
+      additionalProperties: false
+      description: Supply both fields to update an existing owned Agent binding atomically, or neither to restore in the library only.
+      properties:
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        expected_binding_version:
+          type: integer
+          format: int64
+          minimum: 1
+    SkillRestoreResult:
+      type: object
+      additionalProperties: false
+      required: [manifest]
+      properties:
+        manifest:
+          $ref: "#/components/schemas/SkillManifest"
+        binding:
+          $ref: "#/components/schemas/AgentSkillBinding"
     SkillManifest:
       type: object
       additionalProperties: false

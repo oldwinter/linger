@@ -127,11 +127,7 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 				item.ProvenanceLabel = &label
 			}
 			if source.SourceKind == string(httpapi.HelperKnowledgeSourceKindNote) && source.Content != "" {
-				maxRunes := 800
-				if strings.EqualFold(strings.TrimSpace(source.ProvenanceLabel), "style-profile.md") {
-					maxRunes = 3600
-				}
-				excerpt := truncateKnowledgeExcerpt(source.Content, maxRunes)
+				excerpt := knowledgeExcerpt(source.Content, source.ProvenanceLabel)
 				item.Excerpt = &excerpt
 			}
 			projected = append(projected, item)
@@ -139,6 +135,17 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 		identity.KnowledgeSources = &projected
 	}
 	return identity, nil
+}
+
+func knowledgeExcerpt(content, label string) string {
+	limit := 800
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "style-profile.md":
+		limit = 3600
+	case backgroundCardLabel:
+		limit = backgroundCardLimit
+	}
+	return truncateKnowledgeExcerpt(content, limit)
 }
 
 func truncateKnowledgeExcerpt(content string, maxRunes int) string {
