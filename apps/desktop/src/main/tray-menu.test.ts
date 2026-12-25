@@ -316,11 +316,17 @@ describe("trayMenu (Wave 3B slimmed <= 8 top-level layout)", () => {
           (i.kind === "submenu" && i.label === "Devices & Tools"),
       ),
     ).toBe(false);
-    expect(safetySub!.items).toContainEqual({
+    const powerAwakeSub = safetySub!.items.find(
+      (i): i is Extract<TrayMenuItem, { readonly kind: "submenu" }> =>
+        i.kind === "submenu" && i.label.startsWith("Keep Awake"),
+    );
+    expect(powerAwakeSub).toBeDefined();
+    expect(powerAwakeSub!.items).toContainEqual({
       kind: "action",
       action: "toggle-prevent-sleep",
       icon: "keep-online",
       label: "Keep Online",
+      sublabel: "Prevent sleep even while idle",
       checked: true,
     });
     expect(safetySub!.items).toContainEqual({
@@ -714,6 +720,7 @@ describe("trayMenu (Wave 3B slimmed <= 8 top-level layout)", () => {
       icon: "keep-online",
       checked: true,
       label: "Keep Online (Leave Lid Open)",
+      sublabel: "Prevent sleep even while idle",
     });
   });
 
@@ -2257,7 +2264,7 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
   );
 });
 
-describe("trayMenu powerAwake quiet status visibility (Full & Gateway modes)", () => {
+describe("trayMenu consolidated Keep Awake & Memory submenus (Plan A, Full & Gateway modes)", () => {
   const baseBattery = {
     supported: true,
     onBattery: false,
@@ -2265,7 +2272,7 @@ describe("trayMenu powerAwake quiet status visibility (Full & Gateway modes)", (
     isLow: false,
   } as const;
 
-  it("hides powerAwake items completely when idle or off in both Full and Gateway modes", () => {
+  it("keeps liveStatusSubmenu quiet when idle/off while always exposing persistent Keep Awake & Power submenu with 3-mode radio controls in Full & Gateway modes", () => {
     for (const appMode of ["full", "gateway"] as const) {
       for (const effectiveState of ["idle", "off"] as const) {
         const items = menu({
@@ -2286,16 +2293,171 @@ describe("trayMenu powerAwake quiet status visibility (Full & Gateway modes)", (
             debouncingRelease: false,
           },
         });
+        expect(topLevelNonSeparators(items).length).toBeLessThanOrEqual(8);
+
+        // Quick single-run pause item stays absent when idle/off.
         const all = flattenItems(items);
         expect(
           all.some(
             (i) =>
-              i.kind === "action" &&
-              (i.action === "toggle-power-awake-pause" ||
-                i.action === "open-power-awake-settings"),
+              i.kind === "action" && i.action === "toggle-power-awake-pause",
           ),
         ).toBe(false);
+
+        // Persistent Keep Awake & Power submenu lives inside Safety & Modes.
+        const safetySub = findSubmenu(items, "Safety & Modes");
+        expect(safetySub).toBeDefined();
+        const powerAwakeSub = safetySub!.items.find(
+          (i): i is Extract<TrayMenuItem, { readonly kind: "submenu" }> =>
+            i.kind === "submenu" &&
+            i.label ===
+              (effectiveState === "off"
+                ? "Keep Awake · Off"
+                : "Keep Awake · Auto"),
+        );
+        expect(powerAwakeSub).toBeDefined();
+        const radioModes = powerAwakeSub!.items.filter(
+          (i) => i.kind === "action" && i.action === "set-power-awake-mode",
+        );
+        expect(radioModes).toHaveLength(3);
+        expect(
+          radioModes.filter((i) => i.kind === "action" && i.checked),
+        ).toHaveLength(1);
+
+        const lowBattToggle = powerAwakeSub!.items.find(
+          (i) =>
+            i.kind === "action" &&
+            i.action === "toggle-power-awake-low-battery",
+        );
+        expect(lowBattToggle).toMatchObject({
+          kind: "action",
+          checked: true,
+          ...(effectiveState === "off" ? { disabled: true } : {}),
+        });
+        expect(
+          powerAwakeSub!.items.some(
+            (i) => i.kind === "action" && i.action === "toggle-prevent-sleep",
+          ),
+        ).toBe(true);
+        expect(
+          powerAwakeSub!.items.some(
+            (i) =>
+              i.kind === "action" && i.action === "open-power-awake-settings",
+          ),
+        ).toBe(true);
       }
+    }
+  });
+
+  it("surfaces liveStatusSublabel memory summaries and critical alert badges even when orphan count is 0 (Full & Gateway)", () => {
+    const GIB = 1024 ** 3;
+    const MIB = 1024 ** 2;
+
+    // Idle normal: first-row sublabel shows Memory X.X / Y.Y GB.
+    const normalItems = trayMenu(
+      {
+        platform: "darwin",
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        resourceHealth: {
+          daemonReachable: true,
+          sampledAtMs: 1_765_000_000_000,
+          hostRamTotalBytes: 24 * GIB,
+          hostRamUsedBytes: 17.5 * GIB,
+          hostRamAvailableBytes: 6.5 * GIB,
+          hostSwapUsedBytes: 0.4 * GIB,
+          hostSwapTotalBytes: 8 * GIB,
+          hostCompressedBytes: 1.1 * GIB,
+          hostMemoryPressure: "normal",
+          loadAvg: [1.2, 1.1, 1.0],
+          activeOperationsCount: 1,
+          parkedResidentsCount: 0,
+          loadedModelsCount: 1,
+          knownOrphanCount: 0,
+          knownOrphanBytes: 0,
+          reclaimableEstimateBytes: 0,
+          backpressureActive: false,
+          electronMemoryBytes: 300 * MIB,
+          nativeServicesMemoryBytes: 200 * MIB,
+          totalLingerXMemoryBytes: 1.8 * GIB,
+        },
+      },
+      zh,
+    );
+    const topStatusNormal = normalItems[0];
+    expect(topStatusNormal?.kind).toBe("submenu");
+    if (topStatusNormal?.kind === "submenu") {
+      expect(topStatusNormal.sublabel).toBe(
+        zhCN.tray.liveStatusMemoryNormal
+          .replace("{used}", "17.5")
+          .replace("{total}", "24.0 GB"),
+      );
+    }
+
+    // Critical with 0 orphans: alerts badge MUST still appear on both Safety & Modes and Memory submenu.
+    for (const appMode of ["full", "gateway"] as const) {
+      const critItems = trayMenu(
+        {
+          platform: "darwin",
+          appMode,
+          status: { tone: "online", label: "Online · Idle", running: 0 },
+          preventSleep: false,
+          enrolled: true,
+          resourceHealth: {
+            daemonReachable: true,
+            sampledAtMs: 1_765_000_010_000,
+            hostRamTotalBytes: 24 * GIB,
+            hostRamUsedBytes: 22.8 * GIB,
+            hostRamAvailableBytes: 1.2 * GIB,
+            hostSwapUsedBytes: 8.6 * GIB,
+            hostSwapTotalBytes: 12 * GIB,
+            hostCompressedBytes: 2.5 * GIB,
+            hostMemoryPressure: "critical",
+            loadAvg: [4.2, 3.8, 3.1],
+            activeOperationsCount: 2,
+            parkedResidentsCount: 1,
+            loadedModelsCount: 1,
+            knownOrphanCount: 0,
+            knownOrphanBytes: 0,
+            reclaimableEstimateBytes: 1.2 * GIB,
+            backpressureActive: true,
+            electronMemoryBytes: 400 * MIB,
+            nativeServicesMemoryBytes: 300 * MIB,
+            totalLingerXMemoryBytes: 2.4 * GIB,
+          },
+        },
+        en,
+      );
+      expect(topLevelNonSeparators(critItems).length).toBeLessThanOrEqual(8);
+      if (appMode === "full") {
+        const topStatus = critItems[0];
+        expect(topStatus?.kind).toBe("submenu");
+        if (topStatus?.kind === "submenu") {
+          expect(topStatus.sublabel).toBe("Memory Critical · 22.8 / 24.0 GB");
+        }
+      }
+      const safetySub = findSubmenu(critItems, "Safety & Modes");
+      expect(safetySub?.icon).toBe("resources-alert");
+      expect(safetySub?.badge).toEqual({ type: "alerts", count: 1 });
+      const memSub = safetySub!.items.find(
+        (i): i is Extract<TrayMenuItem, { readonly kind: "submenu" }> =>
+          i.kind === "submenu" &&
+          i.label === "Memory Critical · 22.8 / 24.0 GB",
+      );
+      expect(memSub).toBeDefined();
+      expect(memSub?.badge).toEqual({ type: "alerts", count: 1 });
+      expect(memSub?.sublabel).toBe("Swap 8.6 GB · Relief recommended");
+      expect(memSub?.items[0]).toMatchObject({
+        kind: "label",
+        label: "Host 22.8 / 24.0 GB · Swap 8.6 GB",
+        sublabel: "LingerX 2.4 GB · 2 running · 1 local models",
+      });
+      expect(memSub?.items[2]).toMatchObject({
+        kind: "action",
+        action: "run-resource-relief",
+        label: "Free Background Memory (~1.2 GB)",
+      });
     }
   });
 

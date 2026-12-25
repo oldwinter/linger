@@ -130,7 +130,6 @@ export interface InterfaceLayoutPolicy {
   readonly showVoiceDiagnostics: boolean;
   readonly showSystemEngineeringTabs: boolean;
   readonly showComposerTerminalAction: boolean;
-  readonly showTopbarResourceCapsule: boolean;
   readonly showIdleComposerNetworkPill: boolean;
   readonly contextGaugeThresholdPercent: number;
   readonly defaultNaturalReading: boolean;
@@ -163,7 +162,6 @@ const EVERYDAY_POLICY: InterfaceLayoutPolicy = {
   showVoiceDiagnostics: false,
   showSystemEngineeringTabs: false,
   showComposerTerminalAction: false,
-  showTopbarResourceCapsule: false,
   showIdleComposerNetworkPill: false,
   contextGaugeThresholdPercent: 75,
   defaultNaturalReading: true,
@@ -196,7 +194,6 @@ const ENGINEERING_POLICY: InterfaceLayoutPolicy = {
   showVoiceDiagnostics: true,
   showSystemEngineeringTabs: true,
   showComposerTerminalAction: true,
-  showTopbarResourceCapsule: true,
   showIdleComposerNetworkPill: true,
   contextGaugeThresholdPercent: 60,
   defaultNaturalReading: false,
