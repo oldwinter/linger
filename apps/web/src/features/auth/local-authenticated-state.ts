@@ -20,6 +20,7 @@ import {
 import { clearTeamHubQueries } from "@/features/rooms/room-queries";
 import { clearRoutineProvisioningNotices } from "@/features/rooms/task-sidebar/routine-provisioning-store";
 import { clearGlobalSearchHistory } from "@/features/search/global-search-recent-storage";
+import { clearCommandPalettePins } from "@/features/search/command-palette-lingerx/command-palette-pins-storage";
 import { clearAllTeachTaskStorage } from "@/features/teach-task/teach-task-storage";
 import { clearAllMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
 import { clearAllRecentWikiPages } from "@/features/wiki/recent-wiki-pages-storage";
@@ -34,6 +35,7 @@ export function clearLocalAuthenticatedStorage() {
   invalidateDocumentCopyChecks();
   clearRoomDrafts();
   clearGlobalSearchHistory();
+  clearCommandPalettePins();
   clearLastModelsComputer();
   clearAllRecentDocuments();
   clearAllRecentWikiPages();

@@ -23,6 +23,7 @@ import {
   LibrariesIcon,
   Message01Icon,
   Mic01Icon,
+  PinIcon,
   Plug01Icon,
   Pulse01Icon,
   Search01Icon,
@@ -63,6 +64,9 @@ import {
 } from "./global-search-model";
 import { searchMessages as m } from "./global-search.messages";
 import type { SearchTarget } from "./global-search-recent";
+import { commandPaletteLingerxMessages as cpm } from "./command-palette-lingerx/command-palette-lingerx.messages";
+import { canonicalPinId } from "./command-palette-lingerx/command-palette-pins-storage";
+import { derivedSettingsIcon } from "./command-palette-lingerx/derived-settings-places";
 import { HighlightedText } from "./search-highlight";
 import { relativeTimeLabel, snippetAround } from "./search-text";
 
@@ -186,6 +190,8 @@ export function ResultRow({
   onActivate,
   onOpen,
   onRemoveRecent,
+  onTogglePin,
+  pinned = false,
   query,
   result,
 }: {
@@ -198,6 +204,9 @@ export function ResultRow({
   onOpen: () => void;
   /** Forgets a recent query; only recent rows carry the control. */
   onRemoveRecent: (text: string) => void;
+  /** Toggles pinning for commands, settings, and navigation places. */
+  onTogglePin?: (pinId: string) => void;
+  pinned?: boolean;
   query: string;
   result: SearchResult;
 }) {
@@ -244,24 +253,16 @@ export function ResultRow({
   }
   if (result.kind === "scope") return null;
   const target = resultTarget(result, context, t);
+  const pinId = canonicalPinId(result);
+  const canPin = Boolean(pinId && onTogglePin);
   const meta =
     target.kind === "message"
       ? relativeTimeLabel(target.createdAt, t)
       : target.kind === "document"
         ? relativeTimeLabel(target.updatedAt, t)
         : "";
-  return (
-    <button
-      aria-selected={active}
-      className="global-search-enter relative z-[1] grid h-[52px] w-full grid-cols-[32px_minmax(0,1fr)_auto] items-center gap-3 rounded-sm px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-      data-row
-      id={`global-search-result-${index}`}
-      onClick={onOpen}
-      onMouseMove={onActivate}
-      role="option"
-      style={{ "--enter-index": enterIndex } as CSSProperties}
-      type="button"
-    >
+  const rowContent = (
+    <>
       <TargetRowContent
         agentComputer={
           target.kind === "agent"
@@ -297,6 +298,79 @@ export function ResultRow({
           </ShortcutKey>
         </span>
       </span>
+    </>
+  );
+  if (
+    canPin &&
+    pinId &&
+    onTogglePin &&
+    (target.kind === "command" || target.kind === "place")
+  ) {
+    const pinLabel = pinned
+      ? t(cpm.unpinActionAria, { name: target.name })
+      : t(cpm.pinActionAria, { name: target.name });
+    return (
+      <div
+        className="group/search-row flex h-[52px] items-center"
+        onMouseMove={onActivate}
+        role="presentation"
+      >
+        <button
+          aria-selected={active}
+          className="global-search-enter relative z-[1] grid h-[52px] min-w-0 flex-1 grid-cols-[32px_minmax(0,1fr)_auto] items-center gap-3 rounded-sm px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+          data-row
+          id={`global-search-result-${index}`}
+          onClick={onOpen}
+          role="option"
+          style={{ "--enter-index": enterIndex } as CSSProperties}
+          type="button"
+        >
+          {rowContent}
+        </button>
+        <button
+          aria-label={pinLabel}
+          aria-pressed={pinned}
+          className={`global-search-enter relative z-[1] mr-2 grid size-8 shrink-0 place-items-center rounded-md transition-[opacity,color,background-color] duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus ${
+            pinned
+              ? "text-app-ink opacity-100"
+              : highlighted
+                ? "text-app-subtle opacity-70 hover:opacity-100"
+                : "text-app-subtle opacity-0 group-hover/search-row:opacity-75 group-focus-within/search-row:opacity-100 hover:opacity-100"
+          }`}
+          data-pinned={pinned ? "true" : undefined}
+          onClick={(event) => {
+            event.stopPropagation();
+            onTogglePin(pinId);
+          }}
+          onMouseDown={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+          }}
+          onPointerDown={(event) => {
+            event.stopPropagation();
+          }}
+          style={{ "--enter-index": enterIndex } as CSSProperties}
+          title={pinLabel}
+          type="button"
+        >
+          <Icon icon={PinIcon} size={14} />
+        </button>
+      </div>
+    );
+  }
+  return (
+    <button
+      aria-selected={active}
+      className="global-search-enter relative z-[1] grid h-[52px] w-full grid-cols-[32px_minmax(0,1fr)_auto] items-center gap-3 rounded-sm px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+      data-row
+      id={`global-search-result-${index}`}
+      onClick={onOpen}
+      onMouseMove={onActivate}
+      role="option"
+      style={{ "--enter-index": enterIndex } as CSSProperties}
+      type="button"
+    >
+      {rowContent}
     </button>
   );
 }
@@ -414,6 +488,8 @@ function rowLines(
 }
 
 export function placeIcon(id: string): IconSvgElement {
+  const derived = derivedSettingsIcon(id);
+  if (derived) return derived;
   if (id === "dashboard") return DashboardSquare01Icon;
   if (id === "library") return LibrariesIcon;
   if (id === "moments") return Sun03Icon;

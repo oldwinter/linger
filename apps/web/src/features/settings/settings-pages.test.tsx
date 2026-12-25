@@ -775,6 +775,7 @@ describe("Browser preferences", () => {
       "Reply inference stats display",
       "Read aloud playback speed",
       "Chat streaming scroll and input height",
+      "Pinned command palette actions",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),

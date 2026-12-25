@@ -1,0 +1,9 @@
+{
+  "commandPaletteLingerx": {
+    "pinnedSection": "常用置顶",
+    "pinActionAria": "置顶{name}",
+    "unpinActionAria": "取消置顶{name}",
+    "offlineLocalResultsNotice": "离线或服务端搜索暂不可用，当前仅显示本地命令、设置与已缓存内容。",
+    "browserPreferenceLabel": "命令面板常用置顶"
+  }
+}
