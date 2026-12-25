@@ -135,6 +135,8 @@ type Gateway struct {
 	// sockets in tests.
 	spareIdleTimeout time.Duration
 	pendingTimeout   time.Duration
+	// relayDialOpts customizes relay dialer options in tests (nil in production).
+	relayDialOpts func(relayDialOptions) relayDialOptions
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
@@ -144,10 +146,12 @@ type Gateway struct {
 	lanPort int
 	// relays is the node list in order; links holds one link per node URL
 	// once Run has started.
-	relays  []Relay
-	links   map[string]*relayLink
-	runCtx  context.Context
-	relayWG sync.WaitGroup
+	relays         []Relay
+	links          map[string]*relayLink
+	runCtx         context.Context
+	relayWG        sync.WaitGroup
+	airgapHooks    map[uint64]func()
+	nextAirgapHook uint64
 }
 
 func cloneRelays(src []Relay) []Relay {
@@ -195,8 +199,37 @@ func (g *Gateway) IsAirGapped() bool {
 func (g *Gateway) SetAirGapped(blocked bool) {
 	g.airGapped.Store(blocked)
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	var hooks []func()
+	if blocked && len(g.airgapHooks) > 0 {
+		hooks = make([]func(), 0, len(g.airgapHooks))
+		for _, fn := range g.airgapHooks {
+			hooks = append(hooks, fn)
+		}
+	}
 	g.reconcileRelaysLocked()
+	g.mu.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
+}
+
+func (g *Gateway) onAirGapped(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	g.mu.Lock()
+	if g.airgapHooks == nil {
+		g.airgapHooks = map[uint64]func(){}
+	}
+	g.nextAirgapHook++
+	id := g.nextAirgapHook
+	g.airgapHooks[id] = fn
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		delete(g.airgapHooks, id)
+		g.mu.Unlock()
+	}
 }
 
 // HostID names this computer on the Relay.
