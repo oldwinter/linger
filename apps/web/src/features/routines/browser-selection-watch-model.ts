@@ -62,20 +62,36 @@ export type SelectionWatchPageUrlState =
   | { readonly kind: "invalid" }
   | { readonly kind: "reserved_test_host" };
 
+const RESERVED_RFC2606_EXACT_HOSTS = new Set<string>([
+  "test",
+  "invalid",
+  "example",
+  "example.com",
+  "example.net",
+  "example.org",
+]);
+
+const RESERVED_RFC2606_SUFFIXES = [
+  ".test",
+  ".invalid",
+  ".example",
+  ".example.com",
+  ".example.net",
+  ".example.org",
+] as const;
+
 function isReservedTestHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase().replace(/\.$/u, "");
-  return (
-    normalized === "test" ||
-    normalized.endsWith(".test") ||
-    normalized === "invalid" ||
-    normalized.endsWith(".invalid")
+  if (RESERVED_RFC2606_EXACT_HOSTS.has(normalized)) return true;
+  return RESERVED_RFC2606_SUFFIXES.some((suffix) =>
+    normalized.endsWith(suffix),
   );
 }
 
 /**
  * Validates and normalizes the user-provided target page URL for a scheduled
- * selection watch. Accepts only explicit `http:` / `https:` URLs and rejects
- * RFC 2606 `.test` / `.invalid` placeholder hosts.
+ * selection watch. Accepts only explicit `http:` / `https:` URLs without
+ * embedded credentials and rejects RFC 2606 placeholder hosts.
  */
 export function resolveSelectionWatchPageUrl(
   rawUrl: string,
@@ -92,6 +108,9 @@ export function resolveSelectionWatchPageUrl(
   }
 
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { kind: "invalid" };
+  }
+  if (parsed.username || parsed.password) {
     return { kind: "invalid" };
   }
   if (!parsed.hostname) {

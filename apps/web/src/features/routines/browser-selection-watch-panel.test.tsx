@@ -699,4 +699,29 @@ describe("BrowserSelectionWatchPanel", () => {
     );
     expect(zhHint.textContent).not.toContain(ZH_ANOTHER);
   });
+
+  it("rejects URLs containing embedded userinfo credentials and RFC 2606 example domains", () => {
+    expect(
+      resolveSelectionWatchPageUrl("https://user:secret@status.acme.io/board"),
+    ).toEqual({ kind: "invalid" });
+    expect(
+      resolveSelectionWatchPageUrl("https://token-only@status.acme.io/board"),
+    ).toEqual({ kind: "invalid" });
+    for (const placeholder of [
+      "https://status.example/board",
+      "https://example.com/status",
+      "https://api.example.net/health",
+      "https://docs.example.org/page",
+    ]) {
+      expect(resolveSelectionWatchPageUrl(placeholder)).toEqual({
+        kind: "reserved_test_host",
+      });
+    }
+    expect(
+      resolveSelectionWatchPageUrl("https://status.lingerx.dev/health"),
+    ).toEqual({
+      kind: "valid",
+      url: "https://status.lingerx.dev/health",
+    });
+  });
 });
