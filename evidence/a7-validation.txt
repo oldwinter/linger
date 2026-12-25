@@ -1,0 +1,51 @@
+Fri Dec 25 17:46:57 UTC 2026
+## evaluator
+{
+  "status": "clean",
+  "allowed": true,
+  "approved": false,
+  "required_label": "evolution-evaluator-approved",
+  "checked_files_count": 11,
+  "protected_files_touched": [],
+  "matches": []
+}
+## desktop typecheck
+## desktop tests
+
+ RUN  v4.1.9 /Users/oldwinter/orca/workspaces/linger/merfolk/apps/desktop
+
+
+ Test Files  1 passed (1)
+      Tests  46 passed (46)
+   Start at  01:47:30
+   Duration  4.97s (transform 1.31s, setup 0ms, import 1.74s, tests 2.88s, environment 0ms)
+
+## Go focused tests
+ok  	github.com/simplexai-labs/linger/apps/computer/local-daemon/cmd/linger-computer-daemon	0.851s
+## pmset assertions
+2026-12-26 01:47:44 +0800 
+Assertion status system-wide:
+   BackgroundTask                 0
+   ApplePushServiceTask           0
+   UserIsActive                   1
+   PreventUserIdleDisplaySleep    1
+   SoftwareUpdateTask             0
+   PreventSystemSleep             1
+   PreventSystemSleepSecurityIndicator 0
+   ExternalMedia                  0
+   PreventUserIdleSystemSleep     1
+   NetworkClientActive            0
+Listed by owning process:
+   pid 454(WindowServer): [0x0007ed03000985b7] 00:06:36 UserIsActive named: "com.apple.iohideventsystem.queue.tickle serviceID:100000a4a service:AppleMultitouchDevice product:Apple Internal Keyboard / Trackpad eventType:11"  
+	Timeout will fire in 804 secs Action=TimeoutActionRelease
+   pid 74699(Google Chrome for Testing): [0x0000060400059210] 143:58:34 NoDisplaySleepAssertion named: "Capturing"  
+   pid 397(powerd): [0x0000003000018008] 144:23:25 PreventUserIdleSystemSleep named: "Powerd - Prevent sleep while display is on"  
+   pid 30620(caffeinate): [0x0007ed2c000185db] 00:06:25 PreventUserIdleSystemSleep named: "caffeinate command-line tool"  
+	Details: caffeinate asserting on behalf of Process ID 29008
+	Created for PID: 29008. 
+	Localized=THE CAFFEINATE TOOL IS PREVENTING SLEEP.
+   pid 30620(caffeinate): [0x0007ed2c000785dc] 00:06:25 PreventSystemSleep named: "caffeinate command-line tool"  
+	Details: caffeinate asserting on behalf of Process ID 29008
+	Created for PID: 29008. 
+	Localized=THE CAFFEINATE TOOL IS PREVENTING SLEEP.
+No kernel assertions.
