@@ -15,6 +15,9 @@ import type {
   HerdrCoreStatusResponse,
   HerdrCoreTerminal,
   HerdrCoreTerminalForeground,
+  HerdrCoreTerminalHealth,
+  HerdrCoreTerminalHealthKind,
+  HerdrCoreTerminalHealthWindowKind,
   HerdrCoreTerminalStatus,
   HerdrCoreTerminalsResponse,
 } from "./types";
@@ -117,6 +120,47 @@ export function normalizeTerminalForeground(
   };
 }
 
+const VALID_HEALTH_KINDS = new Set<HerdrCoreTerminalHealthKind>([
+  "ok",
+  "disconnected",
+  "usage_limit",
+]);
+
+const VALID_HEALTH_WINDOW_KINDS = new Set<HerdrCoreTerminalHealthWindowKind>([
+  "session",
+  "5h",
+  "daily",
+  "weekly",
+  "monthly",
+]);
+
+export function normalizeTerminalHealth(
+  value: unknown,
+): HerdrCoreTerminalHealth | null {
+  if (!isRecord(value)) return null;
+  const kind = readString(value.kind) as
+    | HerdrCoreTerminalHealthKind
+    | undefined;
+  if (!kind || !VALID_HEALTH_KINDS.has(kind)) return null;
+  const resetAt = readString(value.reset_at);
+  const rawWindowKind = readString(value.window_kind) as
+    | HerdrCoreTerminalHealthWindowKind
+    | undefined;
+  const windowKind =
+    rawWindowKind && VALID_HEALTH_WINDOW_KINDS.has(rawWindowKind)
+      ? rawWindowKind
+      : undefined;
+  const resumeCmd = readString(value.resume_cmd);
+  const message = readString(value.message);
+  return {
+    kind,
+    ...(resetAt !== undefined ? { reset_at: resetAt } : {}),
+    ...(windowKind !== undefined ? { window_kind: windowKind } : {}),
+    ...(resumeCmd !== undefined ? { resume_cmd: resumeCmd } : {}),
+    ...(message !== undefined ? { message } : {}),
+  };
+}
+
 function isTerminalLike(value: unknown): value is HerdrCoreTerminal {
   return (
     isRecord(value) &&
@@ -173,6 +217,12 @@ export function normalizeHerdrCoreTerminal(
             raw.foreground === null
               ? null
               : normalizeTerminalForeground(raw.foreground),
+        }
+      : {}),
+    ...(raw.health !== undefined
+      ? {
+          health:
+            raw.health === null ? null : normalizeTerminalHealth(raw.health),
         }
       : {}),
   };
@@ -323,24 +373,58 @@ export function applyHerdrCoreEvent(
         typeof data?.reported === "boolean"
           ? data.reported
           : existing.reported || nextStatus !== null;
+      const hasHealth = Boolean(data && "health" in data);
+      const nextHealth = hasHealth
+        ? data!.health === null
+          ? null
+          : normalizeTerminalHealth(data!.health)
+        : existing.health;
       updated = {
         ...existing,
         status: nextStatus,
         status_ms: statusMs,
         reported,
+        ...(hasHealth ? { health: nextHealth } : {}),
       };
       break;
     }
     case "turn": {
       const turn = readNumber(data?.turn);
       const stateWord = readString(data?.state);
-      const nextStatus: HerdrCoreTerminalStatus | null = stateWord
-        ? { ...(existing.status ?? {}), state: stateWord }
-        : (existing.status ?? null);
+      const nextStatus: HerdrCoreTerminalStatus | null =
+        data && "status" in data
+          ? data.status === null
+            ? null
+            : isRecord(data.status)
+              ? normalizeTerminalStatus(data.status)
+              : (existing.status ?? null)
+          : stateWord
+            ? { ...(existing.status ?? {}), state: stateWord }
+            : (existing.status ?? null);
+      const hasHealth = Boolean(data && "health" in data);
+      const nextHealth = hasHealth
+        ? data!.health === null
+          ? null
+          : normalizeTerminalHealth(data!.health)
+        : existing.health;
       updated = {
         ...existing,
         ...(turn !== undefined ? { turn } : {}),
         status: nextStatus,
+        ...(hasHealth ? { health: nextHealth } : {}),
+      };
+      break;
+    }
+    case "health": {
+      const nextHealth =
+        data && "health" in data
+          ? data.health === null
+            ? null
+            : normalizeTerminalHealth(data.health)
+          : normalizeTerminalHealth(data);
+      updated = {
+        ...existing,
+        health: nextHealth,
       };
       break;
     }
@@ -414,6 +498,7 @@ export function applyHerdrCoreEvent(
         signal,
         reason,
         status: null,
+        health: null,
       };
       break;
     }

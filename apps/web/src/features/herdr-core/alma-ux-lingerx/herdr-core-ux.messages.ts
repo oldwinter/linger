@@ -66,4 +66,90 @@ export const herdrCoreUxMessages = defineMessages("herdrCoreUx", {
   attachTerminalTarget: "{action} {target}",
   closePaneTarget: "{action} — {target}",
   killTerminalTarget: "{action} — {target}",
+  sessionRepairTitleSimple: "Desktop session needs repair",
+  sessionRepairBodySimple:
+    "The local terminal service is not running in a desktop graphical session, which may prevent reading sign-in credentials. Click Repair to restore it.",
+  sessionRepairHoldersBodySimple:
+    "Some running terminal sessions are still waiting to finish a smooth transfer. Click Repair to complete it.",
+  sessionRepairExpertMeta:
+    "Session: {manager} · Retired SSH holders: {holders}",
+  sessionRepairAction: "Repair session",
+  sessionRepairing: "Repairing…",
+  sessionRepairCooldown: "Retry in {seconds}s",
+  sessionRepairSuccess: "Desktop terminal session restored.",
+  sessionRepairSuccessWithHolders: {
+    one: "Desktop terminal session restored ({count} session handed off smoothly).",
+    other:
+      "Desktop terminal session restored ({count} sessions handed off smoothly).",
+  },
+  sessionRepairAlreadyHealthy: "Desktop terminal session is already healthy.",
+  sessionRepairIncompleteUnverifiedHolders:
+    "Session switched, but some existing sessions could not be verified and were left untouched.",
+  sessionRepairIncompleteUnconfirmed:
+    "Could not confirm the local terminal session state. Please retry from LingerX Desktop.",
+  sessionRepairIncompleteVerificationFailed:
+    "Repair ran, but the desktop session could not be verified as healthy yet.",
+  sessionRepairIncompleteStillBackground:
+    "The local terminal service is still outside a desktop graphical session. Open LingerX Desktop on this Mac and try again.",
+  sessionRepairIncompleteHoldersRemaining:
+    "Some older terminal sessions could not be transferred yet. Try Repair again in a moment.",
+  sessionRepairIncompleteFallback:
+    "Session repair did not finish cleanly. Check the details and try again.",
+  sessionRepairFailedSimple:
+    "Could not repair the desktop terminal session right now. Please try again from LingerX Desktop.",
+  sessionRepairNonGuiError:
+    "Open LingerX Desktop inside an active Mac desktop session, then retry Repair.",
+  sessionRepairCooldownNotice:
+    "Repair was just attempted. Wait {seconds}s before trying again.",
+  sessionRepairDismiss: "Dismiss session notice",
+  ptyCapacityBadgeSimple: "Terminal slots: {used} / {max}",
+  ptyCapacityBadgeExpert: "PTY: {used} / {max}",
+  ptyCapacityWarningTitleSimple: "Terminal capacity is nearly full",
+  ptyCapacityWarningBodySimple:
+    "Only {remaining} open terminal slots remain ({used} / {max}). Close unused terminals so new sessions can start.",
+  ptyCapacityWarningBodyExpert:
+    "Remaining host PTY slots ({remaining}) reached the reserve threshold ({reserve}) at {used} / {max}. Close unused terminals to free slots.",
+  ptyExhaustedSimple:
+    "Too many terminals are open on this computer to start another one. Close unused terminals and try again.",
+  ptyExhaustedExpert:
+    "Host PTY capacity exhausted (503 pty_exhausted). Close unused terminals to free slots before launching another session.",
+  ptyJumpToTerminals: "View open terminals",
+  paneHealthDisconnectedTitle: "Session disconnected",
+  paneHealthDisconnectedBodySimple:
+    "This terminal lost its connection. Reconnect to resume working here.",
+  paneHealthDisconnectedBodyExpert:
+    "Pane health detected a disconnected session. Reconnect or inspect the resume command below.",
+  paneHealthReconnectAction: "Reconnect",
+  paneHealthResumeCommandLabel: "Resume command",
+  paneHealthUsageLimitTitle: "Usage limit reached",
+  paneHealthUsageLimitWindowReset: "{window} · Resets in {countdown}",
+  paneHealthUsageLimitResetReady: "{window} · Reset window reached",
+  paneHealthUsageLimitFallbackBody:
+    "This assistant paused because its current usage limit was reached.",
+  paneHealthWindowSession: "Session window",
+  paneHealthWindow5h: "5-hour window",
+  paneHealthWindowDaily: "Daily window",
+  paneHealthWindowWeekly: "Weekly window",
+  paneHealthWindowMonthly: "Monthly window",
+  paneHealthWindowDefault: "Quota window",
+  sidebarHealthDisconnected: "Disconnected",
+  sidebarHealthUsageLimit: "Quota limit",
+  diffQuoteSnippetAction: "Quote",
+  diffReferencePathAction: "Reference",
+  diffQuoteStagedNotice: "Added to composer tray: {label}",
+  quoteTrayLabel: "Staged file quotes",
+  quoteKindSnippet: "Quote",
+  quoteKindReference: "Ref",
+  quoteTrayExpandPreview: "Preview",
+  quoteTrayCollapsePreview: "Collapse",
+  quoteTrayJumpSource: "Jump to {label}",
+  quoteTrayDismissCard: "Dismiss {label}",
+  quoteTrayCount: {
+    one: "{count} item",
+    other: "{count} items",
+  },
+  slashBridgeNotice:
+    "{command} opens an interactive terminal picker that works best in Live Terminal.",
+  slashBridgeSwitchAction: "Switch to Live Terminal",
+  slashBridgeSwitchAndSendAction: "Send in Live Terminal",
 });

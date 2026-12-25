@@ -15,13 +15,16 @@ import type {
   HerdrCoreInterruptResponse,
   HerdrCoreKeysRequest,
   HerdrCoreLaunchRequest,
+  HerdrCoreLoginSession,
   HerdrCoreMachine,
   HerdrCoreMachinesResponse,
+  HerdrCorePtyUsage,
   HerdrCorePutRequest,
   HerdrCorePutResponse,
   HerdrCoreReadResponse,
   HerdrCoreSendRequest,
   HerdrCoreSendResponse,
+  HerdrCoreSessionRepairResponse,
   HerdrCoreStatusResponse,
   HerdrCoreTemplate,
   HerdrCoreTemplatesResponse,
@@ -52,6 +55,7 @@ export type HerdrCoreApiErrorKind =
   | "blocked"
   | "not_found"
   | "conflict"
+  | "rate_limited"
   | "payload_too_large"
   | "error";
 
@@ -59,18 +63,21 @@ export class HerdrCoreApiError extends Error {
   readonly status: number;
   readonly kind: HerdrCoreApiErrorKind;
   readonly code?: string;
+  readonly retryAfterSeconds?: number;
 
   constructor(options: {
     readonly status: number;
     readonly kind: HerdrCoreApiErrorKind;
     readonly message: string;
     readonly code?: string;
+    readonly retryAfterSeconds?: number;
   }) {
     super(options.message);
     this.name = "HerdrCoreApiError";
     this.status = options.status;
     this.kind = options.kind;
     this.code = options.code;
+    this.retryAfterSeconds = options.retryAfterSeconds;
   }
 }
 
@@ -87,6 +94,7 @@ export interface HerdrCoreClient {
   readonly transportMode: HerdrCoreTransportMode;
   readonly directBridge: DesktopHerdrCoreBridgeInfo | null;
   getStatus(signal?: AbortSignal): Promise<HerdrCoreStatusResponse>;
+  repairSession?(signal?: AbortSignal): Promise<HerdrCoreSessionRepairResponse>;
   listTerminals(
     query?: HerdrCoreTerminalsQuery,
     signal?: AbortSignal,
@@ -221,6 +229,7 @@ function classifyHttpError(
   }
   if (status === 409 && upper === "BLOCKED") return "blocked";
   if (status === 409) return "conflict";
+  if (status === 429) return "rate_limited";
   if (status === 413 || upper === "PAYLOAD_TOO_LARGE")
     return "payload_too_large";
   if (status === 502 || status === 503 || status === 504) {
@@ -249,6 +258,7 @@ function mapTeamHubError(error: unknown): never {
       kind: classifyHttpError(error.status, error.code, message),
       code: error.code,
       message,
+      retryAfterSeconds: error.retryAfterSeconds,
     });
   }
   if (error instanceof TeamHubTransportError) {
@@ -323,15 +333,62 @@ function normalizeTerminalsResponse(
   };
 }
 
+function normalizeLoginSession(
+  value: unknown,
+): HerdrCoreLoginSession | undefined {
+  if (!isNonNullObject(value)) return undefined;
+  if (typeof value.gui !== "boolean") return undefined;
+  const managerName =
+    typeof value.manager_name === "string" ? value.manager_name : "";
+  const retired =
+    typeof value.retired_ssh_holders === "number" &&
+    Number.isFinite(value.retired_ssh_holders) &&
+    value.retired_ssh_holders >= 0
+      ? Math.floor(value.retired_ssh_holders)
+      : 0;
+  return {
+    gui: value.gui,
+    manager_name: managerName,
+    retired_ssh_holders: retired,
+  };
+}
+
+function normalizePtyUsage(value: unknown): HerdrCorePtyUsage | undefined {
+  if (!isNonNullObject(value)) return undefined;
+  if (
+    typeof value.used !== "number" ||
+    !Number.isFinite(value.used) ||
+    typeof value.max !== "number" ||
+    !Number.isFinite(value.max) ||
+    typeof value.reserve !== "number" ||
+    !Number.isFinite(value.reserve)
+  ) {
+    return undefined;
+  }
+  return {
+    used: Math.max(0, Math.floor(value.used)),
+    max: Math.max(0, Math.floor(value.max)),
+    reserve: Math.max(0, Math.floor(value.reserve)),
+  };
+}
+
 function normalizeStatusResponse(
   raw: HerdrCoreStatusResponse,
 ): HerdrCoreStatusResponse {
   if (!raw || typeof raw !== "object") return raw;
+  const features = Array.isArray(raw.features)
+    ? raw.features.filter((item): item is string => typeof item === "string")
+    : undefined;
+  const loginSession = normalizeLoginSession(raw.login_session);
+  const ptyUsage = normalizePtyUsage(raw.pty_usage);
   return {
     ...raw,
     machines: Array.isArray(raw.machines)
       ? raw.machines.filter(isValidMachineEntry)
       : [],
+    ...(features ? { features } : {}),
+    ...(loginSession ? { login_session: loginSession } : {}),
+    ...(ptyUsage ? { pty_usage: ptyUsage } : {}),
   };
 }
 
@@ -433,15 +490,39 @@ export function createHerdrCoreClient(
     if (!response.ok) {
       let code: string | undefined;
       let message = `Request failed (${response.status})`;
+      let retryAfterSeconds: number | undefined;
+      const retryAfterHeader = response.headers.get("Retry-After");
+      if (retryAfterHeader && /^\d+$/u.test(retryAfterHeader.trim())) {
+        const parsedSeconds = Number(retryAfterHeader.trim());
+        if (Number.isSafeInteger(parsedSeconds) && parsedSeconds > 0) {
+          retryAfterSeconds = parsedSeconds;
+        }
+      }
       try {
         const parsed = (await response.json()) as {
+          readonly code?: string;
+          readonly message?: string;
+          readonly retry_after_seconds?: number;
           readonly error?: {
             readonly code?: string;
             readonly message?: string;
+            readonly retry_after_seconds?: number;
           };
         };
         if (parsed.error?.code) code = parsed.error.code;
+        else if (parsed.code) code = parsed.code;
         if (parsed.error?.message) message = parsed.error.message;
+        else if (parsed.message) message = parsed.message;
+        const bodyRetry =
+          parsed.error?.retry_after_seconds ?? parsed.retry_after_seconds;
+        if (
+          retryAfterSeconds === undefined &&
+          typeof bodyRetry === "number" &&
+          Number.isFinite(bodyRetry) &&
+          bodyRetry > 0
+        ) {
+          retryAfterSeconds = Math.ceil(bodyRetry);
+        }
       } catch {
         // Non-JSON error body (e.g. gateway 404/502 page).
       }
@@ -450,6 +531,7 @@ export function createHerdrCoreClient(
         kind: classifyHttpError(response.status, code, message),
         code,
         message,
+        retryAfterSeconds,
       });
     }
 
@@ -495,6 +577,21 @@ export function createHerdrCoreClient(
             )
           : requestJson<HerdrCoreStatusResponse>("/status", { signal })),
       ),
+    repairSession: (signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreSessionRepairResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/session/repair",
+              {
+                params: { path: { computerId } },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreSessionRepairResponse>("/session/repair", {
+            method: "POST",
+            signal,
+          }),
     listTerminals: async (query, signal) =>
       normalizeTerminalsResponse(
         await (teamHubApi
